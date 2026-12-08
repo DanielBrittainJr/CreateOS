@@ -306,7 +306,7 @@ fn run_qemu_once(
     let args: Vec<String> = vec![
         "-machine".into(), "q35,kernel-irqchip=split".into(),
         "-device".into(), "intel-iommu".into(),
-        "-cpu".into(), "Skylake-Client".into(),
+        "-cpu".into(), "max".into(),
         "-m".into(), "256M".into(),
         "-drive".into(), format!("if=pflash,format=raw,readonly=on,file={}", lock.ovmf_fd()?.path.display()),
         "-drive".into(), format!("format=raw,file=fat:rw:{}", esp_dir.display()),
@@ -418,9 +418,10 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), 20usize),
     ];
     let os_verified_crates = [
-        ("boot_guards", root.join("verified").join("boot_guards.rs"), 5usize),
-        ("ptable", root.join("verified").join("ptable.rs"), 5usize),
-        ("slots", root.join("verified").join("slots.rs"), 5usize),
+        ("boot_guards", root.join("verified").join("boot_guards.rs"), 120usize),
+        ("ptable", root.join("verified").join("ptable.rs"), 60usize),
+        ("slots", root.join("verified").join("slots.rs"), 7usize),
+        ("cap_pt", root.join("verified").join("cap_pt.rs"), 35usize),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -540,7 +541,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         );
     }
 
-    // Scan verified/**/*.rs (strict Gate 2 + ban_std; Gate 8 audited with legacy M2b notice)
+    // Scan verified/**/*.rs (strict Gate 2 + ban_std + HARD Gate 8 totality enforcement!)
     let mut ov_files = Vec::new();
     collect_rs_recursive(&root.join("verified"), &mut ov_files)?;
     if ov_files.is_empty() {
@@ -548,22 +549,22 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     }
     for src in &ov_files {
         let (v, asm_n) = scan_trust_file(src, true, true, &empty_allow)?;
-        let ok = v.is_empty() && asm_n == 0;
+        let g8 = scan_gate8_totality_file(src)?;
+        let ok = v.is_empty() && asm_n == 0 && g8.is_empty();
         run_gated(&mut source_gate, ok)?;
         if !ok {
             return Err(format!(
-                "FAIL Gate 2 on {}: trust={:?} asm={}",
+                "FAIL Gate 2/8 on {}: trust={:?} asm={} g8={:?}",
                 src.display(),
                 v,
-                asm_n
+                asm_n,
+                g8
             ));
         }
-        let g8 = scan_gate8_totality_file(src)?;
         let rel = src.strip_prefix(root).unwrap_or(src);
         println!(
-            "OK: {} clean (0 escapes, 0 floats, 0 std, 0 asm; legacy Gate 8 items={}).",
-            rel.display(),
-            g8.len()
+            "OK: {} clean (0 escapes, 0 floats, 0 std, 0 asm, Gate 8 total pub API).",
+            rel.display()
         );
     }
 
@@ -697,7 +698,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     // [4/6] M0 Post-Link Binary Gates (Hardened Gate 5, Gate 5b, Gate 6)
     // -----------------------------------------------------------------------
     println!("=== [4/6] M0 Post-Link .efi Binary Gates (Gates 5, 5b & 6) ===");
-    let disasm_audit = audit_efi_disasm(lock, &efi_out, 1, false)?;
+    let disasm_audit = audit_efi_disasm(lock, &efi_out, 0, false)?;
     let g5_ok = disasm_audit.simd_hits.is_empty();
     let g5b_ok = disasm_audit.banned_priv_hits.is_empty();
     run_gated(&mut image_gate, g5_ok)?;
@@ -733,31 +734,35 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
     println!(
-        "OK: Gate 5 (0 disallowed SIMD/x87, 1 audited ldmxcsr); Gate 5b (0 banned priv ops; census: {}); Gate 6 ({} .pdata fns, max {}B <= 4096B, __CxxFrameHandler3 stripped).",
+        "OK: Gate 5 (0 SIMD/FP/x87, 0 ldmxcsr); Gate 5b (0 banned priv ops; census: {}); Gate 6 ({} .pdata fns, max {}B <= 4096B, __CxxFrameHandler3 stripped).",
         census_str.join(", "),
         stack_rep.entry_count,
         stack_rep.max_single_frame_bytes
     );
 
     // -----------------------------------------------------------------------
-    // [5/6] Optional QEMU Hardware-Wall Suite (Normal + 2 Planted Faults)
+    // [5/6] Optional QEMU Sealed Kernel Suite (Normal + 4 Planted Kernel Faults)
     // -----------------------------------------------------------------------
     if run_qemu {
-        println!("=== [5/6] QEMU Hardware-Wall Suite (Q35 + OVMF + Intel VT-d) ===");
-        let (txt, exited) = run_qemu_once(lock, &out_dir, "esp", "qemu-m2b-serial.log", Duration::from_secs(30))?;
+        println!("=== [5/6] QEMU Sealed Kernel Suite (Q35 + OVMF + Intel VT-d + -cpu max) ===");
+        let (txt, exited) = run_qemu_once(lock, &out_dir, "esp", "qemu-slice3-serial.log", Duration::from_secs(30))?;
         metrics.qemu_runs += 1;
         let required = [
             "EXIT_BOOT_SERVICES: OK",
-            "CPU_GUARDS: OK",
-            "GDT_TSS_IDT: OK",
+            "GDT_SEALED: OK limit=55",
             "M2B_PAGING_PAT: OK pat=0x7040600070106 cr0_wp=1",
+            "CAP_PT_AUDIT: OK",
+            "CPU_T8_SEAL: OK",
+            "PCI_SEAL: OK",
+            "ECAM_UNMAPPED: OK",
             "APIC_INIT: OK",
+            "BEAT_RATE: 60/1",
             "BLOCK_ADMIT: OK len=34 phase=RX expected_sum=16800",
             "BEAT 1: sum=16800 colB_ok=1",
             "BEAT 15: sum=16800 colB_ok=1",
             "OPTION_A_CHECK: PASS",
             "SPURIOUS_IRQS: 0",
-            "=== M2B HARDWARE-WALL COMPLETE ===",
+            "=== SLICE3 SEALED KERNEL COMPLETE ===",
         ];
         let missing: Vec<&str> = required.iter().copied().filter(|m| !txt.contains(m)).collect();
         let q0_ok = missing.is_empty();
@@ -765,13 +770,13 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         if !q0_ok {
             return Err(format!("FAIL QEMU normal boot: missing {missing:?}\n{txt}"));
         }
-        println!("PASS [QEMU Normal Boot] All 11 markers verified (clean poweroff={exited}).");
+        println!("PASS [QEMU Normal Boot] All 15 sealed-kernel markers verified (clean poweroff={exited}).");
 
         // Planted Fault #1: CR0.WP + W^X
         let _ = build_kernel_variant(
             lock, root, &out_dir, &rlibs, "esp-wp-fault", &["plant_wp_fault"], &cache_dir, &mut metrics,
         )?;
-        let (t1, ex1) = run_qemu_once(lock, &out_dir, "esp-wp-fault", "qemu-m2b-wp-fault.log", Duration::from_secs(20))?;
+        let (t1, ex1) = run_qemu_once(lock, &out_dir, "esp-wp-fault", "qemu-wp-fault.log", Duration::from_secs(20))?;
         metrics.qemu_runs += 1;
         let q1_ok = t1.contains("PLANT_WP_FAULT: attempting illegal ring-0 write")
             && t1.contains("FATAL EXCEPTION vec=14 err=0x3")
@@ -786,7 +791,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         let _ = build_kernel_variant(
             lock, root, &out_dir, &rlibs, "esp-col-fault", &["plant_col_isolation_fault"], &cache_dir, &mut metrics,
         )?;
-        let (t2, ex2) = run_qemu_once(lock, &out_dir, "esp-col-fault", "qemu-m2b-col-fault.log", Duration::from_secs(20))?;
+        let (t2, ex2) = run_qemu_once(lock, &out_dir, "esp-col-fault", "qemu-col-fault.log", Duration::from_secs(20))?;
         metrics.qemu_runs += 1;
         let q2_ok = t2.contains("PLANT_COL_ISOLATION_FAULT: attempting cross-caller read")
             && t2.contains("FATAL EXCEPTION vec=14 err=0x0")
@@ -796,6 +801,36 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             return Err(format!("FAIL QEMU Planted Fault #2 (Col Isolation):\n{t2}"));
         }
         println!("PASS [QEMU Planted Fault #2 — Column Isolation] Trapped #PF err=0x0 (clean={ex2}).");
+
+        // Planted Fault #3: Post-Seal ECAM Unmap
+        let _ = build_kernel_variant(
+            lock, root, &out_dir, &rlibs, "esp-ecam-fault", &["plant_ecam_fault"], &cache_dir, &mut metrics,
+        )?;
+        let (t3, ex3) = run_qemu_once(lock, &out_dir, "esp-ecam-fault", "qemu-ecam-fault.log", Duration::from_secs(20))?;
+        metrics.qemu_runs += 1;
+        let q3_ok = t3.contains("PLANT_ECAM_FAULT: attempting post-seal ECAM read")
+            && t3.contains("FATAL EXCEPTION vec=14 err=0x0")
+            && !t3.contains("UNEXPECTED_SURVIVAL");
+        run_gated(&mut image_gate, q3_ok)?;
+        if !q3_ok {
+            return Err(format!("FAIL QEMU Planted Fault #3 (Post-Seal ECAM):\n{t3}"));
+        }
+        println!("PASS [QEMU Planted Fault #3 — Post-Seal ECAM Unmap] Trapped #PF err=0x0 (clean={ex3}).");
+
+        // Planted Fault #4: Sealed S_RO GDT Write
+        let _ = build_kernel_variant(
+            lock, root, &out_dir, &rlibs, "esp-gdt-fault", &["plant_gdt_ro_fault"], &cache_dir, &mut metrics,
+        )?;
+        let (t4, ex4) = run_qemu_once(lock, &out_dir, "esp-gdt-fault", "qemu-gdt-fault.log", Duration::from_secs(20))?;
+        metrics.qemu_runs += 1;
+        let q4_ok = t4.contains("PLANT_GDT_RO_FAULT: attempting illegal write to sealed S_RO GDT")
+            && t4.contains("FATAL EXCEPTION vec=14 err=0x3")
+            && !t4.contains("UNEXPECTED_SURVIVAL");
+        run_gated(&mut image_gate, q4_ok)?;
+        if !q4_ok {
+            return Err(format!("FAIL QEMU Planted Fault #4 (Sealed S_RO GDT):\n{t4}"));
+        }
+        println!("PASS [QEMU Planted Fault #4 — Sealed S_RO GDT] Trapped #PF err=0x3 (clean={ex4}).");
     } else {
         println!("=== [5/6] QEMU Suite Skipped (--no-qemu) ===");
     }

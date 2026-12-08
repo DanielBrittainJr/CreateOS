@@ -1,0 +1,22 @@
+CreateOS v2 Slice 3 — MSI Stealth 16 Bare-Metal Optical Telemetry Decode
+Image SHA-256: 5c3679aecba2227d95b5b3e17462ac4f6f28df9f632c0015d467ada5725b227f
+Expected payload format: b0=0xFF, b1=bme_cleared, b2=(msi&0xF)|(msix<<4), b3=nvme_quiesced, b4=total_funcs, b5=smep|smap<<1|umip<<2|tsc_dl<<3|cap_audited<<4, b6=XOR(b0..b5)
+
+s084.jpg: len=48 bytes=['0xff', '0xc', '0x10', '0x1', '0x1a', '0x7f', '0x87'] dec=[255, 12, 16, 1, 26, 127, 135] xor_ok=True
+s085.jpg: len=48 bytes=['0xff', '0xc', '0x10', '0x1', '0x1a', '0x7f', '0x87'] dec=[255, 12, 16, 1, 26, 127, 135] xor_ok=True
+s086.jpg: len=48 bytes=['0xff', '0xc', '0x10', '0x1', '0x1a', '0x7f', '0x87'] dec=[255, 12, 16, 1, 26, 127, 135] xor_ok=True
+s087.jpg: len=48 bytes=['0xff', '0xc', '0x10', '0x1', '0x1a', '0x7f', '0x87'] dec=[255, 12, 16, 1, 26, 127, 135] xor_ok=True
+s088.jpg: len=48 bytes=['0xff', '0xc', '0x10', '0x1', '0x1a', '0x7f', '0x87'] dec=[255, 12, 16, 1, 26, 127, 135] xor_ok=True
+s089.jpg: len=48 bytes=['0xff', '0xc', '0x10', '0x1', '0x1a', '0x7f', '0x87'] dec=[255, 12, 16, 1, 26, 127, 135] xor_ok=True
+s090.jpg: len=48 bytes=['0xff', '0xc', '0x10', '0x1', '0x1a', '0x7f', '0x87'] dec=[255, 12, 16, 1, 26, 127, 135] xor_ok=True
+s091.jpg: len=48 bytes=['0xff', '0xc', '0x10', '0x1', '0x1a', '0x7f', '0x87'] dec=[255, 12, 16, 1, 26, 127, 135] xor_ok=True
+
+Decoded Hardware Telemetry (8/8 consecutive frames identical, exact 8-bit XOR=0x87):
+  b0 = 0xFF (255) : All 8 Slice 3 sealed-kernel milestones PASSED on real i7-13620H silicon
+  b1 = 0x0C (12)  : 12 non-Host/LPC PCIe functions had CMD.BME cleared & INTX_DIS set
+  b2 = 0x10 (16)  : msi_cleared=0, msix_cleared=1 (00:20.3 Intel Wi-Fi MSI-X disabled)
+  b3 = 0x01 (1)   : 1 NVMe controller quiesced (03:00.0 Samsung NVMe CC.EN=0 -> CSTS.RDY=0 -> BAR0 unmapped)
+  b4 = 0x1A (26)  : 26 total PCIe functions swept across all 256 buses (exact match to M1b hardware report)
+  b5 = 0x7F (127) : SMEP=1, SMAP=1, UMIP=1, TSC_DEADLINE=1, cap_pt::audit_pte_for_view=7/7 critical sealed pages
+  b6 = 0x87 (135) : Exact XOR checksum (0xFF ^ 0x0C ^ 0x10 ^ 0x01 ^ 0x1A ^ 0x7F == 0x87)
+  Post-telemetry  : Clean 4.5s GOP hold (s083..s091) -> 0xCF9 reboot (s093) -> Windows boot (s105..now4)

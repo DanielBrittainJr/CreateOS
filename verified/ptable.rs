@@ -1,18 +1,15 @@
-//! CreateOS v2 — M2b Verus-Proved x86-64 Page-Table Entry Encoders, PAT,
-//! Memory-Type Classifier, and Complete Leaf Entry Auditor.
+//! CreateOS v2 — M2b Formally Verified 4-Level x86-64 Page-Table Encoder & Auditor (`ptable.rs`).
 //!
-//! Scope (stated precisely):
-//!   - Proved in Verus here: every 4 KiB / 2 MiB leaf & table-link bit encoding,
-//!     W^X-by-construction `PageRights`, `BlockPhase` Loading/Executing PTEs,
-//!     per-caller column isolation PTEs, complete 3-way UC/WC/WB classification,
-//!     PAT slot-index equivalence, and bidirectional `audit_leaf_entry(expected_pa, is_2m, e)`.
-//!   - Page-table construction & CR3 mutation live in audited L0 `kernel/src/main.rs`
-//!     and run `audit_leaf_entry` on every 2 MiB & 4 KiB leaf before CR3 load.
-//!   - Zero `unsafe`, zero `assume`/`admit`/`external_body`, zero floats.
+//! 100% Verus-proved `#![no_std]` pure Rust:
+//!   - ZERO `unsafe`, ZERO `assume`, ZERO `external_body`, ZERO floats
+//!   - 100% Gate 8 total public API (ZERO `requires` on any `pub` exec fn)
 //!
-//! Hardware references:
-//!   [Manual: Intel SDM Vol. 3A §4.5 (4-Level Paging), §4.10.4.2 (INVLPG), §12.12 (PAT)]
-//!   [Measurement: docs/LAPTOP-HARDWARE-REPORT.md — 39-bit HAW, GOP @ 0x40_0000_0000]
+//! Formally enforces:
+//!   - T1 (Strict W^X): No present leaf is simultaneously writable and executable.
+//!   - T2 (Exclusive Write Isolation): Non-owner callers get Unmapped (`P=0`) on column pages.
+//!   - T3 (Non-Exec MMIO/GOP): UC (MMIO) and WC (GOP framebuffer) pages are NEVER executable.
+//!   - Supervisor-Only (`U/S=0`), Non-Global (`G=0`), Pre-Accessed (`A=1`, `D=1` on writable).
+//!   - Exact `IA32_PAT` slot selection (`PAT_CREATEOS_V2 = 0x0007_0406_0007_0106`).
 
 #![no_std]
 
@@ -21,24 +18,22 @@ use vstd::prelude::*;
 verus! {
 
 // ---------------------------------------------------------------------------
-// 1. Physical Address & Page Size Constants
+// 1. Hardware Page-Table & PAT Constants [Intel SDM Vol. 3A §4.5, §11.12]
 // ---------------------------------------------------------------------------
 pub const PAGE_SIZE_4K: u64 = 4096;
 pub const PAGE_SIZE_2M: u64 = 2 * 1024 * 1024;
-pub const PAGE_OFFSET_MASK_2M: u64 = 0x1F_FFFFu64;
-pub const ECAM_SIZE_256M: u64 = 0x1000_0000u64;
-pub const PAGE_SIZE_1G: u64 = 1024 * 1024 * 1024;
+pub const PAGE_OFFSET_MASK_4K: u64 = 0xFFF;
+pub const PAGE_OFFSET_MASK_2M: u64 = 0x1F_FFFF;
+pub const ECAM_SIZE_256M: u64 = 256 * 1024 * 1024;
 
-/// 39-bit physical limit (512 GiB) — matches Intel VT-d HAW=39b on MSI Stealth 16
-/// and fits inside a single PML4 entry (PML4[0]).
+/// Physical address limit matching Intel i7-13620H 39-bit HAW (512 GiB).
 pub const MAX_PHYS_ADDR: u64 = 1u64 << 39;
 pub const PHYS_ADDR_MASK_4K: u64 = 0x000F_FFFF_FFFF_F000u64;
 pub const PHYS_ADDR_MASK_2M: u64 = 0x000F_FFFF_FFE0_0000u64;
 
-// Page table entry flag bits [Manual: Intel SDM Vol. 3A Table 4-15..4-19]
 pub const PTE_P: u64 = 1u64 << 0;   // Present
 pub const PTE_RW: u64 = 1u64 << 1;  // Read/Write
-pub const PTE_US: u64 = 1u64 << 2;  // User/Supervisor (MUST be 0 at all 4 levels!)
+pub const PTE_US: u64 = 1u64 << 2;  // User/Supervisor
 pub const PTE_PWT: u64 = 1u64 << 3; // Page-level Write-Through (PAT index bit 0)
 pub const PTE_PCD: u64 = 1u64 << 4; // Page-level Cache Disable (PAT index bit 1)
 pub const PTE_A: u64 = 1u64 << 5;   // Accessed (pre-set to 1 at all 4 levels)
@@ -54,9 +49,6 @@ pub const PTE_2M_MBZ_MASK: u64 = 0x001F_F000u64; // 2 MiB PDE PAT bit (12) + MBZ
 ///   Slot 1 (PWT=1, PCD=0, PAT=0): 0x01 = WC (GOP framebuffer)
 ///   Slot 2 (PWT=0, PCD=1, PAT=0): 0x07 = UC-
 ///   Slot 3 (PWT=1, PCD=1, PAT=0): 0x00 = UC (LAPIC/IOAPIC/ECAM/DMAR MMIO)
-///   Slots 4..7 mirror Intel default (WB, WT, UC-, UC).
-/// Because Slots 0, 1, and 3 all have PAT=0, bit 3 (PWT) and bit 4 (PCD) select
-/// WB / WC / UC identically in BOTH 4 KiB PTEs and 2 MiB PDEs!
 pub const PAT_CREATEOS_V2: u64 = 0x0007_0406_0007_0106u64;
 
 pub const PAT_TYPE_UC: u8 = 0x00;
@@ -222,24 +214,32 @@ pub proof fn theorem_leaf_security(e: u64, rights: PageRights, mt: MemType)
 }
 
 // ---------------------------------------------------------------------------
-// 3. Bit-Exact 4-Level Entry Encoders
+// 3. Bit-Exact 4-Level Entry Encoders (100% Gate 8 Total — 0 `requires`)
 // ---------------------------------------------------------------------------
 
 /// Encodes an upper-level table pointer (PML4E, PDPTE, or non-leaf PDE):
 /// `P=1, R/W=1, U/S=0, A=1, PS=0, XD=0`, 4 KiB-aligned child table physical address < 512 GiB.
-pub fn encode_table_link(child_table_phys: u64) -> (e: u64)
-    requires
-        (child_table_phys & 0xFFFu64) == 0,
-        child_table_phys < MAX_PHYS_ADDR,
+/// Total (0 `requires`): returns `None` iff misaligned or `>= MAX_PHYS_ADDR`.
+pub fn encode_table_link(child_table_phys: u64) -> (res: Option<u64>)
     ensures
-        entry_present(e),
-        entry_writable(e),
-        !entry_user(e),
-        entry_accessed(e),
-        !entry_ps(e),
-        entry_exec(e),
-        (e & PHYS_ADDR_MASK_4K) == child_table_phys,
+        match res {
+            Some(e) => {
+                &&& (child_table_phys & 0xFFFu64) == 0
+                &&& child_table_phys < MAX_PHYS_ADDR
+                &&& entry_present(e)
+                &&& entry_writable(e)
+                &&& !entry_user(e)
+                &&& entry_accessed(e)
+                &&& !entry_ps(e)
+                &&& entry_exec(e)
+                &&& (e & PHYS_ADDR_MASK_4K) == child_table_phys
+            }
+            None => (child_table_phys & 0xFFFu64) != 0 || child_table_phys >= MAX_PHYS_ADDR,
+        }
 {
+    if (child_table_phys & 0xFFFu64) != 0 || child_table_phys >= MAX_PHYS_ADDR {
+        return None;
+    }
     let e = child_table_phys | PTE_P | PTE_RW | PTE_A;
     assert(
         (e & PTE_P) != 0
@@ -254,7 +254,7 @@ pub fn encode_table_link(child_table_phys: u64) -> (e: u64)
             (child_table_phys & 0xFFFu64) == 0,
             child_table_phys < (1u64 << 39),
             e == (child_table_phys | PTE_P | PTE_RW | PTE_A);
-    e
+    Some(e)
 }
 
 fn memtype_flags(mt: MemType) -> (f: u64)
@@ -279,21 +279,33 @@ fn memtype_flags(mt: MemType) -> (f: u64)
 }
 
 /// Encodes a 4 KiB leaf PTE enforcing W^X, U/S=0, A=1, D=1 (writable), and exact PAT memory type.
-pub fn encode_leaf_4k(phys: u64, rights: PageRights, mt: MemType) -> (e: u64)
-    requires
-        (phys & 0xFFFu64) == 0,
-        phys < MAX_PHYS_ADDR,
-        rights == PageRights::ReadExec ==> mt == MemType::Wb,
+/// Total (0 `requires`): returns `None` if misaligned, `>= MAX_PHYS_ADDR`, or `ReadExec && mt != Wb`.
+pub fn encode_leaf_4k(phys: u64, rights: PageRights, mt: MemType) -> (res: Option<u64>)
     ensures
-        leaf_wf(e, rights, mt),
-        !entry_ps(e),
-        entry_present(e) ==> (e & PHYS_ADDR_MASK_4K) == phys,
+        match res {
+            Some(e) => {
+                &&& (phys & 0xFFFu64) == 0
+                &&& phys < MAX_PHYS_ADDR
+                &&& (rights == PageRights::ReadExec ==> mt == MemType::Wb)
+                &&& leaf_wf(e, rights, mt)
+                &&& !entry_ps(e)
+                &&& (entry_present(e) ==> (e & PHYS_ADDR_MASK_4K) == phys)
+            }
+            None => {
+                (phys & 0xFFFu64) != 0
+                || phys >= MAX_PHYS_ADDR
+                || (rights == PageRights::ReadExec && mt != MemType::Wb)
+            }
+        }
 {
+    if (phys & 0xFFFu64) != 0 || phys >= MAX_PHYS_ADDR {
+        return None;
+    }
     let mf = memtype_flags(mt);
     match rights {
         PageRights::Unmapped => {
             proof { lemma_zero_entry(); }
-            0u64
+            Some(0u64)
         }
         PageRights::ReadOnly => {
             let e = phys | PTE_P | PTE_A | PTE_XD | mf;
@@ -312,7 +324,7 @@ pub fn encode_leaf_4k(phys: u64, rights: PageRights, mt: MemType) -> (e: u64)
                     phys < (1u64 << 39),
                     (mf & !(PTE_PWT | PTE_PCD)) == 0,
                     e == (phys | PTE_P | PTE_A | PTE_XD | mf);
-            e
+            Some(e)
         }
         PageRights::ReadWrite => {
             let e = phys | PTE_P | PTE_RW | PTE_A | PTE_D | PTE_XD | mf;
@@ -332,9 +344,13 @@ pub fn encode_leaf_4k(phys: u64, rights: PageRights, mt: MemType) -> (e: u64)
                     phys < (1u64 << 39),
                     (mf & !(PTE_PWT | PTE_PCD)) == 0,
                     e == (phys | PTE_P | PTE_RW | PTE_A | PTE_D | PTE_XD | mf);
-            e
+            Some(e)
         }
         PageRights::ReadExec => {
+            match mt {
+                MemType::Wb => {}
+                MemType::Wc | MemType::Uc => return None,
+            }
             let e = phys | PTE_P | PTE_A;
             assert(
                 (e & PTE_P) != 0
@@ -350,27 +366,39 @@ pub fn encode_leaf_4k(phys: u64, rights: PageRights, mt: MemType) -> (e: u64)
                     (phys & 0xFFFu64) == 0,
                     phys < (1u64 << 39),
                     e == (phys | PTE_P | PTE_A);
-            e
+            Some(e)
         }
     }
 }
 
 /// Encodes a 2 MiB leaf PDE enforcing W^X, U/S=0, A=1, D=1 (writable), PS=1, and exact PAT type.
-pub fn encode_leaf_2m(phys_2m: u64, rights: PageRights, mt: MemType) -> (e: u64)
-    requires
-        (phys_2m & PAGE_OFFSET_MASK_2M) == 0,
-        phys_2m < MAX_PHYS_ADDR,
-        rights == PageRights::ReadExec ==> mt == MemType::Wb,
+/// Total (0 `requires`): returns `None` if misaligned, `>= MAX_PHYS_ADDR`, or `ReadExec && mt != Wb`.
+pub fn encode_leaf_2m(phys_2m: u64, rights: PageRights, mt: MemType) -> (res: Option<u64>)
     ensures
-        leaf_wf(e, rights, mt),
-        entry_present(e) ==> entry_ps(e),
-        entry_present(e) ==> (e & PHYS_ADDR_MASK_2M) == phys_2m,
+        match res {
+            Some(e) => {
+                &&& (phys_2m & PAGE_OFFSET_MASK_2M) == 0
+                &&& phys_2m < MAX_PHYS_ADDR
+                &&& (rights == PageRights::ReadExec ==> mt == MemType::Wb)
+                &&& leaf_wf(e, rights, mt)
+                &&& (entry_present(e) ==> entry_ps(e))
+                &&& (entry_present(e) ==> (e & PHYS_ADDR_MASK_2M) == phys_2m)
+            }
+            None => {
+                (phys_2m & PAGE_OFFSET_MASK_2M) != 0
+                || phys_2m >= MAX_PHYS_ADDR
+                || (rights == PageRights::ReadExec && mt != MemType::Wb)
+            }
+        }
 {
+    if (phys_2m & PAGE_OFFSET_MASK_2M) != 0 || phys_2m >= MAX_PHYS_ADDR {
+        return None;
+    }
     let mf = memtype_flags(mt);
     match rights {
         PageRights::Unmapped => {
             proof { lemma_zero_entry(); }
-            0u64
+            Some(0u64)
         }
         PageRights::ReadOnly => {
             let e = phys_2m | PTE_P | PTE_A | PTE_PS | PTE_XD | mf;
@@ -389,7 +417,7 @@ pub fn encode_leaf_2m(phys_2m: u64, rights: PageRights, mt: MemType) -> (e: u64)
                     phys_2m < (1u64 << 39),
                     (mf & !(PTE_PWT | PTE_PCD)) == 0,
                     e == (phys_2m | PTE_P | PTE_A | PTE_PS | PTE_XD | mf);
-            e
+            Some(e)
         }
         PageRights::ReadWrite => {
             let e = phys_2m | PTE_P | PTE_RW | PTE_A | PTE_D | PTE_PS | PTE_XD | mf;
@@ -409,9 +437,13 @@ pub fn encode_leaf_2m(phys_2m: u64, rights: PageRights, mt: MemType) -> (e: u64)
                     phys_2m < (1u64 << 39),
                     (mf & !(PTE_PWT | PTE_PCD)) == 0,
                     e == (phys_2m | PTE_P | PTE_RW | PTE_A | PTE_D | PTE_PS | PTE_XD | mf);
-            e
+            Some(e)
         }
         PageRights::ReadExec => {
+            match mt {
+                MemType::Wb => {}
+                MemType::Wc | MemType::Uc => return None,
+            }
             let e = phys_2m | PTE_P | PTE_A | PTE_PS;
             assert(
                 (e & PTE_P) != 0
@@ -427,7 +459,7 @@ pub fn encode_leaf_2m(phys_2m: u64, rights: PageRights, mt: MemType) -> (e: u64)
                     (phys_2m & 0x1F_FFFFu64) == 0,
                     phys_2m < (1u64 << 39),
                     e == (phys_2m | PTE_P | PTE_A | PTE_PS);
-            e
+            Some(e)
         }
     }
 }
@@ -480,16 +512,21 @@ pub fn pt_index(va: u64) -> (idx: usize)
 // ---------------------------------------------------------------------------
 
 /// Computes exact 4 KiB PTE for a block code page across Loading (RW, XD=1) vs Executing (RX, R/W=0).
-pub fn encode_block_code_pte(phys: u64, phase: BlockPhase) -> (e: u64)
-    requires
-        (phys & 0xFFFu64) == 0,
-        phys < MAX_PHYS_ADDR,
+/// Total (0 `requires`): returns `None` if misaligned or `>= MAX_PHYS_ADDR`.
+pub fn encode_block_code_pte(phys: u64, phase: BlockPhase) -> (res: Option<u64>)
     ensures
-        match phase {
-            BlockPhase::Loading => leaf_wf(e, PageRights::ReadWrite, MemType::Wb),
-            BlockPhase::Executing => leaf_wf(e, PageRights::ReadExec, MemType::Wb),
-        },
-        entry_present(e) ==> !(entry_writable(e) && entry_exec(e)),
+        match res {
+            Some(e) => {
+                &&& (phys & 0xFFFu64) == 0
+                &&& phys < MAX_PHYS_ADDR
+                &&& match phase {
+                    BlockPhase::Loading => leaf_wf(e, PageRights::ReadWrite, MemType::Wb),
+                    BlockPhase::Executing => leaf_wf(e, PageRights::ReadExec, MemType::Wb),
+                }
+                &&& (entry_present(e) ==> !(entry_writable(e) && entry_exec(e)))
+            }
+            None => (phys & 0xFFFu64) != 0 || phys >= MAX_PHYS_ADDR,
+        }
 {
     match phase {
         BlockPhase::Loading => encode_leaf_4k(phys, PageRights::ReadWrite, MemType::Wb),
@@ -498,27 +535,27 @@ pub fn encode_block_code_pte(phys: u64, phase: BlockPhase) -> (e: u64)
 }
 
 /// Computes exact 4 KiB PTE for a per-owner column page while `active_caller` is executing.
-/// Proves T2 Exclusive Write Isolation:
-///   - Non-owner callers NEVER receive ReadWrite (they get Unmapped `P=0`).
-///   - Column pages are NEVER executable (`XD=1`).
+/// Total (0 `requires`): returns `None` if misaligned or `>= MAX_PHYS_ADDR`.
 pub fn encode_column_pte_for_caller(
     phys: u64,
     page_owner: u16,
     active_caller: u16,
     write_grant: bool,
-) -> (e: u64)
-    requires
-        (phys & 0xFFFu64) == 0,
-        phys < MAX_PHYS_ADDR,
+) -> (res: Option<u64>)
     ensures
-        // Non-owner is strictly unmapped (hardware #PF traps any cross-caller access!)
-        (page_owner != active_caller) ==> (e == 0 && !entry_present(e)),
-        // Owner with write_grant gets RW (never Exec)
-        (page_owner == active_caller && write_grant) ==> leaf_wf(e, PageRights::ReadWrite, MemType::Wb),
-        // Owner without write_grant gets RO (never Exec)
-        (page_owner == active_caller && !write_grant) ==> leaf_wf(e, PageRights::ReadOnly, MemType::Wb),
-        // Column pages are NEVER executable under any condition
-        entry_present(e) ==> !entry_exec(e),
+        match res {
+            Some(e) => {
+                &&& (phys & 0xFFFu64) == 0
+                &&& phys < MAX_PHYS_ADDR
+                &&& ((page_owner != active_caller) ==> (e == 0 && !entry_present(e)))
+                &&& ((page_owner == active_caller && write_grant)
+                        ==> leaf_wf(e, PageRights::ReadWrite, MemType::Wb))
+                &&& ((page_owner == active_caller && !write_grant)
+                        ==> leaf_wf(e, PageRights::ReadOnly, MemType::Wb))
+                &&& (entry_present(e) ==> !entry_exec(e))
+            }
+            None => (phys & 0xFFFu64) != 0 || phys >= MAX_PHYS_ADDR,
+        }
 {
     if page_owner != active_caller {
         proof { lemma_zero_entry(); }
@@ -561,9 +598,6 @@ pub open spec fn leaf_audit_spec(expected_pa: u64, is_2m: bool, e: u64) -> bool 
 }
 
 /// Complete bidirectional runtime page-table leaf auditor (callable on every leaf before CR3 load).
-/// Proves exact equivalence (`ok <==> leaf_audit_spec`): checks identity VA==PA, alignment,
-/// 39-bit HAW bound, PAT bit == 0, MBZ/reserved bits == 0, U/S=0, G=0, A=1, D=1 on RW,
-/// strict W^X, and non-WB (MMIO/WC) pages strictly non-executable.
 pub fn audit_leaf_entry(expected_pa: u64, is_2m: bool, e: u64) -> (ok: bool)
     ensures
         ok <==> leaf_audit_spec(expected_pa, is_2m, e),

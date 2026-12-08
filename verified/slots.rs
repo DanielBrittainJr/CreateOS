@@ -11,7 +11,9 @@
 //!   rdx = count
 //!   writes col[i] = 42 + 7 * i for i in 0..count, returns sum in rax.
 //!
-//! 100% Verus-proved `#![no_std]` pure Rust (zero unsafe, zero assume/external_body, zero floats).
+//! 100% Verus-proved `#![no_std]` pure Rust:
+//!   - ZERO `unsafe`, ZERO `assume`, ZERO `external_body`, ZERO floats
+//!   - 100% Gate 8 total public API (ZERO `requires` on any `pub` exec fn)
 
 #![no_std]
 
@@ -59,25 +61,19 @@ pub open spec fn smoke_block_byte_spec(idx: int) -> u8 {
     else { 0xc3u8 }
 }
 
-/// Exact x86-64 machine code for the M2b smoke block (Win64 ABI: rcx=ptr, rdx=count -> rax=sum):
-///   00: 31 c0                    xor eax, eax
-///   02: 4d 31 c0                 xor r8, r8
-///   05: 49 c7 c1 2a 00 00 00     mov r9, 0x2a
-///   0c: 49 39 d0                 cmp r8, rdx
-///   0f: 73 10                    jae 0x21 (ret)
-///   11: 4e 89 0c c1              mov qword ptr [rcx + 8*r8], r9
-///   15: 4c 01 c8                 add rax, r9
-///   18: 49 83 c1 07              add r9, 0x7
-///   1c: 49 ff c0                 inc r8
-///   1f: eb eb                    jmp 0x0c
-///   21: c3                       ret
-pub fn smoke_block_byte(idx: usize) -> (b: u8)
-    requires
-        idx < SMOKE_BLOCK_SIZE,
+/// Exact x86-64 machine code for the M2b smoke block (Win64 ABI: rcx=ptr, rdx=count -> rax=sum).
+/// Total (0 `requires`): returns `None` iff `idx >= SMOKE_BLOCK_SIZE`.
+pub fn smoke_block_byte(idx: usize) -> (res: Option<u8>)
     ensures
-        b == smoke_block_byte_spec(idx as int),
+        match res {
+            Some(b) => idx < SMOKE_BLOCK_SIZE && b == smoke_block_byte_spec(idx as int),
+            None => idx >= SMOKE_BLOCK_SIZE,
+        }
 {
-    match idx {
+    if idx >= SMOKE_BLOCK_SIZE {
+        return None;
+    }
+    let b = match idx {
         0 => 0x31, 1 => 0xc0,
         2 => 0x4d, 3 => 0x31, 4 => 0xc0,
         5 => 0x49, 6 => 0xc7, 7 => 0xc1, 8 => 0x2a, 9 => 0x00, 10 => 0x00, 11 => 0x00,
@@ -89,7 +85,8 @@ pub fn smoke_block_byte(idx: usize) -> (b: u8)
         28 => 0x49, 29 => 0xff, 30 => 0xc0,
         31 => 0xeb, 32 => 0xeb,
         _ => 0xc3,
-    }
+    };
+    Some(b)
 }
 
 /// Checks whether a candidate block byte slice matches every byte of the admitted M2b smoke slot
@@ -115,8 +112,13 @@ pub fn admit_smoke_block(code: &[u8], count: u64) -> (ok: bool)
             forall|j: int| 0 <= j < i ==> code@[j] == smoke_block_byte_spec(j),
         decreases SMOKE_BLOCK_SIZE - i,
     {
-        if code[i] != smoke_block_byte(i) {
-            return false;
+        match smoke_block_byte(i) {
+            Some(expected) => {
+                if code[i] != expected {
+                    return false;
+                }
+            }
+            None => return false,
         }
         i = i.wrapping_add(1);
     }
@@ -125,24 +127,32 @@ pub fn admit_smoke_block(code: &[u8], count: u64) -> (ok: bool)
 
 /// Closed-form expected sum of `42 + 7*i` for `i in 0..count`:
 /// `sum = 42 * count + 7 * count * (count - 1) / 2`.
-pub fn expected_smoke_checksum(count: u64) -> (sum: u64)
-    requires
-        count <= MAX_SMOKE_COUNT,
+/// Total (0 `requires`): returns `None` iff `count > MAX_SMOKE_COUNT`.
+pub fn expected_smoke_checksum(count: u64) -> (res: Option<u64>)
     ensures
-        count == 0 ==> sum == 0,
-        count > 0 ==> (sum as int) == 42 * (count as int) + 7 * (((count as int) * ((count as int) - 1)) / 2),
-        count == 64 ==> sum == 16800,
-        count == 512 ==> sum == 937216,
+        match res {
+            Some(sum) => {
+                &&& count <= MAX_SMOKE_COUNT
+                &&& (count == 0 ==> sum == 0)
+                &&& (count > 0 ==> (sum as int) == 42 * (count as int) + 7 * (((count as int) * ((count as int) - 1)) / 2))
+                &&& (count == 64 ==> sum == 16800)
+                &&& (count == 512 ==> sum == 937216)
+            }
+            None => count > MAX_SMOKE_COUNT,
+        }
 {
+    if count > MAX_SMOKE_COUNT {
+        return None;
+    }
     if count == 0 {
-        return 0;
+        return Some(0);
     }
     assert((count as int) * ((count - 1u64) as int) <= 512 * 511) by (nonlinear_arith)
         requires 1 <= count <= 512;
     let linear = count.wrapping_mul(42u64);
     let prod = count.wrapping_mul(count.wrapping_sub(1u64));
     let tri = prod / 2u64;
-    linear.wrapping_add(tri.wrapping_mul(7u64))
+    Some(linear.wrapping_add(tri.wrapping_mul(7u64)))
 }
 
 } // verus!

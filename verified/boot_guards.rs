@@ -1,11 +1,10 @@
-//! CreateOS v2 — M2a Formally Verified Boot Guards, Descriptor Encoders,
-//! LAPIC LVT Encoders, and Option-A 60 Hz Beat Scheduler.
+//! CreateOS v2 — Formally Verified Boot CPU Guards, T8 Control-Reg Pin,
+//! GDT/TSS/IDT/LAPIC Encoders, Rate-Agnostic Rational Beat Clock,
+//! Ring-3 Exit Classifier, Torn-Column State Machine, and Quarantine Logic.
 //!
 //! 100% Verus-proved `#![no_std]` pure Rust:
-//!   - Zero `unsafe`
-//!   - Zero `assume` / `admit` / `external_body`
-//!   - Zero floating-point types
-//!   - Verified by `verus-core` and linked directly into the UEFI x86-64 kernel.
+//!   - ZERO `unsafe`, ZERO `assume`, ZERO `external_body`, ZERO floats
+//!   - 100% Gate 8 total public API (ZERO `requires` on any `pub` exec fn)
 
 #![no_std]
 
@@ -14,9 +13,10 @@ use vstd::prelude::*;
 verus! {
 
 // ---------------------------------------------------------------------------
-// 1. Hardware Control Register Bit Masks [Manual: Intel SDM Vol. 3A]
+// 1. Hardware Control Register Bits & Boot CPU Guards [Intel SDM Vol. 3A]
 // ---------------------------------------------------------------------------
 pub const CR0_PE: u64 = 1u64 << 0;
+pub const CR0_MP: u64 = 1u64 << 1;
 pub const CR0_EM: u64 = 1u64 << 2;
 pub const CR0_TS: u64 = 1u64 << 3;
 pub const CR0_NE: u64 = 1u64 << 5;
@@ -25,15 +25,26 @@ pub const CR0_NW: u64 = 1u64 << 29;
 pub const CR0_CD: u64 = 1u64 << 30;
 pub const CR0_PG: u64 = 1u64 << 31;
 
+pub const CR4_TSD: u64 = 1u64 << 2;
+pub const CR4_PAE: u64 = 1u64 << 5;
 pub const CR4_PGE: u64 = 1u64 << 7;
+pub const CR4_PCE: u64 = 1u64 << 8;
 pub const CR4_OSFXSR: u64 = 1u64 << 9;
 pub const CR4_OSXMMEXCPT: u64 = 1u64 << 10;
+pub const CR4_UMIP: u64 = 1u64 << 11;
 pub const CR4_LA57: u64 = 1u64 << 12;
+pub const CR4_VMXE: u64 = 1u64 << 13;
+pub const CR4_SMXE: u64 = 1u64 << 14;
+pub const CR4_FSGSBASE: u64 = 1u64 << 16;
 pub const CR4_PCIDE: u64 = 1u64 << 17;
+pub const CR4_OSXSAVE: u64 = 1u64 << 18;
+pub const CR4_SMEP: u64 = 1u64 << 20;
+pub const CR4_SMAP: u64 = 1u64 << 21;
 pub const CR4_CET: u64 = 1u64 << 23;
 pub const CR4_PKS: u64 = 1u64 << 24;
 pub const CR4_FRED: u64 = 1u64 << 32;
 
+pub const EFER_SCE: u64 = 1u64 << 0;
 pub const EFER_LME: u64 = 1u64 << 8;
 pub const EFER_LMA: u64 = 1u64 << 10;
 pub const EFER_NXE: u64 = 1u64 << 11;
@@ -42,15 +53,32 @@ pub const EFER_NXE: u64 = 1u64 << 11;
 /// [Manual: Intel SDM Vol. 1 Table 10-1; Decision #3: FTZ/DAZ ON from Day 1]
 pub const MXCSR_CREATEOS_V2: u32 = 0x9FC0u32;
 
+/// Sealed 7-entry GDT selectors (limit = 55 bytes = 7 * 8 - 1):
+///   slot 0 (0x00): Null
+///   slot 1 (0x08): Ring-0 64-bit Code
+///   slot 2 (0x10): Ring-0 64-bit Data
+///   slot 3..4 (0x18): 16-byte 64-bit Available TSS
+///   slot 5 (0x28 | RPL3 = 0x2B): Ring-3 64-bit Data
+///   slot 6 (0x30 | RPL3 = 0x33): Ring-3 64-bit Code
 pub const GDT_KERNEL_CS: u16 = 0x08;
 pub const GDT_KERNEL_DS: u16 = 0x10;
 pub const GDT_TSS_SEL: u16 = 0x18;
+pub const GDT_USER_DS: u16 = 0x2B;
+pub const GDT_USER_CS: u16 = 0x33;
+pub const GDT_SEALED_SLOTS: usize = 7;
+pub const GDT_SEALED_LIMIT: u16 = 55;
 pub const GDT_MAX_SLOTS: usize = 32;
 
 pub const VEC_BEAT_TIMER: u8 = 0x40;
 pub const VEC_SPURIOUS: u8 = 0xFF;
 
 pub const QUARANTINE_THRESHOLD: u8 = 3;
+
+/// Canonical Ring-3 Exit-by-Fault sentinel address (512 GiB = PML4[1], always unmapped).
+pub const RING3_EXIT_GUARD_VA: u64 = 0x0000_0080_0000_0000u64;
+/// Exact x86-64 #PF error code for Ring-3 instruction fetch of an unmapped guard page:
+/// P=0 (bit 0), W/R=0 (bit 1), U/S=1 (bit 2), RSVD=0 (bit 3), I/D=1 (bit 4) => 0x14.
+pub const PF_EXIT_EXACT_ERR: u64 = 0x14u64;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum BootGuardErr {
@@ -138,42 +166,253 @@ pub fn check_boot_cpu_guards(
     }
 }
 
-/// Computes target M2a `CR0`, `CR4`, `EFER` values after guards pass:
-/// - Sets `CR0.NE = 1` while preserving `PE`, `PG`, `WP`.
-/// - Sets `CR4.OSFXSR = 1, CR4.OSXMMEXCPT = 1`, clears `CR4.PGE = 0`, keeps `LA57/CET/PKS/FRED = 0`.
-/// - Sets `EFER.NXE = 1` while preserving `LME`, `LMA`.
-pub fn compute_m2a_control_regs(cr0: u64, cr4: u64, efer: u64) -> (out: (u64, u64, u64))
-    requires
-        (cr0 & CR0_PE) != 0,
-        (cr0 & CR0_PG) != 0,
-        (cr4 & CR4_LA57) == 0,
-        (cr4 & CR4_PCIDE) == 0,
-        (cr4 & CR4_CET) == 0,
-        (cr4 & CR4_PKS) == 0,
-        (cr4 & CR4_FRED) == 0,
-        (efer & EFER_LME) != 0,
-        (efer & EFER_LMA) != 0,
+/// Whole-register T8 control register pin (total, 0 `requires`).
+/// Computes exact sealed `(CR0, CR4, EFER)` values:
+/// - `CR0`: preserves `PE, PG`; sets `WP=1, MP=1, NE=1`, clears `NW=0, CD=0`.
+///   - When `!allow_avx2`: pins `EM=1, TS=1` (hardware traps any SSE/x87/AVX as `#UD`/`#NM`).
+///   - When `allow_avx2`: clears `EM=0, TS=0`.
+/// - `CR4`: pins `PAE=1, TSD=1` (blocks Ring-3 RDTSC/RDTSCP), clears `PGE=0` (KPTI),
+///   `PCE=0` (blocks Ring-3 RDPMC), `VMXE=0, SMXE=0, FSGSBASE=0, LA57=0, PCIDE=0, CET=0, PKS=0, FRED=0`;
+///   enables `SMEP`/`SMAP`/`UMIP` iff supported by CPUID;
+///   pins `OSFXSR/OSXMMEXCPT/OSXSAVE` to `0` when `!allow_avx2`, or `1` when `allow_avx2`.
+/// - `EFER`: preserves `LME, LMA`; sets `NXE=1`; clears `SCE=0` (disables SYSCALL/SYSRET).
+pub fn compute_t8_control_regs(
+    cr0: u64,
+    cr4: u64,
+    efer: u64,
+    has_smep: bool,
+    has_smap: bool,
+    has_umip: bool,
+    allow_avx2: bool,
+) -> (res: Result<(u64, u64, u64), BootGuardErr>)
     ensures
-        (out.0 & CR0_PE) != 0,
-        (out.0 & CR0_PG) != 0,
-        (out.0 & CR0_NE) != 0,
-        (out.0 & CR0_EM) == 0,
-        (out.0 & CR0_TS) == 0,
-        (out.0 & CR0_NW) == 0,
-        (out.0 & CR0_CD) == 0,
-        ((cr0 & CR0_WP) != 0) ==> ((out.0 & CR0_WP) != 0),
-        (out.1 & CR4_PGE) == 0,
-        (out.1 & CR4_OSFXSR) != 0,
-        (out.1 & CR4_OSXMMEXCPT) != 0,
-        (out.1 & CR4_LA57) == 0,
-        (out.1 & CR4_PCIDE) == 0,
-        (out.1 & CR4_CET) == 0,
-        (out.1 & CR4_PKS) == 0,
-        (out.1 & CR4_FRED) == 0,
-        (out.2 & EFER_LME) != 0,
-        (out.2 & EFER_LMA) != 0,
-        (out.2 & EFER_NXE) != 0,
+        match res {
+            Ok(out) => {
+                // CR0 invariants
+                &&& (out.0 & CR0_PE) != 0
+                &&& (out.0 & CR0_PG) != 0
+                &&& (out.0 & CR0_WP) != 0
+                &&& (out.0 & CR0_MP) != 0
+                &&& (out.0 & CR0_NE) != 0
+                &&& (out.0 & CR0_NW) == 0
+                &&& (out.0 & CR0_CD) == 0
+                &&& (!allow_avx2 ==> ((out.0 & CR0_EM) != 0 && (out.0 & CR0_TS) != 0))
+                &&& (allow_avx2 ==> ((out.0 & CR0_EM) == 0 && (out.0 & CR0_TS) == 0))
+                // CR4 invariants
+                &&& (out.1 & CR4_PAE) != 0
+                &&& (out.1 & CR4_TSD) != 0
+                &&& (out.1 & CR4_PGE) == 0
+                &&& (out.1 & CR4_PCE) == 0
+                &&& (out.1 & CR4_VMXE) == 0
+                &&& (out.1 & CR4_SMXE) == 0
+                &&& (out.1 & CR4_FSGSBASE) == 0
+                &&& (out.1 & CR4_LA57) == 0
+                &&& (out.1 & CR4_PCIDE) == 0
+                &&& (out.1 & CR4_CET) == 0
+                &&& (out.1 & CR4_PKS) == 0
+                &&& (out.1 & CR4_FRED) == 0
+                &&& (((out.1 & CR4_SMEP) != 0) == has_smep)
+                &&& (((out.1 & CR4_SMAP) != 0) == has_smap)
+                &&& (((out.1 & CR4_UMIP) != 0) == has_umip)
+                &&& (!allow_avx2 ==> (
+                    (out.1 & CR4_OSFXSR) == 0
+                    && (out.1 & CR4_OSXMMEXCPT) == 0
+                    && (out.1 & CR4_OSXSAVE) == 0
+                ))
+                &&& (allow_avx2 ==> (
+                    (out.1 & CR4_OSFXSR) != 0
+                    && (out.1 & CR4_OSXMMEXCPT) != 0
+                    && (out.1 & CR4_OSXSAVE) != 0
+                ))
+                // EFER invariants
+                &&& (out.2 & EFER_LME) != 0
+                &&& (out.2 & EFER_LMA) != 0
+                &&& (out.2 & EFER_NXE) != 0
+                &&& (out.2 & EFER_SCE) == 0
+            }
+            Err(_) => true,
+        }
 {
+    if (cr0 & CR0_PE) == 0 || (cr0 & CR0_PG) == 0 {
+        return Err(BootGuardErr::Cr0NotPagedOrProtected);
+    }
+    if (cr4 & CR4_LA57) != 0 {
+        return Err(BootGuardErr::Cr4UnsupportedLA57);
+    }
+    if (cr4 & CR4_PCIDE) != 0 {
+        return Err(BootGuardErr::Cr4UnsupportedPCIDE);
+    }
+    if (cr4 & CR4_CET) != 0 {
+        return Err(BootGuardErr::Cr4UnsupportedCET);
+    }
+    if (cr4 & CR4_PKS) != 0 {
+        return Err(BootGuardErr::Cr4UnsupportedPKS);
+    }
+    if (cr4 & CR4_FRED) != 0 {
+        return Err(BootGuardErr::Cr4UnsupportedFRED);
+    }
+    if (efer & EFER_LME) == 0 || (efer & EFER_LMA) == 0 {
+        return Err(BootGuardErr::EferNotLongMode);
+    }
+
+    let cr0_base = (cr0 & !(CR0_EM | CR0_TS | CR0_NW | CR0_CD)) | CR0_WP | CR0_MP | CR0_NE;
+    let new_cr0 = if allow_avx2 {
+        cr0_base
+    } else {
+        cr0_base | CR0_EM | CR0_TS
+    };
+
+    let cr4_clear = CR4_PGE
+        | CR4_PCE
+        | CR4_OSFXSR
+        | CR4_OSXMMEXCPT
+        | CR4_UMIP
+        | CR4_LA57
+        | CR4_VMXE
+        | CR4_SMXE
+        | CR4_FSGSBASE
+        | CR4_PCIDE
+        | CR4_OSXSAVE
+        | CR4_SMEP
+        | CR4_SMAP
+        | CR4_CET
+        | CR4_PKS
+        | CR4_FRED;
+    let smep_bit = if has_smep { CR4_SMEP } else { 0u64 };
+    let smap_bit = if has_smap { CR4_SMAP } else { 0u64 };
+    let umip_bit = if has_umip { CR4_UMIP } else { 0u64 };
+    let simd_bits = if allow_avx2 { CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE } else { 0u64 };
+    let new_cr4 = (cr4 & !cr4_clear) | CR4_PAE | CR4_TSD | smep_bit | smap_bit | umip_bit | simd_bits;
+
+    let new_efer = (efer & !EFER_SCE) | EFER_NXE;
+
+    assert(
+        (new_cr0 & CR0_PE) != 0
+        && (new_cr0 & CR0_PG) != 0
+        && (new_cr0 & CR0_WP) != 0
+        && (new_cr0 & CR0_MP) != 0
+        && (new_cr0 & CR0_NE) != 0
+        && (new_cr0 & CR0_NW) == 0
+        && (new_cr0 & CR0_CD) == 0
+        && (!allow_avx2 ==> ((new_cr0 & CR0_EM) != 0 && (new_cr0 & CR0_TS) != 0))
+        && (allow_avx2 ==> ((new_cr0 & CR0_EM) == 0 && (new_cr0 & CR0_TS) == 0))
+    ) by (bit_vector)
+        requires
+            (cr0 & CR0_PE) != 0,
+            (cr0 & CR0_PG) != 0,
+            cr0_base == (((cr0 & !(CR0_EM | CR0_TS | CR0_NW | CR0_CD)) | CR0_WP | CR0_MP | CR0_NE)),
+            allow_avx2 ==> (new_cr0 == cr0_base),
+            !allow_avx2 ==> (new_cr0 == (cr0_base | CR0_EM | CR0_TS));
+
+    assert(
+        (new_cr4 & CR4_PAE) != 0
+        && (new_cr4 & CR4_TSD) != 0
+        && (new_cr4 & CR4_PGE) == 0
+        && (new_cr4 & CR4_PCE) == 0
+        && (new_cr4 & CR4_VMXE) == 0
+        && (new_cr4 & CR4_SMXE) == 0
+        && (new_cr4 & CR4_FSGSBASE) == 0
+        && (new_cr4 & CR4_LA57) == 0
+        && (new_cr4 & CR4_PCIDE) == 0
+        && (new_cr4 & CR4_CET) == 0
+        && (new_cr4 & CR4_PKS) == 0
+        && (new_cr4 & CR4_FRED) == 0
+        && (((new_cr4 & CR4_SMEP) != 0) == has_smep)
+        && (((new_cr4 & CR4_SMAP) != 0) == has_smap)
+        && (((new_cr4 & CR4_UMIP) != 0) == has_umip)
+        && (!allow_avx2 ==> (
+            (new_cr4 & CR4_OSFXSR) == 0
+            && (new_cr4 & CR4_OSXMMEXCPT) == 0
+            && (new_cr4 & CR4_OSXSAVE) == 0
+        ))
+        && (allow_avx2 ==> (
+            (new_cr4 & CR4_OSFXSR) != 0
+            && (new_cr4 & CR4_OSXMMEXCPT) != 0
+            && (new_cr4 & CR4_OSXSAVE) != 0
+        ))
+    ) by (bit_vector)
+        requires
+            cr4_clear == (CR4_PGE | CR4_PCE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_UMIP
+                | CR4_LA57 | CR4_VMXE | CR4_SMXE | CR4_FSGSBASE | CR4_PCIDE
+                | CR4_OSXSAVE | CR4_SMEP | CR4_SMAP | CR4_CET | CR4_PKS | CR4_FRED),
+            has_smep ==> (smep_bit == CR4_SMEP),
+            !has_smep ==> (smep_bit == 0u64),
+            has_smap ==> (smap_bit == CR4_SMAP),
+            !has_smap ==> (smap_bit == 0u64),
+            has_umip ==> (umip_bit == CR4_UMIP),
+            !has_umip ==> (umip_bit == 0u64),
+            allow_avx2 ==> (simd_bits == (CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE)),
+            !allow_avx2 ==> (simd_bits == 0u64),
+            new_cr4 == (((cr4 & !cr4_clear) | CR4_PAE | CR4_TSD | smep_bit | smap_bit | umip_bit | simd_bits));
+
+    assert(
+        (new_efer & EFER_LME) != 0
+        && (new_efer & EFER_LMA) != 0
+        && (new_efer & EFER_NXE) != 0
+        && (new_efer & EFER_SCE) == 0
+    ) by (bit_vector)
+        requires
+            (efer & EFER_LME) != 0,
+            (efer & EFER_LMA) != 0,
+            new_efer == ((efer & !EFER_SCE) | EFER_NXE);
+
+    Ok((new_cr0, new_cr4, new_efer))
+}
+
+/// Legacy M2a control-reg helper, now 100% total (0 `requires`).
+pub fn compute_m2a_control_regs(
+    cr0: u64,
+    cr4: u64,
+    efer: u64,
+) -> (res: Result<(u64, u64, u64), BootGuardErr>)
+    ensures
+        match res {
+            Ok(out) => {
+                &&& (out.0 & CR0_PE) != 0
+                &&& (out.0 & CR0_PG) != 0
+                &&& (out.0 & CR0_NE) != 0
+                &&& (out.0 & CR0_EM) == 0
+                &&& (out.0 & CR0_TS) == 0
+                &&& (out.0 & CR0_NW) == 0
+                &&& (out.0 & CR0_CD) == 0
+                &&& (((cr0 & CR0_WP) != 0) ==> ((out.0 & CR0_WP) != 0))
+                &&& (out.1 & CR4_PGE) == 0
+                &&& (out.1 & CR4_OSFXSR) != 0
+                &&& (out.1 & CR4_OSXMMEXCPT) != 0
+                &&& (out.1 & CR4_LA57) == 0
+                &&& (out.1 & CR4_PCIDE) == 0
+                &&& (out.1 & CR4_CET) == 0
+                &&& (out.1 & CR4_PKS) == 0
+                &&& (out.1 & CR4_FRED) == 0
+                &&& (out.2 & EFER_LME) != 0
+                &&& (out.2 & EFER_LMA) != 0
+                &&& (out.2 & EFER_NXE) != 0
+            }
+            Err(_) => true,
+        }
+{
+    if (cr0 & CR0_PE) == 0 || (cr0 & CR0_PG) == 0 {
+        return Err(BootGuardErr::Cr0NotPagedOrProtected);
+    }
+    if (cr4 & CR4_LA57) != 0 {
+        return Err(BootGuardErr::Cr4UnsupportedLA57);
+    }
+    if (cr4 & CR4_PCIDE) != 0 {
+        return Err(BootGuardErr::Cr4UnsupportedPCIDE);
+    }
+    if (cr4 & CR4_CET) != 0 {
+        return Err(BootGuardErr::Cr4UnsupportedCET);
+    }
+    if (cr4 & CR4_PKS) != 0 {
+        return Err(BootGuardErr::Cr4UnsupportedPKS);
+    }
+    if (cr4 & CR4_FRED) != 0 {
+        return Err(BootGuardErr::Cr4UnsupportedFRED);
+    }
+    if (efer & EFER_LME) == 0 || (efer & EFER_LMA) == 0 {
+        return Err(BootGuardErr::EferNotLongMode);
+    }
+
     let clear_cr0 = !(CR0_EM | CR0_TS | CR0_NW | CR0_CD);
     let new_cr0 = (cr0 & clear_cr0) | CR0_NE;
     let new_cr4 = (cr4 & !CR4_PGE) | CR4_OSFXSR | CR4_OSXMMEXCPT;
@@ -221,7 +460,7 @@ pub fn compute_m2a_control_regs(cr0: u64, cr4: u64, efer: u64) -> (out: (u64, u6
             (efer & EFER_LMA) != 0,
             new_efer == (efer | EFER_NXE);
 
-    (new_cr0, new_cr4, new_efer)
+    Ok((new_cr0, new_cr4, new_efer))
 }
 
 // ---------------------------------------------------------------------------
@@ -234,19 +473,19 @@ pub fn encode_gdt_code64() -> (d: u64)
         ((d >> 47) & 1) == 1,     // Present
         ((d >> 45) & 3) == 0,     // DPL = 0
         ((d >> 44) & 1) == 1,     // Code/Data (S=1)
-        ((d >> 40) & 0xF) == 0xA, // Exec/Read
+        ((d >> 40) & 0xF) == 0xB, // Exec/Read + Accessed (RO-GDT safe)
         ((d >> 53) & 1) == 1,     // L = 1 (64-bit)
         ((d >> 54) & 1) == 0,     // D = 0 (mandatory when L=1)
 {
-    let d: u64 = 0x00AF_9A00_0000_FFFFu64;
+    let d: u64 = 0x00AF_9B00_0000_FFFFu64;
     assert(
         ((d >> 47) & 1) == 1
         && ((d >> 45) & 3) == 0
         && ((d >> 44) & 1) == 1
-        && ((d >> 40) & 0xF) == 0xA
+        && ((d >> 40) & 0xF) == 0xB
         && ((d >> 53) & 1) == 1
         && ((d >> 54) & 1) == 0
-    ) by (bit_vector) requires d == 0x00AF_9A00_0000_FFFFu64;
+    ) by (bit_vector) requires d == 0x00AF_9B00_0000_FFFFu64;
     d
 }
 
@@ -256,25 +495,67 @@ pub fn encode_gdt_data64() -> (d: u64)
         ((d >> 47) & 1) == 1,     // Present
         ((d >> 45) & 3) == 0,     // DPL = 0
         ((d >> 44) & 1) == 1,     // Code/Data (S=1)
-        ((d >> 40) & 0xF) == 0x2, // Read/Write
+        ((d >> 40) & 0xF) == 0x3, // Read/Write + Accessed (RO-GDT safe)
 {
-    let d: u64 = 0x00CF_9200_0000_FFFFu64;
+    let d: u64 = 0x00CF_9300_0000_FFFFu64;
     assert(
         ((d >> 47) & 1) == 1
         && ((d >> 45) & 3) == 0
         && ((d >> 44) & 1) == 1
-        && ((d >> 40) & 0xF) == 0x2
-    ) by (bit_vector) requires d == 0x00CF_9200_0000_FFFFu64;
+        && ((d >> 40) & 0xF) == 0x3
+    ) by (bit_vector) requires d == 0x00CF_9300_0000_FFFFu64;
+    d
+}
+
+/// 64-bit Ring-3 flat data segment descriptor (P=1, DPL=3, S=1, Read/Write, slot 5 -> 0x2B).
+pub fn encode_gdt_user_data64() -> (d: u64)
+    ensures
+        ((d >> 47) & 1) == 1,     // Present
+        ((d >> 45) & 3) == 3,     // DPL = 3
+        ((d >> 44) & 1) == 1,     // Code/Data (S=1)
+        ((d >> 40) & 0xF) == 0x3, // Read/Write + Accessed (RO-GDT safe)
+{
+    let d: u64 = 0x00CF_F300_0000_FFFFu64;
+    assert(
+        ((d >> 47) & 1) == 1
+        && ((d >> 45) & 3) == 3
+        && ((d >> 44) & 1) == 1
+        && ((d >> 40) & 0xF) == 0x3
+    ) by (bit_vector) requires d == 0x00CF_F300_0000_FFFFu64;
+    d
+}
+
+/// 64-bit Ring-3 flat code segment descriptor (P=1, DPL=3, S=1, Exec/Read, L=1, D=0, slot 6 -> 0x33).
+pub fn encode_gdt_user_code64() -> (d: u64)
+    ensures
+        ((d >> 47) & 1) == 1,     // Present
+        ((d >> 45) & 3) == 3,     // DPL = 3
+        ((d >> 44) & 1) == 1,     // Code/Data (S=1)
+        ((d >> 40) & 0xF) == 0xB, // Exec/Read + Accessed (RO-GDT safe)
+        ((d >> 53) & 1) == 1,     // L = 1 (64-bit)
+        ((d >> 54) & 1) == 0,     // D = 0
+{
+    let d: u64 = 0x00AF_FB00_0000_FFFFu64;
+    assert(
+        ((d >> 47) & 1) == 1
+        && ((d >> 45) & 3) == 3
+        && ((d >> 44) & 1) == 1
+        && ((d >> 40) & 0xF) == 0xB
+        && ((d >> 53) & 1) == 1
+        && ((d >> 54) & 1) == 0
+    ) by (bit_vector) requires d == 0x00AF_FB00_0000_FFFFu64;
     d
 }
 
 /// Computes temporary GDT alias slot for UEFI's initial `CS` selector so `lgdt`
 /// never faults before `retfq` reloads `GDT_KERNEL_CS` (`0x08`).
-/// Slots 0..=4 are reserved for: Null (0), Kernel CS (1), Kernel DS (2), TSS (3..4).
+/// Slots 0..=6 are reserved for the sealed GDT:
+/// Null(0), KCode(1), KData(2), TSS(3..4), UData(5), UCode(6).
+/// After `retfq`, kernel zeroes the alias slot and reloads `lgdt` with `GDT_SEALED_LIMIT` (55).
 pub fn gdt_uefi_cs_alias_slot(uefi_cs: u16) -> (slot: Option<usize>)
     ensures
         match slot {
-            Some(s) => s >= 5 && s < GDT_MAX_SLOTS && (s * 8) == (uefi_cs as usize),
+            Some(s) => s >= GDT_SEALED_SLOTS && s < GDT_MAX_SLOTS && (s * 8) == (uefi_cs as usize),
             None => true,
         }
 {
@@ -282,7 +563,7 @@ pub fn gdt_uefi_cs_alias_slot(uefi_cs: u16) -> (slot: Option<usize>)
         return None;
     }
     let idx = (uefi_cs >> 3) as usize;
-    if idx >= 5 && idx < GDT_MAX_SLOTS {
+    if idx >= GDT_SEALED_SLOTS && idx < GDT_MAX_SLOTS {
         assert((idx * 8) == (uefi_cs as usize)) by (bit_vector)
             requires (uefi_cs & 7) == 0, idx == (uefi_cs >> 3) as usize;
         Some(idx)
@@ -303,18 +584,26 @@ pub open spec fn decode_tss_limit(lo: u64) -> u64 {
 }
 
 /// Encodes a 16-byte 64-bit Available TSS system segment descriptor (Type=0x9, P=1, DPL=0, S=0).
-pub fn encode_tss_desc(base: u64, limit: u32) -> (desc: (u64, u64))
-    requires
-        limit <= 0xF_FFFFu32,
+/// Total (0 `requires`): returns `None` iff `limit > 0xF_FFFF`.
+pub fn encode_tss_desc(base: u64, limit: u32) -> (desc: Option<(u64, u64)>)
     ensures
-        decode_tss_base(desc.0, desc.1) == base,
-        decode_tss_limit(desc.0) == (limit as u64),
-        ((desc.0 >> 40) & 0xF) == 0x9, // Available 64-bit TSS
-        ((desc.0 >> 44) & 1) == 0,     // System descriptor (S=0)
-        ((desc.0 >> 45) & 3) == 0,     // DPL = 0
-        ((desc.0 >> 47) & 1) == 1,     // Present
-        (desc.1 >> 32) == 0,           // Upper 32 bits reserved = 0
+        match desc {
+            Some(d) => {
+                &&& limit <= 0xF_FFFFu32
+                &&& decode_tss_base(d.0, d.1) == base
+                &&& decode_tss_limit(d.0) == (limit as u64)
+                &&& ((d.0 >> 40) & 0xF) == 0x9 // Available 64-bit TSS
+                &&& ((d.0 >> 44) & 1) == 0     // System descriptor (S=0)
+                &&& ((d.0 >> 45) & 3) == 0     // DPL = 0
+                &&& ((d.0 >> 47) & 1) == 1     // Present
+                &&& (d.1 >> 32) == 0           // Upper 32 bits reserved = 0
+            }
+            None => limit > 0xF_FFFFu32,
+        }
 {
+    if limit > 0xF_FFFFu32 {
+        return None;
+    }
     let lim = limit as u64;
     let lo: u64 = (lim & 0xFFFFu64)
         | ((base & 0xFFFFu64) << 16)
@@ -343,7 +632,7 @@ pub fn encode_tss_desc(base: u64, limit: u32) -> (desc: (u64, u64))
                 | (((base >> 24) & 0xFFu64) << 56)),
             hi == (base >> 32);
 
-    (lo, hi)
+    Some((lo, hi))
 }
 
 pub open spec fn decode_idt_handler(lo: u64, hi: u64) -> u64 {
@@ -353,16 +642,24 @@ pub open spec fn decode_idt_handler(lo: u64, hi: u64) -> u64 {
 }
 
 /// Encodes a 16-byte 64-bit IDT interrupt gate (`Type=0xE`, P=1, DPL=0, clears IF on entry).
-pub fn encode_idt_interrupt_gate(handler: u64, selector: u16, ist: u8) -> (gate: (u64, u64))
-    requires
-        ist <= 7,
+/// Total (0 `requires`): returns `None` iff `ist > 7`.
+pub fn encode_idt_interrupt_gate(handler: u64, selector: u16, ist: u8) -> (gate: Option<(u64, u64)>)
     ensures
-        decode_idt_handler(gate.0, gate.1) == handler,
-        ((gate.0 >> 16) & 0xFFFFu64) == (selector as u64),
-        ((gate.0 >> 32) & 7u64) == (ist as u64),
-        ((gate.0 >> 40) & 0xFFu64) == 0x8Eu64, // P=1, DPL=0, S=0, Type=0xE
-        (gate.1 >> 32) == 0,
+        match gate {
+            Some(g) => {
+                &&& ist <= 7
+                &&& decode_idt_handler(g.0, g.1) == handler
+                &&& ((g.0 >> 16) & 0xFFFFu64) == (selector as u64)
+                &&& ((g.0 >> 32) & 7u64) == (ist as u64)
+                &&& ((g.0 >> 40) & 0xFFu64) == 0x8Eu64 // P=1, DPL=0, S=0, Type=0xE
+                &&& (g.1 >> 32) == 0
+            }
+            None => ist > 7,
+        }
 {
+    if ist > 7 {
+        return None;
+    }
     let lo: u64 = (handler & 0xFFFFu64)
         | ((selector as u64) << 16)
         | ((ist as u64) << 32)
@@ -387,7 +684,7 @@ pub fn encode_idt_interrupt_gate(handler: u64, selector: u16, ist: u8) -> (gate:
                 | (((handler >> 16) & 0xFFFFu64) << 48)),
             hi == (handler >> 32);
 
-    (lo, hi)
+    Some((lo, hi))
 }
 
 // ---------------------------------------------------------------------------
@@ -431,14 +728,22 @@ pub fn encode_lvt_masked(vector: u8) -> (v: u32)
 }
 
 /// Encodes LVT Timer in TSC-Deadline mode (bits 18:17 = 10b, unmasked, vector >= 32).
-pub fn encode_lvt_tsc_deadline(vector: u8) -> (v: u32)
-    requires
-        vector >= 32,
+/// Total (0 `requires`): returns `None` iff `vector < 32`.
+pub fn encode_lvt_tsc_deadline(vector: u8) -> (res: Option<u32>)
     ensures
-        ((v >> 17) & 3u32) == 2u32,
-        ((v >> 16) & 1u32) == 0u32,
-        (v & 0xFFu32) == (vector as u32),
+        match res {
+            Some(v) => {
+                &&& vector >= 32
+                &&& ((v >> 17) & 3u32) == 2u32
+                &&& ((v >> 16) & 1u32) == 0u32
+                &&& (v & 0xFFu32) == (vector as u32)
+            }
+            None => vector < 32,
+        }
 {
+    if vector < 32 {
+        return None;
+    }
     let v = (2u32 << 17) | (vector as u32);
     assert(
         ((v >> 17) & 3u32) == 2u32
@@ -446,18 +751,26 @@ pub fn encode_lvt_tsc_deadline(vector: u8) -> (v: u32)
         && (v & 0xFFu32) == (vector as u32)
     ) by (bit_vector)
         requires (vector as u32) <= 0xFFu32, v == ((2u32 << 17) | (vector as u32));
-    v
+    Some(v)
 }
 
 /// Encodes LVT Timer in One-Shot mode (bits 18:17 = 00b, unmasked, vector >= 32).
-pub fn encode_lvt_oneshot(vector: u8) -> (v: u32)
-    requires
-        vector >= 32,
+/// Total (0 `requires`): returns `None` iff `vector < 32`.
+pub fn encode_lvt_oneshot(vector: u8) -> (res: Option<u32>)
     ensures
-        ((v >> 17) & 3u32) == 0u32,
-        ((v >> 16) & 1u32) == 0u32,
-        (v & 0xFFu32) == (vector as u32),
+        match res {
+            Some(v) => {
+                &&& vector >= 32
+                &&& ((v >> 17) & 3u32) == 0u32
+                &&& ((v >> 16) & 1u32) == 0u32
+                &&& (v & 0xFFu32) == (vector as u32)
+            }
+            None => vector < 32,
+        }
 {
+    if vector < 32 {
+        return None;
+    }
     let v = vector as u32;
     assert(
         ((v >> 17) & 3u32) == 0u32
@@ -465,26 +778,290 @@ pub fn encode_lvt_oneshot(vector: u8) -> (v: u32)
         && (v & 0xFFu32) == (vector as u32)
     ) by (bit_vector)
         requires (vector as u32) <= 0xFFu32, v == (vector as u32);
-    v
+    Some(v)
 }
 
 /// Encodes LAPIC Spurious Interrupt Vector Register (APIC SW Enable bit 8 = 1).
-pub fn encode_lapic_svr(spurious_vec: u8) -> (v: u32)
-    requires
-        spurious_vec >= 32,
+/// Total (0 `requires`): returns `None` iff `spurious_vec < 32`.
+pub fn encode_lapic_svr(spurious_vec: u8) -> (res: Option<u32>)
     ensures
-        ((v >> 8) & 1u32) == 1u32,
-        (v & 0xFFu32) == (spurious_vec as u32),
+        match res {
+            Some(v) => {
+                &&& spurious_vec >= 32
+                &&& ((v >> 8) & 1u32) == 1u32
+                &&& (v & 0xFFu32) == (spurious_vec as u32)
+            }
+            None => spurious_vec < 32,
+        }
 {
+    if spurious_vec < 32 {
+        return None;
+    }
     let v = (1u32 << 8) | (spurious_vec as u32);
     assert(((v >> 8) & 1u32) == 1u32 && (v & 0xFFu32) == (spurious_vec as u32)) by (bit_vector)
         requires (spurious_vec as u32) <= 0xFFu32, v == ((1u32 << 8) | (spurious_vec as u32));
-    v
+    Some(v)
 }
 
 // ---------------------------------------------------------------------------
-// 4. Drift-Free 60 Hz Beat Clock & Option-A Overrun/SMI/Quarantine Machine
+// 4. Rate-Agnostic Rational Beat Clock (Zero Drift, Zero Floats, Zero u128 div)
 // ---------------------------------------------------------------------------
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum RateErr {
+    ZeroParam,
+    ProductOverflow,
+    SubTickPeriod,
+}
+
+/// Exact rational beat rate `num / den` Hz on a crystal TSC of `tsc_hz` Hz.
+/// Examples: `60/1` Hz, `144/1` Hz (MSI Stealth 16 panel), `60000/1001` Hz (NTSC),
+/// `48000/64` Hz (750 Hz audio), `1000/1` Hz (1 kHz control).
+/// Stores exact Euclidean division `(q, r)` of `(tsc_hz * den) / num`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Rate {
+    num: u64,
+    den: u64,
+    tsc_hz: u64,
+    q: u64,
+    r: u64,
+}
+
+impl Rate {
+    #[verifier::type_invariant]
+    closed spec fn inv(&self) -> bool {
+        &&& self.num > 0
+        &&& self.den > 0
+        &&& self.tsc_hz > 0
+        &&& self.q >= 1
+        &&& self.r < self.num
+        &&& (self.tsc_hz as int) * (self.den as int)
+            == (self.q as int) * (self.num as int) + (self.r as int)
+    }
+
+    pub closed spec fn num_spec(&self) -> int { self.num as int }
+    pub closed spec fn den_spec(&self) -> int { self.den as int }
+    pub closed spec fn tsc_hz_spec(&self) -> int { self.tsc_hz as int }
+    pub closed spec fn q_spec(&self) -> int { self.q as int }
+    pub closed spec fn r_spec(&self) -> int { self.r as int }
+
+    /// Constructs a validated rational rate `num / den` Hz.
+    pub fn new(num: u64, den: u64, tsc_hz: u64) -> (res: Result<Rate, RateErr>)
+        ensures
+            match res {
+                Ok(rate) => {
+                    &&& rate.num_spec() == num as int
+                    &&& rate.den_spec() == den as int
+                    &&& rate.tsc_hz_spec() == tsc_hz as int
+                    &&& rate.q_spec() >= 1
+                    &&& 0 <= rate.r_spec() < rate.num_spec()
+                    &&& (tsc_hz as int) * (den as int)
+                        == rate.q_spec() * (num as int) + rate.r_spec()
+                }
+                Err(_) => true,
+            }
+    {
+        if num == 0 || den == 0 || tsc_hz == 0 {
+            return Err(RateErr::ZeroParam);
+        }
+        let prod = match tsc_hz.checked_mul(den) {
+            Some(p) => p,
+            None => return Err(RateErr::ProductOverflow),
+        };
+        let q = prod / num;
+        let r = prod % num;
+        if q == 0 {
+            return Err(RateErr::SubTickPeriod);
+        }
+        assert(
+            (tsc_hz as int) * (den as int) == (q as int) * (num as int) + (r as int)
+            && (r as int) < (num as int)
+        ) by (nonlinear_arith)
+            requires
+                num > 0,
+                prod == (tsc_hz as int) * (den as int),
+                q == prod / num,
+                r == prod % num;
+        Ok(Rate { num, den, tsc_hz, q, r })
+    }
+
+    pub fn num(&self) -> (v: u64)
+        ensures v as int == self.num_spec(), v > 0
+    {
+        proof { use_type_invariant(self); }
+        self.num
+    }
+
+    pub fn den(&self) -> (v: u64)
+        ensures v as int == self.den_spec(), v > 0
+    {
+        proof { use_type_invariant(self); }
+        self.den
+    }
+
+    pub fn tsc_hz(&self) -> (v: u64)
+        ensures v as int == self.tsc_hz_spec(), v > 0
+    {
+        proof { use_type_invariant(self); }
+        self.tsc_hz
+    }
+
+    pub fn base_ticks(&self) -> (v: u64)
+        ensures v as int == self.q_spec(), v >= 1
+    {
+        proof { use_type_invariant(self); }
+        self.q
+    }
+
+    pub fn remainder(&self) -> (v: u64)
+        ensures v as int == self.r_spec(), v < self.num_spec()
+    {
+        proof { use_type_invariant(self); }
+        self.r
+    }
+}
+
+/// Running-remainder drift-free beat clock over any rational `Rate`.
+/// Proves exact floor equality at every beat `n`:
+///   `(deadline - t0) * num + rem == n * tsc_hz * den` with `0 <= rem < num`,
+///   so `deadline == t0 + floor(n * tsc_hz * den / num)` (< 1 TSC tick error forever,
+///   zero division in the hot path!).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct BeatClock {
+    rate: Rate,
+    t0: u64,
+    beat_idx: u64,
+    deadline: u64,
+    rem: u64,
+}
+
+impl BeatClock {
+    #[verifier::type_invariant]
+    closed spec fn inv(&self) -> bool {
+        &&& self.deadline >= self.t0
+        &&& (self.rem as int) < self.rate.num_spec()
+        &&& ((self.deadline as int) - (self.t0 as int)) * self.rate.num_spec() + (self.rem as int)
+            == (self.beat_idx as int) * self.rate.tsc_hz_spec() * self.rate.den_spec()
+    }
+
+    pub closed spec fn t0_spec(&self) -> int { self.t0 as int }
+    pub closed spec fn beat_idx_spec(&self) -> int { self.beat_idx as int }
+    pub closed spec fn deadline_spec(&self) -> int { self.deadline as int }
+    pub closed spec fn rem_spec(&self) -> int { self.rem as int }
+    pub closed spec fn rate_spec(&self) -> Rate { self.rate }
+
+    pub fn new(rate: Rate, t0: u64) -> (c: Self)
+        ensures
+            c.t0_spec() == t0 as int,
+            c.beat_idx_spec() == 0,
+            c.deadline_spec() == t0 as int,
+            c.rem_spec() == 0,
+            c.rate_spec() == rate,
+    {
+        proof {
+            use_type_invariant(&rate);
+            assert(0int * rate.tsc_hz_spec() * rate.den_spec() == 0) by (nonlinear_arith);
+            assert(((t0 as int) - (t0 as int)) * rate.num_spec() + 0int == 0) by (nonlinear_arith);
+        }
+        BeatClock {
+            rate,
+            t0,
+            beat_idx: 0,
+            deadline: t0,
+            rem: 0,
+        }
+    }
+
+    pub fn current_deadline(&self) -> (d: u64)
+        ensures d as int == self.deadline_spec()
+    {
+        self.deadline
+    }
+
+    pub fn beat_index(&self) -> (n: u64)
+        ensures n as int == self.beat_idx_spec()
+    {
+        self.beat_idx
+    }
+
+    /// Advances by 1 beat with exact running remainder (zero division, zero drift).
+    /// Returns `Some(new_deadline)` with proved exact rational relation:
+    /// `(new_deadline - t0) * num + rem == (old_beat + 1) * tsc_hz * den` and `0 <= rem < num`.
+    pub fn step(&mut self) -> (res: Option<u64>)
+        ensures
+            match res {
+                Some(dl) => {
+                    &&& dl as int == final(self).deadline_spec()
+                    &&& final(self).beat_idx_spec() == old(self).beat_idx_spec() + 1
+                    &&& final(self).t0_spec() == old(self).t0_spec()
+                    &&& final(self).rate_spec() == old(self).rate_spec()
+                    &&& (dl as int) >= (old(self).deadline_spec() + old(self).rate_spec().q_spec())
+                    &&& (dl as int) <= (old(self).deadline_spec() + old(self).rate_spec().q_spec() + 1)
+                    &&& ((dl as int) - final(self).t0_spec()) * final(self).rate_spec().num_spec()
+                        + final(self).rem_spec()
+                        == final(self).beat_idx_spec()
+                           * final(self).rate_spec().tsc_hz_spec()
+                           * final(self).rate_spec().den_spec()
+                    &&& 0 <= final(self).rem_spec() < final(self).rate_spec().num_spec()
+                }
+                None => *final(self) == *old(self),
+            }
+    {
+        proof {
+            use_type_invariant(&*self);
+            use_type_invariant(&self.rate);
+        }
+        let num = self.rate.num;
+        let r = self.rate.r;
+        let gap = num.wrapping_sub(r);
+        let (carry, new_rem): (u64, u64) = if self.rem >= gap {
+            (1u64, self.rem.wrapping_sub(gap))
+        } else {
+            (0u64, self.rem.wrapping_add(r))
+        };
+        let delta = match self.rate.q.checked_add(carry) {
+            Some(d) => d,
+            None => return None,
+        };
+        let new_dl = match self.deadline.checked_add(delta) {
+            Some(d) => d,
+            None => return None,
+        };
+        let new_idx = match self.beat_idx.checked_add(1u64) {
+            Some(i) => i,
+            None => return None,
+        };
+
+        assert(
+            ((new_dl as int) - (self.t0 as int)) * (num as int) + (new_rem as int)
+            == (new_idx as int) * (self.rate.tsc_hz as int) * (self.rate.den as int)
+            && (new_rem as int) < (num as int)
+        ) by (nonlinear_arith)
+            requires
+                num > 0,
+                r < num,
+                self.rem < num,
+                (self.rate.tsc_hz as int) * (self.rate.den as int)
+                    == (self.rate.q as int) * (num as int) + (r as int),
+                ((self.deadline as int) - (self.t0 as int)) * (num as int) + (self.rem as int)
+                    == (self.beat_idx as int) * (self.rate.tsc_hz as int) * (self.rate.den as int),
+                gap == num - r,
+                (self.rem >= gap) ==> (carry == 1u64 && new_rem == self.rem - gap),
+                (self.rem < gap) ==> (carry == 0u64 && new_rem == self.rem + r),
+                (delta as int) == (self.rate.q as int) + (carry as int),
+                (new_dl as int) == (self.deadline as int) + (delta as int),
+                (new_idx as int) == (self.beat_idx as int) + 1;
+
+        *self = BeatClock {
+            rate: self.rate,
+            t0: self.t0,
+            beat_idx: new_idx,
+            deadline: new_dl,
+            rem: new_rem,
+        };
+        Some(new_dl)
+    }
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct MonotonicClock {
     pub last_tsc: u64,
@@ -512,15 +1089,19 @@ impl MonotonicClock {
     }
 }
 
-/// Exact integer ticks per 60 Hz beat (`tsc_hz / 60`).
-pub fn beat_ticks_60hz(tsc_hz: u64) -> (ticks: u64)
-    requires
-        tsc_hz >= 60,
+/// Exact integer ticks per 60 Hz beat (`tsc_hz / 60`). Total (0 `requires`).
+pub fn beat_ticks_60hz(tsc_hz: u64) -> (res: Option<u64>)
     ensures
-        ticks == tsc_hz / 60,
-        ticks >= 1,
+        match res {
+            Some(ticks) => tsc_hz >= 60 && ticks == tsc_hz / 60 && ticks >= 1,
+            None => tsc_hz < 60,
+        }
 {
-    tsc_hz / 60
+    if tsc_hz < 60 {
+        None
+    } else {
+        Some(tsc_hz / 60)
+    }
 }
 
 /// Drift-free beat deadline: `t0 + beat_index * beat_ticks` (checked for overflow).
@@ -537,6 +1118,204 @@ pub fn beat_target_tsc(t0: u64, beat_index: u64, beat_ticks: u64) -> (res: Optio
     }
 }
 
+// ---------------------------------------------------------------------------
+// 5. Total Ring-3 Exit-by-Fault Classifier & Torn-Column State Machine
+// ---------------------------------------------------------------------------
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ExitClass {
+    /// Exact Ring-3 `ret` -> `0x80_0000_0000` (`#PF`, `err == 0x14`, `rip == cr2 == guard`, on-time).
+    CleanExit,
+    /// Exact Ring-3 Exit-by-Fault, but finished past deadline with SMI observed.
+    CleanExitOverrunSmi,
+    /// Exact Ring-3 Exit-by-Fault, finished past deadline with zero SMI (block blame).
+    CleanExitOverrunBlock,
+    /// Ring-3 preempted by LAPIC Beat Timer (`VEC_BEAT_TIMER`) with SMI observed.
+    PreemptOverrunSmi,
+    /// Ring-3 preempted by LAPIC Beat Timer (`VEC_BEAT_TIMER`) with zero SMI (block blame).
+    PreemptOverrunBlock,
+    /// Any Ring-3 exception/fault other than clean exit or timer preemption -> instant quarantine.
+    Ring3FaultQuarantine(u8),
+    /// Any Ring-0 (kernel) exception -> fatal fail-closed halt.
+    KernelBugHalt(u8),
+}
+
+pub open spec fn is_clean_exit_sig(vec: u8, err: u64, cs: u16, rip: u64, cr2: u64) -> bool {
+    vec == 14u8
+    && (cs & 3u16) == 3u16
+    && rip == RING3_EXIT_GUARD_VA
+    && cr2 == RING3_EXIT_GUARD_VA
+    && err == PF_EXIT_EXACT_ERR
+}
+
+/// Total Ring-3 exit classifier (0 `requires`).
+/// Proves that `CleanExit` is ONLY returned on exact Exit-by-Fault instruction fetch
+/// at `0x80_0000_0000` from CPL=3 with `err == 0x14` (`I/D=1, U/S=1, P=0, W/R=0, RSVD=0`)
+/// and `now_tsc <= deadline_tsc`. Data reads/writes to `0x80_0000_0000` (`err != 0x14`)
+/// are strictly classified as `Ring3FaultQuarantine(14)`.
+pub fn classify_exit(
+    vec: u8,
+    err: u64,
+    cs: u16,
+    rip: u64,
+    cr2: u64,
+    smi_delta: u64,
+    now_tsc: u64,
+    deadline_tsc: u64,
+) -> (cls: ExitClass)
+    ensures
+        (cls == ExitClass::CleanExit) <==> (
+            is_clean_exit_sig(vec, err, cs, rip, cr2) && now_tsc <= deadline_tsc
+        ),
+        (cls == ExitClass::CleanExitOverrunSmi) <==> (
+            is_clean_exit_sig(vec, err, cs, rip, cr2) && now_tsc > deadline_tsc && smi_delta > 0
+        ),
+        (cls == ExitClass::CleanExitOverrunBlock) <==> (
+            is_clean_exit_sig(vec, err, cs, rip, cr2) && now_tsc > deadline_tsc && smi_delta == 0
+        ),
+        ((cs & 3u16) != 3u16) <==> (cls == ExitClass::KernelBugHalt(vec)),
+        // Data access to exit guard (I/D == 0 -> err != 0x14) is NEVER a clean exit
+        ((cs & 3u16) == 3u16 && vec == 14u8 && err != PF_EXIT_EXACT_ERR)
+            ==> (cls == ExitClass::Ring3FaultQuarantine(14u8)),
+{
+    if (cs & 3u16) != 3u16 {
+        return ExitClass::KernelBugHalt(vec);
+    }
+    if vec == 14u8
+        && rip == RING3_EXIT_GUARD_VA
+        && cr2 == RING3_EXIT_GUARD_VA
+        && err == PF_EXIT_EXACT_ERR
+    {
+        if now_tsc <= deadline_tsc {
+            ExitClass::CleanExit
+        } else if smi_delta > 0 {
+            ExitClass::CleanExitOverrunSmi
+        } else {
+            ExitClass::CleanExitOverrunBlock
+        }
+    } else if vec == VEC_BEAT_TIMER {
+        if smi_delta > 0 {
+            ExitClass::PreemptOverrunSmi
+        } else {
+            ExitClass::PreemptOverrunBlock
+        }
+    } else {
+        ExitClass::Ring3FaultQuarantine(vec)
+    }
+}
+
+/// Torn-column protection state machine for a domain's owned output column.
+/// Total (0 `requires` on every `pub` method via `#[verifier::type_invariant]`).
+/// Proves downstream readers NEVER see torn partial writes after a fault or preemption.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct DomainColState {
+    valid_beat: u64,
+    has_valid: bool,
+    torn: bool,
+}
+
+impl DomainColState {
+    #[verifier::type_invariant]
+    closed spec fn inv(&self) -> bool {
+        // When torn is true, has_valid MUST be false (fail-closed!)
+        self.torn ==> !self.has_valid
+    }
+
+    pub closed spec fn is_torn_spec(&self) -> bool { self.torn }
+    pub closed spec fn has_valid_spec(&self) -> bool { self.has_valid }
+    pub closed spec fn valid_beat_spec(&self) -> u64 { self.valid_beat }
+
+    pub fn new() -> (s: Self)
+        ensures
+            !s.is_torn_spec(),
+            !s.has_valid_spec(),
+    {
+        DomainColState {
+            valid_beat: 0,
+            has_valid: false,
+            torn: false,
+        }
+    }
+
+    /// Called immediately before entering Ring 3: marks column torn (unreadable).
+    pub fn begin_beat(&mut self)
+        ensures
+            final(self).is_torn_spec(),
+            !final(self).has_valid_spec(),
+    {
+        self.has_valid = false;
+        self.torn = true;
+    }
+
+    /// Called ONLY on `ExitClass::CleanExit`: publishes `beat` as valid & untorn.
+    pub fn commit_clean(&mut self, beat: u64)
+        ensures
+            !final(self).is_torn_spec(),
+            final(self).has_valid_spec(),
+            final(self).valid_beat_spec() == beat,
+    {
+        *self = DomainColState {
+            valid_beat: beat,
+            has_valid: true,
+            torn: false,
+        };
+    }
+
+    /// Called on preemption/overrun/fault: keeps column torn & unreadable until zeroed.
+    pub fn mark_torn(&mut self)
+        ensures
+            final(self).is_torn_spec(),
+            !final(self).has_valid_spec(),
+    {
+        self.has_valid = false;
+        self.torn = true;
+    }
+
+    /// Called after kernel zeroes the column page on overrun/quarantine reset.
+    pub fn reset_after_zero(&mut self)
+        ensures
+            !final(self).is_torn_spec(),
+            !final(self).has_valid_spec(),
+    {
+        *self = DomainColState {
+            valid_beat: 0,
+            has_valid: false,
+            torn: false,
+        };
+    }
+
+    pub fn is_torn(&self) -> (t: bool)
+        ensures t == self.is_torn_spec()
+    {
+        self.torn
+    }
+
+    pub fn can_read_same_beat(&self, beat: u64) -> (ok: bool)
+        ensures
+            ok <==> (!self.is_torn_spec() && self.has_valid_spec() && self.valid_beat_spec() == beat),
+            self.is_torn_spec() ==> !ok,
+    {
+        proof { use_type_invariant(self); }
+        !self.torn && self.has_valid && self.valid_beat == beat
+    }
+
+    pub fn can_read_prev_beat(&self, beat: u64) -> (ok: bool)
+        ensures
+            ok <==> (
+                !self.is_torn_spec()
+                && self.has_valid_spec()
+                && beat > 0
+                && self.valid_beat_spec() == (beat - 1) as u64
+            ),
+            self.is_torn_spec() ==> !ok,
+    {
+        proof { use_type_invariant(self); }
+        !self.torn && self.has_valid && beat > 0 && self.valid_beat == beat.wrapping_sub(1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Option-A Overrun / SMI Blame Filter / n=3 Quarantine Machine (100% Total)
+// ---------------------------------------------------------------------------
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum BeatOutcome {
     OnTime,
@@ -547,23 +1326,26 @@ pub enum BeatOutcome {
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct BlockHealth {
-    pub consecutive_non_smi_overruns: u8,
-    pub quarantined: bool,
-    pub total_non_smi_overruns: u64,
-    pub total_smi_overruns: u64,
+    consecutive_non_smi_overruns: u8,
+    quarantined: bool,
+    total_non_smi_overruns: u64,
+    total_smi_overruns: u64,
 }
 
 impl BlockHealth {
-    pub open spec fn wf(&self) -> bool {
+    #[verifier::type_invariant]
+    closed spec fn inv(&self) -> bool {
         self.quarantined == (self.consecutive_non_smi_overruns >= QUARANTINE_THRESHOLD)
         && self.consecutive_non_smi_overruns <= QUARANTINE_THRESHOLD
     }
 
+    pub closed spec fn quarantined_spec(&self) -> bool { self.quarantined }
+    pub closed spec fn streak_spec(&self) -> u8 { self.consecutive_non_smi_overruns }
+
     pub fn new() -> (h: Self)
         ensures
-            h.wf(),
-            !h.quarantined,
-            h.consecutive_non_smi_overruns == 0,
+            !h.quarantined_spec(),
+            h.streak_spec() == 0,
     {
         BlockHealth {
             consecutive_non_smi_overruns: 0,
@@ -574,47 +1356,78 @@ impl BlockHealth {
     }
 
     pub fn is_admissible(&self) -> (ok: bool)
-        requires
-            self.wf(),
         ensures
-            ok == !self.quarantined,
+            ok == !self.quarantined_spec(),
     {
+        proof { use_type_invariant(self); }
         !self.quarantined
     }
 
+    pub fn is_quarantined(&self) -> (q: bool)
+        ensures q == self.quarantined_spec()
+    {
+        self.quarantined
+    }
+
+    pub fn consecutive_non_smi_overruns(&self) -> (n: u8)
+        ensures n == self.streak_spec(), n <= QUARANTINE_THRESHOLD
+    {
+        proof { use_type_invariant(self); }
+        self.consecutive_non_smi_overruns
+    }
+
+    pub fn total_non_smi_overruns(&self) -> u64 { self.total_non_smi_overruns }
+    pub fn total_smi_overruns(&self) -> u64 { self.total_smi_overruns }
+
+    /// Immediately quarantines a block (e.g., on any Ring-3 fault).
+    pub fn quarantine_now(&mut self)
+        ensures
+            final(self).quarantined_spec(),
+            final(self).streak_spec() == QUARANTINE_THRESHOLD,
+    {
+        *self = BlockHealth {
+            consecutive_non_smi_overruns: QUARANTINE_THRESHOLD,
+            quarantined: true,
+            total_non_smi_overruns: self.total_non_smi_overruns,
+            total_smi_overruns: self.total_smi_overruns,
+        };
+    }
+
     /// Option-A overrun + `MSR_SMI_COUNT` blame filter + `n=3` Quarantine transition.
+    /// Total (0 `requires`): once quarantined, stays permanently quarantined.
     pub fn record_outcome(
         &mut self,
         elapsed_tsc: u64,
         budget_tsc: u64,
         smi_delta: u64,
     ) -> (out: BeatOutcome)
-        requires
-            old(self).wf(),
-            !old(self).quarantined,
         ensures
-            final(self).wf(),
-            // On-time execution resets consecutive non-SMI overrun streak and never quarantines
-            (elapsed_tsc <= budget_tsc) ==> (
+            old(self).quarantined_spec() ==> (
+                out == BeatOutcome::BlockQuarantined
+                && final(self).quarantined_spec()
+            ),
+            (!old(self).quarantined_spec() && elapsed_tsc <= budget_tsc) ==> (
                 out == BeatOutcome::OnTime
-                && !final(self).quarantined
-                && final(self).consecutive_non_smi_overruns == 0
+                && !final(self).quarantined_spec()
+                && final(self).streak_spec() == 0
             ),
-            // SMI-attributed overrun sheds the beat but NEVER penalizes or quarantines the block
-            (elapsed_tsc > budget_tsc && smi_delta > 0) ==> (
+            (!old(self).quarantined_spec() && elapsed_tsc > budget_tsc && smi_delta > 0) ==> (
                 out == BeatOutcome::MachineSmiShed
-                && !final(self).quarantined
-                && final(self).consecutive_non_smi_overruns == old(self).consecutive_non_smi_overruns
+                && !final(self).quarantined_spec()
+                && final(self).streak_spec() == old(self).streak_spec()
             ),
-            // Non-SMI overrun increments streak and quarantines on the 3rd consecutive fault
-            (elapsed_tsc > budget_tsc && smi_delta == 0) ==> (
-                final(self).consecutive_non_smi_overruns == old(self).consecutive_non_smi_overruns + 1
-                && (final(self).consecutive_non_smi_overruns >= QUARANTINE_THRESHOLD
-                    ==> (final(self).quarantined && out == BeatOutcome::BlockQuarantined))
-                && (final(self).consecutive_non_smi_overruns < QUARANTINE_THRESHOLD
-                    ==> (!final(self).quarantined && out == BeatOutcome::BlockOverrunShed))
+            (!old(self).quarantined_spec() && elapsed_tsc > budget_tsc && smi_delta == 0) ==> (
+                final(self).streak_spec() == old(self).streak_spec() + 1
+                && (final(self).streak_spec() >= QUARANTINE_THRESHOLD
+                    ==> (final(self).quarantined_spec() && out == BeatOutcome::BlockQuarantined))
+                && (final(self).streak_spec() < QUARANTINE_THRESHOLD
+                    ==> (!final(self).quarantined_spec() && out == BeatOutcome::BlockOverrunShed))
             ),
     {
+        proof { use_type_invariant(&*self); }
+        if self.quarantined {
+            return BeatOutcome::BlockQuarantined;
+        }
         if elapsed_tsc <= budget_tsc {
             self.consecutive_non_smi_overruns = 0;
             BeatOutcome::OnTime
@@ -622,10 +1435,16 @@ impl BlockHealth {
             self.total_smi_overruns = self.total_smi_overruns.wrapping_add(1);
             BeatOutcome::MachineSmiShed
         } else {
-            self.total_non_smi_overruns = self.total_non_smi_overruns.wrapping_add(1);
-            self.consecutive_non_smi_overruns = self.consecutive_non_smi_overruns.wrapping_add(1);
-            if self.consecutive_non_smi_overruns >= QUARANTINE_THRESHOLD {
-                self.quarantined = true;
+            let next_total = self.total_non_smi_overruns.wrapping_add(1);
+            let next_streak = self.consecutive_non_smi_overruns.wrapping_add(1);
+            let next_q = next_streak >= QUARANTINE_THRESHOLD;
+            *self = BlockHealth {
+                consecutive_non_smi_overruns: next_streak,
+                quarantined: next_q,
+                total_non_smi_overruns: next_total,
+                total_smi_overruns: self.total_smi_overruns,
+            };
+            if next_q {
                 BeatOutcome::BlockQuarantined
             } else {
                 BeatOutcome::BlockOverrunShed
@@ -634,11 +1453,18 @@ impl BlockHealth {
     }
 }
 
-/// Proof check: MSI Stealth 16's exact 2,918,400,000 Hz crystal TSC divides cleanly at 60 Hz.
-proof fn lemma_laptop_60hz_exact()
+/// Proof check: MSI Stealth 16's exact 2,918,400,000 Hz crystal TSC at 60/1, 144/1,
+/// 60000/1001 (NTSC 59.94 fps), and 48000/64 (750 Hz audio).
+proof fn lemma_laptop_rates_exact()
     ensures
         2_918_400_000u64 / 60u64 == 48_640_000u64,
         2_918_400_000u64 % 60u64 == 0u64,
+        2_918_400_000u64 / 144u64 == 20_266_666u64,
+        2_918_400_000u64 % 144u64 == 96u64,
+        (2_918_400_000int * 1001int) / 60_000int == 48_688_640int,
+        (2_918_400_000int * 1001int) % 60_000int == 0int,
+        (2_918_400_000int * 64int) / 48_000int == 3_891_200int,
+        (2_918_400_000int * 64int) % 48_000int == 0int,
 {
 }
 

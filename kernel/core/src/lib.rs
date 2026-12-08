@@ -9,6 +9,7 @@
 
 extern crate boot_guards;
 extern crate kernel_hal;
+extern crate sched;
 extern crate slots;
 extern crate validator;
 

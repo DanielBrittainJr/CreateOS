@@ -7,7 +7,7 @@ use kernel_hal::cpu::{halt_with_fatal, hold_and_cold_reboot, log_dec, log_hex, l
 use kernel_hal::types::{KStackReport, KStackSealed, UefiBoot};
 use slots::{expected_smoke_checksum, smoke_block_byte};
 
-use crate::beat::run_60hz_and_144hz_beats;
+use crate::beat::{run_60hz_and_144hz_beats, run_sched_self_test, run_two_domain_scheduled_beats};
 use crate::selftest::{run_hostile_ring3_suite, run_option_a_self_test, run_slice6_phase2};
 
 pub fn run_kernel(uefi: UefiBoot) -> ! {
@@ -227,8 +227,43 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
 
     // Step 12: Slice 6 Phase 2 (KEdit atomic live swap + AVX2 XRSTOR zero-leak + FTZ+DAZ compute)
     run_slice6_phase2(&mut rt, &mut dom1_slot, &mut dom2_cap, expected_sum);
-    // Permanently revoke DOM2 hostile probe & secret-address inspection authority!
-    dom2_cap.revoke();
+
+    // Step 12b: Slice 7 Verus BeatScheduler self-test + one-shot transition of DOM2 from hostile
+    // probe sandbox into a LiveSwapSlot-admitted ud2-only Consumer over cap_pt U_RO shared COL_A!
+    run_sched_self_test(timer_rep.beat_ticks);
+    // Verified ud2-only Consumer block (32 bytes, 11 insns):
+    //   rcx = USER_RO_COL_VA (DOM1 COL_A_PAGE via U_RO), rdx = USER_COL_VA (DOM2_COL_PAGE via U_RW)
+    //   for i in 0..64: v = 2 * col_a[i]; dom2_col[i] = v; rax += v; ud2
+    const DOM2_CONSUMER_BLOCK: [u8; 32] = [
+        0x31, 0xC0,                   // xor eax, eax
+        0x4D, 0x31, 0xC0,             // xor r8, r8
+        0x49, 0x83, 0xF8, 0x40,       // cmp r8, 64
+        0x73, 0x13,                   // jae +19 (-> offset 30: ud2)
+        0x4E, 0x8B, 0x0C, 0xC1,       // mov r9, [rcx + r8*8]
+        0x4D, 0x01, 0xC9,             // add r9, r9
+        0x4E, 0x89, 0x0C, 0xC2,       // mov [rdx + r8*8], r9
+        0x4C, 0x01, 0xC8,             // add rax, r9
+        0x49, 0xFF, 0xC0,             // inc r8
+        0xEB, 0xE7,                   // jmp -25 (-> offset 5: cmp)
+        0x0F, 0x0B,                   // ud2
+    ];
+    // Permanently consumes `dom2_cap` (revoking all hostile probe authority forever)!
+    let (dom2_slot, d2_rep) = match rt.transition_dom2_to_verified_consumer(dom2_cap, &DOM2_CONSUMER_BLOCK, 128) {
+        Ok(pair) => pair,
+        Err(_) => halt_with_fatal("FATAL: LiveSwapSlot rejected DOM2 verified consumer block\n"),
+    };
+    log_str("DOM2_CONSUMER_ADMIT: OK len=");
+    log_dec(d2_rep.byte_len as u64);
+    log_str(" phase=RX exit=ud2 shared_ro_cap_pt=1\n");
+    run_two_domain_scheduled_beats(
+        &mut rt,
+        &mut dom1_slot,
+        &dom2_slot,
+        &v1_ud2_block,
+        timer_rep.beat_ticks,
+        smoke_count,
+        expected_sum,
+    );
 
     // Final post-Step-12 exhaustive 4-level Kernel CR3 sweep (VA==PA identity, zero W^X aliasing,
     // ECAM/DMAR/IOAPIC P=0, GDT/IDT/XSAVE/13 VT-d pages S_RO)!

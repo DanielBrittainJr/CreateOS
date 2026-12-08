@@ -1161,6 +1161,8 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(
     if final_steady_state {
         assert_kernel_page_unmapped(acpi.ioapic_base, "FATAL: final Kernel CR3 sweep found IOAPIC still mapped\n");
         assert_kernel_page_sro(ptr::addr_of!(KPTI_CLEAN_XSAVE_PAGE) as u64, "FATAL: KPTI_CLEAN_XSAVE_PAGE not S_RO\n");
+        assert_kernel_page_sro(ptr::addr_of!(BLOCK_CODE_PAGE) as u64, "FATAL: BLOCK_CODE_PAGE not S_RO\n");
+        assert_kernel_page_sro(ptr::addr_of!(DOM2_CODE_PAGE) as u64, "FATAL: DOM2_CODE_PAGE not S_RO\n");
     }
 
     KernelPtSweepReport {
@@ -1209,4 +1211,40 @@ pub(crate) unsafe fn remap_dom2_col_clean() {
     );
     ptr::write_volatile((*ptr::addr_of_mut!(DOM2_PT)).usr_pt.0.as_mut_ptr().add(4), pte);
     invlpg(USER_COL_VA);
+}
+
+/// Maps DOM1's `COL_A_PAGE` into DOM2's `USER_RO_COL_VA` (`PT[6]`) strictly as `U_RO`
+/// (`P=1, R/W=0, U/S=1, NX=1`) audited through Verus `cap_pt::audit_pte_for_view`.
+#[inline(never)]
+pub(crate) unsafe fn map_dom2_ro_col_to_dom1_col_a() {
+    let col_a_pa = ptr::addr_of!(COL_A_PAGE) as u64;
+    let col_a_pfn = col_a_pa >> 12;
+    let ft = FrameType::Column { owner: 1, readers_mask: 1u64 << 2 };
+    let mut rl = RegionList::new();
+    if !rl.add_region(col_a_pfn, col_a_pfn.wrapping_add(1), ft) {
+        fatal_halt("FATAL: cap_pt RegionList add_region(shared COL_A) failed\n");
+    }
+    let view = View::Domain { dom: 2 };
+    let pte = encode_canonical_pte(col_a_pfn, allowed_rights(view, ft));
+    if !audit_pte_for_view(&rl, view, col_a_pfn, pte) {
+        fatal_halt("FATAL: cap_pt audit_pte_for_view rejected DOM2 shared U_RO PTE\n");
+    }
+    // Defense-in-depth bit check: strictly Present, User, ReadOnly (RW=0), NX=1
+    let is_u_ro = (pte & PTE_P) != 0
+        && (pte & (1u64 << 1)) == 0
+        && (pte & (1u64 << 2)) != 0
+        && (pte & (1u64 << 63)) != 0;
+    if !is_u_ro {
+        fatal_halt("FATAL: DOM2 shared column PTE is not strictly U_RO\n");
+    }
+    ptr::write_volatile((*ptr::addr_of_mut!(DOM2_PT)).usr_pt.0.as_mut_ptr().add(6), pte);
+    invlpg(USER_RO_COL_VA);
+}
+
+/// Hardware Torn-Producer Defense: unmaps DOM2's `USER_RO_COL_VA` (`PT[6] = 0`) while
+/// Producer DOM1's `COL_A_PAGE` is torn so DOM2 physically cannot read torn data.
+#[inline(never)]
+pub(crate) unsafe fn unmap_dom2_ro_col_on_producer_torn() {
+    ptr::write_volatile((*ptr::addr_of_mut!(DOM2_PT)).usr_pt.0.as_mut_ptr().add(6), 0);
+    invlpg(USER_RO_COL_VA);
 }

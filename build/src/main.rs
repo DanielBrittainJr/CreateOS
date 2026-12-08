@@ -405,8 +405,8 @@ fn build_kernel_variant(
         .cloned()
         .collect();
     for (cname, rpath) in rlibs {
-        if cname == "slots" {
-            continue; // HAL does not depend on slots
+        if cname == "slots" || cname == "sched" {
+            continue; // HAL does not depend on slots or sched
         }
         hal_args.push("--extern".into());
         hal_args.push(format!("{cname}={}", rpath.display()));
@@ -463,7 +463,7 @@ fn build_kernel_variant(
         .filter(|p| *p != &core_root)
         .cloned()
         .collect();
-    for cname in ["boot_guards", "slots", "validator"] {
+    for cname in ["boot_guards", "slots", "validator", "sched"] {
         if let Some(rpath) = rlibs.get(cname) {
             core_args.push("--extern".into());
             core_args.push(format!("{cname}={}", rpath.display()));
@@ -631,6 +631,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         ("cap_pt", root.join("verified").join("cap_pt.rs"), 35usize),
         ("vtd", root.join("verified").join("vtd.rs"), 108usize),
         ("validator", root.join("verified").join("validator.rs"), 83usize),
+        ("sched", root.join("verified").join("sched.rs"), 28usize),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -1096,6 +1097,9 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             "KEDIT_LIVE_SWAP: PASS refused=6 v1_sum=16800 v2_sum=12448 ver=2",
             "AVX2_XRSTOR_ZERO_LEAK: PASS dom2_poison_mxcsr=0x1f80 dom1_ymm0_or=0 dom1_ymm15_or=0 dom1_mxcsr=0x9fc0",
             "AVX2_FTZ_DAZ_COMPUTE: PASS vpaddq_sum=1100 subnormal_out=0x0 norm_out=0x40800000 mxcsr=0x9fc0 cpl=3 ver=4",
+            "SCHED_SELFTEST: PASS dag_cycle_rejected=1 budget_rejected=1 smi_immune=1 quarantine_n3=1 readmit_ok=1",
+            "DOM2_CONSUMER_ADMIT: OK len=32 phase=RX exit=ud2 shared_ro_cap_pt=1",
+            "SCHED_2DOM_PIPELINE: PASS clean_beats=4 torn_blocked_consumer=1 prod_sum=16800 cons_sum=33600 c0=84 c63=966 cpl=3",
             "SPURIOUS_IRQS: 0",
             "=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===",
         ];

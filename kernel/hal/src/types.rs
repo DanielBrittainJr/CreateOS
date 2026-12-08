@@ -36,18 +36,19 @@ use crate::kpti::{
 };
 use crate::paging::{
     build_and_audit_kpti_domains, init_dom1_column_sentinels, isolate_col_a_and_unmap_col_b,
-    remap_dom1_col_clean, remap_dom2_col_clean, restore_col_b_ro_and_read,
-    seal_upper_kernel_pts_ro, setup_m2b_paging_and_pat, sweep_kernel_cr3_exhaustive,
-    unmap_dom1_col_torn, unmap_dom2_col_torn, verify_kstack_active_and_guarded,
-    KernelPtSweepReport, COL_A_PAGE, KERNEL_SECRET_PAGE, PT_POOL_COUNT,
+    map_dom2_ro_col_to_dom1_col_a, remap_dom1_col_clean, remap_dom2_col_clean,
+    restore_col_b_ro_and_read, seal_upper_kernel_pts_ro, setup_m2b_paging_and_pat,
+    sweep_kernel_cr3_exhaustive, unmap_dom1_col_torn, unmap_dom2_col_torn,
+    unmap_dom2_ro_col_on_producer_torn, verify_kstack_active_and_guarded, KernelPtSweepReport,
+    COL_A_PAGE, KERNEL_SECRET_PAGE, PT_POOL_COUNT,
 };
 use crate::pci::{seal_pci_and_unmap_ecam, PciSealStats};
 use crate::ring3::{
     paint_gop_heartbeat, paint_optical_telemetry_bar, read_dom1_col_u32_at, read_dom1_col_u64_at,
     read_dom2_col_u32_at, read_dom2_col_u64_at, run_dom1_once_raw, run_dom2_once_raw,
-    scrub_dom2_code_and_seal_ro, stage_dom1_code_sealed, stage_dom2_code, write_dom1_col_u32_at,
-    write_dom1_col_u64_at, write_dom2_col_u32_at, write_dom2_col_u64_at, write_dom2_ro_col_u64,
-    zero_dom1_col_prefix, zero_dom2_col,
+    run_dom2_ud2_raw, scrub_dom2_code_and_seal_ro, stage_dom1_code_sealed, stage_dom2_code,
+    stage_dom2_code_sealed, write_dom1_col_u32_at, write_dom1_col_u64_at, write_dom2_col_u32_at,
+    write_dom2_col_u64_at, write_dom2_ro_col_u64, zero_dom1_col_prefix, zero_dom2_col,
 };
 use crate::uefi::{collect_and_exit_boot, AcpiInfo, PeLayout};
 
@@ -811,6 +812,34 @@ impl ValidatedDom1Slot {
     }
 }
 
+/// Unforgeable token proving DOM2's `U_RX` code page was admitted by Verus `LiveSwapSlot`
+/// (closed-CFG `ud2`-terminated, `ret` banned), re-validated post-seal on `S_RO` memory,
+/// and wired to read DOM1's `COL_A_PAGE` strictly via `cap_pt`-audited `U_RO` (`USER_RO_COL_VA`).
+pub struct ValidatedDom2Slot {
+    slot: LiveSwapSlot,
+    _sealed: (),
+}
+
+impl ValidatedDom2Slot {
+    pub fn active_len(&self) -> usize {
+        self.slot.active_len()
+    }
+
+    pub fn active_version(&self) -> u64 {
+        self.slot.active_version()
+    }
+
+    pub fn active_insns(&self) -> usize {
+        self.slot.active_insns()
+    }
+
+    pub fn expected_ud2_rip(&self) -> u64 {
+        crate::paging::USER_CODE_VA
+            .wrapping_add(self.slot.active_len() as u64)
+            .wrapping_sub(2)
+    }
+}
+
 /// Phase 7: Fully sealed kernel runtime. Only methods on `KernelRuntime` can execute Ring-3!
 pub struct KernelRuntime {
     info: BootInfo,
@@ -891,6 +920,72 @@ impl KernelRuntime {
                 xstate_bv,
             }
         }
+    }
+
+    /// One-shot linear transition: permanently consumes `Dom2SelfTestCap` (revoking all
+    /// hostile Ring-3 probe & secret-address authority forever), admits a verified `ud2`-only
+    /// Consumer block into `DOM2_CODE_PAGE` via Verus `LiveSwapSlot` + post-seal `S_RO` check,
+    /// and maps `DOM1`'s `COL_A_PAGE` strictly `U_RO` into `DOM2`'s `USER_RO_COL_VA` via `cap_pt`.
+    pub fn transition_dom2_to_verified_consumer(
+        &mut self,
+        _cap: Dom2SelfTestCap,
+        bytes: &[u8],
+        max_insns: usize,
+    ) -> Result<(ValidatedDom2Slot, BlockReport), ValidateErr> {
+        let mut slot = LiveSwapSlot::new();
+        let rep = match slot.try_admit_and_swap(bytes, max_insns, self.avx2_enabled) {
+            Ok(r) => r,
+            Err(e) => {
+                unsafe { scrub_dom2_code_and_seal_ro(); }
+                return Err(e);
+            }
+        };
+        unsafe {
+            stage_dom2_code_sealed(bytes, &slot);
+            map_dom2_ro_col_to_dom1_col_a();
+            zero_dom2_col();
+        }
+        Ok((ValidatedDom2Slot { slot, _sealed: () }, rep))
+    }
+
+    /// Execute verified Consumer DOM2 in Ring 3 ONLY with a valid `ValidatedDom2Slot` token!
+    pub fn run_dom2_ud2(
+        &mut self,
+        _slot: &ValidatedDom2Slot,
+        arg_rcx: VirtAddr,
+        arg_rdx: VirtAddr,
+        preempt_ticks: u64,
+    ) -> (TrapInfo, TscTicks) {
+        unsafe {
+            let (tr, dl) = run_dom2_ud2_raw(
+                self.dom2_cr3.raw(),
+                arg_rcx.raw(),
+                arg_rdx.raw(),
+                self.do_verw,
+                preempt_ticks,
+                self.timer_mode,
+                self.is_x2apic,
+                self.timer_report.tsc_hz,
+                self.timer_report.lapic_hz,
+            );
+            (tr, TscTicks::from_raw(dl))
+        }
+    }
+
+    /// Reads qword `index` from verified Consumer DOM2's private output column (`DOM2_COL_PAGE`).
+    pub fn read_dom2_consumer_col_u64(&self, _slot: &ValidatedDom2Slot, index: usize) -> u64 {
+        if index >= 512 {
+            unsafe { fatal_halt("FATAL: DOM2 consumer col u64 read OOB\n"); }
+        }
+        unsafe { read_dom2_col_u64_at(index.wrapping_mul(8)) }
+    }
+
+    pub fn unmap_dom2_shared_ro_on_torn(&mut self, _slot: &ValidatedDom2Slot) {
+        unsafe { unmap_dom2_ro_col_on_producer_torn(); }
+    }
+
+    pub fn remap_dom2_shared_ro_clean(&mut self, _slot: &ValidatedDom2Slot) {
+        unsafe { map_dom2_ro_col_to_dom1_col_a(); }
     }
 
     /// Execute DOM1 in Ring 3 ONLY with a valid `ValidatedDom1Slot` proof token!

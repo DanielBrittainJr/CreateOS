@@ -71,6 +71,41 @@ pub(crate) unsafe fn stage_dom2_code(bytes: &[u8]) {
 }
 
 #[inline(never)]
+pub(crate) unsafe fn stage_dom2_code_sealed(bytes: &[u8], slot: &LiveSwapSlot) {
+    let block_phys = ptr::addr_of!(DOM2_CODE_PAGE) as u64;
+    if bytes.len() != slot.active_len() || bytes.len() > 4096 {
+        fatal_halt("FATAL: DOM2 consumer staging length disagrees with LiveSwapSlot\n");
+    }
+    let pte_loading = match encode_block_code_pte(block_phys, BlockPhase::Loading) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: encode_block_code_pte(DOM2 Loading) failed\n"),
+    };
+    if !set_4k_pte_and_invlpg(block_phys, pte_loading) {
+        fatal_halt("FATAL: failed to set DOM2_CODE_PAGE Loading PTE\n");
+    }
+    let dst = block_phys as *mut u8;
+    memset(dst, 0xCC, 4096);
+    memcpy(dst, bytes.as_ptr(), bytes.len());
+    let pte_ro = match encode_leaf_4k(block_phys, PageRights::ReadOnly, MemType::Wb) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: encode_leaf_4k(DOM2 S_RO) failed\n"),
+    };
+    if !set_4k_pte_and_invlpg(block_phys, pte_ro) {
+        fatal_halt("FATAL: failed to seal DOM2_CODE_PAGE S_RO\n");
+    }
+    let _ = cpuid(0, 0);
+    let sealed_slice = &*ptr::slice_from_raw_parts(block_phys as *const u8, bytes.len());
+    match validate_block(sealed_slice, 512) {
+        Ok(rep)
+            if rep.byte_len == slot.active_len()
+                && rep.insn_count == slot.active_insns()
+                && rep.digest == slot.active_hash()
+                && rep.uses_avx2 == slot.active_uses_avx2() => {}
+        _ => fatal_halt("FATAL: post-seal validate_block mismatch on DOM2_CODE_PAGE\n"),
+    }
+}
+
+#[inline(never)]
 pub(crate) unsafe fn scrub_dom2_code_and_seal_ro() {
     let dst = (*ptr::addr_of_mut!(DOM2_CODE_PAGE)).0.as_mut_ptr();
     memset(dst, 0xCC, 4096);
@@ -185,6 +220,33 @@ pub(crate) unsafe fn run_dom1_once_raw(
     memset(stk, 0, 4096);
     run_ring3_with_deadline(
         dom1_cr3,
+        arg_rcx,
+        arg_rdx,
+        do_verw,
+        preempt_ticks,
+        timer_mode,
+        is_x2apic,
+        tsc_hz,
+        lapic_hz,
+    )
+}
+
+#[inline(never)]
+pub(crate) unsafe fn run_dom2_ud2_raw(
+    dom2_cr3: u64,
+    arg_rcx: u64,
+    arg_rdx: u64,
+    do_verw: u64,
+    preempt_ticks: u64,
+    timer_mode: TimerMode,
+    is_x2apic: bool,
+    tsc_hz: u64,
+    lapic_hz: u64,
+) -> (TrapInfo, u64) {
+    let stk = (*ptr::addr_of_mut!(DOM2_STACK_PAGE)).0.as_mut_ptr();
+    memset(stk, 0, 4096);
+    run_ring3_with_deadline(
+        dom2_cr3,
         arg_rcx,
         arg_rdx,
         do_verw,

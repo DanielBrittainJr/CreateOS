@@ -216,11 +216,22 @@ pub fn run_hostile_ring3_suite(rt: &mut KernelRuntime, cap: &mut Dom2SelfTestCap
     rt.unmap_dom2_col_on_torn(cap);
     let probe_torn_read: [u8; 5] = [0x48, 0x8B, 0x01, 0x0F, 0x0B]; // mov rax, [rcx]; ud2
     let (tr_torn_pf, _) = rt.run_dom2_hostile(cap, &probe_torn_read, preempt_ticks);
-    let hw_torn_pf_ok = tr_torn_pf.vec == 14 && (tr_torn_pf.err & 0x7) == 0x4 && tr_torn_pf.cr2 == USER_COL_VA;
+    let hw_torn_pf_ok = tr_torn_pf.vec == 14 && tr_torn_pf.err == 0x4 && tr_torn_pf.cr2 == USER_COL_VA;
     rt.zero_dom2_col(cap);
     rt.remap_dom2_col_after_zero(cap);
     col_state.reset_after_zero();
+    // Post-remap Ring-3 DOM2 probe: prove USER_COL_VA is cleanly writable & readable again!
+    // mov qword ptr [rcx], 0x55; mov rax, [rcx]; ud2
+    let probe_remap_rw: [u8; 12] = [
+        0x48, 0xC7, 0x01, 0x55, 0x00, 0x00, 0x00,
+        0x48, 0x8B, 0x01,
+        0x0F, 0x0B,
+    ];
+    let (tr_remap, _) = rt.run_dom2_hostile(cap, &probe_remap_rw, preempt_ticks);
+    let remap_rw_ok = tr_remap.vec == 6 && tr_remap.rax == 0x55 && rt.read_dom2_col_u64(cap, 0) == 0x55;
+    rt.zero_dom2_col(cap);
     let zeroed_clean = rt.read_dom2_col_u64(cap, 0) == 0
+        && remap_rw_ok
         && !col_state.is_torn()
         && !col_state.can_read_same_beat(0);
 

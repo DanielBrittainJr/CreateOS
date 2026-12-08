@@ -933,6 +933,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     let mut hal_allow: BTreeSet<&str> = BTreeSet::new();
     hal_allow.insert("unsafe");
     hal_allow.insert("asm");
+    hal_allow.insert("linker_attr");
     let mut hal_violations: Vec<String> = Vec::new();
     let mut hal_asm_total: usize = 0;
     for src_f in &hal_rs_files {
@@ -942,12 +943,23 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             hal_violations.push(format!("{}: trust={v:?}", src_f.display()));
         }
     }
-    // 3c. Layer 3 (`kernel/src/main.rs`): thin UEFI entry (0 asm, 0 floats, 0 std)
+    // 3c. Layer 3 (`kernel/src/main.rs`): thin UEFI entry (0 asm, <= 60 LOC, <= 2 `unsafe` hits)
     let mut entry_allow: BTreeSet<&str> = BTreeSet::new();
     entry_allow.insert("unsafe");
+    entry_allow.insert("linker_attr");
     let (entry_v, entry_asm) = scan_trust_file(&kernel_src, true, true, &entry_allow)?;
-    if !entry_v.is_empty() || entry_asm > 0 {
-        hal_violations.push(format!("kernel/src/main.rs: trust={entry_v:?} asm={entry_asm}"));
+    let entry_raw = fs::read_to_string(&kernel_src).map_err(|e| e.to_string())?;
+    let entry_loc = entry_raw.lines().count();
+    let (entry_no_unsafe_v, _) = gates::scan_trust_str("kernel/src/main.rs", &entry_raw, true, true, &{
+        let mut s = BTreeSet::new();
+        s.insert("linker_attr");
+        s
+    });
+    if !entry_v.is_empty() || entry_asm > 0 || entry_loc > 60 || entry_no_unsafe_v.len() > 2 {
+        hal_violations.push(format!(
+            "kernel/src/main.rs: trust={entry_v:?} asm={entry_asm} loc={entry_loc}/60 unsafe_hits={}/2",
+            entry_no_unsafe_v.len()
+        ));
     }
     const MAX_ASM_LINES: usize = 275;
     let k_trust_ok = hal_violations.is_empty() && hal_asm_total <= MAX_ASM_LINES;
@@ -1056,10 +1068,13 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             "ECAM_UNMAPPED: OK",
             "VTD_SEAL: OK units=1 tes_mask=0x1 deny_all_mask=0x1 ires_mask=0x1 igpu_bios_te=0 clflush=1",
             "VTD_IGPU_SLPT: OK bdf=00:02.0 ",
-        " ro=1 disjoint=1 ",
-        "DMAR_UNMAPPED: OK",
-        "KERNEL_PT_SWEEP: OK ",
-        " user=0 wx_violations=0",
+            " fb_ro=1 rmrr_rw=1 disjoint=1 ",
+            " fsts_clean=1 ",
+            "DMAR_UNMAPPED: OK",
+            "KERNEL_PT_SWEEP: OK ",
+            " user=0 wx_violations=0",
+            "KERNEL_PT_SWEEP_FINAL: OK ",
+            " va_eq_pa=1 vtd_ro=13 xsave_ro=1",
             "APIC_INIT: OK",
             "KPTI_DOMAINS: OK",
             "BLOCK_ADMIT: OK len=35 phase=RX exit=ud2 expected_sum=16800",

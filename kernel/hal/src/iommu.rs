@@ -4,9 +4,9 @@ use core::ptr;
 
 use vtd::{
     audit_igpu_context_entry, audit_root_entry_present, audit_slpt_leaf_2m_ro,
-    encode_igpu_context_entry, encode_root_entry_present, encode_slpt_leaf_2m_ro,
-    encode_slpt_link_ro, is_2m_disjoint_from_range, VTD_IGPU_DEVFN, VTD_IGPU_DOMAIN_ID,
-    VTD_PAGE_SIZE_2M,
+    audit_slpt_leaf_2m_rw, encode_igpu_context_entry, encode_root_entry_present,
+    encode_slpt_leaf_2m_ro, encode_slpt_leaf_2m_rw, encode_slpt_link_ro, encode_slpt_link_rw,
+    is_2m_disjoint_from_range, VTD_IGPU_DEVFN, VTD_IGPU_DOMAIN_ID, VTD_PAGE_SIZE_2M,
     audit_deny_all_root_entry, audit_empty_irte, audit_vtd_sealed_status, encode_ccmd_global_inv,
     encode_deny_all_root_entry, encode_empty_irte, encode_iotlb_global_inv, encode_iqa_4k,
     encode_irta_256_xapic, encode_qi_iec_global, encode_qi_wait, encode_rtaddr_legacy,
@@ -19,7 +19,7 @@ use vtd::{
 };
 
 use ptable::{encode_leaf_4k, MemType, PageRights};
-use crate::cpu::{clflush_line, clflush_range, cpu_pause, fatal_halt, mfence, read_cr3, write_cr3};
+use crate::cpu::{clflush_line, clflush_range, cpu_pause, fatal_halt, mfence, rdtsc, read_cr3, write_cr3};
 use crate::kpti::Page4K;
 use crate::memset;
 use crate::paging::set_4k_pte_and_invlpg;
@@ -30,7 +30,6 @@ pub(crate) static mut VTD_IRT_TABLE: Page4K = Page4K([0; 4096]);
 pub(crate) static mut VTD_IQ0_PAGE: Page4K = Page4K([0; 4096]);
 pub(crate) static mut VTD_IQ1_PAGE: Page4K = Page4K([0; 4096]);
 pub(crate) static mut VTD_QI_STATUS: Page4K = Page4K([0; 4096]);
-pub(crate) static mut BLOCK_CODE_PAGE: Page4K = Page4K([0u8; 4096]);
 
 // Cut 3: Static 4 KiB-aligned kernel-owned Intel VT-d tables for iGPU {00:02.0}
 //   - Bus 0 -> VTD_IGPU_CTX; Buses 1..255 = 0 (deny-all)
@@ -53,13 +52,39 @@ pub struct IgpuSlptReport {
     pub fb_2m_pages: u32,
     pub rmrr_ranges: u32,
     pub installed_on_hw: bool,
+    pub fsts_clean: bool,
+    pub fsts_raw: u32,
+}
+
+/// Returns all 13 kernel-owned VT-d pages (deny-all root, IRT, iGPU root/ctx/SLPT, IQ0/IQ1/status)
+/// that must be sealed `S_RO` (ReadOnly, XD=1) in Kernel CR3 after VT-d lock.
+pub(crate) unsafe fn vtd_ro_page_addrs() -> [u64; 13] {
+    let l2_base = ptr::addr_of!(VTD_IGPU_SLPT_L2) as *const Page4K;
+    [
+        ptr::addr_of!(VTD_ROOT_TABLE) as u64,
+        ptr::addr_of!(VTD_IRT_TABLE) as u64,
+        ptr::addr_of!(VTD_IGPU_ROOT) as u64,
+        ptr::addr_of!(VTD_IGPU_CTX) as u64,
+        ptr::addr_of!(VTD_IGPU_SLPT_L4) as u64,
+        ptr::addr_of!(VTD_IGPU_SLPT_L3) as u64,
+        l2_base.add(0) as u64,
+        l2_base.add(1) as u64,
+        l2_base.add(2) as u64,
+        l2_base.add(3) as u64,
+        ptr::addr_of!(VTD_IQ0_PAGE) as u64,
+        ptr::addr_of!(VTD_IQ1_PAGE) as u64,
+        ptr::addr_of!(VTD_QI_STATUS) as u64,
+    ]
 }
 
 #[inline(never)]
-unsafe fn map_igpu_slpt_range_ro(
+unsafe fn map_igpu_slpt_range(
     base: u64,
     end_excl: u64,
+    writable: bool,
     pe: &PeLayout,
+    stack_lo: u64,
+    stack_hi: u64,
     l3_ptr: *mut u64,
     l2_used: &mut usize,
     l2_gib: &mut [u64; 4],
@@ -72,13 +97,14 @@ unsafe fn map_igpu_slpt_range_ro(
     let lim = (end_excl.saturating_add(VTD_PAGE_SIZE_2M - 1)) & !(VTD_PAGE_SIZE_2M - 1);
     while cur < lim {
         if !is_2m_disjoint_from_range(cur, pe.image_base, pe.image_end) {
-            fatal_halt("FATAL: iGPU VT-d SLPT range overlaps kernel PE image
-");
+            fatal_halt("FATAL: iGPU VT-d SLPT range overlaps kernel PE image\n");
+        }
+        if !is_2m_disjoint_from_range(cur, stack_lo, stack_hi) {
+            fatal_halt("FATAL: iGPU VT-d SLPT range overlaps live UEFI boot stack\n");
         }
         let gib = cur >> 30;
         if gib >= 512 {
-            fatal_halt("FATAL: iGPU VT-d SLPT address exceeds 512 GiB (39-bit HAW)
-");
+            fatal_halt("FATAL: iGPU VT-d SLPT address exceeds 512 GiB (39-bit HAW)\n");
         }
         let mut slot = 4usize;
         let mut s = 0usize;
@@ -91,41 +117,69 @@ unsafe fn map_igpu_slpt_range_ro(
         }
         if slot == 4 {
             if *l2_used >= 4 {
-                fatal_halt("FATAL: iGPU VT-d SLPT exceeded 4 GiB directory slots
-");
+                fatal_halt("FATAL: iGPU VT-d SLPT exceeded 4 GiB directory slots\n");
             }
             slot = *l2_used;
             *l2_gib.as_mut_ptr().add(slot) = gib;
             *l2_used = slot.wrapping_add(1);
             let l2_pa = (ptr::addr_of_mut!(VTD_IGPU_SLPT_L2) as *mut Page4K).add(slot) as u64;
-            let link = match encode_slpt_link_ro(l2_pa) {
+            let link = if writable {
+                match encode_slpt_link_rw(l2_pa) {
+                    Some(v) => v,
+                    None => fatal_halt("FATAL: vtd::encode_slpt_link_rw(L3->L2) failed\n"),
+                }
+            } else {
+                match encode_slpt_link_ro(l2_pa) {
+                    Some(v) => v,
+                    None => fatal_halt("FATAL: vtd::encode_slpt_link_ro(L3->L2) failed\n"),
+                }
+            };
+            ptr::write_volatile(l3_ptr.add(gib as usize), link);
+        } else if writable {
+            // Upgrade an existing L3->L2 link to R|W if an RMRR shares a 1 GiB slot with RO pages.
+            let l2_pa = (ptr::addr_of_mut!(VTD_IGPU_SLPT_L2) as *mut Page4K).add(slot) as u64;
+            let link = match encode_slpt_link_rw(l2_pa) {
                 Some(v) => v,
-                None => fatal_halt("FATAL: vtd::encode_slpt_link_ro(L3->L2) failed
-"),
+                None => fatal_halt("FATAL: vtd::encode_slpt_link_rw(L3->L2 upgrade) failed\n"),
             };
             ptr::write_volatile(l3_ptr.add(gib as usize), link);
         }
         let l2_ptr = (*(ptr::addr_of_mut!(VTD_IGPU_SLPT_L2) as *mut Page4K).add(slot)).0.as_mut_ptr() as *mut u64;
         let pd_idx = ((cur >> 21) & 0x1FF) as usize;
-        let leaf = match encode_slpt_leaf_2m_ro(cur) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: vtd::encode_slpt_leaf_2m_ro failed
-"),
-        };
-        if ptr::read_volatile(l2_ptr.add(pd_idx)) == 0 {
-            ptr::write_volatile(l2_ptr.add(pd_idx), leaf);
-            if !audit_slpt_leaf_2m_ro(ptr::read_volatile(l2_ptr.add(pd_idx)), cur) {
-                fatal_halt("FATAL: vtd::audit_slpt_leaf_2m_ro rejected SLPT leaf
-");
+        let leaf = if writable {
+            match encode_slpt_leaf_2m_rw(cur) {
+                Some(v) => v,
+                None => fatal_halt("FATAL: vtd::encode_slpt_leaf_2m_rw failed\n"),
             }
-            *mapped_2m = mapped_2m.wrapping_add(1);
+        } else {
+            match encode_slpt_leaf_2m_ro(cur) {
+                Some(v) => v,
+                None => fatal_halt("FATAL: vtd::encode_slpt_leaf_2m_ro failed\n"),
+            }
+        };
+        let prev = ptr::read_volatile(l2_ptr.add(pd_idx));
+        if prev == 0 || (writable && (prev & 2) == 0) {
+            ptr::write_volatile(l2_ptr.add(pd_idx), leaf);
+            let rb = ptr::read_volatile(l2_ptr.add(pd_idx));
+            let audit_ok = if writable {
+                audit_slpt_leaf_2m_rw(rb, cur)
+            } else {
+                audit_slpt_leaf_2m_ro(rb, cur)
+            };
+            if !audit_ok {
+                fatal_halt("FATAL: vtd::audit_slpt_leaf_2m rejected SLPT leaf\n");
+            }
+            if prev == 0 {
+                *mapped_2m = mapped_2m.wrapping_add(1);
+            }
         }
         cur = cur.wrapping_add(VTD_PAGE_SIZE_2M);
     }
 }
 
-/// Builds and exhaustively audits our kernel-owned Read-Only (`R=1, W=0`) VT-d Root/Context/SLPT
-/// hierarchy confining iGPU `{00:02.0}` exclusively to GOP framebuffer + ACPI DMAR RMRR ranges.
+/// Builds and exhaustively audits our kernel-owned VT-d Root/Context/SLPT hierarchy confining
+/// iGPU `{00:02.0}` exclusively to Read-Only (`R=1, W=0`) GOP framebuffer + Read-Write (`R=1, W=1`)
+/// ACPI DMAR RMRR stolen memory (DSM/GSM), strictly disjoint from kernel PE image and live stack.
 #[inline(never)]
 unsafe fn build_and_audit_igpu_slpt(
     fb_base: u64,
@@ -134,6 +188,11 @@ unsafe fn build_and_audit_igpu_slpt(
     pe: &PeLayout,
     agaw_levels: u8,
 ) -> (u64, IgpuSlptReport) {
+    let stack_probe: u64 = 0;
+    let rsp_approx = ptr::addr_of!(stack_probe) as u64;
+    let stack_lo = rsp_approx.saturating_sub(0x10000) & !0xFFFu64;
+    let stack_hi = rsp_approx.saturating_add(0x10000) & !0xFFFu64;
+
     let root_pa = ptr::addr_of_mut!(VTD_IGPU_ROOT) as u64;
     let ctx_pa = ptr::addr_of_mut!(VTD_IGPU_CTX) as u64;
     let l4_pa = ptr::addr_of_mut!(VTD_IGPU_SLPT_L4) as u64;
@@ -152,10 +211,16 @@ unsafe fn build_and_audit_igpu_slpt(
     let l4_ptr = (*ptr::addr_of_mut!(VTD_IGPU_SLPT_L4)).0.as_mut_ptr() as *mut u64;
     let l3_ptr = (*ptr::addr_of_mut!(VTD_IGPU_SLPT_L3)).0.as_mut_ptr() as *mut u64;
     let slpt_root_pa = if agaw_levels == 4 {
-        let l4_link = match encode_slpt_link_ro(l3_pa) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: vtd::encode_slpt_link_ro(L4->L3) failed
-"),
+        let l4_link = if acpi.igpu_rmrr_count > 0 {
+            match encode_slpt_link_rw(l3_pa) {
+                Some(v) => v,
+                None => fatal_halt("FATAL: vtd::encode_slpt_link_rw(L4->L3) failed\n"),
+            }
+        } else {
+            match encode_slpt_link_ro(l3_pa) {
+                Some(v) => v,
+                None => fatal_halt("FATAL: vtd::encode_slpt_link_ro(L4->L3) failed\n"),
+            }
         };
         ptr::write_volatile(l4_ptr.add(0), l4_link);
         l4_pa
@@ -167,25 +232,33 @@ unsafe fn build_and_audit_igpu_slpt(
     let mut l2_gib = [u64::MAX; 4];
     let mut fb_2m_pages = 0u32;
 
+    // GOP framebuffer: strictly Read-Only (R=1, W=0)
     if fb_base != 0 && fb_size != 0 {
-        map_igpu_slpt_range_ro(
+        map_igpu_slpt_range(
             fb_base,
             fb_base.saturating_add(fb_size),
+            false,
             pe,
+            stack_lo,
+            stack_hi,
             l3_ptr,
             &mut l2_used,
             &mut l2_gib,
             &mut fb_2m_pages,
         );
     }
+    // ACPI DMAR RMRR stolen VRAM (e.g. 0x7000_0000..=0x743F_FFFF): Read-Write (R=1, W=1) per Intel VT-d spec
     let mut r_idx = 0usize;
     while r_idx < acpi.igpu_rmrr_count {
         let rb = *acpi.igpu_rmrr_base.as_ptr().add(r_idx);
         let rl = *acpi.igpu_rmrr_limit.as_ptr().add(r_idx);
-        map_igpu_slpt_range_ro(
+        map_igpu_slpt_range(
             rb,
             rl.saturating_add(1),
+            true,
             pe,
+            stack_lo,
+            stack_hi,
             l3_ptr,
             &mut l2_used,
             &mut l2_gib,
@@ -258,6 +331,8 @@ unsafe fn build_and_audit_igpu_slpt(
             fb_2m_pages,
             rmrr_ranges: acpi.igpu_rmrr_count as u32,
             installed_on_hw: false,
+            fsts_clean: true,
+            fsts_raw: 0,
         },
     )
 }
@@ -332,6 +407,15 @@ unsafe fn seal_one_vtd_unit(
 
     let init_gsts = vtd_r32(base, VTD_REG_GSTS);
     let use_kernel_igpu_slpt = !is_hypervisor && !incl_all && is_igpu_only_scope;
+    if use_kernel_igpu_slpt && !caps.supports_2m_sl {
+        fatal_halt("FATAL: iGPU VT-d DRHD lacks mandatory CAP.SLLPS[0] 2 MiB superpage support\n");
+    }
+    if (init_gsts & VTD_GCMD_TE) != 0 && !caps.esrtps {
+        let old_ttm = (vtd_r64(base, VTD_REG_RTADDR) >> 10) & 0x3;
+        if old_ttm != 0 {
+            fatal_halt("FATAL: Intel VT-d BIOS booted non-Legacy RTADDR.TTM under TES=1 with ESRTPS=0\n");
+        }
+    }
     let active_root_pa = if use_kernel_igpu_slpt { igpu_root_pa } else { deny_root_pa };
 
     // H3: Cleanly tear down any firmware-left IRE and QIE BEFORE register-based CCMD/IOTLB!
@@ -530,13 +614,20 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
     clflush_range(root_pa, 4096);
     clflush_range(irt_pa, 4096);
 
-    // Select AGAW levels from DRHD#0 CAP.SAGAW (real MSI Stealth 16 & QEMU both use 4-level 48-bit!)
-    let igpu_agaw_levels = if acpi.dmar0_base != 0 {
-        let cap0 = vtd_r64(acpi.dmar0_base, VTD_REG_CAP);
-        let ecap0 = vtd_r64(acpi.dmar0_base, VTD_REG_ECAP);
-        match select_agaw_levels(VtdCaps::from_raw(cap0, ecap0).sagaw) {
+    // Select AGAW levels from whichever DRHD owns the iGPU scope (DRHD#0 or DRHD#1; fallback DRHD#0)
+    let igpu_drhd_base = if acpi.dmar0_base != 0 && !acpi.dmar0_incl_all && acpi.dmar0_igpu_only_scope {
+        acpi.dmar0_base
+    } else if acpi.dmar1_base != 0 && !acpi.dmar1_incl_all && acpi.dmar1_igpu_only_scope {
+        acpi.dmar1_base
+    } else {
+        acpi.dmar0_base
+    };
+    let igpu_agaw_levels = if igpu_drhd_base != 0 {
+        let cap_i = vtd_r64(igpu_drhd_base, VTD_REG_CAP);
+        let ecap_i = vtd_r64(igpu_drhd_base, VTD_REG_ECAP);
+        match select_agaw_levels(VtdCaps::from_raw(cap_i, ecap_i).sagaw) {
             Some(lv) => lv,
-            None => fatal_halt("FATAL: DRHD#0 unsupported SAGAW\n"),
+            None => fatal_halt("FATAL: iGPU DRHD unsupported SAGAW\n"),
         }
     } else {
         4u8
@@ -604,21 +695,27 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
         fatal_halt("FATAL: unsealed, missing, or non-kernel-owned ACPI DMAR DRHD units\n");
     }
 
-    // Seal ALL 10 kernel-owned VT-d tables (deny-all + IRT + iGPU SLPT) as S_RO (ReadOnly, XD=1)!
-    let ro_vtd_pages = [
-        root_pa,
-        irt_pa,
-        igpu_root_pa,
-        ptr::addr_of!(VTD_IGPU_CTX) as u64,
-        ptr::addr_of!(VTD_IGPU_SLPT_L4) as u64,
-        ptr::addr_of!(VTD_IGPU_SLPT_L3) as u64,
-        ptr::addr_of!(VTD_IGPU_SLPT_L2[0]) as u64,
-        ptr::addr_of!(VTD_IGPU_SLPT_L2[1]) as u64,
-        ptr::addr_of!(VTD_IGPU_SLPT_L2[2]) as u64,
-        ptr::addr_of!(VTD_IGPU_SLPT_L2[3]) as u64,
-    ];
+    // Post-install DRHD#0 iGPU DMA fault verification BEFORE unmapping DMAR0 (Neon BLOCKER-1):
+    // Clear sticky FSTS, touch a pixel on GOP FB, wait >1 frame (~10 ms at 2.9 GHz), and read FSTS!
+    if !is_hypervisor && igpu_rep.installed_on_hw && igpu_drhd_base != 0 {
+        vtd_w32(igpu_drhd_base, VTD_REG_FSTS, VTD_FSTS_CLEAR_ALL);
+        if fb_base != 0 && fb_size >= 4 {
+            ptr::write_volatile(fb_base as *mut u32, 0x0022_88EEu32);
+            mfence();
+        }
+        let t_start = rdtsc();
+        while rdtsc().wrapping_sub(t_start) < 30_000_000 {
+            cpu_pause();
+        }
+        let post_fsts = vtd_r32(igpu_drhd_base, VTD_REG_FSTS);
+        igpu_rep.fsts_raw = post_fsts;
+        igpu_rep.fsts_clean = (post_fsts & VTD_FSTS_CLEAR_ALL) == 0;
+    }
+
+    // Seal ALL 13 kernel-owned VT-d tables (deny-all + IRT + iGPU SLPT + IQ0/IQ1/status) as S_RO (ReadOnly, XD=1)!
+    let ro_vtd_pages = vtd_ro_page_addrs();
     let mut vp = 0usize;
-    while vp < 10 {
+    while vp < 13 {
         let pa = *ro_vtd_pages.as_ptr().add(vp);
         let ro_pte = match encode_leaf_4k(pa, PageRights::ReadOnly, MemType::Wb) {
             Some(v) => v,

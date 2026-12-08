@@ -125,8 +125,12 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
     log_dec(vtd_rep.igpu_slpt.fb_2m_pages as u64);
     log_str(" rmrr=");
     log_dec(vtd_rep.igpu_slpt.rmrr_ranges as u64);
-    log_str(" ro=1 disjoint=1 hw=");
+    log_str(" fb_ro=1 rmrr_rw=1 disjoint=1 hw=");
     log_dec(vtd_rep.igpu_slpt.installed_on_hw as u64);
+    log_str(" fsts_clean=");
+    log_dec(vtd_rep.igpu_slpt.fsts_clean as u64);
+    log_str(" fsts=");
+    log_hex(vtd_rep.igpu_slpt.fsts_raw as u64);
     log_str("\nDMAR_UNMAPPED: OK\nKERNEL_PT_SWEEP: OK leaves_2m=");
     log_dec(pt_sweep.leaves_2m);
     log_str(" leaves_4k=");
@@ -207,6 +211,17 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
     // Permanently revoke DOM2 hostile probe & secret-address inspection authority!
     dom2_cap.revoke();
 
+    // Final post-Step-12 exhaustive 4-level Kernel CR3 sweep (VA==PA identity, zero W^X aliasing,
+    // ECAM/DMAR/IOAPIC P=0, GDT/IDT/XSAVE/13 VT-d pages S_RO)!
+    let final_sweep = rt.audit_final_kernel_cr3();
+    log_str("KERNEL_PT_SWEEP_FINAL: OK leaves_2m=");
+    log_dec(final_sweep.leaves_2m);
+    log_str(" leaves_4k=");
+    log_dec(final_sweep.leaves_4k);
+    log_str(" exec_4k=");
+    log_dec(final_sweep.exec_4k);
+    log_str(" va_eq_pa=1 vtd_ro=13 xsave_ro=1\n");
+
     log_str("SPURIOUS_IRQS: ");
     log_dec(rt.spurious_irq_count());
     log_str("\n=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===\n");
@@ -229,7 +244,7 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
             | ((f.has_md_clear as u8) << 3)
             | ((hostile.flag_scrub_ok as u8) << 4)
             | ((hostile.torn_col_ok as u8) << 5)
-            | (1u8 << 6)
+            | (((spec_rep.bsp_is_pcore && vtd_rep.igpu_slpt.installed_on_hw && vtd_rep.igpu_slpt.fsts_clean) as u8) << 6)
             | (((pci_s.nvme_quiesced > 0) as u8) << 7);
         let b6: u8 = b0 ^ b1 ^ b2 ^ b3 ^ b4 ^ b5;
         let payload: [u8; 7] = [b0, b1, b2, b3, b4, b5, b6];

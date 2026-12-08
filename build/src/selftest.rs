@@ -353,6 +353,14 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
             ("cr_raw_backslash", "fn f() { let _a = cr\"\\\"; assume(false); let _b = \"\"; }\n", true),
             ("split_line_assume", "fn f() { assume\n(false); }\n", true),
             ("raw_ident_assume", "fn f() { r#assume(false); }\n", true),
+            // Neon XHigh adversarial Gate 2 negative controls:
+            ("verifier_paren_external", "#[verifier(external)]\nfn f() {}\n", true),
+            ("paren_assume", "fn f() { (assume)(false); }\n", true),
+            ("aliased_assume", "fn f() { let g = assume; g(false); }\n", true),
+            ("naked_asm", "fn f() { core::arch::naked_asm!(\"ret\"); }\n", true),
+            ("core_no_mangle", "#[no_mangle]\npub fn spoof() {}\n", true),
+            ("core_link_section", "#[link_section = \".kpti\"]\npub fn spoof() {}\n", true),
+            ("external_path_attr", "#[path = \"C:/tmp/evil.rs\"]\nmod evil;\n", true),
         ];
         for (name, code, ban_std) in plants {
             let (v, _) = scan_trust_str(name, code, true, ban_std, &empty_allow);
@@ -381,6 +389,11 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
         if n_brace != 2 {
             return Err(format!("FAIL [Gate 2 brace asm count]: expected 2, got {}", n_brace));
         }
+        let semi_asm = "fn bad() { unsafe { asm!(\"nop; nop; nop\"); } }\n";
+        let (_, n_semi) = scan_trust_str("semi_asm.rs", semi_asm, true, true, &empty_allow);
+        if n_semi != 3 {
+            return Err(format!("FAIL [Gate 2 semicolon-packed asm count]: expected 3, got {}", n_semi));
+        }
 
         // Gate 8 totality plants
         let g8_bad_req = "pub fn bad(x: u32) -> u32 requires x < 10 { x }\n";
@@ -390,6 +403,10 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
         let g8_bad_field = "pub struct S { pub x: u32 }\nimpl S { #[verifier::type_invariant] spec fn inv(self) -> bool { self.x < 5 } }\n";
         if scan_gate8_totality_str("g8_field", g8_bad_field).is_empty() {
             return Err("FAIL [Gate 8 plant pub_field]: NOT CAUGHT!".into());
+        }
+        let g8_bad_path_impl = "pub struct S { pub x: u32 }\nimpl crate::S { #[verifier::type_invariant] spec fn inv(self) -> bool { self.x < 5 } }\n";
+        if scan_gate8_totality_str("g8_path_impl", g8_bad_path_impl).is_empty() {
+            return Err("FAIL [Gate 8 plant impl crate::S]: NOT CAUGHT!".into());
         }
         let g8_good = "pub struct S { x: u32 }\nimpl S {\n  #[verifier::type_invariant]\n  spec fn inv(self) -> bool { self.x < 5 }\n  pub proof fn lemma(a: int) requires a > 0 {}\n  pub fn total(x: u32) -> u32 ensures true { x }\n}\n";
         let g8_ok = scan_gate8_totality_str("g8_good", g8_good);
@@ -461,7 +478,7 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
             return Err("FAIL [Gate 4 anti-vacuity]: assert(false) was NOT rejected!".into());
         }
     }
-    println!("PASS [6/8 Gates 2, 3, 4 & 8] Caught 12 trust plants (incl. br\\/cr\\/split/r#), split-asm ratchet, 2 Gate 8 plants; Verus Miss->Hit & assert(false) verified.");
+    println!("PASS [6/8 Gates 2, 3, 4 & 8] Caught 19 trust plants (incl. verifier(external)/naked_asm/linker_attr/path), split+semi asm ratchet, 3 Gate 8 plants; Verus Miss->Hit & assert(false) verified.");
 
     // -----------------------------------------------------------------------
     // 7. Hardened Gate 5, Gate 5b (Privileged Census & .kpti), Gate 6 (.pdata)

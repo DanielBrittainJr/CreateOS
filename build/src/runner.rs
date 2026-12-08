@@ -192,23 +192,18 @@ pub fn verify_depfile_reads(
     let text = fs::read_to_string(depfile_path)
         .map_err(|e| format!("missing/unreadable .d depfile {}: {e}", depfile_path.display()))?;
     let (_targets, deps) = parse_depfile(&text)?;
-    let root_norm = normalize_path_key(repo_root);
-    let root_prefix = if root_norm.ends_with('/') {
-        root_norm
-    } else {
-        format!("{root_norm}/")
-    };
-
+    let _ = repo_root;
     let mut allowed: BTreeSet<String> = BTreeSet::new();
     for p in declared_inputs {
         allowed.insert(normalize_path_key(p));
     }
 
+    // HIGH-4: Reject ANY `.d` read not in `declared_inputs` — including out-of-repo `#[path = "..."]`!
     let mut undeclared = Vec::new();
     for d in deps {
         let p = PathBuf::from(&d);
         let norm = normalize_path_key(&p);
-        if norm.starts_with(&root_prefix) && !allowed.contains(&norm) {
+        if !allowed.contains(&norm) {
             undeclared.push(d);
         }
     }

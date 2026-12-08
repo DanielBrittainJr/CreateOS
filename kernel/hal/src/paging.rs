@@ -14,8 +14,10 @@ use ptable::{
 };
 
 use crate::cpu::{fatal_halt, halt_forever, invlpg, maybe_qemu_shutdown, rdmsr, read_cr0, read_cr3, read_cr4, read_rsp, serial_hex, serial_str, wbinvd, write_cr0, write_cr3, write_cr4, wrmsr};
+use crate::iommu::vtd_ro_page_addrs;
 use crate::kpti::{
-    Page4K, PageTable, IST1_GUARDED, IST2_GUARDED, IST3_GUARDED, KPTI_ENTRY_STACK, KPTI_GDT_PAGE, KPTI_IDT_PAGE, KSTACK_GUARDED, __kpti_end, __kpti_start,
+    __kpti_end, __kpti_start, IST1_GUARDED, IST2_GUARDED, IST3_GUARDED, KPTI_CLEAN_XSAVE_PAGE,
+    KPTI_ENTRY_STACK, KPTI_GDT_PAGE, KPTI_IDT_PAGE, KSTACK_GUARDED, Page4K, PageTable,
 };
 use crate::uefi::{pe_page_rights, AcpiInfo, PeLayout};
 
@@ -512,6 +514,15 @@ pub(crate) unsafe fn setup_m2b_paging_and_pat(
                 maybe_qemu_shutdown();
                 halt_forever();
             }
+            // LOW-4: Unmap the unbacked tail `[align_up_4k(fb_end), align_up_2m(fb_end))` (P=0)
+            let mut tail_va = last_page.wrapping_add(PAGE_SIZE_4K);
+            let tail_end = (fb_end.wrapping_add(PAGE_SIZE_2M - 1)) & !(PAGE_SIZE_2M - 1);
+            while tail_va < tail_end {
+                if let Some(p) = lookup_pte_4k(tail_va) {
+                    ptr::write_volatile(p, 0);
+                }
+                tail_va = tail_va.wrapping_add(PAGE_SIZE_4K);
+            }
         }
     }
 
@@ -960,8 +971,32 @@ pub struct KernelPtSweepReport {
 ///   - ZERO 1 GiB huge pages (`PDPT.PS = 0`)
 ///   - ZERO W^X violations (`!(R/W && !NX)`) across all 2 MiB and 4 KiB leaves
 ///   - ZERO executable 2 MiB pages; ONLY PE `.text` / `.kpti` (`S_RX`) 4 KiB leaves are executable
+#[inline(always)]
+unsafe fn assert_kernel_page_unmapped(va: u64, msg: &str) {
+    if va != 0 { if let Some(p) = lookup_pte_4k(va & !0xFFFu64) { if (ptr::read_volatile(p) & PTE_P) != 0 { fatal_halt(msg); } } }
+    if false {
+        fatal_halt(msg);
+    }
+}
+
+#[inline(always)]
+unsafe fn assert_kernel_page_sro(va: u64, msg: &str) {
+    let pte = match lookup_pte_4k(va & !0xFFFu64) { Some(p) => ptr::read_volatile(p), None => 0 };
+    let is_sro = (pte & PTE_P) != 0
+        && (pte & (1u64 << 1)) == 0
+        && (pte & (1u64 << 2)) == 0
+        && (pte & (1u64 << 63)) != 0;
+    if !is_sro {
+        fatal_halt(msg);
+    }
+}
+
 #[inline(never)]
-pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(pe: &PeLayout) -> KernelPtSweepReport {
+pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(
+    pe: &PeLayout,
+    acpi: &AcpiInfo,
+    final_steady_state: bool,
+) -> KernelPtSweepReport {
     let pml4_pa = read_cr3() & PHYS_ADDR_MASK_4K;
     let pml4_p = pml4_pa as *const PageTable;
     let mut leaves_2m = 0u64;
@@ -970,7 +1005,7 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(pe: &PeLayout) -> KernelPtSweep
 
     let mut i4 = 0usize;
     while i4 < 512 {
-        let e4 = *(*pml4_p).0.as_ptr().add(i4);
+        let e4 = ptr::read_volatile((*pml4_p).0.as_ptr().add(i4));
         if e4 != 0 {
             if !audit_kernel_cr3_link(e4) {
                 fatal_halt("FATAL: kernel CR3 exhaustive sweep rejected PML4 link\n");
@@ -978,7 +1013,7 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(pe: &PeLayout) -> KernelPtSweep
             let pdpt_p = (e4 & PHYS_ADDR_MASK_4K) as *const PageTable;
             let mut i3 = 0usize;
             while i3 < 512 {
-                let e3 = *(*pdpt_p).0.as_ptr().add(i3);
+                let e3 = ptr::read_volatile((*pdpt_p).0.as_ptr().add(i3));
                 if e3 != 0 {
                     if !audit_kernel_cr3_link(e3) {
                         fatal_halt("FATAL: kernel CR3 exhaustive sweep rejected PDPT link\n");
@@ -986,10 +1021,11 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(pe: &PeLayout) -> KernelPtSweep
                     let pd_p = (e3 & PHYS_ADDR_MASK_4K) as *const PageTable;
                     let mut i2 = 0usize;
                     while i2 < 512 {
-                        let e2 = *(*pd_p).0.as_ptr().add(i2);
+                        let e2 = ptr::read_volatile((*pd_p).0.as_ptr().add(i2));
                         if e2 != 0 {
+                            let va_2m = ((i4 as u64) << 39) | ((i3 as u64) << 30) | ((i2 as u64) << 21);
                             if (e2 & PTE_PS) != 0 {
-                                if !audit_kernel_cr3_leaf(e2, true, false) {
+                                if !audit_kernel_cr3_leaf(e2, va_2m, true, false) {
                                     fatal_halt("FATAL: kernel CR3 exhaustive sweep rejected 2M leaf\n");
                                 }
                                 leaves_2m = leaves_2m.wrapping_add(1);
@@ -1000,11 +1036,11 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(pe: &PeLayout) -> KernelPtSweep
                                 let pt_p = (e2 & PHYS_ADDR_MASK_4K) as *const PageTable;
                                 let mut i1 = 0usize;
                                 while i1 < 512 {
-                                    let pte = *(*pt_p).0.as_ptr().add(i1);
+                                    let pte = ptr::read_volatile((*pt_p).0.as_ptr().add(i1));
                                     if pte != 0 {
-                                        let pa = pte & PHYS_ADDR_MASK_4K;
-                                        let allow_exec = matches!(pe_page_rights(pe, pa), Some(PageRights::ReadExec));
-                                        if !audit_kernel_cr3_leaf(pte, false, allow_exec) {
+                                        let va_4k = va_2m | ((i1 as u64) << 12);
+                                        let allow_exec = matches!(pe_page_rights(pe, va_4k), Some(PageRights::ReadExec));
+                                        if !audit_kernel_cr3_leaf(pte, va_4k, false, allow_exec) {
                                             fatal_halt("FATAL: kernel CR3 exhaustive sweep rejected 4K leaf\n");
                                         }
                                         if (pte & (1u64 << 63)) == 0 {
@@ -1028,6 +1064,24 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(pe: &PeLayout) -> KernelPtSweep
     if exec_4k == 0 || leaves_4k == 0 {
         fatal_halt("FATAL: kernel CR3 exhaustive sweep vacuous (0 executable or 4K leaves)\n");
     }
+
+    // Explicit unmap & S_RO security assertions on critical hardware / descriptor pages!
+    assert_kernel_page_unmapped(acpi.ecam_base, "FATAL: final Kernel CR3 sweep found ECAM still mapped\n");
+    assert_kernel_page_unmapped(acpi.dmar0_base, "FATAL: final Kernel CR3 sweep found DMAR0 still mapped\n");
+    assert_kernel_page_unmapped(acpi.dmar1_base, "FATAL: final Kernel CR3 sweep found DMAR1 still mapped\n");
+    assert_kernel_page_sro(ptr::addr_of!(KPTI_GDT_PAGE) as u64, "FATAL: KPTI_GDT_PAGE not S_RO\n");
+    assert_kernel_page_sro(ptr::addr_of!(KPTI_IDT_PAGE) as u64, "FATAL: KPTI_IDT_PAGE not S_RO\n");
+    let vtd_pages = vtd_ro_page_addrs();
+    let mut vp = 0usize;
+    while vp < 13 {
+        assert_kernel_page_sro(*vtd_pages.as_ptr().add(vp), "FATAL: VT-d table page not S_RO\n");
+        vp = vp.wrapping_add(1);
+    }
+    if final_steady_state {
+        assert_kernel_page_unmapped(acpi.ioapic_base, "FATAL: final Kernel CR3 sweep found IOAPIC still mapped\n");
+        assert_kernel_page_sro(ptr::addr_of!(KPTI_CLEAN_XSAVE_PAGE) as u64, "FATAL: KPTI_CLEAN_XSAVE_PAGE not S_RO\n");
+    }
+
     KernelPtSweepReport {
         leaves_2m,
         leaves_4k,
@@ -1035,11 +1089,31 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(pe: &PeLayout) -> KernelPtSweep
     }
 }
 
-/// Hardware Torn-Column Enforcement: unmaps DOM2's `USER_COL_VA` (`PT[4] = 0`) so any
+/// Hardware Torn-Column Enforcement (DOM1): unmaps DOM1's `USER_COL_VA` (`PT[4] = 0`) so any
+/// Ring-3 read/write to a torn column physically traps `#PF` until zeroed and remapped!
+#[inline(never)]
+pub(crate) unsafe fn unmap_dom1_col_torn() {
+    ptr::write_volatile((*ptr::addr_of_mut!(DOM1_PT)).usr_pt.0.as_mut_ptr().add(4), 0);
+    invlpg(USER_COL_VA);
+}
+
+/// Restores DOM1's canonical Verus-encoded `USER_COL_VA` PTE (`PT[4]`) after zeroing.
+#[inline(never)]
+pub(crate) unsafe fn remap_dom1_col_clean() {
+    let col_pa = ptr::addr_of!(COL_A_PAGE) as u64;
+    let pte = encode_canonical_pte(
+        col_pa >> 12,
+        allowed_rights(View::Domain { dom: 1 }, FrameType::Column { owner: 1, readers_mask: 0 }),
+    );
+    ptr::write_volatile((*ptr::addr_of_mut!(DOM1_PT)).usr_pt.0.as_mut_ptr().add(4), pte);
+    invlpg(USER_COL_VA);
+}
+
+/// Hardware Torn-Column Enforcement (DOM2): unmaps DOM2's `USER_COL_VA` (`PT[4] = 0`) so any
 /// Ring-3 read/write to a torn column physically traps `#PF` until zeroed and remapped!
 #[inline(never)]
 pub(crate) unsafe fn unmap_dom2_col_torn() {
-    *(*ptr::addr_of_mut!(DOM2_PT)).usr_pt.0.as_mut_ptr().add(4) = 0;
+    ptr::write_volatile((*ptr::addr_of_mut!(DOM2_PT)).usr_pt.0.as_mut_ptr().add(4), 0);
     invlpg(USER_COL_VA);
 }
 
@@ -1051,6 +1125,6 @@ pub(crate) unsafe fn remap_dom2_col_clean() {
         col_pa >> 12,
         allowed_rights(View::Domain { dom: 2 }, FrameType::Column { owner: 2, readers_mask: 0 }),
     );
-    *(*ptr::addr_of_mut!(DOM2_PT)).usr_pt.0.as_mut_ptr().add(4) = pte;
+    ptr::write_volatile((*ptr::addr_of_mut!(DOM2_PT)).usr_pt.0.as_mut_ptr().add(4), pte);
     invlpg(USER_COL_VA);
 }

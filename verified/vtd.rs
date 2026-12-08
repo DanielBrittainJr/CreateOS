@@ -72,6 +72,8 @@ pub struct VtdCaps {
     pub has_ir: bool,
     pub has_eim: bool,
     pub has_rwbf: bool,
+    pub supports_2m_sl: bool,
+    pub esrtps: bool,
 }
 
 impl VtdCaps {
@@ -89,6 +91,8 @@ impl VtdCaps {
             c.has_ir == (((ecap >> 3u64) & 1u64) != 0u64),
             c.has_eim == (((ecap >> 4u64) & 1u64) != 0u64),
             c.has_rwbf == (((cap >> 4u64) & 1u64) != 0u64),
+            c.supports_2m_sl == (((cap >> 34u64) & 1u64) != 0u64),
+            c.esrtps == (((cap >> 63u64) & 1u64) != 0u64),
     {
         proof {
             assert(((cap >> 8u64) & 0x1Fu64) <= 31u64) by (bit_vector);
@@ -112,6 +116,8 @@ impl VtdCaps {
             has_ir: ((ecap >> 3u64) & 1u64) != 0u64,
             has_eim: ((ecap >> 4u64) & 1u64) != 0u64,
             has_rwbf: ((cap >> 4u64) & 1u64) != 0u64,
+            supports_2m_sl: ((cap >> 34u64) & 1u64) != 0u64,
+            esrtps: ((cap >> 63u64) & 1u64) != 0u64,
         }
     }
 
@@ -711,6 +717,91 @@ pub fn audit_slpt_leaf_2m_ro(pte: u64, expected_phys_2m: u64) -> (ok: bool)
     }
 }
 
+/// Encodes a Read-Write (`R = 1, W = 1, PS = 0`) VT-d SLPT non-leaf link.
+/// Required above ACPI RMRR iGPU stolen-memory leaves (DSM/GSM) because Intel VT-d computes
+/// effective write permission as the logical AND across all levels; GOP-only L3->L2 subtrees
+/// still use `encode_slpt_link_ro` (`W = 0`).
+pub fn encode_slpt_link_rw(child_phys: u64) -> (res: Option<u64>)
+    ensures
+        match res {
+            Some(e) => (e & VTD_SLPT_R) == VTD_SLPT_R
+                && (e & VTD_SLPT_W) == VTD_SLPT_W
+                && (e & VTD_SLPT_PS) == 0u64
+                && (e & !0xFFFu64) == child_phys
+                && child_phys != 0u64
+                && (child_phys & 0xFFFu64) == 0u64
+                && child_phys < VTD_MAX_PHYS_ADDR,
+            None => child_phys == 0u64
+                || (child_phys & 0xFFFu64) != 0u64
+                || child_phys >= VTD_MAX_PHYS_ADDR,
+        }
+{
+    if child_phys == 0u64 || (child_phys & 0xFFFu64) != 0u64 || child_phys >= VTD_MAX_PHYS_ADDR {
+        None
+    } else {
+        let e = child_phys | VTD_SLPT_R | VTD_SLPT_W;
+        proof {
+            assert(
+                ((child_phys & 0xFFFu64) == 0u64)
+                ==> (
+                    (((child_phys | 1u64 | 2u64) & 1u64) == 1u64)
+                    && (((child_phys | 1u64 | 2u64) & 2u64) == 2u64)
+                    && (((child_phys | 1u64 | 2u64) & 128u64) == 0u64)
+                    && (((child_phys | 1u64 | 2u64) & !0xFFFu64) == child_phys)
+                )
+            ) by (bit_vector);
+        }
+        Some(e)
+    }
+}
+
+/// Encodes a Read-Write (`R = 1, W = 1, PS = 1`) 2 MiB SLPT leaf for ACPI DMAR RMRR iGPU stolen
+/// memory (DSM/GSM), strictly after verifying disjointness from kernel PE image and live stack.
+pub fn encode_slpt_leaf_2m_rw(phys_2m: u64) -> (res: Option<u64>)
+    ensures
+        match res {
+            Some(e) => (e & VTD_SLPT_R) == VTD_SLPT_R
+                && (e & VTD_SLPT_W) == VTD_SLPT_W
+                && (e & VTD_SLPT_PS) == VTD_SLPT_PS
+                && (e & !0x1F_FFFFu64) == phys_2m
+                && (phys_2m & 0x1F_FFFFu64) == 0u64
+                && phys_2m < VTD_MAX_PHYS_ADDR,
+            None => (phys_2m & 0x1F_FFFFu64) != 0u64 || phys_2m >= VTD_MAX_PHYS_ADDR,
+        }
+{
+    if (phys_2m & 0x1F_FFFFu64) != 0u64 || phys_2m >= VTD_MAX_PHYS_ADDR {
+        None
+    } else {
+        let e = phys_2m | VTD_SLPT_R | VTD_SLPT_W | VTD_SLPT_PS;
+        proof {
+            assert(
+                ((phys_2m & 0x1F_FFFFu64) == 0u64)
+                ==> (
+                    (((phys_2m | 1u64 | 2u64 | 128u64) & 1u64) == 1u64)
+                    && (((phys_2m | 1u64 | 2u64 | 128u64) & 2u64) == 2u64)
+                    && (((phys_2m | 1u64 | 2u64 | 128u64) & 128u64) == 128u64)
+                    && (((phys_2m | 1u64 | 2u64 | 128u64) & !0x1F_FFFFu64) == phys_2m)
+                )
+            ) by (bit_vector);
+        }
+        Some(e)
+    }
+}
+
+/// Audits a 2 MiB SLPT RMRR leaf: verifies bit-for-bit `R = 1, W = 1, PS = 1`.
+pub fn audit_slpt_leaf_2m_rw(pte: u64, expected_phys_2m: u64) -> (ok: bool)
+    ensures
+        ok ==> (pte & VTD_SLPT_R) == VTD_SLPT_R
+            && (pte & VTD_SLPT_W) == VTD_SLPT_W
+            && (pte & VTD_SLPT_PS) == VTD_SLPT_PS
+            && (pte & !0x1F_FFFFu64) == expected_phys_2m,
+{
+    match encode_slpt_leaf_2m_rw(expected_phys_2m) {
+        Some(exp) => pte == exp,
+        None => false,
+    }
+}
+
 /// Audits that a 2 MiB DMA range `[dma_base, dma_base + 2 MiB)` is strictly disjoint from
 /// the kernel PE image `[img_base, img_end)` (which contains kernel text, page tables, stacks,
 /// and all Ring-3 domain code/column pages).
@@ -763,6 +854,10 @@ pub proof fn theorem_igpu_dma_confinement(
 
 proof fn lemma_silicon_vtd_witnesses()
 {
+    // Real MSI Stealth 16 DRHD#0 CAP = 0x01c0_000c_4066_0462: SAGAW=4 (4-level), SLLPS[0]=1 (2M), ESRTPS=0
+    assert(((0x01c0_000c_4066_0462u64 >> 8u64) & 0x1Fu64) == 4u64) by (bit_vector);
+    assert(((0x01c0_000c_4066_0462u64 >> 34u64) & 1u64) == 1u64) by (bit_vector);
+    assert(((0x01c0_000c_4066_0462u64 >> 63u64) & 1u64) == 0u64) by (bit_vector);
     assert(((0x00d2_008c_4066_0462u64 >> 8u64) & 0x1Fu64) == 4u64) by (bit_vector);
     assert((0x0000_0000_00f0_50dau64 & 1u64) == 0u64) by (bit_vector);
     assert(((0x0000_0000_00f0_50dau64 >> 1u64) & 1u64) == 1u64) by (bit_vector);

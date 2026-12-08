@@ -79,22 +79,31 @@ pub fn run_60hz_and_144hz_beats(
                 if !dom1_col_state.can_read_same_beat(beat) {
                     halt_with_fatal("FATAL: Domain 1 DomainColState commit_clean invariant failed\n");
                 }
+                sum = trap.rax;
+                last_cpl = trap.cs & 3;
+                let col0 = rt.read_dom1_col_u64(0);
+                let col63 = rt.read_dom1_col_u64(63);
+                let b_val = rt.restore_col_b_ro_and_read();
+                col_b_ok = (b_val == sentinel) as u64;
+
+                if sum != expected_sum || col0 != 42 || col63 != 483 || col_b_ok == 0 {
+                    halt_with_fatal("FATAL: Ring-3 Domain 1 smoke block output/isolation mismatch!\n");
+                }
             } else if cls == ExitClass::CleanExitOverrunSmi {
+                // Hardware torn-column defense on production DOM1: unmap -> zero -> remap!
                 dom1_col_state.mark_torn();
+                rt.unmap_dom1_col_on_torn();
+                rt.fill_dom1_col_prefix(0, 4096);
+                rt.remap_dom1_col_after_zero();
                 dom1_col_state.reset_after_zero();
+                let b_val = rt.restore_col_b_ro_and_read();
+                col_b_ok = (b_val == sentinel) as u64;
+                if col_b_ok == 0 {
+                    halt_with_fatal("FATAL: Ring-3 Domain 1 COL_B isolation mismatch after SMI shed!\n");
+                }
+                last_cpl = trap.cs & 3;
             } else {
                 halt_with_fatal("FATAL: Domain 1 Ring-3 ud2 beat did not exit cleanly!\n");
-            }
-
-            sum = trap.rax;
-            last_cpl = trap.cs & 3;
-            let col0 = rt.read_dom1_col_u64(0);
-            let col63 = rt.read_dom1_col_u64(63);
-            let b_val = rt.restore_col_b_ro_and_read();
-            col_b_ok = (b_val == sentinel) as u64;
-
-            if sum != expected_sum || col0 != 42 || col63 != 483 || col_b_ok == 0 {
-                halt_with_fatal("FATAL: Ring-3 Domain 1 smoke block output/isolation mismatch!\n");
             }
         }
 
@@ -182,6 +191,8 @@ pub fn run_60hz_and_144hz_beats(
         while clock.observe(rdtsc_now().raw()) < tgt {
             pause_spin();
         }
+        rt.isolate_dom1_columns_for_beat();
+        let smi144_before = read_smi_count(is_hv);
         let (trap144, dl144) = rt.run_dom1_ud2(
             dom1_slot,
             VirtAddr::new(USER_COL_VA),
@@ -189,20 +200,27 @@ pub fn run_60hz_and_144hz_beats(
             beat144_ticks,
         );
         let done144 = clock.observe(rdtsc_now().raw());
+        let smi144_delta = read_smi_count(is_hv).wrapping_sub(smi144_before);
         let cls144 = classify_exit_ud2(
             trap144.vec as u8,
             trap144.err,
             trap144.cs as u16,
             trap144.rip,
             expected_ud2_rip,
-            0,
+            smi144_delta,
             done144,
             dl144.raw(),
         );
-        if (cls144 != ExitClass::CleanExit && cls144 != ExitClass::CleanExitOverrunSmi)
-            || trap144.rax != expected_sum
-        {
+        if cls144 == ExitClass::CleanExitOverrunSmi {
+            rt.unmap_dom1_col_on_torn();
+            rt.fill_dom1_col_prefix(0, 4096);
+            rt.remap_dom1_col_after_zero();
+        } else if cls144 != ExitClass::CleanExit || trap144.rax != expected_sum {
             halt_with_fatal("FATAL: Ring-3 144 Hz ud2 beat failed\n");
+        }
+        let b144_sentinel = rt.restore_col_b_ro_and_read();
+        if b144_sentinel != sentinel {
+            halt_with_fatal("FATAL: Ring-3 144 Hz COL_B isolation mismatch\n");
         }
         rt.paint_heartbeat(b144.wrapping_add(15));
         store_fence();

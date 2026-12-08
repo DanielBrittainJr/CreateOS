@@ -207,7 +207,7 @@ pub fn count_honest_asm_lines(raw: &str) -> usize {
 
     while i < n {
         let mut kw_end = None;
-        for kw in ["global_asm", "asm"] {
+        for kw in ["global_asm", "naked_asm", "asm"] {
             let kb = kw.as_bytes();
             if i + kb.len() <= n
                 && &cb[i..i + kb.len()] == kb
@@ -257,7 +257,15 @@ pub fn count_honest_asm_lines(raw: &str) -> usize {
                                     && s != "r\""
                                     && s != "\""
                                 {
-                                    total += 1;
+                                    // MED-2: Count semicolon-separated instructions on a single line!
+                                    let mut parts = 0usize;
+                                    for part in s.split(';') {
+                                        let pt = part.trim().trim_matches('"').trim();
+                                        if !pt.is_empty() && !pt.starts_with("//") {
+                                            parts += 1;
+                                        }
+                                    }
+                                    total += parts.max(1);
                                 }
                             }
                         }
@@ -317,17 +325,59 @@ pub fn scan_trust_str(
     };
 
     let tn = toks.len();
+    let mut attr_depth = 0usize;
     for k in 0..tn {
         let t = toks[k].text.as_str();
         let ln = toks[k].line;
         let next = if k + 1 < tn { toks[k + 1].text.as_str() } else { "" };
         let next2 = if k + 2 < tn { toks[k + 2].text.as_str() } else { "" };
 
+        // Track `#[ ... ]` and `#![ ... ]` attribute brackets for linker/path attribute bans.
+        if t == "#" && (next == "[" || (next == "!" && next2 == "[")) && attr_depth == 0 {
+            attr_depth = 1;
+        } else if attr_depth > 0 {
+            if t == "[" {
+                if k > 0 && toks[k - 1].text != "#" && !(k > 1 && toks[k - 2].text == "#" && toks[k - 1].text == "!") {
+                    attr_depth += 1;
+                }
+            } else if t == "]" {
+                attr_depth -= 1;
+            }
+        }
+
+        if attr_depth > 0 {
+            match t {
+                "no_mangle" | "export_name" | "link_section" | "link_name" => {
+                    push_hit(ln, "linker_attr", "forbidden linker attribute");
+                }
+                "path" if next == "=" => {
+                    push_hit(ln, "path_attr", "forbidden `#[path = ...]` attribute");
+                }
+                _ => {}
+            }
+        }
+
         match t {
-            "assume" if next == "(" => push_hit(ln, "assume", "forbidden `assume`"),
-            "admit" if next == "(" => push_hit(ln, "admit", "forbidden `admit`"),
-            "verifier" | "verus" if next == "::" && next2 == "external" => {
-                push_hit(ln, "external", "forbidden `external`");
+            // HIGH-4: Ban ANY `assume`/`admit` token (closes `(assume)(false)` & `let f = assume;`)
+            "assume" => push_hit(ln, "assume", "forbidden `assume`"),
+            "admit" => push_hit(ln, "admit", "forbidden `admit`"),
+            // HIGH-4: Catch BOTH `#[verifier::external*]` AND `#[verifier(external*)]`
+            "verifier" | "verus"
+                if (next == "::" || next == "(")
+                    && matches!(
+                        next2,
+                        "external"
+                            | "external_body"
+                            | "external_fn_specification"
+                            | "external_type_specification"
+                            | "external_trait_specification"
+                            | "external_trait_extension"
+                            | "external_derive"
+                            | "assume_termination"
+                            | "admit"
+                    ) =>
+            {
+                push_hit(ln, "external", "forbidden Verus external/trust escape");
             }
             "external_body" => push_hit(ln, "external_body", "forbidden `external_body`"),
             "external_fn_specification" => {
@@ -339,6 +389,18 @@ pub fn scan_trust_str(
             "external_type_specification" => {
                 push_hit(ln, "external_type_specification", "forbidden `external_type_specification`");
             }
+            "external_trait_specification" => {
+                push_hit(ln, "external_trait_specification", "forbidden `external_trait_specification`");
+            }
+            "external_trait_extension" => {
+                push_hit(ln, "external_trait_extension", "forbidden `external_trait_extension`");
+            }
+            "external_derive" => {
+                push_hit(ln, "external_derive", "forbidden `external_derive`");
+            }
+            "assume_termination" => {
+                push_hit(ln, "assume_termination", "forbidden `assume_termination`");
+            }
             "exec_allows_no_decreases_clause" => {
                 push_hit(ln, "exec_allows_no_decreases_clause", "forbidden `exec_allows_no_decreases_clause`");
             }
@@ -349,7 +411,7 @@ pub fn scan_trust_str(
             }
             "macro_rules" if next == "!" => push_hit(ln, "macro_rules", "forbidden `macro_rules`"),
             "unsafe" => push_hit(ln, "unsafe", "forbidden `unsafe`"),
-            "asm" | "global_asm" if next == "!" => push_hit(ln, "asm", "forbidden `asm`"),
+            "asm" | "global_asm" | "naked_asm" if next == "!" => push_hit(ln, "asm", "forbidden `asm`"),
             "use" => {
                 let mut m = k + 1;
                 while m < tn && toks[m].text != ";" {
@@ -472,19 +534,33 @@ pub fn scan_gate8_totality_str(label: &str, raw: &str) -> Vec<String> {
                     j += 1;
                 }
             }
-            if j < toks.len()
-                && toks[j]
-                    .text
-                    .chars()
-                    .next()
-                    .map_or(false, |c| c.is_ascii_alphabetic())
-            {
-                let ty = toks[j].text.clone();
-                while j < toks.len() && toks[j].text != "{" && toks[j].text != ";" {
-                    j += 1;
+            // MED-1: Resolve last path segment before `{`/`<`/`where` (handles `impl crate::Foo` & `impl Trait for crate::Foo`)
+            let mut ty: Option<String> = None;
+            let mut gen_depth = 0usize;
+            while j < toks.len() && toks[j].text != "{" && toks[j].text != ";" {
+                let w = toks[j].text.as_str();
+                if w == "<" {
+                    gen_depth += 1;
+                } else if w == ">" {
+                    gen_depth = gen_depth.saturating_sub(1);
+                } else if gen_depth == 0 {
+                    if w == "where" {
+                        while j < toks.len() && toks[j].text != "{" && toks[j].text != ";" {
+                            j += 1;
+                        }
+                        break;
+                    } else if w.chars().next().map_or(false, |c| c.is_ascii_alphabetic())
+                        && w != "for"
+                        && w != "const"
+                    {
+                        ty = Some(toks[j].text.clone());
+                    }
                 }
-                if j < toks.len() && toks[j].text == "{" {
-                    current_impl_struct = Some(ty);
+                j += 1;
+            }
+            if j < toks.len() && toks[j].text == "{" {
+                if let Some(tname) = ty {
+                    current_impl_struct = Some(tname);
                     impl_brace_depth = brace_depth + 1;
                 }
             }
@@ -543,10 +619,16 @@ pub fn scan_gate8_totality_str(label: &str, raw: &str) -> Vec<String> {
                     let w = toks[k].text.as_str();
                     match w {
                         "(" => pdepth += 1,
-                        ")" => pdepth = pdepth.saturating_sub(1),
+                        ")" => {
+                            pdepth = pdepth.saturating_sub(1);
+                            if pdepth == 0 {
+                                adepth = 0;
+                            }
+                        }
+                        "->" | "where" if pdepth == 0 => adepth = 0,
                         "<" => adepth += 1,
                         ">" => adepth = adepth.saturating_sub(1),
-                        "{" | ";" if pdepth == 0 => break,
+                        "{" | "}" | ";" if pdepth == 0 => break,
                         "requires" if pdepth == 0 && adepth == 0 => {
                             violations.push(format!(
                                 "{label}:{}: Gate 8 violation: `pub fn {fn_name}` (line {pub_line}) has a `requires` clause; public exec edge API must be total",

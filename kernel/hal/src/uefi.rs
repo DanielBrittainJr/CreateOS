@@ -6,6 +6,7 @@ use core::arch::asm;
 use core::ffi::c_void;
 use core::mem::offset_of;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use ptable::PageRights;
 
@@ -13,9 +14,13 @@ use crate::cpu::{fatal_halt, probe_cpu_features};
 use crate::types::{BootInfo, ExitedBoot, GopInfo, PhysAddr, UefiBoot};
 
 static mut MMAP_BUF: [u8; 65536] = [0u8; 65536];
+static BOOT_ACQUIRED: AtomicBool = AtomicBool::new(false);
 
-/// Called ONLY from the tiny UEFI entry stub in `kernel/src/main.rs`.
+/// Called ONLY ONCE from the tiny UEFI entry stub in `kernel/src/main.rs`.
 pub unsafe fn acquire_boot(image_handle: *mut c_void, st_raw: *mut c_void) -> UefiBoot {
+    if BOOT_ACQUIRED.swap(true, Ordering::SeqCst) {
+        fatal_halt("FATAL: acquire_boot() called more than once\n");
+    }
     UefiBoot::from_raw(image_handle, st_raw)
 }
 
@@ -380,7 +385,7 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
                     let seg_num = r_u16(tbl, off.wrapping_add(6));
                     let r_base = r_u64(tbl, off.wrapping_add(8));
                     let r_limit = r_u64(tbl, off.wrapping_add(16));
-                    if seg_num == 0 && r_base <= r_limit && info.igpu_rmrr_count < 4 {
+                    if seg_num == 0 && r_base <= r_limit {
                         let mut ds = off.wrapping_add(24);
                         let end = off.wrapping_add(slen);
                         let mut matches_igpu = false;
@@ -403,6 +408,9 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
                         }
                         if matches_igpu {
                             let k = info.igpu_rmrr_count;
+                            if k >= 4 {
+                                fatal_halt("FATAL: ACPI DMAR declared >4 iGPU RMRR ranges\n");
+                            }
                             *info.igpu_rmrr_base.as_mut_ptr().add(k) = r_base;
                             *info.igpu_rmrr_limit.as_mut_ptr().add(k) = r_limit;
                             info.igpu_rmrr_count = k.wrapping_add(1);

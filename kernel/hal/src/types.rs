@@ -34,10 +34,10 @@ use crate::kpti::{
     KPTI_ENTRY_STACK, KPTI_GDT_PAGE,
 };
 use crate::paging::{
-    remap_dom2_col_clean, sweep_kernel_cr3_exhaustive, unmap_dom2_col_torn, KernelPtSweepReport,
-    build_and_audit_kpti_domains, init_dom1_column_sentinels, isolate_col_a_and_unmap_col_b,
-    restore_col_b_ro_and_read, setup_m2b_paging_and_pat, COL_A_PAGE, KERNEL_SECRET_PAGE,
-    PT_POOL_COUNT,
+    remap_dom1_col_clean, remap_dom2_col_clean, sweep_kernel_cr3_exhaustive, unmap_dom1_col_torn,
+    unmap_dom2_col_torn, KernelPtSweepReport, build_and_audit_kpti_domains,
+    init_dom1_column_sentinels, isolate_col_a_and_unmap_col_b, restore_col_b_ro_and_read,
+    setup_m2b_paging_and_pat, COL_A_PAGE, KERNEL_SECRET_PAGE, PT_POOL_COUNT,
 };
 use crate::pci::{seal_pci_and_unmap_ecam, PciSealStats};
 use crate::ring3::{
@@ -505,7 +505,7 @@ impl PciSealed {
             };
 
             // Exhaustive 4-level Verus-proved hardware sweep of live Kernel CR3 AFTER ECAM & DMAR unmap!
-            let sweep_rep = sweep_kernel_cr3_exhaustive(boot_pe());
+            let sweep_rep = sweep_kernel_cr3_exhaustive(boot_pe(), boot_acpi(), false);
 
             // Planted Fault #5 (DMAR) and #3 (ECAM) hooks (no-ops in normal builds)
             faults::maybe_trigger_dmar_fault(boot_acpi().dmar0_base);
@@ -875,6 +875,20 @@ impl KernelRuntime {
 
     pub fn fill_dom1_col_prefix(&mut self, val: u8, len: usize) {
         unsafe { zero_dom1_col_prefix(val, len); }
+    }
+
+    pub fn unmap_dom1_col_on_torn(&mut self) {
+        unsafe { unmap_dom1_col_torn(); }
+    }
+
+    pub fn remap_dom1_col_after_zero(&mut self) {
+        unsafe { remap_dom1_col_clean(); }
+    }
+
+    /// Runs the final post-Step-12 exhaustive 4-level Kernel CR3 sweep with VA==PA identity
+    /// verification and explicit unmap/S_RO checks on ECAM, DMAR, IOAPIC, GDT, IDT, VT-d & XSAVE.
+    pub fn audit_final_kernel_cr3(&self) -> KernelPtSweepReport {
+        unsafe { sweep_kernel_cr3_exhaustive(boot_pe(), boot_acpi(), true) }
     }
 
     pub fn zero_dom2_col(&mut self, _cap: &mut Dom2SelfTestCap) {

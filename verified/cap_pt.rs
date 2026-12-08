@@ -40,7 +40,13 @@ pub const PTE_PCD: u64 = 1u64 << 4;
 pub const PTE_A: u64 = 1u64 << 5;
 pub const PTE_D: u64 = 1u64 << 6;
 pub const PTE_PS: u64 = 1u64 << 7;
+pub const PTE_G: u64 = 1u64 << 8;
 pub const PTE_XD: u64 = 1u64 << 63;
+pub const PTE_ADDR_MASK_4K: u64 = 0x000F_FFFF_FFFF_F000;
+pub const PTE_ADDR_MASK_2M: u64 = 0x000F_FFFF_FFE0_0000;
+pub const PTE_RESERVED_HIGH_MASK: u64 = 0x7FF0_0000_0000_0000;
+pub const PTE_2M_MBZ_MASK: u64 = 0x0000_0000_001F_E000;
+pub const MAX_PHYS_ADDR_39: u64 = 1u64 << 39;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum FrameType {
@@ -99,6 +105,9 @@ pub open spec fn allowed_rights_spec(view: View, ft: FrameType) -> Rights {
                 present: true, user: false, writable: false, executable: true,
                 pat_wc: false, pat_uc: false,
             },
+            // Note: `FrameType::PageTable` models the target steady-state read-only PT policy;
+            // in Milestone 1 HAL, live page-table pools stay S_RW in Kernel CR3 for dynamic
+            // DOM1/DOM2 column/code swaps (explicitly documented in SECURITY-MODEL.md).
             FrameType::KRo | FrameType::KptiRo | FrameType::PageTable => Rights {
                 present: true, user: false, writable: false, executable: false,
                 pat_wc: false, pat_uc: false,
@@ -875,15 +884,28 @@ pub fn audit_kernel_cr3_link(entry: u64) -> (ok: bool)
 
 /// Total Executable Kernel CR3 Leaf Auditor (Gate 8: ZERO `requires`).
 /// Verifies bit-for-bit on EVERY present 2 MiB or 4 KiB leaf in Kernel `PML4`:
-///   - `P == 1`
-///   - `U/S == 0` (zero Ring-3 accessible mappings anywhere in Kernel CR3)
+///   - `P == 1`, `U/S == 0`, `G == 0`, `PS == is_2m`
+///   - Strict identity mapping `PA == expected_va < 512 GiB` (eliminates physical-frame W^X aliasing!)
+///   - Reserved high bits `[62:52]` == 0 and 2 MiB MBZ bits `[20:13]` == 0
+///   - Non-WB (`PWT | PCD != 0`, i.e., UC/WC MMIO/GOP) strictly non-executable (`NX == 1`)
 ///   - Global W^X: NEVER `R/W == 1 && NX == 0`
 ///   - Strict Code Pinning: executable (`NX == 0`) ONLY when `!is_2m && allow_exec`
-///   - `PS == 1` iff `is_2m`
-pub fn audit_kernel_cr3_leaf(pte: u64, is_2m: bool, allow_exec: bool) -> (ok: bool)
+pub fn audit_kernel_cr3_leaf(
+    pte: u64,
+    expected_va: u64,
+    is_2m: bool,
+    allow_exec: bool,
+) -> (ok: bool)
     ensures
         ok ==> pte_is_present(pte),
         ok ==> !pte_is_user(pte),
+        ok ==> (pte & PTE_G) == 0u64,
+        ok ==> (pte & PTE_RESERVED_HIGH_MASK) == 0u64,
+        ok ==> (is_2m ==> (pte & PTE_2M_MBZ_MASK) == 0u64),
+        ok ==> (is_2m ==> (pte & PTE_ADDR_MASK_2M) == expected_va),
+        ok ==> (!is_2m ==> (pte & PTE_ADDR_MASK_4K) == expected_va),
+        ok ==> expected_va < MAX_PHYS_ADDR_39,
+        ok ==> (((pte & (PTE_PWT | PTE_PCD)) != 0u64) ==> !pte_is_executable(pte)),
         ok ==> !(pte_is_writable(pte) && pte_is_executable(pte)),
         ok ==> (pte_is_executable(pte) ==> (!is_2m && allow_exec)),
         ok ==> (pte_is_ps(pte) <==> is_2m),
@@ -892,9 +914,22 @@ pub fn audit_kernel_cr3_leaf(pte: u64, is_2m: bool, allow_exec: bool) -> (ok: bo
     let writable = (pte & PTE_RW) != 0u64;
     let user = (pte & PTE_US) != 0u64;
     let ps = (pte & PTE_PS) != 0u64;
+    let global = (pte & PTE_G) != 0u64;
+    let reserved = (pte & PTE_RESERVED_HIGH_MASK) != 0u64;
+    let non_wb = (pte & (PTE_PWT | PTE_PCD)) != 0u64;
     let executable = (pte & PTE_XD) == 0u64;
 
-    if !present || user || (ps != is_2m) {
+    if !present || user || global || reserved || (ps != is_2m) || expected_va >= MAX_PHYS_ADDR_39 {
+        return false;
+    }
+    if is_2m {
+        if (pte & PTE_2M_MBZ_MASK) != 0u64 || (pte & PTE_ADDR_MASK_2M) != expected_va {
+            return false;
+        }
+    } else if (pte & PTE_ADDR_MASK_4K) != expected_va {
+        return false;
+    }
+    if non_wb && executable {
         return false;
     }
     if writable && executable {

@@ -170,7 +170,8 @@ pub(crate) unsafe fn apply_t8_and_spec_ctrl(features: &CpuFeatures) -> (T8SealRe
     wrmsr(0xC000_0084, 0);
 
     // H4: Speculation controls (IBRS + RRSBA_DIS_S + BHI_DIS_S + initial IBPB)
-    let cp7_0 = cpuid(7, 0);
+    let max_leaf = cpuid(0, 0).0;
+    let cp7_0 = if max_leaf >= 7 { cpuid(7, 0) } else { (0, 0, 0, 0) };
     let has_ibrs_ibpb = (cp7_0.3 & (1u32 << 26)) != 0;
     ptr::write_volatile(ptr::addr_of_mut!(HAS_IBRS_IBPB_GLOBAL), has_ibrs_ibpb);
     let mut spec_ctrl_val = 0u64;
@@ -188,8 +189,7 @@ pub(crate) unsafe fn apply_t8_and_spec_ctrl(features: &CpuFeatures) -> (T8SealRe
         wrmsr(0x48, spec_ctrl_val);
         wrmsr(0x49, 1); // Initial IBPB flush
     }
-    let max_leaf = cpuid(0, 0).0;
-    let cp7_0_edx = if max_leaf >= 7 { cpuid(7, 0).3 } else { 0 };
+    let cp7_0_edx = cp7_0.3;
     let is_hybrid = (cp7_0_edx & (1u32 << 15)) != 0;
     let bsp_core_type = if max_leaf >= 0x1A { (cpuid(0x1A, 0).0 >> 24) & 0xFF } else { 0 };
     let bsp_is_pcore = !is_hybrid || bsp_core_type == 0x40;
@@ -214,6 +214,10 @@ pub(crate) unsafe fn apply_t8_and_spec_ctrl(features: &CpuFeatures) -> (T8SealRe
 }
 
 pub(crate) unsafe fn enable_avx2_xcr0(features: &CpuFeatures) -> (u64, u32) {
+    let max_leaf = cpuid(0, 0).0;
+    if max_leaf < 0xD {
+        fatal_halt("FATAL: CPUID max_leaf < 0xD; cannot probe AVX2/XSAVE\n");
+    }
     let c1 = cpuid(1, 0);
     let c7 = cpuid(7, 0);
     let has_xsave = (c1.2 & (1u32 << 26)) != 0;

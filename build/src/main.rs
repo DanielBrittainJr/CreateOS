@@ -98,6 +98,200 @@ struct BuildMetrics {
     build_verified_items: usize,
 }
 
+fn run_qemu_with_cpu(
+    lock: &ToolLock,
+    out_dir: &Path,
+    esp_subdir: &str,
+    log_name: &str,
+    cpu_model: &str,
+    timeout: Duration,
+) -> Result<(String, bool), String> {
+    let esp_dir = out_dir.join(esp_subdir);
+    let serial_log = out_dir.join(log_name);
+    let _ = fs::remove_file(&serial_log);
+
+    let args: Vec<String> = vec![
+        "-machine".into(), "q35,kernel-irqchip=split".into(),
+        "-device".into(), "intel-iommu".into(),
+        "-cpu".into(), cpu_model.into(),
+        "-m".into(), "256M".into(),
+        "-drive".into(), format!("if=pflash,format=raw,readonly=on,file={}", lock.ovmf_fd()?.path.display()),
+        "-drive".into(), format!("format=raw,file=fat:rw:{}", esp_dir.display()),
+        "-serial".into(), format!("file:{}", serial_log.display()),
+        "-display".into(), "none".into(),
+        "-no-reboot".into(),
+    ];
+
+    let res = run_command_with_timeout(&lock.qemu_exe()?.path, &args, None, &[], timeout)?;
+    let txt = fs::read_to_string(&serial_log).unwrap_or_default();
+    Ok((txt, !res.timed_out))
+}
+
+fn build_standalone_efi(
+    lock: &ToolLock,
+    root: &Path,
+    out_dir: &Path,
+    src_path: &Path,
+    job_name: &str,
+    esp_subdir: &str,
+    cache_dir: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    let esp_boot = out_dir.join(esp_subdir).join("EFI").join("BOOT");
+    fs::create_dir_all(&esp_boot).map_err(|e| e.to_string())?;
+    let efi_out = esp_boot.join("BOOTX64.EFI");
+    let map_out = out_dir.join(format!("{job_name}.map"));
+    let dep_out = out_dir.join(format!("{job_name}.d"));
+
+    let args: Vec<String> = vec![
+        "--edition".into(), "2021".into(),
+        "--target".into(), "x86_64-pc-windows-msvc".into(),
+        "-C".into(), "panic=abort".into(),
+        "-C".into(), "overflow-checks=on".into(),
+        "-C".into(), "opt-level=2".into(),
+        "-C".into(), "target-feature=-sse,-sse2".into(),
+        "-C".into(), "no-vectorize-loops".into(),
+        "-C".into(), "no-vectorize-slp".into(),
+        "-C".into(), "linker=rust-lld".into(),
+        "-C".into(), "linker-flavor=lld-link".into(),
+        "-C".into(), "link-arg=/subsystem:efi_application".into(),
+        "-C".into(), "link-arg=/entry:efi_main".into(),
+        "-C".into(), "link-arg=/nodefaultlib".into(),
+        "-C".into(), "link-arg=/Brepro".into(),
+        "-C".into(), "link-arg=/DEBUG:NONE".into(),
+        "-C".into(), format!("link-arg=/map:{}", map_out.display()),
+    ];
+
+    let outputs = vec![
+        ("BOOTX64.EFI".into(), efi_out.clone()),
+        (format!("{job_name}.map"), map_out.clone()),
+    ];
+
+    let res = compile_rustc_with_depfile(
+        lock,
+        root,
+        job_name,
+        src_path,
+        &[],
+        &args,
+        &outputs,
+        &dep_out,
+        cache_dir,
+        Duration::from_secs(60),
+    )?;
+    if !res.undeclared_reads.is_empty() {
+        return Err(format!("R3 UNDECLARED READS in {job_name}: {:?}", res.undeclared_reads));
+    }
+    if !res.ok {
+        return Err(format!("FAIL compiling {job_name}:\n{}", res.log));
+    }
+    Ok((efi_out, map_out))
+}
+
+fn run_probe_m1b(lock: &ToolLock, root: &Path, run_qemu: bool) -> Result<(), String> {
+    let out_dir = root.join("out");
+    let cache_dir = out_dir.join("ecs-cache");
+    let src = root.join("probes").join("m1b_probe.rs");
+    let (efi_out, map_out) = build_standalone_efi(
+        lock, root, &out_dir, &src, "probe-m1b", "esp-m1b", &cache_dir,
+    )?;
+    let efi_sha = to_hex(&sha256_file_bytes(&efi_out).map_err(|e| e.to_string())?);
+    let efi_sz = fs::metadata(&efi_out).map_err(|e| e.to_string())?.len();
+    println!("Built M1b probe: {} ({efi_sz} bytes, sha256={efi_sha})", efi_out.display());
+
+    let da = audit_efi_disasm(lock, &efi_out, 0, false)?;
+    let st = inspect_efi_stack(&efi_out, 4096)?;
+    check_map_no_cxx_frame_handler(&map_out)?;
+    if !da.simd_hits.is_empty() || !da.banned_priv_hits.is_empty() || !st.violations.is_empty() {
+        return Err(format!(
+            "FAIL M1b binary gates: simd={:?} priv={:?} stack={:?}",
+            da.simd_hits, da.banned_priv_hits, st.violations
+        ));
+    }
+    println!(
+        "PASS M1b Gates 5/5b/6: 0 SIMD/x87, 0 banned priv, {} .pdata fns, max={}B <= 4096B.",
+        st.entry_count, st.max_single_frame_bytes
+    );
+
+    if run_qemu {
+        let (serial, exited) = run_qemu_with_cpu(
+            lock,
+            &out_dir,
+            "esp-m1b",
+            "qemu-m1b-serial.log",
+            "max",
+            Duration::from_secs(30),
+        )?;
+        if !serial.contains("=== M1B SECURITY PROBE COMPLETE ===") || !serial.contains("FILE_WRITE: code=0") {
+            return Err(format!("FAIL M1b QEMU (exited={exited}):\n{serial}"));
+        }
+        println!("PASS M1b QEMU (exited={exited}, FILE_WRITE verified inside UEFI):");
+        println!("{serial}");
+    }
+    Ok(())
+}
+
+fn run_spike_ring3(lock: &ToolLock, root: &Path, run_qemu: bool) -> Result<(), String> {
+    let out_dir = root.join("out");
+    let cache_dir = out_dir.join("ecs-cache");
+    let src = root.join("probes").join("ring3_spike.rs");
+    let (efi_out, map_out) = build_standalone_efi(
+        lock, root, &out_dir, &src, "spike-ring3", "esp-ring3", &cache_dir,
+    )?;
+    let efi_sha = to_hex(&sha256_file_bytes(&efi_out).map_err(|e| e.to_string())?);
+    let efi_sz = fs::metadata(&efi_out).map_err(|e| e.to_string())?.len();
+    println!("Built Ring-3 KPTI spike: {} ({efi_sz} bytes, sha256={efi_sha})", efi_out.display());
+
+    let da = audit_efi_disasm(lock, &efi_out, 0, false)?;
+    let st = inspect_efi_stack(&efi_out, 4096)?;
+    check_map_no_cxx_frame_handler(&map_out)?;
+    if !da.simd_hits.is_empty() || !da.banned_priv_hits.is_empty() || !st.violations.is_empty() {
+        return Err(format!(
+            "FAIL Ring-3 spike binary gates: simd={:?} priv={:?} stack={:?}",
+            da.simd_hits, da.banned_priv_hits, st.violations
+        ));
+    }
+    let kpti_sz = da.kpti_vsize.unwrap_or(0);
+    if kpti_sz == 0 || kpti_sz > 4096 {
+        return Err(format!("FAIL Ring-3 spike: .kpti section missing or > 4096B (vsize={kpti_sz})"));
+    }
+    let census_str: Vec<String> = da.priv_census.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    println!(
+        "PASS Ring-3 Spike Gates 5/5b/6: 0 SIMD/x87, 0 banned priv, .kpti={}B <= 4096B, {} .pdata fns (max={}B <= 4096B), census: {}.",
+        kpti_sz, st.entry_count, st.max_single_frame_bytes, census_str.join(", ")
+    );
+
+    if run_qemu {
+        let (serial, exited) = run_qemu_with_cpu(
+            lock,
+            &out_dir,
+            "esp-ring3",
+            "qemu-ring3-serial.log",
+            "max",
+            Duration::from_secs(30),
+        )?;
+        let required = [
+            "R3_SPIKE_T1_GDT_KPTI: PASS",
+            "R3_SPIKE_T2_EXIT_BY_FAULT: PASS",
+            "R3_SPIKE_T3_DF_CLD_CLAC: PASS",
+            "R3_SPIKE_T4_KREAD_PF: PASS",
+            "R3_SPIKE_T5_PRIV_TSD_GP: PASS",
+            "R3_SPIKE_T6_SSE_TRAP: PASS",
+            "R3_SPIKE_T7_SYSCALL_UD: PASS",
+            "R3_SPIKE_T8_PREEMPT_IDLE: PASS",
+            "=== SPIKE_RING3_ALL_8_PASS ===",
+        ];
+        let missing: Vec<&str> = required.iter().copied().filter(|m| !serial.contains(m)).collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "FAIL Ring-3 spike QEMU (exited={exited}): missing {missing:?}\n{serial}"
+            ));
+        }
+        println!("PASS Ring-3 Spike QEMU (exited={exited}, 8/8 checks verified):");
+        println!("{serial}");
+    }
+    Ok(())
+}
+
 fn run_qemu_once(
     lock: &ToolLock,
     out_dir: &Path,
@@ -670,6 +864,8 @@ fn print_usage() {
          \x20 self-test\n\
          \x20 prove\n\
          \x20 build [--no-qemu]\n\
+         \x20 probe-m1b [--no-qemu]\n\
+         \x20 spike-ring3 [--no-qemu]\n\
          \x20 check-trust <file> [--allow a,b] [--max-asm-lines N] [--ban-std]\n\
          \x20 check-totality <file>\n\
          \x20 check-efi <efi> [--max-frame-bytes N] [--allow-max-ldmxcsr N] [--allow-kpti-xrstor]"
@@ -716,6 +912,14 @@ fn real_main() -> Result<(), String> {
         "build" => {
             let no_qemu = rest.iter().any(|a| a == "--no-qemu");
             run_pipeline(&lock, &root, false, !no_qemu)
+        }
+        "probe-m1b" => {
+            let no_qemu = rest.iter().any(|a| a == "--no-qemu");
+            run_probe_m1b(&lock, &root, !no_qemu)
+        }
+        "spike-ring3" => {
+            let no_qemu = rest.iter().any(|a| a == "--no-qemu");
+            run_spike_ring3(&lock, &root, !no_qemu)
         }
         "check-trust" => {
             let file = PathBuf::from(rest.first().ok_or("check-trust requires <file>")?);

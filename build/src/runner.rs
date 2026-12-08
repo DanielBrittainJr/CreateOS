@@ -694,7 +694,7 @@ pub fn compile_rustc_with_depfile(
     }
 
     let cache_key = compute_recipe_key(
-        "rustc-depfile-v1",
+        "rustc-depfile-v2",
         job_name,
         &tool_hashes,
         rustc_args,
@@ -717,9 +717,6 @@ pub fn compile_rustc_with_depfile(
     }
     let _ = fs::remove_file(depfile_path);
 
-    let mut cmd_args = rustc_args.to_vec();
-    cmd_args.push("--emit=dep-info,link".into());
-    cmd_args.push(format!("-o"));
     // Primary output is always outputs[0]
     let primary_out = outputs
         .first()
@@ -727,12 +724,17 @@ pub fn compile_rustc_with_depfile(
     if let Some(p) = primary_out.1.parent() {
         let _ = fs::create_dir_all(p);
     }
-    cmd_args.push(primary_out.1.to_string_lossy().into_owned());
+    let _ = fs::remove_file(&primary_out.1);
+
+    let mut cmd_args = rustc_args.to_vec();
+    cmd_args.push(format!(
+        "--emit=dep-info={},link={}",
+        depfile_path.display(),
+        primary_out.1.display()
+    ));
     cmd_args.push(src_file.to_string_lossy().into_owned());
 
-    // Note: rustc writes `<primary_out_stem>.d` next to primary_out when `--emit=dep-info,link`
-    let emitted_d = primary_out.1.with_extension("d");
-    let _ = fs::remove_file(&emitted_d);
+    let emitted_d = depfile_path.to_path_buf();
 
     let res = run_command_with_timeout(
         &lock.rustc_exe()?.path,
@@ -764,7 +766,7 @@ pub fn compile_rustc_with_depfile(
             emitted_d.display()
         ));
     }
-    let _ = fs::copy(&emitted_d, depfile_path);
+    // depfile already emitted directly to depfile_path
 
     // Enforce R3: zero undeclared repo-internal reads!
     let undeclared = verify_depfile_reads(&emitted_d, repo_root, &all_declared_paths)?;

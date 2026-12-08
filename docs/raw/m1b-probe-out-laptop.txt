@@ -1,0 +1,64 @@
+=== CREATEOS v2 M1B SECURITY HARDWARE PROBE ===
+CTRL_REGS: cr0=0x80010013 cr3=0x5bc01000 cr4=0x668 rflags=0x202
+UEFI_SELS: cs=0x38 ds=0x30 es=0x30 fs=0x30 gs=0x30 ss=0x30 tr=0x0 ldtr=0x0
+GDTR: base=0x67bbd000 lim=0x47 IDTR: base=0x5f36f018 lim=0xfff
+  GDT[0] sel=0x0 raw=0x0000000000000000
+  GDT[1] sel=0x8 raw=0x00cf92000000ffff
+  GDT[2] sel=0x10 raw=0x00cf9f000000ffff
+  GDT[3] sel=0x18 raw=0x00cf93000000ffff
+  GDT[4] sel=0x20 raw=0x00cf9a000000ffff
+  GDT[5] sel=0x28 raw=0x008f9a000000ffff
+  GDT[6] sel=0x30 raw=0x00cf93000000ffff
+  GDT[7] sel=0x38 raw=0x00af9b000000ffff
+  GDT[8] sel=0x40 raw=0x0000000000000000
+CPUID_01: eax=0xb06a2 ecx=0x77fafbff edx=0xbfebfbff hv=0 pcid=1 tsc_dl=1 xsave=1 osxsave=0 avx=1
+CPUID_07_0: max_sub=2 ebx=0x239c27eb ecx=0x984007ac edx=0xfc18c410
+  SEC_FEATS: fsgsbase=1 avx2=1 smep=1 invpcid=1 smap=1 umip=1 pku=1 cet_ss=1 la57=0 md_clear=1 ibrs_ibpb=1 stibp=1 l1d_flush=1 arch_cap=1 core_cap=1 ssbd=1
+CPUID_07_2: edx=0x1f psfd=1 ipred_ctrl=1 rrsba_ctrl=1 bhi_ctrl=1 mcdt_no=0
+CPUID_0D: xcr0_mask=0x207 cur_sz=832 max_sz=2696 sub1_eax=0xf sub1_sz=832
+CPUID_80000008: phys_bits=39 virt_bits=48
+MSR_APIC_BASE=0xfee00900 x2apic=0 EFER=0xd00 SYSENTER_CS=0x0 UCODE_REV=0x410e
+MSR_MTRRCAP=0x5d0a vcnt=10 wc=1 MTRR_DEF=0xc06
+MSR_ARCH_CAP=0x88fd6b rdcl_no=1 ibrs_all=1 rsba=0 skip_l1dfl=1 ssb_no=0 mds_no=1 pschange_mc_no=1 taa_no=1 pbrsb_no=0
+MSR_SPEC_CTRL=0x0
+MSR_MISC_ENABLE=0x850089 MSR_SMI_COUNT=492
+DMAR_HW: len=136 haw=39 flags=0x5
+  DRHD#0 base=0xfed90000 incl_all=0 seg=0 ver=0x40
+    cap=0x01c0000c40660462 sagaw=0x4 mgaw=39 nfr=1 fro=1024 zlr=1 sllps=0x3
+    ecap=0x0000029a00f0505e c=0 qi=1 ir=1 eim=1 pt=1 iro=1280
+    gsts=0xc0000000 tes=1 ires=0 qies=0 rtaddr=0x5db87000 fsts=0x0 irta=0x0
+  DRHD#1 base=0xfed91000 incl_all=1 seg=0 ver=0x50
+    cap=0x00d2008c40660462 sagaw=0x4 mgaw=39 nfr=1 fro=1024 zlr=1 sllps=0x3
+    ecap=0x0000000000f050da c=0 qi=1 ir=1 eim=1 pt=1 iro=1280
+    gsts=0xc0000000 tes=1 ires=0 qies=0 rtaddr=0x5dae0000 fsts=0x0 irta=0x0
+PCI_ECAM: base=0xc0000000 bus=0..255
+  PCI 0:0.0 vid=0x8086 did=0xa715 cls=0x600 hdr=0x0 cmd=0x6 bme=1 msi=0 msix=0
+  PCI 0:1.0 vid=0x8086 did=0xa70d cls=0x604 hdr=0x1 cmd=0x7 bme=1 msi=1 msix=0
+  PCI 0:2.0 vid=0x8086 did=0xa7a8 cls=0x300 hdr=0x0 cmd=0x7 bme=1 msi=1 msix=0
+  PCI 0:4.0 vid=0x8086 did=0xa71d cls=0x1180 hdr=0x0 cmd=0x0 bme=0 msi=1 msix=0
+  PCI 0:6.0 vid=0x8086 did=0xa74d cls=0x604 hdr=0x1 cmd=0x7 bme=1 msi=1 msix=0
+  PCI 0:6.2 vid=0x8086 did=0xa73d cls=0x604 hdr=0x1 cmd=0x7 bme=1 msi=1 msix=0
+  PCI 0:7.0 vid=0x8086 did=0xa76e cls=0x604 hdr=0x1 cmd=0x7 bme=1 msi=1 msix=0
+  PCI 0:8.0 vid=0x8086 did=0xa74f cls=0x880 hdr=0x0 cmd=0x0 bme=0 msi=1 msix=0
+  PCI 0:13.0 vid=0x8086 did=0xa71e cls=0xc03 hdr=0x0 cmd=0x6 bme=1 msi=1 msix=0
+  PCI 0:13.2 vid=0x8086 did=0xa73e cls=0xc03 hdr=0x0 cmd=0x7 bme=1 msi=1 msix=1
+  PCI 0:20.0 vid=0x8086 did=0x51ed cls=0xc03 hdr=0x0 cmd=0x6 bme=1 msi=1 msix=0
+  PCI 0:20.2 vid=0x8086 did=0x51ef cls=0x500 hdr=0x0 cmd=0x0 bme=0 msi=0 msix=0
+  PCI 0:20.3 vid=0x8086 did=0x51f1 cls=0x280 hdr=0x0 cmd=0x0 bme=0 msi=1 msix=2
+  PCI 0:21.0 vid=0x8086 did=0x51e8 cls=0xc80 hdr=0x0 cmd=0x6 bme=1 msi=0 msix=0
+  PCI 0:22.0 vid=0x8086 did=0x51e0 cls=0x780 hdr=0x0 cmd=0x2 bme=0 msi=1 msix=0
+  PCI 0:28.0 vid=0x8086 did=0x51bd cls=0x604 hdr=0x1 cmd=0x7 bme=1 msi=1 msix=0
+  PCI 0:28.7 vid=0x8086 did=0x51bf cls=0x604 hdr=0x1 cmd=0x7 bme=1 msi=1 msix=0
+  PCI 0:31.0 vid=0x8086 did=0x519d cls=0x601 hdr=0x0 cmd=0x407 bme=1 msi=0 msix=0
+  PCI 0:31.3 vid=0x8086 did=0x51ca cls=0x401 hdr=0x0 cmd=0x0 bme=0 msi=1 msix=0
+  PCI 0:31.4 vid=0x8086 did=0x51a3 cls=0xc05 hdr=0x0 cmd=0x3 bme=0 msi=0 msix=0
+  PCI 0:31.5 vid=0x8086 did=0x51a4 cls=0xc80 hdr=0x0 cmd=0x402 bme=0 msi=0 msix=0
+  PCI 1:0.0 vid=0x10de did=0x2820 cls=0x300 hdr=0x0 cmd=0x0 bme=0 msi=1 msix=0
+  PCI 1:0.1 vid=0x10de did=0x22bd cls=0x403 hdr=0x0 cmd=0x0 bme=0 msi=1 msix=0
+  PCI 3:0.0 vid=0x144d did=0xa80a cls=0x108 hdr=0x0 cmd=0x6 bme=1 msi=1 msix=1
+  PCI 46:0.0 vid=0x10ec did=0x525a cls=0xff00 hdr=0x0 cmd=0x0 bme=0 msi=1 msix=0
+  PCI 47:0.0 vid=0x10ec did=0x3000 cls=0x200 hdr=0x0 cmd=0x7 bme=1 msi=1 msix=1
+PCI_SUMMARY: total_fn=26 bme_enabled=15
+GOP: res=1920x1200 ppsl=1920 fmt=1 fb_base=0x4000000000 fb_size=0x8ca000
+EDID(ACTIVE): size=128 res=1920x1200 pclk_hz=389380000 htot=2080 vtot=1300 nominal_hz_x100=14400
+=== M1B SECURITY PROBE COMPLETE ===

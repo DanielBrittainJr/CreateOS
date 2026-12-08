@@ -348,6 +348,11 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
             ("macro_rules", "macro_rules! m { () => {}; }\n", true),
             ("include_str", "const S: &str = include_str!(\"x\");\n", true),
             ("std_leak", "fn f() { let _ = std::vec::Vec::<u8>::new(); }\n", true),
+            // Adversarial lexer & token-stream stress-test plants (Sonnet 5.5 red-team):
+            ("br_raw_backslash", "fn f() { let _a = br\"\\\"; assume(false); let _b = \"\"; }\n", true),
+            ("cr_raw_backslash", "fn f() { let _a = cr\"\\\"; assume(false); let _b = \"\"; }\n", true),
+            ("split_line_assume", "fn f() { assume\n(false); }\n", true),
+            ("raw_ident_assume", "fn f() { r#assume(false); }\n", true),
         ];
         for (name, code, ban_std) in plants {
             let (v, _) = scan_trust_str(name, code, true, ban_std, &empty_allow);
@@ -364,6 +369,17 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
         );
         if !v_clean.is_empty() {
             return Err(format!("FAIL [Gate 2 clean false positive]: {v_clean:?}"));
+        }
+        // Split-line `asm\n!(...)` & brace-delimited `asm!{...}` honest asm counter checks
+        let split_asm = "fn bad() { unsafe { core::arch::asm\n!(\n\"nop\"\n); } }\n";
+        let (v_split, n_split) = scan_trust_str("split_asm.rs", split_asm, true, true, &empty_allow);
+        if v_split.is_empty() || n_split != 1 {
+            return Err(format!("FAIL [Gate 2 split-line asm bypass]: hits={} asm_lines={}", v_split.len(), n_split));
+        }
+        let brace_asm = "fn bad() { unsafe { asm!{\n\"nop\"\n\"nop\"\n}; } }\n";
+        let (_, n_brace) = scan_trust_str("brace_asm.rs", brace_asm, true, true, &empty_allow);
+        if n_brace != 2 {
+            return Err(format!("FAIL [Gate 2 brace asm count]: expected 2, got {}", n_brace));
         }
 
         // Gate 8 totality plants
@@ -445,7 +461,7 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
             return Err("FAIL [Gate 4 anti-vacuity]: assert(false) was NOT rejected!".into());
         }
     }
-    println!("PASS [6/8 Gates 2, 3, 4 & 8] Caught 8 trust plants, 2 Gate 8 plants; Verus Miss->Hit & assert(false) verified.");
+    println!("PASS [6/8 Gates 2, 3, 4 & 8] Caught 12 trust plants (incl. br\\/cr\\/split/r#), split-asm ratchet, 2 Gate 8 plants; Verus Miss->Hit & assert(false) verified.");
 
     // -----------------------------------------------------------------------
     // 7. Hardened Gate 5, Gate 5b (Privileged Census & .kpti), Gate 6 (.pdata)

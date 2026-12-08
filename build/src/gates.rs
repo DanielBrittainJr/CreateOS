@@ -12,24 +12,35 @@ use crate::json_lock::ToolLock;
 // Rust Source Lexer / Stripper (preserves exact line numbers)
 // ===========================================================================
 
-pub fn strip_rust_comments_and_strings(src: &str) -> String {
-    let bytes = src.as_bytes();
+pub fn strip_rust_comments_and_strings(raw: &str) -> String {
+    // Complete Rust lexical comment + string/char literal stripper.
+    // Handles:
+    //   - `//` line comments and nested `/* ... */` block comments
+    //   - Raw strings in ALL Rust prefixes: `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`,
+    //     `cr"..."`, `cr#"..."#` (eliminating `br"\"` string-blindness bypasses!)
+    //   - Normal, byte, and C strings: `"..."`, `b"..."`, `c"..."`
+    //   - Char and byte-char literals (distinguishing lifetimes like `'a` vs `'x'` / `'\n'` / `b'x'`)
+    //   - Raw identifiers (`r#ident` -> `ident`) so `r#assume` / `r#unsafe` cannot evade scanning
+    let bytes = raw.as_bytes();
     let n = bytes.len();
     let mut out = Vec::with_capacity(n);
-    let mut i = 0;
+    let mut i = 0usize;
+
     while i < n {
         let ch = bytes[i];
         let nxt = if i + 1 < n { bytes[i + 1] } else { 0 };
 
-        // Line comment
+        // 1. Line comment `// ...`
         if ch == b'/' && nxt == b'/' {
             while i < n && bytes[i] != b'\n' {
                 out.push(b' ');
                 i += 1;
             }
+            continue;
         }
-        // Nested block comment
-        else if ch == b'/' && nxt == b'*' {
+
+        // 2. Nested block comment `/* ... */`
+        if ch == b'/' && nxt == b'*' {
             let mut depth = 1usize;
             out.push(b' ');
             out.push(b' ');
@@ -50,19 +61,31 @@ pub fn strip_rust_comments_and_strings(src: &str) -> String {
                     i += 1;
                 }
             }
+            continue;
         }
-        // Raw string r#"..."# (ensure not preceded by ident char)
-        else if ch == b'r'
-            && (nxt == b'"' || nxt == b'#')
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-        {
-            let mut j = i + 1;
+
+        // 3. Raw strings (`r`, `br`, `cr` followed by 0+ `#` and `"`) or raw identifier (`r#ident`)
+        let raw_prefix_len = if i == 0 || !is_ident_char(bytes[i - 1]) {
+            if (ch == b'b' || ch == b'c') && nxt == b'r' {
+                Some(2usize)
+            } else if ch == b'r' {
+                Some(1usize)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(plen) = raw_prefix_len {
+            let mut j = i + plen;
             let mut hashes = 0usize;
             while j < n && bytes[j] == b'#' {
                 hashes += 1;
                 j += 1;
             }
             if j < n && bytes[j] == b'"' {
+                // Valid raw string literal (`r"..."`, `br#"..."#`, `cr#"..."#`, etc.)
                 for _ in i..=j {
                     out.push(b' ');
                 }
@@ -82,19 +105,38 @@ pub fn strip_rust_comments_and_strings(src: &str) -> String {
                     }
                     i += end_seq.len();
                 }
-            } else {
-                out.push(ch);
-                i += 1;
+                continue;
+            } else if plen == 1 && hashes == 1 && j < n && is_ident_char(bytes[j]) {
+                // Raw identifier `r#ident` -> emit spaces for `r#` so `ident` is scanned normally
+                out.push(b' ');
+                out.push(b' ');
+                i = j;
+                continue;
             }
         }
-        // Normal string
-        else if ch == b'"' {
+
+        // 4. Byte / C normal string prefixes (`b"..."`, `c"..."`)
+        if (ch == b'b' || ch == b'c') && nxt == b'"' && (i == 0 || !is_ident_char(bytes[i - 1])) {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+
+        // 5. Byte char literal `b'...'`
+        if ch == b'b' && nxt == b'\'' && (i == 0 || !is_ident_char(bytes[i - 1])) {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+
+        // 6. Normal double-quoted string `"..."`
+        if ch == b'"' {
             out.push(b' ');
             i += 1;
             while i < n && bytes[i] != b'"' {
                 if bytes[i] == b'\\' && i + 1 < n {
-                    out.push(if bytes[i + 1] == b'\n' { b'\n' } else { b' ' });
                     out.push(b' ');
+                    out.push(if bytes[i + 1] == b'\n' { b'\n' } else { b' ' });
                     i += 2;
                 } else {
                     out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
@@ -105,27 +147,45 @@ pub fn strip_rust_comments_and_strings(src: &str) -> String {
                 out.push(b' ');
                 i += 1;
             }
+            continue;
         }
-        // Char literal (avoid lifetimes like 'a)
-        else if ch == b'\'' && i + 2 < n && (bytes[i + 1] == b'\\' || bytes[i + 2] == b'\'') {
-            out.push(b' ');
-            i += 1;
-            if i < n && bytes[i] == b'\\' {
+
+        // 7. Char literal `'x'`, `'\n'`, `'\u{...}'` (avoiding lifetimes `'a`)
+        if ch == b'\'' {
+            if i + 1 < n && bytes[i + 1] == b'\\' {
                 out.push(b' ');
-                i += 1;
-            }
-            while i < n && bytes[i] != b'\'' && bytes[i] != b'\n' {
                 out.push(b' ');
-                i += 1;
+                i += 2;
+                if i < n {
+                    out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+                    i += 1;
+                }
+                while i < n && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                    out.push(b' ');
+                    i += 1;
+                }
+                if i < n && bytes[i] == b'\'' {
+                    out.push(b' ');
+                    i += 1;
+                }
+                continue;
+            } else if i + 1 < n {
+                if let Some(first_ch) = raw[i + 1..].chars().next() {
+                    let clen = first_ch.len_utf8();
+                    let close_idx = i + 1 + clen;
+                    if first_ch != '\n' && close_idx < n && bytes[close_idx] == b'\'' {
+                        for _ in i..=close_idx {
+                            out.push(b' ');
+                        }
+                        i = close_idx + 1;
+                        continue;
+                    }
+                }
             }
-            if i < n && bytes[i] == b'\'' {
-                out.push(b' ');
-                i += 1;
-            }
-        } else {
-            out.push(ch);
-            i += 1;
         }
+
+        out.push(ch);
+        i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -134,155 +194,88 @@ fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn line_has_word(line: &str, word: &str, req_after: Option<char>) -> bool {
-    let bytes = line.as_bytes();
-    let wb = word.as_bytes();
-    if bytes.len() < wb.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i + wb.len() <= bytes.len() {
-        if &bytes[i..i + wb.len()] == wb {
-            let left_ok = i == 0 || !is_ident_char(bytes[i - 1]);
-            let right_idx = i + wb.len();
-            let right_ok = right_idx == bytes.len() || !is_ident_char(bytes[right_idx]);
-            if left_ok && right_ok {
-                match req_after {
-                    None => return true,
-                    Some(ch) => {
-                        let mut j = right_idx;
-                        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                            j += 1;
-                        }
-                        if j < bytes.len() && bytes[j] == ch as u8 {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn line_has_path_pair(line: &str, a: &str, b: &str) -> bool {
-    let bytes = line.as_bytes();
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let mut i = 0;
-    while i + ab.len() <= bytes.len() {
-        if &bytes[i..i + ab.len()] == ab
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-            && (i + ab.len() == bytes.len() || !is_ident_char(bytes[i + ab.len()]))
-        {
-            let mut j = i + ab.len();
-            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                j += 1;
-            }
-            if j + 2 <= bytes.len() && &bytes[j..j + 2] == b"::" {
-                j += 2;
-                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                    j += 1;
-                }
-                if j + bb.len() <= bytes.len()
-                    && &bytes[j..j + bb.len()] == bb
-                    && (j + bb.len() == bytes.len() || !is_ident_char(bytes[j + bb.len()]))
-                {
-                    return true;
-                }
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn line_has_use_alias(line: &str) -> bool {
-    if !line_has_word(line, "use", None) {
-        return false;
-    }
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i + 3 <= bytes.len() {
-        if &bytes[i..i + 3] == b"use"
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-            && (i + 3 == bytes.len() || !is_ident_char(bytes[i + 3]))
-        {
-            let rest = &line[i + 3..];
-            let stmt = rest.split(';').next().unwrap_or(rest);
-            if line_has_word(stmt, "as", None) {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
+/// Token-aware honest inline-assembly line counter.
+/// Immune to split-line `asm\n!(...)`, comments between `asm` and `!`, all 3 Rust macro
+/// delimiters (`(...)`, `{...}`, `[...]`), and `asm!(` inside comments or string literals.
 pub fn count_honest_asm_lines(raw: &str) -> usize {
-    let bytes = raw.as_bytes();
-    let n = bytes.len();
+    let cleaned = strip_rust_comments_and_strings(raw);
+    let cb = cleaned.as_bytes();
+    let rb = raw.as_bytes();
+    let n = cb.len();
     let mut total = 0usize;
     let mut i = 0usize;
+
     while i < n {
-        let mut matched_end = None;
+        let mut kw_end = None;
         for kw in ["global_asm", "asm"] {
             let kb = kw.as_bytes();
             if i + kb.len() <= n
-                && &bytes[i..i + kb.len()] == kb
-                && (i == 0 || !is_ident_char(bytes[i - 1]))
+                && &cb[i..i + kb.len()] == kb
+                && (i == 0 || !is_ident_char(cb[i - 1]))
+                && (i + kb.len() == n || !is_ident_char(cb[i + kb.len()]))
             {
-                let mut j = i + kb.len();
-                while j < n && matches!(bytes[j], b' ' | b'\t') {
-                    j += 1;
-                }
-                if j < n && bytes[j] == b'!' {
-                    j += 1;
-                    while j < n && matches!(bytes[j], b' ' | b'\t') {
-                        j += 1;
-                    }
-                    if j < n && bytes[j] == b'(' {
-                        matched_end = Some(j + 1);
-                        break;
-                    }
-                }
+                kw_end = Some(i + kb.len());
+                break;
             }
         }
-        if let Some(start) = matched_end {
-            let mut j = start;
-            let mut depth = 1usize;
-            while j < n && depth > 0 {
-                if bytes[j] == b'(' {
-                    depth += 1;
-                } else if bytes[j] == b')' {
-                    depth -= 1;
-                }
+        if let Some(mut j) = kw_end {
+            while j < n && cb[j].is_ascii_whitespace() {
                 j += 1;
             }
-            let block = &raw[start..j.saturating_sub(1)];
-            for ln in block.lines() {
-                let s = ln.trim();
-                if !s.is_empty()
-                    && !s.starts_with("//")
-                    && s != "r#\""
-                    && s != "\"#"
-                    && s != "r\""
-                    && s != "\""
-                {
-                    total += 1;
+            if j < n && cb[j] == b'!' {
+                j += 1;
+                while j < n && cb[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < n && matches!(cb[j], b'(' | b'{' | b'[') {
+                    let open = cb[j];
+                    let close = match open {
+                        b'(' => b')',
+                        b'{' => b'}',
+                        _ => b']',
+                    };
+                    let body_start = j + 1;
+                    let mut k = body_start;
+                    let mut depth = 1usize;
+                    while k < n && depth > 0 {
+                        if cb[k] == open {
+                            depth += 1;
+                        } else if cb[k] == close {
+                            depth -= 1;
+                        }
+                        k += 1;
+                    }
+                    let body_end = k.saturating_sub(1).min(rb.len());
+                    if body_start <= body_end {
+                        if let Ok(block) = core::str::from_utf8(&rb[body_start..body_end]) {
+                            for ln in block.lines() {
+                                let s = ln.trim();
+                                if !s.is_empty()
+                                    && !s.starts_with("//")
+                                    && s != "r#\""
+                                    && s != "\"#"
+                                    && s != "r\""
+                                    && s != "\""
+                                {
+                                    total += 1;
+                                }
+                            }
+                        }
+                    }
+                    i = k;
+                    continue;
                 }
             }
-            i = j;
-        } else {
-            i += 1;
         }
+        i += 1;
     }
     total
 }
 
 // ===========================================================================
-// Gate 2: Trust-Attribute / Escape-Hatch / Float / Asm-Ratchet Scanner
+// Gate 2: Token-Stream Trust-Attribute / Escape-Hatch / Float / Asm Scanner
+//   Immune to `br"\"` / `cr"\"` raw strings, split-line `assume\n(false)` /
+//   `asm\n!(`, multi-line `use ... as ...`, and `r#ident` raw identifiers.
 // ===========================================================================
 
 pub fn scan_trust_file(
@@ -312,75 +305,69 @@ pub fn scan_trust_str(
     let cleaned = strip_rust_comments_and_strings(raw);
     let raw_lines: Vec<&str> = raw.lines().collect();
     let asm_lines = count_honest_asm_lines(raw);
+    let toks = tokenize_rust(&cleaned);
     let mut violations = Vec::new();
+    let mut seen: BTreeSet<(usize, &'static str)> = BTreeSet::new();
 
-    for (idx, line) in cleaned.lines().enumerate() {
-        let lineno = idx + 1;
-        let raw_ln = raw_lines.get(idx).copied().unwrap_or("").trim();
-
-        let checks: [(&str, bool); 16] = [
-            ("assume", line_has_word(line, "assume", Some('('))),
-            ("admit", line_has_word(line, "admit", Some('('))),
-            (
-                "external",
-                line_has_path_pair(line, "verifier", "external")
-                    || line_has_path_pair(line, "verus", "external"),
-            ),
-            ("external_body", line_has_word(line, "external_body", None)),
-            (
-                "external_fn_specification",
-                line_has_word(line, "external_fn_specification", None),
-            ),
-            (
-                "assume_specification",
-                line_has_word(line, "assume_specification", None),
-            ),
-            (
-                "external_type_specification",
-                line_has_word(line, "external_type_specification", None),
-            ),
-            (
-                "exec_allows_no_decreases_clause",
-                line_has_word(line, "exec_allows_no_decreases_clause", None),
-            ),
-            ("verus_keep_ghost", line_has_word(line, "verus_keep_ghost", None)),
-            ("cut_for", line_has_word(line, "cut_for", None)),
-            (
-                "include_macro",
-                line_has_word(line, "include", Some('!'))
-                    || line_has_word(line, "include_str", Some('!'))
-                    || line_has_word(line, "include_bytes", Some('!')),
-            ),
-            ("macro_rules", line_has_word(line, "macro_rules", Some('!'))),
-            ("use_alias", line_has_use_alias(line)),
-            ("unsafe", line_has_word(line, "unsafe", None)),
-            (
-                "asm",
-                line_has_word(line, "asm", Some('!'))
-                    || line_has_word(line, "global_asm", Some('!')),
-            ),
-            (
-                "std",
-                ban_std
-                    && (line_has_word(line, "std", Some(':'))
-                        || (line_has_word(line, "extern", None)
-                            && line_has_word(line, "crate", None)
-                            && line_has_word(line, "std", None))),
-            ),
-        ];
-
-        for (tag, hit) in checks {
-            if hit && !allow_rules.contains(tag) {
-                violations.push(format!("{label}:{lineno}: forbidden `{tag}`: {raw_ln}"));
-            }
+    let mut push_hit = |line: usize, tag: &'static str, msg: &str| {
+        if !allow_rules.contains(tag) && seen.insert((line, tag)) {
+            let raw_ln = raw_lines.get(line.saturating_sub(1)).copied().unwrap_or("").trim();
+            violations.push(format!("{label}:{line}: {msg}: {raw_ln}"));
         }
-        if ban_floats
-            && !allow_rules.contains("floats")
-            && (line_has_word(line, "f32", None) || line_has_word(line, "f64", None))
-        {
-            violations.push(format!(
-                "{label}:{lineno}: forbidden kernel float type: {raw_ln}"
-            ));
+    };
+
+    let tn = toks.len();
+    for k in 0..tn {
+        let t = toks[k].text.as_str();
+        let ln = toks[k].line;
+        let next = if k + 1 < tn { toks[k + 1].text.as_str() } else { "" };
+        let next2 = if k + 2 < tn { toks[k + 2].text.as_str() } else { "" };
+
+        match t {
+            "assume" if next == "(" => push_hit(ln, "assume", "forbidden `assume`"),
+            "admit" if next == "(" => push_hit(ln, "admit", "forbidden `admit`"),
+            "verifier" | "verus" if next == "::" && next2 == "external" => {
+                push_hit(ln, "external", "forbidden `external`");
+            }
+            "external_body" => push_hit(ln, "external_body", "forbidden `external_body`"),
+            "external_fn_specification" => {
+                push_hit(ln, "external_fn_specification", "forbidden `external_fn_specification`");
+            }
+            "assume_specification" => {
+                push_hit(ln, "assume_specification", "forbidden `assume_specification`");
+            }
+            "external_type_specification" => {
+                push_hit(ln, "external_type_specification", "forbidden `external_type_specification`");
+            }
+            "exec_allows_no_decreases_clause" => {
+                push_hit(ln, "exec_allows_no_decreases_clause", "forbidden `exec_allows_no_decreases_clause`");
+            }
+            "verus_keep_ghost" => push_hit(ln, "verus_keep_ghost", "forbidden `verus_keep_ghost`"),
+            "cut_for" => push_hit(ln, "cut_for", "forbidden `cut_for`"),
+            "include" | "include_str" | "include_bytes" if next == "!" => {
+                push_hit(ln, "include_macro", "forbidden `include_macro`");
+            }
+            "macro_rules" if next == "!" => push_hit(ln, "macro_rules", "forbidden `macro_rules`"),
+            "unsafe" => push_hit(ln, "unsafe", "forbidden `unsafe`"),
+            "asm" | "global_asm" if next == "!" => push_hit(ln, "asm", "forbidden `asm`"),
+            "use" => {
+                let mut m = k + 1;
+                while m < tn && toks[m].text != ";" {
+                    if toks[m].text == "as" {
+                        push_hit(ln, "use_alias", "forbidden `use_alias`");
+                        break;
+                    }
+                    m += 1;
+                }
+            }
+            "std" if ban_std && next == "::" => push_hit(ln, "std", "forbidden `std`"),
+            "extern" if ban_std && next == "crate" && next2 == "std" => {
+                push_hit(ln, "std", "forbidden `std`");
+            }
+            "f32" | "f64" if ban_floats => {
+                push_hit(ln, "floats", "forbidden kernel float type");
+            }
+            _ => {}
         }
     }
 

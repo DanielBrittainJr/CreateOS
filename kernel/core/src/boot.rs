@@ -131,8 +131,8 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
     log_dec(timer_rep.beat_rem);
     log_str("\n");
 
-    // Step 7: Build & audit KPTI domains (now yields the sole KernelRuntime!)
-    let (mut rt, dom_rep) = timer_ready.build_kpti_domains();
+    // Step 7: Build & audit KPTI domains (yields linear KptiDomainsBuilt)
+    let (domains_built, dom_rep) = timer_ready.build_kpti_domains();
     log_str("KPTI_DOMAINS: OK dom1_cr3=");
     log_hex(dom_rep.dom1_cr3.raw());
     log_str(" dom2_cr3=");
@@ -161,10 +161,11 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
         Some(v) => v,
         None => halt_with_fatal("FATAL: expected_smoke_checksum failed\n"),
     };
-    let (mut dom1_slot, v1_rep) = match rt.admit_initial_dom1(&v1_ud2_block, 128) {
-        Ok(pair) => pair,
-        Err(_) => halt_with_fatal("FATAL: LiveSwapSlot rejected valid ud2 V1 block\n"),
-    };
+    let (mut rt, mut dom1_slot, mut dom2_cap, v1_rep) =
+        match domains_built.admit_initial_dom1(&v1_ud2_block, 128) {
+            Ok(quad) => quad,
+            Err(_) => halt_with_fatal("FATAL: LiveSwapSlot rejected valid ud2 V1 block\n"),
+        };
     let sentinel: u64 = 0xDEAD_BEEF_CAFE_BABE;
     rt.init_dom1_sentinels(sentinel, 0x5A5A_1234_ABCD_EF01);
 
@@ -175,7 +176,7 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
     log_str("\n");
 
     // Step 9: Isolated Ring-3 hostile sandbox verification (25/25)
-    let hostile = run_hostile_ring3_suite(&mut rt);
+    let hostile = run_hostile_ring3_suite(&mut rt, &mut dom2_cap);
 
     // Step 10: Unified ud2-only 60 Hz (15 beats) + 144 Hz (5 beats) + Gregory RDTSC cycle trap
     run_60hz_and_144hz_beats(&mut rt, &dom1_slot, beat_rate, smoke_count, expected_sum, sentinel);
@@ -184,7 +185,9 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
     run_option_a_self_test(timer_rep.beat_ticks);
 
     // Step 12: Slice 6 Phase 2 (KEdit atomic live swap + AVX2 XRSTOR zero-leak + FTZ+DAZ compute)
-    run_slice6_phase2(&mut rt, &mut dom1_slot, expected_sum);
+    run_slice6_phase2(&mut rt, &mut dom1_slot, &mut dom2_cap, expected_sum);
+    // Permanently revoke DOM2 hostile probe & secret-address inspection authority!
+    dom2_cap.revoke();
 
     log_str("SPURIOUS_IRQS: ");
     log_dec(rt.spurious_irq_count());

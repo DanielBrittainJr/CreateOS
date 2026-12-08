@@ -561,10 +561,39 @@ pub struct TimerReady {
     _sealed: (),
 }
 
+/// Phase 8 linear typestate: KPTI domain page tables built & audited, awaiting the
+/// one-shot initial `ud2`-validated DOM1 block admission (`admit_initial_dom1`).
+pub struct KptiDomainsBuilt {
+    info: BootInfo,
+    timer_mode: TimerMode,
+    is_x2apic: bool,
+    pci_stats: PciSealStats,
+    vtd_report: VtdSealReport,
+    timer_report: TimerInitReport,
+    dom1_cr3: DomainCr3,
+    dom2_cr3: DomainCr3,
+    do_verw: u64,
+    _sealed: (),
+}
+
+/// Linear non-Clone/non-Copy capability token authorizing boot-time DOM2 hostile hardware
+/// self-test probes and target physical-address inspection.
+///
+/// Steady-state runtime (`beat.rs`) NEVER receives this token; `boot.rs` permanently revokes
+/// it via `revoke(self)` as soon as self-tests complete.
+pub struct Dom2SelfTestCap {
+    _sealed: (),
+}
+
+impl Dom2SelfTestCap {
+    /// Permanently revokes DOM2 hostile probe and physical target inspection authority.
+    pub fn revoke(self) {}
+}
+
 impl TimerReady {
     /// Consumes `TimerReady`, builds & audits Domain 1 and Domain 2 KPTI page tables,
-    /// and yields the sole `KernelRuntime` capable of staging and executing Ring-3 code.
-    pub fn build_kpti_domains(self) -> (KernelRuntime, KptiDomainsReport) {
+    /// and yields `KptiDomainsBuilt` for one-shot initial DOM1 block admission.
+    pub fn build_kpti_domains(self) -> (KptiDomainsBuilt, KptiDomainsReport) {
         unsafe {
             let (d1, d2, audited_entries) =
                 build_and_audit_kpti_domains(self.apic_phys_base, self.info.gop.fb_base.raw());
@@ -576,7 +605,7 @@ impl TimerReady {
                 do_verw,
             };
             (
-                KernelRuntime {
+                KptiDomainsBuilt {
                     info: self.info,
                     timer_mode: self.timer_mode,
                     is_x2apic: self.is_x2apic,
@@ -586,12 +615,49 @@ impl TimerReady {
                     dom1_cr3: rep.dom1_cr3,
                     dom2_cr3: rep.dom2_cr3,
                     do_verw,
-                    avx2_enabled: false,
                     _sealed: (),
                 },
                 rep,
             )
         }
+    }
+}
+
+impl KptiDomainsBuilt {
+    /// One-shot linear admission of the initial `ud2`-terminated DOM1 block through Verus
+    /// `LiveSwapSlot` + post-seal `validate_block` on `U_RX` memory. Also runs planted-fault #1 (WP).
+    ///
+    /// Consuming `self` guarantees at most ONE `ValidatedDom1Slot` can ever be minted.
+    pub fn admit_initial_dom1(
+        self,
+        bytes: &[u8],
+        max_insns: usize,
+    ) -> Result<(KernelRuntime, ValidatedDom1Slot, Dom2SelfTestCap, BlockReport), ValidateErr> {
+        let mut slot = LiveSwapSlot::new();
+        let rep = slot.try_admit_and_swap(bytes, max_insns, false)?;
+        unsafe {
+            stage_dom1_code_sealed(bytes, &slot);
+            faults::maybe_trigger_wp_fault();
+        }
+        let rt = KernelRuntime {
+            info: self.info,
+            timer_mode: self.timer_mode,
+            is_x2apic: self.is_x2apic,
+            pci_stats: self.pci_stats,
+            vtd_report: self.vtd_report,
+            timer_report: self.timer_report,
+            dom1_cr3: self.dom1_cr3,
+            dom2_cr3: self.dom2_cr3,
+            do_verw: self.do_verw,
+            avx2_enabled: false,
+            _sealed: (),
+        };
+        Ok((
+            rt,
+            ValidatedDom1Slot { slot, _sealed: () },
+            Dom2SelfTestCap { _sealed: () },
+            rep,
+        ))
     }
 }
 
@@ -670,7 +736,7 @@ impl KernelRuntime {
         self.avx2_enabled
     }
 
-    pub fn hostile_target_addrs(&self) -> HostileTargetAddrs {
+    pub fn hostile_target_addrs(&self, _cap: &Dom2SelfTestCap) -> HostileTargetAddrs {
         HostileTargetAddrs {
             kernel_secret: PhysAddr::new(ptr::addr_of!(KERNEL_SECRET_PAGE) as u64),
             kpti_gdt: PhysAddr::new(ptr::addr_of!(KPTI_GDT_PAGE) as u64),
@@ -679,21 +745,7 @@ impl KernelRuntime {
         }
     }
 
-    /// Admit & stage the initial `ud2`-terminated DOM1 block through Verus `LiveSwapSlot` +
-    /// post-seal `validate_block` on `U_RX` memory. Also runs planted-fault #1 hook (WP).
-    pub fn admit_initial_dom1(
-        &mut self,
-        bytes: &[u8],
-        max_insns: usize,
-    ) -> Result<(ValidatedDom1Slot, BlockReport), ValidateErr> {
-        let mut slot = LiveSwapSlot::new();
-        let rep = slot.try_admit_and_swap(bytes, max_insns, self.avx2_enabled)?;
-        unsafe {
-            stage_dom1_code_sealed(bytes, &slot);
-            faults::maybe_trigger_wp_fault();
-        }
-        Ok((ValidatedDom1Slot { slot, _sealed: () }, rep))
-    }
+
 
     /// Atomic KEdit live swap on an existing `ValidatedDom1Slot`: refusal changes nothing!
     pub fn try_live_swap_dom1(
@@ -752,6 +804,7 @@ impl KernelRuntime {
     /// Stage & execute a hostile sandbox payload in isolated DOM2 (self-test only).
     pub fn run_dom2_hostile(
         &mut self,
+        _cap: &mut Dom2SelfTestCap,
         code: &[u8],
         preempt_ticks: u64,
     ) -> (TrapInfo, TscTicks) {
@@ -805,27 +858,27 @@ impl KernelRuntime {
         unsafe { zero_dom1_col_prefix(val, len); }
     }
 
-    pub fn zero_dom2_col(&mut self) {
+    pub fn zero_dom2_col(&mut self, _cap: &mut Dom2SelfTestCap) {
         unsafe { zero_dom2_col(); }
     }
 
-    pub fn write_dom2_ro_sentinel(&mut self, val: u64) {
+    pub fn write_dom2_ro_sentinel(&mut self, _cap: &mut Dom2SelfTestCap, val: u64) {
         unsafe { write_dom2_ro_col_u64(val); }
     }
 
-    pub fn write_dom2_col_u64(&mut self, byte_off: usize, val: u64) {
+    pub fn write_dom2_col_u64(&mut self, _cap: &mut Dom2SelfTestCap, byte_off: usize, val: u64) {
         unsafe { write_dom2_col_u64_at(byte_off, val); }
     }
 
-    pub fn write_dom2_col_u32(&mut self, byte_off: usize, val: u32) {
+    pub fn write_dom2_col_u32(&mut self, _cap: &mut Dom2SelfTestCap, byte_off: usize, val: u32) {
         unsafe { write_dom2_col_u32_at(byte_off, val); }
     }
 
-    pub fn read_dom2_col_u64(&self, byte_off: usize) -> u64 {
+    pub fn read_dom2_col_u64(&self, _cap: &Dom2SelfTestCap, byte_off: usize) -> u64 {
         unsafe { read_dom2_col_u64_at(byte_off) }
     }
 
-    pub fn read_dom2_col_u32(&self, byte_off: usize) -> u32 {
+    pub fn read_dom2_col_u32(&self, _cap: &Dom2SelfTestCap, byte_off: usize) -> u32 {
         unsafe { read_dom2_col_u32_at(byte_off) }
     }
 

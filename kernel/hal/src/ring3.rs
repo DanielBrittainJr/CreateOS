@@ -215,7 +215,7 @@ pub(crate) unsafe fn read_dom1_col_u64_at(index: usize) -> u64 {
 }
 
 pub(crate) unsafe fn read_dom1_col_u32_at(byte_off: usize) -> u32 {
-    if byte_off + 4 > 4096 || (byte_off & 3) != 0 {
+    if byte_off.checked_add(4).map_or(true, |end| end > 4096) || (byte_off & 3) != 0 {
         fatal_halt("FATAL: DOM1 col u32 read OOB\n");
     }
     let p = (*ptr::addr_of!(COL_A_PAGE)).0.as_ptr().add(byte_off) as *const u32;
@@ -231,7 +231,7 @@ pub(crate) unsafe fn write_dom1_col_u64_at(index: usize, val: u64) {
 }
 
 pub(crate) unsafe fn write_dom1_col_u32_at(byte_off: usize, val: u32) {
-    if byte_off + 4 > 4096 || (byte_off & 3) != 0 {
+    if byte_off.checked_add(4).map_or(true, |end| end > 4096) || (byte_off & 3) != 0 {
         fatal_halt("FATAL: DOM1 col u32 write OOB\n");
     }
     let p = (*ptr::addr_of_mut!(COL_A_PAGE)).0.as_mut_ptr().add(byte_off) as *mut u32;
@@ -257,7 +257,7 @@ pub(crate) unsafe fn write_dom2_ro_col_u64(val: u64) {
 }
 
 pub(crate) unsafe fn write_dom2_col_u64_at(byte_off: usize, val: u64) {
-    if byte_off + 8 > 4096 || (byte_off & 7) != 0 {
+    if byte_off.checked_add(8).map_or(true, |end| end > 4096) || (byte_off & 7) != 0 {
         fatal_halt("FATAL: DOM2 col u64 write OOB\n");
     }
     let p = (*ptr::addr_of_mut!(DOM2_COL_PAGE)).0.as_mut_ptr().add(byte_off) as *mut u64;
@@ -265,7 +265,7 @@ pub(crate) unsafe fn write_dom2_col_u64_at(byte_off: usize, val: u64) {
 }
 
 pub(crate) unsafe fn write_dom2_col_u32_at(byte_off: usize, val: u32) {
-    if byte_off + 4 > 4096 || (byte_off & 3) != 0 {
+    if byte_off.checked_add(4).map_or(true, |end| end > 4096) || (byte_off & 3) != 0 {
         fatal_halt("FATAL: DOM2 col u32 write OOB\n");
     }
     let p = (*ptr::addr_of_mut!(DOM2_COL_PAGE)).0.as_mut_ptr().add(byte_off) as *mut u32;
@@ -273,7 +273,7 @@ pub(crate) unsafe fn write_dom2_col_u32_at(byte_off: usize, val: u32) {
 }
 
 pub(crate) unsafe fn read_dom2_col_u64_at(byte_off: usize) -> u64 {
-    if byte_off + 8 > 4096 || (byte_off & 7) != 0 {
+    if byte_off.checked_add(8).map_or(true, |end| end > 4096) || (byte_off & 7) != 0 {
         fatal_halt("FATAL: DOM2 col u64 read OOB\n");
     }
     let p = (*ptr::addr_of!(DOM2_COL_PAGE)).0.as_ptr().add(byte_off) as *const u64;
@@ -281,7 +281,7 @@ pub(crate) unsafe fn read_dom2_col_u64_at(byte_off: usize) -> u64 {
 }
 
 pub(crate) unsafe fn read_dom2_col_u32_at(byte_off: usize) -> u32 {
-    if byte_off + 4 > 4096 || (byte_off & 3) != 0 {
+    if byte_off.checked_add(4).map_or(true, |end| end > 4096) || (byte_off & 3) != 0 {
         fatal_halt("FATAL: DOM2 col u32 read OOB\n");
     }
     let p = (*ptr::addr_of!(DOM2_COL_PAGE)).0.as_ptr().add(byte_off) as *const u32;

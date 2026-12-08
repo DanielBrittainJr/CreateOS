@@ -12,7 +12,7 @@ use boot_guards::{
 };
 use kernel_hal::cpu::{halt_with_fatal, log_dec, log_hex, log_str, rdtsc_now};
 use kernel_hal::paging::{USER_CODE_VA, USER_COL_VA, USER_RO_COL_VA, USER_STACK_VA};
-use kernel_hal::types::{KernelRuntime, ValidatedDom1Slot, VirtAddr};
+use kernel_hal::types::{Dom2SelfTestCap, KernelRuntime, ValidatedDom1Slot, VirtAddr};
 use validator::{ValidateErr, MXCSR_FTZ_DAZ};
 
 #[derive(Copy, Clone)]
@@ -35,16 +35,16 @@ fn emit_mov_rax_imm64(buf: &mut [u8; 32], val: u64) -> usize {
     10
 }
 
-pub fn run_hostile_ring3_suite(rt: &mut KernelRuntime) -> HostileSuiteReport {
+pub fn run_hostile_ring3_suite(rt: &mut KernelRuntime, cap: &mut Dom2SelfTestCap) -> HostileSuiteReport {
     let mut passed = 0u64;
     let mut col_state = DomainColState::new();
     let deadline_far = u64::MAX;
     let tsc_hz = rt.timer_report().tsc_hz;
 
-    let targets = rt.hostile_target_addrs();
-    rt.write_dom2_ro_sentinel(0x1122_3344_5566_7788);
-    rt.zero_dom2_col();
-    rt.write_dom2_col_u32(0, 0x0000_0B0F); // ud2 bytes in NX data page (for H6 NX execute trap)
+    let targets = rt.hostile_target_addrs(cap);
+    rt.write_dom2_ro_sentinel(cap, 0x1122_3344_5566_7788);
+    rt.zero_dom2_col(cap);
+    rt.write_dom2_col_u32(cap, 0, 0x0000_0B0F); // ud2 bytes in NX data page (for H6 NX execute trap)
 
     let mut buf = [0u8; 32];
     let mut case_i = 1u32;
@@ -134,7 +134,7 @@ pub fn run_hostile_ring3_suite(rt: &mut KernelRuntime) -> HostileSuiteReport {
         col_state.begin_beat();
         let mut guard_ticks = tsc_hz / 20;
         if guard_ticks < 200_000 { guard_ticks = 200_000; }
-        let (tr, _) = rt.run_dom2_hostile(&buf[..len], guard_ticks);
+        let (tr, _) = rt.run_dom2_hostile(cap, &buf[..len], guard_ticks);
         // Expected ud2 RIP = 0 so every hostile fault (including #UD at USER_CODE_VA) quarantines!
         let cls = classify_exit_ud2(
             tr.vec as u8, tr.err, tr.cs as u16, tr.rip, 0, 0, 0, deadline_far,
@@ -181,7 +181,7 @@ pub fn run_hostile_ring3_suite(rt: &mut KernelRuntime) -> HostileSuiteReport {
     ];
     let mut flg_ticks = tsc_hz / 20;
     if flg_ticks < 200_000 { flg_ticks = 200_000; }
-    let (tr_flg, _) = rt.run_dom2_hostile(&flag_poison, flg_ticks);
+    let (tr_flg, _) = rt.run_dom2_hostile(cap, &flag_poison, flg_ticks);
     let flg_cls = classify_exit_ud2(
         tr_flg.vec as u8, tr_flg.err, tr_flg.cs as u16, tr_flg.rip,
         USER_CODE_VA.wrapping_add(11), 0, 0, deadline_far,
@@ -199,21 +199,21 @@ pub fn run_hostile_ring3_suite(rt: &mut KernelRuntime) -> HostileSuiteReport {
         0x48, 0x89, 0x01,
         0xEB, 0xFE,
     ];
-    rt.zero_dom2_col();
+    rt.zero_dom2_col(cap);
     col_state.begin_beat();
     let mut preempt_ticks = tsc_hz / 250;
     if preempt_ticks < 100_000 { preempt_ticks = 100_000; }
-    let (tr_pre, pre_deadline) = rt.run_dom2_hostile(&h25, preempt_ticks);
+    let (tr_pre, pre_deadline) = rt.run_dom2_hostile(cap, &h25, preempt_ticks);
     let pre_cls = classify_exit_ud2(
         tr_pre.vec as u8, tr_pre.err, tr_pre.cs as u16, tr_pre.rip, 0, 0,
         pre_deadline.raw().wrapping_add(1), pre_deadline.raw(),
     );
-    let saw_poison = rt.read_dom2_col_u64(0) == 0xDEAD_BEEF;
+    let saw_poison = rt.read_dom2_col_u64(cap, 0) == 0xDEAD_BEEF;
     let blocked_while_torn = col_state.is_torn() && !col_state.can_read_same_beat(0);
     col_state.mark_torn();
-    rt.zero_dom2_col();
+    rt.zero_dom2_col(cap);
     col_state.reset_after_zero();
-    let zeroed_clean = rt.read_dom2_col_u64(0) == 0
+    let zeroed_clean = rt.read_dom2_col_u64(cap, 0) == 0
         && !col_state.is_torn()
         && !col_state.can_read_same_beat(0);
 
@@ -271,6 +271,7 @@ pub fn run_option_a_self_test(beat_ticks: u64) {
 pub fn run_slice6_phase2(
     rt: &mut KernelRuntime,
     dom1_slot: &mut ValidatedDom1Slot,
+    cap: &mut Dom2SelfTestCap,
     expected_v1_sum: u64,
 ) {
     let tsc_hz = rt.timer_report().tsc_hz;
@@ -379,14 +380,14 @@ pub fn run_slice6_phase2(
     // 4. Cross-Domain AVX2 XRSTOR Zero-Leak Test (DOM2 poisons YMM0+YMM15+MXCSR, ud2-terminated!)
     let canary0: u64 = 0xCAFE_BABE_DEAD_BEEF;
     let canary15: u64 = 0xDEAD_C0DE_FEED_FACE;
-    rt.zero_dom2_col();
+    rt.zero_dom2_col(cap);
     let mut q = 0usize;
     while q < 4 {
-        rt.write_dom2_col_u64(q * 8, canary0);
-        rt.write_dom2_col_u64(0x20 + q * 8, canary15);
+        rt.write_dom2_col_u64(cap, q * 8, canary0);
+        rt.write_dom2_col_u64(cap, 0x20 + q * 8, canary15);
         q += 1;
     }
-    rt.write_dom2_col_u32(0x40, 0x0000_1F80u32);
+    rt.write_dom2_col_u32(cap, 0x40, 0x0000_1F80u32);
 
     let dom2_poison_code: [u8; 31] = [
         0xC5, 0xFE, 0x6F, 0x01,
@@ -397,10 +398,10 @@ pub fn run_slice6_phase2(
         0xC5, 0x7E, 0x7F, 0x79, 0x68,
         0x0F, 0x0B, // ud2 at offset 29
     ];
-    let (trap_poison, dl_poison) = rt.run_dom2_hostile(&dom2_poison_code, preempt_ticks);
-    let d2_echo_mxcsr = rt.read_dom2_col_u32(0x44);
-    let d2_echo_ymm0_hi = rt.read_dom2_col_u64(0x48 + 24);
-    let d2_echo_ymm15_hi = rt.read_dom2_col_u64(0x68 + 24);
+    let (trap_poison, dl_poison) = rt.run_dom2_hostile(cap, &dom2_poison_code, preempt_ticks);
+    let d2_echo_mxcsr = rt.read_dom2_col_u32(cap, 0x44);
+    let d2_echo_ymm0_hi = rt.read_dom2_col_u64(cap, 0x48 + 24);
+    let d2_echo_ymm15_hi = rt.read_dom2_col_u64(cap, 0x68 + 24);
     if classify_exit_ud2(
         trap_poison.vec as u8, trap_poison.err, trap_poison.cs as u16, trap_poison.rip,
         USER_CODE_VA.wrapping_add(29), 0, rdtsc_now().raw(), dl_poison.raw(),

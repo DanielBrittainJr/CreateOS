@@ -1,0 +1,21 @@
+max_leaf=0x20 max_ext=0x80000008
+inv_tsc=1 tsc_deadline=1 x2apic=1 avx2=1 rdt_a_cat=0 hybrid=1
+CAT: NOT SUPPORTED
+TSC_LEAF15: denom=2 numer=152 crystal_hz=38400000
+CPU_LEAF16: base_mhz=0 max_mhz=0 bus_mhz=0
+  win_cpu= 0 apic_id= 0 leaf1A=0x40000001 (P-core)
+  win_cpu= 1 apic_id= 1 leaf1A=0x40000001 (P-core)
+  win_cpu= 2 apic_id= 8 leaf1A=0x40000001 (P-core)
+  win_cpu= 3 apic_id= 9 leaf1A=0x40000001 (P-core)
+  win_cpu= 4 apic_id=16 leaf1A=0x40000001 (P-core)
+  win_cpu= 5 apic_id=17 leaf1A=0x40000001 (P-core)
+  win_cpu= 6 apic_id=24 leaf1A=0x40000001 (P-core)
+  win_cpu= 7 apic_id=25 leaf1A=0x40000001 (P-core)
+  win_cpu= 8 apic_id=32 leaf1A=0x40000001 (P-core)
+  win_cpu= 9 apic_id=33 leaf1A=0x40000001 (P-core)
+  win_cpu=10 apic_id=40 leaf1A=0x40000001 (P-core)
+  win_cpu=11 apic_id=41 leaf1A=0x40000001 (P-core)
+  win_cpu=12 apic_id=48 leaf1A=0x20000001 (E-core)
+  win_cpu=13 apic_id=50 leaf1A=0x20000001 (E-core)
+  win_cpu=14 apic_id=52 leaf1A=0x20000001 (E-core)
+  win_cpu=15 apic_id=54 leaf1A=0x20000001 (E-core)

@@ -1,0 +1,33 @@
+=== CreateOS v2 M1 Bare-Metal Probe v2 (READ-ONLY) ===
+CPU: GenuineIntel fam=0x6 mod=0xba step=2 max_leaf=0x20 hv=0 bsp_apic=0
+CAPS: inv_tsc=1 tsc_deadline=1 x2apic=1 avx2=1 rdt_a_cat=0 hybrid=1
+HYBRID_BSP: leaf1A=0x40000001 type=0x40 (P-core)
+TSC_LEAF15: denom=2 numer=152 crystal_hz=38400000
+CPU_LEAF16: base_mhz=2900 max_mhz=4900 bus_mhz=100
+CR0=0x80010013 (PE=1 MP=1 EM=0 TS=0 WP=1 PG=1)
+CR3=0x5c001000 RFLAGS=0x206 (IF=1)
+CR4=0x668 (PGE=0 OSFXSR=1 OSXMM=1 LA57=0 OSXSAVE=0 SMEP=0 SMAP=0 CET=0 PKS=0 FRED=0)
+EFER=0xd00 (SCE=0 LME=1 LMA=1 NXE=1)
+GDTR: base=0x67bbd000 lim=0x47 IDTR: base=0x5f36f018 lim=0xfff
+PAT=0x7040600070406 [0:WB 1:WT 2:UC- 3:UC 4:WB 5:WT 6:UC- 7:UC]
+APIC_BASE=0xfee00900 (base=0xfee00000 BSP=1 x2APIC=0 EN=1)
+LAPIC_RO: svr=0x10f lvt_timer=0x20005 init_cnt=0xffffffff div_cfg=0x0
+GOP: fb=0x4000000000 size=0x1d4c00 800x600 ppsl=800 fmt=1 mode=2/8
+MMAP: entries=69 dsz=48 ver=1 max_end=0x88bc00000 unk=0
+  MAX_CONV_RAM: base=0x140021000 pages=7650271 mib=29883
+  TYPES(t:cnt/pgs): 0:9/60097 1:1/33 3:19/3806 4:23/24306 5:1/153 6:1/13437 7:7/8283191 9:1/282 10:1/327 11:6/69652
+ACPI: RSDP v2 rev=2 rsdt=0x648a0394 xsdt=0x648a0728
+ACPI: XSDT entries=36
+MADT: lapic=0xfee00000 flags=0x1 lapics=16 x2apics=0 ioapics=1
+MCFG: entries=1
+  ECAM[0]: base=0xc0000000 seg=0 bus=0..255
+DMAR (VT-d): PRESENT haw=39b flags=0x5 len=136
+  DRHD: seg=0 flags=0x0 all_pci=0 reg_base=0xfed90000
+  DRHD: seg=0 flags=0x1 all_pci=1 reg_base=0xfed91000
+  RMRR: seg=0 0x70000000..=0x743fffff devs=[t1:00:02.0]
+SMI_START: count=502 tsc=28611438937
+SMI_STALL_S1: tsc_dt=3003688976 smi_now=502 smi_delta=0
+SMI_STALL_S2: tsc_dt=3004276442 smi_now=502 smi_delta=0
+SMI_STALL_S3: tsc_dt=3004061104 smi_now=502 smi_delta=0
+SMI_SPIN_2S: elapsed_tsc=5836800036 smi_delta=0 max_gap_tsc=212942 max_smi_gap_tsc=0 gt10u=1975 gt100u=0 gt1m=0
+=== M1 PROBE COMPLETE ===

@@ -1,0 +1,11 @@
+# Build outputs & proof caches
+/out/
+/target/
+*.rlib
+*.vir
+*.map
+*.log
+*.efi
+*.EFI
+__pycache__/
+*.pyc

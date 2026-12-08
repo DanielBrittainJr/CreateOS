@@ -85,6 +85,10 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
     log_dec(spec_rep.has_ibrs_ibpb as u64);
     log_str(" core_type=");
     log_hex(spec_rep.bsp_core_type as u64);
+    log_str(" hybrid=");
+    log_dec(spec_rep.is_hybrid as u64);
+    log_str(" pcore_ok=");
+    log_dec(spec_rep.bsp_is_pcore as u64);
     log_str("\n");
 
     // Step 4: 256-bus PCIe BME/MSI/MSI-X/NVMe seal + 256 MiB ECAM unmap

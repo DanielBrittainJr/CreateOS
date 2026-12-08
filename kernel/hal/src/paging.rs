@@ -1034,3 +1034,23 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(pe: &PeLayout) -> KernelPtSweep
         exec_4k,
     }
 }
+
+/// Hardware Torn-Column Enforcement: unmaps DOM2's `USER_COL_VA` (`PT[4] = 0`) so any
+/// Ring-3 read/write to a torn column physically traps `#PF` until zeroed and remapped!
+#[inline(never)]
+pub(crate) unsafe fn unmap_dom2_col_torn() {
+    *(*ptr::addr_of_mut!(DOM2_PT)).usr_pt.0.as_mut_ptr().add(4) = 0;
+    invlpg(USER_COL_VA);
+}
+
+/// Restores DOM2's canonical Verus-encoded `USER_COL_VA` PTE (`PT[4]`) after zeroing.
+#[inline(never)]
+pub(crate) unsafe fn remap_dom2_col_clean() {
+    let col_pa = ptr::addr_of!(DOM2_COL_PAGE) as u64;
+    let pte = encode_canonical_pte(
+        col_pa >> 12,
+        allowed_rights(View::Domain { dom: 2 }, FrameType::Column { owner: 2, readers_mask: 0 }),
+    );
+    *(*ptr::addr_of_mut!(DOM2_PT)).usr_pt.0.as_mut_ptr().add(4) = pte;
+    invlpg(USER_COL_VA);
+}

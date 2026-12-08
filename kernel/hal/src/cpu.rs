@@ -189,7 +189,13 @@ pub(crate) unsafe fn apply_t8_and_spec_ctrl(features: &CpuFeatures) -> (T8SealRe
         wrmsr(0x49, 1); // Initial IBPB flush
     }
     let max_leaf = cpuid(0, 0).0;
+    let cp7_0_edx = if max_leaf >= 7 { cpuid(7, 0).3 } else { 0 };
+    let is_hybrid = (cp7_0_edx & (1u32 << 15)) != 0;
     let bsp_core_type = if max_leaf >= 0x1A { (cpuid(0x1A, 0).0 >> 24) & 0xFF } else { 0 };
+    let bsp_is_pcore = !is_hybrid || bsp_core_type == 0x40;
+    if is_hybrid && !features.is_hypervisor && bsp_core_type != 0x40 {
+        fatal_halt("FATAL: hybrid Intel CPU booted BSP on non-P-core (expected CPUID.0x1A == 0x40)\n");
+    }
 
     (
         T8SealReport {
@@ -201,6 +207,8 @@ pub(crate) unsafe fn apply_t8_and_spec_ctrl(features: &CpuFeatures) -> (T8SealRe
             spec_ctrl_val,
             has_ibrs_ibpb,
             bsp_core_type,
+            is_hybrid,
+            bsp_is_pcore,
         },
     )
 }

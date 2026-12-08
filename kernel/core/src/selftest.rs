@@ -211,7 +211,14 @@ pub fn run_hostile_ring3_suite(rt: &mut KernelRuntime, cap: &mut Dom2SelfTestCap
     let saw_poison = rt.read_dom2_col_u64(cap, 0) == 0xDEAD_BEEF;
     let blocked_while_torn = col_state.is_torn() && !col_state.can_read_same_beat(0);
     col_state.mark_torn();
+    // Cut 4 Hardware Torn-Column Enforcement: unmap DOM2 USER_COL_VA (P=0) and verify a
+    // Ring-3 read of the torn column physically traps #PF (vec=14, err=0x4, cr2=USER_COL_VA)!
+    rt.unmap_dom2_col_on_torn(cap);
+    let probe_torn_read: [u8; 5] = [0x48, 0x8B, 0x01, 0x0F, 0x0B]; // mov rax, [rcx]; ud2
+    let (tr_torn_pf, _) = rt.run_dom2_hostile(cap, &probe_torn_read, preempt_ticks);
+    let hw_torn_pf_ok = tr_torn_pf.vec == 14 && (tr_torn_pf.err & 0x7) == 0x4 && tr_torn_pf.cr2 == USER_COL_VA;
     rt.zero_dom2_col(cap);
+    rt.remap_dom2_col_after_zero(cap);
     col_state.reset_after_zero();
     let zeroed_clean = rt.read_dom2_col_u64(cap, 0) == 0
         && !col_state.is_torn()
@@ -220,6 +227,7 @@ pub fn run_hostile_ring3_suite(rt: &mut KernelRuntime, cap: &mut Dom2SelfTestCap
     let torn_col_ok = pre_cls == ExitClass::PreemptOverrunBlock
         && saw_poison
         && blocked_while_torn
+        && hw_torn_pf_ok
         && zeroed_clean;
     if !torn_col_ok {
         halt_with_fatal("FATAL: H25 preemption / torn-column check failed\n");
@@ -230,6 +238,8 @@ pub fn run_hostile_ring3_suite(rt: &mut KernelRuntime, cap: &mut Dom2SelfTestCap
     log_dec(flag_scrub_ok as u64);
     log_str(" r0_df_ac_if=0\nRING3_TORN_COL: PASS preempt_vec=");
     log_dec(tr_pre.vec);
+    log_str(" hw_torn_pf=");
+    log_dec(hw_torn_pf_ok as u64);
     log_str(" poison_zeroed=");
     log_dec(torn_col_ok as u64);
     log_str("\nRING3_HOSTILE_SUITE: PASS ");

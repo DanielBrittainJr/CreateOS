@@ -34,6 +34,8 @@ pub fn run_60hz_and_144hz_beats(
 
     let mut min_work_tsc = u64::MAX;
     let mut max_work_tsc = 0u64;
+    let mut sum_work_tsc = 0u64;
+    let mut sample_cnt = 0u64;
 
     let mut beat = 1u64;
     while beat <= 15 {
@@ -110,6 +112,8 @@ pub fn run_60hz_and_144hz_beats(
             if work_ticks > max_work_tsc {
                 max_work_tsc = work_ticks;
             }
+            sum_work_tsc = sum_work_tsc.saturating_add(work_ticks);
+            sample_cnt = sample_cnt.wrapping_add(1);
         }
 
         let outcome = if health.is_admissible() {
@@ -142,13 +146,19 @@ pub fn run_60hz_and_144hz_beats(
     if max_work_tsc == 0 || max_work_tsc > beat_ticks {
         halt_with_fatal("FATAL: BEAT_CYCLE_TRAP exceeded 60 Hz beat cycle budget!\n");
     }
+    let avg_work_tsc = if sample_cnt > 0 { sum_work_tsc / sample_cnt } else { 0 };
+    let max_pct = if beat_ticks > 0 { max_work_tsc.saturating_mul(100) / beat_ticks } else { 100 };
     log_str("BEAT_CYCLE_TRAP: PASS min_tsc=");
     log_dec(min_work_tsc);
+    log_str(" avg_tsc=");
+    log_dec(avg_work_tsc);
     log_str(" max_tsc=");
     log_dec(max_work_tsc);
     log_str(" budget_tsc=");
     log_dec(beat_ticks);
-    log_str("\n");
+    log_str(" max_pct=");
+    log_dec(max_pct);
+    log_str("%\n");
 
     // Rate-agnostic native 144/1 Hz burst (5 beats in Ring 3, ud2-only!)
     let rate144 = match Rate::new(144, 1, tsc_hz) {

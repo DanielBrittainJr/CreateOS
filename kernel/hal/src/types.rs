@@ -34,7 +34,7 @@ use crate::kpti::{
     KPTI_ENTRY_STACK, KPTI_GDT_PAGE,
 };
 use crate::paging::{
-    sweep_kernel_cr3_exhaustive, KernelPtSweepReport,
+    remap_dom2_col_clean, sweep_kernel_cr3_exhaustive, unmap_dom2_col_torn, KernelPtSweepReport,
     build_and_audit_kpti_domains, init_dom1_column_sentinels, isolate_col_a_and_unmap_col_b,
     restore_col_b_ro_and_read, setup_m2b_paging_and_pat, COL_A_PAGE, KERNEL_SECRET_PAGE,
     PT_POOL_COUNT,
@@ -212,6 +212,8 @@ pub struct SpecCtrlReport {
     pub spec_ctrl_val: u64,
     pub has_ibrs_ibpb: bool,
     pub bsp_core_type: u32,
+    pub is_hybrid: bool,
+    pub bsp_is_pcore: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -877,6 +879,14 @@ impl KernelRuntime {
 
     pub fn zero_dom2_col(&mut self, _cap: &mut Dom2SelfTestCap) {
         unsafe { zero_dom2_col(); }
+    }
+
+    pub fn unmap_dom2_col_on_torn(&mut self, _cap: &mut Dom2SelfTestCap) {
+        unsafe { unmap_dom2_col_torn(); }
+    }
+
+    pub fn remap_dom2_col_after_zero(&mut self, _cap: &mut Dom2SelfTestCap) {
+        unsafe { remap_dom2_col_clean(); }
     }
 
     pub fn write_dom2_ro_sentinel(&mut self, _cap: &mut Dom2SelfTestCap, val: u64) {

@@ -1,0 +1,1041 @@
+//! CreateOS v2 — M0 Mechanical Source & Binary Gates (Gates 2, 5, 5b, 6, 8).
+//! Pure Rust stdlib (zero external crates, zero Python).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use crate::json_lock::ToolLock;
+
+// ===========================================================================
+// Rust Source Lexer / Stripper (preserves exact line numbers)
+// ===========================================================================
+
+pub fn strip_rust_comments_and_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        let ch = bytes[i];
+        let nxt = if i + 1 < n { bytes[i + 1] } else { 0 };
+
+        // Line comment
+        if ch == b'/' && nxt == b'/' {
+            while i < n && bytes[i] != b'\n' {
+                out.push(b' ');
+                i += 1;
+            }
+        }
+        // Nested block comment
+        else if ch == b'/' && nxt == b'*' {
+            let mut depth = 1usize;
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            while i < n && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    out.push(b' ');
+                    out.push(b' ');
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    out.push(b' ');
+                    out.push(b' ');
+                    i += 2;
+                } else {
+                    out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+                    i += 1;
+                }
+            }
+        }
+        // Raw string r#"..."# (ensure not preceded by ident char)
+        else if ch == b'r'
+            && (nxt == b'"' || nxt == b'#')
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+        {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < n && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && bytes[j] == b'"' {
+                for _ in i..=j {
+                    out.push(b' ');
+                }
+                i = j + 1;
+                let mut end_seq = Vec::with_capacity(1 + hashes);
+                end_seq.push(b'"');
+                for _ in 0..hashes {
+                    end_seq.push(b'#');
+                }
+                while i < n && !bytes[i..].starts_with(&end_seq) {
+                    out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+                    i += 1;
+                }
+                if i < n {
+                    for _ in 0..end_seq.len() {
+                        out.push(b' ');
+                    }
+                    i += end_seq.len();
+                }
+            } else {
+                out.push(ch);
+                i += 1;
+            }
+        }
+        // Normal string
+        else if ch == b'"' {
+            out.push(b' ');
+            i += 1;
+            while i < n && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    out.push(if bytes[i + 1] == b'\n' { b'\n' } else { b' ' });
+                    out.push(b' ');
+                    i += 2;
+                } else {
+                    out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+                    i += 1;
+                }
+            }
+            if i < n {
+                out.push(b' ');
+                i += 1;
+            }
+        }
+        // Char literal (avoid lifetimes like 'a)
+        else if ch == b'\'' && i + 2 < n && (bytes[i + 1] == b'\\' || bytes[i + 2] == b'\'') {
+            out.push(b' ');
+            i += 1;
+            if i < n && bytes[i] == b'\\' {
+                out.push(b' ');
+                i += 1;
+            }
+            while i < n && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                out.push(b' ');
+                i += 1;
+            }
+            if i < n && bytes[i] == b'\'' {
+                out.push(b' ');
+                i += 1;
+            }
+        } else {
+            out.push(ch);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn line_has_word(line: &str, word: &str, req_after: Option<char>) -> bool {
+    let bytes = line.as_bytes();
+    let wb = word.as_bytes();
+    if bytes.len() < wb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + wb.len() <= bytes.len() {
+        if &bytes[i..i + wb.len()] == wb {
+            let left_ok = i == 0 || !is_ident_char(bytes[i - 1]);
+            let right_idx = i + wb.len();
+            let right_ok = right_idx == bytes.len() || !is_ident_char(bytes[right_idx]);
+            if left_ok && right_ok {
+                match req_after {
+                    None => return true,
+                    Some(ch) => {
+                        let mut j = right_idx;
+                        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == ch as u8 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn line_has_path_pair(line: &str, a: &str, b: &str) -> bool {
+    let bytes = line.as_bytes();
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut i = 0;
+    while i + ab.len() <= bytes.len() {
+        if &bytes[i..i + ab.len()] == ab
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+            && (i + ab.len() == bytes.len() || !is_ident_char(bytes[i + ab.len()]))
+        {
+            let mut j = i + ab.len();
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j + 2 <= bytes.len() && &bytes[j..j + 2] == b"::" {
+                j += 2;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j + bb.len() <= bytes.len()
+                    && &bytes[j..j + bb.len()] == bb
+                    && (j + bb.len() == bytes.len() || !is_ident_char(bytes[j + bb.len()]))
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn line_has_use_alias(line: &str) -> bool {
+    if !line_has_word(line, "use", None) {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b"use"
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+            && (i + 3 == bytes.len() || !is_ident_char(bytes[i + 3]))
+        {
+            let rest = &line[i + 3..];
+            let stmt = rest.split(';').next().unwrap_or(rest);
+            if line_has_word(stmt, "as", None) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn count_honest_asm_lines(raw: &str) -> usize {
+    let bytes = raw.as_bytes();
+    let n = bytes.len();
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let mut matched_end = None;
+        for kw in ["global_asm", "asm"] {
+            let kb = kw.as_bytes();
+            if i + kb.len() <= n
+                && &bytes[i..i + kb.len()] == kb
+                && (i == 0 || !is_ident_char(bytes[i - 1]))
+            {
+                let mut j = i + kb.len();
+                while j < n && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'!' {
+                    j += 1;
+                    while j < n && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if j < n && bytes[j] == b'(' {
+                        matched_end = Some(j + 1);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(start) = matched_end {
+            let mut j = start;
+            let mut depth = 1usize;
+            while j < n && depth > 0 {
+                if bytes[j] == b'(' {
+                    depth += 1;
+                } else if bytes[j] == b')' {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            let block = &raw[start..j.saturating_sub(1)];
+            for ln in block.lines() {
+                let s = ln.trim();
+                if !s.is_empty()
+                    && !s.starts_with("//")
+                    && s != "r#\""
+                    && s != "\"#"
+                    && s != "r\""
+                    && s != "\""
+                {
+                    total += 1;
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    total
+}
+
+// ===========================================================================
+// Gate 2: Trust-Attribute / Escape-Hatch / Float / Asm-Ratchet Scanner
+// ===========================================================================
+
+pub fn scan_trust_file(
+    path: &Path,
+    ban_floats: bool,
+    ban_std: bool,
+    allow_rules: &BTreeSet<&str>,
+) -> Result<(Vec<String>, usize), String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    Ok(scan_trust_str(
+        &path.display().to_string(),
+        &raw,
+        ban_floats,
+        ban_std,
+        allow_rules,
+    ))
+}
+
+pub fn scan_trust_str(
+    label: &str,
+    raw: &str,
+    ban_floats: bool,
+    ban_std: bool,
+    allow_rules: &BTreeSet<&str>,
+) -> (Vec<String>, usize) {
+    let cleaned = strip_rust_comments_and_strings(raw);
+    let raw_lines: Vec<&str> = raw.lines().collect();
+    let asm_lines = count_honest_asm_lines(raw);
+    let mut violations = Vec::new();
+
+    for (idx, line) in cleaned.lines().enumerate() {
+        let lineno = idx + 1;
+        let raw_ln = raw_lines.get(idx).copied().unwrap_or("").trim();
+
+        let checks: [(&str, bool); 16] = [
+            ("assume", line_has_word(line, "assume", Some('('))),
+            ("admit", line_has_word(line, "admit", Some('('))),
+            (
+                "external",
+                line_has_path_pair(line, "verifier", "external")
+                    || line_has_path_pair(line, "verus", "external"),
+            ),
+            ("external_body", line_has_word(line, "external_body", None)),
+            (
+                "external_fn_specification",
+                line_has_word(line, "external_fn_specification", None),
+            ),
+            (
+                "assume_specification",
+                line_has_word(line, "assume_specification", None),
+            ),
+            (
+                "external_type_specification",
+                line_has_word(line, "external_type_specification", None),
+            ),
+            (
+                "exec_allows_no_decreases_clause",
+                line_has_word(line, "exec_allows_no_decreases_clause", None),
+            ),
+            ("verus_keep_ghost", line_has_word(line, "verus_keep_ghost", None)),
+            ("cut_for", line_has_word(line, "cut_for", None)),
+            (
+                "include_macro",
+                line_has_word(line, "include", Some('!'))
+                    || line_has_word(line, "include_str", Some('!'))
+                    || line_has_word(line, "include_bytes", Some('!')),
+            ),
+            ("macro_rules", line_has_word(line, "macro_rules", Some('!'))),
+            ("use_alias", line_has_use_alias(line)),
+            ("unsafe", line_has_word(line, "unsafe", None)),
+            (
+                "asm",
+                line_has_word(line, "asm", Some('!'))
+                    || line_has_word(line, "global_asm", Some('!')),
+            ),
+            (
+                "std",
+                ban_std
+                    && (line_has_word(line, "std", Some(':'))
+                        || (line_has_word(line, "extern", None)
+                            && line_has_word(line, "crate", None)
+                            && line_has_word(line, "std", None))),
+            ),
+        ];
+
+        for (tag, hit) in checks {
+            if hit && !allow_rules.contains(tag) {
+                violations.push(format!("{label}:{lineno}: forbidden `{tag}`: {raw_ln}"));
+            }
+        }
+        if ban_floats
+            && !allow_rules.contains("floats")
+            && (line_has_word(line, "f32", None) || line_has_word(line, "f64", None))
+        {
+            violations.push(format!(
+                "{label}:{lineno}: forbidden kernel float type: {raw_ln}"
+            ));
+        }
+    }
+
+    (violations, asm_lines)
+}
+
+// ===========================================================================
+// Gate 8: Total Public Edge API Scanner
+//   1. Zero `requires` clauses on any `pub` exec `fn` in verified code.
+//   2. Zero `pub` fields on any struct with a `#[verifier::type_invariant]`.
+// ===========================================================================
+
+#[derive(Debug, Clone)]
+struct Tok {
+    text: String,
+    line: usize,
+}
+
+fn tokenize_rust(cleaned: &str) -> Vec<Tok> {
+    let bytes = cleaned.as_bytes();
+    let n = bytes.len();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    let mut line = 1usize;
+    while i < n {
+        let c = bytes[i];
+        if c == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if is_ident_char(c) {
+            let start = i;
+            while i < n && is_ident_char(bytes[i]) {
+                i += 1;
+            }
+            toks.push(Tok {
+                text: cleaned[start..i].to_string(),
+                line,
+            });
+        } else if c == b':' && i + 1 < n && bytes[i + 1] == b':' {
+            toks.push(Tok { text: "::".into(), line });
+            i += 2;
+        } else if c == b'-' && i + 1 < n && bytes[i + 1] == b'>' {
+            toks.push(Tok { text: "->".into(), line });
+            i += 2;
+        } else {
+            toks.push(Tok {
+                text: (c as char).to_string(),
+                line,
+            });
+            i += 1;
+        }
+    }
+    toks
+}
+
+pub fn scan_gate8_totality_file(path: &Path) -> Result<Vec<String>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    Ok(scan_gate8_totality_str(&path.display().to_string(), &raw))
+}
+
+pub fn scan_gate8_totality_str(label: &str, raw: &str) -> Vec<String> {
+    let cleaned = strip_rust_comments_and_strings(raw);
+    let toks = tokenize_rust(&cleaned);
+    let mut violations = Vec::new();
+
+    // Pass 1: Find all struct names that have #[verifier::type_invariant]
+    let mut invariant_structs: BTreeSet<String> = BTreeSet::new();
+    let mut current_impl_struct: Option<String> = None;
+    let mut impl_brace_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+
+    let mut i = 0;
+    while i < toks.len() {
+        let t = &toks[i].text;
+        if t == "{" {
+            brace_depth += 1;
+        } else if t == "}" {
+            if brace_depth > 0 {
+                brace_depth -= 1;
+            }
+            if current_impl_struct.is_some() && brace_depth < impl_brace_depth {
+                current_impl_struct = None;
+            }
+        } else if t == "impl" {
+            let mut j = i + 1;
+            if j < toks.len() && toks[j].text == "<" {
+                let mut g = 1usize;
+                j += 1;
+                while j < toks.len() && g > 0 {
+                    if toks[j].text == "<" {
+                        g += 1;
+                    } else if toks[j].text == ">" {
+                        g -= 1;
+                    }
+                    j += 1;
+                }
+            }
+            if j < toks.len()
+                && toks[j]
+                    .text
+                    .chars()
+                    .next()
+                    .map_or(false, |c| c.is_ascii_alphabetic())
+            {
+                let ty = toks[j].text.clone();
+                while j < toks.len() && toks[j].text != "{" && toks[j].text != ";" {
+                    j += 1;
+                }
+                if j < toks.len() && toks[j].text == "{" {
+                    current_impl_struct = Some(ty);
+                    impl_brace_depth = brace_depth + 1;
+                }
+            }
+        } else if t == "type_invariant" {
+            if let Some(ref ty) = current_impl_struct {
+                invariant_structs.insert(ty.clone());
+            } else {
+                let mut j = i + 1;
+                while j < toks.len() && j < i + 10 {
+                    if toks[j].text == "struct" && j + 1 < toks.len() {
+                        invariant_structs.insert(toks[j + 1].text.clone());
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Pass 2: Enforce zero `requires` on `pub` exec `fn` and private fields on invariant structs.
+    i = 0;
+    while i < toks.len() {
+        if toks[i].text == "pub" {
+            let pub_line = toks[i].line;
+            if i + 1 < toks.len() && toks[i + 1].text == "(" {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            let mut is_spec_or_proof = false;
+            let mut found_fn = false;
+            while j < toks.len() && j < i + 8 {
+                let w = toks[j].text.as_str();
+                if matches!(
+                    w,
+                    "spec" | "proof" | "open" | "closed" | "broadcast" | "uninterp"
+                ) {
+                    is_spec_or_proof = true;
+                } else if w == "fn" {
+                    found_fn = true;
+                    break;
+                } else if matches!(w, "const" | "unsafe" | "extern" | "async") {
+                    // valid exec modifier
+                } else {
+                    break;
+                }
+                j += 1;
+            }
+            if found_fn && !is_spec_or_proof {
+                let fn_name = toks.get(j + 1).map(|t| t.text.as_str()).unwrap_or("<anon>");
+                let mut k = j + 1;
+                let mut pdepth = 0usize;
+                let mut adepth = 0usize;
+                while k < toks.len() {
+                    let w = toks[k].text.as_str();
+                    match w {
+                        "(" => pdepth += 1,
+                        ")" => pdepth = pdepth.saturating_sub(1),
+                        "<" => adepth += 1,
+                        ">" => adepth = adepth.saturating_sub(1),
+                        "{" | ";" if pdepth == 0 => break,
+                        "requires" if pdepth == 0 && adepth == 0 => {
+                            violations.push(format!(
+                                "{label}:{}: Gate 8 violation: `pub fn {fn_name}` (line {pub_line}) has a `requires` clause; public exec edge API must be total",
+                                toks[k].line
+                            ));
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+            }
+        }
+
+        if toks[i].text == "struct" && i + 1 < toks.len() {
+            let sname = toks[i + 1].text.clone();
+            if invariant_structs.contains(&sname) {
+                let mut k = i + 2;
+                while k < toks.len() && !matches!(toks[k].text.as_str(), "{" | "(" | ";") {
+                    k += 1;
+                }
+                if k < toks.len() && matches!(toks[k].text.as_str(), "{" | "(") {
+                    let open = toks[k].text.as_str();
+                    let close = if open == "{" { "}" } else { ")" };
+                    let mut depth = 1usize;
+                    k += 1;
+                    while k < toks.len() && depth > 0 {
+                        let w = toks[k].text.as_str();
+                        if w == open {
+                            depth += 1;
+                        } else if w == close {
+                            depth -= 1;
+                        } else if depth == 1 && w == "pub" {
+                            violations.push(format!(
+                                "{label}:{}: Gate 8 violation: `#[verifier::type_invariant]` struct `{sname}` has a `pub` field",
+                                toks[k].line
+                            ));
+                        }
+                        k += 1;
+                    }
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    violations
+}
+
+// ===========================================================================
+// Gate 5 (Hardened): Post-Link .efi SIMD / AVX / SSE / MMX / x87 Scanner
+// Gate 5b (New):     Privileged-Instruction Census & .kpti <= 4096 B Gate
+// ===========================================================================
+
+fn has_simd_fp_register(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    while i < n {
+        if i + 5 <= n
+            && &b[i..i + 3] == b"st("
+            && (b'0'..=b'7').contains(&b[i + 3])
+            && b[i + 4] == b')'
+            && (i == 0 || !is_ident_char(b[i - 1]))
+        {
+            return true;
+        }
+        if i == 0 || !is_ident_char(b[i - 1]) {
+            for (pref, max_idx) in [("xmm", 31u32), ("ymm", 31), ("zmm", 31), ("mm", 7)] {
+                let pb = pref.as_bytes();
+                if i + pb.len() < n && &b[i..i + pb.len()] == pb {
+                    let mut j = i + pb.len();
+                    let dstart = j;
+                    while j < n && b[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j > dstart
+                        && (j - dstart) <= 2
+                        && (j == n || !is_ident_char(b[j]))
+                    {
+                        if let Ok(num) = lower[dstart..j].parse::<u32>() {
+                            if num <= max_idx {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_simd_fp_mnemonic(mnem: &str) -> bool {
+    let m = mnem.to_ascii_lowercase();
+    if m.starts_with('v') && m.len() >= 3 && m != "verw" && m != "verr" && !m.starts_with("vm") {
+        return true;
+    }
+    const EXACT: &[&str] = &[
+        "movaps", "movups", "movapd", "movupd", "movdqa", "movdqu", "movss", "movsd",
+        "movlps", "movhps", "movlpd", "movhpd", "movlhps", "movhlps", "movntps", "movntpd", "movntdq",
+        "addps", "addpd", "addss", "addsd", "subps", "subpd", "subss", "subsd",
+        "mulps", "mulpd", "mulss", "mulsd", "divps", "divpd", "divss", "divsd",
+        "sqrtps", "sqrtpd", "sqrtss", "sqrtsd", "xorps", "xorpd", "andps", "andpd", "orps", "orpd",
+        "pxor", "pand", "pandn", "por", "emms", "femms",
+        // MXCSR / FXSAVE / XSAVE (*64 included — Fable Pass #2 catch)
+        "ldmxcsr", "stmxcsr",
+        "fxsave", "fxsave64", "fxrstor", "fxrstor64",
+        "xsave", "xsave64", "xrstor", "xrstor64",
+        "xsaveopt", "xsaveopt64", "xsavec", "xsavec64",
+        "xsaves", "xsaves64", "xrstors", "xrstors64",
+        "xgetbv", "xsetbv",
+        // x87 (including memory-only x87 ops — Fable Pass #2 catch)
+        "fld", "fst", "fstp", "fadd", "faddp", "fiadd",
+        "fmul", "fmulp", "fimul", "fdiv", "fdivp", "fidiv", "fdivr", "fdivrp", "fidivr",
+        "fsub", "fsubp", "fisub", "fsubr", "fsubrp", "fisubr",
+        "fninit", "finit", "fldcw", "fnstcw", "fstcw", "fnstsw", "fstsw",
+        "fnstenv", "fstenv", "fldenv", "fnsave", "fsave", "frstor",
+        "fnclex", "fclex", "fwait", "wait",
+        "fild", "fist", "fistp", "fisttp", "fbld", "fbstp",
+        "fld1", "fldz", "fldpi", "fldl2t", "fldl2e", "fldlg2", "fldln2",
+        "fchs", "fabs", "fsqrt", "fsin", "fcos", "fsincos", "fptan", "fpatan",
+        "fxch", "ftst", "fxam", "frndint", "fscale", "fprem", "fprem1",
+        "f2xm1", "fyl2x", "fyl2xp1", "fdecstp", "fincstp", "ffree", "fnop",
+    ];
+    if EXACT.contains(&m.as_str()) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &["pshuf", "punpck", "fcom", "fucom", "ficom", "fcmov"];
+    for p in PREFIXES {
+        if m.starts_with(p) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn parse_objdump_insn(line: &str) -> Option<(&str, &str)> {
+    let colon = line.find(':')?;
+    let after_colon = &line[colon + 1..];
+    let tab1 = after_colon.find('\t')?;
+    let insn_part = after_colon[tab1 + 1..].trim();
+    if insn_part.is_empty() {
+        return None;
+    }
+    let mut rest = insn_part;
+    loop {
+        let mut parts = rest.splitn(2, |c: char| c.is_ascii_whitespace());
+        let first = parts.next()?;
+        let tail = parts.next().unwrap_or("").trim();
+        if matches!(
+            first,
+            "lock" | "rep" | "repe" | "repz" | "repne" | "repnz" | "data16" | "rex64"
+        ) && !tail.is_empty()
+        {
+            rest = tail;
+            continue;
+        }
+        return Some((first, tail));
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct EfiDisasmAudit {
+    pub simd_hits: Vec<String>,
+    pub banned_priv_hits: Vec<String>,
+    pub priv_census: BTreeMap<String, usize>,
+    pub kpti_vsize: Option<u32>,
+}
+
+pub fn audit_efi_disasm_str(
+    disasm: &str,
+    allow_max_ldmxcsr: usize,
+    allow_kpti_xrstor: bool,
+    kpti_vsize: Option<u32>,
+) -> EfiDisasmAudit {
+    const BANNED_PRIV: &[&str] = &[
+        "syscall", "sysret", "sysretq", "swapgs", "popfq", "popf",
+        "std", "stac", "sysenter", "sysexit", "sysexitq", "clts", "invd",
+    ];
+    const CENSUS_OPS: &[&str] = &[
+        "cld", "clac", "verw", "wbinvd", "wrmsr", "rdmsr",
+        "lgdt", "lidt", "ltr", "lldt", "iretq", "cli", "sti", "hlt",
+    ];
+
+    let mut simd_hits = Vec::new();
+    let mut banned_priv_hits = Vec::new();
+    let mut priv_census: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ldmxcsr_seen = 0usize;
+    let mut current_section = String::new();
+
+    for line in disasm.lines() {
+        let trimmed = line.trim();
+        if let Some(sec) = trimmed.strip_prefix("Disassembly of section ") {
+            current_section = sec.trim_end_matches(':').to_string();
+            continue;
+        }
+        let (mnem, ops) = match parse_objdump_insn(line) {
+            Some(x) => x,
+            None => continue,
+        };
+        let ml = mnem.to_ascii_lowercase();
+        let ol = ops.to_ascii_lowercase();
+
+        if has_simd_fp_register(line) || is_simd_fp_mnemonic(&ml) {
+            let allowed_ldmxcsr = allow_max_ldmxcsr > 0
+                && ldmxcsr_seen < allow_max_ldmxcsr
+                && ml == "ldmxcsr"
+                && !has_simd_fp_register(line);
+            let allowed_kpti_xrstor = allow_kpti_xrstor
+                && current_section == ".kpti"
+                && (ml == "xrstor" || ml == "xrstor64");
+            if allowed_ldmxcsr {
+                ldmxcsr_seen += 1;
+            } else if !allowed_kpti_xrstor {
+                simd_hits.push(format!("[{}] {}", current_section, trimmed));
+            }
+        }
+
+        if BANNED_PRIV.contains(&ml.as_str()) {
+            banned_priv_hits.push(format!("[{}] {}", current_section, trimmed));
+        } else if CENSUS_OPS.contains(&ml.as_str()) {
+            *priv_census.entry(ml.clone()).or_insert(0) += 1;
+        } else if ml == "mov"
+            && (ol.contains("cr0") || ol.contains("cr2") || ol.contains("cr3") || ol.contains("cr4"))
+        {
+            *priv_census.entry("mov_cr".to_string()).or_insert(0) += 1;
+        }
+    }
+
+    if let Some(sz) = kpti_vsize {
+        if sz > 4096 {
+            banned_priv_hits.push(format!(
+                ".kpti section virtual size {sz}B exceeds 4096B (1-page KPTI trampoline ceiling)"
+            ));
+        }
+    }
+
+    EfiDisasmAudit {
+        simd_hits,
+        banned_priv_hits,
+        priv_census,
+        kpti_vsize,
+    }
+}
+
+pub fn audit_efi_disasm(
+    lock: &ToolLock,
+    efi_path: &Path,
+    allow_max_ldmxcsr: usize,
+    allow_kpti_xrstor: bool,
+) -> Result<EfiDisasmAudit, String> {
+    let kpti_vsize = read_pe_section_vsize(efi_path, ".kpti")?;
+    let objdump = &lock.objdump_exe()?.path;
+    let out = Command::new(objdump)
+        .args(["-d", "--x86-asm-syntax=intel"])
+        .arg(efi_path)
+        .output()
+        .map_err(|e| format!("failed to run llvm-objdump: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "llvm-objdump failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let disasm = String::from_utf8_lossy(&out.stdout);
+    Ok(audit_efi_disasm_str(
+        &disasm,
+        allow_max_ldmxcsr,
+        allow_kpti_xrstor,
+        kpti_vsize,
+    ))
+}
+
+// ===========================================================================
+// Gate 6: PE32+ .pdata / .xdata UNWIND_CODE Stack-Frame Gate
+// ===========================================================================
+
+fn rd_u16(b: &[u8], off: usize) -> Result<u16, String> {
+    let s = b.get(off..off + 2).ok_or_else(|| format!("PE EOF at {off}"))?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn rd_u32(b: &[u8], off: usize) -> Result<u32, String> {
+    let s = b.get(off..off + 4).ok_or_else(|| format!("PE EOF at {off}"))?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+struct PeSection {
+    name: String,
+    vrva: u32,
+    vsize: u32,
+    rptr: u32,
+    rsize: u32,
+}
+
+fn parse_pe_sections(data: &[u8]) -> Result<(u32, u32, Vec<PeSection>), String> {
+    let pe_off = rd_u32(data, 0x3C)? as usize;
+    if data.get(pe_off..pe_off + 4) != Some(b"PE\0\0") {
+        return Err("not a PE image".into());
+    }
+    let machine = rd_u16(data, pe_off + 4)?;
+    if machine != 0x8664 {
+        return Err(format!("unexpected PE machine 0x{machine:x}"));
+    }
+    let nsec = rd_u16(data, pe_off + 6)? as usize;
+    let opt_size = rd_u16(data, pe_off + 20)? as usize;
+    let opt_off = pe_off + 24;
+    let magic = rd_u16(data, opt_off)?;
+    if magic != 0x20B {
+        return Err(format!("not PE32+ (magic=0x{magic:x})"));
+    }
+    let dd_off = opt_off + 112;
+    let exc_rva = rd_u32(data, dd_off + 3 * 8)?;
+    let exc_size = rd_u32(data, dd_off + 3 * 8 + 4)?;
+
+    let sec_off = opt_off + opt_size;
+    let mut secs = Vec::with_capacity(nsec);
+    for i in 0..nsec {
+        let s = sec_off + i * 40;
+        let raw_name = data.get(s..s + 8).ok_or("truncated section header")?;
+        let end = raw_name.iter().position(|&c| c == 0).unwrap_or(8);
+        let name = String::from_utf8_lossy(&raw_name[..end]).into_owned();
+        let vsize = rd_u32(data, s + 8)?;
+        let vrva = rd_u32(data, s + 12)?;
+        let rsize = rd_u32(data, s + 16)?;
+        let rptr = rd_u32(data, s + 20)?;
+        secs.push(PeSection { name, vrva, vsize, rptr, rsize });
+    }
+    Ok((exc_rva, exc_size, secs))
+}
+
+pub fn read_pe_section_vsize(efi_path: &Path, sec_name: &str) -> Result<Option<u32>, String> {
+    let data = fs::read(efi_path)
+        .map_err(|e| format!("failed to read {}: {e}", efi_path.display()))?;
+    let (_, _, secs) = parse_pe_sections(&data)?;
+    Ok(secs.into_iter().find(|s| s.name == sec_name).map(|s| s.vsize))
+}
+
+#[derive(Debug, Clone)]
+pub struct StackGateReport {
+    pub entry_count: usize,
+    pub max_single_frame_bytes: u32,
+    pub violations: Vec<String>,
+}
+
+pub fn inspect_efi_stack(
+    efi_path: &Path,
+    max_single_frame_bytes: u32,
+) -> Result<StackGateReport, String> {
+    let data = fs::read(efi_path)
+        .map_err(|e| format!("failed to read {}: {e}", efi_path.display()))?;
+    let (exc_rva, exc_size, secs) = parse_pe_sections(&data)?;
+
+    let rva_to_off = |rva: u32| -> Option<usize> {
+        for s in &secs {
+            let span = s.vsize.max(s.rsize);
+            if rva >= s.vrva && rva < s.vrva.saturating_add(span) {
+                return Some((s.rptr + (rva - s.vrva)) as usize);
+            }
+        }
+        None
+    };
+
+    let mut entry_count = 0usize;
+    let mut max_bytes = 0u32;
+    let mut violations = Vec::new();
+
+    if exc_rva != 0 && exc_size != 0 {
+        let poff = rva_to_off(exc_rva)
+            .ok_or_else(|| format!("exception directory RVA 0x{exc_rva:x} unmapped"))?;
+        let count = (exc_size / 12) as usize;
+        for i in 0..count {
+            let beg = rd_u32(&data, poff + i * 12)?;
+            let end = rd_u32(&data, poff + i * 12 + 4)?;
+            let uw = rd_u32(&data, poff + i * 12 + 8)?;
+            let uoff = match rva_to_off(uw) {
+                Some(x) => x,
+                None => {
+                    violations.push(format!(
+                        "fn[{i}] 0x{beg:x}..0x{end:x}: unwind RVA 0x{uw:x} unmapped"
+                    ));
+                    continue;
+                }
+            };
+            let ver_flags = *data.get(uoff).ok_or("truncated UNWIND_INFO")?;
+            let ncodes = *data.get(uoff + 2).ok_or("truncated UNWIND_INFO")? as usize;
+            let flags = ver_flags >> 3;
+
+            let mut codes = Vec::with_capacity(ncodes);
+            for j in 0..ncodes {
+                codes.push(rd_u16(&data, uoff + 4 + 2 * j)?);
+            }
+            let mut sb = 0u32;
+            let mut j = 0usize;
+            while j < ncodes {
+                let c = codes[j];
+                let op = (c >> 8) & 0xF;
+                let info = ((c >> 12) & 0xF) as u32;
+                match op {
+                    0 => {
+                        sb = sb.saturating_add(8);
+                        j += 1;
+                    }
+                    1 => {
+                        if info == 0 {
+                            if j + 1 < ncodes {
+                                sb = sb.saturating_add((codes[j + 1] as u32) * 8);
+                            }
+                            j += 2;
+                        } else {
+                            if j + 2 < ncodes {
+                                let lo = codes[j + 1] as u32;
+                                let hi = codes[j + 2] as u32;
+                                sb = sb.saturating_add(lo | (hi << 16));
+                            }
+                            j += 3;
+                        }
+                    }
+                    2 => {
+                        sb = sb.saturating_add(info * 8 + 8);
+                        j += 1;
+                    }
+                    4 | 6 | 8 => j += 2,
+                    5 | 7 | 9 => j += 3,
+                    10 => {
+                        sb = sb.saturating_add(if info == 1 { 48 } else { 40 });
+                        j += 1;
+                    }
+                    _ => j += 1,
+                }
+            }
+
+            if (flags & 4) != 0 {
+                violations.push(format!(
+                    "fn[{i}] 0x{beg:x}..0x{end:x}: chained UNWIND_INFO not supported (must audit)"
+                ));
+            }
+            entry_count += 1;
+            if sb > max_bytes {
+                max_bytes = sb;
+            }
+            if sb > max_single_frame_bytes {
+                violations.push(format!(
+                    "fn[{i}] 0x{beg:x}..0x{end:x}: frame {sb}B exceeds ceiling {max_single_frame_bytes}B"
+                ));
+            }
+        }
+    }
+
+    if entry_count == 0 {
+        violations.push("no .pdata unwind entries found (missing unwind table)".into());
+    }
+
+    Ok(StackGateReport {
+        entry_count,
+        max_single_frame_bytes: max_bytes,
+        violations,
+    })
+}
+
+pub fn check_map_no_cxx_frame_handler(map_path: &Path) -> Result<(), String> {
+    if !map_path.exists() {
+        return Err(format!("missing link map {}", map_path.display()));
+    }
+    let text = fs::read_to_string(map_path)
+        .map_err(|e| format!("failed to read {}: {e}", map_path.display()))?;
+    if text.contains("__CxxFrameHandler3") {
+        return Err(format!(
+            "__CxxFrameHandler3 survived in {} (dead panic stub was NOT stripped!)",
+            map_path.display()
+        ));
+    }
+    Ok(())
+}

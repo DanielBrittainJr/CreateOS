@@ -1,0 +1,11 @@
+# Active Slice — Slice 1: Making Foundation (Pure Rust + Verus Flat ECS Build & Release Engine)
+
+**Target:** Replace `tools/build.py` and `tools/m0_gate.py` with ONE authoritative pure-Rust + Verus Flat ECS Build & Release Engine (`build/`) with zero Python and zero dropped coverage (`R12`).
+
+## Pass / Fail Checks (5)
+
+1. **Verus-Proved Build Core (`build/verified/`):** `ecs_graph.rs` (flat integer-indexed reverse buckets + opaque `Reader<'a>` read-bound + DAG reuse soundness + early-cutoff `decide_one`), `release_gate.rs` (`O(1)` `Gate` with `Ticket`s + `can_publish`, Gate 8 total `pub` API via `type_invariant`), and `cost_gate.rs` (`card x costs * margin` overflow-safe check) all verify with `0 errors`, `0` trust escapes, and `0` `requires` on `pub` exec fns under locked `verus-host`.
+2. **Engine Hardening & Gates 1–8 (`build/src/`):** Pure-std Rust engine compiled by locked `rustc 1.99.1` enforces Gate 1 (SHA-256 tool lock), Gate 2 (trust/float/asm), Gate 3 (atomic SHA-256 `.vir`/`.rlib` cache with manifest verification + `.d` depfile read/write enforcement), Gate 4 (anti-vacuity), hardened Gate 5 (SIMD/FP/x87/`*64`/memory-only x87), Gate 5b (privileged-opcode census & `.kpti <= 4,096 B`), Gate 6 (`.pdata`/`.xdata` stack gate + `__CxxFrameHandler3` strip), Gate 8 (`pub` exec totality), scoped per-job keys (canonical all-output hashing, zero raw env vars), and hard timeout + clean process kill.
+3. **Scaling & Planted-Fault Self-Test (`createos-build self-test`):** Automated `N` vs `10N` count gate (`N = 10, 100, 1000` unrelated jobs: 1-file edit visits strictly `1` job record) + failing planted-fault controls (`extra_scan`, `missing_link`, `undeclared_read`, `stale_ticket`, `wrong_image`, `cost_over_limit`, plus all M0 source/binary/totality plants) all pass.
+4. **End-to-End Repo Build & `O(1)` Release Gate:** Running `createos-build build --no-qemu` (and full QEMU run) proves `build/verified/*` + `verified/*`, builds & M0-gates `BOOTX64.EFI`, prints `counts x cost` table, and publishes through Verus-proved `can_publish`.
+5. **Clean Python Retirement (`R12`):** Complete check-by-check handoff table in `build/MIGRATION-FROM-PYTHON.md` confirms 100% coverage parity + new gates before removing `tools/build.py` and `tools/m0_gate.py`.

@@ -17,14 +17,19 @@ verus! {
 // 1. Hardware Control Register Bit Masks [Manual: Intel SDM Vol. 3A]
 // ---------------------------------------------------------------------------
 pub const CR0_PE: u64 = 1u64 << 0;
+pub const CR0_EM: u64 = 1u64 << 2;
+pub const CR0_TS: u64 = 1u64 << 3;
 pub const CR0_NE: u64 = 1u64 << 5;
 pub const CR0_WP: u64 = 1u64 << 16;
+pub const CR0_NW: u64 = 1u64 << 29;
+pub const CR0_CD: u64 = 1u64 << 30;
 pub const CR0_PG: u64 = 1u64 << 31;
 
 pub const CR4_PGE: u64 = 1u64 << 7;
 pub const CR4_OSFXSR: u64 = 1u64 << 9;
 pub const CR4_OSXMMEXCPT: u64 = 1u64 << 10;
 pub const CR4_LA57: u64 = 1u64 << 12;
+pub const CR4_PCIDE: u64 = 1u64 << 17;
 pub const CR4_CET: u64 = 1u64 << 23;
 pub const CR4_PKS: u64 = 1u64 << 24;
 pub const CR4_FRED: u64 = 1u64 << 32;
@@ -51,6 +56,7 @@ pub const QUARANTINE_THRESHOLD: u8 = 3;
 pub enum BootGuardErr {
     Cr0NotPagedOrProtected,
     Cr4UnsupportedLA57,
+    Cr4UnsupportedPCIDE,
     Cr4UnsupportedCET,
     Cr4UnsupportedPKS,
     Cr4UnsupportedFRED,
@@ -82,6 +88,7 @@ pub fn check_boot_cpu_guards(
                 &&& (cr0 & CR0_PE) != 0
                 &&& (cr0 & CR0_PG) != 0
                 &&& (cr4 & CR4_LA57) == 0
+                &&& (cr4 & CR4_PCIDE) == 0
                 &&& (cr4 & CR4_CET) == 0
                 &&& (cr4 & CR4_PKS) == 0
                 &&& (cr4 & CR4_FRED) == 0
@@ -99,6 +106,9 @@ pub fn check_boot_cpu_guards(
     }
     if (cr4 & CR4_LA57) != 0 {
         return Err(BootGuardErr::Cr4UnsupportedLA57);
+    }
+    if (cr4 & CR4_PCIDE) != 0 {
+        return Err(BootGuardErr::Cr4UnsupportedPCIDE);
     }
     if (cr4 & CR4_CET) != 0 {
         return Err(BootGuardErr::Cr4UnsupportedCET);
@@ -137,6 +147,7 @@ pub fn compute_m2a_control_regs(cr0: u64, cr4: u64, efer: u64) -> (out: (u64, u6
         (cr0 & CR0_PE) != 0,
         (cr0 & CR0_PG) != 0,
         (cr4 & CR4_LA57) == 0,
+        (cr4 & CR4_PCIDE) == 0,
         (cr4 & CR4_CET) == 0,
         (cr4 & CR4_PKS) == 0,
         (cr4 & CR4_FRED) == 0,
@@ -146,11 +157,16 @@ pub fn compute_m2a_control_regs(cr0: u64, cr4: u64, efer: u64) -> (out: (u64, u6
         (out.0 & CR0_PE) != 0,
         (out.0 & CR0_PG) != 0,
         (out.0 & CR0_NE) != 0,
+        (out.0 & CR0_EM) == 0,
+        (out.0 & CR0_TS) == 0,
+        (out.0 & CR0_NW) == 0,
+        (out.0 & CR0_CD) == 0,
         ((cr0 & CR0_WP) != 0) ==> ((out.0 & CR0_WP) != 0),
         (out.1 & CR4_PGE) == 0,
         (out.1 & CR4_OSFXSR) != 0,
         (out.1 & CR4_OSXMMEXCPT) != 0,
         (out.1 & CR4_LA57) == 0,
+        (out.1 & CR4_PCIDE) == 0,
         (out.1 & CR4_CET) == 0,
         (out.1 & CR4_PKS) == 0,
         (out.1 & CR4_FRED) == 0,
@@ -158,25 +174,38 @@ pub fn compute_m2a_control_regs(cr0: u64, cr4: u64, efer: u64) -> (out: (u64, u6
         (out.2 & EFER_LMA) != 0,
         (out.2 & EFER_NXE) != 0,
 {
-    let new_cr0 = cr0 | CR0_NE;
+    let clear_cr0 = !(CR0_EM | CR0_TS | CR0_NW | CR0_CD);
+    let new_cr0 = (cr0 & clear_cr0) | CR0_NE;
     let new_cr4 = (cr4 & !CR4_PGE) | CR4_OSFXSR | CR4_OSXMMEXCPT;
     let new_efer = efer | EFER_NXE;
-    assert((new_cr0 & CR0_PE) != 0) by (bit_vector) requires (cr0 & CR0_PE) != 0, new_cr0 == (cr0 | CR0_NE);
-    assert((new_cr0 & CR0_PG) != 0) by (bit_vector) requires (cr0 & CR0_PG) != 0, new_cr0 == (cr0 | CR0_NE);
-    assert((new_cr0 & CR0_NE) != 0) by (bit_vector) requires new_cr0 == (cr0 | CR0_NE);
-    assert(((cr0 & CR0_WP) != 0) ==> ((new_cr0 & CR0_WP) != 0)) by (bit_vector) requires new_cr0 == (cr0 | CR0_NE);
+    assert(
+        (new_cr0 & CR0_PE) != 0
+        && (new_cr0 & CR0_PG) != 0
+        && (new_cr0 & CR0_NE) != 0
+        && (new_cr0 & CR0_EM) == 0
+        && (new_cr0 & CR0_TS) == 0
+        && (new_cr0 & CR0_NW) == 0
+        && (new_cr0 & CR0_CD) == 0
+        && (((cr0 & CR0_WP) != 0) ==> ((new_cr0 & CR0_WP) != 0))
+    ) by (bit_vector)
+        requires
+            (cr0 & CR0_PE) != 0,
+            (cr0 & CR0_PG) != 0,
+            new_cr0 == ((cr0 & !(CR0_EM | CR0_TS | CR0_NW | CR0_CD)) | CR0_NE);
 
     assert(
         (new_cr4 & CR4_PGE) == 0
         && (new_cr4 & CR4_OSFXSR) != 0
         && (new_cr4 & CR4_OSXMMEXCPT) != 0
         && (new_cr4 & CR4_LA57) == 0
+        && (new_cr4 & CR4_PCIDE) == 0
         && (new_cr4 & CR4_CET) == 0
         && (new_cr4 & CR4_PKS) == 0
         && (new_cr4 & CR4_FRED) == 0
     ) by (bit_vector)
         requires
             (cr4 & CR4_LA57) == 0,
+            (cr4 & CR4_PCIDE) == 0,
             (cr4 & CR4_CET) == 0,
             (cr4 & CR4_PKS) == 0,
             (cr4 & CR4_FRED) == 0,

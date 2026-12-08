@@ -111,8 +111,15 @@ pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
 #[repr(C, align(16))]
 struct AlignedGdt([u64; GDT_MAX_SLOTS]);
 
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct IdtEntry {
+    lo: u64,
+    hi: u64,
+}
+
 #[repr(C, align(16))]
-struct AlignedIdt([(u64, u64); 256]);
+struct AlignedIdt([IdtEntry; 256]);
 
 #[repr(C, align(4096))]
 struct PageTable([u64; 512]);
@@ -148,7 +155,7 @@ const LOW_GIB_COUNT: usize = 36; // Covers 0..36 GiB (QEMU 256M + Laptop 34.2 Gi
 const PT_POOL_COUNT: usize = 32; // Split 2 MiB -> 4 KiB tables (kernel, MMIO, GOP boundaries)
 
 static mut GDT: AlignedGdt = AlignedGdt([0u64; GDT_MAX_SLOTS]);
-static mut IDT: AlignedIdt = AlignedIdt([(0u64, 0u64); 256]);
+static mut IDT: AlignedIdt = AlignedIdt([IdtEntry { lo: 0, hi: 0 }; 256]);
 static mut TSS: Tss64 = Tss64 {
     _rsv0: 0,
     rsp: [0; 3],
@@ -197,6 +204,10 @@ pub static mut SPURIOUS_IRQ_COUNT: u64 = 0;
 pub static mut APIC_PHYS_BASE: u64 = 0xFEE0_0000;
 #[no_mangle]
 pub static mut APIC_IS_X2: u32 = 0;
+#[no_mangle]
+pub static mut DRAINING_IRR: u32 = 0;
+#[no_mangle]
+pub static mut DRAINED_IRQ_COUNT: u64 = 0;
 
 static mut IS_HYPERVISOR_GLOBAL: bool = false;
 static mut SERIAL_DEAD: bool = false;
@@ -231,6 +242,7 @@ isr_beat_timer:
     push rdx
     mov qword ptr [rip + BEAT_FIRED], 1
     inc qword ptr [rip + BEAT_IRQ_COUNT]
+lapic_eoi_iret:
     mov eax, dword ptr [rip + APIC_IS_X2]
     test eax, eax
     jnz 1f
@@ -255,6 +267,14 @@ isr_spurious:
 
 .global isr_unexpected
 isr_unexpected:
+    cmp dword ptr [rip + DRAINING_IRR], 0
+    je 3f
+    push rax
+    push rcx
+    push rdx
+    inc qword ptr [rip + DRAINED_IRQ_COUNT]
+    jmp lapic_eoi_iret
+3:
     push 0
     push 0xFE
     jmp exc_common
@@ -444,8 +464,22 @@ unsafe fn write_cr0(v: u64) {
 }
 
 #[inline(always)]
+unsafe fn read_cr3() -> u64 {
+    let v: u64;
+    asm!("mov {}, cr3", out(reg) v, options(nomem, nostack, preserves_flags));
+    v
+}
+
+#[inline(always)]
 unsafe fn write_cr3(v: u64) {
     asm!("mov cr3, {}", in(reg) v, options(nostack));
+}
+
+#[inline(always)]
+unsafe fn read_rsp() -> u64 {
+    let v: u64;
+    asm!("mov {}, rsp", out(reg) v, options(nomem, nostack, preserves_flags));
+    v
 }
 
 #[inline(always)]
@@ -498,6 +532,11 @@ unsafe fn rdtsc() -> u64 {
 #[inline(always)]
 unsafe fn mfence() {
     asm!("mfence", options(nostack, preserves_flags));
+}
+
+#[inline(always)]
+unsafe fn sfence() {
+    asm!("sfence", options(nostack, preserves_flags));
 }
 
 /// Explicitly audited single `ldmxcsr` instruction (zero XMM/YMM/ZMM registers used).
@@ -1125,9 +1164,20 @@ unsafe fn setup_m2b_paging_and_pat(
     lapic_base: u64,
     acpi: &AcpiInfo,
 ) -> (u64, u64) {
-    // 1. Program IA32_PAT (PAT0=WB, PAT1=WC, PAT3=UC) per Intel SDM Vol 3A §11.12.4
+    // 1. Program IA32_PAT (PAT0=WB, PAT1=WC, PAT3=UC) per Intel SDM Vol 3A §12.12.4:
+    //    IF=0, wbinvd -> CR0.CD=1,NW=0 -> wbinvd -> flush TLBs -> wrmsr(PAT) -> wbinvd -> flush TLBs -> CR0.CD=0,NW=0
+    let cr0_saved = read_cr0();
+    let cr4_no_pge_pre = read_cr4() & !(1u64 << 7);
+    write_cr4(cr4_no_pge_pre);
+    let cur_cr3 = read_cr3();
     wbinvd();
+    write_cr0((cr0_saved | (1u64 << 30)) & !(1u64 << 29));
+    wbinvd();
+    write_cr3(cur_cr3);
     wrmsr(0x277, PAT_CREATEOS_V2);
+    wbinvd();
+    write_cr3(cur_cr3);
+    write_cr0(cr0_saved & !((1u64 << 30) | (1u64 << 29)));
     wbinvd();
     let pat_rb = rdmsr(0x277);
     if pat_rb != PAT_CREATEOS_V2 {
@@ -1162,7 +1212,8 @@ unsafe fn setup_m2b_paging_and_pat(
                 && pa_2m < acpi.ecam_base.wrapping_add(ECAM_SIZE_256M)
             {
                 MemType::Uc
-            } else if fb_size != 0
+            } else if fb_base != 0
+                && fb_size != 0
                 && pa_2m >= fb_base
                 && pa_2m.wrapping_add(PAGE_SIZE_2M) <= fb_base.wrapping_add(fb_size)
             {
@@ -1183,14 +1234,14 @@ unsafe fn setup_m2b_paging_and_pat(
         let mut di = 0usize;
         while di < 512 {
             let pa_2m = ((fb_gi as u64) << 30).wrapping_add((di as u64) << 21);
-            let mt = if pa_2m >= fb_base
+            let e = if pa_2m >= fb_base
                 && pa_2m.wrapping_add(PAGE_SIZE_2M) <= fb_base.wrapping_add(fb_size)
             {
-                MemType::Wc
+                encode_leaf_2m(pa_2m, PageRights::ReadWrite, MemType::Wc)
             } else {
-                MemType::Wb
+                encode_leaf_2m(pa_2m, PageRights::Unmapped, MemType::Wb)
             };
-            *(*pd_fb).0.as_mut_ptr().add(di) = encode_leaf_2m(pa_2m, PageRights::ReadWrite, mt);
+            *(*pd_fb).0.as_mut_ptr().add(di) = e;
             di = di.wrapping_add(1);
         }
     }
@@ -1333,8 +1384,9 @@ unsafe fn setup_m2b_paging_and_pat(
             while d < 512 {
                 let pde = *(*pd).0.as_ptr().add(d);
                 if (pde & PTE_P) != 0 {
+                    let base_2m = ((g as u64) << 30).wrapping_add((d as u64) << 21);
                     if (pde & PTE_PS) != 0 {
-                        if !audit_leaf_entry(pde) {
+                        if !audit_leaf_entry(base_2m, true, pde) {
                             serial_str("FATAL: 2M leaf failed Verus audit_leaf_entry\n");
                             maybe_qemu_shutdown();
                             halt_forever();
@@ -1345,7 +1397,8 @@ unsafe fn setup_m2b_paging_and_pat(
                         let mut t = 0usize;
                         while t < 512 {
                             let pte = *(*pt).0.as_ptr().add(t);
-                            if !audit_leaf_entry(pte) {
+                            let expected_4k = base_2m.wrapping_add((t as u64) << 12);
+                            if !audit_leaf_entry(expected_4k, false, pte) {
                                 serial_str("FATAL: 4K leaf failed Verus audit_leaf_entry\n");
                                 maybe_qemu_shutdown();
                                 halt_forever();
@@ -1361,7 +1414,16 @@ unsafe fn setup_m2b_paging_and_pat(
         g = g.wrapping_add(1);
     }
 
-    // 6. Clear CR4.PGE -> Load CR3 -> Lock & Verify CR0.WP=1 and EFER.NXE=1
+    // 6. Verify active stack is inside 0..LOW_GIB_COUNT before CR3 switch (L6)
+    let cur_rsp = read_rsp();
+    if cur_rsp >= ((LOW_GIB_COUNT as u64) << 30) {
+        serial_str("FATAL: UEFI stack above static 0..36 GiB identity map rsp=");
+        serial_hex(cur_rsp);
+        serial_str("\n");
+        maybe_qemu_shutdown();
+        halt_forever();
+    }
+    // Clear CR4.PGE -> Load CR3 -> Lock & Verify CR0.WP=1 and EFER.NXE=1
     let cr4_no_pge = read_cr4() & !(1u64 << 7);
     write_cr4(cr4_no_pge);
     let pml4_phys = pml4_ptr as u64;
@@ -1494,11 +1556,12 @@ unsafe fn setup_gdt_tss_idt() -> (u16, usize) {
     l0_reload_gdt_and_tss(&gdtr, GDT_TSS_SEL);
 
     let idt_ptr = (*ptr::addr_of_mut!(IDT)).0.as_mut_ptr();
-    let unexp_gate = encode_idt_interrupt_gate(
+    let (ulo, uhi) = encode_idt_interrupt_gate(
         isr_unexpected as *const () as usize as u64,
         GDT_KERNEL_CS,
         0,
     );
+    let unexp_gate = IdtEntry { lo: ulo, hi: uhi };
     let mut v = 0usize;
     while v < 256 {
         *idt_ptr.add(v) = unexp_gate;
@@ -1524,14 +1587,15 @@ unsafe fn setup_gdt_tss_idt() -> (u16, usize) {
             18 => 3u8, // #MC -> IST3
             _ => 0u8,
         };
-        *idt_ptr.add(e) = encode_idt_interrupt_gate(*ep.add(e), GDT_KERNEL_CS, ist);
+        let (elo, ehi) = encode_idt_interrupt_gate(*ep.add(e), GDT_KERNEL_CS, ist);
+        *idt_ptr.add(e) = IdtEntry { lo: elo, hi: ehi };
         e = e.wrapping_add(1);
     }
 
-    *idt_ptr.add(VEC_BEAT_TIMER as usize) =
-        encode_idt_interrupt_gate(isr_beat_timer as *const () as usize as u64, GDT_KERNEL_CS, 0);
-    *idt_ptr.add(VEC_SPURIOUS as usize) =
-        encode_idt_interrupt_gate(isr_spurious as *const () as usize as u64, GDT_KERNEL_CS, 0);
+    let (blo, bhi) = encode_idt_interrupt_gate(isr_beat_timer as *const () as usize as u64, GDT_KERNEL_CS, 0);
+    *idt_ptr.add(VEC_BEAT_TIMER as usize) = IdtEntry { lo: blo, hi: bhi };
+    let (slo, shi) = encode_idt_interrupt_gate(isr_spurious as *const () as usize as u64, GDT_KERNEL_CS, 0);
+    *idt_ptr.add(VEC_SPURIOUS as usize) = IdtEntry { lo: slo, hi: shi };
 
     let idtr = DescTablePtr {
         limit: (256 * 16 - 1) as u16,
@@ -1543,7 +1607,7 @@ unsafe fn setup_gdt_tss_idt() -> (u16, usize) {
 
 /// Paints a small 60 Hz heartbeat bar into the WC-mapped GOP framebuffer.
 unsafe fn paint_gop_heartbeat(fb_base: u64, ppsl: u32, h_res: u32, v_res: u32, beat: u64) {
-    if fb_base == 0 || h_res < 32 || v_res < 32 || ppsl < h_res {
+    if fb_base == 0 || fb_base >= MAX_PHYS_ADDR || h_res < 32 || v_res < 32 || ppsl < h_res {
         return;
     }
     let fb = fb_base as *mut u32;
@@ -1700,6 +1764,7 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
                 let code = match err {
                     BootGuardErr::Cr0NotPagedOrProtected => 1,
                     BootGuardErr::Cr4UnsupportedLA57 => 2,
+                    BootGuardErr::Cr4UnsupportedPCIDE => 9,
                     BootGuardErr::Cr4UnsupportedCET => 3,
                     BootGuardErr::Cr4UnsupportedPKS => 4,
                     BootGuardErr::Cr4UnsupportedFRED => 5,
@@ -1726,8 +1791,12 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
         serial_hex(new_cr4);
         serial_str(" efer=");
         serial_hex(new_efer);
+        let (max_ext, _, _, _) = cpuid(0x8000_0000, 0);
+        let phys_bits = if max_ext >= 0x8000_0008 { cpuid(0x8000_0008, 0).0 & 0xFF } else { 36 };
         serial_str(" mxcsr=");
         serial_hex(MXCSR_CREATEOS_V2 as u64);
+        serial_str(" phys_bits=");
+        serial_dec(phys_bits as u64);
         serial_str("\n");
 
         // 3. Verus-proved GDT + 64-bit TSS (Guarded IST1..3) + 256-vector IDT
@@ -1787,6 +1856,9 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
         if max_lvt >= 6 {
             lapic_write(0x2F0, masked_lvt);
         }
+        lapic_write(0x080, 0); // TPR = 0 (accept all priorities)
+        lapic_write(0x280, 0); // Clear ESR (write twice per Intel SDM)
+        lapic_write(0x280, 0);
         lapic_write(0x0F0, encode_lapic_svr(VEC_SPURIOUS));
 
         let (tsc_hz, lapic_hz) = if crystal_tsc_hz >= 60 {
@@ -1807,7 +1879,9 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
             lapic_write(0x320, encode_lvt_oneshot(VEC_BEAT_TIMER));
             lapic_write(0x380, 0);
         }
+        ptr::write_volatile(ptr::addr_of_mut!(DRAINING_IRR), 1);
         asm!("sti", "nop", "cli", options(nomem, nostack));
+        ptr::write_volatile(ptr::addr_of_mut!(DRAINING_IRR), 0);
         ptr::write_volatile(ptr::addr_of_mut!(BEAT_FIRED), 0);
         ptr::write_volatile(ptr::addr_of_mut!(BEAT_IRQ_COUNT), 0);
 
@@ -1829,6 +1903,14 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
         let smoke_count: u64 = 64;
         if !admit_smoke_block(&candidate, smoke_count) {
             serial_str("FATAL: slots::admit_smoke_block rejected smoke block\n");
+            maybe_qemu_shutdown();
+            halt_forever();
+        }
+        // Negative check (M2): flipping 1 byte MUST be rejected by Verus-proved admit_smoke_block
+        let mut bad_candidate = candidate;
+        bad_candidate[0] ^= 0xFF;
+        if admit_smoke_block(&bad_candidate, smoke_count) {
+            serial_str("FATAL: slots::admit_smoke_block failed to reject tampered block!\n");
             maybe_qemu_shutdown();
             halt_forever();
         }
@@ -1864,6 +1946,7 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
             halt_forever();
         }
         mfence();
+        let _ = cpuid(0, 0); // Serializing instruction after code-page RX transition
 
         // Negative Planted-Fault Test #1: prove CR0.WP=1 + W^X traps ring-0 write to RX code page!
         #[cfg(plant_wp_fault)]
@@ -1907,7 +1990,9 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
             } else {
                 lapic_write(0x380, 0);
             }
+            ptr::write_volatile(ptr::addr_of_mut!(DRAINING_IRR), 1);
             asm!("sti", "nop", "cli", options(nomem, nostack));
+            ptr::write_volatile(ptr::addr_of_mut!(DRAINING_IRR), 0);
             ptr::write_volatile(ptr::addr_of_mut!(BEAT_FIRED), 0);
 
             let now_pre = clock.observe(rdtsc());
@@ -1942,46 +2027,57 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
             }
 
             // IF=0 strictly inside beat work!
+            let smi_before = if !is_hypervisor { rdmsr(0x34) } else { 0 };
             let wake_tsc = clock.observe(rdtsc());
 
-            // Hardware-Wall per-caller isolation: Caller 1 active -> COL_A=RW, COL_B=Unmapped(P=0)
-            let pte_a = encode_column_pte_for_caller(col_a_phys, 1, 1, true);
-            let pte_b_unmapped = encode_column_pte_for_caller(col_b_phys, 2, 1, true);
-            set_4k_pte_and_invlpg(col_a_phys, pte_a);
-            set_4k_pte_and_invlpg(col_b_phys, pte_b_unmapped);
+            let mut sum = 0u64;
+            if health.is_admissible() {
+                // Hardware-Wall per-caller isolation: Caller 1 active -> COL_A=RW, COL_B=Unmapped(P=0)
+                let pte_a = encode_column_pte_for_caller(col_a_phys, 1, 1, true);
+                let pte_b_unmapped = encode_column_pte_for_caller(col_b_phys, 2, 1, true);
+                set_4k_pte_and_invlpg(col_a_phys, pte_a);
+                set_4k_pte_and_invlpg(col_b_phys, pte_b_unmapped);
 
-            // Negative Planted-Fault Test #2: prove unmapped COL_B traps cross-caller access!
-            #[cfg(plant_col_isolation_fault)]
-            {
-                serial_str("PLANT_COL_ISOLATION_FAULT: attempting cross-caller read of unmapped COL_B...\n");
-                let _leak = ptr::read_volatile(col_b_phys as *const u64);
-                serial_str("PLANT_COL_ISOLATION_FAULT: UNEXPECTED_SURVIVAL\n");
-                maybe_qemu_shutdown();
-                halt_forever();
+                // Negative Planted-Fault Test #2: prove unmapped COL_B traps cross-caller access!
+                #[cfg(plant_col_isolation_fault)]
+                {
+                    serial_str("PLANT_COL_ISOLATION_FAULT: attempting cross-caller read of unmapped COL_B...\n");
+                    let _leak = ptr::read_volatile(col_b_phys as *const u64);
+                    serial_str("PLANT_COL_ISOLATION_FAULT: UNEXPECTED_SURVIVAL\n");
+                    maybe_qemu_shutdown();
+                    halt_forever();
+                }
+
+                // Execute Verus-admitted RX block on Caller 1's exclusive COL_A page
+                sum = block_fn(col_a_phys as *mut u64, smoke_count);
+                let col0 = ptr::read_volatile(col_a_phys as *const u64);
+                let col63 = ptr::read_volatile((col_a_phys as *const u64).add(63));
+
+                // Remap COL_B read-only for Owner 2 and prove sentinel is untouched
+                let pte_b_ro = encode_column_pte_for_caller(col_b_phys, 2, 2, false);
+                set_4k_pte_and_invlpg(col_b_phys, pte_b_ro);
+                let b_val = ptr::read_volatile(col_b_phys as *const u64);
+
+                if sum != expected_sum || col0 != 42 || col63 != 483 || b_val != sentinel {
+                    serial_str("FATAL: Hardware-Wall smoke block output/isolation mismatch!\n");
+                    maybe_qemu_shutdown();
+                    halt_forever();
+                }
             }
 
-            // Execute Verus-admitted RX block on Caller 1's exclusive COL_A page
-            let sum = block_fn(col_a_phys as *mut u64, smoke_count);
-            let col0 = ptr::read_volatile(col_a_phys as *const u64);
-            let col63 = ptr::read_volatile((col_a_phys as *const u64).add(63));
-
-            // Remap COL_B read-only for Owner 2 and prove sentinel is untouched
-            let pte_b_ro = encode_column_pte_for_caller(col_b_phys, 2, 2, false);
-            set_4k_pte_and_invlpg(col_b_phys, pte_b_ro);
-            let b_val = ptr::read_volatile(col_b_phys as *const u64);
-
-            if sum != expected_sum || col0 != 42 || col63 != 483 || b_val != sentinel {
-                serial_str("FATAL: Hardware-Wall smoke block output/isolation mismatch!\n");
-                maybe_qemu_shutdown();
-                halt_forever();
-            }
-
-            // Paint 60 Hz heartbeat bar into WC-mapped GOP framebuffer
+            // Paint 60 Hz heartbeat bar into WC-mapped GOP framebuffer + sfence (L3)
             paint_gop_heartbeat(fb_base, ppsl, h_res, v_res, beat);
+            sfence();
 
             let done_tsc = clock.observe(rdtsc());
+            let smi_after = if !is_hypervisor { rdmsr(0x34) } else { 0 };
+            let smi_delta = smi_after.wrapping_sub(smi_before);
             let work_ticks = done_tsc.wrapping_sub(wake_tsc);
-            let outcome = health.record_outcome(work_ticks, beat_ticks, 0);
+            let outcome = if health.is_admissible() {
+                health.record_outcome(work_ticks, beat_ticks, smi_delta)
+            } else {
+                BeatOutcome::BlockQuarantined
+            };
             let irqs = ptr::read_volatile(ptr::addr_of!(BEAT_IRQ_COUNT));
 
             serial_str("BEAT ");
@@ -2017,7 +2113,7 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
             && r5 == BeatOutcome::BlockQuarantined
             && now_blocked
         {
-            serial_str("OPTION_A_CHECK: PASS (SMI blame + n=3 quarantine verified live)\n");
+            serial_str("OPTION_A_CHECK: PASS (SMI blame + n=3 quarantine state-machine self-test)\n");
         } else {
             serial_str("OPTION_A_CHECK: FAIL\n");
             maybe_qemu_shutdown();

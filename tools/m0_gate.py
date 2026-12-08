@@ -159,14 +159,17 @@ def strip_rust_comments_and_strings(src: str) -> str:
 FORBIDDEN_PATTERNS = [
     ("assume", re.compile(r"\bassume\s*\(")),
     ("admit", re.compile(r"\badmit\s*\(")),
-    ("external", re.compile(r"\bverifier\s*::\s*external\b")),
-    ("external_body", re.compile(r"\bverifier\s*::\s*external_body\b")),
-    ("external_fn_specification", re.compile(r"\bverifier\s*::\s*external_fn_specification\b")),
+    ("external", re.compile(r"\b(?:verifier|verus)\s*::\s*external\b")),
+    ("external_body", re.compile(r"\bexternal_body\b")),
+    ("external_fn_specification", re.compile(r"\bexternal_fn_specification\b")),
     ("assume_specification", re.compile(r"\bassume_specification\b")),
-    ("external_type_specification", re.compile(r"\bverifier\s*::\s*external_type_specification\b")),
-    ("exec_allows_no_decreases_clause", re.compile(r"\bverifier\s*::\s*exec_allows_no_decreases_clause\b")),
+    ("external_type_specification", re.compile(r"\bexternal_type_specification\b")),
+    ("exec_allows_no_decreases_clause", re.compile(r"\bexec_allows_no_decreases_clause\b")),
     ("verus_keep_ghost", re.compile(r"\bverus_keep_ghost\b")),
     ("cut_for", re.compile(r"\bcut_for\b")),
+    ("include_macro", re.compile(r"\binclude(?:_str|_bytes)?\s*!")),
+    ("macro_rules", re.compile(r"\bmacro_rules\s*!")),
+    ("use_alias", re.compile(r"\buse\b[^;\n]*\bas\b")),
     ("unsafe", re.compile(r"\bunsafe\b")),
     ("asm", re.compile(r"\b(?:core\s*::\s*arch\s*::\s*)?(?:global_)?asm\s*!")),
 ]
@@ -243,7 +246,7 @@ def prove_with_cache(
 
     imports = imports or []
     h = hashlib.sha256()
-    h.update(b"createos-v2-proof-cache-v3\0")
+    h.update(b"createos-v2-proof-cache-v4\0")
     h.update(mode.encode() + b"\0")
     h.update(crate_name.encode() + b"\0")
     h.update(f"export={export_vir};compile={compile_rlib}\0".encode())
@@ -262,12 +265,25 @@ def prove_with_cache(
     vir_out = out_dir / f"{crate_name}.vir"
     rlib_out = out_dir / f"lib{crate_name}.rlib"
 
-    if (cache_entry / "OK").exists():
-        if export_vir and (cache_entry / f"{crate_name}.vir").exists():
-            vir_out.write_bytes((cache_entry / f"{crate_name}.vir").read_bytes())
-        if compile_rlib and (cache_entry / f"lib{crate_name}.rlib").exists():
-            rlib_out.write_bytes((cache_entry / f"lib{crate_name}.rlib").read_bytes())
-        return True, (cache_entry / "log.txt").read_text(encoding="utf-8"), True
+    manifest_path = cache_entry / "artifacts.json"
+    if (cache_entry / "OK").exists() and manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            cache_valid = manifest.get("key") == cache_key
+            if cache_valid and export_vir:
+                cv = cache_entry / f"{crate_name}.vir"
+                cache_valid = cv.exists() and sha256_file(cv) == manifest.get("vir_sha256")
+            if cache_valid and compile_rlib:
+                cr = cache_entry / f"lib{crate_name}.rlib"
+                cache_valid = cr.exists() and sha256_file(cr) == manifest.get("rlib_sha256")
+        except Exception:
+            cache_valid = False
+        if cache_valid:
+            if export_vir:
+                vir_out.write_bytes((cache_entry / f"{crate_name}.vir").read_bytes())
+            if compile_rlib:
+                rlib_out.write_bytes((cache_entry / f"lib{crate_name}.rlib").read_bytes())
+            return True, (cache_entry / "log.txt").read_text(encoding="utf-8"), True
 
     cmd = [
         str(verus_exe),
@@ -293,10 +309,16 @@ def prove_with_cache(
     if ok:
         cache_entry.mkdir(parents=True, exist_ok=True)
         (cache_entry / "log.txt").write_text(combined, encoding="utf-8")
+        manifest = {"key": cache_key}
         if export_vir and vir_out.exists():
-            (cache_entry / f"{crate_name}.vir").write_bytes(vir_out.read_bytes())
+            cv = cache_entry / f"{crate_name}.vir"
+            cv.write_bytes(vir_out.read_bytes())
+            manifest["vir_sha256"] = sha256_file(cv)
         if compile_rlib and rlib_out.exists():
-            (cache_entry / f"lib{crate_name}.rlib").write_bytes(rlib_out.read_bytes())
+            cr = cache_entry / f"lib{crate_name}.rlib"
+            cr.write_bytes(rlib_out.read_bytes())
+            manifest["rlib_sha256"] = sha256_file(cr)
+        (cache_entry / "artifacts.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         (cache_entry / "OK").write_text(cache_key, encoding="utf-8")
     return ok, combined, False
 
@@ -304,7 +326,7 @@ def prove_with_cache(
 # ---------------------------------------------------------------------------
 # Gate 5: Post-Link .efi SSE / AVX / MMX / x87 Scanner (via locked llvm-objdump)
 # ---------------------------------------------------------------------------
-SIMD_FP_REG_RE = re.compile(r"\b(xmm|ymm|zmm|mm[0-7]|st\([0-7]\))\b", re.IGNORECASE)
+SIMD_FP_REG_RE = re.compile(r"(?:\b(?:xmm[0-9]{1,2}|ymm[0-9]{1,2}|zmm[0-9]{1,2}|mm[0-7])\b|\bst\([0-7]\))", re.IGNORECASE)
 SIMD_FP_MNEM_RE = re.compile(
     r"\t(v[a-z0-9]+|movaps|movups|movapd|movupd|movdqa|movdqu|movss|movsd|"
     r"addps|addpd|addss|addsd|subps|subpd|mulps|mulpd|divps|divpd|"
@@ -425,6 +447,8 @@ def inspect_efi_stack(efi_path: Path, max_single_frame_bytes: int = 8192) -> dic
                 violations.append(
                     f"fn[{i}] {hex(beg)}..{hex(end)}: frame {sb}B exceeds ceiling {max_single_frame_bytes}B"
                 )
+    if len(frames) == 0:
+        violations.append("no .pdata unwind entries found (missing unwind table)")
     max_bytes = max((f["stack_bytes"] for f in frames), default=0)
     return {
         "entry_count": len(frames),
@@ -472,6 +496,10 @@ def run_self_test(lock_path: Path) -> int:
             print(f"FAIL [Gate 2: clean file false positive]: {v}")
             return 1
         print("PASS [Gate 2: trust scanner] Caught all 5 planted escapes; clean file passed.")
+        for sample in ("  1000: 66 48 0f 6e c0\tmovq xmm0, rax", "  1005: c5 f5 ef c9\tvpxor ymm1, ymm1, ymm1", "  100a: d9 c0\tfld st(0)", "  100c: 0f 29 3c 24\tmovaps [rsp], xmm15"):
+            if not SIMD_FP_REG_RE.search(sample):
+                print(f"FAIL [Gate 5: SIMD/FP reg regex missed]: {sample}")
+                return 1
 
         # 3. Verus proof + SHA-256 cache + anti-vacuity plant
         good_rs = tdir / "good.rs"

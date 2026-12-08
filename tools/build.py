@@ -5,6 +5,7 @@ CreateOS v2 — Single-Command Reproducible Prove, Build, M0-Gate & QEMU Hardwar
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import time
@@ -35,12 +36,16 @@ def prove_all() -> dict[str, Path]:
         sys.exit(1)
     print("OK: all locked tool SHA-256 hashes verified.")
 
-    for crate_name, src in VERIFIED_CRATES:
+    all_verified_rs = sorted((ROOT / "verified").rglob("*.rs"))
+    if not all_verified_rs:
+        print("FAIL: no .rs files found under verified/")
+        sys.exit(1)
+    for src in all_verified_rs:
         v, asm_lines = m0_gate.scan_trust_file(src, ban_floats=True)
         if v or asm_lines > 0:
             print(f"FAIL trust scan on {src}: {v} (asm={asm_lines})")
             sys.exit(1)
-        print(f"OK: {src.name} clean (0 escapes, 0 floats, 0 asm lines).")
+        print(f"OK: {src.relative_to(ROOT)} clean (0 escapes, 0 floats, 0 asm lines).")
 
     print("=== [2/6] Verus-Core Proofs + SHA-256 .vir Cache + Compile .rlib ===")
     ver_out = OUT / "verified"
@@ -65,6 +70,10 @@ def prove_all() -> dict[str, Path]:
         print(f"  [{crate_name}] [{'CACHE HIT' if hit else 'VERIFIED'}] {msg}")
         if not ok:
             print(log_txt)
+            sys.exit(1)
+        m = re.search(r"verification results::\s*(\d+)\s+verified,\s*(\d+)\s+errors", msg)
+        if not m or int(m.group(2)) != 0 or int(m.group(1)) < 5:
+            print(f"FAIL: unexpected verification count in [{crate_name}]: {msg}")
             sys.exit(1)
         rlibs[crate_name] = ver_out / f"lib{crate_name}.rlib"
     return rlibs
@@ -147,9 +156,13 @@ def build_kernel(rlibs: dict[str, Path], esp_subdir: str = "esp", extra_cfgs: li
         if st["violations"]:
             print(f"FAIL: stack gate violations: {st['violations']}")
             sys.exit(1)
+        if map_out.exists() and "__CxxFrameHandler3" in map_out.read_text(encoding="utf-8", errors="replace"):
+            print(f"FAIL: __CxxFrameHandler3 survived in {map_out} (dead panic stub was NOT stripped!)")
+            sys.exit(1)
         print(
             f"OK: {efi_out.name} has 0 disallowed SSE/AVX/x87 ops (1 audited ldmxcsr); "
-            f"{st['entry_count']} .pdata fn(s), max frame {st['max_single_frame_bytes']}B <= 4096B."
+            f"{st['entry_count']} .pdata fn(s), max frame {st['max_single_frame_bytes']}B <= 4096B; "
+            f"__CxxFrameHandler3 stripped."
         )
     return efi_out
 

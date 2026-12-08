@@ -1,14 +1,17 @@
-//! CreateOS v2 — M2b Formally Verified 4-Level x86-64 Page Tables, PAT,
-//! 1-Slot-Per-Page Ownership, and Hardware-Wall Rights Transitions.
+//! CreateOS v2 — M2b Verus-Proved x86-64 Page-Table Entry Encoders, PAT,
+//! Memory-Type Classifier, and Complete Leaf Entry Auditor.
 //!
-//! 100% Verus-proved `#![no_std]` pure Rust:
-//!   - Zero `unsafe`, zero `assume`/`admit`/`external_body`, zero floats
-//!   - Zero pairwise quantifiers (O(1) per-page reasoning -> linear Z3 verification scaling)
-//!   - Non-vacuous T1 (W^X), T2 (1-slot-per-page exclusive write / VA==PA bijection),
-//!     T3 (MMIO/GOP non-executable + exact UC/WC PAT encoding), T4 (A=1 all levels, D=1 writable).
+//! Scope (stated precisely):
+//!   - Proved in Verus here: every 4 KiB / 2 MiB leaf & table-link bit encoding,
+//!     W^X-by-construction `PageRights`, `BlockPhase` Loading/Executing PTEs,
+//!     per-caller column isolation PTEs, complete 3-way UC/WC/WB classification,
+//!     PAT slot-index equivalence, and bidirectional `audit_leaf_entry(expected_pa, is_2m, e)`.
+//!   - Page-table construction & CR3 mutation live in audited L0 `kernel/src/main.rs`
+//!     and run `audit_leaf_entry` on every 2 MiB & 4 KiB leaf before CR3 load.
+//!   - Zero `unsafe`, zero `assume`/`admit`/`external_body`, zero floats.
 //!
 //! Hardware references:
-//!   [Manual: Intel SDM Vol. 3A §4.5 (4-Level Paging), §4.9.2 (INVLPG), §11.12 (PAT)]
+//!   [Manual: Intel SDM Vol. 3A §4.5 (4-Level Paging), §4.10.4.2 (INVLPG), §12.12 (PAT)]
 //!   [Measurement: docs/LAPTOP-HARDWARE-REPORT.md — 39-bit HAW, GOP @ 0x40_0000_0000]
 
 #![no_std]
@@ -41,7 +44,10 @@ pub const PTE_PCD: u64 = 1u64 << 4; // Page-level Cache Disable (PAT index bit 1
 pub const PTE_A: u64 = 1u64 << 5;   // Accessed (pre-set to 1 at all 4 levels)
 pub const PTE_D: u64 = 1u64 << 6;   // Dirty (pre-set to 1 on writable leaves)
 pub const PTE_PS: u64 = 1u64 << 7;  // Page Size (1 for 2 MiB leaf PDE; 0 for 4 KiB PTE / table link)
+pub const PTE_G: u64 = 1u64 << 8;   // Global (MUST be 0; CR4.PGE=0)
 pub const PTE_XD: u64 = 1u64 << 63; // Execute Disable (NX)
+pub const PTE_RESERVED_HIGH_MASK: u64 = 0x7FF0_0000_0000_0000u64; // bits 52..62
+pub const PTE_2M_MBZ_MASK: u64 = 0x001F_F000u64; // 2 MiB PDE PAT bit (12) + MBZ bits 13..20
 
 /// IA32_PAT value for CreateOS v2:
 ///   Slot 0 (PWT=0, PCD=0, PAT=0): 0x06 = WB (normal RAM)
@@ -99,18 +105,6 @@ pub enum BlockPhase {
     Executing, // ReadExec,  R/W=0, XD=0 (sealed against writes under CR0.WP=1)
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub enum PageRole {
-    Unowned,
-    KernelCode,
-    KernelRoData,
-    KernelDataStack,
-    MmioDevice,
-    GopFramebuffer,
-    ColumnPage { owner: u16, col_id: u16 },
-    BlockCode { block_id: u16 },
-}
-
 pub open spec fn entry_present(e: u64) -> bool { (e & PTE_P) != 0 }
 pub open spec fn entry_writable(e: u64) -> bool { (e & PTE_RW) != 0 }
 pub open spec fn entry_user(e: u64) -> bool { (e & PTE_US) != 0 }
@@ -127,8 +121,30 @@ pub open spec fn memtype_bits(mt: MemType) -> u64 {
     }
 }
 
+pub open spec fn memtype_pat_slot(mt: MemType) -> u64 {
+    let bits = memtype_bits(mt);
+    let pwt = (bits >> 3) & 1u64;
+    let pcd = (bits >> 4) & 1u64;
+    (pwt + 2u64 * pcd) as u64
+}
+
 pub open spec fn entry_memtype_matches(e: u64, mt: MemType) -> bool {
     (e & (PTE_PWT | PTE_PCD)) == memtype_bits(mt)
+}
+
+proof fn lemma_memtype_bits_select_pat_slots()
+    ensures
+        memtype_pat_slot(MemType::Wb) == 0u64
+            && pat_slot_byte(PAT_CREATEOS_V2, memtype_pat_slot(MemType::Wb)) == PAT_TYPE_WB as u64,
+        memtype_pat_slot(MemType::Wc) == 1u64
+            && pat_slot_byte(PAT_CREATEOS_V2, memtype_pat_slot(MemType::Wc)) == PAT_TYPE_WC as u64,
+        memtype_pat_slot(MemType::Uc) == 3u64
+            && pat_slot_byte(PAT_CREATEOS_V2, memtype_pat_slot(MemType::Uc)) == PAT_TYPE_UC as u64,
+{
+    lemma_pat_createos_v2_slots();
+    assert(((0u64 >> 3) & 1u64) == 0u64 && ((0u64 >> 4) & 1u64) == 0u64) by (bit_vector);
+    assert(((PTE_PWT >> 3) & 1u64) == 1u64 && ((PTE_PWT >> 4) & 1u64) == 0u64) by (bit_vector);
+    assert((((PTE_PWT | PTE_PCD) >> 3) & 1u64) == 1u64 && (((PTE_PWT | PTE_PCD) >> 4) & 1u64) == 1u64) by (bit_vector);
 }
 
 /// Security invariant for every leaf (4 KiB or 2 MiB) page table entry.
@@ -459,17 +475,6 @@ pub fn pt_index(va: u64) -> (idx: usize)
     idx
 }
 
-/// Proved VA == PA bijection for all identity-mapped addresses < 512 GiB (closes T2 no-alias).
-pub open spec fn identity_va_to_pa(va: u64) -> u64 { va }
-
-pub proof fn theorem_identity_map_no_alias(va1: u64, va2: u64)
-    requires
-        va1 != va2,
-    ensures
-        identity_va_to_pa(va1) != identity_va_to_pa(va2),
-{
-}
-
 // ---------------------------------------------------------------------------
 // 5. Hardware-Wall Ownership & Runtime Rights Transitions (T1, T2, T3)
 // ---------------------------------------------------------------------------
@@ -525,22 +530,52 @@ pub fn encode_column_pte_for_caller(
     }
 }
 
-/// Runtime page-table entry auditor (callable on every leaf before CR3 load).
-/// Returns true iff an entry obeys W^X, U/S=0, A=1 (if present), D=1 (if writable).
-pub fn audit_leaf_entry(e: u64) -> (ok: bool)
+/// Complete hardware security & identity specification for a leaf entry at virtual address `expected_pa`.
+pub open spec fn leaf_audit_spec(expected_pa: u64, is_2m: bool, e: u64) -> bool {
+    if e == 0u64 {
+        true
+    } else {
+        &&& entry_present(e)
+        &&& !entry_user(e)
+        &&& (e & PTE_G) == 0u64
+        &&& entry_accessed(e)
+        &&& !(entry_writable(e) && entry_exec(e))
+        &&& (entry_writable(e) ==> entry_dirty(e))
+        // Non-WB (MMIO / WC framebuffer) pages are NEVER executable!
+        &&& ((e & (PTE_PWT | PTE_PCD)) != 0u64 ==> !entry_exec(e))
+        // High reserved bits (52..62) are zero
+        &&& (e & PTE_RESERVED_HIGH_MASK) == 0u64
+        // Exact VA == PA identity mapping within 39-bit HAW, zero PAT bit & zero MBZ bits
+        &&& expected_pa < MAX_PHYS_ADDR
+        &&& if is_2m {
+            &&& entry_ps(e)
+            &&& (e & PTE_2M_MBZ_MASK) == 0u64
+            &&& (expected_pa & PAGE_OFFSET_MASK_2M) == 0u64
+            &&& (e & PHYS_ADDR_MASK_2M) == expected_pa
+        } else {
+            &&& !entry_ps(e) // bit 7 is PAT_4K on 4 KiB PTE -> MUST be 0 (slots 0..3 only)
+            &&& (expected_pa & 0xFFFu64) == 0u64
+            &&& (e & PHYS_ADDR_MASK_4K) == expected_pa
+        }
+    }
+}
+
+/// Complete bidirectional runtime page-table leaf auditor (callable on every leaf before CR3 load).
+/// Proves exact equivalence (`ok <==> leaf_audit_spec`): checks identity VA==PA, alignment,
+/// 39-bit HAW bound, PAT bit == 0, MBZ/reserved bits == 0, U/S=0, G=0, A=1, D=1 on RW,
+/// strict W^X, and non-WB (MMIO/WC) pages strictly non-executable.
+pub fn audit_leaf_entry(expected_pa: u64, is_2m: bool, e: u64) -> (ok: bool)
     ensures
-        ok ==> (
-            !entry_user(e)
-            && (entry_present(e) ==> !(entry_writable(e) && entry_exec(e)))
-            && (entry_present(e) ==> entry_accessed(e))
-            && ((entry_present(e) && entry_writable(e)) ==> entry_dirty(e))
-        ),
+        ok <==> leaf_audit_spec(expected_pa, is_2m, e),
 {
-    if (e & PTE_US) != 0 {
-        return false;
+    if e == 0 {
+        return true;
     }
     if (e & PTE_P) == 0 {
-        return true;
+        return false;
+    }
+    if (e & PTE_US) != 0 || (e & PTE_G) != 0 {
+        return false;
     }
     if (e & PTE_A) == 0 {
         return false;
@@ -552,6 +587,30 @@ pub fn audit_leaf_entry(e: u64) -> (ok: bool)
     }
     if writable && (e & PTE_D) == 0 {
         return false;
+    }
+    if (e & (PTE_PWT | PTE_PCD)) != 0 && executable {
+        return false;
+    }
+    if (e & PTE_RESERVED_HIGH_MASK) != 0 {
+        return false;
+    }
+    if expected_pa >= MAX_PHYS_ADDR {
+        return false;
+    }
+    if is_2m {
+        if (e & PTE_PS) == 0 || (e & PTE_2M_MBZ_MASK) != 0 {
+            return false;
+        }
+        if (expected_pa & PAGE_OFFSET_MASK_2M) != 0 || (e & PHYS_ADDR_MASK_2M) != expected_pa {
+            return false;
+        }
+    } else {
+        if (e & PTE_PS) != 0 {
+            return false;
+        }
+        if (expected_pa & 0xFFFu64) != 0 || (e & PHYS_ADDR_MASK_4K) != expected_pa {
+            return false;
+        }
     }
     true
 }
@@ -574,9 +633,23 @@ pub fn page_in_range(phys: u64, base: u64, size: u64) -> (inside: bool)
     }
 }
 
+pub open spec fn is_mmio_page_spec(
+    phys_4k: u64,
+    lapic_base: u64,
+    ioapic_base: u64,
+    ecam_base: u64,
+    dmar0_base: u64,
+    dmar1_base: u64,
+) -> bool {
+    (lapic_base != 0 && page_in_range_spec(phys_4k, lapic_base, PAGE_SIZE_4K))
+    || (ioapic_base != 0 && page_in_range_spec(phys_4k, ioapic_base, PAGE_SIZE_4K))
+    || (dmar0_base != 0 && page_in_range_spec(phys_4k, dmar0_base, PAGE_SIZE_4K))
+    || (dmar1_base != 0 && page_in_range_spec(phys_4k, dmar1_base, PAGE_SIZE_4K))
+    || (ecam_base != 0 && page_in_range_spec(phys_4k, ecam_base, ECAM_SIZE_256M))
+}
+
 /// Classifies the exact hardware memory type (UC / WC / WB) for any 4 KiB identity-mapped page.
-/// MMIO (LAPIC, IOAPIC, DMAR0, DMAR1, PCIe ECAM) takes highest priority (`UC`),
-/// then GOP framebuffer (`WC`), else normal RAM (`WB`).
+/// Proves complete 3-way classification: MMIO (`UC`) > GOP framebuffer (`WC`) > normal RAM (`WB`).
 pub fn classify_page_memtype(
     phys_4k: u64,
     fb_base: u64,
@@ -588,11 +661,14 @@ pub fn classify_page_memtype(
     dmar1_base: u64,
 ) -> (mt: MemType)
     ensures
-        (lapic_base != 0 && page_in_range_spec(phys_4k, lapic_base, PAGE_SIZE_4K)) ==> mt == MemType::Uc,
-        (ioapic_base != 0 && page_in_range_spec(phys_4k, ioapic_base, PAGE_SIZE_4K)) ==> mt == MemType::Uc,
-        (dmar0_base != 0 && page_in_range_spec(phys_4k, dmar0_base, PAGE_SIZE_4K)) ==> mt == MemType::Uc,
-        (dmar1_base != 0 && page_in_range_spec(phys_4k, dmar1_base, PAGE_SIZE_4K)) ==> mt == MemType::Uc,
-        (ecam_base != 0 && page_in_range_spec(phys_4k, ecam_base, ECAM_SIZE_256M)) ==> mt == MemType::Uc,
+        is_mmio_page_spec(phys_4k, lapic_base, ioapic_base, ecam_base, dmar0_base, dmar1_base)
+            ==> mt == MemType::Uc,
+        (!is_mmio_page_spec(phys_4k, lapic_base, ioapic_base, ecam_base, dmar0_base, dmar1_base)
+            && fb_base != 0 && page_in_range_spec(phys_4k, fb_base, fb_size))
+            ==> mt == MemType::Wc,
+        (!is_mmio_page_spec(phys_4k, lapic_base, ioapic_base, ecam_base, dmar0_base, dmar1_base)
+            && !(fb_base != 0 && page_in_range_spec(phys_4k, fb_base, fb_size)))
+            ==> mt == MemType::Wb,
 {
     if lapic_base != 0 && page_in_range(phys_4k, lapic_base, PAGE_SIZE_4K) {
         return MemType::Uc;
@@ -609,7 +685,7 @@ pub fn classify_page_memtype(
     if ecam_base != 0 && page_in_range(phys_4k, ecam_base, ECAM_SIZE_256M) {
         return MemType::Uc;
     }
-    if fb_size != 0 && page_in_range(phys_4k, fb_base, fb_size) {
+    if fb_base != 0 && fb_size != 0 && page_in_range(phys_4k, fb_base, fb_size) {
         return MemType::Wc;
     }
     MemType::Wb

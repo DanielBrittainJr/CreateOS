@@ -658,7 +658,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     k_allow.insert("unsafe");
     k_allow.insert("asm");
     let (kv, k_asm) = scan_trust_file(&kernel_src, true, true, &k_allow)?;
-    const MAX_ASM_LINES: usize = 160;
+    const MAX_ASM_LINES: usize = 260;
     let k_trust_ok = kv.is_empty() && k_asm <= MAX_ASM_LINES;
     run_gated(&mut source_gate, k_trust_ok)?;
     if !k_trust_ok {
@@ -699,8 +699,9 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     // -----------------------------------------------------------------------
     println!("=== [4/6] M0 Post-Link .efi Binary Gates (Gates 5, 5b & 6) ===");
     let disasm_audit = audit_efi_disasm(lock, &efi_out, 0, false)?;
+    let kpti_sz = disasm_audit.kpti_vsize.unwrap_or(0);
     let g5_ok = disasm_audit.simd_hits.is_empty();
-    let g5b_ok = disasm_audit.banned_priv_hits.is_empty();
+    let g5b_ok = disasm_audit.banned_priv_hits.is_empty() && kpti_sz > 0 && kpti_sz <= 4096;
     run_gated(&mut image_gate, g5_ok)?;
     run_gated(&mut image_gate, g5b_ok)?;
     if !g5_ok {
@@ -734,7 +735,8 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
     println!(
-        "OK: Gate 5 (0 SIMD/FP/x87, 0 ldmxcsr); Gate 5b (0 banned priv ops; census: {}); Gate 6 ({} .pdata fns, max {}B <= 4096B, __CxxFrameHandler3 stripped).",
+        "OK: Gate 5 (0 SIMD/FP/x87, 0 ldmxcsr); Gate 5b (0 banned priv ops, .kpti={}B <= 4096B; census: {}); Gate 6 ({} .pdata fns, max {}B <= 4096B, __CxxFrameHandler3 stripped).",
+        kpti_sz,
         census_str.join(", "),
         stack_rep.entry_count,
         stack_rep.max_single_frame_bytes
@@ -745,7 +747,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     // -----------------------------------------------------------------------
     if run_qemu {
         println!("=== [5/6] QEMU Sealed Kernel Suite (Q35 + OVMF + Intel VT-d + -cpu max) ===");
-        let (txt, exited) = run_qemu_once(lock, &out_dir, "esp", "qemu-slice3-serial.log", Duration::from_secs(30))?;
+        let (txt, exited) = run_qemu_once(lock, &out_dir, "esp", "qemu-slice4-serial.log", Duration::from_secs(35))?;
         metrics.qemu_runs += 1;
         let required = [
             "EXIT_BOOT_SERVICES: OK",
@@ -756,13 +758,19 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             "PCI_SEAL: OK",
             "ECAM_UNMAPPED: OK",
             "APIC_INIT: OK",
-            "BEAT_RATE: 60/1",
             "BLOCK_ADMIT: OK len=34 phase=RX expected_sum=16800",
-            "BEAT 1: sum=16800 colB_ok=1",
-            "BEAT 15: sum=16800 colB_ok=1",
+            "KPTI_DOMAINS: OK",
+            "RING3_FLAG_SCRUB: PASS",
+            "RING3_TORN_COL: PASS",
+            "RING3_HOSTILE_SUITE: PASS 25/25",
+            "BEAT_RATE: 60/1",
+            "BEAT 1: sum=16800 colB_ok=1 cpl=3",
+            "BEAT 15: sum=16800 colB_ok=1 cpl=3",
+            "BEAT_RATE_144: 144/1",
+            "BEAT144 5: sum=16800 cpl=3",
             "OPTION_A_CHECK: PASS",
             "SPURIOUS_IRQS: 0",
-            "=== SLICE3 SEALED KERNEL COMPLETE ===",
+            "=== SLICE4 RING3 KPTI KERNEL COMPLETE ===",
         ];
         let missing: Vec<&str> = required.iter().copied().filter(|m| !txt.contains(m)).collect();
         let q0_ok = missing.is_empty();
@@ -770,7 +778,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         if !q0_ok {
             return Err(format!("FAIL QEMU normal boot: missing {missing:?}\n{txt}"));
         }
-        println!("PASS [QEMU Normal Boot] All 15 sealed-kernel markers verified (clean poweroff={exited}).");
+        println!("PASS [QEMU Normal Boot] All 21 Slice-4 Ring-3 KPTI markers verified (clean poweroff={exited}).");
 
         // Planted Fault #1: CR0.WP + W^X
         let _ = build_kernel_variant(

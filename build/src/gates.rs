@@ -794,12 +794,16 @@ pub fn audit_efi_disasm_str(
         }
     }
 
-    if let Some(sz) = kpti_vsize {
-        if sz > 4096 {
+    match kpti_vsize {
+        Some(sz) if sz == 0 || sz > 4096 => {
             banned_priv_hits.push(format!(
-                ".kpti section virtual size {sz}B exceeds 4096B (1-page KPTI trampoline ceiling)"
+                ".kpti section virtual size {sz}B outside (0, 4096]B (1-page KPTI trampoline ceiling)"
             ));
         }
+        None if allow_kpti_xrstor => {
+            banned_priv_hits.push("missing .kpti section when KPTI is required".to_string());
+        }
+        _ => {}
     }
 
     EfiDisasmAudit {

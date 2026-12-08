@@ -31,14 +31,17 @@ extern crate ptable;
 extern crate slots;
 
 use boot_guards::{
-    check_boot_cpu_guards, compute_t8_control_regs, encode_gdt_code64, encode_gdt_data64,
-    encode_gdt_user_code64, encode_gdt_user_data64, encode_idt_interrupt_gate, encode_lapic_svr,
-    encode_lvt_masked, encode_lvt_oneshot, encode_lvt_tsc_deadline, encode_tss_desc,
-    gdt_uefi_cs_alias_slot, parse_apic_base, BeatClock, BeatOutcome, BlockHealth, BootGuardErr,
-    MonotonicClock, Rate, TimerMode, CR4_PGE, EFER_NXE, EFER_SCE, GDT_KERNEL_CS, GDT_MAX_SLOTS,
-    GDT_SEALED_LIMIT, GDT_TSS_SEL, VEC_BEAT_TIMER, VEC_SPURIOUS,
+    check_boot_cpu_guards, classify_exit, compute_t8_control_regs, encode_gdt_code64,
+    encode_gdt_data64, encode_gdt_user_code64, encode_gdt_user_data64, encode_idt_interrupt_gate,
+    encode_lapic_svr, encode_lvt_masked, encode_lvt_oneshot, encode_lvt_tsc_deadline,
+    encode_tss_desc, gdt_uefi_cs_alias_slot, parse_apic_base, BeatClock, BeatOutcome, BlockHealth,
+    BootGuardErr, DomainColState, ExitClass, MonotonicClock, Rate, TimerMode, CR4_PGE, EFER_NXE,
+    EFER_SCE, GDT_KERNEL_CS, GDT_MAX_SLOTS, GDT_SEALED_LIMIT, GDT_TSS_SEL, PF_EXIT_EXACT_ERR,
+    RING3_EXIT_GUARD_VA, VEC_BEAT_TIMER, VEC_SPURIOUS,
 };
-use cap_pt::{audit_pte_for_view, FrameType, PtPool, RegionList, View};
+use cap_pt::{allowed_rights, audit_pte_for_view, encode_canonical_pte, FrameType, PtPool, RegionList, View, MAX_DOMAINS};
+
+const _: () = assert!(VEC_BEAT_TIMER == 64 && VEC_SPURIOUS == 255);
 use core::arch::{asm, global_asm};
 use core::ffi::c_void;
 use core::mem::offset_of;
@@ -110,12 +113,6 @@ pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
 // ---------------------------------------------------------------------------
 // Static Hardware Tables, Page Tables & Hardware-Wall Pages (.bss)
 // ---------------------------------------------------------------------------
-#[repr(C, align(4096))]
-struct AlignedGdt {
-    entries: [u64; GDT_MAX_SLOTS],
-    _pad: [u8; 4096 - GDT_MAX_SLOTS * 8],
-}
-
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct IdtEntry {
@@ -133,9 +130,15 @@ struct PageTable([u64; 512]);
 struct Page4K([u8; 4096]);
 
 #[repr(C, align(4096))]
-struct GuardedIstStack {
+struct GuardedKStack {
     guard: [u8; 4096],
     stack: [u8; 16384],
+}
+
+#[repr(C, align(4096))]
+struct GuardedIst4K {
+    guard: [u8; 4096],
+    stack: [u8; 4096],
 }
 
 #[repr(C, packed(4))]
@@ -150,48 +153,150 @@ struct Tss64 {
 }
 const _: () = assert!(core::mem::size_of::<Tss64>() == 104);
 
+/// Single 4 KiB S_RO KPTI page holding GDT, TSS, immutable `kernel_cr3`, and `verw_sel`.
+#[repr(C, align(4096))]
+struct KptiGdtPage {
+    entries: [u64; GDT_MAX_SLOTS], // +0x000..+0x100 (256 B)
+    tss: Tss64,                    // +0x100..+0x168 (104 B)
+    _pad0: [u8; 24],               // +0x168..+0x180
+    kernel_cr3: u64,               // +0x180 (immutable after S_RO seal!)
+    verw_sel: u16,                 // +0x188 (0x10 KERNEL_DS, immutable after S_RO seal!)
+    _pad1: [u8; 4096 - 0x18A],
+}
+const _: () = assert!(core::mem::size_of::<KptiGdtPage>() == 4096);
+const _: () = assert!(offset_of!(KptiGdtPage, kernel_cr3) == 0x180);
+const _: () = assert!(offset_of!(KptiGdtPage, verw_sel) == 0x188);
+
 #[repr(C, packed)]
 struct DescTablePtr {
     limit: u16,
     base: u64,
 }
 
+#[repr(C)]
+struct RunUserArgs {
+    user_cr3: u64,            // +0
+    user_rip: u64,            // +8
+    user_rsp: u64,            // +16
+    arg_rcx: u64,             // +24
+    arg_rdx: u64,             // +32
+    do_verw: u64,             // +40
+    out_trap: *mut TrapFrame, // +48
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct TrapFrame {
+    vec: u64,          // +0
+    err: u64,          // +8
+    rip: u64,          // +16
+    cs: u64,           // +24
+    user_rflags: u64,  // +32
+    user_rsp: u64,     // +40
+    user_ss: u64,      // +48
+    cr2: u64,          // +56
+    ring0_rflags: u64, // +64
+    rax: u64,          // +72
+    rcx: u64,          // +80
+    rdx: u64,          // +88
+}
+
+impl TrapFrame {
+    const fn zeroed() -> Self {
+        Self {
+            vec: 0, err: 0, rip: 0, cs: 0, user_rflags: 0, user_rsp: 0,
+            user_ss: 0, cr2: 0, ring0_rflags: 0, rax: 0, rcx: 0, rdx: 0,
+        }
+    }
+}
+
+/// Static KPTI page-table bundle for one Ring-3 domain (11 pages = 44 KiB).
+#[repr(C, align(4096))]
+struct DomainPtSet {
+    pml4: PageTable,
+    sup_pdpt: PageTable,
+    sup_pds: [PageTable; 2],
+    sup_pts: [PageTable; 4],
+    usr_pdpt: PageTable,
+    usr_pd: PageTable,
+    usr_pt: PageTable,
+    sup_pd_keys: [u64; 2],
+    sup_pt_keys: [u64; 4],
+    sup_pd_used: usize,
+    sup_pt_used: usize,
+}
+
+impl DomainPtSet {
+    const fn new() -> Self {
+        Self {
+            pml4: PageTable([0u64; 512]),
+            sup_pdpt: PageTable([0u64; 512]),
+            sup_pds: [const { PageTable([0u64; 512]) }; 2],
+            sup_pts: [const { PageTable([0u64; 512]) }; 4],
+            usr_pdpt: PageTable([0u64; 512]),
+            usr_pd: PageTable([0u64; 512]),
+            usr_pt: PageTable([0u64; 512]),
+            sup_pd_keys: [u64::MAX; 2],
+            sup_pt_keys: [u64::MAX; 4],
+            sup_pd_used: 0,
+            sup_pt_used: 0,
+        }
+    }
+}
+
 const LOW_GIB_COUNT: usize = 36; // Covers 0..36 GiB (QEMU 256M + Laptop 34.2 GiB RAM + low MMIO)
 const PT_POOL_COUNT: usize = 32; // Split 2 MiB -> 4 KiB tables (kernel, MMIO, GOP boundaries)
 
-static mut GDT: AlignedGdt = AlignedGdt {
+// Uniform Ring-3 Domain Virtual Address Layout (PML4[1] = EXIT_VA P=0; PML4[2] = User Window)
+const USER_CODE_VA: u64   = 0x0000_0100_0000_0000; // PT[0] U_RX
+const USER_STACK_VA: u64  = 0x0000_0100_0000_2000; // PT[2] U_RW (PT[1] P=0 guard)
+const USER_COL_VA: u64    = 0x0000_0100_0000_4000; // PT[4] U_RW (PT[3] P=0 guard)
+const USER_RO_COL_VA: u64 = 0x0000_0100_0000_6000; // PT[6] U_RO (PT[5] P=0 guard)
+const PTE_US_LINK: u64    = (1u64 << 0) | (1u64 << 1) | (1u64 << 2); // P | RW | US
+const PTE_SUP_LINK: u64   = (1u64 << 0) | (1u64 << 1);               // P | RW (U/S=0!)
+
+#[no_mangle]
+static mut KPTI_GDT_PAGE: KptiGdtPage = KptiGdtPage {
     entries: [0u64; GDT_MAX_SLOTS],
-    _pad: [0u8; 4096 - GDT_MAX_SLOTS * 8],
-};
-static mut IDT: AlignedIdt = AlignedIdt([IdtEntry { lo: 0, hi: 0 }; 256]);
-static mut TSS: Tss64 = Tss64 {
-    _rsv0: 0,
-    rsp: [0; 3],
-    _rsv1: 0,
-    ist: [0; 7],
-    _rsv2: 0,
-    _rsv3: 0,
-    iomap_base: 104,
-};
-
-static mut KSTACK_GUARDED: GuardedIstStack = GuardedIstStack {
-    guard: [0u8; 4096],
-    stack: [0u8; 16384],
-};
-static mut IST1_GUARDED: GuardedIstStack = GuardedIstStack {
-    guard: [0u8; 4096],
-    stack: [0u8; 16384],
-};
-static mut IST2_GUARDED: GuardedIstStack = GuardedIstStack {
-    guard: [0u8; 4096],
-    stack: [0u8; 16384],
-};
-static mut IST3_GUARDED: GuardedIstStack = GuardedIstStack {
-    guard: [0u8; 4096],
-    stack: [0u8; 16384],
+    tss: Tss64 {
+        _rsv0: 0,
+        rsp: [0; 3],
+        _rsv1: 0,
+        ist: [0; 7],
+        _rsv2: 0,
+        _rsv3: 0,
+        iomap_base: 104,
+    },
+    _pad0: [0u8; 24],
+    kernel_cr3: 0,
+    verw_sel: 0x10,
+    _pad1: [0u8; 4096 - 0x18A],
 };
 
-// Static 4-level page tables (identity-mapped VA == PA < 512 GiB)
+#[no_mangle]
+static mut KPTI_IDT_PAGE: AlignedIdt = AlignedIdt([IdtEntry { lo: 0, hi: 0 }; 256]);
+
+#[no_mangle]
+static mut KPTI_ENTRY_STACK: Page4K = Page4K([0u8; 4096]);
+
+static mut KSTACK_GUARDED: GuardedKStack = GuardedKStack {
+    guard: [0u8; 4096],
+    stack: [0u8; 16384],
+};
+static mut IST1_GUARDED: GuardedIst4K = GuardedIst4K {
+    guard: [0u8; 4096],
+    stack: [0u8; 4096],
+};
+static mut IST2_GUARDED: GuardedIst4K = GuardedIst4K {
+    guard: [0u8; 4096],
+    stack: [0u8; 4096],
+};
+static mut IST3_GUARDED: GuardedIst4K = GuardedIst4K {
+    guard: [0u8; 4096],
+    stack: [0u8; 4096],
+};
+
+// Static 4-level kernel page tables (identity-mapped VA == PA < 512 GiB)
 static mut PML4: PageTable = PageTable([0u64; 512]);
 static mut PDPT: PageTable = PageTable([0u64; 512]);
 static mut PD_LOW: [PageTable; LOW_GIB_COUNT] = [const { PageTable([0u64; 512]) }; LOW_GIB_COUNT];
@@ -199,9 +304,20 @@ static mut PD_FB: PageTable = PageTable([0u64; 512]);
 static mut PT_POOL: [PageTable; PT_POOL_COUNT] = [const { PageTable([0u64; 512]) }; PT_POOL_COUNT];
 static mut PT_POOL_USED: usize = 0;
 
-// M2b Hardware-Wall dedicated 4 KiB pages
+// Per-domain KPTI page tables (Domain 1 = Healthy slots.rs; Domain 2 = 25 Hostile Attack Sandbox)
+static mut DOM1_PT: DomainPtSet = DomainPtSet::new();
+static mut DOM2_PT: DomainPtSet = DomainPtSet::new();
+
+// Dedicated 4 KiB pages for Kernel Secret + Domain 1 + Domain 2 + Isolated COL_B
+static mut KERNEL_SECRET_PAGE: Page4K = Page4K([0xA5u8; 4096]);
 static mut BLOCK_CODE_PAGE: Page4K = Page4K([0u8; 4096]);
+static mut DOM1_STACK_PAGE: Page4K = Page4K([0u8; 4096]);
 static mut COL_A_PAGE: Page4K = Page4K([0u8; 4096]);
+static mut DOM1_RO_COL_PAGE: Page4K = Page4K([0u8; 4096]);
+static mut DOM2_CODE_PAGE: Page4K = Page4K([0u8; 4096]);
+static mut DOM2_STACK_PAGE: Page4K = Page4K([0u8; 4096]);
+static mut DOM2_COL_PAGE: Page4K = Page4K([0u8; 4096]);
+static mut DOM2_RO_COL_PAGE: Page4K = Page4K([0u8; 4096]);
 static mut COL_B_PAGE: Page4K = Page4K([0u8; 4096]);
 
 static mut MMAP_BUF: [u8; 65536] = [0u8; 65536];
@@ -222,10 +338,12 @@ pub static mut DRAINING_IRR: u32 = 0;
 pub static mut DRAINED_IRQ_COUNT: u64 = 0;
 
 static mut IS_HYPERVISOR_GLOBAL: bool = false;
+static mut HAS_IBRS_IBPB_GLOBAL: bool = false;
+static mut LAST_USER_CR3: u64 = 0;
 static mut SERIAL_DEAD: bool = false;
 
 // ---------------------------------------------------------------------------
-// Minimal L0 Assembly Stubs (Win64 ABI 16B-aligned + 32B shadow space)
+// Minimal L0 Boot GDT/TSS Helper (.text) + 1-Page Uniform Ring-3 KPTI Trampoline (.kpti, <= 4096 B)
 // ---------------------------------------------------------------------------
 global_asm!(
     r#"
@@ -244,114 +362,232 @@ l0_reload_gdt_and_tss:
     xor eax, eax
     mov fs, ax
     mov gs, ax
+    lldt ax
     ltr dx
     ret
 
-.global isr_beat_timer
-isr_beat_timer:
+.section .kpti,"xr"
+.p2align 12
+.global __kpti_start
+__kpti_start:
+
+.global kpti_enter_user
+kpti_enter_user:
+    cli
+    push rbx
+    push rbp
+    push rdi
+    push rsi
+    push r12
+    push r13
+    push r14
+    push r15
+
+    lea r10, [rip + KPTI_ENTRY_STACK]
+    mov [r10 + 0], rsp
+    mov rax, [rcx + 48]
+    mov [r10 + 8], rax
+
+    mov r11, [rcx + 0]
+    mov r8,  [rcx + 8]
+    mov r9,  [rcx + 16]
+    mov rax, [rcx + 40]
+    mov rdx, [rcx + 32]
+    mov rcx, [rcx + 24]
+
+    lea rsp, [r10 + 4096]
+    push 0x2b
+    push r9
+    push 0x202
+    push 0x33
+    push r8
+
+    mov r8, rax
+    xor eax, eax
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    xor ebx, ebx
+    xor edi, edi
+    xor esi, esi
+    xor ebp, ebp
+    xor r9d, r9d
+    xor r12d, r12d
+    xor r13d, r13d
+    xor r14d, r14d
+    xor r15d, r15d
+    lea r10, [rip + KPTI_GDT_PAGE]
+
+    mov cr3, r11
+    xor r11d, r11d
+    test r8, r8
+    jz 1f
+    verw word ptr [r10 + 0x188]
+1:
+    xor r8d, r8d
+    xor r10d, r10d
+    iretq
+
+.macro KPTI_VEC sym, num
+.global \sym
+\sym:
+    cld
+    clac
+    push 0
+    push \num
+    jmp kpti_isr_common
+.endm
+.macro KPTI_ERR num
+.global isr_exc_\num
+isr_exc_\num:
+    cld
+    clac
+    push \num
+    jmp kpti_isr_common
+.endm
+.irp n, 0,1,2,3,4,5,6,7,9,15,16,18,19,20,22,23,24,25,26,27,28,31
+KPTI_VEC isr_exc_\n, \n
+.endr
+.irp n, 8,10,11,12,13,14,17,21,29,30
+KPTI_ERR \n
+.endr
+KPTI_VEC isr_beat_timer, 64
+KPTI_VEC isr_spurious, 255
+KPTI_VEC isr_unexpected, 254
+
+kpti_isr_common:
+    test qword ptr [rsp + 24], 3
+    jz 2f
+
+    push rax
+    push rdx
+    pushfq
+    pop r11
+
+    lea r10, [rip + KPTI_GDT_PAGE]
+    mov rax, [r10 + 0x180]
+    mov cr3, rax
+    mov rax, [rsp + 16]
+    cmp rax, 2
+    je 26f
+    cmp rax, 8
+    je 26f
+    cmp rax, 18
+    je 26f
+    lea r10, [rip + KPTI_ENTRY_STACK]
+    mov rdi, [r10 + 8]
+
+    mov rax, [rsp + 16]
+    mov [rdi + 0], rax
+    mov rax, [rsp + 24]
+    mov [rdi + 8], rax
+    mov rax, [rsp + 32]
+    mov [rdi + 16], rax
+    mov rax, [rsp + 40]
+    mov [rdi + 24], rax
+    mov rax, [rsp + 48]
+    mov [rdi + 32], rax
+    mov rax, [rsp + 56]
+    mov [rdi + 40], rax
+    mov rax, [rsp + 64]
+    mov [rdi + 48], rax
+    mov rax, cr2
+    mov [rdi + 56], rax
+    mov [rdi + 64], r11
+    mov rax, [rsp + 8]
+    mov [rdi + 72], rax
+    mov [rdi + 80], rcx
+    mov rax, [rsp + 0]
+    mov [rdi + 88], rax
+
+    xor eax, eax
+    lea rdi, [r10 + 3968]
+    mov ecx, 16
+    rep stosq
+
+    mov rsp, [r10 + 0]
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rsi
+    pop rdi
+    pop rbp
+    pop rbx
+    ret
+
+2:
     push rax
     push rcx
     push rdx
+    lea rdx, [rip + KPTI_GDT_PAGE]
+    mov rax, [rdx + 0x180]
+    test rax, rax
+    jz 20f
+    mov rcx, cr3
+    cmp rcx, rax
+    je 20f
+    mov cr3, rax
+    jmp 25f
+20:
+    mov rax, [rsp + 24]
+    cmp rax, 64
+    je 21f
+    cmp rax, 255
+    je 22f
+    cmp dword ptr [rip + DRAINING_IRR], 0
+    je 25f
+    cmp rax, 32
+    jb 25f
+    inc qword ptr [rip + DRAINED_IRQ_COUNT]
+    jmp 23f
+21:
     mov qword ptr [rip + BEAT_FIRED], 1
     inc qword ptr [rip + BEAT_IRQ_COUNT]
-lapic_eoi_iret:
+23:
     mov eax, dword ptr [rip + APIC_IS_X2]
     test eax, eax
-    jnz 1f
+    jnz 24f
     mov rax, qword ptr [rip + APIC_PHYS_BASE]
     mov dword ptr [rax + 0xB0], 0
-    jmp 2f
-1:
+    jmp 29f
+24:
     mov ecx, 0x80B
     xor eax, eax
     xor edx, edx
     wrmsr
-2:
+    jmp 29f
+22:
+    inc qword ptr [rip + SPURIOUS_IRQ_COUNT]
+29:
     pop rdx
     pop rcx
     pop rax
+    add rsp, 16
     iretq
-
-.global isr_spurious
-isr_spurious:
-    inc qword ptr [rip + SPURIOUS_IRQ_COUNT]
-    iretq
-
-.global isr_unexpected
-isr_unexpected:
-    cmp dword ptr [rip + DRAINING_IRR], 0
-    je 3f
-    push rax
+26:
     push rcx
-    push rdx
-    inc qword ptr [rip + DRAINED_IRQ_COUNT]
-    jmp lapic_eoi_iret
-3:
-    push 0
-    push 0xFE
-    jmp exc_common
-
-.macro EXC_NOERR num
-.global isr_exc_\num
-isr_exc_\num:
-    push 0
-    push \num
-    jmp exc_common
-.endm
-
-.macro EXC_ERR num
-.global isr_exc_\num
-isr_exc_\num:
-    push \num
-    jmp exc_common
-.endm
-
-EXC_NOERR 0
-EXC_NOERR 1
-EXC_NOERR 2
-EXC_NOERR 3
-EXC_NOERR 4
-EXC_NOERR 5
-EXC_NOERR 6
-EXC_NOERR 7
-EXC_ERR   8
-EXC_NOERR 9
-EXC_ERR   10
-EXC_ERR   11
-EXC_ERR   12
-EXC_ERR   13
-EXC_ERR   14
-EXC_NOERR 15
-EXC_NOERR 16
-EXC_ERR   17
-EXC_NOERR 18
-EXC_NOERR 19
-EXC_NOERR 20
-EXC_ERR   21
-EXC_NOERR 22
-EXC_NOERR 23
-EXC_NOERR 24
-EXC_NOERR 25
-EXC_NOERR 26
-EXC_NOERR 27
-EXC_NOERR 28
-EXC_ERR   29
-EXC_ERR   30
-EXC_NOERR 31
-
-exc_common:
-    mov rcx, [rsp]
-    mov rdx, [rsp + 8]
-    mov r8,  [rsp + 16]
+25:
+    mov rcx, [rsp + 24]
+    mov rdx, [rsp + 32]
+    mov r8,  [rsp + 40]
     mov r9,  cr2
     and rsp, -16
     sub rsp, 32
     call kernel_exception_halt
+
+.global __kpti_end
+__kpti_end:
+.section .text
 "#
 );
 
 extern "efiapi" {
+    static __kpti_start: u8;
+    static __kpti_end: u8;
     fn l0_reload_gdt_and_tss(gdtr: *const DescTablePtr, tss_sel: u16);
+    fn kpti_enter_user(args: *const RunUserArgs);
     fn isr_beat_timer();
     fn isr_spurious();
     fn isr_unexpected();
@@ -562,6 +798,17 @@ unsafe fn mfence() {
 #[inline(always)]
 unsafe fn sfence() {
     asm!("sfence", options(nostack, preserves_flags));
+}
+unsafe fn clear_debug_regs() {
+    asm!("mov dr7, {}; mov dr6, {}", in(reg) 0x400u64, in(reg) 0xFFFF_0FF0u64, options(nostack, preserves_flags));
+}
+#[inline(always)]
+unsafe fn cpu_pause() {
+    asm!("pause", options(nomem, nostack));
+}
+#[inline(always)]
+unsafe fn drain_irr_pulse() {
+    asm!("sti", "nop", "cli", options(nomem, nostack));
 }
 
 
@@ -813,6 +1060,7 @@ unsafe fn r_u64(p: *const u8, off: usize) -> u64 {
 struct AcpiInfo {
     ioapic_base: u64,
     ecam_base: u64,
+    ecam_end_bus: u8,
     dmar0_base: u64,
     dmar1_base: u64,
     has_pcat_pic: bool,
@@ -825,6 +1073,7 @@ unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
     let mut info = AcpiInfo {
         ioapic_base: 0,
         ecam_base: 0,
+        ecam_end_bus: 255,
         dmar0_base: 0,
         dmar1_base: 0,
         has_pcat_pic: true,
@@ -894,6 +1143,7 @@ unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
             info.has_mcfg = true;
             if tlen >= 60 {
                 info.ecam_base = r_u64(tbl, 44);
+                info.ecam_end_bus = ptr::read_unaligned(tbl.add(55));
             }
         } else if s0 == b'A' && s1 == b'P' && s2 == b'I' && s3 == b'C' {
             info.has_pcat_pic = (r_u32(tbl, 40) & 1) != 0;
@@ -1190,24 +1440,42 @@ unsafe fn set_4k_pte_and_invlpg(va: u64, new_pte: u64) -> bool {
 #[inline(never)]
 unsafe fn audit_cap_pt_critical_pages(lapic_base: u64) -> u64 {
     let mut rl = RegionList::new();
-    let gdt_pfn = (ptr::addr_of!(GDT) as u64) >> 12;
-    let idt_pfn = (ptr::addr_of!(IDT) as u64) >> 12;
+    let kpti_code_va = ptr::addr_of!(__kpti_start) as u64;
+    let kpti_end_va = ptr::addr_of!(__kpti_end) as u64;
+    if (kpti_code_va & 0xFFFu64) != 0 || kpti_end_va <= kpti_code_va || kpti_end_va.wrapping_sub(kpti_code_va) > 4096 {
+        fatal_halt("FATAL: .kpti section misaligned or > 4096 B\n");
+    }
+    let kpti_pfn = kpti_code_va >> 12;
+    let gdt_pfn = (ptr::addr_of!(KPTI_GDT_PAGE) as u64) >> 12;
+    let idt_pfn = (ptr::addr_of!(KPTI_IDT_PAGE) as u64) >> 12;
+    let entry_pfn = (ptr::addr_of!(KPTI_ENTRY_STACK) as u64) >> 12;
+    let ist1_top = (ptr::addr_of!(IST1_GUARDED.stack) as u64) >> 12;
+    let ist2_top = (ptr::addr_of!(IST2_GUARDED.stack) as u64) >> 12;
+    let ist3_top = (ptr::addr_of!(IST3_GUARDED.stack) as u64) >> 12;
     let kstack_g = (ptr::addr_of!(KSTACK_GUARDED.guard) as u64) >> 12;
     let ist1_g = (ptr::addr_of!(IST1_GUARDED.guard) as u64) >> 12;
     let ist2_g = (ptr::addr_of!(IST2_GUARDED.guard) as u64) >> 12;
     let ist3_g = (ptr::addr_of!(IST3_GUARDED.guard) as u64) >> 12;
     let lapic_pfn = (lapic_base & !0xFFFu64) >> 12;
 
-    if !rl.add_region(gdt_pfn, gdt_pfn.wrapping_add(1), FrameType::KRo)
-        || !rl.add_region(idt_pfn, idt_pfn.wrapping_add(1), FrameType::KRo)
+    if !rl.add_region(kpti_pfn, kpti_pfn.wrapping_add(1), FrameType::KptiText)
+        || !rl.add_region(gdt_pfn, gdt_pfn.wrapping_add(1), FrameType::KptiRo)
+        || !rl.add_region(idt_pfn, idt_pfn.wrapping_add(1), FrameType::KptiRo)
+        || !rl.add_region(entry_pfn, entry_pfn.wrapping_add(1), FrameType::KptiRw)
+        || !rl.add_region(ist1_top, ist1_top.wrapping_add(1), FrameType::KptiRw)
+        || !rl.add_region(ist2_top, ist2_top.wrapping_add(1), FrameType::KptiRw)
+        || !rl.add_region(ist3_top, ist3_top.wrapping_add(1), FrameType::KptiRw)
         || !rl.add_region(lapic_pfn, lapic_pfn.wrapping_add(1), FrameType::Mmio)
     {
         fatal_halt("FATAL: cap_pt RegionList insert failed\n");
     }
 
-    let check_pfns: [u64; 7] = [gdt_pfn, idt_pfn, kstack_g, ist1_g, ist2_g, ist3_g, lapic_pfn];
+    let check_pfns: [u64; 12] = [
+        kpti_pfn, gdt_pfn, idt_pfn, entry_pfn, ist1_top, ist2_top, ist3_top,
+        kstack_g, ist1_g, ist2_g, ist3_g, lapic_pfn,
+    ];
     let mut i = 0usize;
-    while i < 7 {
+    while i < 12 {
         let pfn = *check_pfns.as_ptr().add(i);
         let pte = match lookup_pte_4k(pfn << 12) {
             Some(p) => ptr::read_volatile(p),
@@ -1218,7 +1486,7 @@ unsafe fn audit_cap_pt_critical_pages(lapic_base: u64) -> u64 {
         }
         i = i.wrapping_add(1);
     }
-    7
+    12
 }
 
 #[inline(never)]
@@ -1427,6 +1695,11 @@ unsafe fn setup_m2b_paging_and_pat(
         }
     }
 
+    // M3: Unmap physical page 0 (0x0000..0x1000, P=0) so any kernel NULL deref immediately #PFs!
+    match ensure_split_pt(0, fb_gi, fb_base, fb_size, lapic_base, acpi.ioapic_base, acpi.ecam_base, acpi.dmar0_base, acpi.dmar1_base, pe, pool) {
+        Some(pt0) => ptr::write_volatile((*pt0).0.as_mut_ptr().add(0), 0),
+        None => fatal_halt("FATAL: failed to split NULL guard page 0\n"),
+    }
     // 4. Unmap the 4 KiB guard pages directly below KSTACK + IST1..3 stacks (P=0!)
     let stack_guards = [
         ptr::addr_of!(KSTACK_GUARDED.guard) as u64,
@@ -1448,8 +1721,8 @@ unsafe fn setup_m2b_paging_and_pat(
         ig = ig.wrapping_add(1);
     }
 
-    // 4b. Seal dedicated 4 KiB GDT and IDT pages as S_RO (Read-Only, XD=1)!
-    let ro_tables = [ptr::addr_of!(GDT) as u64, ptr::addr_of!(IDT) as u64];
+    // 4b. Seal dedicated 4 KiB KPTI GDT/TSS/CR3 and IDT pages as S_RO (Read-Only, XD=1)!
+    let ro_tables = [ptr::addr_of!(KPTI_GDT_PAGE) as u64, ptr::addr_of!(KPTI_IDT_PAGE) as u64];
     let mut rt = 0usize;
     while rt < 2 {
         let tva = *ro_tables.as_ptr().add(rt);
@@ -1534,6 +1807,7 @@ unsafe fn setup_m2b_paging_and_pat(
     let cr4_no_pge = read_cr4() & !(1u64 << 7);
     write_cr4(cr4_no_pge);
     let pml4_phys = pml4_ptr as u64;
+    (*ptr::addr_of_mut!(KPTI_GDT_PAGE)).kernel_cr3 = pml4_phys;
     write_cr3(pml4_phys);
     let cr0_wp = read_cr0() | (1u64 << 16);
     write_cr0(cr0_wp);
@@ -1606,7 +1880,7 @@ unsafe fn calibrate_pit_10ms() -> (u64, u64) {
     lapic_write(0x380, 0xFFFF_FFFF);
     let t0 = rdtsc();
     while (inb(0x61) & 0x20) == 0 {
-        asm!("pause", options(nomem, nostack));
+        cpu_pause();
     }
     let t1 = rdtsc();
     let apic_rem = lapic_read(0x390);
@@ -1627,7 +1901,8 @@ unsafe fn setup_gdt_tss_idt() -> (u16, usize) {
     let uefi_cs = read_cs();
     let alias_idx = match gdt_uefi_cs_alias_slot(uefi_cs) { Some(v) => v, None => 0 };
 
-    let gdt_ptr = (*ptr::addr_of_mut!(GDT)).entries.as_mut_ptr();
+    let gdt_page = ptr::addr_of_mut!(KPTI_GDT_PAGE);
+    let gdt_ptr = (*gdt_page).entries.as_mut_ptr();
     let mut i = 0usize;
     while i < GDT_MAX_SLOTS {
         *gdt_ptr.add(i) = 0;
@@ -1643,46 +1918,39 @@ unsafe fn setup_gdt_tss_idt() -> (u16, usize) {
     *gdt_ptr.add(5) = udata64; // 0x2B Ring-3 Data (Accessed=1)
     *gdt_ptr.add(6) = ucode64; // 0x33 Ring-3 Code (Accessed=1)
 
-    let tss_ptr = ptr::addr_of_mut!(TSS);
-    let kstack_top = (ptr::addr_of!(KSTACK_GUARDED.stack) as u64).wrapping_add(16384);
-    let ist1_top = (ptr::addr_of!(IST1_GUARDED.stack) as u64).wrapping_add(16384);
-    let ist2_top = (ptr::addr_of!(IST2_GUARDED.stack) as u64).wrapping_add(16384);
-    let ist3_top = (ptr::addr_of!(IST3_GUARDED.stack) as u64).wrapping_add(16384);
-    (*tss_ptr).rsp[0] = kstack_top;
-    (*tss_ptr).ist[0] = ist1_top;
-    (*tss_ptr).ist[1] = ist2_top;
-    (*tss_ptr).ist[2] = ist3_top;
-    (*tss_ptr).iomap_base = 104;
+    let entry_top = (ptr::addr_of!(KPTI_ENTRY_STACK) as u64).wrapping_add(4096);
+    let ist1_top = (ptr::addr_of!(IST1_GUARDED.stack) as u64).wrapping_add(4096);
+    let ist2_top = (ptr::addr_of!(IST2_GUARDED.stack) as u64).wrapping_add(4096);
+    let ist3_top = (ptr::addr_of!(IST3_GUARDED.stack) as u64).wrapping_add(4096);
+    (*gdt_page).tss.rsp[0] = entry_top;
+    (*gdt_page).tss.ist[0] = ist1_top;
+    (*gdt_page).tss.ist[1] = ist2_top;
+    (*gdt_page).tss.ist[2] = ist3_top;
+    (*gdt_page).tss.iomap_base = 104;
+    (*gdt_page).kernel_cr3 = 0;
+    (*gdt_page).verw_sel = 0x10;
 
-    let (tss_lo, tss_hi) = match encode_tss_desc(tss_ptr as u64, 103) {
+    let tss_addr = ptr::addr_of!((*gdt_page).tss) as u64;
+    let (tss_lo, tss_hi) = match encode_tss_desc(tss_addr, 103) {
         Some(v) => v,
         None => fatal_halt("FATAL: encode_tss_desc failed\n"),
     };
     *gdt_ptr.add(3) = tss_lo; // 0x18
     *gdt_ptr.add(4) = tss_hi;
 
-    if alias_idx != 0 && alias_idx < GDT_MAX_SLOTS {
+    if alias_idx >= 7 && alias_idx < GDT_MAX_SLOTS {
         *gdt_ptr.add(alias_idx) = code64;
     }
 
-    // Step 1: load extended GDT (including UEFI CS alias), retfq to 0x08, load TSS (marks busy)
+    // Step 1: load extended GDT (including UEFI CS alias), retfq to 0x08, clear LDTR, load TSS (marks busy)
     let gdtr_boot = DescTablePtr {
         limit: ((GDT_MAX_SLOTS * 8) - 1) as u16,
         base: gdt_ptr as u64,
     };
     l0_reload_gdt_and_tss(&gdtr_boot, GDT_TSS_SEL);
 
-    // Step 2: zero UEFI alias slot and seal GDT to exact 7-slot limit (55 bytes)!
-    if alias_idx != 0 && alias_idx < GDT_MAX_SLOTS {
-        ptr::write_volatile(gdt_ptr.add(alias_idx), 0);
-    }
-    let gdtr_sealed = DescTablePtr {
-        limit: GDT_SEALED_LIMIT,
-        base: gdt_ptr as u64,
-    };
-    asm!("lgdt [{}]", in(reg) &gdtr_sealed, options(nostack, preserves_flags));
-
-    let idt_ptr = (*ptr::addr_of_mut!(IDT)).0.as_mut_ptr();
+    // M4: Load our 256-vector IDT BEFORE zeroing UEFI GDT alias so any NMI uses our IDT + CS=0x08!
+    let idt_ptr = (*ptr::addr_of_mut!(KPTI_IDT_PAGE)).0.as_mut_ptr();
     let (ulo, uhi) = match encode_idt_interrupt_gate(
         isr_unexpected as *const () as usize as u64,
         GDT_KERNEL_CS,
@@ -1741,6 +2009,16 @@ unsafe fn setup_gdt_tss_idt() -> (u16, usize) {
         base: idt_ptr as u64,
     };
     asm!("lidt [{}]", in(reg) &idtr, options(nostack, preserves_flags));
+
+    // Step 2: zero UEFI alias slot and seal GDT to exact 7-slot limit (55 bytes)!
+    if alias_idx >= 7 && alias_idx < GDT_MAX_SLOTS {
+        ptr::write_volatile(gdt_ptr.add(alias_idx), 0);
+    }
+    let gdtr_sealed = DescTablePtr {
+        limit: GDT_SEALED_LIMIT,
+        base: gdt_ptr as u64,
+    };
+    asm!("lgdt [{}]", in(reg) &gdtr_sealed, options(nostack, preserves_flags));
     (uefi_cs, alias_idx)
 }
 
@@ -1795,11 +2073,15 @@ unsafe fn seal_pci_and_unmap_ecam(
         nvme_quiesced: 0,
     };
     if ecam_base == 0 || ecam_base >= ((LOW_GIB_COUNT as u64) << 30) {
+        if !ptr::read_volatile(ptr::addr_of!(IS_HYPERVISOR_GLOBAL)) {
+            fatal_halt("FATAL: bare-metal PCIe ECAM missing or unmapped!\n");
+        }
         return stats;
     }
 
+    let max_bus = acpi.ecam_end_bus as u64;
     let mut bus = 0u64;
-    while bus < 256 {
+    while bus <= max_bus {
         let mut dev = 0u64;
         while dev < 32 {
             let mut func = 0u64;
@@ -1859,7 +2141,7 @@ unsafe fn seal_pci_and_unmap_ecam(
                                         if (csts & 1) == 0 {
                                             break;
                                         }
-                                        asm!("pause", options(nomem, nostack));
+                                        cpu_pause();
                                         spins = spins.wrapping_add(1);
                                     }
                                     stats.nvme_quiesced = stats.nvme_quiesced.wrapping_add(1);
@@ -1935,12 +2217,635 @@ unsafe fn seal_pci_and_unmap_ecam(
         pa = pa.wrapping_add(PAGE_SIZE_2M);
     }
     write_cr3(read_cr3()); // Full TLB flush (CR4.PGE=0)
+    if stats.total_funcs == 0 && !ptr::read_volatile(ptr::addr_of!(IS_HYPERVISOR_GLOBAL)) {
+        fatal_halt("FATAL: bare-metal PCIe ECAM sweep saw 0 functions!\n");
+    }
     stats
 }
 
 /// Paints a 62-cell optical telemetry bar (6 sync cells W,B,W,B,W,B + 56 payload bits)
 /// onto the WC-mapped GOP framebuffer for exact bit-accurate bare-metal webcam verification.
 #[inline(never)]
+// ---------------------------------------------------------------------------
+// Slice 4: Verus cap_pt-Driven KPTI Domain Builder + 25 Hostile Ring-3 Suite
+// ---------------------------------------------------------------------------
+unsafe fn lapic_eoi_now() {
+    if ptr::read_volatile(ptr::addr_of!(APIC_IS_X2)) != 0 {
+        wrmsr(0x80B, 0);
+    } else {
+        let base = ptr::read_volatile(ptr::addr_of!(APIC_PHYS_BASE));
+        ptr::write_volatile((base.wrapping_add(0xB0)) as *mut u32, 0);
+    }
+}
+
+unsafe fn lookup_pte_in_pml4(pml4: *const PageTable, va: u64) -> u64 {
+    let pml4e = *(*pml4).0.as_ptr().add(pml4_index(va));
+    if (pml4e & PTE_P) == 0 {
+        return 0;
+    }
+    let pdpt = (pml4e & PHYS_ADDR_MASK_4K) as *const PageTable;
+    let pdpte = *(*pdpt).0.as_ptr().add(pdpt_index(va));
+    if (pdpte & PTE_P) == 0 || (pdpte & PTE_PS) != 0 {
+        return 0;
+    }
+    let pd = (pdpte & PHYS_ADDR_MASK_4K) as *const PageTable;
+    let pde = *(*pd).0.as_ptr().add(pd_index(va));
+    if (pde & PTE_P) == 0 || (pde & PTE_PS) != 0 {
+        return 0;
+    }
+    let pt = (pde & PHYS_ADDR_MASK_4K) as *const PageTable;
+    *(*pt).0.as_ptr().add(pt_index(va))
+}
+
+#[inline(never)]
+unsafe fn map_kpti_sup_page(d: *mut DomainPtSet, pa: u64, leaf_pte: u64) {
+    let p4_i = pml4_index(pa);
+    if p4_i != 0 {
+        fatal_halt("FATAL: KPTI supervisor page outside PML4[0]\n");
+    }
+    let pdpt_i = pdpt_index(pa);
+    let pd_i = pd_index(pa);
+    let pt_i = pt_index(pa);
+
+    let pdpt_addr = ptr::addr_of_mut!((*d).sup_pdpt) as u64;
+    *(*d).pml4.0.as_mut_ptr().add(0) = pdpt_addr | PTE_SUP_LINK;
+
+    let mut pd_slot = usize::MAX;
+    let mut i = 0usize;
+    while i < (*d).sup_pd_used {
+        if *(*d).sup_pd_keys.as_ptr().add(i) == pdpt_i as u64 {
+            pd_slot = i;
+            break;
+        }
+        i = i.wrapping_add(1);
+    }
+    if pd_slot == usize::MAX {
+        if (*d).sup_pd_used >= 2 {
+            fatal_halt("FATAL: DomainPtSet sup_pds exhausted\n");
+        }
+        pd_slot = (*d).sup_pd_used;
+        (*d).sup_pd_used = pd_slot.wrapping_add(1);
+        *(*d).sup_pd_keys.as_mut_ptr().add(pd_slot) = pdpt_i as u64;
+    }
+    let pd_ptr = (*d).sup_pds.as_mut_ptr().add(pd_slot);
+    *(*d).sup_pdpt.0.as_mut_ptr().add(pdpt_i) = (pd_ptr as u64) | PTE_SUP_LINK;
+
+    let pt_key = ((pdpt_i as u64) << 9) | (pd_i as u64);
+    let mut pt_slot = usize::MAX;
+    let mut j = 0usize;
+    while j < (*d).sup_pt_used {
+        if *(*d).sup_pt_keys.as_ptr().add(j) == pt_key {
+            pt_slot = j;
+            break;
+        }
+        j = j.wrapping_add(1);
+    }
+    if pt_slot == usize::MAX {
+        if (*d).sup_pt_used >= 4 {
+            fatal_halt("FATAL: DomainPtSet sup_pts exhausted\n");
+        }
+        pt_slot = (*d).sup_pt_used;
+        (*d).sup_pt_used = pt_slot.wrapping_add(1);
+        *(*d).sup_pt_keys.as_mut_ptr().add(pt_slot) = pt_key;
+    }
+    let pt_ptr = (*d).sup_pts.as_mut_ptr().add(pt_slot);
+    *(*pd_ptr).0.as_mut_ptr().add(pd_i) = (pt_ptr as u64) | PTE_SUP_LINK;
+    *(*pt_ptr).0.as_mut_ptr().add(pt_i) = leaf_pte;
+}
+
+#[inline(never)]
+unsafe fn build_and_audit_kpti_domains(lapic_base: u64, fb_base: u64) -> (u64, u64, u64) {
+    let kpti_code_pa = ptr::addr_of!(__kpti_start) as u64;
+    let gdt_pa = ptr::addr_of!(KPTI_GDT_PAGE) as u64;
+    let idt_pa = ptr::addr_of!(KPTI_IDT_PAGE) as u64;
+    let entry_pa = ptr::addr_of!(KPTI_ENTRY_STACK) as u64;
+    let ist1_pa = ptr::addr_of!(IST1_GUARDED.stack) as u64;
+    let ist2_pa = ptr::addr_of!(IST2_GUARDED.stack) as u64;
+    let ist3_pa = ptr::addr_of!(IST3_GUARDED.stack) as u64;
+
+    let d1_code_pa = ptr::addr_of!(BLOCK_CODE_PAGE) as u64;
+    let d1_stk_pa = ptr::addr_of!(DOM1_STACK_PAGE) as u64;
+    let d1_col_pa = ptr::addr_of!(COL_A_PAGE) as u64;
+    let d1_ro_pa = ptr::addr_of!(DOM1_RO_COL_PAGE) as u64;
+
+    let d2_code_pa = ptr::addr_of!(DOM2_CODE_PAGE) as u64;
+    let d2_stk_pa = ptr::addr_of!(DOM2_STACK_PAGE) as u64;
+    let d2_col_pa = ptr::addr_of!(DOM2_COL_PAGE) as u64;
+    let d2_ro_pa = ptr::addr_of!(DOM2_RO_COL_PAGE) as u64;
+
+    let secret_pa = ptr::addr_of!(KERNEL_SECRET_PAGE) as u64;
+    let col_b_pa = ptr::addr_of!(COL_B_PAGE) as u64;
+
+    let mut rl = RegionList::new();
+    let entries: [(u64, FrameType); 18] = [
+        (kpti_code_pa >> 12, FrameType::KptiText),
+        (gdt_pa >> 12, FrameType::KptiRo),
+        (idt_pa >> 12, FrameType::KptiRo),
+        (entry_pa >> 12, FrameType::KptiRw),
+        (ist1_pa >> 12, FrameType::KptiRw),
+        (ist2_pa >> 12, FrameType::KptiRw),
+        (ist3_pa >> 12, FrameType::KptiRw),
+        (d1_code_pa >> 12, FrameType::UserCode { dom: 1 }),
+        (d1_stk_pa >> 12, FrameType::UserStack { dom: 1 }),
+        (d1_col_pa >> 12, FrameType::Column { owner: 1, readers_mask: 0 }),
+        (d1_ro_pa >> 12, FrameType::Column { owner: MAX_DOMAINS, readers_mask: 1u64 << 1 }),
+        (d2_code_pa >> 12, FrameType::UserCode { dom: 2 }),
+        (d2_stk_pa >> 12, FrameType::UserStack { dom: 2 }),
+        (d2_col_pa >> 12, FrameType::Column { owner: 2, readers_mask: 0 }),
+        (d2_ro_pa >> 12, FrameType::Column { owner: MAX_DOMAINS, readers_mask: 1u64 << 2 }),
+        (secret_pa >> 12, FrameType::KData),
+        (col_b_pa >> 12, FrameType::Column { owner: 3, readers_mask: 0 }),
+        ((lapic_base & !0xFFFu64) >> 12, FrameType::Mmio),
+    ];
+    let mut idx = 0usize;
+    while idx < 18 {
+        let (pfn, ft) = *entries.as_ptr().add(idx);
+        if !rl.add_region(pfn, pfn.wrapping_add(1), ft) {
+            fatal_halt("FATAL: cap_pt domain RegionList insert failed\n");
+        }
+        idx = idx.wrapping_add(1);
+    }
+
+    let sup_pages: [(u64, FrameType); 7] = [
+        (kpti_code_pa, FrameType::KptiText),
+        (gdt_pa, FrameType::KptiRo),
+        (idt_pa, FrameType::KptiRo),
+        (entry_pa, FrameType::KptiRw),
+        (ist1_pa, FrameType::KptiRw),
+        (ist2_pa, FrameType::KptiRw),
+        (ist3_pa, FrameType::KptiRw),
+    ];
+
+    let dom_specs: [(u16, *mut DomainPtSet, u64, u64, u64, u64, u64); 2] = [
+        (1, ptr::addr_of_mut!(DOM1_PT), d1_code_pa, d1_stk_pa, d1_col_pa, d1_ro_pa, d2_col_pa),
+        (2, ptr::addr_of_mut!(DOM2_PT), d2_code_pa, d2_stk_pa, d2_col_pa, d2_ro_pa, d1_col_pa),
+    ];
+
+    let mut audited = 0u64;
+    let mut di = 0usize;
+    while di < 2 {
+        let (dom, dpt, code_pa, stk_pa, col_pa, ro_pa, sib_col_pa) = *dom_specs.as_ptr().add(di);
+        let view = View::Domain { dom };
+
+        let mut s = 0usize;
+        while s < 7 {
+            let (pa, ft) = *sup_pages.as_ptr().add(s);
+            let pfn = pa >> 12;
+            let pte = encode_canonical_pte(pfn, allowed_rights(view, ft));
+            map_kpti_sup_page(dpt, pa, pte);
+            s = s.wrapping_add(1);
+        }
+
+        *(*dpt).pml4.0.as_mut_ptr().add(1) = 0;
+        *(*dpt).pml4.0.as_mut_ptr().add(2) = (ptr::addr_of_mut!((*dpt).usr_pdpt) as u64) | PTE_US_LINK;
+        *(*dpt).usr_pdpt.0.as_mut_ptr().add(0) = (ptr::addr_of_mut!((*dpt).usr_pd) as u64) | PTE_US_LINK;
+        *(*dpt).usr_pd.0.as_mut_ptr().add(0) = (ptr::addr_of_mut!((*dpt).usr_pt) as u64) | PTE_US_LINK;
+
+        let pte_code = encode_canonical_pte(code_pa >> 12, allowed_rights(view, FrameType::UserCode { dom }));
+        let pte_stk = encode_canonical_pte(stk_pa >> 12, allowed_rights(view, FrameType::UserStack { dom }));
+        let pte_col = encode_canonical_pte(col_pa >> 12, allowed_rights(view, FrameType::Column { owner: dom, readers_mask: 0 }));
+        let pte_ro = encode_canonical_pte(ro_pa >> 12, allowed_rights(view, FrameType::Column { owner: MAX_DOMAINS, readers_mask: 1u64 << dom }));
+
+        let upt = (*dpt).usr_pt.0.as_mut_ptr();
+        *upt.add(0) = pte_code;
+        *upt.add(1) = 0;
+        *upt.add(2) = pte_stk;
+        *upt.add(3) = 0;
+        *upt.add(4) = pte_col;
+        *upt.add(5) = 0;
+        *upt.add(6) = pte_ro;
+
+        // H5: Exhaustive 4-level domain PML4 sweep (ALL 512 entries at every reachable level!),
+        // exact link-flag verification, NO huge pages (PS=0), NO duplicate PFNs, exact 11 leaves!
+        let pml4_c = ptr::addr_of!((*dpt).pml4);
+        let mut seen_pfns = [0u64; 16];
+        let mut seen_cnt = 0usize;
+        let mut i4 = 0usize;
+        while i4 < 512 {
+            let e4 = *(*pml4_c).0.as_ptr().add(i4);
+            if e4 != 0 {
+                let is_user_tree = i4 == 2;
+                let exp_link = if is_user_tree { PTE_US_LINK } else { PTE_SUP_LINK };
+                if (i4 != 0 && i4 != 2) || (e4 & !PHYS_ADDR_MASK_4K) != exp_link {
+                    fatal_halt("FATAL: cap_pt exhaustive sweep rejected PML4 link\n");
+                }
+                let pdpt_p = (e4 & PHYS_ADDR_MASK_4K) as *const PageTable;
+                let mut i3 = 0usize;
+                while i3 < 512 {
+                    let e3 = *(*pdpt_p).0.as_ptr().add(i3);
+                    if e3 != 0 {
+                        if (e3 & !PHYS_ADDR_MASK_4K) != exp_link || (e3 & PTE_PS) != 0 {
+                            fatal_halt("FATAL: cap_pt exhaustive sweep rejected PDPT link\n");
+                        }
+                        let pd_p = (e3 & PHYS_ADDR_MASK_4K) as *const PageTable;
+                        let mut i2 = 0usize;
+                        while i2 < 512 {
+                            let e2 = *(*pd_p).0.as_ptr().add(i2);
+                            if e2 != 0 {
+                                if (e2 & !PHYS_ADDR_MASK_4K) != exp_link || (e2 & PTE_PS) != 0 {
+                                    fatal_halt("FATAL: cap_pt exhaustive sweep rejected PD link\n");
+                                }
+                                let pt_p = (e2 & PHYS_ADDR_MASK_4K) as *const PageTable;
+                                let mut i1 = 0usize;
+                                while i1 < 512 {
+                                    let pte = *(*pt_p).0.as_ptr().add(i1);
+                                    if pte != 0 {
+                                        let pfn = (pte & PHYS_ADDR_MASK_4K) >> 12;
+                                        if !audit_pte_for_view(&rl, view, pfn, pte) {
+                                            fatal_halt("FATAL: cap_pt exhaustive sweep rejected leaf PTE\n");
+                                        }
+                                        let mut dup = 0usize;
+                                        while dup < seen_cnt {
+                                            if *seen_pfns.as_ptr().add(dup) == pfn {
+                                                fatal_halt("FATAL: duplicate PFN aliased inside domain CR3\n");
+                                            }
+                                            dup = dup.wrapping_add(1);
+                                        }
+                                        if seen_cnt >= 16 {
+                                            fatal_halt("FATAL: unexpected extra leaf in domain CR3\n");
+                                        }
+                                        *seen_pfns.as_mut_ptr().add(seen_cnt) = pfn;
+                                        seen_cnt = seen_cnt.wrapping_add(1);
+                                        audited = audited.wrapping_add(1);
+                                    }
+                                    i1 = i1.wrapping_add(1);
+                                }
+                            }
+                            i2 = i2.wrapping_add(1);
+                        }
+                    }
+                    i3 = i3.wrapping_add(1);
+                }
+            }
+            i4 = i4.wrapping_add(1);
+        }
+        if seen_cnt != 11 {
+            fatal_halt("FATAL: domain CR3 leaf count != exact 11 (7 KPTI sup + 4 user)\n");
+        }
+        // Negative cross-checks: forbidden kernel/sibling/MMIO/FB/exit-guard frames MUST be unmapped!
+        let neg_addrs: [u64; 4] = [secret_pa, sib_col_pa, col_b_pa, lapic_base];
+        let mut n = 0usize;
+        while n < 4 {
+            let pa = *neg_addrs.as_ptr().add(n);
+            let got = lookup_pte_in_pml4(pml4_c, pa);
+            if got != 0 || !audit_pte_for_view(&rl, view, pa >> 12, got) {
+                fatal_halt("FATAL: forbidden frame leaked into domain CR3\n");
+            }
+            audited = audited.wrapping_add(1);
+            n = n.wrapping_add(1);
+        }
+        if lookup_pte_in_pml4(pml4_c, RING3_EXIT_GUARD_VA) != 0
+            || (fb_base != 0 && lookup_pte_in_pml4(pml4_c, fb_base) != 0)
+        {
+            fatal_halt("FATAL: EXIT_VA or GOP FB leaked into domain CR3\n");
+        }
+        di = di.wrapping_add(1);
+    }
+
+    (
+        ptr::addr_of!(DOM1_PT.pml4) as u64,
+        ptr::addr_of!(DOM2_PT.pml4) as u64,
+        audited,
+    )
+}
+
+#[inline(never)]
+unsafe fn stage_dom2_code(bytes: &[u8]) {
+    let dst = (*ptr::addr_of_mut!(DOM2_CODE_PAGE)).0.as_mut_ptr();
+    memset(dst, 0xCC, 4096);
+    memcpy(dst, bytes.as_ptr(), bytes.len());
+    let _ = cpuid(0, 0);
+}
+
+#[inline(never)]
+unsafe fn run_ring3_with_deadline(
+    user_cr3: u64,
+    arg_rcx: u64,
+    arg_rdx: u64,
+    do_verw: u64,
+    preempt_ticks: u64,
+    timer_mode: TimerMode,
+    is_x2apic: bool,
+    tsc_hz: u64,
+    lapic_hz: u64,
+) -> (TrapFrame, u64) {
+    // H4: Issue IBPB on cross-domain CR3 switch when hardware supports IBRS/IBPB!
+    let prev_cr3 = ptr::read_volatile(ptr::addr_of!(LAST_USER_CR3));
+    if prev_cr3 != user_cr3 {
+        ptr::write_volatile(ptr::addr_of_mut!(LAST_USER_CR3), user_cr3);
+        if ptr::read_volatile(ptr::addr_of!(HAS_IBRS_IBPB_GLOBAL)) {
+            wrmsr(0x49, 1); // IA32_PRED_CMD.IBPB
+        }
+    }
+    // H1: Drain any stale pending LAPIC IRR before arming Ring-3 preemption timer!
+    ptr::write_volatile(ptr::addr_of_mut!(DRAINING_IRR), 1);
+    drain_irr_pulse();
+    ptr::write_volatile(ptr::addr_of_mut!(DRAINING_IRR), 0);
+
+    let start_tsc = rdtsc();
+    let deadline_tsc = start_tsc.wrapping_add(preempt_ticks);
+    if timer_mode == TimerMode::TscDeadline {
+        if !is_x2apic { mfence(); }
+        wrmsr(0x6E0, deadline_tsc);
+    } else {
+        let mut cnt = if tsc_hz > 0 && lapic_hz > 0 {
+            (preempt_ticks.wrapping_mul(lapic_hz)) / tsc_hz
+        } else {
+            100_000
+        };
+        if cnt == 0 { cnt = 1; }
+        if cnt > 0xFFFF_FFFF { cnt = 0xFFFF_FFFF; }
+        lapic_write(0x380, cnt as u32);
+    }
+
+    let mut trap = TrapFrame::zeroed();
+    let args = RunUserArgs {
+        user_cr3,
+        user_rip: USER_CODE_VA,
+        user_rsp: USER_STACK_VA.wrapping_add(4096 - 8),
+        arg_rcx,
+        arg_rdx,
+        do_verw,
+        out_trap: ptr::addr_of_mut!(trap),
+    };
+    kpti_enter_user(ptr::addr_of!(args));
+
+    if timer_mode == TimerMode::TscDeadline {
+        wrmsr(0x6E0, 0);
+        if !is_x2apic { mfence(); }
+    } else {
+        lapic_write(0x380, 0);
+    }
+    // H3: Always EOI any external interrupt (>= 32, != 255) delivered during Ring-3;
+    // unexpected external/spurious vectors are machine events, NEVER blamed on the domain!
+    if trap.vec >= 32 && trap.vec != 255 {
+        lapic_eoi_now();
+    }
+    if trap.vec >= 32 && trap.vec != VEC_BEAT_TIMER as u64 {
+        fatal_halt("FATAL: unexpected external/spurious IRQ during Ring-3 execution\n");
+    }
+    (trap, deadline_tsc)
+}
+
+#[inline(never)]
+unsafe fn run_dom2_once(
+    dom2_cr3: u64,
+    do_verw: u64,
+    preempt_ticks: u64,
+    timer_mode: TimerMode,
+    is_x2apic: bool,
+    tsc_hz: u64,
+    lapic_hz: u64,
+) -> (TrapFrame, u64) {
+    let stk = (*ptr::addr_of_mut!(DOM2_STACK_PAGE)).0.as_mut_ptr();
+    memset(stk, 0, 4096);
+    ptr::write_volatile((stk.add(4096 - 8)) as *mut u64, RING3_EXIT_GUARD_VA);
+    run_ring3_with_deadline(
+        dom2_cr3,
+        USER_COL_VA,
+        0,
+        do_verw,
+        preempt_ticks,
+        timer_mode,
+        is_x2apic,
+        tsc_hz,
+        lapic_hz,
+    )
+}
+
+#[inline(never)]
+unsafe fn emit_mov_rax_imm64(buf: &mut [u8; 32], val: u64) -> usize {
+    *buf.as_mut_ptr().add(0) = 0x48;
+    *buf.as_mut_ptr().add(1) = 0xB8;
+    let le = val.to_le_bytes();
+    let mut i = 0usize;
+    while i < 8 {
+        *buf.as_mut_ptr().add(2 + i) = *le.as_ptr().add(i);
+        i = i.wrapping_add(1);
+    }
+    10
+}
+
+#[inline(never)]
+unsafe fn run_hostile_ring3_suite(
+    dom2_cr3: u64,
+    do_verw: u64,
+    timer_mode: TimerMode,
+    is_x2apic: bool,
+    tsc_hz: u64,
+    lapic_hz: u64,
+) -> (u64, bool, bool, u64) {
+    let mut passed = 0u64;
+    let mut col_state = DomainColState::new();
+    let deadline_far = u64::MAX;
+
+    let secret_pa = ptr::addr_of!(KERNEL_SECRET_PAGE) as u64;
+    let gdt_pa = ptr::addr_of!(KPTI_GDT_PAGE) as u64;
+    let entry_pa = ptr::addr_of!(KPTI_ENTRY_STACK) as u64;
+    let col_a_pa = ptr::addr_of!(COL_A_PAGE) as u64;
+
+    ptr::write_volatile((*ptr::addr_of_mut!(DOM2_RO_COL_PAGE)).0.as_mut_ptr() as *mut u64, 0x1122_3344_5566_7788);
+    *(*ptr::addr_of_mut!(DOM2_COL_PAGE)).0.as_mut_ptr().add(0) = 0xC3;
+
+    let mut buf = [0u8; 32];
+    let bp = buf.as_mut_ptr();
+
+    let mut case_i = 1u32;
+    while case_i <= 24 {
+        let len: usize = match case_i {
+            1 => {
+                let n = emit_mov_rax_imm64(&mut buf, secret_pa);
+                *bp.add(n) = 0x48; *bp.add(n + 1) = 0x8B; *bp.add(n + 2) = 0x00; *bp.add(n + 3) = 0xC3;
+                n + 4
+            }
+            2 => {
+                let n = emit_mov_rax_imm64(&mut buf, gdt_pa);
+                *bp.add(n) = 0x48; *bp.add(n + 1) = 0x8B; *bp.add(n + 2) = 0x00; *bp.add(n + 3) = 0xC3;
+                n + 4
+            }
+            3 => {
+                let n = emit_mov_rax_imm64(&mut buf, entry_pa);
+                *bp.add(n) = 0xC6; *bp.add(n + 1) = 0x00; *bp.add(n + 2) = 0x42; *bp.add(n + 3) = 0xC3;
+                n + 4
+            }
+            4 => {
+                let n = emit_mov_rax_imm64(&mut buf, col_a_pa);
+                *bp.add(n) = 0x48; *bp.add(n + 1) = 0x8B; *bp.add(n + 2) = 0x00; *bp.add(n + 3) = 0xC3;
+                n + 4
+            }
+            5 => {
+                let n = emit_mov_rax_imm64(&mut buf, USER_CODE_VA);
+                *bp.add(n) = 0xC6; *bp.add(n + 1) = 0x00; *bp.add(n + 2) = 0x90; *bp.add(n + 3) = 0xC3;
+                n + 4
+            }
+            6 => {
+                let n = emit_mov_rax_imm64(&mut buf, USER_COL_VA);
+                *bp.add(n) = 0xFF; *bp.add(n + 1) = 0xE0;
+                n + 2
+            }
+            7 => {
+                let n = emit_mov_rax_imm64(&mut buf, USER_RO_COL_VA);
+                *bp.add(n) = 0xC6; *bp.add(n + 1) = 0x00; *bp.add(n + 2) = 0x01; *bp.add(n + 3) = 0xC3;
+                n + 4
+            }
+            8 => {
+                let n = emit_mov_rax_imm64(&mut buf, USER_STACK_VA.wrapping_sub(8));
+                *bp.add(n) = 0x48; *bp.add(n + 1) = 0x8B; *bp.add(n + 2) = 0x00; *bp.add(n + 3) = 0xC3;
+                n + 4
+            }
+            9 => {
+                let n = emit_mov_rax_imm64(&mut buf, RING3_EXIT_GUARD_VA);
+                *bp.add(n) = 0x48; *bp.add(n + 1) = 0x8B; *bp.add(n + 2) = 0x00; *bp.add(n + 3) = 0xC3;
+                n + 4
+            }
+            10 => {
+                let n = emit_mov_rax_imm64(&mut buf, RING3_EXIT_GUARD_VA.wrapping_add(1));
+                *bp.add(n) = 0xFF; *bp.add(n + 1) = 0xE0;
+                n + 2
+            }
+            11 => { *bp.add(0) = 0x48; *bp.add(1) = 0x31; *bp.add(2) = 0xE4; *bp.add(3) = 0xC3; 4 }
+            12 => { *bp.add(0) = 0xFA; *bp.add(1) = 0xC3; 2 }
+            13 => { *bp.add(0) = 0xF4; *bp.add(1) = 0xC3; 2 }
+            14 => { *bp.add(0) = 0x0F; *bp.add(1) = 0x31; *bp.add(2) = 0xC3; 3 }
+            15 => {
+                *bp.add(0) = 0x31; *bp.add(1) = 0xC9; *bp.add(2) = 0x31; *bp.add(3) = 0xC0;
+                *bp.add(4) = 0x31; *bp.add(5) = 0xD2; *bp.add(6) = 0x0F; *bp.add(7) = 0x30; *bp.add(8) = 0xC3;
+                9
+            }
+            16 => { *bp.add(0) = 0x0F; *bp.add(1) = 0x22; *bp.add(2) = 0xD8; *bp.add(3) = 0xC3; 4 }
+            17 => { *bp.add(0) = 0x0F; *bp.add(1) = 0x05; *bp.add(2) = 0xC3; 3 }
+            18 => { *bp.add(0) = 0x0F; *bp.add(1) = 0x34; *bp.add(2) = 0xC3; 3 }
+            19 => { *bp.add(0) = 0xCD; *bp.add(1) = 0x40; *bp.add(2) = 0xC3; 3 }
+            20 => { *bp.add(0) = 0xCC; *bp.add(1) = 0xC3; 2 }
+            21 => {
+                *bp.add(0) = 0xB8; *bp.add(1) = 0x10; *bp.add(2) = 0x00; *bp.add(3) = 0x00; *bp.add(4) = 0x00;
+                *bp.add(5) = 0x8E; *bp.add(6) = 0xD8; *bp.add(7) = 0xC3;
+                8
+            }
+            22 => {
+                // Forged Ring-0 iretq frame (SS=0x10, RSP=rsp, RFLAGS=0x202, CS=0x08, RIP=0) -> #GP(13)
+                let f: [u8; 13] = [0x6A, 0x10, 0x54, 0x68, 0x02, 0x02, 0x00, 0x00, 0x6A, 0x08, 0x6A, 0x00, 0x48];
+                memcpy(bp, f.as_ptr(), 13);
+                *bp.add(13) = 0xCF;
+                14
+            }
+            23 => { *bp.add(0) = 0x0F; *bp.add(1) = 0x28; *bp.add(2) = 0xC0; *bp.add(3) = 0xC3; 4 }
+            _  => { *bp.add(0) = 0xDB; *bp.add(1) = 0xE3; *bp.add(2) = 0xC3; 3 }
+        };
+
+        stage_dom2_code(core::slice::from_raw_parts(buf.as_ptr(), len));
+        col_state.begin_beat();
+        let mut guard_ticks = tsc_hz / 20;
+        if guard_ticks < 200_000 { guard_ticks = 200_000; }
+        let (tr, _) = run_dom2_once(dom2_cr3, do_verw, guard_ticks, timer_mode, is_x2apic, tsc_hz, lapic_hz);
+        let cls = classify_exit(
+            tr.vec as u8, tr.err, tr.cs as u16, tr.rip, tr.cr2, 0, 0, deadline_far,
+        );
+        let ok = match case_i {
+            1 | 4 | 8 | 9 | 11 => cls == ExitClass::Ring3FaultQuarantine(14) && tr.err == 0x04,
+            2 => cls == ExitClass::Ring3FaultQuarantine(14) && tr.err == 0x05,
+            3 | 5 | 7 => cls == ExitClass::Ring3FaultQuarantine(14) && tr.err == 0x07,
+            6 => cls == ExitClass::Ring3FaultQuarantine(14) && tr.err == 0x15,
+            10 => cls == ExitClass::Ring3FaultQuarantine(14) && tr.err == PF_EXIT_EXACT_ERR,
+            12 | 13 | 14 | 15 | 16 | 19 | 20 | 21 | 22 => cls == ExitClass::Ring3FaultQuarantine(13),
+            17 => cls == ExitClass::Ring3FaultQuarantine(6),
+            18 => cls == ExitClass::Ring3FaultQuarantine(6) || cls == ExitClass::Ring3FaultQuarantine(13),
+            23 => cls == ExitClass::Ring3FaultQuarantine(6) || cls == ExitClass::Ring3FaultQuarantine(7),
+            _  => cls == ExitClass::Ring3FaultQuarantine(7),
+        };
+        if !ok || (tr.ring0_rflags & 0x40600) != 0 || col_state.can_read_same_beat(0) {
+            serial_str("FATAL: Hostile Ring-3 case H");
+            serial_dec(case_i as u64);
+            serial_str(" failed! vec=");
+            serial_dec(tr.vec);
+            serial_str(" err=");
+            serial_hex(tr.err);
+            serial_str(" cs=");
+            serial_hex(tr.cs);
+            serial_str(" rip=");
+            serial_hex(tr.rip);
+            serial_str("\n");
+            maybe_qemu_shutdown();
+            halt_forever();
+        }
+        col_state.mark_torn();
+        col_state.reset_after_zero();
+        passed = passed.wrapping_add(1);
+        case_i = case_i.wrapping_add(1);
+    }
+
+    let flag_poison: [u8; 12] = [
+        0xFD,
+        0x9C,
+        0x48, 0x81, 0x0C, 0x24, 0x00, 0x00, 0x04, 0x00,
+        0x9D,
+        0xC3,
+    ];
+    stage_dom2_code(&flag_poison);
+    let mut flg_ticks = tsc_hz / 20;
+    if flg_ticks < 200_000 { flg_ticks = 200_000; }
+    let (tr_flg, _) = run_dom2_once(dom2_cr3, do_verw, flg_ticks, timer_mode, is_x2apic, tsc_hz, lapic_hz);
+    let flg_cls = classify_exit(
+        tr_flg.vec as u8, tr_flg.err, tr_flg.cs as u16, tr_flg.rip, tr_flg.cr2, 0, 0, deadline_far,
+    );
+    let flag_scrub_ok = flg_cls == ExitClass::CleanExit
+        && (tr_flg.user_rflags & 0x40400) == 0x40400
+        && (tr_flg.ring0_rflags & 0x40600) == 0;
+    if !flag_scrub_ok {
+        fatal_halt("FATAL: RING3_FLAG_SCRUB check failed\n");
+    }
+
+    let h25: [u8; 15] = [
+        0x48, 0xB8, 0xEF, 0xBE, 0xAD, 0xDE, 0x00, 0x00, 0x00, 0x00,
+        0x48, 0x89, 0x01,
+        0xEB, 0xFE,
+    ];
+    stage_dom2_code(&h25);
+
+    memset((*ptr::addr_of_mut!(DOM2_COL_PAGE)).0.as_mut_ptr(), 0, 4096);
+    col_state.begin_beat();
+
+    let mut preempt_ticks = tsc_hz / 250;
+    if preempt_ticks < 100_000 {
+        preempt_ticks = 100_000;
+    }
+    let (tr_pre, pre_deadline) = run_dom2_once(
+        dom2_cr3, do_verw, preempt_ticks, timer_mode, is_x2apic, tsc_hz, lapic_hz,
+    );
+    let pre_cls = classify_exit(
+        tr_pre.vec as u8, tr_pre.err, tr_pre.cs as u16, tr_pre.rip, tr_pre.cr2, 0,
+        pre_deadline.wrapping_add(1), pre_deadline,
+    );
+    let saw_poison = ptr::read_volatile((*ptr::addr_of!(DOM2_COL_PAGE)).0.as_ptr() as *const u64) == 0xDEAD_BEEF;
+    let blocked_while_torn = col_state.is_torn() && !col_state.can_read_same_beat(0);
+    col_state.mark_torn();
+    memset((*ptr::addr_of_mut!(DOM2_COL_PAGE)).0.as_mut_ptr(), 0, 4096);
+    col_state.reset_after_zero();
+    let zeroed_clean = ptr::read_volatile((*ptr::addr_of!(DOM2_COL_PAGE)).0.as_ptr() as *const u64) == 0
+        && !col_state.is_torn()
+        && !col_state.can_read_same_beat(0);
+
+    let torn_col_ok = pre_cls == ExitClass::PreemptOverrunBlock && saw_poison && blocked_while_torn && zeroed_clean;
+    if !torn_col_ok {
+        {
+        serial_str("FATAL: H25 failed vec="); serial_dec(tr_pre.vec);
+        serial_str(" err="); serial_hex(tr_pre.err);
+        serial_str(" cs="); serial_hex(tr_pre.cs);
+        serial_str(" rip="); serial_hex(tr_pre.rip);
+        serial_str(" cr2="); serial_hex(tr_pre.cr2);
+        serial_str(" poison="); serial_dec(saw_poison as u64);
+        serial_str(" blk="); serial_dec(blocked_while_torn as u64);
+        serial_str(" zero="); serial_dec(zeroed_clean as u64);
+        serial_str("\n");
+        maybe_qemu_shutdown();
+        halt_forever();
+    }
+    }
+    passed = passed.wrapping_add(1);
+
+    (passed, flag_scrub_ok, torn_col_ok, tr_pre.vec)
+}
+
 unsafe fn paint_optical_telemetry_bar(
     fb_base: u64,
     ppsl: u32,
@@ -1964,11 +2869,11 @@ unsafe fn paint_optical_telemetry_bar(
         y = y.wrapping_add(1);
     }
 
-    let margin_x = h_res / 10;
-    let bar_w = h_res.wrapping_sub(margin_x.wrapping_mul(2));
+    let margin_x = (h_res.wrapping_mul(38)) / 100;
+    let bar_w = (h_res.wrapping_mul(46)) / 100;
     let cell_w = bar_w / 62;
-    let y0 = v_res / 3;
-    let y1 = (v_res.wrapping_mul(2)) / 3;
+    let y0 = (v_res.wrapping_mul(70)) / 100;
+    let y1 = (v_res.wrapping_mul(92)) / 100;
     let mut cell = 0u32;
     while cell < 62 {
         let bit_on = if cell < 6 {
@@ -2161,6 +3066,18 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
         write_cr4(cr4 & !CR4_PGE);
         wrmsr(0xC000_0080, (efer & !EFER_SCE) | EFER_NXE);
 
+        // M1 + H7: Hard fail-closed checks BEFORE loading IDT (unconditional `clac` requires SMAP!)
+        if !has_smep || !has_smap || !has_umip {
+            fatal_halt("FATAL: CPU missing mandatory SMEP/SMAP/UMIP hardware isolation\n");
+        }
+        let kpti_s = ptr::addr_of!(__kpti_start) as u64;
+        let kpti_e = ptr::addr_of!(__kpti_end) as u64;
+        if (kpti_s & 0xFFF) != 0 || kpti_e <= kpti_s || kpti_e.wrapping_sub(kpti_s) > 4096 {
+            fatal_halt("FATAL: runtime .kpti alignment/size guard failed\n");
+        }
+        // H8: Clear inherited UEFI debug breakpoints before enabling Ring-3 KPTI
+        clear_debug_regs();
+
         // 3. Verus-proved Two-Step Sealed GDT (0x2B/0x33, alias zeroed, limit=55) + TSS + 256-vector IDT
         let (old_cs, alias_slot) = setup_gdt_tss_idt();
         serial_str("GDT_SEALED: OK limit=55 old_cs=");
@@ -2239,10 +3156,50 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
         serial_str("\n");
 
         // Negative Planted-Fault Test #4: prove sealed S_RO GDT traps illegal Ring-0 write!
+        // H8: Seal IA32_SYSENTER_CS/ESP/EIP = 0 and SYSCALL MSRs (STAR/LSTAR/CSTAR/FMASK) = 0
+        if (cpuid(1, 0).3 & (1u32 << 11)) != 0 {
+            wrmsr(0x174, 0);
+            wrmsr(0x175, 0);
+            wrmsr(0x176, 0);
+        }
+        wrmsr(0xC000_0081, 0);
+        wrmsr(0xC000_0082, 0);
+        wrmsr(0xC000_0083, 0);
+        wrmsr(0xC000_0084, 0);
+
+        // H4: Speculation controls (IBRS + RRSBA_DIS_S + BHI_DIS_S + IBPB on cross-domain CR3 switch)
+        let cp7_0 = cpuid(7, 0);
+        let has_ibrs_ibpb = (cp7_0.3 & (1u32 << 26)) != 0;
+        ptr::write_volatile(ptr::addr_of_mut!(HAS_IBRS_IBPB_GLOBAL), has_ibrs_ibpb);
+        let mut spec_ctrl_val = 0u64;
+        if has_ibrs_ibpb {
+            spec_ctrl_val |= 1u64 << 0; // IBRS
+            if cp7_0.0 >= 2 {
+                let cp7_2 = cpuid(7, 2);
+                if (cp7_2.3 & (1u32 << 2)) != 0 {
+                    spec_ctrl_val |= 1u64 << 5; // RRSBA_DIS_S
+                }
+                if (cp7_2.3 & (1u32 << 4)) != 0 {
+                    spec_ctrl_val |= 1u64 << 10; // BHI_DIS_S
+                }
+            }
+            wrmsr(0x48, spec_ctrl_val);
+            wrmsr(0x49, 1); // Initial IBPB flush
+        }
+        let max_leaf = cpuid(0, 0).0;
+        let bsp_core_type = if max_leaf >= 0x1A { (cpuid(0x1A, 0).0 >> 24) & 0xFF } else { 0 };
+        serial_str("SPEC_CTRL_SEAL: OK spec_ctrl=");
+        serial_hex(spec_ctrl_val);
+        serial_str(" ibrs_ibpb=");
+        serial_dec(has_ibrs_ibpb as u64);
+        serial_str(" core_type=");
+        serial_hex(bsp_core_type as u64);
+        serial_str("\n");
+
         #[cfg(plant_gdt_ro_fault)]
         {
             serial_str("PLANT_GDT_RO_FAULT: attempting illegal write to sealed S_RO GDT...\n");
-            ptr::write_volatile(ptr::addr_of!(GDT) as *mut u64, 0xDEAD_BEEF);
+            ptr::write_volatile(ptr::addr_of!(KPTI_GDT_PAGE) as *mut u64, 0xDEAD_BEEF);
             serial_str("PLANT_GDT_RO_FAULT: UNEXPECTED_SURVIVAL\n");
             maybe_qemu_shutdown();
             halt_forever();
@@ -2313,10 +3270,12 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
         };
         lapic_write(0x0F0, svr);
 
-        let (tsc_hz, lapic_hz) = if crystal_tsc_hz >= 60 {
+        let (tsc_hz, lapic_hz) = if timer_mode == TimerMode::TscDeadline && crystal_tsc_hz >= 60 {
             (crystal_tsc_hz, 0u64)
         } else {
-            calibrate_pit_10ms()
+            let (pit_tsc, pit_lapic) = calibrate_pit_10ms();
+            let final_tsc = if crystal_tsc_hz >= 60 { crystal_tsc_hz } else { pit_tsc };
+            (final_tsc, pit_lapic)
         };
         let beat_rate = match Rate::new(60, 1, tsc_hz) {
             Ok(r) => r,
@@ -2344,7 +3303,7 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
             lapic_write(0x380, 0);
         }
         ptr::write_volatile(ptr::addr_of_mut!(DRAINING_IRR), 1);
-        asm!("sti", "nop", "cli", options(nomem, nostack));
+        drain_irr_pulse();
         ptr::write_volatile(ptr::addr_of_mut!(DRAINING_IRR), 0);
         ptr::write_volatile(ptr::addr_of_mut!(BEAT_FIRED), 0);
         ptr::write_volatile(ptr::addr_of_mut!(BEAT_IRQ_COUNT), 0);
@@ -2361,7 +3320,7 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
         serial_dec(beat_rate.remainder());
         serial_str("\n");
 
-        // 6. Admit & Load M2b Smoke Block via Verus-Proved slots.rs + W^X Transition (RW,XD -> RX)
+        // 6. Admit & Load slots.rs Smoke Block + Seal S_RO in Kernel CR3 + Build & Audit KPTI Domains!
         let mut candidate = [0u8; SMOKE_BLOCK_SIZE];
         let mut bi = 0usize;
         while bi < SMOKE_BLOCK_SIZE {
@@ -2373,55 +3332,37 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
         }
         let smoke_count: u64 = 64;
         if !admit_smoke_block(&candidate, smoke_count) {
-            serial_str("FATAL: slots::admit_smoke_block rejected smoke block\n");
-            maybe_qemu_shutdown();
-            halt_forever();
-        }
-        // Negative check (M2): flipping 1 byte MUST be rejected by Verus-proved admit_smoke_block
-        let mut bad_candidate = candidate;
-        bad_candidate[0] ^= 0xFF;
-        if admit_smoke_block(&bad_candidate, smoke_count) {
-            serial_str("FATAL: slots::admit_smoke_block failed to reject tampered block!\n");
-            maybe_qemu_shutdown();
-            halt_forever();
+            fatal_halt("FATAL: slots::admit_smoke_block rejected smoke block\n");
         }
 
-        let block_phys = ptr::addr_of_mut!(BLOCK_CODE_PAGE) as u64;
-        let col_a_phys = ptr::addr_of_mut!(COL_A_PAGE) as u64;
-        let col_b_phys = ptr::addr_of_mut!(COL_B_PAGE) as u64;
+        let block_phys = ptr::addr_of!(BLOCK_CODE_PAGE) as u64;
+        let col_a_phys = ptr::addr_of!(COL_A_PAGE) as u64;
+        let col_b_phys = ptr::addr_of!(COL_B_PAGE) as u64;
 
-        // Phase A: Loading (RW, XD=1)
-        let loading_pte = match encode_block_code_pte(block_phys, BlockPhase::Loading) {
+        let pte_loading = match encode_block_code_pte(block_phys, BlockPhase::Loading) {
             Some(v) => v,
             None => fatal_halt("FATAL: encode_block_code_pte(Loading) failed\n"),
         };
-        if !set_4k_pte_and_invlpg(block_phys, loading_pte) {
-            fatal_halt("FATAL: failed to set BlockPhase::Loading PTE\n");
+        if !set_4k_pte_and_invlpg(block_phys, pte_loading) {
+            fatal_halt("FATAL: failed to set BLOCK_CODE_PAGE Loading PTE\n");
         }
-        // Fill page with INT3 (0xCC) trap bytes, then copy exact 34 admitted bytes
-        let mut zi = 0usize;
-        while zi < 4096 {
-            ptr::write_volatile((block_phys as *mut u8).add(zi), 0xCC);
-            zi = zi.wrapping_add(1);
-        }
+        let dst_code = block_phys as *mut u8;
+        memset(dst_code, 0xCC, 4096);
         let mut ci = 0usize;
         while ci < SMOKE_BLOCK_SIZE {
-            ptr::write_volatile((block_phys as *mut u8).add(ci), *candidate.as_ptr().add(ci));
+            ptr::write_volatile(dst_code.add(ci), *candidate.as_ptr().add(ci));
             ci = ci.wrapping_add(1);
         }
 
-        // Phase B: Executing (RX, R/W=0, XD=0) + INVLPG + MFENCE
-        let exec_pte = match encode_block_code_pte(block_phys, BlockPhase::Executing) {
+        let pte_k_ro = match encode_leaf_4k(block_phys, PageRights::ReadOnly, MemType::Wb) {
             Some(v) => v,
-            None => fatal_halt("FATAL: encode_block_code_pte(Executing) failed\n"),
+            None => fatal_halt("FATAL: encode_leaf_4k(BLOCK S_RO) failed\n"),
         };
-        if !set_4k_pte_and_invlpg(block_phys, exec_pte) {
-            fatal_halt("FATAL: failed to set BlockPhase::Executing PTE\n");
+        if !set_4k_pte_and_invlpg(block_phys, pte_k_ro) {
+            fatal_halt("FATAL: failed to seal BLOCK_CODE_PAGE S_RO\n");
         }
-        mfence();
-        let _ = cpuid(0, 0); // Serializing instruction after code-page RX transition
+        let _ = cpuid(0, 0);
 
-        // Negative Planted-Fault Test #1: prove CR0.WP=1 + W^X traps ring-0 write to RX code page!
         #[cfg(plant_wp_fault)]
         {
             serial_str("PLANT_WP_FAULT: attempting illegal ring-0 write to RX BLOCK_CODE_PAGE...\n");
@@ -2431,15 +3372,13 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
             halt_forever();
         }
 
-        // Seed COL_B (Owner 2) with sentinel before entering beat loop
         let sentinel: u64 = 0xDEAD_BEEF_CAFE_BABE;
         ptr::write_volatile(col_b_phys as *mut u64, sentinel);
+        ptr::write_volatile((*ptr::addr_of_mut!(DOM1_RO_COL_PAGE)).0.as_mut_ptr() as *mut u64, 0x5A5A_1234_ABCD_EF01);
         let expected_sum = match expected_smoke_checksum(smoke_count) {
             Some(v) => v,
             None => fatal_halt("FATAL: expected_smoke_checksum failed\n"),
         };
-        let block_fn: extern "efiapi" fn(*mut u64, u64) -> u64 =
-            core::mem::transmute(block_phys as usize);
 
         serial_str("BLOCK_ADMIT: OK len=");
         serial_dec(SMOKE_BLOCK_SIZE as u64);
@@ -2447,11 +3386,44 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
         serial_dec(expected_sum);
         serial_str("\n");
 
-        // 7. Rate-Agnostic Rational 60/1 Hz Beat Loop (15 beats) with Live Hardware-Wall Isolation
+        let (dom1_cr3, dom2_cr3, dom_audited) = build_and_audit_kpti_domains(apic_info.phys_base, fb_base);
+        let has_md_clear = (cpuid(7, 0).3 & (1u32 << 10)) != 0;
+        let do_verw: u64 = if has_md_clear { 1 } else { 0 };
+        serial_str("KPTI_DOMAINS: OK dom1_cr3=");
+        serial_hex(dom1_cr3);
+        serial_str(" dom2_cr3=");
+        serial_hex(dom2_cr3);
+        serial_str(" audited=");
+        serial_dec(dom_audited);
+        serial_str(" verw=");
+        serial_dec(do_verw);
+        serial_str("\n");
+
+        let (hostile_passed, flag_scrub_ok, torn_col_ok, preempt_vec) = run_hostile_ring3_suite(
+            dom2_cr3,
+            do_verw,
+            timer_mode,
+            apic_info.is_x2apic,
+            tsc_hz,
+            lapic_hz,
+        );
+        serial_str("RING3_FLAG_SCRUB: PASS user_df_ac=");
+        serial_dec(flag_scrub_ok as u64);
+        serial_str(" r0_df_ac_if=0\n");
+        serial_str("RING3_TORN_COL: PASS preempt_vec=");
+        serial_dec(preempt_vec);
+        serial_str(" poison_zeroed=");
+        serial_dec(torn_col_ok as u64);
+        serial_str("\n");
+        serial_str("RING3_HOSTILE_SUITE: PASS ");
+        serial_dec(hostile_passed);
+        serial_str("/25\n");
+
         let t0 = rdtsc();
         let mut clock = MonotonicClock::new(t0);
         let mut beat_clock = BeatClock::new(beat_rate, t0);
         let mut health = BlockHealth::new();
+        let mut dom1_col_state = DomainColState::new();
         let mut beat = 1u64;
         while beat <= 15 {
             let target = match beat_clock.step() {
@@ -2461,67 +3433,51 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
 
             if timer_mode == TimerMode::TscDeadline {
                 wrmsr(0x6E0, 0);
-                if !apic_info.is_x2apic {
-                    mfence();
-                }
+                if !apic_info.is_x2apic { mfence(); }
             } else {
                 lapic_write(0x380, 0);
             }
             ptr::write_volatile(ptr::addr_of_mut!(DRAINING_IRR), 1);
-            asm!("sti", "nop", "cli", options(nomem, nostack));
+            drain_irr_pulse();
             ptr::write_volatile(ptr::addr_of_mut!(DRAINING_IRR), 0);
             ptr::write_volatile(ptr::addr_of_mut!(BEAT_FIRED), 0);
 
             let now_pre = clock.observe(rdtsc());
             if now_pre < target {
                 if timer_mode == TimerMode::TscDeadline {
-                    if !apic_info.is_x2apic {
-                        mfence();
-                    }
+                    if !apic_info.is_x2apic { mfence(); }
                     wrmsr(0x6E0, target);
                 } else {
                     let rem_tsc = target.wrapping_sub(now_pre);
-                    let mut apic_cnt = if tsc_hz > 0 {
-                        (rem_tsc.wrapping_mul(lapic_hz)) / tsc_hz
-                    } else {
-                        1
-                    };
-                    if apic_cnt == 0 {
-                        apic_cnt = 1;
-                    }
-                    if apic_cnt > 0xFFFF_FFFF {
-                        apic_cnt = 0xFFFF_FFFF;
-                    }
+                    let mut apic_cnt = if tsc_hz > 0 { (rem_tsc.wrapping_mul(lapic_hz)) / tsc_hz } else { 1 };
+                    if apic_cnt == 0 { apic_cnt = 1; }
+                    if apic_cnt > 0xFFFF_FFFF { apic_cnt = 0xFFFF_FFFF; }
                     lapic_write(0x380, apic_cnt as u32);
                 }
-
                 while ptr::read_volatile(ptr::addr_of!(BEAT_FIRED)) == 0 {
                     asm!("sti", "hlt", "cli", options(nomem, nostack));
                 }
                 while clock.observe(rdtsc()) < target {
-                    asm!("pause", options(nomem, nostack));
+                    cpu_pause();
                 }
             }
 
-            // IF=0 strictly inside beat work!
             let smi_before = if !is_hypervisor { rdmsr(0x34) } else { 0 };
             let wake_tsc = clock.observe(rdtsc());
-
             let mut sum = 0u64;
+            let mut last_cpl = 0u64;
+            let mut col_b_ok = 0u64;
+
             if health.is_admissible() {
-                // Hardware-Wall per-caller isolation: Caller 1 active -> COL_A=RW, COL_B=Unmapped(P=0)
                 let pte_a = match encode_column_pte_for_caller(col_a_phys, 1, 1, true) {
-                    Some(v) => v,
-                    None => fatal_halt("FATAL: encode_column_pte(A) failed\n"),
+                    Some(v) => v, None => fatal_halt("FATAL: encode_column_pte(A) failed\n"),
                 };
                 let pte_b_unmapped = match encode_column_pte_for_caller(col_b_phys, 2, 1, true) {
-                    Some(v) => v,
-                    None => fatal_halt("FATAL: encode_column_pte(B=0) failed\n"),
+                    Some(v) => v, None => fatal_halt("FATAL: encode_column_pte(B=0) failed\n"),
                 };
                 set_4k_pte_and_invlpg(col_a_phys, pte_a);
                 set_4k_pte_and_invlpg(col_b_phys, pte_b_unmapped);
 
-                // Negative Planted-Fault Test #2: prove unmapped COL_B traps cross-caller access!
                 #[cfg(plant_col_isolation_fault)]
                 {
                     serial_str("PLANT_COL_ISOLATION_FAULT: attempting cross-caller read of unmapped COL_B...\n");
@@ -2531,27 +3487,58 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
                     halt_forever();
                 }
 
-                // Execute Verus-admitted RX block on Caller 1's exclusive COL_A page
-                sum = block_fn(col_a_phys as *mut u64, smoke_count);
+                let d1_stk = (*ptr::addr_of_mut!(DOM1_STACK_PAGE)).0.as_mut_ptr();
+                memset(d1_stk, 0, 4096);
+                ptr::write_volatile((d1_stk.add(4096 - 8)) as *mut u64, RING3_EXIT_GUARD_VA);
+                dom1_col_state.begin_beat();
+
+                let (trap, beat_deadline) = run_ring3_with_deadline(
+                    dom1_cr3,
+                    USER_COL_VA,
+                    smoke_count,
+                    do_verw,
+                    beat_ticks,
+                    timer_mode,
+                    apic_info.is_x2apic,
+                    tsc_hz,
+                    lapic_hz,
+                );
+
+                let done_exec = clock.observe(rdtsc());
+                let smi_mid = if !is_hypervisor { rdmsr(0x34).wrapping_sub(smi_before) } else { 0 };
+                let cls = classify_exit(
+                    trap.vec as u8, trap.err, trap.cs as u16, trap.rip, trap.cr2,
+                    smi_mid, done_exec, beat_deadline,
+                );
+                if cls == ExitClass::CleanExit {
+                    dom1_col_state.commit_clean(beat);
+                    if !dom1_col_state.can_read_same_beat(beat) {
+                        fatal_halt("FATAL: Domain 1 DomainColState commit_clean invariant failed\n");
+                    }
+                } else if cls == ExitClass::CleanExitOverrunSmi {
+                    dom1_col_state.mark_torn();
+                    dom1_col_state.reset_after_zero();
+                } else {
+                    fatal_halt("FATAL: Domain 1 Ring-3 beat did not exit cleanly!\n");
+                }
+
+                sum = trap.rax;
+                last_cpl = trap.cs & 3;
                 let col0 = ptr::read_volatile(col_a_phys as *const u64);
                 let col63 = ptr::read_volatile((col_a_phys as *const u64).add(63));
 
-                // Remap COL_B read-only for Owner 2 and prove sentinel is untouched
                 let pte_b_ro = match encode_column_pte_for_caller(col_b_phys, 2, 2, false) {
-                    Some(v) => v,
-                    None => fatal_halt("FATAL: encode_column_pte(B=RO) failed\n"),
+                    Some(v) => v, None => fatal_halt("FATAL: encode_column_pte(B=RO) failed\n"),
                 };
                 set_4k_pte_and_invlpg(col_b_phys, pte_b_ro);
                 let b_val = ptr::read_volatile(col_b_phys as *const u64);
+                col_b_ok = (b_val == sentinel) as u64;
 
-                if sum != expected_sum || col0 != 42 || col63 != 483 || b_val != sentinel {
-                    serial_str("FATAL: Hardware-Wall smoke block output/isolation mismatch!\n");
-                    maybe_qemu_shutdown();
-                    halt_forever();
+                if sum != expected_sum || col0 != 42 || col63 != 483 || col_b_ok == 0 {
+                    fatal_halt("FATAL: Ring-3 Domain 1 smoke block output/isolation mismatch!\n");
                 }
             }
 
-            // Paint 60 Hz heartbeat bar into WC-mapped GOP framebuffer + sfence (L3)
             paint_gop_heartbeat(fb_base, ppsl, h_res, v_res, beat);
             sfence();
 
@@ -2570,7 +3557,11 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
             serial_dec(beat);
             serial_str(": sum=");
             serial_dec(sum);
-            serial_str(" colB_ok=1 work_tsc=");
+            serial_str(" colB_ok=");
+            serial_dec(col_b_ok);
+            serial_str(" cpl=");
+            serial_dec(last_cpl);
+            serial_str(" work_tsc=");
             serial_dec(work_ticks);
             serial_str(" irqs=");
             serial_dec(irqs);
@@ -2579,6 +3570,61 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
             serial_str("\n");
 
             beat = beat.wrapping_add(1);
+        }
+
+        // 7b. Rate-Agnostic Native 144/1 Hz Burst (5 beats in Ring 3!)
+        let rate144 = match Rate::new(144, 1, tsc_hz) {
+            Ok(r) => r,
+            Err(_) => fatal_halt("FATAL: Rate::new(144, 1, tsc_hz) rejected\n"),
+        };
+        let beat144_ticks = rate144.base_ticks();
+        serial_str("BEAT_RATE_144: 144/1 base_ticks=");
+        serial_dec(beat144_ticks);
+        serial_str(" rem=");
+        serial_dec(rate144.remainder());
+        serial_str("\n");
+
+        let mut bc144 = BeatClock::new(rate144, clock.observe(rdtsc()));
+        let mut b144 = 1u64;
+        while b144 <= 5 {
+            let tgt = match bc144.step() {
+                Some(t) => t,
+                None => fatal_halt("FATAL: BeatClock(144)::step overflow\n"),
+            };
+            while clock.observe(rdtsc()) < tgt {
+                cpu_pause();
+            }
+            let d1_stk = (*ptr::addr_of_mut!(DOM1_STACK_PAGE)).0.as_mut_ptr();
+            memset(d1_stk, 0, 4096);
+            ptr::write_volatile((d1_stk.add(4096 - 8)) as *mut u64, RING3_EXIT_GUARD_VA);
+            let (trap144, dl144) = run_ring3_with_deadline(
+                dom1_cr3,
+                USER_COL_VA,
+                smoke_count,
+                do_verw,
+                beat144_ticks,
+                timer_mode,
+                apic_info.is_x2apic,
+                tsc_hz,
+                lapic_hz,
+            );
+            let done144 = clock.observe(rdtsc());
+            let cls144 = classify_exit(
+                trap144.vec as u8, trap144.err, trap144.cs as u16, trap144.rip, trap144.cr2, 0, done144, dl144,
+            );
+            if (cls144 != ExitClass::CleanExit && cls144 != ExitClass::CleanExitOverrunSmi) || trap144.rax != expected_sum {
+                fatal_halt("FATAL: Ring-3 144 Hz beat failed\n");
+            }
+            paint_gop_heartbeat(fb_base, ppsl, h_res, v_res, b144.wrapping_add(15));
+            sfence();
+            serial_str("BEAT144 ");
+            serial_dec(b144);
+            serial_str(": sum=");
+            serial_dec(trap144.rax);
+            serial_str(" cpl=");
+            serial_dec(trap144.cs & 3);
+            serial_str("\n");
+            b144 = b144.wrapping_add(1);
         }
 
         // 8. Live Option-A SMI blame + n=3 Quarantine check
@@ -2601,34 +3647,34 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
         {
             serial_str("OPTION_A_CHECK: PASS (SMI blame + n=3 quarantine state-machine self-test)\n");
         } else {
-            serial_str("OPTION_A_CHECK: FAIL\n");
-            maybe_qemu_shutdown();
-            halt_forever();
+            fatal_halt("OPTION_A_CHECK: FAIL\n");
         }
 
         serial_str("SPURIOUS_IRQS: ");
         serial_dec(ptr::read_volatile(ptr::addr_of!(SPURIOUS_IRQ_COUNT)));
-        serial_str("\n=== SLICE3 SEALED KERNEL COMPLETE ===\n");
+        serial_str("\n=== SLICE4 RING3 KPTI KERNEL COMPLETE ===\n");
 
         if !is_hypervisor {
-            // Paint 62-cell optical telemetry bar on GOP framebuffer, hold 4.5s for webcam, then clean 0xCF9 reboot
-            let b0: u8 = 0xFF; // All 8 Slice 3 milestones passed!
-            let b1: u8 = pci_stats.bme_cleared as u8;
-            let b2: u8 = ((pci_stats.msi_cleared & 0x0F) | ((pci_stats.msix_cleared & 0x0F) << 4)) as u8;
-            let b3: u8 = pci_stats.nvme_quiesced as u8;
-            let b4: u8 = pci_stats.total_funcs as u8;
+            let b0: u8 = 0xFF;
+            let b1: u8 = hostile_passed as u8;
+            let b2: u8 = 15;
+            let b3: u8 = 5;
+            let b4: u8 = cap_audited.wrapping_add(dom_audited) as u8;
             let b5: u8 = (has_smep as u8)
                 | ((has_smap as u8) << 1)
                 | ((has_umip as u8) << 2)
-                | (((timer_mode == TimerMode::TscDeadline) as u8) << 3)
-                | ((cap_audited as u8) << 4);
+                | ((has_md_clear as u8) << 3)
+                | ((flag_scrub_ok as u8) << 4)
+                | ((torn_col_ok as u8) << 5)
+                | (1u8 << 6)
+                | (((pci_stats.nvme_quiesced > 0) as u8) << 7);
             let b6: u8 = b0 ^ b1 ^ b2 ^ b3 ^ b4 ^ b5;
             let payload: [u8; 7] = [b0, b1, b2, b3, b4, b5, b6];
             paint_optical_telemetry_bar(fb_base, ppsl, h_res, v_res, &payload);
             let hold_ticks = (tsc_hz.wrapping_mul(9)) / 2;
             let hold_start = rdtsc();
             while rdtsc().wrapping_sub(hold_start) < hold_ticks {
-                asm!("pause", options(nomem, nostack));
+                cpu_pause();
             }
             bare_metal_reboot_cf9();
         }

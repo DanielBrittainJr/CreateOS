@@ -422,6 +422,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         ("ptable", root.join("verified").join("ptable.rs"), 60usize),
         ("slots", root.join("verified").join("slots.rs"), 7usize),
         ("cap_pt", root.join("verified").join("cap_pt.rs"), 35usize),
+        ("vtd", root.join("verified").join("vtd.rs"), 100usize),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -747,7 +748,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     // -----------------------------------------------------------------------
     if run_qemu {
         println!("=== [5/6] QEMU Sealed Kernel Suite (Q35 + OVMF + Intel VT-d + -cpu max) ===");
-        let (txt, exited) = run_qemu_once(lock, &out_dir, "esp", "qemu-slice4-serial.log", Duration::from_secs(35))?;
+        let (txt, exited) = run_qemu_once(lock, &out_dir, "esp", "qemu-slice5-serial.log", Duration::from_secs(35))?;
         metrics.qemu_runs += 1;
         let required = [
             "EXIT_BOOT_SERVICES: OK",
@@ -757,6 +758,8 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             "CPU_T8_SEAL: OK",
             "PCI_SEAL: OK",
             "ECAM_UNMAPPED: OK",
+            "VTD_SEAL: OK units=",
+            "DMAR_UNMAPPED: OK",
             "APIC_INIT: OK",
             "BLOCK_ADMIT: OK len=34 phase=RX expected_sum=16800",
             "KPTI_DOMAINS: OK",
@@ -770,7 +773,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             "BEAT144 5: sum=16800 cpl=3",
             "OPTION_A_CHECK: PASS",
             "SPURIOUS_IRQS: 0",
-            "=== SLICE4 RING3 KPTI KERNEL COMPLETE ===",
+            "=== SLICE5 VTD RING3 KPTI KERNEL COMPLETE ===",
         ];
         let missing: Vec<&str> = required.iter().copied().filter(|m| !txt.contains(m)).collect();
         let q0_ok = missing.is_empty();
@@ -778,7 +781,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         if !q0_ok {
             return Err(format!("FAIL QEMU normal boot: missing {missing:?}\n{txt}"));
         }
-        println!("PASS [QEMU Normal Boot] All 21 Slice-4 Ring-3 KPTI markers verified (clean poweroff={exited}).");
+        println!("PASS [QEMU Normal Boot] All 23 Slice-5 VT-d + Ring-3 KPTI markers verified (clean poweroff={exited}).");
 
         // Planted Fault #1: CR0.WP + W^X
         let _ = build_kernel_variant(
@@ -839,6 +842,18 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             return Err(format!("FAIL QEMU Planted Fault #4 (Sealed S_RO GDT):\n{t4}"));
         }
         println!("PASS [QEMU Planted Fault #4 — Sealed S_RO GDT] Trapped #PF err=0x3 (clean={ex4}).");
+        build_kernel_variant(
+            lock, root, &out_dir, &rlibs, "esp-dmar-fault", &["plant_dmar_fault"], &cache_dir, &mut metrics,
+        )?;
+        let (t5, ex5) = run_qemu_once(lock, &out_dir, "esp-dmar-fault", "qemu-dmar-fault.log", Duration::from_secs(20))?;
+        metrics.qemu_runs += 1;
+        if !t5.contains("PLANT_DMAR_FAULT:")
+            || !t5.contains("FATAL EXCEPTION vec=14 err=0x0")
+            || t5.contains("UNEXPECTED_SURVIVAL")
+        {
+            return Err(format!("FAIL QEMU Planted Fault #5 (Post-Seal DMAR):\n{t5}"));
+        }
+        println!("PASS [QEMU Planted Fault #5 — Post-Seal DMAR Unmap] Trapped #PF err=0x0 (clean={ex5}).");
     } else {
         println!("=== [5/6] QEMU Suite Skipped (--no-qemu) ===");
     }

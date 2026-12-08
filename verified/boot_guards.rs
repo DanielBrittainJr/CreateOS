@@ -1123,11 +1123,12 @@ pub fn beat_target_tsc(t0: u64, beat_index: u64, beat_ticks: u64) -> (res: Optio
 // ---------------------------------------------------------------------------
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum ExitClass {
-    /// Exact Ring-3 `ret` -> `0x80_0000_0000` (`#PF`, `err == 0x14`, `rip == cr2 == guard`, on-time).
+    /// Clean Ring-3 completion (`ud2` `#UD` at final 2 bytes for validator-admitted blocks,
+    /// or legacy guard-VA `#PF` for the pinned beat block) within deadline.
     CleanExit,
-    /// Exact Ring-3 Exit-by-Fault, but finished past deadline with SMI observed.
+    /// Clean Ring-3 completion past deadline with SMI observed.
     CleanExitOverrunSmi,
-    /// Exact Ring-3 Exit-by-Fault, finished past deadline with zero SMI (block blame).
+    /// Clean Ring-3 completion past deadline with zero SMI (block blame).
     CleanExitOverrunBlock,
     /// Ring-3 preempted by LAPIC Beat Timer (`VEC_BEAT_TIMER`) with SMI observed.
     PreemptOverrunSmi,
@@ -1220,13 +1221,23 @@ pub fn classify_exit_ud2(
 ) -> (cls: ExitClass)
     ensures
         ((cs & 3u16) != 3u16) <==> (cls == ExitClass::KernelBugHalt(vec)),
-        ((cs & 3u16) == 3u16 && vec == 6u8 && err == 0u64 && expected_ud2_rip != 0u64 && rip == expected_ud2_rip)
-            ==> (cls == ExitClass::CleanExit || cls == ExitClass::CleanExitOverrunSmi || cls == ExitClass::CleanExitOverrunBlock),
-        (cls == ExitClass::CleanExit) ==> (
+        (cls == ExitClass::CleanExit) <==> (
             (cs & 3u16) == 3u16
             && vec == 6u8 && err == 0u64
             && expected_ud2_rip != 0u64 && rip == expected_ud2_rip
             && done_tsc <= deadline_tsc
+        ),
+        (cls == ExitClass::CleanExitOverrunSmi) <==> (
+            (cs & 3u16) == 3u16
+            && vec == 6u8 && err == 0u64
+            && expected_ud2_rip != 0u64 && rip == expected_ud2_rip
+            && done_tsc > deadline_tsc && smi_delta > 0u64
+        ),
+        (cls == ExitClass::CleanExitOverrunBlock) <==> (
+            (cs & 3u16) == 3u16
+            && vec == 6u8 && err == 0u64
+            && expected_ud2_rip != 0u64 && rip == expected_ud2_rip
+            && done_tsc > deadline_tsc && smi_delta == 0u64
         ),
         ((cs & 3u16) == 3u16 && vec == VEC_BEAT_TIMER && smi_delta > 0u64) ==> cls == ExitClass::PreemptOverrunSmi,
         ((cs & 3u16) == 3u16 && vec == VEC_BEAT_TIMER && smi_delta == 0u64) ==> cls == ExitClass::PreemptOverrunBlock,

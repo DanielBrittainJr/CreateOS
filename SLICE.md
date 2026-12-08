@@ -1,27 +1,25 @@
-# Current Slice — Slice 6: Proved x86-64/AVX2 Validator + `KEdit` Live Swap + `FTZ+DAZ` Single-`XRSTOR64` (COMPLETE — ALL 6 SLICES COMPLETE & DUAL-AUDITED)
+# CreateOS v2 — Milestone 1 Slice Log
 
-## Goal
-Complete CreateOS v2 with a formally verified (`Verus`, 100% Gate 8 total) x86-64/AVX2 closed-CFG machine-code validator (`verified/validator.rs`), `KEdit` live-swap slot proving *"Refusal changes nothing else"*, exhaustive 832-byte clean-XSAVE template audit (`MXCSR=0x9FC0` `FTZ+DAZ`, `XSTATE_BV=0x7`), hardware-locked `S_RO` single-`XRSTOR64` cross-domain state scrub in `.kpti`, and dual independent adversarial audits (Claude Fable 5.2 + independent `gemini-4-neon-high`).
+> **Scope note:** "Slices 1–6 Complete" marks completion of **Milestone 1** (the bare-metal isolation microkernel prototype and build/release engine), **not** a complete general-purpose or audio operating system. See [`README.md`](README.md), [`SECURITY-MODEL.md`](SECURITY-MODEL.md), and [`RELEASE-BAR.md`](RELEASE-BAR.md) for what works today vs. open gaps.
 
-## Pass / Fail Checks (ALL PASSED)
-1. **Verus & Gate 8 Totality:** **487 verified, 0 errors** (`63` build + `424` OS: `boot_guards=129, ptable=62, slots=7, cap_pt=35, vtd=108, validator=83`), `0` proof escapes, `0` floats, `0` `unsafe` in verified crates, **100% Gate 8 total** across all 9 verified crates; **`7/7` `cargo xtask self-test` PASS**.
-2. **Closed-CFG Validator & `KEdit` (`verified/validator.rs` + `boot_guards::classify_exit_ud2`):**
-   - Full spec-level refinement (`spec_decode_one_insn`, `spec_stream_valid`, `spec_stream_branches_aligned`, `uses_avx2` equivalence).
-   - `ret` (`0xC3`) and all indirect branches completely banned; sole legal terminator is `ud2` (`0x0F 0x0B`) at the exact final 2 bytes (`classify_exit_ud2` enforces `(cs & 3) != 3 <==> KernelBugHalt(vec)`).
-   - `LiveSwapSlot::try_admit_and_swap` proves refusal mutates nothing; `stage_dom1_code_sealed` seals `S_RO` and verifies post-seal readback `block_digest == slot.active_hash()`.
-   - Exhaustive 832-byte `audit_clean_xsave_image` proves `<==>` over `FCW=0x037F`, `MXCSR=0x9FC0`, `XSTATE_BV=0x7`, and zeroed `x87`/`XMM`/`YMM`/`XCOMP_BV`/reserved bytes.
-3. **M0 Binary Gates (Gates 5, 5b, 6):**
-   - `kernel/src/main.rs`: `asm = 267/275`, `0` floats, `0` std, `0` proof escapes.
-   - Gate 5: **`0` disallowed SIMD/FP/x87** (strictly allowlisted: exact `1` `.kpti` `xrstor64`, exact `1` `.text` `xsetbv`, `0` `ldmxcsr`).
-   - Gate 5b: **`0` banned privileged or VMX ops**, `.kpti = 980 B <= 4,096 B`, `(bad)` rejected in `.kpti`, prefix-hardened parser (`addr32`/`notrack`/`bnd`/`rex.w`/segments), enforced identically in both `build` and `check-efi`.
-   - Gate 6: `29` `.pdata` functions, max frame `2,792 B <= 4,096 B`, `__CxxFrameHandler3` stripped.
-4. **QEMU 7/7 Suite PASS (`26.46s -> WITHIN`, warm offline `--no-qemu` `1.27s`, `RELEASE GATE -> PUBLISH=PERMITTED`):**
-   - **Normal Boot (28 pinned markers, `FATAL`-free):** `VTD_SEAL: OK units=1 tes_mask=0x1 deny_all_mask=0x1 ires_mask=0x1 igpu_bios_te=0 clflush=1`, `DMAR_UNMAPPED: OK`, 25/25 hostile Ring-3 blocks, flag scrub, torn-column zeroing, 15 beats @ `60/1` Hz + 5 beats @ `144/1` Hz in `CPL=3`, `AVX2_T8_ENABLE: OK xcr0=0x7 xsave_sz=832 cr4_osxsave=1`, `CLEAN_XSAVE_SEAL: OK mxcsr=0x9fc0 xstate_bv=0x7 s_ro=1`, `KEDIT_LIVE_SWAP: PASS refused=6 v1_sum=16800 v2_sum=12448 ver=2`, `AVX2_XRSTOR_ZERO_LEAK: PASS dom2_poison_mxcsr=0x1f80 dom1_ymm0_or=0 dom1_ymm15_or=0 dom1_mxcsr=0x9fc0`, `AVX2_FTZ_DAZ_COMPUTE: PASS vpaddq_sum=1100 subnormal_out=0x0 norm_out=0x40800000 mxcsr=0x9fc0 cpl=3 ver=4`, `SPURIOUS_IRQS=0`.
-   - **All 6 Planted Ring-0 Kernel Faults Trapped & Wired into Verus `image_gate` (`clean=true`):**
-     - `#1 CR0.WP + W^X` (`#PF err=0x3`)
-     - `#2 COL_B Isolation` (`#PF err=0x0`)
-     - `#3 Post-Seal ECAM Unmap` (`#PF err=0x0`)
-     - `#4 Sealed S_RO GDT` (`#PF err=0x3`)
-     - `#5 Post-Seal DMAR Unmap` (`#PF err=0x0 cr2=0xfed90000`)
-     - `#6 Sealed S_RO Clean-XSAVE Scrub Latch (+0xFF8)` (`#PF err=0x3`)
-5. **Dual Independent Audits Archived:** [`docs/raw/slice56-audit-reports.md`](docs/raw/slice56-audit-reports.md) (Claude Fable 5.2 + independent `gemini-4-neon-high`, all CRITICAL/HIGH/MEDIUM findings closed and re-verified; bare-metal DRHD#0 iGPU scanout tradeoff documented and reported honestly via `deny_all_mask` / `igpu_bios_te` / optical `b4`).
+## Completed Milestone 1 Slices
+
+1. **Slice 1 — Pure-Rust + Verus Build & Release Engine (`build/`):**
+   - Replaced legacy Python/PowerShell tooling with a zero-crates.io-dependency pure-Rust build engine (`build/bootstrap.rs`, `build/src/*`) and 3 Verus crates (`ecs_graph.rs`, `release_gate.rs`, `cost_gate.rs`: `63 verified, 0 errors`, 100% Gate 8).
+   - Portable lockfile resolution (`CREATEOS_TOOLS_LOCK`, gitignored `tools/tools.lock.local.json`, or `${VAR}` placeholders in `tools/tools.lock.json`), atomic SHA-256 `.vir`/`.rlib` cache, `.d` depfile read enforcement, and `7/7` self-test suite.
+2. **Slice 2 — M1b Security Hardware Probe & Ring-3 KPTI Silicon Spike (`probes/`):**
+   - Read-only bare-metal capture on MSI Stealth 16 (i7-13620H) surfaced 256 GiB (`PDPT[256]`) GOP framebuffer, BIOS-enabled non-coherent VT-d (`TES=1, ECAP.C=0, SAGAW=0x4`), and active `00:20.3` Wi-Fi MSI-X.
+   - `8/8` Ring-3 KPTI spike verified on QEMU and bare metal (`VERW` overhead measured at `+53` cycles / `~18 ns`, checksummed optical frame archived in `docs/raw/ring3-spike-laptop-optical-f22.jpg`).
+3. **Slice 3 — Verus `cap_pt` + 100% Gate 8 OS Core + Sealed Minimal Kernel:**
+   - 2-step boot GDT seal, 256-bus PCIe BME/MSI/MSI-X sweep, NVMe `CC.EN=0`, ECAM unmap, `SMEP`/`SMAP`/`UMIP`, and `cap_pt::audit_pte_for_view` checks.
+   - Archived bare-metal optical telemetry (`docs/raw/slice3-sealed-kernel-laptop-optical-s087.jpg`, `docs/raw/slice3-laptop-telemetry-decode.txt`, exact XOR checksum `0x87`).
+4. **Slice 4 — Uniform Ring-3 KPTI Kernel, 25 Hostile Blocks & 60/144 Hz Timing:**
+   - 25 hostile Ring-3 blocks executed inside a single unmodified `BOOTX64.EFI` under QEMU TCG; rate-agnostic rational `Rate::new(num, den, tsc_hz)` beats; LLM-assisted adversarial review (`CONDITIONAL PASS`, archived in `docs/raw/slice4-fable52-audit.md`) remediated core trap/timer/EOI/GDT/gate findings while documenting open speculation/page-table-sweep items.
+5. **Slice 5 — Intel VT-d Encoders, Deny-All DMA, Empty IR & DMAR Unmap:**
+   - Proved legacy deny-all root/IRTE/QI/GCMD/GSTS encoders (`verified/vtd.rs`, `108 verified, 0 errors`), `CLFLUSH` for `ECAP.C=0`, empty Interrupt Remapping (`IRE=1, CFI=0`), read-only PTE sealing (`CR0.WP=1`), post-seal DMAR & IOAPIC unmap, and Planted Fault `#5` (`cr2=0xfed90000`).
+   - **Bare-metal caveat:** On Raptor Lake, `DRHD#0` (verified single-endpoint `{00:02.0}` iGPU scope) preserves firmware-owned VT-d tables so GOP scanout stays live; kernel deny-all applies to `DRHD#1` (`INCLUDE_PCI_ALL`), and the kernel halts if `igpu_bios_te > 1` or `deny_all_mask == 0`.
+6. **Slice 6 — Deterministic x86-64/AVX2 Validator, `KEdit` Live Swap & Single-`XRSTOR64` Scrub:**
+   - Proved deterministic x86-64 + 2-byte VEX (`0xC5`) decoder (`verified/validator.rs`, `83 verified, 0 errors`), closed-CFG `ud2`-only exit (`0x0F 0x0B`), `LiveSwapSlot` (*"refusal changes nothing else"*), post-seal in-memory `validate_block` re-verification of sealed `U_RX` bytes, `XCR0=0x7`, exhaustive 832-byte clean XSAVE audit (`MXCSR=0x9FC0` FTZ+DAZ), read-only PTE scrub latch (`KPTI_CLEAN_XSAVE_PAGE + 0xFF8`, verified by Planted Fault `#6`), and `0xCF9` full cold reset (`0x0A -> 0x0E`).
+   - **Current verification summary:** `487` Verus verified (`63` build + `424` OS), `0` errors, `0` escapes, `0` floats, `100%` Gate 8 total; `0` disallowed SIMD/FP/x87 (`1` `.kpti` `xrstor64`, `1` `.text` `xsetbv`, `0` `ldmxcsr`), `0` banned priv/VMX ops, `.kpti = 980 B <= 4,096 B`, `<unknown>`/`(bad)` rejected in `.kpti`, asm lines `267/275`; `7/7` QEMU TCG boots (`MD_CLEAR=0`, no TSC-deadline, 1 DRHD) and `7/7` build self-tests pass.
+   - **Bare-metal optical status:** Slices 4–6 booted on the MSI Stealth 16 laptop without `fatal_halt` and returned cleanly to Windows, but optical barcode decoding is **not yet archived** for Slices 4–6 (archived optical frames currently cover Slices 2 and 3).
+   - **LLM-assisted adversarial reviews:** Archived with closed / partial / accepted-risk tracking in [`docs/raw/slice56-audit-reports.md`](docs/raw/slice56-audit-reports.md).

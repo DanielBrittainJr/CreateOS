@@ -727,6 +727,8 @@ pub fn parse_objdump_insn(line: &str) -> Option<(&str, &str)> {
                 | "rex.w"
                 | "notrack"
                 | "bnd"
+                | "xacquire"
+                | "xrelease"
                 | "cs"
                 | "ds"
                 | "es"
@@ -819,7 +821,9 @@ pub fn audit_efi_disasm_str(
             }
         }
 
-        if BANNED_PRIV.contains(&ml.as_str()) || (current_section == ".kpti" && ml == "(bad)") {
+        if BANNED_PRIV.contains(&ml.as_str())
+            || (current_section == ".kpti" && matches!(ml.as_str(), "(bad)" | "<unknown>"))
+        {
             banned_priv_hits.push(format!("[{}] {}", current_section, trimmed));
         } else if CENSUS_OPS.contains(&ml.as_str()) {
             *priv_census.entry(ml.clone()).or_insert(0) += 1;

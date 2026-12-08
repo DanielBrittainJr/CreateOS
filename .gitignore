@@ -11,3 +11,4 @@ __pycache__/
 *.pyc
 /build/target/
 /build/Cargo.lock
+tools/tools.lock.local.json

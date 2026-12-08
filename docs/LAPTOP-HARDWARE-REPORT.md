@@ -1,10 +1,10 @@
 # CreateOS v2 — M1 Real Hardware Report (MSI Stealth 16 Studio A13VG) — COMPLETE
 
 **Measured:** 2026-12-08  
-- **Part A (Windows SSH read-only probe):** `dj@MSI-Stealth-A13V-Laptop` (`192.168.0.61`) — raw dumps `laptop-acpi-dump.txt`, `laptop-cpuid-dump.txt`
-- **Part B (Bare-metal UEFI Ring-0 probe via USB `D:\EFI\BOOT\BOOTX64.EFI`):** M0-gated (`0` SSE/AVX/x87 ops, max `.pdata` frame `616 B <= 4096 B`, SHA-256 `67E5D57E2CA1E0D651DF65C117E426C11993EE5F9D2ABBF1207EF00787F0CF8E`), booted via one-shot UEFI `bootsequence` `{0bfa72a2-e5fd-11f1-b11d-806e6f6e6963}`, logged to `D:\m1-probe-out.txt` (`1852` bytes), auto-rebooted back to Windows — raw dump `m1-probe-out-laptop.txt`
+- **Part A (Windows read-only probe):** MSI Stealth 16 Studio A13VG — raw dumps `docs/raw/laptop-acpi-dump.txt`, `docs/raw/laptop-cpuid-dump.txt`
+- **Part B (Bare-metal UEFI Ring-0 probe via USB ESP `EFI/BOOT/BOOTX64.EFI`):** M0-gated (`0` SSE/AVX/x87 ops, max `.pdata` frame `616 B <= 4096 B`, SHA-256 `67E5D57E2CA1E0D651DF65C117E426C11993EE5F9D2ABBF1207EF00787F0CF8E`), booted via one-shot UEFI bootsequence, logged to USB ESP `m1-probe-out.txt` (`1852` bytes), auto-rebooted back to Windows — raw dump `m1-probe-out-laptop.txt`
 
-**Status:** **M1 COMPLETE (100% of bare-metal hardware unknowns resolved).**
+**Status:** M1 baseline hardware characterization complete.
 
 ---
 
@@ -12,7 +12,7 @@
 - **Model:** MSI Stealth 16 Studio A13VG (`BIOS E15F2IMS.10D`, `2023-08-07`)
 - **Secure Boot:** `False` (OFF)
 - **Windows VBS / Hyper-V:** `VBS Status = 2 (Running)`, `HypervisorPresent = True` -> confirms bare-metal UEFI runs are mandatory for TSC/margin measurements (never trust Windows TSC timing under VBS).
-- **Bare-Metal UEFI USB Boot Loop Verified:** `D:` (`CREATION`, FAT32, SanDisk 3.2Gen1, firmware entry `{0bfa72a2-e5fd-11f1-b11d-806e6f6e6963}`) supports unattended one-shot `bcdedit /set {fwbootmgr} bootsequence`, UEFI `SimpleFileSystem` log write-back, and `ResetSystem(RESET_COLD)` return to Windows in ~60–75 s.
+- **Bare-Metal UEFI USB Boot Loop Verified:** FAT32 USB ESP supports unattended one-shot UEFI boot-next sequencing, UEFI `SimpleFileSystem` log write-back, and cold reset return to Windows in ~60–75 s.
 
 ## 2. CPU, TSC & Core Topology `[Measurement]`
 - **CPU:** `GenuineIntel`, Family `0x6`, Model `0xBA` (Raptor Lake-H i7-13620H), Stepping `2`, `max_leaf = 0x20`, `hv = 0` on bare metal.
@@ -20,7 +20,7 @@
 - **Exact TSC Crystal Frequency (CPUID Leaf `0x15`):**
   - `crystal_hz = 38,400,000`, `numer = 152`, `denom = 2` (`CPU_LEAF16: base = 2900 MHz, max = 4900 MHz, bus = 100 MHz`)
   - **Exact TSC rate = `2,918,400,000 Hz` (2.9184 GHz)**
-  - **Exact 60 Hz beat = `48,640,000` ticks** (exact integer, zero remainder!)
+  - **Exact 60 Hz beat = `48,640,000` ticks** (exact integer, zero remainder)
   - *(Cross-check: UEFI `BS.Stall(1_000_000)` measured `3,003,688,976`–`3,004,276,442` TSC ticks = ~2.9% slow drift; never use `BS.Stall` for TSC calibration, always use CPUID Leaf `0x15`.)*
 - **Exact P-Core / E-Core Map (CPUID Leaf `0x1A`):**
   - **6 P-cores (12 threads, `0x40000001`):** APIC IDs `0, 1, 8, 9, 16, 17, 24, 25, 32, 33, 40, 41` — **BSP (APIC ID `0`) is a P-core.**
@@ -39,14 +39,14 @@ Captured in Ring 0 before `ExitBootServices` (read-only):
 - **`PAT = 0x0007040600070406`:** `[0:WB 1:WT 2:UC- 3:UC 4:WB 5:WT 6:UC- 7:UC]` (Intel reset default).
   - **Design impact:** **No `WC` (Write-Combining) PAT slot exists at UEFI handoff.** M2b must program `PAT1 = 0x01 (WC)` following Intel SDM Vol. 3 §12.12.4 cache/TLB flush discipline to map GOP as `WC`.
 - **`IA32_APIC_BASE = 0xFEE00900`:** `base = 0xFEE00000, BSP = 1, x2APIC = 0, EN = 1` (classic xAPIC MMIO mode at handoff).
-- **Read-Only LAPIC Timer State:** `SVR = 0x10F`, `LVT_TIMER = 0x20005` (**unmasked periodic timer on vector `0x05`!**), `INIT_CNT = 0xFFFFFFFF`, `DIV_CFG = 0x0`.
+- **Read-Only LAPIC Timer State:** `SVR = 0x10F`, `LVT_TIMER = 0x20005` (**unmasked periodic timer on vector `0x05`**), `INIT_CNT = 0xFFFFFFFF`, `DIV_CFG = 0x0`.
   - **Design impact:** Confirms UEFI leaves an active periodic LAPIC timer running -> M2a MUST mask all LVT entries + drain stale IRR (`sti; nop; cli` after masking) before arming TSC-Deadline 60 Hz beats.
 
 ## 4. Bare-Metal GOP Framebuffer & UEFI Memory Map `[Measurement]`
 - **GOP Framebuffer:**
-  - `fb = 0x40_0000_0000` (**256 GiB physical address — ABOVE 4 GiB!**)
+  - `fb = 0x40_0000_0000` (**256 GiB physical address — above 4 GiB**)
   - Default boot mode: `mode = 2/8`, `800x600`, `ppsl = 800`, `fmt = 1` (`PixelBlueGreenRedReserved8BitPerColor`), `size = 0x1D4C00` (1.83 MiB). *(8 GOP modes available; higher-res modes e.g. `1920x1200` / `2560x1600` share base `0x40_0000_0000`.)*
-  - **Design impact for M2b:** Static 4-level page table MUST map the GOP physical window at `0x40_0000_0000` (fits inside the first 512 GiB PML4 entry AND inside Intel VT-d's 39-bit HAW = 512 GiB!).
+  - **Design impact for M2b:** Static 4-level page table MUST map the GOP physical window at `0x40_0000_0000` (fits inside the first 512 GiB PML4 entry AND inside Intel VT-d's 39-bit HAW = 512 GiB).
 - **UEFI `GetMemoryMap`:**
   - `entries = 69`, `desc_size = 48`, `ver = 1`, `max_end = 0x8_8BC0_0000` (~34.18 GiB), `unknown_types = 0`.
   - **Largest contiguous `EfiConventionalMemory` (type 7):** `base = 0x1_4002_1000`, `7,650,271` pages (**~29.18 GiB contiguous RAM**).
@@ -59,20 +59,20 @@ Captured in Ring 0 before `ExitBootServices` (read-only):
 - **Baseline count after BIOS POST:** `502`.
 - **3-second `BS.Stall` window:** `smi_delta = 0, 0, 0` (**0 SMIs in 3 s**).
 - **2-second continuous `RDTSC` spin window (`5,836,800,036` cycles = `2.0000 s`):**
-  - **`smi_delta = 0`**, **`max_smi_gap_tsc = 0`** (**0 SMIs across all 5 seconds measured!**)
+  - **`smi_delta = 0`**, **`max_smi_gap_tsc = 0`** (**0 SMIs observed across the 5-second sample window**)
   - Worst single pause with UEFI `IF=1` active: `max_gap_tsc = 212,942` cycles = **`72.97 µs`** (`gt100us = 0`, `gt1ms = 0`, `gt10us = 1975` ≈ 1 kHz UEFI timer tick).
-- **Design impact:** Steady-state SMI rate is **0/sec** on bare metal — massive headroom for 16.67 ms (60 Hz) beats. Still keep `MSR_SMI_COUNT` bracketing around block execution so thermal/AC/hotkey SMIs are accurately attributed to `"machine"` rather than falsely quarantining a block.
+- **Design impact:** Zero SMIs occurred during the 5-second idle measurement window (note: 5 seconds is a short baseline sample, not a long-duration guarantee). Still keep `MSR_SMI_COUNT` bracketing around block execution so thermal/AC/hotkey SMIs are accurately attributed to `"machine"` rather than falsely quarantining a block.
 
 ## 6. Intel VT-d / IOMMU (`ACPI DMAR`, 136 bytes) — Confirmed Identical in Windows & Bare-Metal UEFI `[Measurement]`
-- **Status:** PRESENT & ENABLED in BIOS!
+- **Status:** Present and enabled by firmware.
 - **Host Address Width (`HAW`):** **`39-bit`** -> requires **3-level** 39-bit VT-d page tables (NOT 4-level 48-bit).
 - **Flags:** `0x5` (`INTR_REMAP = 1`, `X2APIC_OPT_OUT = 0`, `DMA_CTRL_PLATFORM_OPT_IN = 1`).
 - **DRHD #0 (`0xFED90000`, `INCLUDE_PCI_ALL = 0`):** Scoped **exclusively** to `PCI_Endpoint 00:02.0` (Intel UHD Graphics).
 - **DRHD #1 (`0xFED91000`, `INCLUDE_PCI_ALL = 1`):** Covers **all other PCI devices** (Samsung PM9A1 NVMe, RTX 4070, xHCI/USB, Wi-Fi, etc.), plus IOAPIC (`00:1e.7`) and HPET (`00:1e.6`).
 - **RMRR:** **`0x70000000..=0x743FFFFF` (`68.00 MiB`)** scoped **exclusively** to `00:02.0` (Intel UHD Graphics).
 - **Direct consequence for M3b:**
-  - `DRHD #1 (0xFED91000)` locks out **every non-graphics PCI device** with an empty/zero-permission translation table (100% DMA lockdown).
-  - `DRHD #0 (0xFED90000)` only needs a static identity map for `00:02.0`'s `RMRR` (`0x70000000..=0x743FFFFF`) to keep the laptop screen alive cleanly! *(Note: GOP framebuffer `0x40_0000_0000` is a PCI MMIO BAR target on `00:02.0` backed by stolen/graphics aperture; M3b will verify whether `00:02.0` scanout uses only RMRR or also requires mapping any other aperture on `DRHD #0`.)*
+  - `DRHD #1 (0xFED91000)` locks out **every non-graphics PCI device** with an empty/zero-permission translation table (deny-all DMA lockdown).
+  - `DRHD #0 (0xFED90000)` only needs a static identity map for `00:02.0`'s `RMRR` (`0x70000000..=0x743FFFFF`) to keep the laptop display scanout active. *(Note: GOP framebuffer `0x40_0000_0000` is a PCI MMIO BAR target on `00:02.0` backed by stolen/graphics aperture; M3b will verify whether `00:02.0` scanout uses only RMRR or also requires mapping any other aperture on `DRHD #0`.)*
 
 ## 7. Interrupt Controllers & PCIe (`ACPI MADT` & `MCFG`) — Confirmed Identical in Windows & Bare-Metal UEFI `[Measurement]`
 - **PCIe ECAM (`MCFG`):** `base = 0xC0000000`, `seg = 0`, `bus = 0..255`.

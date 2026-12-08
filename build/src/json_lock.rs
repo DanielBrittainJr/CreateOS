@@ -98,12 +98,12 @@ impl<'a> Parser<'a> {
             return Err(format!("expected '\"' at {}", self.i));
         }
         self.i += 1;
-        let mut out = String::new();
+        let mut raw = Vec::new();
         while self.i < self.b.len() {
             let c = self.b[self.i];
             self.i += 1;
             if c == b'"' {
-                return Ok(out);
+                return String::from_utf8(raw).map_err(|e| format!("invalid UTF-8 string: {e}"));
             }
             if c == b'\\' {
                 if self.i >= self.b.len() {
@@ -112,14 +112,14 @@ impl<'a> Parser<'a> {
                 let esc = self.b[self.i];
                 self.i += 1;
                 match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0c'),
+                    b'"' => raw.push(b'"'),
+                    b'\\' => raw.push(b'\\'),
+                    b'/' => raw.push(b'/'),
+                    b'n' => raw.push(b'\n'),
+                    b'r' => raw.push(b'\r'),
+                    b't' => raw.push(b'\t'),
+                    b'b' => raw.push(0x08),
+                    b'f' => raw.push(0x0c),
                     b'u' => {
                         if self.i + 4 > self.b.len() {
                             return Err("short \\u escape".into());
@@ -127,13 +127,15 @@ impl<'a> Parser<'a> {
                         let hex = std::str::from_utf8(&self.b[self.i..self.i + 4])
                             .map_err(|e| e.to_string())?;
                         let code = u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
-                        out.push(char::from_u32(code).ok_or("invalid unicode scalar")?);
+                        let ch = char::from_u32(code).ok_or("invalid unicode scalar")?;
+                        let mut buf = [0u8; 4];
+                        raw.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                         self.i += 4;
                     }
                     _ => return Err(format!("unknown escape \\{}", esc as char)),
                 }
             } else {
-                out.push(c as char);
+                raw.push(c);
             }
         }
         Err("unterminated string".into())
@@ -218,6 +220,8 @@ pub struct LockedFile {
 
 #[derive(Debug, Clone)]
 pub struct ToolLock {
+    pub lock_path: PathBuf,
+    pub lock_sha256: String,
     pub toolchain_name: String,
     pub toolchain_binaries: BTreeMap<String, LockedFile>,
     pub verus_core_dir: PathBuf,
@@ -227,10 +231,35 @@ pub struct ToolLock {
     pub qemu_files: BTreeMap<String, LockedFile>,
 }
 
+fn expand_env_vars(raw: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after
+            .find('}')
+            .ok_or_else(|| format!("unclosed ${{...}} placeholder in {raw}"))?;
+        let var = &after[..end];
+        let val = std::env::var(var)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "environment variable `{var}` is unset or empty (required by tools.lock.json; set `{var}`, create gitignored tools/tools.lock.local.json, or pass --lock / CREATEOS_TOOLS_LOCK)"
+                )
+            })?;
+        out.push_str(&val);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 fn parse_file_map(v: &JsonVal) -> Result<BTreeMap<String, LockedFile>, String> {
     let mut out = BTreeMap::new();
     for (name, entry) in v.as_obj()? {
-        let path = PathBuf::from(entry.get("path")?.as_str()?);
+        let path = PathBuf::from(expand_env_vars(entry.get("path")?.as_str()?)?);
         let size = entry.get("size")?.as_u64()?;
         let sha256 = entry.get("sha256")?.as_str()?.to_string();
         out.insert(name.clone(), LockedFile { path, size, sha256 });
@@ -242,19 +271,22 @@ impl ToolLock {
     pub fn load(lock_path: &Path) -> Result<Self, String> {
         let text = fs::read_to_string(lock_path)
             .map_err(|e| format!("failed to read {}: {e}", lock_path.display()))?;
+        let lock_sha256 = sha256_file(lock_path).map_err(|e| format!("failed hashing {}: {e}", lock_path.display()))?;
         let root = parse_json(&text)?;
         let tc = root.get("toolchain")?;
         let toolchain_name = tc.get("name")?.as_str()?.to_string();
         let toolchain_binaries = parse_file_map(tc.get("binaries")?)?;
         let vc = root.get("verus_core")?;
-        let verus_core_dir = PathBuf::from(vc.get("dir")?.as_str()?);
+        let verus_core_dir = PathBuf::from(expand_env_vars(vc.get("dir")?.as_str()?)?);
         let verus_core_files = parse_file_map(vc.get("files")?)?;
         let vh = root.get("verus_host")?;
-        let verus_host_dir = PathBuf::from(vh.get("dir")?.as_str()?);
+        let verus_host_dir = PathBuf::from(expand_env_vars(vh.get("dir")?.as_str()?)?);
         let verus_host_files = parse_file_map(vh.get("files")?)?;
         let qm = root.get("qemu")?;
         let qemu_files = parse_file_map(qm.get("files")?)?;
         Ok(Self {
+            lock_path: lock_path.to_path_buf(),
+            lock_sha256,
             toolchain_name,
             toolchain_binaries,
             verus_core_dir,

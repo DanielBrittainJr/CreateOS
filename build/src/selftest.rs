@@ -507,7 +507,16 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
         }
         let a_bad_kpti = audit_efi_disasm_str("Disassembly of section .kpti:\n  2000: ff\t(bad)\n", 0, false, Some(4096));
         if a_bad_kpti.banned_priv_hits.is_empty() {
-            return Err("FAIL [Gate 5b Neon M3 (bad) in .kpti missed]".into());
+            return Err("FAIL [Gate 5b (bad) in .kpti missed]".into());
+        }
+        // llvm-objdump emits `<unknown>` for undecodable bytes in .kpti
+        let a_unk_kpti = audit_efi_disasm_str("Disassembly of section .kpti:\n  2000: 06\t<unknown>\n", 0, false, Some(4096));
+        if a_unk_kpti.banned_priv_hits.is_empty() {
+            return Err("FAIL [Gate 5b M1 <unknown> in .kpti missed]".into());
+        }
+        let a_xaq = audit_efi_disasm_str("Disassembly of section .text:\n  1000: f2 0f 05\txacquire syscall\n", 0, false, None);
+        if a_xaq.banned_priv_hits.is_empty() {
+            return Err("FAIL [Gate 5b xacquire syscall missed]".into());
         }
         // Oversized .kpti > 4096 MUST fail Gate 5b!
         let a_big = audit_efi_disasm_str(kpti_ok, 0, true, Some(4097));

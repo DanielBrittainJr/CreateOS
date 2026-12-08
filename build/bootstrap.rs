@@ -137,15 +137,53 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn expand_env_vars(raw: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after
+            .find('}')
+            .ok_or_else(|| format!("unclosed ${{...}} placeholder in {raw}"))?;
+        let var = &after[..end];
+        let val = env::var(var)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "environment variable `{var}` is unset or empty (required by tools.lock.json; set `{var}`, create gitignored tools/tools.lock.local.json, or set CREATEOS_TOOLS_LOCK)"
+                )
+            })?;
+        out.push_str(&val);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn resolve_lock_path(root: &Path) -> PathBuf {
+    if let Ok(p) = env::var("CREATEOS_TOOLS_LOCK") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let local = root.join("tools").join("tools.lock.local.json");
+    if local.exists() {
+        return local;
+    }
+    root.join("tools").join("tools.lock.json")
+}
+
 fn real_main() -> Result<i32, String> {
     let root = find_repo_root()?;
-    let lock_path = root.join("tools").join("tools.lock.json");
+    let lock_path = resolve_lock_path(&root);
     let lock_txt = fs::read_to_string(&lock_path)
         .map_err(|e| format!("failed to read {}: {e}", lock_path.display()))?;
 
     let toolchain_name = extract_json_str_after(&lock_txt, "\"toolchain\"", "name")?;
-    let rustc_path = PathBuf::from(extract_json_str_after(&lock_txt, "\"rustc.exe\"", "path")?);
-    let verus_host_dir = PathBuf::from(extract_json_str_after(&lock_txt, "\"verus_host\"", "dir")?);
+    let rustc_path = PathBuf::from(expand_env_vars(&extract_json_str_after(&lock_txt, "\"rustc.exe\"", "path")?)?);
+    let verus_host_dir = PathBuf::from(expand_env_vars(&extract_json_str_after(&lock_txt, "\"verus_host\"", "dir")?)?);
     let verus_host_exe = verus_host_dir.join(exe_name("verus"));
 
     let ver_out = root.join("out").join("build-verified");

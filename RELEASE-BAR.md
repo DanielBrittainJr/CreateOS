@@ -1,40 +1,20 @@
-# CreateOS v0.1.0 — Fixed Quality & Proof Release Bar
+# CreateOS v2 — Milestone 1 Release Bar & Status
 
-**Policy:** Fixed Quality & Proof Bar, Variable Time. **Zero calendar dates.** CreateOS `v0.1.0` ships only when every requirement below is formally proved in Verus, mechanically gated with zero trust escapes, adversarially audited at hard boundaries, and measured on both QEMU and real MSI Stealth 16 (i7-13620H) silicon.
+Status legend:
+- **MET:** Implemented, automated, and verified against the current commit.
+- **PARTIAL:** Core mechanism works, with explicit gaps noted.
+- **NOT YET:** Planned design target not yet built in Milestone 1.
 
----
-
-## Pillar 1 — Making (`M-Bar`: Offline Build, Proof & Release Engine)
-
-1. **Pure Rust + Verus Build Engine (`build/`, zero Python):** Replaces `tools/build.py` and `tools/m0_gate.py` with zero coverage loss (`R12`), compiled by locked `rustc 1.99.1` and verified by locked `verus-host`.
-2. **Proved Flat ECS Build Graph & Read-Bound:** Integer-indexed `FileId`/`JobId` tables + reverse `file -> [jobs]` buckets with Verus-proved opaque `Reader<'a>` (`final(jobs).seen() == old(jobs).seen() + buckets[file]@`), acyclic single-producer DAG, transitive reuse soundness, and early-cutoff (`out_same`).
-3. **Proved `O(1)` Release `Gate` & Cost Gate:** Verus-proved `Gate` (`blocking == recount(slots@)`) over `source` and `image` checklists with `(Key, generation, slot, attempt)` `Ticket`s binding publication to exact `BOOTX64.EFI` bytes, plus overflow-safe `card x costs * margin` cost gate.
-4. **Hardened Runner Trust & Scaling Controls:**
-   - Gate 1: SHA-256 verification of every locked tool (`rustc`, `rust-lld`, `llvm-objdump`, `verus-core`, `verus-host`, `z3`, `vstd.vir`, QEMU, OVMF).
-   - Gate 2–8: Recursive trust/escape/float/asm-ratchet scan; content-hashed `.vir`/`.rlib` proof cache with exact verified counts; anti-vacuity `assert(false)` plant; hardened Gate 5 (SIMD/FP/x87/`*64`/memory-only x87); Gate 5b (privileged-opcode census & `.kpti <= 4,096 B`); Gate 6 (`.pdata`/`.xdata` stack ceiling `<= 4,096 B` + `__CxxFrameHandler3` stripped); Gate 8 (zero `requires` on `pub` exec fns in `verified/`, private fields on `type_invariant` structs).
-   - Compiler `.d` depfile enforcement (`R3`): any undeclared read or unexpected write fails the job and blocks caching.
-   - Scoped per-job keys (canonical all-output hashing, atomic temp+rename cache commits, hard per-job timeout + clean child kill, zero raw env-var dumps).
-   - Automated `N` vs `10N` count gate (`N = 10, 100, 1000`) + failing planted-fault controls for every rule.
-
----
-
-## Pillar 2 — Running (`R-Bar`: Online Verified Security-First Real-Time OS)
-
-1. **Sealed Kernel & Uniform Ring-3 KPTI Isolation:**
-   - Every admitted block runs in Ring 3 (`CPL=3`, `IF=1`, `IOPL=0`, `RFLAGS=0x202`) inside its own minimal `PML4_DOM[d]` mapping ONLY its manifest frames + 7 supervisor pages (28 KB: `.kidt`, `.kgdt` + TSS + `KptiConstants`, `.kpti <= 4,096 B`, `.kstk`, `IST1..3`). Kernel runs `IF=0`.
-   - Zero syscalls (`EFER.SCE=0`, `IA32_SYSENTER_CS=0`, all 256 IDT gates `DPL=0`, `lldt 0`, `TSS.IOMAP_BASE=104`); clean completion via **Exit-by-Fault** (`EXIT_VA = 0x0000_0080_0000_0000`, `#PF vec=14, err=0x14, rip==cr2==EXIT_VA`).
-   - All P0/P1 mitigations active: `cld; clac` first 2 instructions of every Ring-0 entry, `verw` MDS/L1TF buffer clear on Ring-3 return, RO GDT/TSS/IDT with `USER_DS=0x2B` / `USER_CS=0x33` / TSS `0x18`, kernel-view NX on user code, static `PT_POOL` + `RegionList` refining `ft: Seq<FrameType>`.
-2. **Proved 39-bit Intel VT-d & Interrupt Remapping:**
-   - Fail-closed DMA remapping (empty/minimal domain tables, zero unauthorized DMA), Interrupt Remapping Table (`IRTE`) locking xAPIC delivery, verified on both QEMU `intel-iommu` and MSI Stealth 16 silicon.
-3. **Deterministic Hardware Isolation & Overrun Containment:**
-   - AVX2 user execution with `MXCSR = 0x9FC0` (`FTZ=1, DAZ=1`, all FP exceptions masked) + single-`XRSTOR` clean-image scrub between domains (zero FPU/SIMD cross-domain leakage).
-   - **Reset-on-any-overrun:** Any non-`Finished` exit (including 1st/SMI overrun) marks the domain's RW columns `torn = true`; only its declared reset block may run next beat. `MSR_SMI_COUNT` (`0x34`) blame filter separates machine SMIs from block faults.
-   - Rate-agnostic rational beats (`Rate::new(num, den, tsc_hz)` running-remainder stepping, zero `u128` division, exact across 60 Hz / 48 kHz / arbitrary rational rates).
-4. **Proved Block Admission (`verified/validator.rs`):**
-   - Verus-proved `T1`–`T12` safety, memory bounds, work limits, CFI, and termination for arbitrary compiled user blocks.
-5. **Flat-Cost Hostile Proof Wall & Bare-Metal Demo:**
-   - 20+ hostile Ring-3 blocks (kernel read/write, privileged opcodes, syscall/sysenter, W^X, cross-domain read/write, infinite loop, FPU/SIMD leak, torn-state replay, etc.) trapped in **ONE single QEMU boot** of untouched shipped `BOOTX64.EFI`.
-   - Live hot-swap & bare-metal showcase on MSI Stealth 16 with honest telemetry and clean reboot.
-6. **Adversarial Audits & Honest Claims:**
-   - Fable 5.2 adversarial audits passed at hard boundaries (Build Engine / KPTI Trampoline / VT-d + IR / AVX2 `XRSTOR` / `validator.rs`) with all P0/P1 findings closed.
-   - `SECURITY-MODEL.md` documenting exact TCB, proved guarantees, hardware assumptions, and honest out-of-scope boundaries (~1% speculation budget, single-core xAPIC, GOP framebuffer deadline vs. display vsync).
+| # | Requirement | Status | Current Evidence & Caveats |
+|---|---|---|---|
+| 1 | **Build & Gate Engine (`build/`)** — Pure-Rust + Verus engine (`no` Python/shell scripts, `no` crates.io deps), Gate 1–8 checks, `O(1)` release gate | **MET** | `cargo xtask self-test` (7/7) and `cargo xtask build` pass (`PUBLISH=PERMITTED`). Note: links `vstd` and invokes locked external tool binaries (`rustc`, Verus, Z3, `llvm-objdump`, QEMU/OVMF); full build targets Windows x86-64 hosts, while proof crates verify directly with stock Verus on any OS. |
+| 2 | **Formal Verification of Core Policy & Validator Crates** — 0 errors, 0 escapes, 0 floats, 100% Gate 8 total `pub` API | **MET** | All 9 verified crates (`6` `#![no_std]` OS + `3` build) pass Verus (`487` verified, `0` errors) and Gate 8. Caveat: proves pure decision/encoding logic, **not** end-to-end refinement of `kernel/src/main.rs`. |
+| 3 | **Artifact Binary Gates (Gates 5, 5b, 6, 7)** — Disassembly SIMD/priv census, `.kpti <= 4,096 B`, `.pdata <= 4,096 B`, `__CxxFrameHandler3` stripped | **MET** | `0` disallowed SIMD/FP/x87 (allowlisted: exactly `1` `xrstor64` in `.kpti`, `1` `xsetbv` in `.text`), `0` banned priv/VMX ops, `.kpti = 980 B`, `<unknown>`/`(bad)` rejected in `.kpti`, `max .pdata <= 4,096 B`. Caveat: textual `llvm-objdump` lints, not binary translation validation. |
+| 4 | **Uniform Ring-3 KPTI & Zero-Syscall Isolation** — `EFER.SCE=0`, `SYSENTER_CS=0`, `SMEP`/`SMAP`/`UMIP`, 2-step GDT seal, `cld; clac`, `VERW` | **MET** | Verified across 7/7 QEMU boots and 25 hostile Ring-3 blocks in one unmodified `BOOTX64.EFI`, plus bare-metal Slice 2 spike (`VERW` `+53` cyc). |
+| 5 | **Closed-CFG `ud2`-Only Validator & Live Swap (`KEdit`)** — Deterministic x86-64/AVX2 subset, `ud2` terminator, *"refusal changes nothing else"*, post-seal re-validation | **PARTIAL** | Proved in `verified/validator.rs` and exercised in Slice 6 with post-seal `validate_block` on the sealed `U_RX` page. **Gaps:** (a) allowlist subset, not arbitrary compiled code; (b) memory bounds rely on paging, not static pointer bounds; (c) termination relies on LAPIC timer preemption, not static proof; (d) 60/144 Hz beat loop still runs the legacy pinned 34-byte `ret` block. |
+| 6 | **AVX2 Clean XSAVE Hygiene (`XCR0=0x7`, `MXCSR=0x9FC0`)** — Exhaustive 832-byte clean image + single-`xrstor64` scrub gated by read-only PTE latch | **MET** | Proved `<==>` over 832 bytes (`validator.rs`); latch sealed read-only under `CR0.WP=1` at `KPTI_CLEAN_XSAVE_PAGE + 0xFF8`; Planted Fault `#6` proves Ring-0 write faults `#PF err=0x3`. |
+| 7 | **Intel VT-d DMA Lockdown & Interrupt Remapping** — Deny-all root table, empty IRT (`IRE=1, CFI=0`), `CLFLUSH` (`ECAP.C=0`), post-seal DMAR/IOAPIC unmap | **PARTIAL** | Proved encoders (`vtd.rs`), 256-bus PCIe BME/MSI/MSI-X sweep, NVMe quiesce, empty IRT (`IRE=1, CFI=0`), and Planted Fault `#5` (`cr2=0xfed90000`). **Gap:** On bare-metal Raptor Lake, `DRHD#0` (verified single-endpoint `{00:02.0}` iGPU) remains on firmware-owned VT-d tables to keep GOP scanout live; kernel deny-all covers `DRHD#1` (`INCLUDE_PCI_ALL`). |
+| 8 | **Overrun, SMI Blame & Torn-Column Accounting** — `MSR_SMI_COUNT` filter, `DomainColState`, rate-agnostic `Rate::new(num, den, tsc_hz)` | **PARTIAL** | Pure state machines proved in `boot_guards.rs` and exercised in kernel loops; full multi-domain reset-block scheduling and dynamic quarantine recovery are not yet built. |
+| 9 | **Speculation Mitigations (`IA32_SPEC_CTRL`, `IBPB`, E-core RFDS)** | **NOT YET** | KPTI + `VERW` implemented; `IBRS`/`RRSBA_DIS_S`/`BHI_DIS_S`, cross-domain `IBPB`, and E-core RFDS handling remain open (see [`SECURITY-MODEL.md`](SECURITY-MODEL.md)). |
+| 10 | **Bare-Metal Silicon Verification (MSI Stealth 16, i7-13620H)** | **PARTIAL** | Archived raw dumps & checksummed optical telemetry for M1/M1b probes, Slice 2 KPTI spike, and Slice 3 sealed kernel (`docs/raw/`). Slices 4–6 booted on bare metal and returned cleanly to Windows, but have **no decoded optical telemetry archive yet**. |
+| 11 | **LLM-Assisted Adversarial Reviews** | **PARTIAL** | Slice 4 (`CONDITIONAL PASS`) and Slice 5–6 reviews archived in `docs/raw/`; `0 CRITICAL` remain, with open/accepted items tracked in `docs/raw/slice56-audit-reports.md` and `SECURITY-MODEL.md`. |

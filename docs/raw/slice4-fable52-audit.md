@@ -1,3 +1,9 @@
+# Slice 4 LLM-Assisted Adversarial Review Archive
+
+> **Archive note:** This is an archived LLM-assisted static review of Slice 4 code excerpts (run without executing Verus or QEMU). Verdict at the time of review was **CONDITIONAL PASS**. Core trap/timer/EOI/GDT/gate findings (`H1`, `H2`, `H3`, `H6`, `H7`, `H8`, `M1`–`M8`) were remediated in Slice 4; `H4` (speculation controls / E-core RFDS) and `H5` (`cap_pt` full `512^4` sweep / RO page tables) remain open limitations documented in [`SECURITY-MODEL.md`](../../SECURITY-MODEL.md).
+
+---
+
 # CreateOS v2 Slice 4 audit: CONDITIONAL PASS
 
 **Scope.** This is a read-only audit of the lines you pasted; I ran nothing. I did not see main.rs 700–1450 and 2750–2900, boot_guards.rs below 900 (including `compute_t8_control_regs`, `encode_idt_interrupt_gate`, `gdt_uefi_cs_alias_slot`), or `split_range_to_4k`. Items that depend on those are marked "verify".

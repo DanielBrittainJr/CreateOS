@@ -56,19 +56,51 @@ fn collect_rs_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
     Ok(())
 }
 
-fn find_repo_root() -> PathBuf {
+fn find_repo_root() -> Result<PathBuf, String> {
     if let Ok(r) = env::var("CREATEOS_ROOT") {
-        return PathBuf::from(r);
+        let p = PathBuf::from(r);
+        if p.join("tools").join("tools.lock.json").exists() {
+            return Ok(p);
+        }
+        return Err(format!(
+            "CREATEOS_ROOT ({}) does not contain tools/tools.lock.json",
+            p.display()
+        ));
     }
     if let Ok(exe) = env::current_exe() {
         // out/build-engine/createos-build.exe -> repo root is parent^3
         if let Some(p3) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
             if p3.join("tools").join("tools.lock.json").exists() {
-                return p3.to_path_buf();
+                return Ok(p3.to_path_buf());
             }
         }
     }
-    PathBuf::from("F:\\creation-os-v2")
+    if let Ok(cwd) = env::current_dir() {
+        let mut cur = cwd.as_path();
+        loop {
+            if cur.join("tools").join("tools.lock.json").exists() {
+                return Ok(cur.to_path_buf());
+            }
+            match cur.parent() {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+    }
+    Err("could not locate CreateOS v2 repository root (set CREATEOS_ROOT or run inside the repo)".into())
+}
+
+fn resolve_default_lock(root: &Path) -> PathBuf {
+    if let Ok(p) = env::var("CREATEOS_TOOLS_LOCK") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let local = root.join("tools").join("tools.lock.local.json");
+    if local.exists() {
+        return local;
+    }
+    root.join("tools").join("tools.lock.json")
 }
 
 fn compute_source_key(root: &Path, files: &[PathBuf]) -> Result<Key, String> {
@@ -512,7 +544,11 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     if !lock_errs.is_empty() {
         return Err(format!("FAIL Gate 1 tool lock:\n{}", lock_errs.join("\n")));
     }
-    println!("OK: all locked tool SHA-256 hashes verified.");
+    println!(
+        "OK: all locked tool SHA-256 hashes verified (lock={}, sha256={}...).",
+        lock.lock_path.display(),
+        &lock.lock_sha256[..16.min(lock.lock_sha256.len())]
+    );
 
     let empty_allow: BTreeSet<&str> = BTreeSet::new();
 
@@ -969,8 +1005,8 @@ fn real_main() -> Result<(), String> {
         return Err("missing command".into());
     }
 
-    let root = find_repo_root();
-    let mut lock_path = root.join("tools").join("tools.lock.json");
+    let root = find_repo_root()?;
+    let mut lock_path = resolve_default_lock(&root);
     let mut idx = 0usize;
     if args.get(idx).map(|s| s.as_str()) == Some("--lock") {
         lock_path = PathBuf::from(args.get(idx + 1).ok_or("missing --lock value")?);

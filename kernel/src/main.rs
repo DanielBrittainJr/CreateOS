@@ -67,7 +67,7 @@ use ptable::{
 };
 use slots::{admit_smoke_block, expected_smoke_checksum, smoke_block_byte, SMOKE_BLOCK_SIZE};
 use validator::{
-    audit_clean_xsave_image, block_digest, compute_xcr0_avx2, LiveSwapSlot, ValidateErr, FCW_CLEAN,
+    audit_clean_xsave_image, compute_xcr0_avx2, validate_block, LiveSwapSlot, ValidateErr, FCW_CLEAN,
     MXCSR_FTZ_DAZ, XCOMP_BV_CLEAN, XSAVE_MIN_AREA_BYTES, XSTATE_BV_CLEAN,
 };
 
@@ -732,9 +732,23 @@ unsafe fn fatal_halt(msg: &str) -> ! {
 }
 
 unsafe fn bare_metal_reboot_cf9() -> ! {
-    outb(0xCF9, 0x02);
-    outb(0xCF9, 0x06);
-    outb(0xCF9, 0x0E);
+    // Latch FULL_RST (bit 3) + SYS_RST (bit 1) before rising RST_CPU (bit 2) so PCIe
+    // endpoints (e.g., Intel AX211 after BME/MSI-X teardown) receive a full cold reset.
+    let v = inb(0xCF9) & !0x0Eu8;
+    outb(0xCF9, v | 0x0Au8);
+    let mut d = 0u32;
+    while d < 10_000 {
+        cpu_pause();
+        d = d.wrapping_add(1);
+    }
+    outb(0xCF9, v | 0x0Eu8);
+    // Fallback if 0xCF9 is locked: keyboard controller reset pulse.
+    let mut w = 0u32;
+    while w < 100_000 {
+        cpu_pause();
+        w = w.wrapping_add(1);
+    }
+    outb(0x64, 0xFE);
     halt_forever();
 }
 
@@ -1117,6 +1131,8 @@ struct AcpiInfo {
     dmar1_base: u64,
     dmar0_incl_all: bool,
     dmar1_incl_all: bool,
+    dmar0_igpu_only_scope: bool,
+    dmar1_igpu_only_scope: bool,
     dmar_total_drhds: u32,
     has_pcat_pic: bool,
     has_dmar: bool,
@@ -1133,6 +1149,8 @@ unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
         dmar1_base: 0,
         dmar0_incl_all: false,
         dmar1_incl_all: false,
+        dmar0_igpu_only_scope: false,
+        dmar1_igpu_only_scope: false,
         dmar_total_drhds: 0,
         has_pcat_pic: true,
         has_dmar: false,
@@ -1191,12 +1209,24 @@ unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
                     info.dmar_total_drhds = info.dmar_total_drhds.wrapping_add(1);
                     let dflags = r_u8(tbl, off.wrapping_add(4));
                     let reg_base = r_u64(tbl, off.wrapping_add(8));
+                    // Check whether DRHD device scope is strictly a single PCI Endpoint at 00:02.0 (Intel iGPU).
+                    let seg_num = r_u16(tbl, off.wrapping_add(6));
+                    let is_igpu_only = (dflags & 1) == 0
+                        && seg_num == 0
+                        && slen == 24
+                        && r_u8(tbl, off.wrapping_add(16)) == 1
+                        && r_u8(tbl, off.wrapping_add(17)) == 8
+                        && r_u8(tbl, off.wrapping_add(21)) == 0
+                        && r_u8(tbl, off.wrapping_add(22)) == 2
+                        && r_u8(tbl, off.wrapping_add(23)) == 0;
                     if info.dmar0_base == 0 {
                         info.dmar0_base = reg_base;
                         info.dmar0_incl_all = (dflags & 1) != 0;
+                        info.dmar0_igpu_only_scope = is_igpu_only;
                     } else if info.dmar1_base == 0 {
                         info.dmar1_base = reg_base;
                         info.dmar1_incl_all = (dflags & 1) != 0;
+                        info.dmar1_igpu_only_scope = is_igpu_only;
                     }
                 }
                 off = off.wrapping_add(slen);
@@ -2606,10 +2636,16 @@ unsafe fn stage_dom1_code_sealed(block_phys: u64, bytes: &[u8], slot: &LiveSwapS
         fatal_halt("FATAL: KEdit failed to re-seal BLOCK_CODE_PAGE S_RO\n");
     }
     let _ = cpuid(0, 0);
-    // Re-read sealed bytes from memory and prove digest matches admitted LiveSwapSlot! (M2)
+    // Re-validate the sealed U_RX bytes directly in memory so the executed bytes are the
+    // validated bytes (closes memcpy/FNV-1a gap without trusting digest collision resistance).
     let sealed_slice = &*ptr::slice_from_raw_parts(block_phys as *const u8, bytes.len());
-    if block_digest(sealed_slice) != slot.active_hash() {
-        fatal_halt("FATAL: KEdit post-seal readback digest mismatch against LiveSwapSlot\n");
+    match validate_block(sealed_slice, 512) {
+        Ok(rep)
+            if rep.byte_len == slot.active_len()
+                && rep.insn_count == slot.active_insns()
+                && rep.digest == slot.active_hash()
+                && rep.uses_avx2 == slot.active_uses_avx2() => {}
+        _ => fatal_halt("FATAL: KEdit post-seal validate_block mismatch against LiveSwapSlot\n"),
     }
 }
 
@@ -3382,6 +3418,7 @@ unsafe fn vtd_wait_gsts(base: u64, mask: u32, expect_set: bool) {
 unsafe fn seal_one_vtd_unit(
     base: u64,
     incl_all: bool,
+    is_igpu_only_scope: bool,
     iq_page: *mut Page4K,
     root_pa: u64,
     irt_pa: u64,
@@ -3414,7 +3451,8 @@ unsafe fn seal_one_vtd_unit(
     vtd_w32(base, VTD_REG_FSTS, VTD_FSTS_CLEAR_ALL);
 
     let init_gsts = vtd_r32(base, VTD_REG_GSTS);
-    let bios_igpu_protected = !is_hypervisor && !incl_all && ((init_gsts & VTD_GCMD_TE) != 0);
+    let bios_igpu_protected =
+        !is_hypervisor && !incl_all && is_igpu_only_scope && ((init_gsts & VTD_GCMD_TE) != 0);
 
     // H3: Cleanly tear down any firmware-left IRE and QIE BEFORE register-based CCMD/IOTLB!
     if (init_gsts & VTD_GCMD_IRE) != 0 {
@@ -3454,8 +3492,8 @@ unsafe fn seal_one_vtd_unit(
         let g0 = vtd_r32(base, VTD_REG_GSTS);
         vtd_w32(base, VTD_REG_GCMD, gcmd_base_from_gsts(g0) | VTD_GCMD_SRTP);
         vtd_wait_gsts(base, VTD_GCMD_SRTP, true);
-        if (vtd_r64(base, VTD_REG_RTADDR) & !0xFFFu64) != root_pa {
-            fatal_halt("FATAL: Intel VT-d RTADDR readback mismatch\n");
+        if vtd_r64(base, VTD_REG_RTADDR) != rtaddr {
+            fatal_halt("FATAL: Intel VT-d RTADDR readback mismatch (addr or TTM bits)\n");
         }
 
         // Global Context-Cache Invalidation (QIE is guaranteed 0 per H3!)
@@ -3618,6 +3656,7 @@ unsafe fn seal_intel_vtd_and_unmap_dmar(acpi: &AcpiInfo, is_hypervisor: bool) ->
         let (te, da, ir, igpu_te, clf) = seal_one_vtd_unit(
             acpi.dmar0_base,
             acpi.dmar0_incl_all,
+            acpi.dmar0_igpu_only_scope,
             ptr::addr_of_mut!(VTD_IQ0_PAGE),
             root_pa,
             irt_pa,
@@ -3635,6 +3674,7 @@ unsafe fn seal_intel_vtd_and_unmap_dmar(acpi: &AcpiInfo, is_hypervisor: bool) ->
         let (te, da, ir, igpu_te, clf) = seal_one_vtd_unit(
             acpi.dmar1_base,
             acpi.dmar1_incl_all,
+            acpi.dmar1_igpu_only_scope,
             ptr::addr_of_mut!(VTD_IQ1_PAGE),
             root_pa,
             irt_pa,
@@ -3648,8 +3688,13 @@ unsafe fn seal_intel_vtd_and_unmap_dmar(acpi: &AcpiInfo, is_hypervisor: bool) ->
         if igpu_te { igpu_bios_te = igpu_bios_te.wrapping_add(1); }
         if clf { used_clflush = true; }
     }
-    if units == 0 || acpi.dmar_total_drhds != units {
-        fatal_halt("FATAL: unsealed or missing ACPI DMAR DRHD units (H4 fail-closed)\n");
+    if units == 0
+        || acpi.dmar_total_drhds != units
+        || igpu_bios_te > 1
+        || deny_all_mask == 0
+        || deny_all_mask.count_ones().wrapping_add(igpu_bios_te) != units
+    {
+        fatal_halt("FATAL: unsealed, missing, or non-deny-all ACPI DMAR DRHD units\n");
     }
 
     // Seal VTD_ROOT_TABLE and VTD_IRT_TABLE as S_RO (ReadOnly, XD=1) in Kernel PML4!

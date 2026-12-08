@@ -5,27 +5,27 @@
   "toolchain": {
     "name": "1.99.1-x86_64-pc-windows-msvc",
     "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
-    "sysroot": "C:\\Users\\Rex\\.rustup\\toolchains\\1.99.1-x86_64-pc-windows-msvc",
+    "sysroot": "${RUST_SYSROOT}",
     "binaries": {
       "rustc.exe": {
-        "path": "C:\\Users\\Rex\\.rustup\\toolchains\\1.99.1-x86_64-pc-windows-msvc\\bin\\rustc.exe",
+        "path": "${RUST_SYSROOT}\\bin\\rustc.exe",
         "size": 110592,
         "sha256": "ba03e3ba03a73d9fef19ab3659140f94b43615ec1d587fe9befc9aed3bd5aa72"
       },
       "rust-lld.exe": {
-        "path": "C:\\Users\\Rex\\.rustup\\toolchains\\1.99.1-x86_64-pc-windows-msvc\\lib\\rustlib\\x86_64-pc-windows-msvc\\bin\\rust-lld.exe",
+        "path": "${RUST_SYSROOT}\\lib\\rustlib\\x86_64-pc-windows-msvc\\bin\\rust-lld.exe",
         "size": 122606592,
         "sha256": "53d7ea9474ddbb0f0eda351f2dace3259e77f1175537f64d321c232bc8d29b68"
       },
       "llvm-objdump.exe": {
-        "path": "C:\\Users\\Rex\\.rustup\\toolchains\\1.99.1-x86_64-pc-windows-msvc\\lib\\rustlib\\x86_64-pc-windows-msvc\\bin\\llvm-objdump.exe",
+        "path": "${RUST_SYSROOT}\\lib\\rustlib\\x86_64-pc-windows-msvc\\bin\\llvm-objdump.exe",
         "size": 37962752,
         "sha256": "2f93abc19ae65237c701f75a7347f724ca7ea34e4e933700cde8df11a6dc0ebe"
       }
     }
   },
   "verus_core": {
-    "dir": "F:/verus/verus-core",
+    "dir": "${VERUS_CORE_DIR}",
     "version": {
       "profile": "release",
       "version": "0.2026.11.02.8bf68ee",
@@ -38,54 +38,54 @@
     },
     "files": {
       "verus.exe": {
-        "path": "F:/verus/verus-core\\verus.exe",
+        "path": "${VERUS_CORE_DIR}\\verus.exe",
         "size": 3162112,
         "sha256": "bc646b6b8fc2780ce305f44dae27ff10f6c8b595343966d525c1d7e080ae2916"
       },
       "rust_verify.exe": {
-        "path": "F:/verus/verus-core\\rust_verify.exe",
+        "path": "${VERUS_CORE_DIR}\\rust_verify.exe",
         "size": 22709248,
         "sha256": "dadd6031bce647c67a724ba0e686c4d9dc1f72e24ac697f505bbefbd0d160ade"
       },
       "z3.exe": {
-        "path": "F:/verus/verus-core\\z3.exe",
+        "path": "${VERUS_CORE_DIR}\\z3.exe",
         "size": 18048512,
         "sha256": "469de2006052e73177412986ae947e82e102984d467ef5430aca8c84e1adb23e"
       },
       "libvstd.rlib": {
-        "path": "F:/verus/verus-core\\libvstd.rlib",
+        "path": "${VERUS_CORE_DIR}\\libvstd.rlib",
         "size": 9199056,
         "sha256": "dd93997b99c4c3fc34a7b27aa6dd01b6f4a916cd8f117a7b7fee83202218826b"
       },
       "vstd.vir": {
-        "path": "F:/verus/verus-core\\vstd.vir",
+        "path": "${VERUS_CORE_DIR}\\vstd.vir",
         "size": 30550372,
         "sha256": "ebb2079f1ea9e3ea5fa8dc1d5f8bc985875176a2c6b0d280309756102ef2f477"
       },
       "libverus_builtin.rlib": {
-        "path": "F:/verus/verus-core\\libverus_builtin.rlib",
+        "path": "${VERUS_CORE_DIR}\\libverus_builtin.rlib",
         "size": 1095214,
         "sha256": "8d50ee7cfe2b53f8705811e9878a94f370cb1adae6d3047826aadafac0af1819"
       },
       "verus_builtin_macros.dll": {
-        "path": "F:/verus/verus-core\\verus_builtin_macros.dll",
+        "path": "${VERUS_CORE_DIR}\\verus_builtin_macros.dll",
         "size": 7875584,
         "sha256": "1a0102ac91aab3cfe29551eb9606d040a3c3c1459e33f5da981db30c98886f61"
       },
       "verus_state_machines_macros.dll": {
-        "path": "F:/verus/verus-core\\verus_state_machines_macros.dll",
+        "path": "${VERUS_CORE_DIR}\\verus_state_machines_macros.dll",
         "size": 4536320,
         "sha256": "0f87ce758c496553334f5cc1a7d86436d2411319a7bea2a188db61ff9043963d"
       },
       "version.json": {
-        "path": "F:/verus/verus-core\\version.json",
+        "path": "${VERUS_CORE_DIR}\\version.json",
         "size": 318,
         "sha256": "a72f45685ad12bcab7a5749762c239210f29b1062be8da4a0da7701837f12deb"
       }
     }
   },
   "verus_host": {
-    "dir": "F:/verus/verus-x86-win",
+    "dir": "${VERUS_HOST_DIR}",
     "version": {
       "profile": "release",
       "version": "0.2026.11.02.8bf68ee",
@@ -98,62 +98,62 @@
     },
     "files": {
       "verus.exe": {
-        "path": "F:/verus/verus-x86-win\\verus.exe",
+        "path": "${VERUS_HOST_DIR}\\verus.exe",
         "size": 3162112,
         "sha256": "bc646b6b8fc2780ce305f44dae27ff10f6c8b595343966d525c1d7e080ae2916"
       },
       "rust_verify.exe": {
-        "path": "F:/verus/verus-x86-win\\rust_verify.exe",
+        "path": "${VERUS_HOST_DIR}\\rust_verify.exe",
         "size": 22709248,
         "sha256": "dadd6031bce647c67a724ba0e686c4d9dc1f72e24ac697f505bbefbd0d160ade"
       },
       "z3.exe": {
-        "path": "F:/verus/verus-x86-win\\z3.exe",
+        "path": "${VERUS_HOST_DIR}\\z3.exe",
         "size": 18048512,
         "sha256": "469de2006052e73177412986ae947e82e102984d467ef5430aca8c84e1adb23e"
       },
       "libvstd.rlib": {
-        "path": "F:/verus/verus-x86-win\\libvstd.rlib",
+        "path": "${VERUS_HOST_DIR}\\libvstd.rlib",
         "size": 10103018,
         "sha256": "70322e6b62d3606a6d3d77aae1ab7550336241247e9523dc51a9ab57d68fb51e"
       },
       "vstd.vir": {
-        "path": "F:/verus/verus-x86-win\\vstd.vir",
+        "path": "${VERUS_HOST_DIR}\\vstd.vir",
         "size": 34288610,
         "sha256": "56d7dc241dc98342455c4f2c4081d3db24971c79f39f6668bc8756817fa227bc"
       },
       "libverus_builtin.rlib": {
-        "path": "F:/verus/verus-x86-win\\libverus_builtin.rlib",
+        "path": "${VERUS_HOST_DIR}\\libverus_builtin.rlib",
         "size": 1095214,
         "sha256": "8d50ee7cfe2b53f8705811e9878a94f370cb1adae6d3047826aadafac0af1819"
       },
       "verus_builtin_macros.dll": {
-        "path": "F:/verus/verus-x86-win\\verus_builtin_macros.dll",
+        "path": "${VERUS_HOST_DIR}\\verus_builtin_macros.dll",
         "size": 7875584,
         "sha256": "1a0102ac91aab3cfe29551eb9606d040a3c3c1459e33f5da981db30c98886f61"
       },
       "verus_state_machines_macros.dll": {
-        "path": "F:/verus/verus-x86-win\\verus_state_machines_macros.dll",
+        "path": "${VERUS_HOST_DIR}\\verus_state_machines_macros.dll",
         "size": 4536320,
         "sha256": "0f87ce758c496553334f5cc1a7d86436d2411319a7bea2a188db61ff9043963d"
       },
       "version.json": {
-        "path": "F:/verus/verus-x86-win\\version.json",
+        "path": "${VERUS_HOST_DIR}\\version.json",
         "size": 318,
         "sha256": "a72f45685ad12bcab7a5749762c239210f29b1062be8da4a0da7701837f12deb"
       }
     }
   },
   "qemu": {
-    "dir": "F:/creation-os/tools/qemu",
+    "dir": "${QEMU_DIR}",
     "files": {
       "qemu-system-x86_64.exe": {
-        "path": "F:/creation-os/tools/qemu/qemu-system-x86_64.exe",
+        "path": "${QEMU_DIR}/qemu-system-x86_64.exe",
         "size": 25457048,
         "sha256": "47d57a6072e0bb3bd98f87926eb129eb1736dfe818c67b3b81ef7ce4edd0b3cd"
       },
       "edk2-x86_64-code.fd": {
-        "path": "F:/creation-os/tools/qemu/share/edk2-x86_64-code.fd",
+        "path": "${QEMU_DIR}/share/edk2-x86_64-code.fd",
         "size": 3653632,
         "sha256": "33090cc07675baa5190d9f1e84bf5176b33bcbfa9bacac522961150cdb6dbb2a"
       }

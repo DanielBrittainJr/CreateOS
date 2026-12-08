@@ -14,20 +14,22 @@ See [`RELEASE-BAR.md`](RELEASE-BAR.md) for the fixed `v0.1.0` quality & proof ba
 - `verified/` — Verus-proved `#![no_std]` OS crates (`0` `unsafe`, `0` escapes, `0` floats, `0` `std`), compiled directly by `verus-core` and linked into the kernel.
 - `kernel/` — Minimal L0 UEFI x86-64 hardware edge (audited under strict asm-line ratchet, hardened Gate 5 SIMD/x87 scanner, Gate 5b privileged-instruction census, and Gate 6 PE/COFF `.pdata` stack-frame gate).
 - `probes/` — Read-only bare-metal UEFI hardware probe (`m1_probe.rs`).
-- `tools/` — SHA-256 tool lock (`tools.lock.json`) and zero-Python PowerShell bootstrapper (`build.ps1`).
+- `tools/` — SHA-256 tool lock (`tools.lock.json`).
 - `docs/` — Bare-metal laptop hardware report (`docs/LAPTOP-HARDWARE-REPORT.md`) and raw telemetry (`docs/raw/`).
 
-## Build, Prove & Verify (Zero Python)
+## Build, Prove & Verify (100% Pure Rust — Zero Python, Zero Shell Scripts)
 
-```powershell
+```bash
 # Run all 7 scaling (N vs 10N), runner trust (R3 .d), O(1) Gate & M0 Gate planted-fault self-tests
-pwsh -File tools/build.ps1 self-test
+cargo xtask self-test
 
 # Prove build/verified + verified, enforce Gates 1-8 & R3 .d depfiles, link BOOTX64.EFI, and boot QEMU
-pwsh -File tools/build.ps1 build
+cargo xtask build
 
 # Fast incremental prove + build + Gates 1-8 (skip QEMU)
-pwsh -File tools/build.ps1 build --no-qemu
+cargo xtask build --no-qemu
 ```
+
+*(Standalone ustc one-liner also works without Cargo: `rustc build/bootstrap.rs -o out/xtask && ./out/xtask self-test`.)*
 
 *(The pre-redesign Ring-0 M3a laptop-bootable prototype is permanently preserved at git tag `archive/v2-ring0-prototype`.)*

@@ -678,6 +678,10 @@ fn print_usage() {
 
 fn real_main() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) == Some("--internal-sleep-10s") {
+        std::thread::sleep(Duration::from_secs(10));
+        return Ok(());
+    }
     if args.is_empty() {
         print_usage();
         return Err("missing command".into());

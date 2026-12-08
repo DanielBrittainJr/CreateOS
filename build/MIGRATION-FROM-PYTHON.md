@@ -25,4 +25,4 @@
 3. **Verus-Proved Cost Gate (`build/verified/cost_gate.rs`, 11 verified, 0 errors):** Overflow-safe `card x costs * margin` budget verdict (`WITHIN` / `OVER` / `UNKNOWN`).
 4. **Gate 5b (`build/src/gates.rs`):** Privileged-instruction census (`0` `syscall`/`sysret`/`swapgs`/`popfq`/`std`/`stac`/`sysenter`/`sysexit`/`clts`/`invd`) + `.kpti <= 4,096 B` section ceiling.
 5. **Gate 8 (`build/src/gates.rs`):** Total public edge API check (zero `requires` on `pub` exec fns, private fields on `#[verifier::type_invariant]` structs) — 100% enforced on `build/verified/*.rs` today and ready for new Security-First `verified/*.rs` modules.
-6. **Zero Python Dependency (`D56.1`):** Bootstrapped solely via locked `rustc 1.99.1` + locked `verus-host` through `tools/build.ps1`.
+6. **Zero Python & Zero Shell Scripts (`D56.1`):** 100% cross-platform pure-Rust bootstrap (`build/bootstrap.rs`) invoked via zero-dependency `cargo xtask` (or standalone `rustc build/bootstrap.rs -o out/xtask`).

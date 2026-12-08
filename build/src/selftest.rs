@@ -317,17 +317,13 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
 
     // 5c. Plant `job_timeout`: runaway child MUST be cleanly killed past hard timeout
     {
-        let ps = PathBuf::from("powershell.exe");
+        let self_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
         let res = run_command_with_timeout(
-            &ps,
-            &[
-                "-NoProfile".into(),
-                "-Command".into(),
-                "Start-Sleep -Seconds 10".into(),
-            ],
+            &self_exe,
+            &["--internal-sleep-10s".into()],
             None,
             &[],
-            Duration::from_millis(300),
+            Duration::from_millis(200),
         )?;
         if !res.timed_out || res.elapsed_ms > 5000 {
             return Err(format!(

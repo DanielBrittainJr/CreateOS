@@ -9,3 +9,5 @@
 *.EFI
 __pycache__/
 *.pyc
+/build/target/
+/build/Cargo.lock

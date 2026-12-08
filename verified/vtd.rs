@@ -246,6 +246,23 @@ pub fn gcmd_disable_qie(gsts: u32) -> (cmd: u32)
     cmd
 }
 
+/// Disable Interrupt Remapping cleanly before disabling Queued Invalidation (Intel VT-d SDM).
+pub fn gcmd_disable_ire(gsts: u32) -> (cmd: u32)
+    ensures
+        (cmd & VTD_GCMD_IRE) == 0u32,
+        (cmd & VTD_GCMD_CFI) == 0u32,
+        (cmd & VTD_GCMD_ONESHOT_MASK) == 0u32,
+{
+    let base = gcmd_base_from_gsts(gsts);
+    let cmd = base & !VTD_GCMD_IRE;
+    proof {
+        assert(((base & !VTD_GCMD_IRE) & VTD_GCMD_IRE) == 0u32) by (bit_vector);
+        assert(((base & VTD_GCMD_CFI) == 0u32) ==> (((base & !VTD_GCMD_IRE) & VTD_GCMD_CFI) == 0u32)) by (bit_vector);
+        assert(((base & VTD_GCMD_ONESHOT_MASK) == 0u32) ==> (((base & !VTD_GCMD_IRE) & VTD_GCMD_ONESHOT_MASK) == 0u32)) by (bit_vector);
+    }
+    cmd
+}
+
 /// Encodes a canonical Deny-All Root Table Entry (`P = 0`, all bits zero).
 pub fn encode_deny_all_root_entry() -> (entry: (u64, u64))
     ensures

@@ -468,19 +468,54 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
                 return Err(format!("FAIL [Gate 5 hardened missed]: {}", s.trim()));
             }
         }
-        // Verify `.kpti` xrstor64 allowlist & `verw` non-SIMD census
-        let kpti_ok = "Disassembly of section .kpti:\n  1000: fc\tcld\n  1001: 0f 01 ca\tclac\n  1004: 48 0f ae 28\txrstor64\t[rax]\n  1008: 0f 00 28\tverw\tword ptr [rax]\n";
+        // Verify `.kpti` xrstor64 + `.text` xsetbv allowlist & `verw` non-SIMD census
+        let kpti_ok = "Disassembly of section .text:\n  1000: 0f 01 d1\txsetbv\nDisassembly of section .kpti:\n  2000: fc\tcld\n  2001: 0f 01 ca\tclac\n  2004: 48 0f ae 28\txrstor64\t[rax]\n  2008: 0f 00 28\tverw\tword ptr [rax]\n";
         let a_ok = audit_efi_disasm_str(kpti_ok, 0, true, Some(4096));
-        if !a_ok.simd_hits.is_empty() || !a_ok.banned_priv_hits.is_empty() {
-            return Err(format!("FAIL [Gate 5/5b clean .kpti false positive]: {a_ok:?}"));
+        if !a_ok.simd_hits.is_empty()
+            || !a_ok.banned_priv_hits.is_empty()
+            || a_ok.kpti_xrstor64_count != 1
+            || a_ok.text_xsetbv_count != 1
+        {
+            return Err(format!("FAIL [Gate 5/5b clean .kpti/.text false positive]: {a_ok:?}"));
+        }
+        // Negative plants for M7: 2nd xrstor64, xrstor64 in .text, 32-bit xrstor in .kpti, 2nd xsetbv, xsetbv in .kpti
+        let bad_xsave_samples = [
+            "Disassembly of section .kpti:\n  2000: 48 0f ae 28\txrstor64\t[rax]\n  2004: 48 0f ae 28\txrstor64\t[rax]\n",
+            "Disassembly of section .text:\n  1000: 48 0f ae 28\txrstor64\t[rax]\n",
+            "Disassembly of section .kpti:\n  2000: 0f ae 28\txrstor\t[rax]\n",
+            "Disassembly of section .text:\n  1000: 0f 01 d1\txsetbv\n  1003: 0f 01 d1\txsetbv\n",
+            "Disassembly of section .kpti:\n  2000: 0f 01 d1\txsetbv\n",
+        ];
+        for s in bad_xsave_samples {
+            let ab = audit_efi_disasm_str(s, 0, true, Some(4096));
+            if ab.simd_hits.is_empty() {
+                return Err(format!("FAIL [Gate 5 M7 xsave/xsetbv plant missed]: {}", s.trim()));
+            }
+        }
+        // Negative plants for Neon M3: missing xrstor64/xsetbv, fxtract, addr32-prefixed syscall, (bad) in .kpti
+        let a_missing = audit_efi_disasm_str("Disassembly of section .kpti:\n  2000: fc\tcld\n", 0, true, Some(4096));
+        if a_missing.banned_priv_hits.len() < 2 {
+            return Err(format!("FAIL [Gate 5b Neon M3 missing xrstor64/xsetbv not caught]: {a_missing:?}"));
+        }
+        let a_fxtract = audit_efi_disasm_str("Disassembly of section .text:\n  1000: d9 f4\tfxtract\n", 0, false, None);
+        if a_fxtract.simd_hits.is_empty() {
+            return Err("FAIL [Gate 5 Neon M3 fxtract missed]".into());
+        }
+        let a_prefixed = audit_efi_disasm_str("Disassembly of section .text:\n  1000: 67 0f 05\taddr32 syscall\n", 0, false, None);
+        if a_prefixed.banned_priv_hits.is_empty() {
+            return Err("FAIL [Gate 5b Neon M3 addr32 syscall missed]".into());
+        }
+        let a_bad_kpti = audit_efi_disasm_str("Disassembly of section .kpti:\n  2000: ff\t(bad)\n", 0, false, Some(4096));
+        if a_bad_kpti.banned_priv_hits.is_empty() {
+            return Err("FAIL [Gate 5b Neon M3 (bad) in .kpti missed]".into());
         }
         // Oversized .kpti > 4096 MUST fail Gate 5b!
         let a_big = audit_efi_disasm_str(kpti_ok, 0, true, Some(4097));
         if a_big.banned_priv_hits.is_empty() {
             return Err("FAIL [Gate 5b plant .kpti > 4096B]: NOT CAUGHT!".into());
         }
-        // Banned privileged opcodes MUST fail Gate 5b!
-        for op in ["syscall", "swapgs", "popfq", "std", "stac", "sysenter"] {
+        // Banned privileged + VMX opcodes MUST fail Gate 5b! (H5)
+        for op in ["syscall", "swapgs", "popfq", "std", "stac", "sysenter", "vmcall", "vmxon", "vmlaunch", "invept"] {
             let sample = format!("Disassembly of section .text:\n  1000: 0f 05\t{op}\n");
             let ab = audit_efi_disasm_str(&sample, 0, false, None);
             if ab.banned_priv_hits.is_empty() {

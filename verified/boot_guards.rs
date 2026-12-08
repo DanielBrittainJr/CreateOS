@@ -1203,6 +1203,62 @@ pub fn classify_exit(
     }
 }
 
+/// Classifies a Ring-3 exit for `validator.rs`-admitted blocks whose sole allowed
+/// terminator is `ud2` (`0x0F 0x0B` -> `#UD` vec=6, err=0, CPL=3) at the exact final
+/// 2 bytes of the block (`rip == expected_ud2_rip`). Eliminates writable-stack `ret`
+/// gadget smuggling completely (Fable 5.2 C1).
+/// Total (0 `requires`).
+pub fn classify_exit_ud2(
+    vec: u8,
+    err: u64,
+    cs: u16,
+    rip: u64,
+    expected_ud2_rip: u64,
+    smi_delta: u64,
+    done_tsc: u64,
+    deadline_tsc: u64,
+) -> (cls: ExitClass)
+    ensures
+        ((cs & 3u16) != 3u16) <==> (cls == ExitClass::KernelBugHalt(vec)),
+        ((cs & 3u16) == 3u16 && vec == 6u8 && err == 0u64 && expected_ud2_rip != 0u64 && rip == expected_ud2_rip)
+            ==> (cls == ExitClass::CleanExit || cls == ExitClass::CleanExitOverrunSmi || cls == ExitClass::CleanExitOverrunBlock),
+        (cls == ExitClass::CleanExit) ==> (
+            (cs & 3u16) == 3u16
+            && vec == 6u8 && err == 0u64
+            && expected_ud2_rip != 0u64 && rip == expected_ud2_rip
+            && done_tsc <= deadline_tsc
+        ),
+        ((cs & 3u16) == 3u16 && vec == VEC_BEAT_TIMER && smi_delta > 0u64) ==> cls == ExitClass::PreemptOverrunSmi,
+        ((cs & 3u16) == 3u16 && vec == VEC_BEAT_TIMER && smi_delta == 0u64) ==> cls == ExitClass::PreemptOverrunBlock,
+        ((cs & 3u16) == 3u16 && !(vec == 6u8 && err == 0u64 && expected_ud2_rip != 0u64 && rip == expected_ud2_rip) && vec != VEC_BEAT_TIMER)
+            ==> cls == ExitClass::Ring3FaultQuarantine(vec),
+{
+    if (cs & 3u16) != 3u16 {
+        return ExitClass::KernelBugHalt(vec);
+    }
+    if vec == 6u8
+        && err == 0u64
+        && expected_ud2_rip != 0u64
+        && rip == expected_ud2_rip
+    {
+        if done_tsc <= deadline_tsc {
+            ExitClass::CleanExit
+        } else if smi_delta > 0u64 {
+            ExitClass::CleanExitOverrunSmi
+        } else {
+            ExitClass::CleanExitOverrunBlock
+        }
+    } else if vec == VEC_BEAT_TIMER {
+        if smi_delta > 0u64 {
+            ExitClass::PreemptOverrunSmi
+        } else {
+            ExitClass::PreemptOverrunBlock
+        }
+    } else {
+        ExitClass::Ring3FaultQuarantine(vec)
+    }
+}
+
 /// Torn-column protection state machine for a domain's owned output column.
 /// Total (0 `requires` on every `pub` method via `#[verifier::type_invariant]`).
 /// Proves downstream readers NEVER see torn partial writes after a fault or preemption.

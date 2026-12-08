@@ -658,7 +658,7 @@ fn has_simd_fp_register(text: &str) -> bool {
 
 fn is_simd_fp_mnemonic(mnem: &str) -> bool {
     let m = mnem.to_ascii_lowercase();
-    if m.starts_with('v') && m.len() >= 3 && m != "verw" && m != "verr" && !m.starts_with("vm") {
+    if m.starts_with('v') && m.len() >= 3 && m != "verw" && m != "verr" {
         return true;
     }
     const EXACT: &[&str] = &[
@@ -686,7 +686,7 @@ fn is_simd_fp_mnemonic(mnem: &str) -> bool {
         "fld1", "fldz", "fldpi", "fldl2t", "fldl2e", "fldlg2", "fldln2",
         "fchs", "fabs", "fsqrt", "fsin", "fcos", "fsincos", "fptan", "fpatan",
         "fxch", "ftst", "fxam", "frndint", "fscale", "fprem", "fprem1",
-        "f2xm1", "fyl2x", "fyl2xp1", "fdecstp", "fincstp", "ffree", "fnop",
+        "f2xm1", "fyl2x", "fyl2xp1", "fdecstp", "fincstp", "ffree", "ffreep", "fxtract", "fnop",
     ];
     if EXACT.contains(&m.as_str()) {
         return true;
@@ -715,7 +715,24 @@ pub fn parse_objdump_insn(line: &str) -> Option<(&str, &str)> {
         let tail = parts.next().unwrap_or("").trim();
         if matches!(
             first,
-            "lock" | "rep" | "repe" | "repz" | "repne" | "repnz" | "data16" | "rex64"
+            "lock"
+                | "rep"
+                | "repe"
+                | "repz"
+                | "repne"
+                | "repnz"
+                | "data16"
+                | "addr32"
+                | "rex64"
+                | "rex.w"
+                | "notrack"
+                | "bnd"
+                | "cs"
+                | "ds"
+                | "es"
+                | "fs"
+                | "gs"
+                | "ss"
         ) && !tail.is_empty()
         {
             rest = tail;
@@ -732,6 +749,8 @@ pub struct EfiDisasmAudit {
     pub banned_priv_hits: Vec<String>,
     pub priv_census: BTreeMap<String, usize>,
     pub kpti_vsize: Option<u32>,
+    pub kpti_xrstor64_count: usize,
+    pub text_xsetbv_count: usize,
 }
 
 pub fn audit_efi_disasm_str(
@@ -743,6 +762,8 @@ pub fn audit_efi_disasm_str(
     const BANNED_PRIV: &[&str] = &[
         "syscall", "sysret", "sysretq", "swapgs", "popfq", "popf",
         "std", "stac", "sysenter", "sysexit", "sysexitq", "clts", "invd",
+        "vmcall", "vmxon", "vmxoff", "vmlaunch", "vmresume", "vmread", "vmwrite",
+        "vmptrld", "vmptrst", "vmclear", "vmfunc", "invept", "invvpid",
     ];
     const CENSUS_OPS: &[&str] = &[
         "cld", "clac", "verw", "wbinvd", "wrmsr", "rdmsr",
@@ -753,6 +774,8 @@ pub fn audit_efi_disasm_str(
     let mut banned_priv_hits = Vec::new();
     let mut priv_census: BTreeMap<String, usize> = BTreeMap::new();
     let mut ldmxcsr_seen = 0usize;
+    let mut kpti_xrstor_seen = 0usize;
+    let mut xsetbv_seen = 0usize;
     let mut current_section = String::new();
 
     for line in disasm.lines() {
@@ -775,15 +798,28 @@ pub fn audit_efi_disasm_str(
                 && !has_simd_fp_register(line);
             let allowed_kpti_xrstor = allow_kpti_xrstor
                 && current_section == ".kpti"
-                && (ml == "xrstor" || ml == "xrstor64");
+                && kpti_xrstor_seen == 0
+                && !has_simd_fp_register(line)
+                && ml == "xrstor64";
+            let allowed_xsetbv = allow_kpti_xrstor
+                && current_section == ".text"
+                && xsetbv_seen == 0
+                && !has_simd_fp_register(line)
+                && ml == "xsetbv";
             if allowed_ldmxcsr {
                 ldmxcsr_seen += 1;
-            } else if !allowed_kpti_xrstor {
+            } else if allowed_kpti_xrstor {
+                kpti_xrstor_seen += 1;
+                *priv_census.entry(ml.clone()).or_insert(0) += 1;
+            } else if allowed_xsetbv {
+                xsetbv_seen += 1;
+                *priv_census.entry(ml.clone()).or_insert(0) += 1;
+            } else {
                 simd_hits.push(format!("[{}] {}", current_section, trimmed));
             }
         }
 
-        if BANNED_PRIV.contains(&ml.as_str()) {
+        if BANNED_PRIV.contains(&ml.as_str()) || (current_section == ".kpti" && ml == "(bad)") {
             banned_priv_hits.push(format!("[{}] {}", current_section, trimmed));
         } else if CENSUS_OPS.contains(&ml.as_str()) {
             *priv_census.entry(ml.clone()).or_insert(0) += 1;
@@ -805,12 +841,24 @@ pub fn audit_efi_disasm_str(
         }
         _ => {}
     }
+    if allow_kpti_xrstor && kpti_xrstor_seen != 1 {
+        banned_priv_hits.push(format!(
+            "expected exactly 1 xrstor64 in .kpti, found {kpti_xrstor_seen}"
+        ));
+    }
+    if allow_kpti_xrstor && xsetbv_seen != 1 {
+        banned_priv_hits.push(format!(
+            "expected exactly 1 xsetbv in .text, found {xsetbv_seen}"
+        ));
+    }
 
     EfiDisasmAudit {
         simd_hits,
         banned_priv_hits,
         priv_census,
         kpti_vsize,
+        kpti_xrstor64_count: kpti_xrstor_seen,
+        text_xsetbv_count: xsetbv_seen,
     }
 }
 

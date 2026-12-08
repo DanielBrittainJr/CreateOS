@@ -418,11 +418,12 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), 20usize),
     ];
     let os_verified_crates = [
-        ("boot_guards", root.join("verified").join("boot_guards.rs"), 120usize),
-        ("ptable", root.join("verified").join("ptable.rs"), 60usize),
+        ("boot_guards", root.join("verified").join("boot_guards.rs"), 129usize),
+        ("ptable", root.join("verified").join("ptable.rs"), 62usize),
         ("slots", root.join("verified").join("slots.rs"), 7usize),
         ("cap_pt", root.join("verified").join("cap_pt.rs"), 35usize),
-        ("vtd", root.join("verified").join("vtd.rs"), 100usize),
+        ("vtd", root.join("verified").join("vtd.rs"), 108usize),
+        ("validator", root.join("verified").join("validator.rs"), 83usize),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -659,7 +660,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     k_allow.insert("unsafe");
     k_allow.insert("asm");
     let (kv, k_asm) = scan_trust_file(&kernel_src, true, true, &k_allow)?;
-    const MAX_ASM_LINES: usize = 260;
+    const MAX_ASM_LINES: usize = 275;
     let k_trust_ok = kv.is_empty() && k_asm <= MAX_ASM_LINES;
     run_gated(&mut source_gate, k_trust_ok)?;
     if !k_trust_ok {
@@ -699,10 +700,14 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     // [4/6] M0 Post-Link Binary Gates (Hardened Gate 5, Gate 5b, Gate 6)
     // -----------------------------------------------------------------------
     println!("=== [4/6] M0 Post-Link .efi Binary Gates (Gates 5, 5b & 6) ===");
-    let disasm_audit = audit_efi_disasm(lock, &efi_out, 0, false)?;
+    let disasm_audit = audit_efi_disasm(lock, &efi_out, 0, true)?;
     let kpti_sz = disasm_audit.kpti_vsize.unwrap_or(0);
     let g5_ok = disasm_audit.simd_hits.is_empty();
-    let g5b_ok = disasm_audit.banned_priv_hits.is_empty() && kpti_sz > 0 && kpti_sz <= 4096;
+    let g5b_ok = disasm_audit.banned_priv_hits.is_empty()
+        && kpti_sz > 0
+        && kpti_sz <= 4096
+        && disasm_audit.kpti_xrstor64_count == 1
+        && disasm_audit.text_xsetbv_count == 1;
     run_gated(&mut image_gate, g5_ok)?;
     run_gated(&mut image_gate, g5b_ok)?;
     if !g5_ok {
@@ -736,7 +741,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
     println!(
-        "OK: Gate 5 (0 SIMD/FP/x87, 0 ldmxcsr); Gate 5b (0 banned priv ops, .kpti={}B <= 4096B; census: {}); Gate 6 ({} .pdata fns, max {}B <= 4096B, __CxxFrameHandler3 stripped).",
+        "OK: Gate 5 (0 disallowed SIMD/FP/x87; allowlisted: 1 .kpti xrstor64, 1 .text xsetbv, 0 ldmxcsr); Gate 5b (0 banned priv/VMX ops, .kpti={}B <= 4096B; census: {}); Gate 6 ({} .pdata fns, max {}B <= 4096B, __CxxFrameHandler3 stripped).",
         kpti_sz,
         census_str.join(", "),
         stack_rep.entry_count,
@@ -744,11 +749,11 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     );
 
     // -----------------------------------------------------------------------
-    // [5/6] Optional QEMU Sealed Kernel Suite (Normal + 4 Planted Kernel Faults)
+    // [5/6] Optional QEMU Sealed Kernel Suite (Normal + 6 Planted Kernel Faults)
     // -----------------------------------------------------------------------
     if run_qemu {
         println!("=== [5/6] QEMU Sealed Kernel Suite (Q35 + OVMF + Intel VT-d + -cpu max) ===");
-        let (txt, exited) = run_qemu_once(lock, &out_dir, "esp", "qemu-slice5-serial.log", Duration::from_secs(35))?;
+        let (txt, exited) = run_qemu_once(lock, &out_dir, "esp", "qemu-slice6-serial.log", Duration::from_secs(35))?;
         metrics.qemu_runs += 1;
         let required = [
             "EXIT_BOOT_SERVICES: OK",
@@ -758,7 +763,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             "CPU_T8_SEAL: OK",
             "PCI_SEAL: OK",
             "ECAM_UNMAPPED: OK",
-            "VTD_SEAL: OK units=",
+            "VTD_SEAL: OK units=1 tes_mask=0x1 deny_all_mask=0x1 ires_mask=0x1 igpu_bios_te=0 clflush=1",
             "DMAR_UNMAPPED: OK",
             "APIC_INIT: OK",
             "BLOCK_ADMIT: OK len=34 phase=RX expected_sum=16800",
@@ -772,16 +777,21 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             "BEAT_RATE_144: 144/1",
             "BEAT144 5: sum=16800 cpl=3",
             "OPTION_A_CHECK: PASS",
+            "AVX2_T8_ENABLE: OK xcr0=0x7 xsave_sz=832 cr4_osxsave=1",
+            "CLEAN_XSAVE_SEAL: OK mxcsr=0x9fc0 xstate_bv=0x7 s_ro=1",
+            "KEDIT_LIVE_SWAP: PASS refused=6 v1_sum=16800 v2_sum=12448 ver=2",
+            "AVX2_XRSTOR_ZERO_LEAK: PASS dom2_poison_mxcsr=0x1f80 dom1_ymm0_or=0 dom1_ymm15_or=0 dom1_mxcsr=0x9fc0",
+            "AVX2_FTZ_DAZ_COMPUTE: PASS vpaddq_sum=1100 subnormal_out=0x0 norm_out=0x40800000 mxcsr=0x9fc0 cpl=3 ver=4",
             "SPURIOUS_IRQS: 0",
-            "=== SLICE5 VTD RING3 KPTI KERNEL COMPLETE ===",
+            "=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===",
         ];
         let missing: Vec<&str> = required.iter().copied().filter(|m| !txt.contains(m)).collect();
-        let q0_ok = missing.is_empty();
+        let q0_ok = missing.is_empty() && !txt.contains("FATAL");
         run_gated(&mut image_gate, q0_ok)?;
         if !q0_ok {
             return Err(format!("FAIL QEMU normal boot: missing {missing:?}\n{txt}"));
         }
-        println!("PASS [QEMU Normal Boot] All 23 Slice-5 VT-d + Ring-3 KPTI markers verified (clean poweroff={exited}).");
+        println!("PASS [QEMU Normal Boot] All 28 Slice-6 Validator + KEdit + AVX2/FTZ+DAZ + VT-d + Ring-3 KPTI markers verified (clean poweroff={exited}).");
 
         // Planted Fault #1: CR0.WP + W^X
         let _ = build_kernel_variant(
@@ -842,18 +852,36 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             return Err(format!("FAIL QEMU Planted Fault #4 (Sealed S_RO GDT):\n{t4}"));
         }
         println!("PASS [QEMU Planted Fault #4 — Sealed S_RO GDT] Trapped #PF err=0x3 (clean={ex4}).");
-        build_kernel_variant(
+        // Planted Fault #5: Post-Seal DMAR MMIO Unmap (wired into Verus image_gate! M1)
+        let _ = build_kernel_variant(
             lock, root, &out_dir, &rlibs, "esp-dmar-fault", &["plant_dmar_fault"], &cache_dir, &mut metrics,
         )?;
         let (t5, ex5) = run_qemu_once(lock, &out_dir, "esp-dmar-fault", "qemu-dmar-fault.log", Duration::from_secs(20))?;
         metrics.qemu_runs += 1;
-        if !t5.contains("PLANT_DMAR_FAULT:")
-            || !t5.contains("FATAL EXCEPTION vec=14 err=0x0")
-            || t5.contains("UNEXPECTED_SURVIVAL")
-        {
+        let q5_ok = t5.contains("PLANT_DMAR_FAULT:")
+            && t5.contains("FATAL EXCEPTION vec=14 err=0x0")
+            && t5.contains("cr2=0xfed90000")
+            && !t5.contains("UNEXPECTED_SURVIVAL");
+        run_gated(&mut image_gate, q5_ok)?;
+        if !q5_ok {
             return Err(format!("FAIL QEMU Planted Fault #5 (Post-Seal DMAR):\n{t5}"));
         }
-        println!("PASS [QEMU Planted Fault #5 — Post-Seal DMAR Unmap] Trapped #PF err=0x0 (clean={ex5}).");
+        println!("PASS [QEMU Planted Fault #5 — Post-Seal DMAR Unmap] Trapped #PF err=0x0 cr2=0xfed90000 (clean={ex5}).");
+
+        // Planted Fault #6: Sealed S_RO KPTI_CLEAN_XSAVE_PAGE Ring-0 Write Trap
+        let _ = build_kernel_variant(
+            lock, root, &out_dir, &rlibs, "esp-xsave-fault", &["plant_xsave_ro_fault"], &cache_dir, &mut metrics,
+        )?;
+        let (t6, ex6) = run_qemu_once(lock, &out_dir, "esp-xsave-fault", "qemu-xsave-fault.log", Duration::from_secs(25))?;
+        metrics.qemu_runs += 1;
+        let q6_ok = t6.contains("PLANT_XSAVE_RO_FAULT:")
+            && t6.contains("FATAL EXCEPTION vec=14 err=0x3")
+            && !t6.contains("UNEXPECTED_SURVIVAL");
+        run_gated(&mut image_gate, q6_ok)?;
+        if !q6_ok {
+            return Err(format!("FAIL QEMU Planted Fault #6 (Sealed S_RO XSAVE):\n{t6}"));
+        }
+        println!("PASS [QEMU Planted Fault #6 — Sealed S_RO XSAVE] Trapped #PF err=0x3 (clean={ex6}).");
     } else {
         println!("=== [5/6] QEMU Suite Skipped (--no-qemu) ===");
     }

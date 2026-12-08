@@ -29,9 +29,10 @@ extern crate boot_guards;
 extern crate cap_pt;
 extern crate ptable;
 extern crate slots;
+extern crate validator;
 
 use boot_guards::{
-    check_boot_cpu_guards, classify_exit, compute_t8_control_regs, encode_gdt_code64,
+    check_boot_cpu_guards, classify_exit, classify_exit_ud2, compute_t8_control_regs, encode_gdt_code64,
     encode_gdt_data64, encode_gdt_user_code64, encode_gdt_user_data64, encode_idt_interrupt_gate,
     encode_lapic_svr, encode_lvt_masked, encode_lvt_oneshot, encode_lvt_tsc_deadline,
     encode_tss_desc, gdt_uefi_cs_alias_slot, parse_apic_base, BeatClock, BeatOutcome, BlockHealth,
@@ -44,8 +45,9 @@ use vtd::{
     audit_deny_all_root_entry, audit_empty_irte, audit_vtd_sealed_status,
     encode_ccmd_global_inv, encode_deny_all_root_entry, encode_empty_irte,
     encode_iotlb_global_inv, encode_iqa_4k, encode_irta_256_xapic, encode_qi_iec_global,
-    encode_qi_wait, encode_rtaddr_legacy, gcmd_base_from_gsts, gcmd_disable_qie,
-    gcmd_enable_ir_deny_compat, gcmd_enable_qie, gcmd_enable_te, select_agaw_levels,
+    encode_qi_wait, encode_rtaddr_legacy, gcmd_base_from_gsts, gcmd_disable_ire,
+    gcmd_disable_qie, gcmd_enable_ir_deny_compat, gcmd_enable_qie, gcmd_enable_te,
+    select_agaw_levels,
     VtdCaps, VTD_FECTL_IM, VTD_FSTS_CLEAR_ALL, VTD_GCMD_CFI, VTD_GCMD_IRE, VTD_GCMD_QIE,
     VTD_GCMD_SIRTP, VTD_GCMD_SRTP, VTD_GCMD_TE, VTD_GCMD_WBF, VTD_REG_CAP, VTD_REG_CCMD,
     VTD_REG_ECAP, VTD_REG_FECTL, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VTD_REG_IQA,
@@ -64,6 +66,10 @@ use ptable::{
     PAT_CREATEOS_V2, PTE_P, PTE_PS, PHYS_ADDR_MASK_4K,
 };
 use slots::{admit_smoke_block, expected_smoke_checksum, smoke_block_byte, SMOKE_BLOCK_SIZE};
+use validator::{
+    audit_clean_xsave_image, block_digest, compute_xcr0_avx2, LiveSwapSlot, ValidateErr, FCW_CLEAN,
+    MXCSR_FTZ_DAZ, XCOMP_BV_CLEAN, XSAVE_MIN_AREA_BYTES, XSTATE_BV_CLEAN,
+};
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
@@ -335,6 +341,8 @@ static mut DOM2_STACK_PAGE: Page4K = Page4K([0u8; 4096]);
 static mut DOM2_COL_PAGE: Page4K = Page4K([0u8; 4096]);
 static mut DOM2_RO_COL_PAGE: Page4K = Page4K([0u8; 4096]);
 static mut COL_B_PAGE: Page4K = Page4K([0u8; 4096]);
+#[no_mangle]
+static mut KPTI_CLEAN_XSAVE_PAGE: Page4K = Page4K([0u8; 4096]);
 
 static mut MMAP_BUF: [u8; 65536] = [0u8; 65536];
 
@@ -419,6 +427,15 @@ kpti_enter_user:
     push r8
 
     mov r8, rax
+    lea r10, [rip + KPTI_CLEAN_XSAVE_PAGE]
+    cmp qword ptr [r10 + 0xFF8], 0
+    jz 3f
+    mov r9, rdx
+    mov eax, 7
+    xor edx, edx
+    xrstor64 [r10]
+    mov rdx, r9
+3:
     xor eax, eax
     mov ds, ax
     mov es, ax
@@ -437,7 +454,7 @@ kpti_enter_user:
 
     mov cr3, r11
     xor r11d, r11d
-    test r8, r8
+    test r8, 1
     jz 1f
     verw word ptr [r10 + 0x188]
 1:
@@ -771,6 +788,13 @@ unsafe fn write_cr4(v: u64) {
     asm!("mov cr4, {}", in(reg) v, options(nomem, nostack));
 }
 
+#[inline(never)]
+unsafe fn write_xcr0(xcr: u32, val: u64) {
+    let lo = val as u32;
+    let hi = (val >> 32) as u32;
+    asm!("xsetbv", in("ecx") xcr, in("eax") lo, in("edx") hi, options(nomem, nostack));
+}
+
 #[inline(always)]
 unsafe fn invlpg(va: u64) {
     asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
@@ -1093,6 +1117,7 @@ struct AcpiInfo {
     dmar1_base: u64,
     dmar0_incl_all: bool,
     dmar1_incl_all: bool,
+    dmar_total_drhds: u32,
     has_pcat_pic: bool,
     has_dmar: bool,
     has_mcfg: bool,
@@ -1108,6 +1133,7 @@ unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
         dmar1_base: 0,
         dmar0_incl_all: false,
         dmar1_incl_all: false,
+        dmar_total_drhds: 0,
         has_pcat_pic: true,
         has_dmar: false,
         has_mcfg: false,
@@ -1162,6 +1188,7 @@ unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
                     break;
                 }
                 if stype == 0 && slen >= 16 {
+                    info.dmar_total_drhds = info.dmar_total_drhds.wrapping_add(1);
                     let dflags = r_u8(tbl, off.wrapping_add(4));
                     let reg_base = r_u64(tbl, off.wrapping_add(8));
                     if info.dmar0_base == 0 {
@@ -2552,6 +2579,444 @@ unsafe fn stage_dom2_code(bytes: &[u8]) {
     let _ = cpuid(0, 0);
 }
 
+// ---------------------------------------------------------------------------
+// Slice 6: Verified Deterministic Validator + KEdit Live Swap ("Refusal Changes
+// Nothing Else") + AVX2 / FTZ+DAZ (MXCSR=0x9FC0) / Single-XRSTOR Clean Scrub
+// ---------------------------------------------------------------------------
+#[inline(never)]
+unsafe fn stage_dom1_code_sealed(block_phys: u64, bytes: &[u8], slot: &LiveSwapSlot) {
+    if bytes.len() != slot.active_len() || bytes.len() > 4096 {
+        fatal_halt("FATAL: KEdit staging length disagrees with admitted LiveSwapSlot\n");
+    }
+    let pte_loading = match encode_block_code_pte(block_phys, BlockPhase::Loading) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: KEdit encode_block_code_pte(Loading) failed\n"),
+    };
+    if !set_4k_pte_and_invlpg(block_phys, pte_loading) {
+        fatal_halt("FATAL: KEdit failed to set BLOCK_CODE_PAGE Loading PTE\n");
+    }
+    let dst = block_phys as *mut u8;
+    memset(dst, 0xCC, 4096);
+    memcpy(dst, bytes.as_ptr(), bytes.len());
+    let pte_ro = match encode_leaf_4k(block_phys, PageRights::ReadOnly, MemType::Wb) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: KEdit encode_leaf_4k(S_RO) failed\n"),
+    };
+    if !set_4k_pte_and_invlpg(block_phys, pte_ro) {
+        fatal_halt("FATAL: KEdit failed to re-seal BLOCK_CODE_PAGE S_RO\n");
+    }
+    let _ = cpuid(0, 0);
+    // Re-read sealed bytes from memory and prove digest matches admitted LiveSwapSlot! (M2)
+    let sealed_slice = &*ptr::slice_from_raw_parts(block_phys as *const u8, bytes.len());
+    if block_digest(sealed_slice) != slot.active_hash() {
+        fatal_halt("FATAL: KEdit post-seal readback digest mismatch against LiveSwapSlot\n");
+    }
+}
+
+#[inline(never)]
+unsafe fn run_dom1_once(
+    dom1_cr3: u64,
+    arg_rcx: u64,
+    arg_rdx: u64,
+    entry_flags: u64,
+    preempt_ticks: u64,
+    timer_mode: TimerMode,
+    is_x2apic: bool,
+    tsc_hz: u64,
+    lapic_hz: u64,
+) -> (TrapFrame, u64) {
+    let stk = (*ptr::addr_of_mut!(DOM1_STACK_PAGE)).0.as_mut_ptr();
+    memset(stk, 0, 4096);
+    run_ring3_with_deadline(
+        dom1_cr3,
+        arg_rcx,
+        arg_rdx,
+        entry_flags,
+        preempt_ticks,
+        timer_mode,
+        is_x2apic,
+        tsc_hz,
+        lapic_hz,
+    )
+}
+
+#[inline(never)]
+unsafe fn run_slice6_phase2(
+    dom1_cr3: u64,
+    dom2_cr3: u64,
+    block_phys: u64,
+    col_a_phys: u64,
+    do_verw: u64,
+    has_smep: bool,
+    has_smap: bool,
+    has_umip: bool,
+    timer_mode: TimerMode,
+    is_x2apic: bool,
+    tsc_hz: u64,
+    lapic_hz: u64,
+) {
+    // 1. Pre-AVX2 Validator Admission + Refusal Check (C1: closed-CFG ud2 terminator; ret BANNED!)
+    //    V1 is the 33-byte SMOKE_BLOCK loop body terminated by 0x0F 0x0B (ud2) at offset 33..35.
+    let mut v1_ud2_block = [0u8; 35];
+    let mut si = 0usize;
+    while si < 33 {
+        *v1_ud2_block.as_mut_ptr().add(si) = match smoke_block_byte(si) {
+            Some(b) => b,
+            None => fatal_halt("FATAL: smoke_block_byte OOB\n"),
+        };
+        si = si.wrapping_add(1);
+    }
+    *v1_ud2_block.as_mut_ptr().add(33) = 0x0F;
+    *v1_ud2_block.as_mut_ptr().add(34) = 0x0B;
+
+    let mut slot = LiveSwapSlot::new();
+    let v1_rep = match slot.try_admit_and_swap(&v1_ud2_block, 128, false) {
+        Ok(r) => r,
+        Err(_) => fatal_halt("FATAL: LiveSwapSlot rejected valid ud2-terminated V1 block\n"),
+    };
+    stage_dom1_code_sealed(block_phys, &v1_ud2_block, &slot);
+
+    // P1-6: AVX2 block MUST be refused when avx2_enabled=false!
+    let avx2_probe_only: [u8; 5] = [0xC5, 0xF8, 0x77, 0x0F, 0x0B]; // vzeroupper; ud2
+    let snap_before_avx_refuse = slot;
+    match slot.try_admit_and_swap(&avx2_probe_only, 128, false) {
+        Err(ValidateErr::Avx2Disabled) => {
+            if slot != snap_before_avx_refuse {
+                fatal_halt("FATAL: LiveSwapSlot state mutated on Avx2Disabled refusal\n");
+            }
+        }
+        _ => fatal_halt("FATAL: LiveSwapSlot failed to refuse AVX2 block when avx2_enabled=false\n"),
+    }
+
+    // 2. Hardware AVX2 / XSAVE Enumeration + Verus-Proved T8 AVX2 Profile Transition
+    let c1 = cpuid(1, 0);
+    let c7 = cpuid(7, 0);
+    let has_xsave = (c1.2 & (1u32 << 26)) != 0;
+    let has_avx = (c1.2 & (1u32 << 28)) != 0;
+    let has_avx2 = (c7.1 & (1u32 << 5)) != 0;
+    if !has_xsave || !has_avx || !has_avx2 {
+        fatal_halt("FATAL: CPU lacks mandatory XSAVE/AVX/AVX2 for Slice 6 Phase 2\n");
+    }
+    let cd = cpuid(0xD, 0);
+    let supported_xcr0 = ((cd.3 as u64) << 32) | (cd.0 as u64);
+    let target_xcr0 = match compute_xcr0_avx2(supported_xcr0) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: compute_xcr0_avx2 rejected CPUID.0xD.0 mask\n"),
+    };
+    let (avx_cr0, avx_cr4, avx_efer) = match compute_t8_control_regs(
+        read_cr0(),
+        read_cr4(),
+        rdmsr(0xC000_0080),
+        has_smep,
+        has_smap,
+        has_umip,
+        true,
+    ) {
+        Ok(regs) => regs,
+        Err(_) => fatal_halt("FATAL: compute_t8_control_regs(allow_avx2=true) rejected\n"),
+    };
+    write_cr0(avx_cr0);
+    write_cr4(avx_cr4);
+    wrmsr(0xC000_0080, avx_efer);
+    if read_cr0() != avx_cr0 || read_cr4() != avx_cr4 || rdmsr(0xC000_0080) != avx_efer {
+        fatal_halt("FATAL: AVX2 T8 CR0/CR4/EFER readback mismatch\n");
+    }
+    write_xcr0(0, target_xcr0);
+    let c1_after = cpuid(1, 0);
+    let cd_active = cpuid(0xD, 0);
+    if (c1_after.2 & (1u32 << 27)) == 0 || (cd_active.1 as usize) != XSAVE_MIN_AREA_BYTES {
+        fatal_halt("FATAL: OSXSAVE inactive or XSAVE active area size != 832 bytes\n");
+    }
+    serial_str("AVX2_T8_ENABLE: OK xcr0=");
+    serial_hex(target_xcr0);
+    serial_str(" xsave_sz=");
+    serial_dec(cd_active.1 as u64);
+    serial_str(" cr4_osxsave=1\n");
+
+    // 3. Build, Exhaustively Audit ALL 832 Bytes (Verus M4), and Seal S_RO KPTI_CLEAN_XSAVE_PAGE
+    let xsave_pa = ptr::addr_of!(KPTI_CLEAN_XSAVE_PAGE) as u64;
+    let xsave_ptr = (*ptr::addr_of_mut!(KPTI_CLEAN_XSAVE_PAGE)).0.as_mut_ptr();
+    memset(xsave_ptr, 0, 4096);
+    ptr::write_volatile(xsave_ptr.add(0) as *mut u16, FCW_CLEAN);
+    ptr::write_volatile(xsave_ptr.add(24) as *mut u32, MXCSR_FTZ_DAZ);
+    ptr::write_volatile(xsave_ptr.add(512) as *mut u64, XSTATE_BV_CLEAN);
+    ptr::write_volatile(xsave_ptr.add(520) as *mut u64, XCOMP_BV_CLEAN);
+    let xsave_slice = &*ptr::slice_from_raw_parts(xsave_pa as *const u8, XSAVE_MIN_AREA_BYTES);
+    if !audit_clean_xsave_image(xsave_slice) {
+        fatal_halt("FATAL: Verus full 832-byte audit_clean_xsave_image failed\n");
+    }
+    let rb_mxcsr = ptr::read_volatile(xsave_ptr.add(24) as *const u32);
+    let rb_xstate = ptr::read_volatile(xsave_ptr.add(512) as *const u64);
+    // Hardware-lock the unconditional XRSTOR64 scrub latch inside the S_RO page at offset 0xFF8 (Neon M2)!
+    ptr::write_volatile(xsave_ptr.add(0xFF8) as *mut u64, 1u64);
+    let xsave_ro_pte = match encode_leaf_4k(xsave_pa, PageRights::ReadOnly, MemType::Wb) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: encode_leaf_4k(KPTI_CLEAN_XSAVE_PAGE S_RO) failed\n"),
+    };
+    if !set_4k_pte_and_invlpg(xsave_pa, xsave_ro_pte) {
+        fatal_halt("FATAL: failed to seal KPTI_CLEAN_XSAVE_PAGE S_RO\n");
+    }
+    if ptr::read_volatile(xsave_ptr.add(0xFF8) as *const u64) != 1u64 {
+        fatal_halt("FATAL: S_RO XSAVE scrub latch readback mismatch\n");
+    }
+    serial_str("CLEAN_XSAVE_SEAL: OK mxcsr=");
+    serial_hex(rb_mxcsr as u64);
+    serial_str(" xstate_bv=");
+    serial_hex(rb_xstate);
+    serial_str(" s_ro=1\n");
+
+    // Negative Planted-Fault Test #6: prove sealed S_RO KPTI_CLEAN_XSAVE_PAGE (+0xFF8 scrub latch) traps Ring-0 write!
+    #[cfg(plant_xsave_ro_fault)]
+    {
+        serial_str("PLANT_XSAVE_RO_FAULT: attempting illegal Ring-0 clear of S_RO XSAVE scrub latch (+0xFF8)...\n");
+        ptr::write_volatile(xsave_ptr.add(0xFF8) as *mut u64, 0u64);
+        serial_str("PLANT_XSAVE_RO_FAULT: UNEXPECTED_SURVIVAL\n");
+        maybe_qemu_shutdown();
+        halt_forever();
+    }
+
+    let preempt_ticks = tsc_hz / 20; // 50 ms generous Ring-3 test budget
+
+    // 4. KEdit Live Swap with Formal "Refusal Changes Nothing Else" (C1 + P1-6)
+    let hostile_ret: [u8; 1] = [0xC3]; // ret BANNED (C1)
+    let hostile_stack_ret: [u8; 6] = [0x68, 0x00, 0x00, 0x00, 0x00, 0xC3]; // push 0; ret BANNED (C1)
+    let hostile_rdtsc: [u8; 4] = [0x0F, 0x31, 0x0F, 0x0B]; // rdtsc; ud2
+    let hostile_vldmxcsr: [u8; 6] = [0xC5, 0xF8, 0xAE, 0x11, 0x0F, 0x0B]; // vldmxcsr [rcx]; ud2
+    let hostile_branch_smuggle: [u8; 11] = [0xEB, 0x01, 0x48, 0xC7, 0xC0, 0x0F, 0x05, 0x00, 0x00, 0x0F, 0x0B];
+
+    let snap_v1 = slot;
+    let r_ret = slot.try_admit_and_swap(&hostile_ret, 128, true);
+    let r_sret = slot.try_admit_and_swap(&hostile_stack_ret, 128, true);
+    let r_rdtsc = slot.try_admit_and_swap(&hostile_rdtsc, 128, true);
+    let r_vld = slot.try_admit_and_swap(&hostile_vldmxcsr, 128, true);
+    let r_smug = slot.try_admit_and_swap(&hostile_branch_smuggle, 128, true);
+    if r_ret != Err(ValidateErr::DisallowedInsn)
+        || r_sret != Err(ValidateErr::DisallowedInsn)
+        || r_rdtsc != Err(ValidateErr::DisallowedInsn)
+        || r_vld != Err(ValidateErr::DisallowedInsn)
+        || r_smug != Err(ValidateErr::InvalidBranchTarget)
+        || slot != snap_v1
+        || slot.active_version() != 1
+        || slot.active_hash() != v1_rep.digest
+    {
+        fatal_halt("FATAL: KEdit failed to refuse hostile candidates or mutated state\n");
+    }
+
+    // Verify live DOM1 still executes V1 ud2-terminated block unchanged after 6 refusals!
+    let expected_v1_sum = match expected_smoke_checksum(64) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: expected_smoke_checksum(64) failed\n"),
+    };
+    let (trap_v1, dl_v1) = run_dom1_once(
+        dom1_cr3, USER_COL_VA, 64, do_verw, preempt_ticks,
+        timer_mode, is_x2apic, tsc_hz, lapic_hz,
+    );
+    let expected_v1_ud2 = USER_CODE_VA.wrapping_add(slot.active_len() as u64).wrapping_sub(2);
+    if classify_exit_ud2(trap_v1.vec as u8, trap_v1.err, trap_v1.cs as u16, trap_v1.rip, expected_v1_ud2, 0, rdtsc(), dl_v1) != ExitClass::CleanExit
+        || trap_v1.rax != expected_v1_sum
+        || (trap_v1.cs & 3) != 3
+    {
+        fatal_halt("FATAL: KEdit post-refusal V1 ud2 execution mismatch\n");
+    }
+
+    // Now admit & live-swap valid V2 integer block (100 + 3*i for i=0..63 -> sum = 12448), ud2-terminated
+    let v2_block: [u8; 35] = [
+        0x31, 0xC0,
+        0x4D, 0x31, 0xC0,
+        0x49, 0xC7, 0xC1, 0x64, 0x00, 0x00, 0x00,
+        0x49, 0x39, 0xD0,
+        0x73, 0x10,
+        0x4E, 0x89, 0x0C, 0xC1,
+        0x4C, 0x01, 0xC8,
+        0x49, 0x83, 0xC1, 0x03,
+        0x49, 0xFF, 0xC0,
+        0xEB, 0xEB,
+        0x0F, 0x0B, // ud2 at offset 33..35
+    ];
+    let v2_rep = match slot.try_admit_and_swap(&v2_block, 128, true) {
+        Ok(r) => r,
+        Err(_) => fatal_halt("FATAL: LiveSwapSlot rejected valid ud2-terminated V2 block\n"),
+    };
+    stage_dom1_code_sealed(block_phys, &v2_block, &slot);
+    let (trap_v2, dl_v2) = run_dom1_once(
+        dom1_cr3, USER_COL_VA, 64, do_verw, preempt_ticks,
+        timer_mode, is_x2apic, tsc_hz, lapic_hz,
+    );
+    let v2_col0 = ptr::read_volatile(col_a_phys as *const u64);
+    let v2_col63 = ptr::read_volatile((col_a_phys as *const u64).add(63));
+    let expected_v2_ud2 = USER_CODE_VA.wrapping_add(slot.active_len() as u64).wrapping_sub(2);
+    if classify_exit_ud2(trap_v2.vec as u8, trap_v2.err, trap_v2.cs as u16, trap_v2.rip, expected_v2_ud2, 0, rdtsc(), dl_v2) != ExitClass::CleanExit
+        || trap_v2.rax != 12448
+        || v2_col0 != 100
+        || v2_col63 != 289
+        || (trap_v2.cs & 3) != 3
+        || slot.active_version() != 2
+        || slot.active_hash() != v2_rep.digest
+    {
+        fatal_halt("FATAL: KEdit V2 live-swap ud2 execution mismatch\n");
+    }
+    serial_str("KEDIT_LIVE_SWAP: PASS refused=6 v1_sum=16800 v2_sum=12448 ver=");
+    serial_dec(slot.active_version());
+    serial_str("\n");
+
+    // 5. Cross-Domain AVX2 XRSTOR Zero-Leak Test (L12: DOM2 poisons YMM0 + YMM15 + MXCSR -> DOM1 sees 0 + 0 + 0x9FC0)
+    let canary0: u64 = 0xCAFE_BABE_DEAD_BEEF;
+    let canary15: u64 = 0xDEAD_C0DE_FEED_FACE;
+    let d2_col = (*ptr::addr_of_mut!(DOM2_COL_PAGE)).0.as_mut_ptr();
+    memset(d2_col, 0, 4096);
+    let mut q = 0usize;
+    while q < 4 {
+        ptr::write_volatile((d2_col as *mut u64).add(q), canary0);
+        ptr::write_volatile((d2_col.add(0x20) as *mut u64).add(q), canary15);
+        q = q.wrapping_add(1);
+    }
+    ptr::write_volatile(d2_col.add(0x40) as *mut u32, 0x0000_1F80u32); // poisoned MXCSR (FTZ=0, DAZ=0)
+
+    let dom2_poison_code: [u8; 30] = [
+        0xC5, 0xFE, 0x6F, 0x01,       // vmovdqu ymm0,  [rcx]
+        0xC5, 0x7E, 0x6F, 0x79, 0x20, // vmovdqu ymm15, [rcx + 0x20]
+        0xC5, 0xF8, 0xAE, 0x51, 0x40, // vldmxcsr [rcx + 0x40]
+        0xC5, 0xF8, 0xAE, 0x59, 0x44, // vstmxcsr [rcx + 0x44]
+        0xC5, 0xFE, 0x7F, 0x41, 0x48, // vmovdqu [rcx + 0x48], ymm0
+        0xC5, 0x7E, 0x7F, 0x79, 0x68, // vmovdqu [rcx + 0x68], ymm15
+        0xC3,                         // ret (DOM2 hostile harness)
+    ];
+    stage_dom2_code(&dom2_poison_code);
+    let (trap_poison, dl_poison) = run_dom2_once(
+        dom2_cr3, do_verw, preempt_ticks, timer_mode, is_x2apic, tsc_hz, lapic_hz,
+    );
+    let d2_echo_mxcsr = ptr::read_volatile(d2_col.add(0x44) as *const u32);
+    let d2_echo_ymm0_hi = ptr::read_volatile((d2_col.add(0x48) as *const u64).add(3));
+    let d2_echo_ymm15_hi = ptr::read_volatile((d2_col.add(0x68) as *const u64).add(3));
+    if classify_exit(trap_poison.vec as u8, trap_poison.err, trap_poison.cs as u16, trap_poison.rip, trap_poison.cr2, 0, rdtsc(), dl_poison) != ExitClass::CleanExit
+        || d2_echo_mxcsr != 0x1F80
+        || d2_echo_ymm0_hi != canary0
+        || d2_echo_ymm15_hi != canary15
+    {
+        fatal_halt("FATAL: DOM2 AVX2 YMM0/YMM15/MXCSR poison setup did not latch in hardware\n");
+    }
+
+    // Admit & swap DOM1 ud2-terminated zero-leak probe block via LiveSwapSlot!
+    let zero_leak_probe: [u8; 21] = [
+        0xC5, 0xFE, 0x7F, 0x01,       // vmovdqu [rcx], ymm0
+        0xC5, 0x7E, 0x7F, 0x79, 0x20, // vmovdqu [rcx + 0x20], ymm15
+        0xC5, 0xF8, 0xAE, 0x59, 0x40, // vstmxcsr [rcx + 0x40]
+        0xC5, 0xF8, 0x77,             // vzeroupper
+        0x31, 0xC0,                   // xor eax, eax
+        0x0F, 0x0B,                   // ud2
+    ];
+    let probe_rep = match slot.try_admit_and_swap(&zero_leak_probe, 128, true) {
+        Ok(r) => r,
+        Err(_) => fatal_halt("FATAL: LiveSwapSlot rejected valid ud2 AVX2 zero-leak probe\n"),
+    };
+    if !probe_rep.uses_avx2 {
+        fatal_halt("FATAL: validator failed to flag uses_avx2 on zero-leak probe\n");
+    }
+    stage_dom1_code_sealed(block_phys, &zero_leak_probe, &slot);
+    let col_a_ptr = col_a_phys as *mut u8;
+    memset(col_a_ptr, 0x55, 128); // non-zero sentinel so we prove DOM1 overwrote both YMM0 & YMM15 with 0s!
+    let (trap_probe, dl_probe) = run_dom1_once(
+        dom1_cr3, USER_COL_VA, 0, do_verw, preempt_ticks,
+        timer_mode, is_x2apic, tsc_hz, lapic_hz,
+    );
+    let mut ymm0_or: u64 = 0;
+    let mut ymm15_or: u64 = 0;
+    let mut qi = 0usize;
+    while qi < 4 {
+        ymm0_or |= ptr::read_volatile((col_a_phys as *const u64).add(qi));
+        ymm15_or |= ptr::read_volatile((col_a_ptr.add(0x20) as *const u64).add(qi));
+        qi = qi.wrapping_add(1);
+    }
+    let dom1_mxcsr = ptr::read_volatile(col_a_ptr.add(0x40) as *const u32);
+    let expected_probe_ud2 = USER_CODE_VA.wrapping_add(slot.active_len() as u64).wrapping_sub(2);
+    if classify_exit_ud2(trap_probe.vec as u8, trap_probe.err, trap_probe.cs as u16, trap_probe.rip, expected_probe_ud2, 0, rdtsc(), dl_probe) != ExitClass::CleanExit
+        || (trap_probe.cs & 3) != 3
+        || ymm0_or != 0
+        || ymm15_or != 0
+        || dom1_mxcsr != MXCSR_FTZ_DAZ
+    {
+        fatal_halt("FATAL: AVX2 XRSTOR cross-domain YMM0/YMM15 leak or MXCSR drift detected!\n");
+    }
+    serial_str("AVX2_XRSTOR_ZERO_LEAK: PASS dom2_poison_mxcsr=0x1f80 dom1_ymm0_or=0 dom1_ymm15_or=0 dom1_mxcsr=");
+    serial_hex(dom1_mxcsr as u64);
+    serial_str("\n");
+
+    // 6. Validated 256-bit AVX2 Compute + Hardware FTZ+DAZ Subnormal Flush in Ring 3 (ud2-terminated!)
+    let avx2_compute: [u8; 74] = [
+        0xC5, 0xFE, 0x6F, 0x01,       // vmovdqu ymm0, [rcx]
+        0xC5, 0xFE, 0x6F, 0x49, 0x20, // vmovdqu ymm1, [rcx + 0x20]
+        0xC5, 0xFD, 0xD4, 0xD1,       // vpaddq  ymm2, ymm0, ymm1
+        0xC5, 0xFE, 0x7F, 0x51, 0x40, // vmovdqu [rcx + 0x40], ymm2
+        0xC5, 0xFA, 0x10, 0x41, 0x60, // vmovss  xmm0, [rcx + 0x60]  (subnormal 0x0000_0001)
+        0xC5, 0xFA, 0x58, 0x41, 0x64, // vaddss  xmm0, xmm0, [rcx + 0x64] (+ subnormal -> 0 under DAZ+FTZ!)
+        0xC5, 0xFA, 0x11, 0x41, 0x68, // vmovss  [rcx + 0x68], xmm0
+        0xC5, 0xFA, 0x10, 0x49, 0x6C, // vmovss  xmm1, [rcx + 0x6C]  (1.5f32 = 0x3FC0_0000)
+        0xC5, 0xF2, 0x58, 0x49, 0x70, // vaddss  xmm1, xmm1, [rcx + 0x70] (+ 2.5f32 = 4.0f32 = 0x4080_0000)
+        0xC5, 0xFA, 0x11, 0x49, 0x74, // vmovss  [rcx + 0x74], xmm1
+        0xC5, 0xF8, 0xAE, 0x59, 0x78, // vstmxcsr [rcx + 0x78]
+        0xC5, 0xF8, 0x77,             // vzeroupper
+        0x48, 0x8B, 0x41, 0x40,       // mov rax, [rcx + 0x40]
+        0x48, 0x03, 0x41, 0x48,       // add rax, [rcx + 0x48]
+        0x48, 0x03, 0x41, 0x50,       // add rax, [rcx + 0x50]
+        0x48, 0x03, 0x41, 0x58,       // add rax, [rcx + 0x58]
+        0x0F, 0x0B,                   // ud2
+    ];
+    let comp_rep = match slot.try_admit_and_swap(&avx2_compute, 128, true) {
+        Ok(r) => r,
+        Err(_) => fatal_halt("FATAL: LiveSwapSlot rejected valid ud2 AVX2 FTZ+DAZ compute block\n"),
+    };
+    if !comp_rep.uses_avx2 || comp_rep.insn_count != 17 {
+        fatal_halt("FATAL: AVX2 compute block report mismatch\n");
+    }
+    stage_dom1_code_sealed(block_phys, &avx2_compute, &slot);
+    memset(col_a_ptr, 0, 256);
+    let col_u64 = col_a_phys as *mut u64;
+    ptr::write_volatile(col_u64.add(0), 10);
+    ptr::write_volatile(col_u64.add(1), 20);
+    ptr::write_volatile(col_u64.add(2), 30);
+    ptr::write_volatile(col_u64.add(3), 40);
+    ptr::write_volatile(col_u64.add(4), 100);
+    ptr::write_volatile(col_u64.add(5), 200);
+    ptr::write_volatile(col_u64.add(6), 300);
+    ptr::write_volatile(col_u64.add(7), 400);
+    ptr::write_volatile(col_a_ptr.add(0x60) as *mut u32, 0x0000_0001u32);
+    ptr::write_volatile(col_a_ptr.add(0x64) as *mut u32, 0x0000_0001u32);
+    ptr::write_volatile(col_a_ptr.add(0x68) as *mut u32, 0xDEAD_BEEFu32);
+    ptr::write_volatile(col_a_ptr.add(0x6C) as *mut u32, 0x3FC0_0000u32);
+    ptr::write_volatile(col_a_ptr.add(0x70) as *mut u32, 0x4020_0000u32);
+    ptr::write_volatile(col_a_ptr.add(0x74) as *mut u32, 0x0000_0000u32);
+
+    let (trap_comp, dl_comp) = run_dom1_once(
+        dom1_cr3, USER_COL_VA, 0, do_verw, preempt_ticks,
+        timer_mode, is_x2apic, tsc_hz, lapic_hz,
+    );
+    let o0 = ptr::read_volatile(col_u64.add(8));
+    let o1 = ptr::read_volatile(col_u64.add(9));
+    let o2 = ptr::read_volatile(col_u64.add(10));
+    let o3 = ptr::read_volatile(col_u64.add(11));
+    let sub_out = ptr::read_volatile(col_a_ptr.add(0x68) as *const u32);
+    let norm_out = ptr::read_volatile(col_a_ptr.add(0x74) as *const u32);
+    let mxcsr_out = ptr::read_volatile(col_a_ptr.add(0x78) as *const u32);
+    let expected_comp_ud2 = USER_CODE_VA.wrapping_add(slot.active_len() as u64).wrapping_sub(2);
+    if classify_exit_ud2(trap_comp.vec as u8, trap_comp.err, trap_comp.cs as u16, trap_comp.rip, expected_comp_ud2, 0, rdtsc(), dl_comp) != ExitClass::CleanExit
+        || (trap_comp.cs & 3) != 3
+        || trap_comp.rax != 1100
+        || o0 != 110 || o1 != 220 || o2 != 330 || o3 != 440
+        || sub_out != 0x0000_0000
+        || norm_out != 0x4080_0000
+        || mxcsr_out != MXCSR_FTZ_DAZ
+    {
+        fatal_halt("FATAL: AVX2 256-bit compute or FTZ+DAZ subnormal flush mismatch!\n");
+    }
+    serial_str("AVX2_FTZ_DAZ_COMPUTE: PASS vpaddq_sum=1100 subnormal_out=0x0 norm_out=");
+    serial_hex(norm_out as u64);
+    serial_str(" mxcsr=");
+    serial_hex(mxcsr_out as u64);
+    serial_str(" cpl=3 ver=");
+    serial_dec(slot.active_version());
+    serial_str("\n");
+}
+
 #[inline(never)]
 unsafe fn run_ring3_with_deadline(
     user_cr3: u64,
@@ -2922,25 +3387,59 @@ unsafe fn seal_one_vtd_unit(
     irt_pa: u64,
     status_pa: u64,
     is_hypervisor: bool,
-) -> (bool, bool, bool) {
+) -> (bool, bool, bool, bool, bool) {
     let cap = vtd_r64(base, VTD_REG_CAP);
     let ecap = vtd_r64(base, VTD_REG_ECAP);
     let caps = VtdCaps::from_raw(cap, ecap);
     if select_agaw_levels(caps.sagaw).is_none() {
         fatal_halt("FATAL: Intel VT-d unit has unsupported SAGAW\n");
     }
+    // Fail-closed: require QI + Interrupt Remapping on every DRHD unit! (M8)
+    if !caps.supports_empty_ir() {
+        fatal_halt("FATAL: Intel VT-d unit lacks mandatory QI/IR support for fail-closed seal\n");
+    }
 
-    // Mask VT-d fault MSI and clear sticky fault bits
+    // Mask VT-d fault MSI, clear all fault recording registers, and clear sticky fault bits (H3)
     vtd_w32(base, VTD_REG_FECTL, VTD_FECTL_IM);
+    let nfr = ((cap >> 40) & 0xFF) + 1;
+    if caps.fro_off.wrapping_add(nfr.wrapping_mul(16)) > 4096 {
+        fatal_halt("FATAL: Intel VT-d FRO/NFR registers exceed 4 KiB UC MMIO page\n");
+    }
+    let mut fi = 0u64;
+    while fi < nfr {
+        let rec_off = caps.fro_off.wrapping_add(fi.wrapping_mul(16));
+        vtd_w64(base, rec_off.wrapping_add(8), 1u64 << 63);
+        fi = fi.wrapping_add(1);
+    }
     vtd_w32(base, VTD_REG_FSTS, VTD_FSTS_CLEAR_ALL);
 
     let init_gsts = vtd_r32(base, VTD_REG_GSTS);
     let bios_igpu_protected = !is_hypervisor && !incl_all && ((init_gsts & VTD_GCMD_TE) != 0);
 
+    // H3: Cleanly tear down any firmware-left IRE and QIE BEFORE register-based CCMD/IOTLB!
+    if (init_gsts & VTD_GCMD_IRE) != 0 {
+        vtd_w32(base, VTD_REG_GCMD, gcmd_disable_ire(init_gsts));
+        vtd_wait_gsts(base, VTD_GCMD_IRE, false);
+    }
+    let g_pre = vtd_r32(base, VTD_REG_GSTS);
+    if (g_pre & VTD_GCMD_QIE) != 0 {
+        let mut dq = 0u32;
+        while vtd_r64(base, VTD_REG_IQH) != vtd_r64(base, VTD_REG_IQT) {
+            cpu_pause();
+            dq = dq.wrapping_add(1);
+            if dq > 5_000_000 {
+                fatal_halt("FATAL: Intel VT-d firmware QI drain timeout before QIE disable\n");
+            }
+        }
+        let g_q = vtd_r32(base, VTD_REG_GSTS);
+        vtd_w32(base, VTD_REG_GCMD, gcmd_disable_qie(g_q));
+        vtd_wait_gsts(base, VTD_GCMD_QIE, false);
+    }
+
     // 1) DMA Translation Seal: install Verus-proved Deny-All Legacy Root Table (`P=0` all 256 buses)
     //    On bare-metal dedicated iGPU DRHD (`incl_all=0`) with BIOS `TES=1` already active, preserve
-    //    BIOS iGPU scanout table so the 144 Hz GOP framebuffer remains live while sealing `DRHD#1`
-    //    (`incl_all=1`, ALL non-iGPU PCIe/NVMe/Wi-Fi/USB/NIC/dGPU) to 100% deny-all!
+    //    BIOS iGPU scanout table so the 144 Hz GOP framebuffer remains live and report honestly via
+    //    `deny_all_mask` vs `igpu_bios_te`!
     if !bios_igpu_protected {
         if caps.has_rwbf {
             let g = vtd_r32(base, VTD_REG_GSTS);
@@ -2955,8 +3454,11 @@ unsafe fn seal_one_vtd_unit(
         let g0 = vtd_r32(base, VTD_REG_GSTS);
         vtd_w32(base, VTD_REG_GCMD, gcmd_base_from_gsts(g0) | VTD_GCMD_SRTP);
         vtd_wait_gsts(base, VTD_GCMD_SRTP, true);
+        if (vtd_r64(base, VTD_REG_RTADDR) & !0xFFFu64) != root_pa {
+            fatal_halt("FATAL: Intel VT-d RTADDR readback mismatch\n");
+        }
 
-        // Global Context-Cache Invalidation
+        // Global Context-Cache Invalidation (QIE is guaranteed 0 per H3!)
         vtd_w64(base, VTD_REG_CCMD, encode_ccmd_global_inv());
         let mut s_cc = 0u32;
         while (vtd_r64(base, VTD_REG_CCMD) & (1u64 << 63)) != 0 {
@@ -2967,8 +3469,11 @@ unsafe fn seal_one_vtd_unit(
             }
         }
 
-        // Global IOTLB Invalidation
+        // Global IOTLB Invalidation (fail-closed 4 KiB UC MMIO bounds check, Neon L1)
         let iotlb_reg = caps.iro_off.wrapping_add(8);
+        if iotlb_reg.wrapping_add(8) > 4096 {
+            fatal_halt("FATAL: Intel VT-d IRO IOTLB register exceeds 4 KiB UC MMIO page\n");
+        }
         vtd_w64(base, iotlb_reg, encode_iotlb_global_inv());
         let mut s_io = 0u32;
         while (vtd_r64(base, iotlb_reg) & (1u64 << 63)) != 0 {
@@ -2987,94 +3492,92 @@ unsafe fn seal_one_vtd_unit(
     }
 
     // 2) Queued Invalidation + Empty Interrupt Remapping Seal (`IRE=1, CFI=0`, all 256 IRTEs `P=0`!)
-    if caps.supports_empty_ir() {
-        let gq = vtd_r32(base, VTD_REG_GSTS);
-        if (gq & VTD_GCMD_QIE) != 0 {
-            vtd_w32(base, VTD_REG_GCMD, gcmd_disable_qie(gq));
-            vtd_wait_gsts(base, VTD_GCMD_QIE, false);
-        }
-        let iq_pa = iq_page as u64;
-        memset((*iq_page).0.as_mut_ptr(), 0, 4096);
-        if caps.requires_clflush() {
-            clflush_range(iq_pa, 4096);
-        }
-        let iqa = match encode_iqa_4k(iq_pa) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: vtd::encode_iqa_4k rejected IQ PA\n"),
-        };
-        vtd_w64(base, VTD_REG_IQT, 0);
-        vtd_w64(base, VTD_REG_IQA, iqa);
-        let g2 = vtd_r32(base, VTD_REG_GSTS);
-        vtd_w32(base, VTD_REG_GCMD, gcmd_enable_qie(g2));
-        vtd_wait_gsts(base, VTD_GCMD_QIE, true);
+    let iq_pa = iq_page as u64;
+    memset((*iq_page).0.as_mut_ptr(), 0, 4096);
+    if caps.requires_clflush() {
+        clflush_range(iq_pa, 4096);
+    }
+    let iqa = match encode_iqa_4k(iq_pa) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: vtd::encode_iqa_4k rejected IQ PA\n"),
+    };
+    vtd_w64(base, VTD_REG_IQT, 0);
+    vtd_w64(base, VTD_REG_IQA, iqa);
+    let g2 = vtd_r32(base, VTD_REG_GSTS);
+    vtd_w32(base, VTD_REG_GCMD, gcmd_enable_qie(g2));
+    vtd_wait_gsts(base, VTD_GCMD_QIE, true);
 
-        let irta = match encode_irta_256_xapic(irt_pa) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: vtd::encode_irta_256_xapic rejected IRT PA\n"),
-        };
-        vtd_w64(base, VTD_REG_IRTA, irta);
-        let g3 = vtd_r32(base, VTD_REG_GSTS);
-        vtd_w32(base, VTD_REG_GCMD, gcmd_base_from_gsts(g3) | VTD_GCMD_SIRTP);
-        vtd_wait_gsts(base, VTD_GCMD_SIRTP, true);
+    let irta = match encode_irta_256_xapic(irt_pa) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: vtd::encode_irta_256_xapic rejected IRT PA\n"),
+    };
+    vtd_w64(base, VTD_REG_IRTA, irta);
+    let g3 = vtd_r32(base, VTD_REG_GSTS);
+    vtd_w32(base, VTD_REG_GCMD, gcmd_base_from_gsts(g3) | VTD_GCMD_SIRTP);
+    vtd_wait_gsts(base, VTD_GCMD_SIRTP, true);
+    if (vtd_r64(base, VTD_REG_IRTA) & !0xFFFu64) != irt_pa {
+        fatal_halt("FATAL: Intel VT-d IRTA readback mismatch\n");
+    }
 
-        // Submit Global IEC Invalidate (slot 0) + Wait Descriptor (slot 1)
-        let status_ptr = status_pa as *mut u32;
-        ptr::write_volatile(status_ptr, 0);
-        if caps.requires_clflush() {
-            clflush_range(status_pa, 64);
+    // Submit Global IEC Invalidate (slot 0) + Wait Descriptor (slot 1)
+    let status_ptr = status_pa as *mut u32;
+    ptr::write_volatile(status_ptr, 0);
+    if caps.requires_clflush() {
+        clflush_range(status_pa, 64);
+    }
+    let (iec_lo, iec_hi) = encode_qi_iec_global();
+    let (iwt_lo, iwt_hi) = match encode_qi_wait(status_pa, 0x1234_5678) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: vtd::encode_qi_wait rejected status PA\n"),
+    };
+    let iq_u64 = (*iq_page).0.as_mut_ptr() as *mut u64;
+    ptr::write_volatile(iq_u64.add(0), iec_lo);
+    ptr::write_volatile(iq_u64.add(1), iec_hi);
+    ptr::write_volatile(iq_u64.add(2), iwt_lo);
+    ptr::write_volatile(iq_u64.add(3), iwt_hi);
+    if caps.requires_clflush() {
+        clflush_range(iq_pa, 64);
+    } else {
+        mfence();
+    }
+    vtd_w64(base, VTD_REG_IQT, 32);
+
+    let mut sw = 0u32;
+    while sw < 5_000_000 {
+        if (vtd_r32(base, VTD_REG_FSTS) & 0x70) != 0 {
+            fatal_halt("FATAL: Intel VT-d QI error bit set in FSTS (IQE/ICE/ITE)\n");
         }
-        let (iec_lo, iec_hi) = encode_qi_iec_global();
-        let (iwt_lo, iwt_hi) = match encode_qi_wait(status_pa, 0x1234_5678) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: vtd::encode_qi_wait rejected status PA\n"),
-        };
-        let iq_u64 = (*iq_page).0.as_mut_ptr() as *mut u64;
-        ptr::write_volatile(iq_u64.add(0), iec_lo);
-        ptr::write_volatile(iq_u64.add(1), iec_hi);
-        ptr::write_volatile(iq_u64.add(2), iwt_lo);
-        ptr::write_volatile(iq_u64.add(3), iwt_hi);
         if caps.requires_clflush() {
-            clflush_range(iq_pa, 64);
-        } else {
+            clflush_line(status_pa);
             mfence();
         }
-        vtd_w64(base, VTD_REG_IQT, 32);
-
-        let mut sw = 0u32;
-        while sw < 5_000_000 {
-            if caps.requires_clflush() {
-                clflush_line(status_pa);
-                mfence();
-            }
-            if vtd_r64(base, VTD_REG_IQH) == 32 && ptr::read_volatile(status_ptr) == 0x1234_5678 {
-                break;
-            }
-            cpu_pause();
-            sw = sw.wrapping_add(1);
+        if vtd_r64(base, VTD_REG_IQH) == 32 && ptr::read_volatile(status_ptr) == 0x1234_5678 {
+            break;
         }
-        if ptr::read_volatile(status_ptr) != 0x1234_5678 {
-            fatal_halt("FATAL: Intel VT-d Queued Invalidation IEC/IWT fence timeout\n");
-        }
-
-        // Enable Interrupt Remapping with CFI=0 (blocks ALL compatibility-format unremapped MSIs!)
-        let g4 = vtd_r32(base, VTD_REG_GSTS);
-        vtd_w32(base, VTD_REG_GCMD, gcmd_enable_ir_deny_compat(g4));
-        vtd_wait_gsts(base, VTD_GCMD_IRE, true);
+        cpu_pause();
+        sw = sw.wrapping_add(1);
     }
+    if vtd_r64(base, VTD_REG_IQH) != 32 || ptr::read_volatile(status_ptr) != 0x1234_5678 {
+        fatal_halt("FATAL: Intel VT-d Queued Invalidation IEC/IWT fence timeout\n");
+    }
+
+    // Enable Interrupt Remapping with CFI=0 (blocks ALL compatibility-format unremapped MSIs!)
+    let g4 = vtd_r32(base, VTD_REG_GSTS);
+    vtd_w32(base, VTD_REG_GCMD, gcmd_enable_ir_deny_compat(g4));
+    vtd_wait_gsts(base, VTD_GCMD_IRE, true);
 
     let final_gsts = vtd_r32(base, VTD_REG_GSTS);
-    if !audit_vtd_sealed_status(final_gsts, caps.supports_empty_ir()) {
+    if !audit_vtd_sealed_status(final_gsts, true) {
         fatal_halt("FATAL: vtd::audit_vtd_sealed_status rejected post-seal GSTS\n");
     }
-    (
-        (final_gsts & VTD_GCMD_TE) != 0,
-        (final_gsts & VTD_GCMD_IRE) != 0 && (final_gsts & VTD_GCMD_CFI) == 0,
-        caps.requires_clflush(),
-    )
+    let te_ok = (final_gsts & VTD_GCMD_TE) != 0;
+    let deny_all_ok = te_ok && !bios_igpu_protected;
+    let ir_ok = (final_gsts & VTD_GCMD_IRE) != 0 && (final_gsts & VTD_GCMD_CFI) == 0;
+    (te_ok, deny_all_ok, ir_ok, bios_igpu_protected, caps.requires_clflush())
 }
 
 #[inline(never)]
-unsafe fn seal_intel_vtd_and_unmap_dmar(acpi: &AcpiInfo, is_hypervisor: bool) -> (u32, u32, u32, bool) {
+unsafe fn seal_intel_vtd_and_unmap_dmar(acpi: &AcpiInfo, is_hypervisor: bool) -> (u32, u32, u32, u32, u32, bool) {
     let root_pa = ptr::addr_of_mut!(VTD_ROOT_TABLE) as u64;
     let irt_pa = ptr::addr_of_mut!(VTD_IRT_TABLE) as u64;
     let status_pa = ptr::addr_of_mut!(VTD_QI_STATUS) as u64;
@@ -3106,11 +3609,13 @@ unsafe fn seal_intel_vtd_and_unmap_dmar(acpi: &AcpiInfo, is_hypervisor: bool) ->
 
     let mut units = 0u32;
     let mut tes_mask = 0u32;
+    let mut deny_all_mask = 0u32;
     let mut ires_mask = 0u32;
+    let mut igpu_bios_te = 0u32;
     let mut used_clflush = false;
 
     if acpi.dmar0_base != 0 {
-        let (te, ir, clf) = seal_one_vtd_unit(
+        let (te, da, ir, igpu_te, clf) = seal_one_vtd_unit(
             acpi.dmar0_base,
             acpi.dmar0_incl_all,
             ptr::addr_of_mut!(VTD_IQ0_PAGE),
@@ -3121,11 +3626,13 @@ unsafe fn seal_intel_vtd_and_unmap_dmar(acpi: &AcpiInfo, is_hypervisor: bool) ->
         );
         units = units.wrapping_add(1);
         if te { tes_mask |= 1; }
+        if da { deny_all_mask |= 1; }
         if ir { ires_mask |= 1; }
+        if igpu_te { igpu_bios_te = igpu_bios_te.wrapping_add(1); }
         if clf { used_clflush = true; }
     }
     if acpi.dmar1_base != 0 {
-        let (te, ir, clf) = seal_one_vtd_unit(
+        let (te, da, ir, igpu_te, clf) = seal_one_vtd_unit(
             acpi.dmar1_base,
             acpi.dmar1_incl_all,
             ptr::addr_of_mut!(VTD_IQ1_PAGE),
@@ -3136,11 +3643,13 @@ unsafe fn seal_intel_vtd_and_unmap_dmar(acpi: &AcpiInfo, is_hypervisor: bool) ->
         );
         units = units.wrapping_add(1);
         if te { tes_mask |= 2; }
+        if da { deny_all_mask |= 2; }
         if ir { ires_mask |= 2; }
+        if igpu_te { igpu_bios_te = igpu_bios_te.wrapping_add(1); }
         if clf { used_clflush = true; }
     }
-    if units == 0 {
-        fatal_halt("FATAL: no ACPI DMAR DRHD units found for Intel VT-d seal\n");
+    if units == 0 || acpi.dmar_total_drhds != units {
+        fatal_halt("FATAL: unsealed or missing ACPI DMAR DRHD units (H4 fail-closed)\n");
     }
 
     // Seal VTD_ROOT_TABLE and VTD_IRT_TABLE as S_RO (ReadOnly, XD=1) in Kernel PML4!
@@ -3170,7 +3679,7 @@ unsafe fn seal_intel_vtd_and_unmap_dmar(acpi: &AcpiInfo, is_hypervisor: bool) ->
         }
     }
     write_cr3(read_cr3());
-    (units, tes_mask, ires_mask, used_clflush)
+    (units, tes_mask, deny_all_mask, ires_mask, igpu_bios_te, used_clflush)
 }
 
 unsafe fn paint_optical_telemetry_bar(
@@ -3561,14 +4070,18 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
         serial_str("\nECAM_UNMAPPED: OK\n");
 
         // 4d. Slice 5: Proved Intel VT-d Deny-All DMA + Empty Interrupt Remapping (IRE=1, CFI=0) + DMAR Unmap!
-        let (vtd_units, vtd_tes_mask, vtd_ires_mask, vtd_clflush) =
+        let (vtd_units, vtd_tes_mask, vtd_deny_all_mask, vtd_ires_mask, vtd_igpu_bios_te, vtd_clflush) =
             seal_intel_vtd_and_unmap_dmar(&acpi, is_hypervisor);
         serial_str("VTD_SEAL: OK units=");
         serial_dec(vtd_units as u64);
         serial_str(" tes_mask=");
         serial_hex(vtd_tes_mask as u64);
+        serial_str(" deny_all_mask=");
+        serial_hex(vtd_deny_all_mask as u64);
         serial_str(" ires_mask=");
         serial_hex(vtd_ires_mask as u64);
+        serial_str(" igpu_bios_te=");
+        serial_dec(vtd_igpu_bios_te as u64);
         serial_str(" clflush=");
         serial_dec(vtd_clflush as u64);
         serial_str("\nDMAR_UNMAPPED: OK\n");
@@ -3599,7 +4112,9 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
         }
         let ioapic_masked = mask_ioapic(acpi.ioapic_base);
         if acpi.ioapic_base != 0 {
-            let _ = set_4k_pte_and_invlpg(acpi.ioapic_base & !0xFFFu64, 0);
+            if !set_4k_pte_and_invlpg(acpi.ioapic_base & !0xFFFu64, 0) {
+                fatal_halt("FATAL: failed to unmap IOAPIC MMIO page\n");
+            }
         }
 
         let masked_lvt = encode_lvt_masked(0xFE);
@@ -4003,16 +4518,31 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st_raw: *mut c_void) 
             fatal_halt("OPTION_A_CHECK: FAIL\n");
         }
 
+        run_slice6_phase2(
+            dom1_cr3,
+            dom2_cr3,
+            block_phys,
+            col_a_phys,
+            do_verw,
+            has_smep,
+            has_smap,
+            has_umip,
+            timer_mode,
+            apic_info.is_x2apic,
+            tsc_hz,
+            lapic_hz,
+        );
+
         serial_str("SPURIOUS_IRQS: ");
         serial_dec(ptr::read_volatile(ptr::addr_of!(SPURIOUS_IRQ_COUNT)));
-        serial_str("\n=== SLICE5 VTD RING3 KPTI KERNEL COMPLETE ===\n");
+        serial_str("\n=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===\n");
 
         if !is_hypervisor {
             let b0: u8 = 0xFF;
             let b1: u8 = hostile_passed as u8;
             let b2: u8 = 15;
             let b3: u8 = 5;
-            let b4: u8 = (((vtd_units & 0xF) << 4) | ((vtd_tes_mask & 3) << 2) | (vtd_ires_mask & 3)) as u8;
+            let b4: u8 = (((vtd_units & 0xF) << 4) | ((vtd_deny_all_mask & 3) << 2) | (vtd_ires_mask & 3)) as u8;
             let b5: u8 = (has_smep as u8)
                 | ((has_smap as u8) << 1)
                 | ((has_umip as u8) << 2)

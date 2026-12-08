@@ -34,6 +34,7 @@ use crate::kpti::{
     KPTI_ENTRY_STACK, KPTI_GDT_PAGE,
 };
 use crate::paging::{
+    sweep_kernel_cr3_exhaustive, KernelPtSweepReport,
     build_and_audit_kpti_domains, init_dom1_column_sentinels, isolate_col_a_and_unmap_col_b,
     restore_col_b_ro_and_read, setup_m2b_paging_and_pat, COL_A_PAGE, KERNEL_SECRET_PAGE,
     PT_POOL_COUNT,
@@ -449,6 +450,7 @@ impl PagingSealed {
                 PciSealed {
                     info: self.info,
                     acpi: self.acpi,
+                    pe: self.pe,
                     timer_mode: self.timer_mode,
                     apic_phys_base: self.apic_phys_base,
                     is_x2apic: self.is_x2apic,
@@ -465,6 +467,7 @@ impl PagingSealed {
 pub struct PciSealed {
     info: BootInfo,
     acpi: AcpiInfo,
+    pe: PeLayout,
     timer_mode: TimerMode,
     apic_phys_base: u64,
     is_x2apic: bool,
@@ -474,7 +477,7 @@ pub struct PciSealed {
 
 impl PciSealed {
     /// Consumes `PciSealed`, seals Intel VT-d deny-all DMA + IRE=1, and unmaps DMAR MMIO.
-    pub fn seal_vtd_and_unmap_dmar(self) -> (VtdLocked, VtdSealReport) {
+    pub fn seal_vtd_and_unmap_dmar(self) -> (VtdLocked, VtdSealReport, KernelPtSweepReport) {
         unsafe {
             let (units, tes_mask, deny_all_mask, ires_mask, igpu_bios_te, clflush) =
                 seal_intel_vtd_and_unmap_dmar(&self.acpi, self.info.features.is_hypervisor);
@@ -486,6 +489,9 @@ impl PciSealed {
                 igpu_bios_te,
                 clflush,
             };
+
+            // Exhaustive 4-level Verus-proved hardware sweep of live Kernel CR3 AFTER ECAM & DMAR unmap!
+            let sweep_rep = sweep_kernel_cr3_exhaustive(&self.pe);
 
             // Planted Fault #5 (DMAR) and #3 (ECAM) hooks (no-ops in normal builds)
             faults::maybe_trigger_dmar_fault(self.acpi.dmar0_base);
@@ -503,6 +509,7 @@ impl PciSealed {
                     _sealed: (),
                 },
                 rep,
+                sweep_rep,
             )
         }
     }

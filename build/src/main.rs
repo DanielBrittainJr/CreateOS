@@ -1056,6 +1056,8 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             "ECAM_UNMAPPED: OK",
             "VTD_SEAL: OK units=1 tes_mask=0x1 deny_all_mask=0x1 ires_mask=0x1 igpu_bios_te=0 clflush=1",
             "DMAR_UNMAPPED: OK",
+        "KERNEL_PT_SWEEP: OK ",
+        " user=0 wx_violations=0",
             "APIC_INIT: OK",
             "KPTI_DOMAINS: OK",
             "BLOCK_ADMIT: OK len=35 phase=RX exit=ud2 expected_sum=16800",

@@ -5,7 +5,7 @@
 use core::ptr;
 
 use boot_guards::RING3_EXIT_GUARD_VA;
-use cap_pt::{allowed_rights, audit_pte_for_view, encode_canonical_pte, FrameType, PtPool, RegionList, View, MAX_DOMAINS};
+use cap_pt::{allowed_rights, audit_kernel_cr3_leaf, audit_kernel_cr3_link, audit_pte_for_view, encode_canonical_pte, FrameType, PtPool, RegionList, View, MAX_DOMAINS};
 use ptable::{
     audit_leaf_entry, classify_page_memtype, encode_column_pte_for_caller, encode_leaf_2m,
     encode_leaf_4k, encode_table_link, pd_index, pdpt_index, pml4_index, pt_index, MemType,
@@ -944,4 +944,93 @@ pub(crate) unsafe fn init_dom1_column_sentinels(sentinel: u64, ro_magic: u64) {
     let col_b_phys = ptr::addr_of!(COL_B_PAGE) as u64;
     ptr::write_volatile(col_b_phys as *mut u64, sentinel);
     ptr::write_volatile((*ptr::addr_of_mut!(DOM1_RO_COL_PAGE)).0.as_mut_ptr() as *mut u64, ro_magic);
+}
+
+#[derive(Copy, Clone)]
+pub struct KernelPtSweepReport {
+    pub leaves_2m: u64,
+    pub leaves_4k: u64,
+    pub exec_4k: u64,
+}
+
+/// Exhaustive 4-level hardware walk of the LIVE Kernel CR3 (`read_cr3()`), verifying EVERY
+/// present PML4/PDPT/PD link via Verus `cap_pt::audit_kernel_cr3_link` and EVERY present
+/// 2 MiB / 4 KiB leaf via Verus `cap_pt::audit_kernel_cr3_leaf`:
+///   - ZERO user-accessible (`U/S = 1`) links or leaves anywhere in Kernel CR3
+///   - ZERO 1 GiB huge pages (`PDPT.PS = 0`)
+///   - ZERO W^X violations (`!(R/W && !NX)`) across all 2 MiB and 4 KiB leaves
+///   - ZERO executable 2 MiB pages; ONLY PE `.text` / `.kpti` (`S_RX`) 4 KiB leaves are executable
+#[inline(never)]
+pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(pe: &PeLayout) -> KernelPtSweepReport {
+    let pml4_pa = read_cr3() & PHYS_ADDR_MASK_4K;
+    let pml4_p = pml4_pa as *const PageTable;
+    let mut leaves_2m = 0u64;
+    let mut leaves_4k = 0u64;
+    let mut exec_4k = 0u64;
+
+    let mut i4 = 0usize;
+    while i4 < 512 {
+        let e4 = *(*pml4_p).0.as_ptr().add(i4);
+        if e4 != 0 {
+            if !audit_kernel_cr3_link(e4) {
+                fatal_halt("FATAL: kernel CR3 exhaustive sweep rejected PML4 link\n");
+            }
+            let pdpt_p = (e4 & PHYS_ADDR_MASK_4K) as *const PageTable;
+            let mut i3 = 0usize;
+            while i3 < 512 {
+                let e3 = *(*pdpt_p).0.as_ptr().add(i3);
+                if e3 != 0 {
+                    if !audit_kernel_cr3_link(e3) {
+                        fatal_halt("FATAL: kernel CR3 exhaustive sweep rejected PDPT link\n");
+                    }
+                    let pd_p = (e3 & PHYS_ADDR_MASK_4K) as *const PageTable;
+                    let mut i2 = 0usize;
+                    while i2 < 512 {
+                        let e2 = *(*pd_p).0.as_ptr().add(i2);
+                        if e2 != 0 {
+                            if (e2 & PTE_PS) != 0 {
+                                if !audit_kernel_cr3_leaf(e2, true, false) {
+                                    fatal_halt("FATAL: kernel CR3 exhaustive sweep rejected 2M leaf\n");
+                                }
+                                leaves_2m = leaves_2m.wrapping_add(1);
+                            } else {
+                                if !audit_kernel_cr3_link(e2) {
+                                    fatal_halt("FATAL: kernel CR3 exhaustive sweep rejected PD link\n");
+                                }
+                                let pt_p = (e2 & PHYS_ADDR_MASK_4K) as *const PageTable;
+                                let mut i1 = 0usize;
+                                while i1 < 512 {
+                                    let pte = *(*pt_p).0.as_ptr().add(i1);
+                                    if pte != 0 {
+                                        let pa = pte & PHYS_ADDR_MASK_4K;
+                                        let allow_exec = matches!(pe_page_rights(pe, pa), Some(PageRights::ReadExec));
+                                        if !audit_kernel_cr3_leaf(pte, false, allow_exec) {
+                                            fatal_halt("FATAL: kernel CR3 exhaustive sweep rejected 4K leaf\n");
+                                        }
+                                        if (pte & (1u64 << 63)) == 0 {
+                                            exec_4k = exec_4k.wrapping_add(1);
+                                        }
+                                        leaves_4k = leaves_4k.wrapping_add(1);
+                                    }
+                                    i1 = i1.wrapping_add(1);
+                                }
+                            }
+                        }
+                        i2 = i2.wrapping_add(1);
+                    }
+                }
+                i3 = i3.wrapping_add(1);
+            }
+        }
+        i4 = i4.wrapping_add(1);
+    }
+
+    if exec_4k == 0 || leaves_4k == 0 {
+        fatal_halt("FATAL: kernel CR3 exhaustive sweep vacuous (0 executable or 4K leaves)\n");
+    }
+    KernelPtSweepReport {
+        leaves_2m,
+        leaves_4k,
+        exec_4k,
+    }
 }

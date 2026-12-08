@@ -102,7 +102,7 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
     log_str("\nECAM_UNMAPPED: OK\n");
 
     // Step 5: Intel VT-d deny-all DMA + empty IRE=1 + DMAR MMIO unmap
-    let (vtd_locked, vtd_rep) = pci_sealed.seal_vtd_and_unmap_dmar();
+    let (vtd_locked, vtd_rep, pt_sweep) = pci_sealed.seal_vtd_and_unmap_dmar();
     log_str("VTD_SEAL: OK units=");
     log_dec(vtd_rep.units as u64);
     log_str(" tes_mask=");
@@ -115,7 +115,13 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
     log_dec(vtd_rep.igpu_bios_te as u64);
     log_str(" clflush=");
     log_dec(vtd_rep.clflush as u64);
-    log_str("\nDMAR_UNMAPPED: OK\n");
+    log_str("\nDMAR_UNMAPPED: OK\nKERNEL_PT_SWEEP: OK leaves_2m=");
+    log_dec(pt_sweep.leaves_2m);
+    log_str(" leaves_4k=");
+    log_dec(pt_sweep.leaves_4k);
+    log_str(" exec_4k=");
+    log_dec(pt_sweep.exec_4k);
+    log_str(" user=0 wx_violations=0\n");
 
     // Step 6: Legacy 8259/IOAPIC mask + LAPIC timer calibration
     let (timer_ready, timer_rep, beat_rate) = vtd_locked.init_apic_and_timer();

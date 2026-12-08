@@ -39,6 +39,7 @@ pub const PTE_PWT: u64 = 1u64 << 3;
 pub const PTE_PCD: u64 = 1u64 << 4;
 pub const PTE_A: u64 = 1u64 << 5;
 pub const PTE_D: u64 = 1u64 << 6;
+pub const PTE_PS: u64 = 1u64 << 7;
 pub const PTE_XD: u64 = 1u64 << 63;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -683,6 +684,226 @@ pub fn audit_pte_for_view(regions: &RegionList, view: View, pfn: u64, pte: u64) 
     let r = allowed_rights(view, ft);
     let expected = encode_canonical_pte(pfn, r);
     pte == expected
+}
+
+// ---------------------------------------------------------------------------
+// Cut 2: Top-Level Hardware-Bit W^X & KPTI Non-Interference Theorems +
+//        Total Exhaustive Kernel CR3 Link & Leaf Auditors (Gate 8 Total)
+// ---------------------------------------------------------------------------
+
+pub open spec fn pte_is_present(pte: u64) -> bool {
+    (pte & PTE_P) != 0u64
+}
+
+pub open spec fn pte_is_writable(pte: u64) -> bool {
+    pte_is_present(pte) && (pte & PTE_RW) != 0u64
+}
+
+pub open spec fn pte_is_user(pte: u64) -> bool {
+    pte_is_present(pte) && (pte & PTE_US) != 0u64
+}
+
+pub open spec fn pte_is_ps(pte: u64) -> bool {
+    pte_is_present(pte) && (pte & PTE_PS) != 0u64
+}
+
+pub open spec fn pte_is_executable(pte: u64) -> bool {
+    pte_is_present(pte) && (pte & PTE_XD) == 0u64
+}
+
+pub open spec fn pte_user_readable(pte: u64) -> bool {
+    pte_is_present(pte) && pte_is_user(pte)
+}
+
+pub open spec fn pte_user_writable(pte: u64) -> bool {
+    pte_user_readable(pte) && pte_is_writable(pte)
+}
+
+pub open spec fn pte_user_executable(pte: u64) -> bool {
+    pte_user_readable(pte) && pte_is_executable(pte)
+}
+
+/// Bit-vector refinement lemma connecting abstract `Rights` to actual x86-64
+/// silicon PTE bits produced by `canonical_pte_spec(pfn, r)`.
+pub proof fn lemma_canonical_pte_hw_bits(pfn: u64, r: Rights)
+    ensures
+        pte_is_present(canonical_pte_spec(pfn, r)) <==> (r.present && pfn < MAX_PFN_39),
+        pte_is_writable(canonical_pte_spec(pfn, r)) <==> (r.present && pfn < MAX_PFN_39 && r.writable),
+        pte_is_user(canonical_pte_spec(pfn, r)) <==> (r.present && pfn < MAX_PFN_39 && r.user),
+        pte_is_executable(canonical_pte_spec(pfn, r)) <==> (r.present && pfn < MAX_PFN_39 && r.executable),
+        !pte_is_ps(canonical_pte_spec(pfn, r)),
+{
+    if !r.present || pfn >= MAX_PFN_39 {
+        assert((0u64 & (1u64 << 0)) == 0u64) by (bit_vector);
+    } else {
+        let pa: u64 = pfn << 12u64;
+        let is_w = r.writable;
+        let is_u = r.user;
+        let is_x = r.executable;
+        let is_wc = r.pat_wc;
+        let is_uc = r.pat_uc;
+        let rw: u64 = if is_w { PTE_RW | PTE_D } else { 0u64 };
+        let us: u64 = if is_u { PTE_US } else { 0u64 };
+        let xd: u64 = if is_x { 0u64 } else { PTE_XD };
+        let mt: u64 = if is_uc {
+            PTE_PWT | PTE_PCD
+        } else if is_wc {
+            PTE_PWT
+        } else {
+            0u64
+        };
+        let pte: u64 = pa | PTE_P | PTE_A | rw | us | xd | mt;
+        assert(
+            (pfn < 0x0800_0000u64)
+            ==> (
+                ((pte & (1u64 << 0)) != 0u64)
+                && (((pte & (1u64 << 1)) != 0u64) <==> is_w)
+                && (((pte & (1u64 << 2)) != 0u64) <==> is_u)
+                && (((pte & (1u64 << 7)) == 0u64))
+                && (((pte & (1u64 << 63)) == 0u64) <==> is_x)
+            )
+        ) by (bit_vector)
+            requires
+                pa == (pfn << 12u64),
+                rw == (if is_w { (1u64 << 1) | (1u64 << 6) } else { 0u64 }),
+                us == (if is_u { 1u64 << 2 } else { 0u64 }),
+                xd == (if is_x { 0u64 } else { 1u64 << 63 }),
+                mt == (if is_uc { (1u64 << 3) | (1u64 << 4) } else if is_wc { 1u64 << 3 } else { 0u64 }),
+                pte == (pa | (1u64 << 0) | (1u64 << 5) | rw | us | xd | mt);
+    }
+}
+
+/// Top-Level Hardware-Bit Global W^X Theorem:
+/// For EVERY `RegionList`, EVERY `View`, and EVERY physical frame `pfn`, any PTE passing
+/// `audit_pte_for_view` is guaranteed at the x86-64 hardware-bit level to NEVER be both
+/// writable (`P=1 & R/W=1`) and executable (`P=1 & NX=0`), and NEVER a huge page (`PS=0`).
+pub proof fn theorem_hardware_pte_wx(regions: &RegionList, view: View, pfn: u64, pte: u64)
+    requires
+        pte == canonical_pte_spec(pfn, allowed_rights_spec(view, regions.ft_at(pfn))),
+    ensures
+        !(pte_is_writable(pte) && pte_is_executable(pte)),
+        !pte_is_ps(pte),
+{
+    let ft = regions.ft_at(pfn);
+    let r = allowed_rights_spec(view, ft);
+    lemma_global_wx(view, ft);
+    lemma_canonical_pte_hw_bits(pfn, r);
+}
+
+/// Top-Level Hardware-Bit KPTI Non-Interference Theorem (seL4/Atmosphere-class):
+/// For ANY `RegionList`, ANY two distinct Ring-3 domains `d1 != d2`, and ANY physical frame
+/// `pfn` whose leaf PTEs `pte1` (in `CR3(d1)`) and `pte2` (in `CR3(d2)`) pass `audit_pte_for_view`:
+///   1. Exclusive Writer: `d1` and `d2` can NEVER both hold user write rights to `pfn`.
+///   2. Non-Interference Channel Law: if `d1` can write `pfn` and `d2` can read `pfn`, then
+///      `pfn` MUST be an explicitly authorized `Column { owner: d1, readers_mask }` granting `d2`.
+///   3. Kernel/PT/MMIO/FB/Unused Strict Non-Presence: `pte1 == 0` (`P = 0`) for all privileged frames.
+///   4. KPTI Supervisor Pinning: KPTI trampoline/GDT/stack pages are strictly `U/S = 0`.
+///   5. Domain Code Isolation & W^X: any user-executable frame in `d1` is strictly read-only,
+///      unreadable by `d2`, and owned by `UserCode { dom: d1 }`.
+pub proof fn theorem_hardware_kpti_noninterference(
+    regions: &RegionList,
+    d1: u16,
+    d2: u16,
+    pfn: u64,
+    pte1: u64,
+    pte2: u64,
+)
+    requires
+        d1 != d2,
+        pte1 == canonical_pte_spec(pfn, allowed_rights_spec(View::Domain { dom: d1 }, regions.ft_at(pfn))),
+        pte2 == canonical_pte_spec(pfn, allowed_rights_spec(View::Domain { dom: d2 }, regions.ft_at(pfn))),
+    ensures
+        !(pte_user_writable(pte1) && pte_user_writable(pte2)),
+        (pte_user_writable(pte1) && pte_user_readable(pte2)) ==> (
+            exists|rm: u64|
+                regions.ft_at(pfn) == (FrameType::Column { owner: d1, readers_mask: rm })
+                && domain_can_read_col(d2, rm)
+        ),
+        match regions.ft_at(pfn) {
+            FrameType::Unused
+            | FrameType::KText
+            | FrameType::KRo
+            | FrameType::KData
+            | FrameType::KStack
+            | FrameType::PageTable
+            | FrameType::Framebuffer
+            | FrameType::Mmio => pte1 == 0u64 && !pte_is_present(pte1),
+            FrameType::KptiText | FrameType::KptiRo | FrameType::KptiRw => !pte_is_user(pte1),
+            _ => true,
+        },
+        pte_user_executable(pte1) ==> (
+            !pte_is_writable(pte1)
+            && !pte_user_readable(pte2)
+            && regions.ft_at(pfn) == (FrameType::UserCode { dom: d1 })
+        ),
+{
+    let ft = regions.ft_at(pfn);
+    let r1 = allowed_rights_spec(View::Domain { dom: d1 }, ft);
+    let r2 = allowed_rights_spec(View::Domain { dom: d2 }, ft);
+    lemma_global_wx(View::Domain { dom: d1 }, ft);
+    lemma_domain_kpti_isolation(d1, ft);
+    lemma_domain_kpti_isolation(d2, ft);
+    lemma_canonical_pte_hw_bits(pfn, r1);
+    lemma_canonical_pte_hw_bits(pfn, r2);
+    match ft {
+        FrameType::Column { owner, readers_mask } => {
+            if pte_user_writable(pte1) && pte_user_readable(pte2) {
+                assert(owner == d1);
+                assert(domain_can_read_col(d2, readers_mask));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Total Executable Kernel CR3 Non-Leaf Link Auditor (Gate 8: ZERO `requires`).
+/// Verifies every present PML4/PDPT/PD intermediate link in Kernel CR3 has:
+///   - `P == 1`
+///   - `U/S == 0` (zero user-accessible upper branches)
+///   - `PS == 0` (zero 1 GiB huge pages or misclassified leaves)
+pub fn audit_kernel_cr3_link(entry: u64) -> (ok: bool)
+    ensures
+        ok ==> pte_is_present(entry),
+        ok ==> !pte_is_user(entry),
+        ok ==> !pte_is_ps(entry),
+{
+    let present = (entry & PTE_P) != 0u64;
+    let user = (entry & PTE_US) != 0u64;
+    let ps = (entry & PTE_PS) != 0u64;
+    present && !user && !ps
+}
+
+/// Total Executable Kernel CR3 Leaf Auditor (Gate 8: ZERO `requires`).
+/// Verifies bit-for-bit on EVERY present 2 MiB or 4 KiB leaf in Kernel `PML4`:
+///   - `P == 1`
+///   - `U/S == 0` (zero Ring-3 accessible mappings anywhere in Kernel CR3)
+///   - Global W^X: NEVER `R/W == 1 && NX == 0`
+///   - Strict Code Pinning: executable (`NX == 0`) ONLY when `!is_2m && allow_exec`
+///   - `PS == 1` iff `is_2m`
+pub fn audit_kernel_cr3_leaf(pte: u64, is_2m: bool, allow_exec: bool) -> (ok: bool)
+    ensures
+        ok ==> pte_is_present(pte),
+        ok ==> !pte_is_user(pte),
+        ok ==> !(pte_is_writable(pte) && pte_is_executable(pte)),
+        ok ==> (pte_is_executable(pte) ==> (!is_2m && allow_exec)),
+        ok ==> (pte_is_ps(pte) <==> is_2m),
+{
+    let present = (pte & PTE_P) != 0u64;
+    let writable = (pte & PTE_RW) != 0u64;
+    let user = (pte & PTE_US) != 0u64;
+    let ps = (pte & PTE_PS) != 0u64;
+    let executable = (pte & PTE_XD) == 0u64;
+
+    if !present || user || (ps != is_2m) {
+        return false;
+    }
+    if writable && executable {
+        return false;
+    }
+    if executable && (is_2m || !allow_exec) {
+        return false;
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------

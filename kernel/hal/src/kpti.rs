@@ -25,6 +25,22 @@ use crate::paging::set_4k_pte_and_invlpg;
 #[no_mangle]
 pub(crate) static mut KPTI_CLEAN_XSAVE_PAGE: Page4K = Page4K([0u8; 4096]);
 
+/// Switches the live Ring-0 stack pointer (`RSP`) permanently onto `KSTACK_GUARDED.stack`
+/// (above the unmapped `P=0` `KSTACK_GUARDED.guard` page), clears `RBP`, establishes the
+/// Win64 32-byte shadow space + `RSP % 16 == 8` entry alignment via `call`, and never returns.
+pub(crate) unsafe fn jump_to_guarded_kstack(entry: extern "C" fn() -> !) -> ! {
+    let top = (ptr::addr_of!(KSTACK_GUARDED.stack) as u64).wrapping_add(16384);
+    asm!(
+        "mov rsp, {top}",
+        "xor rbp, rbp",
+        "sub rsp, 32",
+        "call {entry}",
+        top = in(reg) top,
+        entry = in(reg) entry as usize as u64,
+        options(noreturn),
+    );
+}
+
 pub(crate) unsafe fn verify_kpti_section_bounds() {
     let kpti_s = ptr::addr_of!(__kpti_start) as u64;
     let kpti_e = ptr::addr_of!(__kpti_end) as u64;

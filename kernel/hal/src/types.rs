@@ -12,6 +12,7 @@
 
 use core::ffi::c_void;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use boot_guards::{
     check_boot_cpu_guards, parse_apic_base, BootGuardErr, Rate, TimerMode,
@@ -30,27 +31,53 @@ use crate::cpu::{
 };
 use crate::faults;
 use crate::kpti::{
-    build_and_seal_clean_xsave_page, setup_gdt_tss_idt, verify_kpti_section_bounds,
-    KPTI_ENTRY_STACK, KPTI_GDT_PAGE,
+    build_and_seal_clean_xsave_page, jump_to_guarded_kstack, setup_gdt_tss_idt,
+    verify_kpti_section_bounds, KPTI_ENTRY_STACK, KPTI_GDT_PAGE,
 };
 use crate::paging::{
-    remap_dom1_col_clean, remap_dom2_col_clean, sweep_kernel_cr3_exhaustive, unmap_dom1_col_torn,
-    unmap_dom2_col_torn, KernelPtSweepReport, build_and_audit_kpti_domains,
-    init_dom1_column_sentinels, isolate_col_a_and_unmap_col_b, restore_col_b_ro_and_read,
-    setup_m2b_paging_and_pat, COL_A_PAGE, KERNEL_SECRET_PAGE, PT_POOL_COUNT,
+    build_and_audit_kpti_domains, init_dom1_column_sentinels, isolate_col_a_and_unmap_col_b,
+    remap_dom1_col_clean, remap_dom2_col_clean, restore_col_b_ro_and_read,
+    seal_upper_kernel_pts_ro, setup_m2b_paging_and_pat, sweep_kernel_cr3_exhaustive,
+    unmap_dom1_col_torn, unmap_dom2_col_torn, verify_kstack_active_and_guarded,
+    KernelPtSweepReport, COL_A_PAGE, KERNEL_SECRET_PAGE, PT_POOL_COUNT,
 };
 use crate::pci::{seal_pci_and_unmap_ecam, PciSealStats};
 use crate::ring3::{
     paint_gop_heartbeat, paint_optical_telemetry_bar, read_dom1_col_u32_at, read_dom1_col_u64_at,
     read_dom2_col_u32_at, read_dom2_col_u64_at, run_dom1_once_raw, run_dom2_once_raw,
-    stage_dom1_code_sealed, stage_dom2_code, write_dom1_col_u32_at, write_dom1_col_u64_at,
-    write_dom2_col_u32_at, write_dom2_col_u64_at, write_dom2_ro_col_u64, zero_dom1_col_prefix,
-    zero_dom2_col,
+    scrub_dom2_code_and_seal_ro, stage_dom1_code_sealed, stage_dom2_code, write_dom1_col_u32_at,
+    write_dom1_col_u64_at, write_dom2_col_u32_at, write_dom2_col_u64_at, write_dom2_ro_col_u64,
+    zero_dom1_col_prefix, zero_dom2_col,
 };
 use crate::uefi::{collect_and_exit_boot, AcpiInfo, PeLayout};
 
 static mut BOOT_ACPI_STORAGE: Option<AcpiInfo> = None;
 static mut BOOT_PE_STORAGE: Option<PeLayout> = None;
+static KSTACK_ENTERED: AtomicBool = AtomicBool::new(false);
+static mut KSTACK_HANDOFF: Option<KStackSealed> = None;
+static mut KSTACK_CONT: Option<fn(KStackSealed, KStackReport) -> !> = None;
+
+extern "C" fn kstack_entry_trampoline() -> ! {
+    unsafe {
+        let (rsp, stack_base, stack_top, guard_va) = verify_kstack_active_and_guarded();
+        let sealed = match (*ptr::addr_of_mut!(KSTACK_HANDOFF)).take() {
+            Some(s) => s,
+            None => fatal_halt("FATAL: KSTACK_HANDOFF empty in trampoline\n"),
+        };
+        let cont = match (*ptr::addr_of_mut!(KSTACK_CONT)).take() {
+            Some(c) => c,
+            None => fatal_halt("FATAL: KSTACK_CONT empty in trampoline\n"),
+        };
+        let rep = KStackReport {
+            rsp,
+            stack_base,
+            stack_top,
+            guard_va,
+            guard_unmapped: true,
+        };
+        cont(sealed, rep)
+    }
+}
 
 #[inline(always)]
 unsafe fn boot_acpi() -> &'static AcpiInfo {
@@ -214,6 +241,15 @@ pub struct SpecCtrlReport {
     pub bsp_core_type: u32,
     pub is_hybrid: bool,
     pub bsp_is_pcore: bool,
+}
+
+#[derive(Copy, Clone)]
+pub struct KStackReport {
+    pub rsp: u64,
+    pub stack_base: u64,
+    pub stack_top: u64,
+    pub guard_va: u64,
+    pub guard_unmapped: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -416,6 +452,7 @@ impl CpuSealed {
                     apic_phys_base: apic_info.phys_base,
                     is_x2apic: apic_info.is_x2apic,
                     pt_pool,
+                    spec_rep,
                     _sealed: (),
                 },
                 pg_rep,
@@ -426,19 +463,55 @@ impl CpuSealed {
     }
 }
 
-/// Phase 3: Kernel page tables, CR0.WP, T8, and `IA32_SPEC_CTRL` sealed.
+/// Phase 3: Kernel page tables, CR0.WP, T8, and `IA32_SPEC_CTRL` sealed (still on UEFI stack).
 pub struct PagingSealed {
     info: BootInfo,
     timer_mode: TimerMode,
     apic_phys_base: u64,
     is_x2apic: bool,
     pt_pool: PtPool,
+    spec_rep: SpecCtrlReport,
     _sealed: (),
 }
 
 impl PagingSealed {
-    /// Consumes `PagingSealed`, quiesces all 256 PCIe buses + NVMe, and unmaps ECAM.
-    pub fn seal_pci_and_unmap_ecam(mut self) -> (PciSealed, PciSealStats) {
+    /// One-shot linear transition: switches `RSP` permanently off the UEFI firmware stack onto
+    /// `KSTACK_GUARDED.stack` (directly above the unmapped `P=0` guard page) and invokes `cont`.
+    pub fn enter_guarded_kstack(self, cont: fn(KStackSealed, KStackReport) -> !) -> ! {
+        unsafe {
+            if KSTACK_ENTERED.swap(true, Ordering::AcqRel) {
+                fatal_halt("FATAL: enter_guarded_kstack called more than once\n");
+            }
+            *ptr::addr_of_mut!(KSTACK_HANDOFF) = Some(KStackSealed {
+                info: self.info,
+                timer_mode: self.timer_mode,
+                apic_phys_base: self.apic_phys_base,
+                is_x2apic: self.is_x2apic,
+                pt_pool: self.pt_pool,
+                spec_rep: self.spec_rep,
+                _sealed: (),
+            });
+            *ptr::addr_of_mut!(KSTACK_CONT) = Some(cont);
+            jump_to_guarded_kstack(kstack_entry_trampoline)
+        }
+    }
+}
+
+/// Phase 3b: Executing on `KSTACK_GUARDED.stack` above unmapped `P=0` guard page.
+pub struct KStackSealed {
+    info: BootInfo,
+    timer_mode: TimerMode,
+    apic_phys_base: u64,
+    is_x2apic: bool,
+    pt_pool: PtPool,
+    spec_rep: SpecCtrlReport,
+    _sealed: (),
+}
+
+impl KStackSealed {
+    /// Consumes `KStackSealed`, quiesces all 256 PCIe buses + NVMe, unmaps 256 MiB ECAM,
+    /// and seals all 39 upper Kernel CR3 page-table pages (`PML4`, `PDPT`, `PD_LOW[0..36]`, `PD_FB`) `S_RO`.
+    pub fn seal_pci_and_unmap_ecam(mut self) -> (PciSealed, PciSealStats, u64) {
         unsafe {
             let fb_base = self.info.gop.fb_base.raw();
             let fb_size = self.info.gop.fb_size;
@@ -457,6 +530,10 @@ impl PagingSealed {
                 boot_pe(),
                 &mut self.pt_pool,
             );
+            let upper_ro = seal_upper_kernel_pts_ro();
+            if upper_ro != 39 {
+                fatal_halt("FATAL: upper Kernel PT S_RO seal count != 39\n");
+            }
             (
                 PciSealed {
                     info: self.info,
@@ -464,21 +541,24 @@ impl PagingSealed {
                     apic_phys_base: self.apic_phys_base,
                     is_x2apic: self.is_x2apic,
                     pci_stats: stats,
+                    spec_rep: self.spec_rep,
                     _sealed: (),
                 },
                 stats,
+                upper_ro,
             )
         }
     }
 }
 
-/// Phase 4: PCIe bus masters/interrupts quiesced and ECAM unmapped.
+/// Phase 4: PCIe bus masters/interrupts quiesced, ECAM unmapped, and 39 upper Kernel PT pages `S_RO`.
 pub struct PciSealed {
     info: BootInfo,
     timer_mode: TimerMode,
     apic_phys_base: u64,
     is_x2apic: bool,
     pci_stats: PciSealStats,
+    spec_rep: SpecCtrlReport,
     _sealed: (),
 }
 
@@ -519,6 +599,7 @@ impl PciSealed {
                     is_x2apic: self.is_x2apic,
                     pci_stats: self.pci_stats,
                     vtd_report: rep,
+                    spec_rep: self.spec_rep,
                     _sealed: (),
                 },
                 rep,
@@ -536,6 +617,7 @@ pub struct VtdLocked {
     is_x2apic: bool,
     pci_stats: PciSealStats,
     vtd_report: VtdSealReport,
+    spec_rep: SpecCtrlReport,
     _sealed: (),
 }
 
@@ -559,6 +641,7 @@ impl VtdLocked {
                     pci_stats: self.pci_stats,
                     vtd_report: self.vtd_report,
                     timer_report: rep,
+                    spec_rep: self.spec_rep,
                     _sealed: (),
                 },
                 rep,
@@ -577,6 +660,7 @@ pub struct TimerReady {
     pci_stats: PciSealStats,
     vtd_report: VtdSealReport,
     timer_report: TimerInitReport,
+    spec_rep: SpecCtrlReport,
     _sealed: (),
 }
 
@@ -589,6 +673,7 @@ pub struct KptiDomainsBuilt {
     pci_stats: PciSealStats,
     vtd_report: VtdSealReport,
     timer_report: TimerInitReport,
+    spec_rep: SpecCtrlReport,
     dom1_cr3: DomainCr3,
     dom2_cr3: DomainCr3,
     do_verw: u64,
@@ -599,14 +684,19 @@ pub struct KptiDomainsBuilt {
 /// self-test probes and target physical-address inspection.
 ///
 /// Steady-state runtime (`beat.rs`) NEVER receives this token; `boot.rs` permanently revokes
-/// it via `revoke(self)` as soon as self-tests complete.
+/// it via `revoke(self)` as soon as self-tests complete (scrubbing & sealing `DOM2_CODE_PAGE` `S_RO`).
 pub struct Dom2SelfTestCap {
     _sealed: (),
 }
 
 impl Dom2SelfTestCap {
-    /// Permanently revokes DOM2 hostile probe and physical target inspection authority.
-    pub fn revoke(self) {}
+    /// Permanently revokes DOM2 hostile probe and physical target inspection authority,
+    /// scrubbing `DOM2_CODE_PAGE` with `0xCC` and sealing its Kernel CR3 PTE `S_RO`.
+    pub fn revoke(self) {
+        unsafe {
+            scrub_dom2_code_and_seal_ro();
+        }
+    }
 }
 
 impl TimerReady {
@@ -631,6 +721,7 @@ impl TimerReady {
                     pci_stats: self.pci_stats,
                     vtd_report: self.vtd_report,
                     timer_report: self.timer_report,
+                    spec_rep: self.spec_rep,
                     dom1_cr3: rep.dom1_cr3,
                     dom2_cr3: rep.dom2_cr3,
                     do_verw,
@@ -665,6 +756,7 @@ impl KptiDomainsBuilt {
             pci_stats: self.pci_stats,
             vtd_report: self.vtd_report,
             timer_report: self.timer_report,
+            spec_rep: self.spec_rep,
             dom1_cr3: self.dom1_cr3,
             dom2_cr3: self.dom2_cr3,
             do_verw: self.do_verw,
@@ -727,6 +819,7 @@ pub struct KernelRuntime {
     pci_stats: PciSealStats,
     vtd_report: VtdSealReport,
     timer_report: TimerInitReport,
+    spec_rep: SpecCtrlReport,
     dom1_cr3: DomainCr3,
     dom2_cr3: DomainCr3,
     do_verw: u64,
@@ -749,6 +842,10 @@ impl KernelRuntime {
 
     pub fn pci_stats(&self) -> &PciSealStats {
         &self.pci_stats
+    }
+
+    pub fn spec_report(&self) -> &SpecCtrlReport {
+        &self.spec_rep
     }
 
     pub fn avx2_enabled(&self) -> bool {

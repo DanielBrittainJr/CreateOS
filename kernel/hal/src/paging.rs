@@ -957,11 +957,66 @@ pub(crate) unsafe fn init_dom1_column_sentinels(sentinel: u64, ro_magic: u64) {
     ptr::write_volatile((*ptr::addr_of_mut!(DOM1_RO_COL_PAGE)).0.as_mut_ptr() as *mut u64, ro_magic);
 }
 
+/// Verifies the live Ring-0 `RSP` is strictly inside `KSTACK_GUARDED.stack` and that
+/// `KSTACK_GUARDED.guard` directly below it is unmapped (`P=0`).
+pub(crate) unsafe fn verify_kstack_active_and_guarded() -> (u64, u64, u64, u64) {
+    let rsp = read_rsp();
+    let guard_va = ptr::addr_of!(KSTACK_GUARDED.guard) as u64;
+    let stack_base = ptr::addr_of!(KSTACK_GUARDED.stack) as u64;
+    let stack_top = stack_base.wrapping_add(16384);
+    if rsp < stack_base || rsp >= stack_top {
+        fatal_halt("FATAL: RSP outside KSTACK_GUARDED.stack after stack switch\n");
+    }
+    assert_kernel_page_unmapped(guard_va, "FATAL: KSTACK_GUARDED.guard still mapped after stack switch\n");
+    (rsp, stack_base, stack_top, guard_va)
+}
+
+/// Seals all 39 upper Kernel CR3 page-table pages (`PML4` + `PDPT` + `PD_LOW[0..36]` + `PD_FB`)
+/// as `S_RO` (`P=1, R/W=0, U/S=0, NX=1`) under `CR0.WP=1` after ECAM unmap.
+/// Returns exact count of sealed pages (39).
+#[inline(never)]
+pub(crate) unsafe fn seal_upper_kernel_pts_ro() -> u64 {
+    let mut sealed = 0u64;
+    let fixed: [u64; 3] = [
+        ptr::addr_of!(PML4) as u64,
+        ptr::addr_of!(PDPT) as u64,
+        ptr::addr_of!(PD_FB) as u64,
+    ];
+    let mut i = 0usize;
+    while i < 3 {
+        let pa = *fixed.as_ptr().add(i);
+        let ro_pte = match encode_leaf_4k(pa, PageRights::ReadOnly, MemType::Wb) {
+            Some(v) => v,
+            None => fatal_halt("FATAL: encode_leaf_4k(upper KPT S_RO) failed\n"),
+        };
+        if !set_4k_pte_and_invlpg(pa, ro_pte) {
+            fatal_halt("FATAL: failed to seal upper Kernel PT page S_RO\n");
+        }
+        sealed = sealed.wrapping_add(1);
+        i = i.wrapping_add(1);
+    }
+    let mut gi = 0usize;
+    while gi < LOW_GIB_COUNT {
+        let pa = (ptr::addr_of!(PD_LOW) as *const PageTable).add(gi) as u64;
+        let ro_pte = match encode_leaf_4k(pa, PageRights::ReadOnly, MemType::Wb) {
+            Some(v) => v,
+            None => fatal_halt("FATAL: encode_leaf_4k(PD_LOW S_RO) failed\n"),
+        };
+        if !set_4k_pte_and_invlpg(pa, ro_pte) {
+            fatal_halt("FATAL: failed to seal PD_LOW page S_RO\n");
+        }
+        sealed = sealed.wrapping_add(1);
+        gi = gi.wrapping_add(1);
+    }
+    sealed
+}
+
 #[derive(Copy, Clone)]
 pub struct KernelPtSweepReport {
     pub leaves_2m: u64,
     pub leaves_4k: u64,
     pub exec_4k: u64,
+    pub kpt_upper_ro: u64,
 }
 
 /// Exhaustive 4-level hardware walk of the LIVE Kernel CR3 (`read_cr3()`), verifying EVERY
@@ -1077,6 +1132,32 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(
         assert_kernel_page_sro(*vtd_pages.as_ptr().add(vp), "FATAL: VT-d table page not S_RO\n");
         vp = vp.wrapping_add(1);
     }
+    // Verify NULL guard page 0 and all 4 Ring-0 stack guard pages remain unmapped (P=0).
+    match lookup_pte_4k(0) {
+        Some(p) if (ptr::read_volatile(p) & PTE_P) == 0 => {}
+        _ => fatal_halt("FATAL: NULL guard page 0 mapped in Kernel CR3 sweep\n"),
+    }
+    assert_kernel_page_unmapped(ptr::addr_of!(KSTACK_GUARDED.guard) as u64, "FATAL: KSTACK_GUARDED.guard mapped\n");
+    assert_kernel_page_unmapped(ptr::addr_of!(IST1_GUARDED.guard) as u64, "FATAL: IST1_GUARDED.guard mapped\n");
+    assert_kernel_page_unmapped(ptr::addr_of!(IST2_GUARDED.guard) as u64, "FATAL: IST2_GUARDED.guard mapped\n");
+    assert_kernel_page_unmapped(ptr::addr_of!(IST3_GUARDED.guard) as u64, "FATAL: IST3_GUARDED.guard mapped\n");
+
+    // Verify all 39 upper Kernel CR3 page-table pages (PML4, PDPT, PD_LOW[0..36], PD_FB) are S_RO!
+    let mut kpt_upper_ro = 0u64;
+    assert_kernel_page_sro(ptr::addr_of!(PML4) as u64, "FATAL: Kernel PML4 not S_RO\n");
+    kpt_upper_ro = kpt_upper_ro.wrapping_add(1);
+    assert_kernel_page_sro(ptr::addr_of!(PDPT) as u64, "FATAL: Kernel PDPT not S_RO\n");
+    kpt_upper_ro = kpt_upper_ro.wrapping_add(1);
+    assert_kernel_page_sro(ptr::addr_of!(PD_FB) as u64, "FATAL: Kernel PD_FB not S_RO\n");
+    kpt_upper_ro = kpt_upper_ro.wrapping_add(1);
+    let mut ugi = 0usize;
+    while ugi < LOW_GIB_COUNT {
+        let pa = (ptr::addr_of!(PD_LOW) as *const PageTable).add(ugi) as u64;
+        assert_kernel_page_sro(pa, "FATAL: Kernel PD_LOW page not S_RO\n");
+        kpt_upper_ro = kpt_upper_ro.wrapping_add(1);
+        ugi = ugi.wrapping_add(1);
+    }
+
     if final_steady_state {
         assert_kernel_page_unmapped(acpi.ioapic_base, "FATAL: final Kernel CR3 sweep found IOAPIC still mapped\n");
         assert_kernel_page_sro(ptr::addr_of!(KPTI_CLEAN_XSAVE_PAGE) as u64, "FATAL: KPTI_CLEAN_XSAVE_PAGE not S_RO\n");
@@ -1086,6 +1167,7 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(
         leaves_2m,
         leaves_4k,
         exec_4k,
+        kpt_upper_ro,
     }
 }
 

@@ -4,7 +4,7 @@
 //! `UefiBoot -> ExitedBoot -> CpuSealed -> PagingSealed -> PciSealed -> VtdLocked -> TimerReady -> KernelRuntime`.
 
 use kernel_hal::cpu::{halt_with_fatal, hold_and_cold_reboot, log_dec, log_hex, log_init, log_str, shutdown_or_halt};
-use kernel_hal::types::UefiBoot;
+use kernel_hal::types::{KStackReport, KStackSealed, UefiBoot};
 use slots::{expected_smoke_checksum, smoke_block_byte};
 
 use crate::beat::run_60hz_and_144hz_beats;
@@ -91,8 +91,23 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
     log_dec(spec_rep.bsp_is_pcore as u64);
     log_str("\n");
 
-    // Step 4: 256-bus PCIe BME/MSI/MSI-X/NVMe seal + 256 MiB ECAM unmap
-    let (pci_sealed, pci_stats) = paging_sealed.seal_pci_and_unmap_ecam();
+    // Step 3b: Permanently switch RSP off UEFI stack onto KSTACK_GUARDED.stack (above P=0 guard page)
+    paging_sealed.enter_guarded_kstack(run_on_guarded_kstack)
+}
+
+fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> ! {
+    log_str("KSTACK_SWITCH: OK rsp=");
+    log_hex(ks_rep.rsp);
+    log_str(" base=");
+    log_hex(ks_rep.stack_base);
+    log_str(" top=");
+    log_hex(ks_rep.stack_top);
+    log_str(" guard_unmapped=");
+    log_dec(ks_rep.guard_unmapped as u64);
+    log_str("\n");
+
+    // Step 4: 256-bus PCIe BME/MSI/MSI-X/NVMe seal + 256 MiB ECAM unmap + seal 39 upper KPT pages S_RO
+    let (pci_sealed, pci_stats, upper_ro) = kstack_sealed.seal_pci_and_unmap_ecam();
     log_str("PCI_SEAL: OK funcs=");
     log_dec(pci_stats.total_funcs as u64);
     log_str(" bme_off=");
@@ -103,7 +118,9 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
     log_dec(pci_stats.msix_cleared as u64);
     log_str(" nvme_off=");
     log_dec(pci_stats.nvme_quiesced as u64);
-    log_str("\nECAM_UNMAPPED: OK\n");
+    log_str("\nECAM_UNMAPPED: OK\nKPT_UPPER_RO: OK pages=");
+    log_dec(upper_ro);
+    log_str("\n");
 
     // Step 5: Intel VT-d deny-all DMA + empty IRE=1 + DMAR MMIO unmap
     let (vtd_locked, vtd_rep, pt_sweep) = pci_sealed.seal_vtd_and_unmap_dmar();
@@ -137,7 +154,9 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
     log_dec(pt_sweep.leaves_4k);
     log_str(" exec_4k=");
     log_dec(pt_sweep.exec_4k);
-    log_str(" user=0 wx_violations=0\n");
+    log_str(" user=0 wx_violations=0 kpt_upper_ro=");
+    log_dec(pt_sweep.kpt_upper_ro);
+    log_str("\n");
 
     // Step 6: Legacy 8259/IOAPIC mask + LAPIC timer calibration
     let (timer_ready, timer_rep, beat_rate) = vtd_locked.init_apic_and_timer();
@@ -220,7 +239,9 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
     log_dec(final_sweep.leaves_4k);
     log_str(" exec_4k=");
     log_dec(final_sweep.exec_4k);
-    log_str(" va_eq_pa=1 vtd_ro=13 xsave_ro=1\n");
+    log_str(" va_eq_pa=1 vtd_ro=13 xsave_ro=1 kpt_upper_ro=");
+    log_dec(final_sweep.kpt_upper_ro);
+    log_str("\n");
 
     log_str("SPURIOUS_IRQS: ");
     log_dec(rt.spurious_irq_count());
@@ -244,7 +265,7 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
             | ((f.has_md_clear as u8) << 3)
             | ((hostile.flag_scrub_ok as u8) << 4)
             | ((hostile.torn_col_ok as u8) << 5)
-            | (((spec_rep.bsp_is_pcore && vtd_rep.igpu_slpt.installed_on_hw && vtd_rep.igpu_slpt.fsts_clean) as u8) << 6)
+            | (((rt.spec_report().bsp_is_pcore && vtd_r.igpu_slpt.installed_on_hw && vtd_r.igpu_slpt.fsts_clean) as u8) << 6)
             | (((pci_s.nvme_quiesced > 0) as u8) << 7);
         let b6: u8 = b0 ^ b1 ^ b2 ^ b3 ^ b4 ^ b5;
         let payload: [u8; 7] = [b0, b1, b2, b3, b4, b5, b6];

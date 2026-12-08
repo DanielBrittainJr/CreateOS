@@ -71,6 +71,21 @@ pub(crate) unsafe fn stage_dom2_code(bytes: &[u8]) {
 }
 
 #[inline(never)]
+pub(crate) unsafe fn scrub_dom2_code_and_seal_ro() {
+    let dst = (*ptr::addr_of_mut!(DOM2_CODE_PAGE)).0.as_mut_ptr();
+    memset(dst, 0xCC, 4096);
+    let pa = ptr::addr_of!(DOM2_CODE_PAGE) as u64;
+    let pte_ro = match encode_leaf_4k(pa, PageRights::ReadOnly, MemType::Wb) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: encode_leaf_4k(DOM2_CODE_PAGE S_RO) failed\n"),
+    };
+    if !set_4k_pte_and_invlpg(pa, pte_ro) {
+        fatal_halt("FATAL: failed to seal DOM2_CODE_PAGE S_RO on revoke\n");
+    }
+    let _ = cpuid(0, 0);
+}
+
+#[inline(never)]
 unsafe fn run_ring3_with_deadline(
     user_cr3: u64,
     arg_rcx: u64,

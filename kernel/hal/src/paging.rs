@@ -730,6 +730,136 @@ pub(crate) unsafe fn map_kpti_sup_page(d: *mut DomainPtSet, pa: u64, leaf_pte: u
 }
 
 #[inline(never)]
+unsafe fn populate_domain_region_list(rl: &mut RegionList, lapic_base: u64, dom2_reads_col_a: bool) {
+    let col_a_readers = if dom2_reads_col_a { 1u64 << 2 } else { 0u64 };
+    let entries: [(u64, FrameType); 18] = [
+        ((ptr::addr_of!(__kpti_start) as u64) >> 12, FrameType::KptiText),
+        ((ptr::addr_of!(KPTI_GDT_PAGE) as u64) >> 12, FrameType::KptiRo),
+        ((ptr::addr_of!(KPTI_IDT_PAGE) as u64) >> 12, FrameType::KptiRo),
+        ((ptr::addr_of!(KPTI_ENTRY_STACK) as u64) >> 12, FrameType::KptiRw),
+        ((ptr::addr_of!(IST1_GUARDED.stack) as u64) >> 12, FrameType::KptiRw),
+        ((ptr::addr_of!(IST2_GUARDED.stack) as u64) >> 12, FrameType::KptiRw),
+        ((ptr::addr_of!(IST3_GUARDED.stack) as u64) >> 12, FrameType::KptiRw),
+        ((ptr::addr_of!(BLOCK_CODE_PAGE) as u64) >> 12, FrameType::UserCode { dom: 1 }),
+        ((ptr::addr_of!(DOM1_STACK_PAGE) as u64) >> 12, FrameType::UserStack { dom: 1 }),
+        ((ptr::addr_of!(COL_A_PAGE) as u64) >> 12, FrameType::Column { owner: 1, readers_mask: col_a_readers }),
+        ((ptr::addr_of!(DOM1_RO_COL_PAGE) as u64) >> 12, FrameType::Column { owner: MAX_DOMAINS, readers_mask: 1u64 << 1 }),
+        ((ptr::addr_of!(DOM2_CODE_PAGE) as u64) >> 12, FrameType::UserCode { dom: 2 }),
+        ((ptr::addr_of!(DOM2_STACK_PAGE) as u64) >> 12, FrameType::UserStack { dom: 2 }),
+        ((ptr::addr_of!(DOM2_COL_PAGE) as u64) >> 12, FrameType::Column { owner: 2, readers_mask: 0 }),
+        ((ptr::addr_of!(DOM2_RO_COL_PAGE) as u64) >> 12, FrameType::Column { owner: MAX_DOMAINS, readers_mask: 1u64 << 2 }),
+        ((ptr::addr_of!(KERNEL_SECRET_PAGE) as u64) >> 12, FrameType::KData),
+        ((ptr::addr_of!(COL_B_PAGE) as u64) >> 12, FrameType::Column { owner: 3, readers_mask: 0 }),
+        ((lapic_base & !0xFFFu64) >> 12, FrameType::Mmio),
+    ];
+    let mut idx = 0usize;
+    while idx < 18 {
+        let (pfn, ft) = *entries.as_ptr().add(idx);
+        if !rl.add_region(pfn, pfn.wrapping_add(1), ft) {
+            fatal_halt("FATAL: cap_pt domain RegionList insert failed\n");
+        }
+        idx = idx.wrapping_add(1);
+    }
+}
+
+/// Exhaustive 4-level domain PML4 sweep (ALL 512 entries at every reachable level!), exact
+/// link-flag verification, NO huge pages (PS=0), NO duplicate PFNs (eliminating writable aliases),
+/// exact 11 leaves (7 KPTI supervisor + 4 user), and negative checks on forbidden frames.
+#[inline(never)]
+unsafe fn audit_domain_pml4_exhaustive(
+    pml4_c: *const PageTable,
+    view: View,
+    rl: &RegionList,
+    neg_addrs: &[u64; 4],
+    fb_base: u64,
+) -> u64 {
+    let mut audited = 0u64;
+    let mut seen_pfns = [0u64; 16];
+    let mut seen_cnt = 0usize;
+    let mut i4 = 0usize;
+    while i4 < 512 {
+        let e4 = ptr::read_volatile((*pml4_c).0.as_ptr().add(i4));
+        if e4 != 0 {
+            let is_user_tree = i4 == 2;
+            let exp_link = if is_user_tree { PTE_US_LINK } else { PTE_SUP_LINK };
+            // Hardware page-table walker sets bit 5 (Accessed) on live PML4/PDPT/PD links;
+            // every other flag bit (P, RW, US, PWT, PCD, PS, G, NX, reserved) is checked bit-for-bit.
+            let link_mask = !(PHYS_ADDR_MASK_4K | (1u64 << 5));
+            if (i4 != 0 && i4 != 2) || (e4 & link_mask) != exp_link {
+                fatal_halt("FATAL: cap_pt exhaustive sweep rejected PML4 link\n");
+            }
+            let pdpt_p = (e4 & PHYS_ADDR_MASK_4K) as *const PageTable;
+            let mut i3 = 0usize;
+            while i3 < 512 {
+                let e3 = ptr::read_volatile((*pdpt_p).0.as_ptr().add(i3));
+                if e3 != 0 {
+                    if (e3 & link_mask) != exp_link || (e3 & PTE_PS) != 0 {
+                        fatal_halt("FATAL: cap_pt exhaustive sweep rejected PDPT link\n");
+                    }
+                    let pd_p = (e3 & PHYS_ADDR_MASK_4K) as *const PageTable;
+                    let mut i2 = 0usize;
+                    while i2 < 512 {
+                        let e2 = ptr::read_volatile((*pd_p).0.as_ptr().add(i2));
+                        if e2 != 0 {
+                            if (e2 & link_mask) != exp_link || (e2 & PTE_PS) != 0 {
+                                fatal_halt("FATAL: cap_pt exhaustive sweep rejected PD link\n");
+                            }
+                            let pt_p = (e2 & PHYS_ADDR_MASK_4K) as *const PageTable;
+                            let mut i1 = 0usize;
+                            while i1 < 512 {
+                                let pte = ptr::read_volatile((*pt_p).0.as_ptr().add(i1));
+                                if pte != 0 {
+                                    let pfn = (pte & PHYS_ADDR_MASK_4K) >> 12;
+                                    if !audit_pte_for_view(rl, view, pfn, pte) {
+                                        fatal_halt("FATAL: cap_pt exhaustive sweep rejected leaf PTE\n");
+                                    }
+                                    let mut dup = 0usize;
+                                    while dup < seen_cnt {
+                                        if *seen_pfns.as_ptr().add(dup) == pfn {
+                                            fatal_halt("FATAL: duplicate PFN aliased inside domain CR3\n");
+                                        }
+                                        dup = dup.wrapping_add(1);
+                                    }
+                                    if seen_cnt >= 16 {
+                                        fatal_halt("FATAL: unexpected extra leaf in domain CR3\n");
+                                    }
+                                    *seen_pfns.as_mut_ptr().add(seen_cnt) = pfn;
+                                    seen_cnt = seen_cnt.wrapping_add(1);
+                                    audited = audited.wrapping_add(1);
+                                }
+                                i1 = i1.wrapping_add(1);
+                            }
+                        }
+                        i2 = i2.wrapping_add(1);
+                    }
+                }
+                i3 = i3.wrapping_add(1);
+            }
+        }
+        i4 = i4.wrapping_add(1);
+    }
+    if seen_cnt != 11 {
+        fatal_halt("FATAL: domain CR3 leaf count != exact 11 (7 KPTI sup + 4 user)\n");
+    }
+    let mut n = 0usize;
+    while n < 4 {
+        let pa = *neg_addrs.as_ptr().add(n);
+        let got = lookup_pte_in_pml4(pml4_c, pa);
+        if got != 0 || !audit_pte_for_view(rl, view, pa >> 12, got) {
+            fatal_halt("FATAL: forbidden frame leaked into domain CR3\n");
+        }
+        audited = audited.wrapping_add(1);
+        n = n.wrapping_add(1);
+    }
+    if lookup_pte_in_pml4(pml4_c, RING3_EXIT_GUARD_VA) != 0
+        || (fb_base != 0 && lookup_pte_in_pml4(pml4_c, fb_base) != 0)
+    {
+        fatal_halt("FATAL: EXIT_VA or GOP FB leaked into domain CR3\n");
+    }
+    audited
+}
+
+#[inline(never)]
 pub(crate) unsafe fn build_and_audit_kpti_domains(lapic_base: u64, fb_base: u64) -> (u64, u64, u64) {
     let kpti_code_pa = ptr::addr_of!(__kpti_start) as u64;
     let gdt_pa = ptr::addr_of!(KPTI_GDT_PAGE) as u64;
@@ -753,34 +883,7 @@ pub(crate) unsafe fn build_and_audit_kpti_domains(lapic_base: u64, fb_base: u64)
     let col_b_pa = ptr::addr_of!(COL_B_PAGE) as u64;
 
     let mut rl = RegionList::new();
-    let entries: [(u64, FrameType); 18] = [
-        (kpti_code_pa >> 12, FrameType::KptiText),
-        (gdt_pa >> 12, FrameType::KptiRo),
-        (idt_pa >> 12, FrameType::KptiRo),
-        (entry_pa >> 12, FrameType::KptiRw),
-        (ist1_pa >> 12, FrameType::KptiRw),
-        (ist2_pa >> 12, FrameType::KptiRw),
-        (ist3_pa >> 12, FrameType::KptiRw),
-        (d1_code_pa >> 12, FrameType::UserCode { dom: 1 }),
-        (d1_stk_pa >> 12, FrameType::UserStack { dom: 1 }),
-        (d1_col_pa >> 12, FrameType::Column { owner: 1, readers_mask: 0 }),
-        (d1_ro_pa >> 12, FrameType::Column { owner: MAX_DOMAINS, readers_mask: 1u64 << 1 }),
-        (d2_code_pa >> 12, FrameType::UserCode { dom: 2 }),
-        (d2_stk_pa >> 12, FrameType::UserStack { dom: 2 }),
-        (d2_col_pa >> 12, FrameType::Column { owner: 2, readers_mask: 0 }),
-        (d2_ro_pa >> 12, FrameType::Column { owner: MAX_DOMAINS, readers_mask: 1u64 << 2 }),
-        (secret_pa >> 12, FrameType::KData),
-        (col_b_pa >> 12, FrameType::Column { owner: 3, readers_mask: 0 }),
-        ((lapic_base & !0xFFFu64) >> 12, FrameType::Mmio),
-    ];
-    let mut idx = 0usize;
-    while idx < 18 {
-        let (pfn, ft) = *entries.as_ptr().add(idx);
-        if !rl.add_region(pfn, pfn.wrapping_add(1), ft) {
-            fatal_halt("FATAL: cap_pt domain RegionList insert failed\n");
-        }
-        idx = idx.wrapping_add(1);
-    }
+    populate_domain_region_list(&mut rl, lapic_base, false);
 
     let sup_pages: [(u64, FrameType); 7] = [
         (kpti_code_pa, FrameType::KptiText),
@@ -831,90 +934,11 @@ pub(crate) unsafe fn build_and_audit_kpti_domains(lapic_base: u64, fb_base: u64)
         *upt.add(5) = 0;
         *upt.add(6) = pte_ro;
 
-        // H5: Exhaustive 4-level domain PML4 sweep (ALL 512 entries at every reachable level!),
-        // exact link-flag verification, NO huge pages (PS=0), NO duplicate PFNs, exact 11 leaves!
         let pml4_c = ptr::addr_of!((*dpt).pml4);
-        let mut seen_pfns = [0u64; 16];
-        let mut seen_cnt = 0usize;
-        let mut i4 = 0usize;
-        while i4 < 512 {
-            let e4 = *(*pml4_c).0.as_ptr().add(i4);
-            if e4 != 0 {
-                let is_user_tree = i4 == 2;
-                let exp_link = if is_user_tree { PTE_US_LINK } else { PTE_SUP_LINK };
-                if (i4 != 0 && i4 != 2) || (e4 & !PHYS_ADDR_MASK_4K) != exp_link {
-                    fatal_halt("FATAL: cap_pt exhaustive sweep rejected PML4 link\n");
-                }
-                let pdpt_p = (e4 & PHYS_ADDR_MASK_4K) as *const PageTable;
-                let mut i3 = 0usize;
-                while i3 < 512 {
-                    let e3 = *(*pdpt_p).0.as_ptr().add(i3);
-                    if e3 != 0 {
-                        if (e3 & !PHYS_ADDR_MASK_4K) != exp_link || (e3 & PTE_PS) != 0 {
-                            fatal_halt("FATAL: cap_pt exhaustive sweep rejected PDPT link\n");
-                        }
-                        let pd_p = (e3 & PHYS_ADDR_MASK_4K) as *const PageTable;
-                        let mut i2 = 0usize;
-                        while i2 < 512 {
-                            let e2 = *(*pd_p).0.as_ptr().add(i2);
-                            if e2 != 0 {
-                                if (e2 & !PHYS_ADDR_MASK_4K) != exp_link || (e2 & PTE_PS) != 0 {
-                                    fatal_halt("FATAL: cap_pt exhaustive sweep rejected PD link\n");
-                                }
-                                let pt_p = (e2 & PHYS_ADDR_MASK_4K) as *const PageTable;
-                                let mut i1 = 0usize;
-                                while i1 < 512 {
-                                    let pte = *(*pt_p).0.as_ptr().add(i1);
-                                    if pte != 0 {
-                                        let pfn = (pte & PHYS_ADDR_MASK_4K) >> 12;
-                                        if !audit_pte_for_view(&rl, view, pfn, pte) {
-                                            fatal_halt("FATAL: cap_pt exhaustive sweep rejected leaf PTE\n");
-                                        }
-                                        let mut dup = 0usize;
-                                        while dup < seen_cnt {
-                                            if *seen_pfns.as_ptr().add(dup) == pfn {
-                                                fatal_halt("FATAL: duplicate PFN aliased inside domain CR3\n");
-                                            }
-                                            dup = dup.wrapping_add(1);
-                                        }
-                                        if seen_cnt >= 16 {
-                                            fatal_halt("FATAL: unexpected extra leaf in domain CR3\n");
-                                        }
-                                        *seen_pfns.as_mut_ptr().add(seen_cnt) = pfn;
-                                        seen_cnt = seen_cnt.wrapping_add(1);
-                                        audited = audited.wrapping_add(1);
-                                    }
-                                    i1 = i1.wrapping_add(1);
-                                }
-                            }
-                            i2 = i2.wrapping_add(1);
-                        }
-                    }
-                    i3 = i3.wrapping_add(1);
-                }
-            }
-            i4 = i4.wrapping_add(1);
-        }
-        if seen_cnt != 11 {
-            fatal_halt("FATAL: domain CR3 leaf count != exact 11 (7 KPTI sup + 4 user)\n");
-        }
-        // Negative cross-checks: forbidden kernel/sibling/MMIO/FB/exit-guard frames MUST be unmapped!
         let neg_addrs: [u64; 4] = [secret_pa, sib_col_pa, col_b_pa, lapic_base];
-        let mut n = 0usize;
-        while n < 4 {
-            let pa = *neg_addrs.as_ptr().add(n);
-            let got = lookup_pte_in_pml4(pml4_c, pa);
-            if got != 0 || !audit_pte_for_view(&rl, view, pa >> 12, got) {
-                fatal_halt("FATAL: forbidden frame leaked into domain CR3\n");
-            }
-            audited = audited.wrapping_add(1);
-            n = n.wrapping_add(1);
-        }
-        if lookup_pte_in_pml4(pml4_c, RING3_EXIT_GUARD_VA) != 0
-            || (fb_base != 0 && lookup_pte_in_pml4(pml4_c, fb_base) != 0)
-        {
-            fatal_halt("FATAL: EXIT_VA or GOP FB leaked into domain CR3\n");
-        }
+        audited = audited.wrapping_add(audit_domain_pml4_exhaustive(
+            pml4_c, view, &rl, &neg_addrs, fb_base,
+        ));
         di = di.wrapping_add(1);
     }
 
@@ -1026,11 +1050,40 @@ pub struct KernelPtSweepReport {
 ///   - ZERO 1 GiB huge pages (`PDPT.PS = 0`)
 ///   - ZERO W^X violations (`!(R/W && !NX)`) across all 2 MiB and 4 KiB leaves
 ///   - ZERO executable 2 MiB pages; ONLY PE `.text` / `.kpti` (`S_RX`) 4 KiB leaves are executable
-#[inline(always)]
+/// Walks all 4 levels of live Kernel `PML4` for `va` and halts fail-closed if ANY present
+/// 1 GiB (`PDPT.PS=1`), 2 MiB (`PD.PS=1`), or 4 KiB (`PT.P=1`) leaf maps `va`.
+#[inline(never)]
 unsafe fn assert_kernel_page_unmapped(va: u64, msg: &str) {
-    if va != 0 { if let Some(p) = lookup_pte_4k(va & !0xFFFu64) { if (ptr::read_volatile(p) & PTE_P) != 0 { fatal_halt(msg); } } }
-    if false {
-        fatal_halt(msg);
+    if va == 0 {
+        return;
+    }
+    let aligned = va & !0xFFFu64;
+    let pml4_pa = read_cr3() & PHYS_ADDR_MASK_4K;
+    let pml4_p = pml4_pa as *const PageTable;
+    let e4 = ptr::read_volatile((*pml4_p).0.as_ptr().add(pml4_index(aligned)));
+    if (e4 & PTE_P) == 0 {
+        return;
+    }
+    let pdpt_p = (e4 & PHYS_ADDR_MASK_4K) as *const PageTable;
+    let e3 = ptr::read_volatile((*pdpt_p).0.as_ptr().add(pdpt_index(aligned)));
+    if (e3 & PTE_P) == 0 {
+        return;
+    }
+    if (e3 & PTE_PS) != 0 {
+        fatal_halt(msg); // Present 1 GiB huge page covers `va`!
+    }
+    let pd_p = (e3 & PHYS_ADDR_MASK_4K) as *const PageTable;
+    let e2 = ptr::read_volatile((*pd_p).0.as_ptr().add(pd_index(aligned)));
+    if (e2 & PTE_P) == 0 {
+        return;
+    }
+    if (e2 & PTE_PS) != 0 {
+        fatal_halt(msg); // Present 2 MiB huge page covers `va`!
+    }
+    let pt_p = (e2 & PHYS_ADDR_MASK_4K) as *const PageTable;
+    let e1 = ptr::read_volatile((*pt_p).0.as_ptr().add(pt_index(aligned)));
+    if (e1 & PTE_P) != 0 {
+        fatal_halt(msg); // Present 4 KiB leaf covers `va`!
     }
 }
 
@@ -1121,7 +1174,15 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(
     }
 
     // Explicit unmap & S_RO security assertions on critical hardware / descriptor pages!
-    assert_kernel_page_unmapped(acpi.ecam_base, "FATAL: final Kernel CR3 sweep found ECAM still mapped\n");
+    // Verify EVERY 2 MiB slot across the entire 256 MiB ECAM window is unmapped (P=0)!
+    if acpi.ecam_base != 0 {
+        let mut ecam_pa = acpi.ecam_base & !(PAGE_SIZE_2M.wrapping_sub(1));
+        let ecam_end = acpi.ecam_base.wrapping_add(ECAM_SIZE_256M);
+        while ecam_pa < ecam_end {
+            assert_kernel_page_unmapped(ecam_pa, "FATAL: Kernel CR3 sweep found ECAM 2 MiB page still mapped\n");
+            ecam_pa = ecam_pa.wrapping_add(PAGE_SIZE_2M);
+        }
+    }
     assert_kernel_page_unmapped(acpi.dmar0_base, "FATAL: final Kernel CR3 sweep found DMAR0 still mapped\n");
     assert_kernel_page_unmapped(acpi.dmar1_base, "FATAL: final Kernel CR3 sweep found DMAR1 still mapped\n");
     assert_kernel_page_sro(ptr::addr_of!(KPTI_GDT_PAGE) as u64, "FATAL: KPTI_GDT_PAGE not S_RO\n");
@@ -1213,23 +1274,13 @@ pub(crate) unsafe fn remap_dom2_col_clean() {
     invlpg(USER_COL_VA);
 }
 
-/// Maps DOM1's `COL_A_PAGE` into DOM2's `USER_RO_COL_VA` (`PT[6]`) strictly as `U_RO`
-/// (`P=1, R/W=0, U/S=1, NX=1`) audited through Verus `cap_pt::audit_pte_for_view`.
+/// Lightweight canonical `U_RO` remap of DOM2 `PT[6]` -> `COL_A_PAGE` (no 2 KiB RegionList on stack).
 #[inline(never)]
-pub(crate) unsafe fn map_dom2_ro_col_to_dom1_col_a() {
+pub(crate) unsafe fn remap_dom2_ro_col_to_dom1_col_a_fast() {
     let col_a_pa = ptr::addr_of!(COL_A_PAGE) as u64;
     let col_a_pfn = col_a_pa >> 12;
     let ft = FrameType::Column { owner: 1, readers_mask: 1u64 << 2 };
-    let mut rl = RegionList::new();
-    if !rl.add_region(col_a_pfn, col_a_pfn.wrapping_add(1), ft) {
-        fatal_halt("FATAL: cap_pt RegionList add_region(shared COL_A) failed\n");
-    }
-    let view = View::Domain { dom: 2 };
-    let pte = encode_canonical_pte(col_a_pfn, allowed_rights(view, ft));
-    if !audit_pte_for_view(&rl, view, col_a_pfn, pte) {
-        fatal_halt("FATAL: cap_pt audit_pte_for_view rejected DOM2 shared U_RO PTE\n");
-    }
-    // Defense-in-depth bit check: strictly Present, User, ReadOnly (RW=0), NX=1
+    let pte = encode_canonical_pte(col_a_pfn, allowed_rights(View::Domain { dom: 2 }, ft));
     let is_u_ro = (pte & PTE_P) != 0
         && (pte & (1u64 << 1)) == 0
         && (pte & (1u64 << 2)) != 0
@@ -1238,7 +1289,30 @@ pub(crate) unsafe fn map_dom2_ro_col_to_dom1_col_a() {
         fatal_halt("FATAL: DOM2 shared column PTE is not strictly U_RO\n");
     }
     ptr::write_volatile((*ptr::addr_of_mut!(DOM2_PT)).usr_pt.0.as_mut_ptr().add(6), pte);
-    invlpg(USER_RO_COL_VA);
+}
+
+/// Maps DOM1's `COL_A_PAGE` into DOM2's `USER_RO_COL_VA` (`PT[6]`) strictly as `U_RO` and
+/// re-runs the FULL exhaustive 4-level `cap_pt` sweep over `DOM2_PT.pml4` against the 18-entry
+/// `RegionList` (proving exact 11 leaves, 0 duplicate PFNs / no writable alias, and forbidden
+/// frames `KERNEL_SECRET_PAGE`, `DOM1_STACK_PAGE`, `COL_B_PAGE`, `LAPIC`, `EXIT_VA`, `GOP FB` P=0).
+#[inline(never)]
+pub(crate) unsafe fn map_dom2_ro_col_to_dom1_col_a_and_audit(lapic_base: u64, fb_base: u64) {
+    remap_dom2_ro_col_to_dom1_col_a_fast();
+    let mut rl = RegionList::new();
+    populate_domain_region_list(&mut rl, lapic_base, true);
+    let neg_addrs: [u64; 4] = [
+        ptr::addr_of!(KERNEL_SECRET_PAGE) as u64,
+        ptr::addr_of!(DOM1_STACK_PAGE) as u64,
+        ptr::addr_of!(COL_B_PAGE) as u64,
+        lapic_base,
+    ];
+    let _ = audit_domain_pml4_exhaustive(
+        ptr::addr_of!(DOM2_PT.pml4),
+        View::Domain { dom: 2 },
+        &rl,
+        &neg_addrs,
+        fb_base,
+    );
 }
 
 /// Hardware Torn-Producer Defense: unmaps DOM2's `USER_RO_COL_VA` (`PT[6] = 0`) while
@@ -1246,5 +1320,4 @@ pub(crate) unsafe fn map_dom2_ro_col_to_dom1_col_a() {
 #[inline(never)]
 pub(crate) unsafe fn unmap_dom2_ro_col_on_producer_torn() {
     ptr::write_volatile((*ptr::addr_of_mut!(DOM2_PT)).usr_pt.0.as_mut_ptr().add(6), 0);
-    invlpg(USER_RO_COL_VA);
 }

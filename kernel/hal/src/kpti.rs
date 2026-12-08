@@ -28,7 +28,7 @@ pub(crate) static mut KPTI_CLEAN_XSAVE_PAGE: Page4K = Page4K([0u8; 4096]);
 /// Switches the live Ring-0 stack pointer (`RSP`) permanently onto `KSTACK_GUARDED.stack`
 /// (above the unmapped `P=0` `KSTACK_GUARDED.guard` page), clears `RBP`, establishes the
 /// Win64 32-byte shadow space + `RSP % 16 == 8` entry alignment via `call`, and never returns.
-pub(crate) unsafe fn jump_to_guarded_kstack(entry: extern "C" fn() -> !) -> ! {
+pub(crate) unsafe fn jump_to_guarded_kstack(entry: extern "efiapi" fn() -> !) -> ! {
     let top = (ptr::addr_of!(KSTACK_GUARDED.stack) as u64).wrapping_add(16384);
     asm!(
         "mov rsp, {top}",

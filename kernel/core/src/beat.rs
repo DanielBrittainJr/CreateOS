@@ -90,7 +90,7 @@ pub fn run_60hz_and_144hz_beats(
                 if sum != expected_sum || col0 != 42 || col63 != 483 || col_b_ok == 0 {
                     halt_with_fatal("FATAL: Ring-3 Domain 1 smoke block output/isolation mismatch!\n");
                 }
-            } else if cls == ExitClass::CleanExitOverrunSmi {
+            } else if cls == ExitClass::CleanExitOverrunSmi || cls == ExitClass::PreemptOverrunSmi {
                 // Hardware torn-column defense on production DOM1: unmap -> zero -> remap!
                 dom1_col_state.mark_torn();
                 rt.unmap_dom1_col_on_torn();
@@ -212,7 +212,7 @@ pub fn run_60hz_and_144hz_beats(
             done144,
             dl144.raw(),
         );
-        if cls144 == ExitClass::CleanExitOverrunSmi {
+        if cls144 == ExitClass::CleanExitOverrunSmi || cls144 == ExitClass::PreemptOverrunSmi {
             rt.unmap_dom1_col_on_torn();
             rt.fill_dom1_col_prefix(0, 4096);
             rt.remap_dom1_col_after_zero();
@@ -268,6 +268,19 @@ pub fn run_sched_self_test(beat_ticks: u64) {
     if !dag_rej || !dup_rej || !budget_rej {
         halt_with_fatal("FATAL: BeatScheduler registration invariants failed\n");
     }
+    // 3b. Same-beat double-dispatch & in-flight begin_beat rejection (MED-5)!
+    if s.begin_beat().is_none() || s.start_slot(slot0).is_err() {
+        halt_with_fatal("FATAL: BeatScheduler clean beat setup failed\n");
+    }
+    if s.begin_beat().is_some() {
+        halt_with_fatal("FATAL: BeatScheduler allowed begin_beat while slot0 running\n");
+    }
+    if s.finish_slot(slot0, 10, 0, SlotExitKind::CleanUd2) != Ok(SlotVerdict::CommittedClean) {
+        halt_with_fatal("FATAL: BeatScheduler clean commit failed\n");
+    }
+    if s.can_dispatch(slot0) || s.start_slot(slot0) != Err(SchedErr::NotDispatchable) {
+        halt_with_fatal("FATAL: BeatScheduler allowed same-beat double dispatch\n");
+    }
     // 4. Option-A SMI immunity: 10 consecutive SMI sheds -> 0 strikes, never quarantined!
     let mut k = 0u64;
     while k < 10 {
@@ -307,7 +320,14 @@ pub fn run_sched_self_test(beat_ticks: u64) {
     if s.can_dispatch(slot0) {
         halt_with_fatal("FATAL: Quarantined slot was still dispatchable\n");
     }
-    // 6. LiveSwapSlot re-admission recovery (swap_version=2 > 0)
+    // 5b. Quarantine bypass via finish_slot MUST be rejected (HIGH-1)!
+    if s.finish_slot(slot0, 1, 0, SlotExitKind::CleanUd2) != Err(SchedErr::NotRunning) {
+        halt_with_fatal("FATAL: Quarantined slot bypassed via finish_slot!\n");
+    }
+    // 6. Monotonic LiveSwapSlot re-admission recovery (stale ver=1 rejected, ver=2 admitted)
+    if s.readmit_after_live_swap(slot0, 1) {
+        halt_with_fatal("FATAL: BeatScheduler accepted stale swap_version=1 on re-admission\n");
+    }
     if !s.readmit_after_live_swap(slot0, 2) || !s.can_dispatch(slot0) {
         halt_with_fatal("FATAL: BeatScheduler LiveSwapSlot re-admission failed\n");
     }
@@ -380,6 +400,17 @@ pub fn run_two_domain_scheduled_beats(
             }
             rt.unmap_dom1_col_on_torn();
             rt.unmap_dom2_shared_ro_on_torn(dom2_slot);
+            // Live hardware defense-in-depth proof (MED-7): even if Consumer DOM2 were somehow
+            // entered while Producer COL_A is torn & unmapped, hardware immediately traps #PF!
+            let (tr_ro_pf, _) = rt.run_dom2_ud2(
+                dom2_slot,
+                VirtAddr::new(USER_RO_COL_VA),
+                VirtAddr::new(USER_COL_VA),
+                half_budget,
+            );
+            if tr_ro_pf.vec != 14 || tr_ro_pf.err != 0x4 || tr_ro_pf.cr2 != USER_RO_COL_VA {
+                halt_with_fatal("FATAL: DOM2 did not #PF(err=0x4) reading unmapped torn Producer COL_A\n");
+            }
             let v = sched.finish_slot(
                 s_prod,
                 half_budget.wrapping_add(1),
@@ -413,27 +444,39 @@ pub fn run_two_domain_scheduled_beats(
         }
         rt.isolate_dom1_columns_for_beat();
         let smi_p0 = read_smi_count(is_hv);
-        let t_p0 = clock.observe(rdtsc_now().raw());
         let (tr1, dl1) = rt.run_dom1_ud2(dom1_slot, VirtAddr::new(USER_COL_VA), smoke_count, prod_budget);
         let t_p1 = clock.observe(rdtsc_now().raw());
         let smi_pd = read_smi_count(is_hv).wrapping_sub(smi_p0);
+        let start_p = dl1.raw().wrapping_sub(prod_budget);
+        let elapsed_p = t_p1.saturating_sub(start_p);
         let cls1 = classify_exit_ud2(
             tr1.vec as u8, tr1.err, tr1.cs as u16, tr1.rip, d1_rip, smi_pd, t_p1, dl1.raw(),
         );
-        if cls1 == ExitClass::CleanExitOverrunSmi {
+        if cls1 == ExitClass::CleanExitOverrunSmi || cls1 == ExitClass::PreemptOverrunSmi {
             rt.unmap_dom1_col_on_torn();
             rt.unmap_dom2_shared_ro_on_torn(dom2_slot);
-            let _ = sched.finish_slot(s_prod, t_p1.wrapping_sub(t_p0), smi_pd.max(1), SlotExitKind::Preempted);
+            let _ = sched.finish_slot(s_prod, elapsed_p, smi_pd.max(1), SlotExitKind::Preempted);
             rt.fill_dom1_col_prefix(0, 4096);
             rt.remap_dom1_col_after_zero();
             rt.remap_dom2_shared_ro_clean(dom2_slot);
+            let _ = rt.restore_col_b_ro_and_read();
             let _ = sched.reset_torn_after_zero(s_prod);
             continue;
         }
         if cls1 != ExitClass::CleanExit || tr1.rax != expected_prod_sum {
             halt_with_fatal("FATAL: 2-domain Producer DOM1 did not exit cleanly\n");
         }
-        let v1 = sched.finish_slot(s_prod, t_p1.wrapping_sub(t_p0), smi_pd, SlotExitKind::CleanUd2);
+        let v1 = sched.finish_slot(s_prod, elapsed_p, smi_pd, SlotExitKind::CleanUd2);
+        if v1 == Ok(SlotVerdict::ShedSmiNoBlame) {
+            rt.unmap_dom1_col_on_torn();
+            rt.unmap_dom2_shared_ro_on_torn(dom2_slot);
+            rt.fill_dom1_col_prefix(0, 4096);
+            rt.remap_dom1_col_after_zero();
+            rt.remap_dom2_shared_ro_clean(dom2_slot);
+            let _ = rt.restore_col_b_ro_and_read();
+            let _ = sched.reset_torn_after_zero(s_prod);
+            continue;
+        }
         if v1 != Ok(SlotVerdict::CommittedClean) {
             halt_with_fatal("FATAL: BeatScheduler did not commit clean Producer DOM1\n");
         }
@@ -448,7 +491,6 @@ pub fn run_two_domain_scheduled_beats(
             Err(_) => halt_with_fatal("FATAL: start_slot(cons) rejected\n"),
         };
         let smi_c0 = read_smi_count(is_hv);
-        let t_c0 = clock.observe(rdtsc_now().raw());
         let (tr2, dl2) = rt.run_dom2_ud2(
             dom2_slot,
             VirtAddr::new(USER_RO_COL_VA),
@@ -457,18 +499,30 @@ pub fn run_two_domain_scheduled_beats(
         );
         let t_c1 = clock.observe(rdtsc_now().raw());
         let smi_cd = read_smi_count(is_hv).wrapping_sub(smi_c0);
+        let start_c = dl2.raw().wrapping_sub(cons_budget);
+        let elapsed_c = t_c1.saturating_sub(start_c);
         let cls2 = classify_exit_ud2(
             tr2.vec as u8, tr2.err, tr2.cs as u16, tr2.rip, d2_rip, smi_cd, t_c1, dl2.raw(),
         );
-        if cls2 == ExitClass::CleanExitOverrunSmi {
-            let _ = sched.finish_slot(s_cons, t_c1.wrapping_sub(t_c0), smi_cd.max(1), SlotExitKind::Preempted);
+        if cls2 == ExitClass::CleanExitOverrunSmi || cls2 == ExitClass::PreemptOverrunSmi {
+            rt.unmap_dom2_consumer_col_on_torn(dom2_slot);
+            let _ = sched.finish_slot(s_cons, elapsed_c, smi_cd.max(1), SlotExitKind::Preempted);
+            rt.zero_dom2_consumer_col(dom2_slot);
+            rt.remap_dom2_consumer_col_after_zero(dom2_slot);
             let _ = sched.reset_torn_after_zero(s_cons);
             continue;
         }
         if cls2 != ExitClass::CleanExit {
             halt_with_fatal("FATAL: 2-domain Consumer DOM2 did not exit cleanly via ud2\n");
         }
-        let v2 = sched.finish_slot(s_cons, t_c1.wrapping_sub(t_c0), smi_cd, SlotExitKind::CleanUd2);
+        let v2 = sched.finish_slot(s_cons, elapsed_c, smi_cd, SlotExitKind::CleanUd2);
+        if v2 == Ok(SlotVerdict::ShedSmiNoBlame) {
+            rt.unmap_dom2_consumer_col_on_torn(dom2_slot);
+            rt.zero_dom2_consumer_col(dom2_slot);
+            rt.remap_dom2_consumer_col_after_zero(dom2_slot);
+            let _ = sched.reset_torn_after_zero(s_cons);
+            continue;
+        }
         if v2 != Ok(SlotVerdict::CommittedClean) {
             halt_with_fatal("FATAL: BeatScheduler did not commit clean Consumer DOM2\n");
         }
@@ -491,7 +545,7 @@ pub fn run_two_domain_scheduled_beats(
 
     log_str("SCHED_2DOM_PIPELINE: PASS clean_beats=");
     log_dec(clean_beats);
-    log_str(" torn_blocked_consumer=1 prod_sum=");
+    log_str(" torn_blocked_consumer=1 hw_torn_ro_pf=1 prod_sum=");
     log_dec(last_prod_sum);
     log_str(" cons_sum=");
     log_dec(last_cons_sum);

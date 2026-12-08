@@ -1,7 +1,7 @@
 //! Layer 2 Core — Explicit Gregory 6.1 top-to-bottom boot sequence over affine HAL typestates.
 //!
 //! Every phase consumes the previous linear token so no phase can be skipped or reordered:
-//! `UefiBoot -> ExitedBoot -> CpuSealed -> PagingSealed -> PciSealed -> VtdLocked -> TimerReady -> KernelRuntime`.
+//! `UefiBoot -> ExitedBoot -> CpuSealed -> PagingSealed -> KStackSealed -> PciSealed -> VtdLocked -> TimerReady -> KptiDomainsBuilt -> KernelRuntime`.
 
 use kernel_hal::cpu::{halt_with_fatal, hold_and_cold_reboot, log_dec, log_hex, log_init, log_str, shutdown_or_halt};
 use kernel_hal::types::{KStackReport, KStackSealed, UefiBoot};

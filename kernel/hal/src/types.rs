@@ -4,7 +4,8 @@
 //! - Distinct newtypes (`PhysAddr`, `VirtAddr`, `DomainCr3`, `TscTicks`) have NO `Default`
 //!   zero value so raw integers cannot be silently swapped across address spaces.
 //! - Linear boot typestates (`UefiBoot -> ExitedBoot -> CpuSealed -> PagingSealed ->
-//!   PciSealed -> VtdLocked -> TimerReady -> KernelRuntime`) are non-`Copy`, non-`Clone`,
+//!   KStackSealed -> PciSealed -> VtdLocked -> TimerReady -> KptiDomainsBuilt -> KernelRuntime`)
+//!   are non-`Copy`, non-`Clone`,
 //!   and have private `_sealed: ()` fields. Safe code in `kernel_core` physically cannot
 //!   forge a token or enter Ring 3 before paging, PCI, and VT-d are sealed.
 //! - `ValidatedDom1Slot` can ONLY be minted after Verus `LiveSwapSlot` + post-seal
@@ -36,11 +37,11 @@ use crate::kpti::{
 };
 use crate::paging::{
     build_and_audit_kpti_domains, init_dom1_column_sentinels, isolate_col_a_and_unmap_col_b,
-    map_dom2_ro_col_to_dom1_col_a, remap_dom1_col_clean, remap_dom2_col_clean,
-    restore_col_b_ro_and_read, seal_upper_kernel_pts_ro, setup_m2b_paging_and_pat,
-    sweep_kernel_cr3_exhaustive, unmap_dom1_col_torn, unmap_dom2_col_torn,
-    unmap_dom2_ro_col_on_producer_torn, verify_kstack_active_and_guarded, KernelPtSweepReport,
-    COL_A_PAGE, KERNEL_SECRET_PAGE, PT_POOL_COUNT,
+    map_dom2_ro_col_to_dom1_col_a_and_audit, remap_dom1_col_clean, remap_dom2_col_clean,
+    remap_dom2_ro_col_to_dom1_col_a_fast, restore_col_b_ro_and_read, seal_upper_kernel_pts_ro,
+    setup_m2b_paging_and_pat, sweep_kernel_cr3_exhaustive, unmap_dom1_col_torn,
+    unmap_dom2_col_torn, unmap_dom2_ro_col_on_producer_torn, verify_kstack_active_and_guarded,
+    KernelPtSweepReport, COL_A_PAGE, KERNEL_SECRET_PAGE, PT_POOL_COUNT,
 };
 use crate::pci::{seal_pci_and_unmap_ecam, PciSealStats};
 use crate::ring3::{
@@ -58,7 +59,7 @@ static KSTACK_ENTERED: AtomicBool = AtomicBool::new(false);
 static mut KSTACK_HANDOFF: Option<KStackSealed> = None;
 static mut KSTACK_CONT: Option<fn(KStackSealed, KStackReport) -> !> = None;
 
-extern "C" fn kstack_entry_trampoline() -> ! {
+extern "efiapi" fn kstack_entry_trampoline() -> ! {
     unsafe {
         let (rsp, stack_base, stack_top, guard_va) = verify_kstack_active_and_guarded();
         let sealed = match (*ptr::addr_of_mut!(KSTACK_HANDOFF)).take() {
@@ -942,7 +943,10 @@ impl KernelRuntime {
         };
         unsafe {
             stage_dom2_code_sealed(bytes, &slot);
-            map_dom2_ro_col_to_dom1_col_a();
+            map_dom2_ro_col_to_dom1_col_a_and_audit(
+                self.timer_report.apic_phys_base,
+                self.info.gop.fb_base.raw(),
+            );
             zero_dom2_col();
         }
         Ok((ValidatedDom2Slot { slot, _sealed: () }, rep))
@@ -985,7 +989,19 @@ impl KernelRuntime {
     }
 
     pub fn remap_dom2_shared_ro_clean(&mut self, _slot: &ValidatedDom2Slot) {
-        unsafe { map_dom2_ro_col_to_dom1_col_a(); }
+        unsafe { remap_dom2_ro_col_to_dom1_col_a_fast(); }
+    }
+
+    pub fn unmap_dom2_consumer_col_on_torn(&mut self, _slot: &ValidatedDom2Slot) {
+        unsafe { unmap_dom2_col_torn(); }
+    }
+
+    pub fn zero_dom2_consumer_col(&mut self, _slot: &ValidatedDom2Slot) {
+        unsafe { zero_dom2_col(); }
+    }
+
+    pub fn remap_dom2_consumer_col_after_zero(&mut self, _slot: &ValidatedDom2Slot) {
+        unsafe { remap_dom2_col_clean(); }
     }
 
     /// Execute DOM1 in Ring 3 ONLY with a valid `ValidatedDom1Slot` proof token!

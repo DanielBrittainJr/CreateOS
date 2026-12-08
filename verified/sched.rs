@@ -10,16 +10,20 @@
 //!      in `entries[i].deps_mask` satisfies `j < i`, guaranteeing a cycle-free topological order
 //!      `0, 1, ..., count - 1`.
 //!   2. **Global Beat Budget Soundness (`sum_budgets_spec == used_budget <= beat_budget`):**
-//!      the sum of all admitted domains' cycle budgets never exceeds the beat budget and never
-//!      overflows `u64`.
+//!      each domain can dispatch at most once per beat (`!(has_committed && clean_beat == current_beat)`),
+//!      so the total admitted per-beat cycle budget never exceeds `beat_budget` and never overflows `u64`.
 //!   3. **Zero Torn-Column Cross-Domain Reads (`can_dispatch` + `lemma_torn_producer_blocks_consumer`):**
 //!      a consumer domain CANNOT be dispatched unless every upstream producer in its `deps_mask`
-//!      is non-torn, non-quarantined, and committed a clean output on `current_beat`.
-//!   4. **Option-A SMI Immunity (`lemma_smi_never_quarantines`):** SMI-induced overruns/preemptions
-//!      (`smi_delta > 0`) shed the beat (`torn = true`) WITHOUT incrementing strikes or quarantining.
-//!   5. **Bounded `n = 3` Non-SMI Quarantine & `LiveSwapSlot` Re-Admission Recovery:** three
-//!      consecutive non-SMI faults/overruns quarantine a domain until a verified `LiveSwapSlot`
-//!      swap (`swap_version > 0`) and hardware zero-remap clear it.
+//!      is non-running, non-torn, non-quarantined, and committed cleanly on `current_beat`.
+//!   4. **Strict Running vs. Torn Separation (`e.running ==> e.torn && !e.quarantined` +
+//!      `lemma_quarantined_cannot_finish`):** `finish_slot` requires `e.running` and unconditionally
+//!      clears `e.running = false`, making it impossible to bypass quarantine or torn-column zeroing.
+//!   5. **Option-A SMI Immunity (`lemma_smi_never_quarantines`):** SMI-induced overruns/preemptions
+//!      (`smi_delta > 0`) shed the beat (`torn = true`, `running = false`) WITHOUT incrementing strikes
+//!      or quarantining.
+//!   6. **Bounded `n = 3` Non-SMI Quarantine & Monotonic `LiveSwapSlot` Re-Admission Recovery:** three
+//!      non-SMI faults/overruns quarantine a domain until hardware zero-remap (`!torn && !running`) AND
+//!      a strictly newer verified `LiveSwapSlot` version (`swap_version > admitted_version`) re-admit it.
 
 #![no_std]
 
@@ -67,7 +71,9 @@ pub struct DomainEntry {
     pub quarantined: bool,
     pub has_committed: bool,
     pub clean_beat: u64,
+    pub running: bool,
     pub torn: bool,
+    pub admitted_version: u64,
 }
 
 impl DomainEntry {
@@ -81,7 +87,9 @@ impl DomainEntry {
             quarantined: false,
             has_committed: false,
             clean_beat: 0,
+            running: false,
             torn: false,
+            admitted_version: 0,
         }
     }
 }
@@ -121,18 +129,58 @@ proof fn lemma_sum_budgets_preserved(a: Seq<DomainEntry>, b: Seq<DomainEntry>, n
 pub open spec fn entry_wf(e: DomainEntry, slot: int) -> bool {
     &&& e.active
     &&& e.budget_ticks > 0
+    &&& e.admitted_version >= 1
     &&& all_deps_below(e.deps_mask, slot)
     &&& e.strikes <= MAX_STRIKES
     &&& (e.quarantined <==> e.strikes >= MAX_STRIKES)
+    &&& (e.running ==> (e.torn && !e.quarantined))
+}
+
+pub open spec fn no_slot_running_spec(entries: Seq<DomainEntry>, count: int) -> bool {
+    forall|k: int| 0 <= k < count ==> !entries[k].running
 }
 
 pub open spec fn deps_ready_spec(entries: Seq<DomainEntry>, slot: int, beat: u64) -> bool {
     forall|j: int| 0 <= j < slot && dep_in_mask(entries[slot].deps_mask, j) ==> (
-        !entries[j].torn
+        !entries[j].running
+        && !entries[j].torn
         && !entries[j].quarantined
         && entries[j].has_committed
         && entries[j].clean_beat == beat
     )
+}
+
+pub open spec fn finish_slot_next_entry_spec(
+    e: DomainEntry,
+    elapsed_ticks: u64,
+    smi_delta: u64,
+    exit_kind: SlotExitKind,
+    current_beat: u64,
+) -> DomainEntry {
+    if exit_kind == SlotExitKind::CleanUd2 && elapsed_ticks <= e.budget_ticks {
+        DomainEntry {
+            running: false,
+            torn: false,
+            has_committed: true,
+            clean_beat: current_beat,
+            strikes: 0,
+            quarantined: false,
+            ..e
+        }
+    } else if smi_delta > 0 && exit_kind != SlotExitKind::Faulted {
+        DomainEntry {
+            running: false,
+            ..e
+        }
+    } else {
+        let ns: u8 = if e.strikes < MAX_STRIKES { (e.strikes + 1) as u8 } else { MAX_STRIKES };
+        DomainEntry {
+            running: false,
+            strikes: ns,
+            quarantined: ns >= MAX_STRIKES,
+            ..e
+        }
+    }
 }
 
 pub struct BeatScheduler {
@@ -176,10 +224,16 @@ impl BeatScheduler {
         self.entries@[slot]
     }
 
+    pub closed spec fn no_running_spec(&self) -> bool {
+        no_slot_running_spec(self.entries@, self.count as int)
+    }
+
     pub closed spec fn can_dispatch_spec(&self, slot: int) -> bool {
         &&& 0 <= slot < self.count
         &&& !self.entries@[slot].quarantined
         &&& !self.entries@[slot].torn
+        &&& !self.entries@[slot].running
+        &&& !(self.entries@[slot].has_committed && self.entries@[slot].clean_beat == self.current_beat)
         &&& deps_ready_spec(self.entries@, slot, self.current_beat)
     }
 
@@ -278,8 +332,10 @@ impl BeatScheduler {
                     &&& final(self).entry_at_spec(slot as int).budget_ticks == budget_ticks
                     &&& final(self).entry_at_spec(slot as int).deps_mask == deps_mask
                     &&& all_deps_below(deps_mask, slot as int)
+                    &&& !final(self).entry_at_spec(slot as int).running
                     &&& !final(self).entry_at_spec(slot as int).torn
                     &&& !final(self).entry_at_spec(slot as int).quarantined
+                    &&& final(self).entry_at_spec(slot as int).admitted_version == 1
                     &&& forall|k: int| 0 <= k < old(self).count_spec() ==>
                             final(self).entry_at_spec(k) == old(self).entry_at_spec(k)
                 }
@@ -296,7 +352,6 @@ impl BeatScheduler {
         if budget_ticks > self.beat_budget - self.used_budget {
             return Err(SchedErr::BudgetExceeded);
         }
-        // Check duplicate dom_id across existing slots.
         let mut i: usize = 0;
         while i < self.count && i < MAX_SCHED_DOMAINS
             invariant
@@ -309,7 +364,6 @@ impl BeatScheduler {
             }
             i = i + 1;
         }
-        // Check strict DAG topological property: every dependency bit j < self.count.
         let mut j: usize = 0;
         while j < MAX_SCHED_DOMAINS
             invariant
@@ -333,7 +387,9 @@ impl BeatScheduler {
             quarantined: false,
             has_committed: false,
             clean_beat: 0,
+            running: false,
             torn: false,
+            admitted_version: 1,
         };
         let mut next_entries = self.entries;
         next_entries[slot] = new_entry;
@@ -352,40 +408,58 @@ impl BeatScheduler {
         Ok(slot)
     }
 
-    /// Advances the scheduler to the next monotonic beat index.
+    /// Advances the scheduler to the next monotonic beat index ONLY when no slot is in flight.
     pub fn begin_beat(&mut self) -> (res: Option<u64>)
         ensures
             match res {
                 Some(b) => {
                     &&& old(self).current_beat_spec() < u64::MAX
+                    &&& old(self).no_running_spec()
                     &&& b == old(self).current_beat_spec() + 1
                     &&& final(self).current_beat_spec() == b
                     &&& final(self).count_spec() == old(self).count_spec()
                     &&& forall|k: int| 0 <= k < final(self).count_spec() ==>
                             final(self).entry_at_spec(k) == old(self).entry_at_spec(k)
                 }
-                None => *final(self) == *old(self) && old(self).current_beat_spec() == u64::MAX,
+                None => *final(self) == *old(self),
             }
     {
         proof { use_type_invariant(&*self); }
         if self.current_beat == u64::MAX {
             return None;
         }
+        let mut i: usize = 0;
+        while i < self.count && i < MAX_SCHED_DOMAINS
+            invariant
+                0 <= i <= self.count <= MAX_SCHED_DOMAINS,
+                forall|k: int| 0 <= k < i ==> !self.entries@[k].running,
+            decreases self.count - i,
+        {
+            if self.entries[i].running {
+                return None;
+            }
+            i = i + 1;
+        }
         self.current_beat = self.current_beat + 1;
         Some(self.current_beat)
     }
 
-    /// Returns `true` iff `slot` is admissible AND every upstream producer in `deps_mask`
-    /// is non-torn, non-quarantined, and committed cleanly on `current_beat`.
+    /// Returns `true` iff `slot` is admissible (non-quarantined, non-torn, non-running, not
+    /// already committed on `current_beat`) AND every upstream producer in `deps_mask` is
+    /// non-running, non-torn, non-quarantined, and committed cleanly on `current_beat`.
     pub fn can_dispatch(&self, slot: usize) -> (ok: bool)
         ensures
             ok <==> self.can_dispatch_spec(slot as int),
             ok ==> (
                 slot < self.count_spec()
+                && !self.entry_at_spec(slot as int).running
                 && !self.entry_at_spec(slot as int).torn
                 && !self.entry_at_spec(slot as int).quarantined
+                && !(self.entry_at_spec(slot as int).has_committed
+                     && self.entry_at_spec(slot as int).clean_beat == self.current_beat_spec())
                 && forall|j: int| 0 <= j < slot && dep_in_mask(self.entry_at_spec(slot as int).deps_mask, j) ==> (
-                    !self.entry_at_spec(j).torn
+                    !self.entry_at_spec(j).running
+                    && !self.entry_at_spec(j).torn
                     && !self.entry_at_spec(j).quarantined
                     && self.entry_at_spec(j).has_committed
                     && self.entry_at_spec(j).clean_beat == self.current_beat_spec()
@@ -397,7 +471,7 @@ impl BeatScheduler {
             return false;
         }
         let e = self.entries[slot];
-        if e.quarantined || e.torn {
+        if e.quarantined || e.torn || e.running || (e.has_committed && e.clean_beat == self.current_beat) {
             return false;
         }
         let mask = e.deps_mask;
@@ -407,9 +481,11 @@ impl BeatScheduler {
                 0 <= j <= slot < self.count <= MAX_SCHED_DOMAINS,
                 e == self.entries@[slot as int],
                 mask == e.deps_mask,
-                !e.quarantined && !e.torn,
+                !e.quarantined && !e.torn && !e.running,
+                !(e.has_committed && e.clean_beat == self.current_beat),
                 forall|k: int| 0 <= k < j && dep_in_mask(mask, k) ==> (
-                    !self.entries@[k].torn
+                    !self.entries@[k].running
+                    && !self.entries@[k].torn
                     && !self.entries@[k].quarantined
                     && self.entries@[k].has_committed
                     && self.entries@[k].clean_beat == self.current_beat
@@ -418,7 +494,7 @@ impl BeatScheduler {
         {
             if ((mask >> (j as u16)) & 1u16) != 0u16 {
                 let dep = self.entries[j];
-                if dep.torn || dep.quarantined || !dep.has_committed || dep.clean_beat != self.current_beat {
+                if dep.running || dep.torn || dep.quarantined || !dep.has_committed || dep.clean_beat != self.current_beat {
                     proof {
                         assert(dep_in_mask(self.entries@[slot as int].deps_mask, j as int));
                     }
@@ -430,8 +506,9 @@ impl BeatScheduler {
         true
     }
 
-    /// Marks `slot` as entering its write phase (`torn = true`) and returns its cycle budget.
-    /// Fails closed (`NotDispatchable`) if `slot` or any upstream dependency is not ready.
+    /// Marks `slot` as entering its write phase (`running = true, torn = true`) and returns its
+    /// cycle budget. Fails closed (`NotDispatchable`) if `slot` already ran on this beat or any
+    /// upstream dependency is not cleanly committed on `current_beat`.
     pub fn start_slot(&mut self, slot: usize) -> (res: Result<u64, SchedErr>)
         ensures
             match res {
@@ -440,6 +517,7 @@ impl BeatScheduler {
                     &&& slot < final(self).count_spec()
                     &&& budget == final(self).entry_at_spec(slot as int).budget_ticks
                     &&& budget > 0
+                    &&& final(self).entry_at_spec(slot as int).running
                     &&& final(self).entry_at_spec(slot as int).torn
                     &&& final(self).count_spec() == old(self).count_spec()
                     &&& final(self).current_beat_spec() == old(self).current_beat_spec()
@@ -457,6 +535,7 @@ impl BeatScheduler {
             return Err(SchedErr::NotDispatchable);
         }
         let mut e = self.entries[slot];
+        e.running = true;
         e.torn = true;
         proof {
             lemma_sum_budgets_preserved(self.entries@, self.entries@.update(slot as int, e), self.count as int);
@@ -465,8 +544,10 @@ impl BeatScheduler {
         Ok(e.budget_ticks)
     }
 
-    /// Records completion of a running (`torn == true`) domain slot with Option-A SMI immunity
-    /// and bounded `n = 3` non-SMI quarantine.
+    /// Records completion of an in-flight (`running == true`) domain slot with Option-A SMI
+    /// immunity and bounded `n = 3` non-SMI quarantine. Unconditionally clears `running = false`,
+    /// so quarantined or already-finished torn slots can NEVER be re-finished without zeroing
+    /// and/or monotonic `LiveSwapSlot` re-admission.
     pub fn finish_slot(
         &mut self,
         slot: usize,
@@ -478,7 +559,9 @@ impl BeatScheduler {
             match res {
                 Ok(verdict) => {
                     &&& slot < final(self).count_spec()
-                    &&& old(self).entry_at_spec(slot as int).torn
+                    &&& old(self).entry_at_spec(slot as int).running
+                    &&& !old(self).entry_at_spec(slot as int).quarantined
+                    &&& !final(self).entry_at_spec(slot as int).running
                     &&& final(self).count_spec() == old(self).count_spec()
                     &&& final(self).current_beat_spec() == old(self).current_beat_spec()
                     &&& forall|k: int| 0 <= k < final(self).count_spec() && k != slot ==>
@@ -525,9 +608,10 @@ impl BeatScheduler {
             return Err(SchedErr::InvalidSlot);
         }
         let mut e = self.entries[slot];
-        if !e.torn {
+        if !e.running {
             return Err(SchedErr::NotRunning);
         }
+        e.running = false;
         let is_clean_ud2 = match exit_kind {
             SlotExitKind::CleanUd2 => true,
             _ => false,
@@ -544,7 +628,7 @@ impl BeatScheduler {
             e.quarantined = false;
             SlotVerdict::CommittedClean
         } else if smi_delta > 0 && !is_faulted {
-            // Option-A SMI immunity: shed beat (stays torn until zero+remap), ZERO blame!
+            // Option-A SMI immunity: shed beat (`running=false`, `torn=true` until zero+remap), ZERO blame!
             SlotVerdict::ShedSmiNoBlame
         } else {
             let next_strikes = if e.strikes < MAX_STRIKES { e.strikes + 1 } else { MAX_STRIKES };
@@ -563,14 +647,16 @@ impl BeatScheduler {
         Ok(verdict)
     }
 
-    /// Clears `torn` AFTER the HAL has unmapped, zeroed, and remapped the torn column page.
-    /// Crucially does NOT mark `current_beat` as committed, so downstream consumers remain
-    /// blocked for the shed beat!
+    /// Clears `torn` AFTER the slot has exited (`!running`) and the HAL has unmapped, zeroed,
+    /// and remapped its torn column page. Does NOT mark `current_beat` as committed.
     pub fn reset_torn_after_zero(&mut self, slot: usize) -> (ok: bool)
         ensures
             ok ==> (
                 slot < final(self).count_spec()
+                && !old(self).entry_at_spec(slot as int).running
+                && old(self).entry_at_spec(slot as int).torn
                 && !final(self).entry_at_spec(slot as int).torn
+                && !final(self).entry_at_spec(slot as int).running
                 && final(self).entry_at_spec(slot as int).clean_beat == old(self).entry_at_spec(slot as int).clean_beat
                 && final(self).entry_at_spec(slot as int).has_committed == old(self).entry_at_spec(slot as int).has_committed
                 && final(self).entry_at_spec(slot as int).strikes == old(self).entry_at_spec(slot as int).strikes
@@ -585,7 +671,7 @@ impl BeatScheduler {
             return false;
         }
         let mut e = self.entries[slot];
-        if !e.torn {
+        if !e.torn || e.running {
             return false;
         }
         e.torn = false;
@@ -596,13 +682,16 @@ impl BeatScheduler {
         true
     }
 
-    /// Re-admits a quarantined domain ONLY after a verified `LiveSwapSlot` replacement
-    /// (`swap_version > 0`) and after any torn column has been zeroed (`!torn`).
+    /// Re-admits a quarantined domain ONLY after any torn column has been zeroed (`!torn && !running`)
+    /// AND a strictly newer verified `LiveSwapSlot` replacement (`swap_version > admitted_version`)
+    /// has been admitted.
     pub fn readmit_after_live_swap(&mut self, slot: usize, swap_version: u64) -> (ok: bool)
         ensures
             ok ==> (
                 slot < final(self).count_spec()
-                && swap_version > 0
+                && swap_version > old(self).entry_at_spec(slot as int).admitted_version
+                && final(self).entry_at_spec(slot as int).admitted_version == swap_version
+                && !final(self).entry_at_spec(slot as int).running
                 && !final(self).entry_at_spec(slot as int).torn
                 && !final(self).entry_at_spec(slot as int).quarantined
                 && final(self).entry_at_spec(slot as int).strikes == 0
@@ -613,16 +702,17 @@ impl BeatScheduler {
             !ok ==> *final(self) == *old(self),
     {
         proof { use_type_invariant(&*self); }
-        if slot >= self.count || slot >= MAX_SCHED_DOMAINS || swap_version == 0 {
+        if slot >= self.count || slot >= MAX_SCHED_DOMAINS {
             return false;
         }
         let mut e = self.entries[slot];
-        if e.torn || !e.quarantined {
+        if e.torn || e.running || !e.quarantined || swap_version <= e.admitted_version {
             return false;
         }
         e.strikes = 0;
         e.quarantined = false;
         e.has_committed = false;
+        e.admitted_version = swap_version;
         proof {
             lemma_sum_budgets_preserved(self.entries@, self.entries@.update(slot as int, e), self.count as int);
         }
@@ -644,48 +734,21 @@ pub proof fn lemma_dag_acyclic(s: &BeatScheduler, i: int, j: int)
     assert(entry_wf(s.entry_at_spec(i), i));
 }
 
-/// Proof Theorem 2: If any upstream producer `j` of consumer `i` is torn, quarantined,
+/// Proof Theorem 2: If any upstream producer `j` of consumer `i` is running, torn, quarantined,
 /// or has not committed cleanly on `current_beat`, then `i` CANNOT be dispatched.
 pub proof fn lemma_torn_producer_blocks_consumer(s: &BeatScheduler, prod: int, cons: int)
     requires
         s.wf(),
         0 <= prod < cons < s.count_spec(),
         dep_in_mask(s.entry_at_spec(cons).deps_mask, prod),
-        s.entry_at_spec(prod).torn
+        s.entry_at_spec(prod).running
+            || s.entry_at_spec(prod).torn
             || s.entry_at_spec(prod).quarantined
             || !s.entry_at_spec(prod).has_committed
             || s.entry_at_spec(prod).clean_beat != s.current_beat_spec(),
     ensures
         !s.can_dispatch_spec(cons),
 {
-}
-
-pub open spec fn finish_slot_next_entry_spec(
-    e: DomainEntry,
-    elapsed_ticks: u64,
-    smi_delta: u64,
-    exit_kind: SlotExitKind,
-    current_beat: u64,
-) -> DomainEntry {
-    if exit_kind == SlotExitKind::CleanUd2 && elapsed_ticks <= e.budget_ticks {
-        DomainEntry {
-            torn: false,
-            has_committed: true,
-            clean_beat: current_beat,
-            strikes: 0,
-            quarantined: false,
-            ..e
-        }
-    } else if smi_delta > 0 && exit_kind != SlotExitKind::Faulted {
-        e
-    } else {
-        let ns: u8 = if e.strikes < MAX_STRIKES { (e.strikes + 1) as u8 } else { MAX_STRIKES };
-        DomainEntry {
-            strikes: ns,
-            quarantined: ns >= MAX_STRIKES,
-            ..e
-        }
-    }
 }
 
 /// Proof Theorem 3: Option-A SMI immunity — for ANY well-formed non-quarantined domain entry,
@@ -707,9 +770,23 @@ pub proof fn lemma_smi_never_quarantines(
     ensures
         ({
             let next = finish_slot_next_entry_spec(e, elapsed_ticks, smi_delta, exit_kind, current_beat);
-            next.strikes <= e.strikes && next.strikes < MAX_STRIKES && !next.quarantined
+            !next.running && next.strikes <= e.strikes && next.strikes < MAX_STRIKES && !next.quarantined
         }),
 {
+}
+
+/// Proof Theorem 4: Quarantine Irreversibility under `finish_slot` — a quarantined slot is
+/// NEVER `running`, so `finish_slot` MUST reject it (`NotRunning`) and cannot clear quarantine.
+pub proof fn lemma_quarantined_cannot_finish(s: &BeatScheduler, slot: int)
+    requires
+        s.wf(),
+        0 <= slot < s.count_spec(),
+        s.entry_at_spec(slot).quarantined,
+    ensures
+        !s.entry_at_spec(slot).running,
+        !s.can_dispatch_spec(slot),
+{
+    assert(entry_wf(s.entry_at_spec(slot), slot));
 }
 
 } // verus!

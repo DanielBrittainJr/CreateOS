@@ -631,7 +631,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         ("cap_pt", root.join("verified").join("cap_pt.rs"), 35usize),
         ("vtd", root.join("verified").join("vtd.rs"), 108usize),
         ("validator", root.join("verified").join("validator.rs"), 83usize),
-        ("sched", root.join("verified").join("sched.rs"), 28usize),
+        ("sched", root.join("verified").join("sched.rs"), 30usize),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -1099,7 +1099,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             "AVX2_FTZ_DAZ_COMPUTE: PASS vpaddq_sum=1100 subnormal_out=0x0 norm_out=0x40800000 mxcsr=0x9fc0 cpl=3 ver=4",
             "SCHED_SELFTEST: PASS dag_cycle_rejected=1 budget_rejected=1 smi_immune=1 quarantine_n3=1 readmit_ok=1",
             "DOM2_CONSUMER_ADMIT: OK len=32 phase=RX exit=ud2 shared_ro_cap_pt=1",
-            "SCHED_2DOM_PIPELINE: PASS clean_beats=4 torn_blocked_consumer=1 prod_sum=16800 cons_sum=33600 c0=84 c63=966 cpl=3",
+            "SCHED_2DOM_PIPELINE: PASS clean_beats=4 torn_blocked_consumer=1 hw_torn_ro_pf=1 prod_sum=16800 cons_sum=33600 c0=84 c63=966 cpl=3",
             "SPURIOUS_IRQS: 0",
             "=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===",
         ];
@@ -1109,7 +1109,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         if !q0_ok {
             return Err(format!("FAIL QEMU normal boot: missing {missing:?}\n{txt}"));
         }
-        println!("PASS [QEMU Normal Boot] All 28 Slice-6 Validator + KEdit + AVX2/FTZ+DAZ + VT-d + Ring-3 KPTI markers verified (clean poweroff={exited}).");
+        println!("PASS [QEMU Normal Boot] All {} Slice-7 Scheduler + Validator + KEdit + AVX2/FTZ+DAZ + VT-d + Ring-3 KPTI markers verified (clean poweroff={exited}).", required.len());
 
         // Planted Fault #1: CR0.WP + W^X
         let _ = build_kernel_variant(

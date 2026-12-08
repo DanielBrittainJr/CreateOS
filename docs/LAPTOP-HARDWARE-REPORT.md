@@ -65,7 +65,7 @@ Captured in Ring 0 before `ExitBootServices` (read-only):
 
 ## 6. Intel VT-d / IOMMU (`ACPI DMAR`, 136 bytes) — Confirmed Identical in Windows & Bare-Metal UEFI `[Measurement]`
 - **Status:** Present and enabled by firmware.
-- **Host Address Width (`HAW`):** **`39-bit`** -> requires **3-level** 39-bit VT-d page tables (NOT 4-level 48-bit).
+- **Host Address Width (`HAW`):** **`39-bit`** (`MGAW=39`); however `CAP.SAGAW = 0x4` (bit 2 per Intel VT-d §11.4.2) supports **4-level 48-bit** SLPT only (`AW=0b010`), NOT 3-level 39-bit! *(Confirmed by raw capture `cap=0x01c0000c40660462` in `docs/raw/m1b-probe-out-laptop.txt` and `verified/vtd.rs::select_agaw_levels`.)*
 - **Flags:** `0x5` (`INTR_REMAP = 1`, `X2APIC_OPT_OUT = 0`, `DMA_CTRL_PLATFORM_OPT_IN = 1`).
 - **DRHD #0 (`0xFED90000`, `INCLUDE_PCI_ALL = 0`):** Scoped **exclusively** to `PCI_Endpoint 00:02.0` (Intel UHD Graphics).
 - **DRHD #1 (`0xFED91000`, `INCLUDE_PCI_ALL = 1`):** Covers **all other PCI devices** (Samsung PM9A1 NVMe, RTX 4070, xHCI/USB, Wi-Fi, etc.), plus IOAPIC (`00:1e.7`) and HPET (`00:1e.6`).

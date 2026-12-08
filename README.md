@@ -2,7 +2,7 @@
 
 **CreateOS v2** is a bare-metal x86-64 UEFI isolation kernel prototype and pure-Rust build/release engine whose core policy, paging, capability, Intel VT-d encoding, and x86-64/AVX2 machine-code validation crates are formally verified in [Verus](https://github.com/verus-lang/verus).
 
-> **Scope (Milestone 1):** CreateOS v2 is **not** a complete operating system yet. It is a boot-time isolation microkernel foundation with verified decision logic called from an unverified `unsafe` `#![no_std]` UEFI kernel (`kernel/src/main.rs`, ~4.6k LOC, 267 lines of inline/global assembly). There is no process scheduler, dynamic memory allocator, filesystem, SMP bring-up, audio driver, or general userland yet. See [`SECURITY-MODEL.md`](SECURITY-MODEL.md) for the exact proved-vs-trusted boundary.
+> **Scope (Milestone 1):** CreateOS v2 is **not** a complete operating system yet. It is a boot-time isolation microkernel foundation with verified decision logic called from a 3-layer `#![no_std]` UEFI kernel: Layer 1 `kernel/hal/src/` (11 files, sole crate permitted `unsafe`/`asm!`, `268/275` inline/global asm lines), Layer 2 `kernel/core/src/` (4 files, `#![forbid(unsafe_code)]` + `rustc -F unsafe-code`, `0` `unsafe`/`asm!`), and Layer 3 `kernel/src/main.rs` (32-line UEFI entry). There is no process scheduler, dynamic memory allocator, filesystem, SMP bring-up, audio driver, or general userland yet. See [`SECURITY-MODEL.md`](SECURITY-MODEL.md) for the exact proved-vs-trusted boundary.
 
 ## Key Architectural Properties
 
@@ -16,23 +16,25 @@
 
 | Area | Works Today (Milestone 1) | Not Built / Caveats |
 |---|---|---|
-| **Verus Policy & Validator Crates** | 9 crates (`6` `#![no_std]` OS crates + `3` build-engine crates), 0 errors, 0 proof escapes, 0 floats, 100% Gate 8 total. | Decision logic & encoders are proved; `kernel/src/main.rs` hardware glue is **not** refinement-proved. |
-| **Ring-3 KPTI & Hostile Suite** | Uniform Ring-3 KPTI, 2-step GDT seal, W^X, `SMEP`/`SMAP`/`UMIP`, `VERW`, 25 hostile Ring-3 blocks in 1 QEMU boot, 7/7 QEMU TCG boots (normal + 6 planted Ring-0 faults). | QEMU TCG has `MD_CLEAR=0`, no TSC-deadline, and 1 DRHD. No `IA32_SPEC_CTRL`/IBPB/RFDS E-core mitigation yet. |
-| **x86-64/AVX2 Validator (`ud2`)** | Proved `validate_block`, `LiveSwapSlot` live swap, post-seal in-memory re-validation, `XCR0=0x7`, exhaustive 832-byte clean XSAVE audit (`MXCSR=0x9FC0` FTZ+DAZ), single-`xrstor64` scrub latch in read-only PTE (`CR0.WP`). | Currently gates the Slice 6 live-swap path; the earlier 60/144 Hz beat loop still runs a pinned 34-byte `ret` block. Decoder faithfulness to Intel SDM rests on manual review, not a formal x86 ISA model. |
-| **Intel VT-d & DMA Isolation** | Proved legacy deny-all root/IRTE/GCMD/QI encoders; 256-bus PCIe BME/MSI/MSI-X sweep; NVMe `CC.EN=0`; empty Interrupt Remapping (`IRE=1, CFI=0`); post-seal DMAR & IOAPIC unmap. | **Important bare-metal caveat:** On the target Raptor Lake laptop, `DRHD#0` (`00:02.0` iGPU only) stays on **firmware-owned, unaudited VT-d tables** so the BIOS GOP scanout stays alive; kernel deny-all applies to `DRHD#1` (`INCLUDE_PCI_ALL`). |
-| **Bare-Metal Evidence** | Archived raw dumps & checksummed optical telemetry for M1/M1b probes, Slice 2 Ring-3 KPTI spike (`VERW` `+53` cycles), and Slice 3 sealed kernel (`docs/raw/`). | **Bare-metal optical decode is unconfirmed for Slices 4–6** (Slices 4–6 booted on the laptop and returned cleanly to Windows, but no decoded optical barcode archive exists for them yet). |
+| **Verus Policy & Validator Crates** | 9 crates (`6` `#![no_std]` OS crates + `3` build-engine crates), **531 verified, 0 errors**, 0 proof escapes, 0 floats, 100% Gate 8 total, plus top-level bit-vector KPTI non-interference (`cap_pt.rs`) and iGPU DMA confinement (`vtd.rs`). | Decision logic, encoders, and PTE/VT-d auditors are proved; Layer 1 `kernel/hal/src/` hardware glue is **not** refinement-proved. |
+| **3-Layer AI-Proof Kernel & KPTI** | Rule E8 splits `kernel/hal` (sole `unsafe`/`asm!` crate) from `#![forbid(unsafe_code)]` `kernel/core` over linear boot typestates + revocable `Dom2SelfTestCap`. Uniform Ring-3 KPTI, 2-step GDT seal, post-Step-12 exhaustive 4-level Kernel CR3 sweep (`VA==PA`, `user=0`, `wx_violations=0`, `vtd_ro=13`, `xsave_ro=1`), `SMEP`/`SMAP`/`UMIP`, `VERW`, `IA32_SPEC_CTRL` (`IBRS`+`RRSBA_DIS_S`+`BHI_DIS_S`) + `IBPB`, hybrid BSP P-core assertion (`CPUID.0x1A == 0x40`), 25 hostile Ring-3 blocks, and 7/7 QEMU TCG boots (normal + 6 planted Ring-0 faults). | QEMU TCG has `MD_CLEAR=0`, `IBRS_IBPB=0`, non-hybrid CPU, no TSC-deadline, and 1 DRHD. Live kernel still runs on the UEFI boot stack (`KSTACK_GUARDED` switch not yet wired) and live page-table pools stay `S_RW` in Kernel CR3 for dynamic swaps. |
+| **x86-64/AVX2 Validator (`ud2`-Only)** | Legacy `ret/#PF` path **deleted**: 100% of 60 Hz (15 beats), 144 Hz (5 beats), and Slice 6 live-swap execution runs `ud2`-only validated blocks through `LiveSwapSlot` + post-seal `U_RX` re-validation, hardware torn-column PTE unmap/zero/remap on DOM1 & DOM2, `XCR0=0x7`, 832-byte clean XSAVE audit (`MXCSR=0x9FC0` FTZ+DAZ), and single-`xrstor64` `S_RO` scrub latch. | Decoder faithfulness to Intel SDM rests on manual review, not a formal x86 ISA model; dynamic termination relies on LAPIC timer preemption. |
+| **Intel VT-d & DMA Isolation** | Proved deny-all root/IRTE/QI/GCMD/GSTS encoders AND **kernel-owned iGPU `{00:02.0}` VT-d SLPT** (`SAGAW=0x4` 4-level 48-bit, `SLLPS[0]` & `TTM` guarded): GOP framebuffer strictly Read-Only (`R=1, W=0`), ACPI DMAR RMRR stolen memory Read-Write (`R=1, W=1`) disjoint from kernel PE & live stack, post-install `DRHD#0 FSTS` verification before `DMAR0` unmap, all 13 VT-d pages sealed `S_RO`, empty IR (`IRE=1, CFI=0`), 256-bus PCIe BME/MSI/MSI-X sweep, NVMe `CC.EN=0`, and post-seal ECAM/DMAR/IOAPIC unmap. | Bare-metal `DRHD#0` kernel-owned SLPT installation & `FSTS == 0` check are verified on QEMU construction/audit paths; live Raptor Lake silicon confirmation awaits the bare-metal USB test run. |
+| **Bare-Metal Evidence** | Archived raw dumps & checksummed optical telemetry for M1/M1b probes, Slice 2 Ring-3 KPTI spike (`VERW` `+53` cycles), and Slice 3 sealed kernel (`docs/raw/`). | **Bare-metal optical decode is pending for Slices 4–6 & Cuts 1–5** (earlier Slices 4–6 booted on the laptop and returned cleanly to Windows; fresh optical capture for Cuts 1–5 is staged for the MSI Stealth 16 USB check). |
 | **OS Services** | — | No preemptive multi-task scheduler, IPC, dynamic allocator, filesystem, SMP, network/audio drivers, or general userland. |
 
 ## TCB & Architecture Summary
 
 - **Proved (Verus):** Pure decision, encoding, and state-machine invariants in [`verified/`](verified/) (`boot_guards.rs`, `ptable.rs`, `slots.rs`, `cap_pt.rs`, `vtd.rs`, `validator.rs`) and [`build/verified/`](build/verified/) (`ecs_graph.rs`, `release_gate.rs`, `cost_gate.rs`).
-- **Trusted / Unverified TCB:** All of [`kernel/src/main.rs`](kernel/src/main.rs) (page-table writes, CR3 switches, VT-d register ordering, ACPI/DMAR parsing, `.kpti` assembly, reboot), the `llvm-objdump` text-based binary gates, `rustc`/LLVM, Verus/Z3, `vstd`, UEFI/OVMF, SMM, CPU microcode, and firmware-owned `DRHD#0` tables on bare metal.
+- **Trusted / Unverified TCB:** Layer 1 [`kernel/hal/src/`](kernel/hal/src/lib.rs) (`268` asm lines: page-table writes, CR3 switches, `.kpti` assembly, VT-d MMIO sequencing, ACPI/DMAR/PCIe parsing, reboot), Layer 3 [`kernel/src/main.rs`](kernel/src/main.rs) (32-line UEFI entry), the `build/src/gates.rs` lexical/token/`llvm-objdump` gates, `rustc`/LLVM, Verus/Z3, `vstd`, UEFI/OVMF, SMM, and CPU microcode.
 - See [`SECURITY-MODEL.md`](SECURITY-MODEL.md) for the complete TCB breakdown, threat model, and positioning vs. seL4, Atmosphere, Singularity, RockSalt, and Linux.
 
 ## Repository Layout
 
 - [`verified/`](verified/) — 6 `#![no_std]` Verus crates (`boot_guards.rs`, `ptable.rs`, `slots.rs`, `cap_pt.rs`, `vtd.rs`, `validator.rs`).
-- [`kernel/src/main.rs`](kernel/src/main.rs) — Bare-metal x86-64 UEFI kernel calling the verified crates.
+- [`kernel/hal/src/`](kernel/hal/src/lib.rs) — Layer 1 Hardware Abstraction Layer (11 files, sole crate allowed `unsafe`/`asm!`, linear boot typestates & revocable `Dom2SelfTestCap`).
+- [`kernel/core/src/`](kernel/core/src/lib.rs) — Layer 2 Safe Kernel Core (4 files, `#![forbid(unsafe_code)]`, boot orchestration, `ud2`-only 60/144 Hz beat runner & self-tests).
+- [`kernel/src/main.rs`](kernel/src/main.rs) — Layer 3 thin UEFI entry stub (32 LOC, `0` asm).
 - [`build/`](build/) — Pure-Rust build & release engine (`no` crates.io dependencies, `no` Python/shell scripts; links `vstd` for its 3 Verus crates and invokes locked external tool binaries).
 - [`probes/`](probes/) — Read-only hardware probes (`m1_probe.rs`, `m1b_probe.rs`) and Ring-3 KPTI silicon spike (`ring3_spike.rs`).
 - [`docs/`](docs/) — Hardware reports (`LAPTOP-HARDWARE-REPORT.md`, `M1B-SECURITY-HARDWARE-REPORT.md`) and raw captures + LLM-assisted adversarial review archives (`docs/raw/`).
@@ -72,7 +74,8 @@ The full UEFI build + `llvm-objdump` binary gate + QEMU `q35` / OVMF / `intel-io
    - Copy [`tools/tools.lock.json`](tools/tools.lock.json) to gitignored `tools/tools.lock.local.json` with your local paths and binary SHA-256s (or set `CREATEOS_TOOLS_LOCK`).
 4. **Run:**
    ```bash
-   cargo xtask self-test   # 7/7 build-engine & M0 gate self-tests (includes assert(false) anti-vacuity)
+   cargo xtask self-test   # 8/8 build-engine, Rule E8 & M0 gate self-tests (19 Gate 2 plants + assert(false) anti-vacuity)
+   cargo xtask map         # Live architecture & layer-boundary index
    cargo xtask build       # Full Verus proof cache, Gates 1-8, BOOTX64.EFI build & 7/7 QEMU suite
    cargo xtask check-efi out/esp/EFI/BOOT/BOOTX64.EFI --allow-kpti-xrstor
    ```

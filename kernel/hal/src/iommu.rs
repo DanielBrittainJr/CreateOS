@@ -3,6 +3,10 @@
 use core::ptr;
 
 use vtd::{
+    audit_igpu_context_entry, audit_root_entry_present, audit_slpt_leaf_2m_ro,
+    encode_igpu_context_entry, encode_root_entry_present, encode_slpt_leaf_2m_ro,
+    encode_slpt_link_ro, is_2m_disjoint_from_range, VTD_IGPU_DEVFN, VTD_IGPU_DOMAIN_ID,
+    VTD_PAGE_SIZE_2M,
     audit_deny_all_root_entry, audit_empty_irte, audit_vtd_sealed_status, encode_ccmd_global_inv,
     encode_deny_all_root_entry, encode_empty_irte, encode_iotlb_global_inv, encode_iqa_4k,
     encode_irta_256_xapic, encode_qi_iec_global, encode_qi_wait, encode_rtaddr_legacy,
@@ -19,7 +23,7 @@ use crate::cpu::{clflush_line, clflush_range, cpu_pause, fatal_halt, mfence, rea
 use crate::kpti::Page4K;
 use crate::memset;
 use crate::paging::set_4k_pte_and_invlpg;
-use crate::uefi::AcpiInfo;
+use crate::uefi::{AcpiInfo, PeLayout};
 
 pub(crate) static mut VTD_ROOT_TABLE: Page4K = Page4K([0; 4096]);
 pub(crate) static mut VTD_IRT_TABLE: Page4K = Page4K([0; 4096]);
@@ -27,6 +31,236 @@ pub(crate) static mut VTD_IQ0_PAGE: Page4K = Page4K([0; 4096]);
 pub(crate) static mut VTD_IQ1_PAGE: Page4K = Page4K([0; 4096]);
 pub(crate) static mut VTD_QI_STATUS: Page4K = Page4K([0; 4096]);
 pub(crate) static mut BLOCK_CODE_PAGE: Page4K = Page4K([0u8; 4096]);
+
+// Cut 3: Static 4 KiB-aligned kernel-owned Intel VT-d tables for iGPU {00:02.0}
+//   - Bus 0 -> VTD_IGPU_CTX; Buses 1..255 = 0 (deny-all)
+//   - DevFn 0x10 ({00:02.0}) -> SLPT (strictly R=1, W=0 read-only GOP/RMRR); other 255 devfns = 0
+//   - Supports up to 4 distinct 1 GiB aligned SLPT L2 directories (covering GOP FB + ACPI RMRR)
+static mut VTD_IGPU_ROOT: Page4K = Page4K([0; 4096]);
+static mut VTD_IGPU_CTX: Page4K = Page4K([0; 4096]);
+static mut VTD_IGPU_SLPT_L4: Page4K = Page4K([0; 4096]);
+static mut VTD_IGPU_SLPT_L3: Page4K = Page4K([0; 4096]);
+static mut VTD_IGPU_SLPT_L2: [Page4K; 4] = [
+    Page4K([0; 4096]),
+    Page4K([0; 4096]),
+    Page4K([0; 4096]),
+    Page4K([0; 4096]),
+];
+
+#[derive(Copy, Clone)]
+pub struct IgpuSlptReport {
+    pub agaw_levels: u8,
+    pub fb_2m_pages: u32,
+    pub rmrr_ranges: u32,
+    pub installed_on_hw: bool,
+}
+
+#[inline(never)]
+unsafe fn map_igpu_slpt_range_ro(
+    base: u64,
+    end_excl: u64,
+    pe: &PeLayout,
+    l3_ptr: *mut u64,
+    l2_used: &mut usize,
+    l2_gib: &mut [u64; 4],
+    mapped_2m: &mut u32,
+) {
+    if base >= end_excl {
+        return;
+    }
+    let mut cur = base & !(VTD_PAGE_SIZE_2M - 1);
+    let lim = (end_excl.saturating_add(VTD_PAGE_SIZE_2M - 1)) & !(VTD_PAGE_SIZE_2M - 1);
+    while cur < lim {
+        if !is_2m_disjoint_from_range(cur, pe.image_base, pe.image_end) {
+            fatal_halt("FATAL: iGPU VT-d SLPT range overlaps kernel PE image
+");
+        }
+        let gib = cur >> 30;
+        if gib >= 512 {
+            fatal_halt("FATAL: iGPU VT-d SLPT address exceeds 512 GiB (39-bit HAW)
+");
+        }
+        let mut slot = 4usize;
+        let mut s = 0usize;
+        while s < *l2_used {
+            if *l2_gib.as_ptr().add(s) == gib {
+                slot = s;
+                break;
+            }
+            s = s.wrapping_add(1);
+        }
+        if slot == 4 {
+            if *l2_used >= 4 {
+                fatal_halt("FATAL: iGPU VT-d SLPT exceeded 4 GiB directory slots
+");
+            }
+            slot = *l2_used;
+            *l2_gib.as_mut_ptr().add(slot) = gib;
+            *l2_used = slot.wrapping_add(1);
+            let l2_pa = (ptr::addr_of_mut!(VTD_IGPU_SLPT_L2) as *mut Page4K).add(slot) as u64;
+            let link = match encode_slpt_link_ro(l2_pa) {
+                Some(v) => v,
+                None => fatal_halt("FATAL: vtd::encode_slpt_link_ro(L3->L2) failed
+"),
+            };
+            ptr::write_volatile(l3_ptr.add(gib as usize), link);
+        }
+        let l2_ptr = (*(ptr::addr_of_mut!(VTD_IGPU_SLPT_L2) as *mut Page4K).add(slot)).0.as_mut_ptr() as *mut u64;
+        let pd_idx = ((cur >> 21) & 0x1FF) as usize;
+        let leaf = match encode_slpt_leaf_2m_ro(cur) {
+            Some(v) => v,
+            None => fatal_halt("FATAL: vtd::encode_slpt_leaf_2m_ro failed
+"),
+        };
+        if ptr::read_volatile(l2_ptr.add(pd_idx)) == 0 {
+            ptr::write_volatile(l2_ptr.add(pd_idx), leaf);
+            if !audit_slpt_leaf_2m_ro(ptr::read_volatile(l2_ptr.add(pd_idx)), cur) {
+                fatal_halt("FATAL: vtd::audit_slpt_leaf_2m_ro rejected SLPT leaf
+");
+            }
+            *mapped_2m = mapped_2m.wrapping_add(1);
+        }
+        cur = cur.wrapping_add(VTD_PAGE_SIZE_2M);
+    }
+}
+
+/// Builds and exhaustively audits our kernel-owned Read-Only (`R=1, W=0`) VT-d Root/Context/SLPT
+/// hierarchy confining iGPU `{00:02.0}` exclusively to GOP framebuffer + ACPI DMAR RMRR ranges.
+#[inline(never)]
+unsafe fn build_and_audit_igpu_slpt(
+    fb_base: u64,
+    fb_size: u64,
+    acpi: &AcpiInfo,
+    pe: &PeLayout,
+    agaw_levels: u8,
+) -> (u64, IgpuSlptReport) {
+    let root_pa = ptr::addr_of_mut!(VTD_IGPU_ROOT) as u64;
+    let ctx_pa = ptr::addr_of_mut!(VTD_IGPU_CTX) as u64;
+    let l4_pa = ptr::addr_of_mut!(VTD_IGPU_SLPT_L4) as u64;
+    let l3_pa = ptr::addr_of_mut!(VTD_IGPU_SLPT_L3) as u64;
+
+    memset(root_pa as *mut u8, 0, 4096);
+    memset(ctx_pa as *mut u8, 0, 4096);
+    memset(l4_pa as *mut u8, 0, 4096);
+    memset(l3_pa as *mut u8, 0, 4096);
+    let mut z = 0usize;
+    while z < 4 {
+        memset((ptr::addr_of_mut!(VTD_IGPU_SLPT_L2) as *mut Page4K).add(z) as *mut u8, 0, 4096);
+        z = z.wrapping_add(1);
+    }
+
+    let l4_ptr = (*ptr::addr_of_mut!(VTD_IGPU_SLPT_L4)).0.as_mut_ptr() as *mut u64;
+    let l3_ptr = (*ptr::addr_of_mut!(VTD_IGPU_SLPT_L3)).0.as_mut_ptr() as *mut u64;
+    let slpt_root_pa = if agaw_levels == 4 {
+        let l4_link = match encode_slpt_link_ro(l3_pa) {
+            Some(v) => v,
+            None => fatal_halt("FATAL: vtd::encode_slpt_link_ro(L4->L3) failed
+"),
+        };
+        ptr::write_volatile(l4_ptr.add(0), l4_link);
+        l4_pa
+    } else {
+        l3_pa
+    };
+
+    let mut l2_used = 0usize;
+    let mut l2_gib = [u64::MAX; 4];
+    let mut fb_2m_pages = 0u32;
+
+    if fb_base != 0 && fb_size != 0 {
+        map_igpu_slpt_range_ro(
+            fb_base,
+            fb_base.saturating_add(fb_size),
+            pe,
+            l3_ptr,
+            &mut l2_used,
+            &mut l2_gib,
+            &mut fb_2m_pages,
+        );
+    }
+    let mut r_idx = 0usize;
+    while r_idx < acpi.igpu_rmrr_count {
+        let rb = *acpi.igpu_rmrr_base.as_ptr().add(r_idx);
+        let rl = *acpi.igpu_rmrr_limit.as_ptr().add(r_idx);
+        map_igpu_slpt_range_ro(
+            rb,
+            rl.saturating_add(1),
+            pe,
+            l3_ptr,
+            &mut l2_used,
+            &mut l2_gib,
+            &mut fb_2m_pages,
+        );
+        r_idx = r_idx.wrapping_add(1);
+    }
+
+    // Install Bus 0 -> VTD_IGPU_CTX and DevFn 0x10 ({00:02.0}) -> SLPT root
+    let (r0_lo, r0_hi) = match encode_root_entry_present(ctx_pa) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: vtd::encode_root_entry_present failed
+"),
+    };
+    let (c_lo, c_hi) = match encode_igpu_context_entry(slpt_root_pa, VTD_IGPU_DOMAIN_ID, agaw_levels) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: vtd::encode_igpu_context_entry failed
+"),
+    };
+    let root_u64 = (*ptr::addr_of_mut!(VTD_IGPU_ROOT)).0.as_mut_ptr() as *mut u64;
+    let ctx_u64 = (*ptr::addr_of_mut!(VTD_IGPU_CTX)).0.as_mut_ptr() as *mut u64;
+    ptr::write_volatile(root_u64.add(0), r0_lo);
+    ptr::write_volatile(root_u64.add(1), r0_hi);
+    ptr::write_volatile(ctx_u64.add(VTD_IGPU_DEVFN * 2), c_lo);
+    ptr::write_volatile(ctx_u64.add(VTD_IGPU_DEVFN * 2 + 1), c_hi);
+
+    // Exhaustive Verus audit of ALL 256 root entries + ALL 256 context entries!
+    let mut k = 0usize;
+    while k < 256 {
+        let rl = ptr::read_volatile(root_u64.add(k * 2));
+        let rh = ptr::read_volatile(root_u64.add(k * 2 + 1));
+        if k == 0 {
+            if !audit_root_entry_present(rl, rh, ctx_pa) {
+                fatal_halt("FATAL: Verus iGPU root[0] audit failed
+");
+            }
+        } else if !audit_deny_all_root_entry(rl, rh) {
+            fatal_halt("FATAL: Verus iGPU root[1..255] deny-all audit failed
+");
+        }
+        let cl = ptr::read_volatile(ctx_u64.add(k * 2));
+        let ch = ptr::read_volatile(ctx_u64.add(k * 2 + 1));
+        if k == VTD_IGPU_DEVFN {
+            if !audit_igpu_context_entry(cl, ch, slpt_root_pa, VTD_IGPU_DOMAIN_ID, agaw_levels) {
+                fatal_halt("FATAL: Verus iGPU context[00:02.0] audit failed
+");
+            }
+        } else if !audit_deny_all_root_entry(cl, ch) {
+            fatal_halt("FATAL: Verus iGPU non-00:02.0 context deny-all audit failed
+");
+        }
+        k = k.wrapping_add(1);
+    }
+
+    // Flush all 8 kernel-owned iGPU VT-d pages to RAM for non-coherent IOMMU page walks!
+    clflush_range(root_pa, 4096);
+    clflush_range(ctx_pa, 4096);
+    clflush_range(l4_pa, 4096);
+    clflush_range(l3_pa, 4096);
+    let mut f = 0usize;
+    while f < 4 {
+        clflush_range((ptr::addr_of!(VTD_IGPU_SLPT_L2) as *const Page4K).add(f) as u64, 4096);
+        f = f.wrapping_add(1);
+    }
+
+    (
+        root_pa,
+        IgpuSlptReport {
+            agaw_levels,
+            fb_2m_pages,
+            rmrr_ranges: acpi.igpu_rmrr_count as u32,
+            installed_on_hw: false,
+        },
+    )
+}
 
 #[inline(always)]
 unsafe fn vtd_r32(base: u64, off: u64) -> u32 {
@@ -65,7 +299,8 @@ unsafe fn seal_one_vtd_unit(
     incl_all: bool,
     is_igpu_only_scope: bool,
     iq_page: *mut Page4K,
-    root_pa: u64,
+    deny_root_pa: u64,
+    igpu_root_pa: u64,
     irt_pa: u64,
     status_pa: u64,
     is_hypervisor: bool,
@@ -96,8 +331,8 @@ unsafe fn seal_one_vtd_unit(
     vtd_w32(base, VTD_REG_FSTS, VTD_FSTS_CLEAR_ALL);
 
     let init_gsts = vtd_r32(base, VTD_REG_GSTS);
-    let bios_igpu_protected =
-        !is_hypervisor && !incl_all && is_igpu_only_scope && ((init_gsts & VTD_GCMD_TE) != 0);
+    let use_kernel_igpu_slpt = !is_hypervisor && !incl_all && is_igpu_only_scope;
+    let active_root_pa = if use_kernel_igpu_slpt { igpu_root_pa } else { deny_root_pa };
 
     // H3: Cleanly tear down any firmware-left IRE and QIE BEFORE register-based CCMD/IOTLB!
     if (init_gsts & VTD_GCMD_IRE) != 0 {
@@ -119,17 +354,16 @@ unsafe fn seal_one_vtd_unit(
         vtd_wait_gsts(base, VTD_GCMD_QIE, false);
     }
 
-    // 1) DMA Translation Seal: install Verus-proved Deny-All Legacy Root Table (`P=0` all 256 buses)
-    //    On bare-metal dedicated iGPU DRHD (`incl_all=0`) with BIOS `TES=1` already active, preserve
-    //    BIOS iGPU scanout table so the 144 Hz GOP framebuffer remains live and report honestly via
-    //    `deny_all_mask` vs `igpu_bios_te`!
-    if !bios_igpu_protected {
+    // 1) DMA Translation Seal (Cut 3: 100% kernel-owned — ZERO opaque BIOS tables left alive!):
+    //    - Dedicated iGPU DRHD (`incl_all=0`, `{00:02.0}`): installs Verus-proved Read-Only iGPU SLPT!
+    //    - All other DRHDs (`incl_all=1`): installs Verus-proved Deny-All Legacy Root Table (`P=0`)!
+    {
         if caps.has_rwbf {
             let g = vtd_r32(base, VTD_REG_GSTS);
             vtd_w32(base, VTD_REG_GCMD, gcmd_base_from_gsts(g) | VTD_GCMD_WBF);
             vtd_wait_gsts(base, VTD_GCMD_WBF, false);
         }
-        let rtaddr = match encode_rtaddr_legacy(root_pa) {
+        let rtaddr = match encode_rtaddr_legacy(active_root_pa) {
             Some(v) => v,
             None => fatal_halt("FATAL: vtd::encode_rtaddr_legacy rejected root PA\n"),
         };
@@ -254,13 +488,19 @@ unsafe fn seal_one_vtd_unit(
         fatal_halt("FATAL: vtd::audit_vtd_sealed_status rejected post-seal GSTS\n");
     }
     let te_ok = (final_gsts & VTD_GCMD_TE) != 0;
-    let deny_all_ok = te_ok && !bios_igpu_protected;
+    let deny_all_ok = te_ok && !use_kernel_igpu_slpt;
     let ir_ok = (final_gsts & VTD_GCMD_IRE) != 0 && (final_gsts & VTD_GCMD_CFI) == 0;
-    (te_ok, deny_all_ok, ir_ok, bios_igpu_protected, caps.requires_clflush())
+    (te_ok, deny_all_ok, ir_ok, use_kernel_igpu_slpt, caps.requires_clflush())
 }
 
 #[inline(never)]
-pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(acpi: &AcpiInfo, is_hypervisor: bool) -> (u32, u32, u32, u32, u32, bool) {
+pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
+    acpi: &AcpiInfo,
+    pe: &PeLayout,
+    fb_base: u64,
+    fb_size: u64,
+    is_hypervisor: bool,
+) -> (u32, u32, u32, u32, u32, bool, IgpuSlptReport) {
     let root_pa = ptr::addr_of_mut!(VTD_ROOT_TABLE) as u64;
     let irt_pa = ptr::addr_of_mut!(VTD_IRT_TABLE) as u64;
     let status_pa = ptr::addr_of_mut!(VTD_QI_STATUS) as u64;
@@ -290,20 +530,35 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(acpi: &AcpiInfo, is_hyperviso
     clflush_range(root_pa, 4096);
     clflush_range(irt_pa, 4096);
 
+    // Select AGAW levels from DRHD#0 CAP.SAGAW (real MSI Stealth 16 & QEMU both use 4-level 48-bit!)
+    let igpu_agaw_levels = if acpi.dmar0_base != 0 {
+        let cap0 = vtd_r64(acpi.dmar0_base, VTD_REG_CAP);
+        let ecap0 = vtd_r64(acpi.dmar0_base, VTD_REG_ECAP);
+        match select_agaw_levels(VtdCaps::from_raw(cap0, ecap0).sagaw) {
+            Some(lv) => lv,
+            None => fatal_halt("FATAL: DRHD#0 unsupported SAGAW\n"),
+        }
+    } else {
+        4u8
+    };
+    let (igpu_root_pa, mut igpu_rep) =
+        build_and_audit_igpu_slpt(fb_base, fb_size, acpi, pe, igpu_agaw_levels);
+
     let mut units = 0u32;
     let mut tes_mask = 0u32;
     let mut deny_all_mask = 0u32;
     let mut ires_mask = 0u32;
-    let mut igpu_bios_te = 0u32;
+    let mut igpu_kernel_slpt_units = 0u32;
     let mut used_clflush = false;
 
     if acpi.dmar0_base != 0 {
-        let (te, da, ir, igpu_te, clf) = seal_one_vtd_unit(
+        let (te, da, ir, igpu_slpt, clf) = seal_one_vtd_unit(
             acpi.dmar0_base,
             acpi.dmar0_incl_all,
             acpi.dmar0_igpu_only_scope,
             ptr::addr_of_mut!(VTD_IQ0_PAGE),
             root_pa,
+            igpu_root_pa,
             irt_pa,
             status_pa,
             is_hypervisor,
@@ -312,16 +567,20 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(acpi: &AcpiInfo, is_hyperviso
         if te { tes_mask |= 1; }
         if da { deny_all_mask |= 1; }
         if ir { ires_mask |= 1; }
-        if igpu_te { igpu_bios_te = igpu_bios_te.wrapping_add(1); }
+        if igpu_slpt {
+            igpu_kernel_slpt_units = igpu_kernel_slpt_units.wrapping_add(1);
+            igpu_rep.installed_on_hw = true;
+        }
         if clf { used_clflush = true; }
     }
     if acpi.dmar1_base != 0 {
-        let (te, da, ir, igpu_te, clf) = seal_one_vtd_unit(
+        let (te, da, ir, igpu_slpt, clf) = seal_one_vtd_unit(
             acpi.dmar1_base,
             acpi.dmar1_incl_all,
             acpi.dmar1_igpu_only_scope,
             ptr::addr_of_mut!(VTD_IQ1_PAGE),
             root_pa,
+            igpu_root_pa,
             irt_pa,
             status_pa,
             is_hypervisor,
@@ -330,22 +589,36 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(acpi: &AcpiInfo, is_hyperviso
         if te { tes_mask |= 2; }
         if da { deny_all_mask |= 2; }
         if ir { ires_mask |= 2; }
-        if igpu_te { igpu_bios_te = igpu_bios_te.wrapping_add(1); }
+        if igpu_slpt {
+            igpu_kernel_slpt_units = igpu_kernel_slpt_units.wrapping_add(1);
+            igpu_rep.installed_on_hw = true;
+        }
         if clf { used_clflush = true; }
     }
     if units == 0
         || acpi.dmar_total_drhds != units
-        || igpu_bios_te > 1
+        || igpu_kernel_slpt_units > 1
         || deny_all_mask == 0
-        || deny_all_mask.count_ones().wrapping_add(igpu_bios_te) != units
+        || deny_all_mask.count_ones().wrapping_add(igpu_kernel_slpt_units) != units
     {
-        fatal_halt("FATAL: unsealed, missing, or non-deny-all ACPI DMAR DRHD units\n");
+        fatal_halt("FATAL: unsealed, missing, or non-kernel-owned ACPI DMAR DRHD units\n");
     }
 
-    // Seal VTD_ROOT_TABLE and VTD_IRT_TABLE as S_RO (ReadOnly, XD=1) in Kernel PML4!
-    let ro_vtd_pages = [root_pa, irt_pa];
+    // Seal ALL 10 kernel-owned VT-d tables (deny-all + IRT + iGPU SLPT) as S_RO (ReadOnly, XD=1)!
+    let ro_vtd_pages = [
+        root_pa,
+        irt_pa,
+        igpu_root_pa,
+        ptr::addr_of!(VTD_IGPU_CTX) as u64,
+        ptr::addr_of!(VTD_IGPU_SLPT_L4) as u64,
+        ptr::addr_of!(VTD_IGPU_SLPT_L3) as u64,
+        ptr::addr_of!(VTD_IGPU_SLPT_L2[0]) as u64,
+        ptr::addr_of!(VTD_IGPU_SLPT_L2[1]) as u64,
+        ptr::addr_of!(VTD_IGPU_SLPT_L2[2]) as u64,
+        ptr::addr_of!(VTD_IGPU_SLPT_L2[3]) as u64,
+    ];
     let mut vp = 0usize;
-    while vp < 2 {
+    while vp < 10 {
         let pa = *ro_vtd_pages.as_ptr().add(vp);
         let ro_pte = match encode_leaf_4k(pa, PageRights::ReadOnly, MemType::Wb) {
             Some(v) => v,
@@ -369,6 +642,6 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(acpi: &AcpiInfo, is_hyperviso
         }
     }
     write_cr3(read_cr3());
-    (units, tes_mask, deny_all_mask, ires_mask, igpu_bios_te, used_clflush)
+    (units, tes_mask, deny_all_mask, ires_mask, 0u32, used_clflush, igpu_rep)
 }
 

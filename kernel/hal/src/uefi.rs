@@ -278,6 +278,9 @@ pub(crate) struct AcpiInfo {
     pub(crate) has_pcat_pic: bool,
     pub(crate) has_dmar: bool,
     pub(crate) has_mcfg: bool,
+    pub(crate) igpu_rmrr_base: [u64; 4],
+    pub(crate) igpu_rmrr_limit: [u64; 4],
+    pub(crate) igpu_rmrr_count: usize,
 }
 
 #[inline(never)]
@@ -296,6 +299,9 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
         has_pcat_pic: true,
         has_dmar: false,
         has_mcfg: false,
+        igpu_rmrr_base: [0; 4],
+        igpu_rmrr_limit: [0; 4],
+        igpu_rmrr_count: 0,
     };
     let mut rsdp: *const u8 = ptr::null();
     let mut i = 0usize;
@@ -368,6 +374,39 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
                         info.dmar1_base = reg_base;
                         info.dmar1_incl_all = (dflags & 1) != 0;
                         info.dmar1_igpu_only_scope = is_igpu_only;
+                    }
+                } else if stype == 1 && slen >= 24 {
+                    // ACPI DMAR RMRR (type 1): collect reserved memory ranges scoped to iGPU {00:02.0}
+                    let seg_num = r_u16(tbl, off.wrapping_add(6));
+                    let r_base = r_u64(tbl, off.wrapping_add(8));
+                    let r_limit = r_u64(tbl, off.wrapping_add(16));
+                    if seg_num == 0 && r_base <= r_limit && info.igpu_rmrr_count < 4 {
+                        let mut ds = off.wrapping_add(24);
+                        let end = off.wrapping_add(slen);
+                        let mut matches_igpu = false;
+                        while ds.wrapping_add(8) <= end {
+                            let dtype = r_u8(tbl, ds);
+                            let dlen = r_u8(tbl, ds.wrapping_add(1)) as usize;
+                            if dlen < 8 || ds.wrapping_add(dlen) > end {
+                                break;
+                            }
+                            if dtype == 1
+                                && dlen == 8
+                                && r_u8(tbl, ds.wrapping_add(5)) == 0
+                                && r_u8(tbl, ds.wrapping_add(6)) == 2
+                                && r_u8(tbl, ds.wrapping_add(7)) == 0
+                            {
+                                matches_igpu = true;
+                                break;
+                            }
+                            ds = ds.wrapping_add(dlen);
+                        }
+                        if matches_igpu {
+                            let k = info.igpu_rmrr_count;
+                            *info.igpu_rmrr_base.as_mut_ptr().add(k) = r_base;
+                            *info.igpu_rmrr_limit.as_mut_ptr().add(k) = r_limit;
+                            info.igpu_rmrr_count = k.wrapping_add(1);
+                        }
                     }
                 }
                 off = off.wrapping_add(slen);

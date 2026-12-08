@@ -48,7 +48,26 @@ use crate::ring3::{
     zero_dom2_col,
 };
 use crate::uefi::{collect_and_exit_boot, AcpiInfo, PeLayout};
-use crate::iommu::seal_intel_vtd_and_unmap_dmar;
+
+static mut BOOT_ACPI_STORAGE: Option<AcpiInfo> = None;
+static mut BOOT_PE_STORAGE: Option<PeLayout> = None;
+
+#[inline(always)]
+unsafe fn boot_acpi() -> &'static AcpiInfo {
+    match (*core::ptr::addr_of!(BOOT_ACPI_STORAGE)).as_ref() {
+        Some(a) => a,
+        None => crate::cpu::fatal_halt("FATAL: BOOT_ACPI_STORAGE uninitialized\n"),
+    }
+}
+
+#[inline(always)]
+unsafe fn boot_pe() -> &'static PeLayout {
+    match (*core::ptr::addr_of!(BOOT_PE_STORAGE)).as_ref() {
+        Some(p) => p,
+        None => crate::cpu::fatal_halt("FATAL: BOOT_PE_STORAGE uninitialized\n"),
+    }
+}
+use crate::iommu::{seal_intel_vtd_and_unmap_dmar, IgpuSlptReport};
 
 /// Distinct physical address newtype (no `Default`).
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -203,6 +222,7 @@ pub struct VtdSealReport {
     pub ires_mask: u32,
     pub igpu_bios_te: u32,
     pub clflush: bool,
+    pub igpu_slpt: IgpuSlptReport,
 }
 
 #[derive(Copy, Clone)]
@@ -267,19 +287,16 @@ impl UefiBoot {
 /// Phase 1: UEFI BootServices exited (`IF=0`), ACPI + GOP + PE W^X layout parsed.
 pub struct ExitedBoot {
     info: BootInfo,
-    acpi: AcpiInfo,
-    pe: PeLayout,
     _sealed: (),
 }
 
 impl ExitedBoot {
     pub(crate) fn new(info: BootInfo, acpi: AcpiInfo, pe: PeLayout) -> Self {
-        Self {
-            info,
-            acpi,
-            pe,
-            _sealed: (),
+        unsafe {
+            *core::ptr::addr_of_mut!(BOOT_ACPI_STORAGE) = Some(acpi);
+            *core::ptr::addr_of_mut!(BOOT_PE_STORAGE) = Some(pe);
         }
+        Self { info, _sealed: () }
     }
 
     pub fn info(&self) -> &BootInfo {
@@ -337,8 +354,6 @@ impl ExitedBoot {
             (
                 CpuSealed {
                     info: self.info,
-                    acpi: self.acpi,
-                    pe: self.pe,
                     timer_mode,
                     _sealed: (),
                 },
@@ -351,8 +366,6 @@ impl ExitedBoot {
 /// Phase 2: CPU guards checked + GDT/TSS/IDT sealed.
 pub struct CpuSealed {
     info: BootInfo,
-    acpi: AcpiInfo,
-    pe: PeLayout,
     timer_mode: TimerMode,
     _sealed: (),
 }
@@ -375,11 +388,11 @@ impl CpuSealed {
 
             let mut pt_pool = PtPool::new(PT_POOL_COUNT);
             let (audited_leaves, split_pts, cap_audited) = setup_m2b_paging_and_pat(
-                &self.pe,
+                boot_pe(),
                 self.info.gop.fb_base.raw(),
                 self.info.gop.fb_size,
                 apic_info.phys_base,
-                &self.acpi,
+                boot_acpi(),
                 &mut pt_pool,
             );
             let pg_rep = PagingReport {
@@ -397,8 +410,6 @@ impl CpuSealed {
             (
                 PagingSealed {
                     info: self.info,
-                    acpi: self.acpi,
-                    pe: self.pe,
                     timer_mode: self.timer_mode,
                     apic_phys_base: apic_info.phys_base,
                     is_x2apic: apic_info.is_x2apic,
@@ -416,8 +427,6 @@ impl CpuSealed {
 /// Phase 3: Kernel page tables, CR0.WP, T8, and `IA32_SPEC_CTRL` sealed.
 pub struct PagingSealed {
     info: BootInfo,
-    acpi: AcpiInfo,
-    pe: PeLayout,
     timer_mode: TimerMode,
     apic_phys_base: u64,
     is_x2apic: bool,
@@ -437,20 +446,18 @@ impl PagingSealed {
                 usize::MAX
             };
             let stats = seal_pci_and_unmap_ecam(
-                self.acpi.ecam_base,
+                boot_acpi().ecam_base,
                 fb_gi_seal,
                 fb_base,
                 fb_size,
                 self.apic_phys_base,
-                &self.acpi,
-                &self.pe,
+                boot_acpi(),
+                boot_pe(),
                 &mut self.pt_pool,
             );
             (
                 PciSealed {
                     info: self.info,
-                    acpi: self.acpi,
-                    pe: self.pe,
                     timer_mode: self.timer_mode,
                     apic_phys_base: self.apic_phys_base,
                     is_x2apic: self.is_x2apic,
@@ -466,8 +473,6 @@ impl PagingSealed {
 /// Phase 4: PCIe bus masters/interrupts quiesced and ECAM unmapped.
 pub struct PciSealed {
     info: BootInfo,
-    acpi: AcpiInfo,
-    pe: PeLayout,
     timer_mode: TimerMode,
     apic_phys_base: u64,
     is_x2apic: bool,
@@ -479,8 +484,14 @@ impl PciSealed {
     /// Consumes `PciSealed`, seals Intel VT-d deny-all DMA + IRE=1, and unmaps DMAR MMIO.
     pub fn seal_vtd_and_unmap_dmar(self) -> (VtdLocked, VtdSealReport, KernelPtSweepReport) {
         unsafe {
-            let (units, tes_mask, deny_all_mask, ires_mask, igpu_bios_te, clflush) =
-                seal_intel_vtd_and_unmap_dmar(&self.acpi, self.info.features.is_hypervisor);
+            let (units, tes_mask, deny_all_mask, ires_mask, igpu_bios_te, clflush, igpu_slpt) =
+                seal_intel_vtd_and_unmap_dmar(
+                    boot_acpi(),
+                    boot_pe(),
+                    self.info.gop.fb_base.raw(),
+                    self.info.gop.fb_size,
+                    self.info.features.is_hypervisor,
+                );
             let rep = VtdSealReport {
                 units,
                 tes_mask,
@@ -488,19 +499,19 @@ impl PciSealed {
                 ires_mask,
                 igpu_bios_te,
                 clflush,
+                igpu_slpt,
             };
 
             // Exhaustive 4-level Verus-proved hardware sweep of live Kernel CR3 AFTER ECAM & DMAR unmap!
-            let sweep_rep = sweep_kernel_cr3_exhaustive(&self.pe);
+            let sweep_rep = sweep_kernel_cr3_exhaustive(boot_pe());
 
             // Planted Fault #5 (DMAR) and #3 (ECAM) hooks (no-ops in normal builds)
-            faults::maybe_trigger_dmar_fault(self.acpi.dmar0_base);
-            faults::maybe_trigger_ecam_fault(self.acpi.ecam_base);
+            faults::maybe_trigger_dmar_fault(boot_acpi().dmar0_base);
+            faults::maybe_trigger_ecam_fault(boot_acpi().ecam_base);
 
             (
                 VtdLocked {
                     info: self.info,
-                    acpi: self.acpi,
                     timer_mode: self.timer_mode,
                     apic_phys_base: self.apic_phys_base,
                     is_x2apic: self.is_x2apic,
@@ -518,7 +529,6 @@ impl PciSealed {
 /// Phase 5: Intel VT-d DMA & Interrupt Remapping locked and DMAR unmapped.
 pub struct VtdLocked {
     info: BootInfo,
-    acpi: AcpiInfo,
     timer_mode: TimerMode,
     apic_phys_base: u64,
     is_x2apic: bool,
@@ -532,7 +542,7 @@ impl VtdLocked {
     pub fn init_apic_and_timer(self) -> (TimerReady, TimerInitReport, Rate) {
         unsafe {
             let (rep, rate) = init_lapic_and_timers(
-                &self.acpi,
+                boot_acpi(),
                 self.apic_phys_base,
                 self.is_x2apic,
                 self.timer_mode,

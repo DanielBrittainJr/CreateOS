@@ -115,6 +115,14 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
     log_dec(vtd_rep.igpu_bios_te as u64);
     log_str(" clflush=");
     log_dec(vtd_rep.clflush as u64);
+    log_str("\nVTD_IGPU_SLPT: OK bdf=00:02.0 levels=");
+    log_dec(vtd_rep.igpu_slpt.agaw_levels as u64);
+    log_str(" fb_2m=");
+    log_dec(vtd_rep.igpu_slpt.fb_2m_pages as u64);
+    log_str(" rmrr=");
+    log_dec(vtd_rep.igpu_slpt.rmrr_ranges as u64);
+    log_str(" ro=1 disjoint=1 hw=");
+    log_dec(vtd_rep.igpu_slpt.installed_on_hw as u64);
     log_str("\nDMAR_UNMAPPED: OK\nKERNEL_PT_SWEEP: OK leaves_2m=");
     log_dec(pt_sweep.leaves_2m);
     log_str(" leaves_4k=");

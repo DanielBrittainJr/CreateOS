@@ -1,0 +1,876 @@
+//! Layer 1 HAL — Zero-cost hardware newtypes and unforgeable affine boot typestates.
+//!
+//! Structural AI-mistake-proofing (Tock + Theseus + Rule E8):
+//! - Distinct newtypes (`PhysAddr`, `VirtAddr`, `DomainCr3`, `TscTicks`) have NO `Default`
+//!   zero value so raw integers cannot be silently swapped across address spaces.
+//! - Linear boot typestates (`UefiBoot -> ExitedBoot -> CpuSealed -> PagingSealed ->
+//!   PciSealed -> VtdLocked -> TimerReady -> KernelRuntime`) are non-`Copy`, non-`Clone`,
+//!   and have private `_sealed: ()` fields. Safe code in `kernel_core` physically cannot
+//!   forge a token or enter Ring 3 before paging, PCI, and VT-d are sealed.
+//! - `ValidatedDom1Slot` can ONLY be minted after Verus `LiveSwapSlot` + post-seal
+//!   `validate_block` pass on the sealed `U_RX` page (`ud2`-only, `ret` banned).
+
+use core::ffi::c_void;
+use core::ptr;
+
+use boot_guards::{
+    check_boot_cpu_guards, parse_apic_base, BootGuardErr, Rate, TimerMode,
+};
+use cap_pt::PtPool;
+use ptable::{pdpt_index, MAX_PHYS_ADDR};
+use validator::{LiveSwapSlot, ValidateErr, BlockReport};
+
+use crate::apic::{
+    init_lapic_and_timers, read_beat_irq_count, read_spurious_irq_count, wait_until_beat_target,
+    APIC_IS_X2, APIC_PHYS_BASE,
+};
+use crate::cpu::{
+    apply_pre_cr3_minimal_bits, apply_t8_and_spec_ctrl, clear_debug_regs, enable_avx2_xcr0,
+    fatal_halt, rdmsr, read_cr0, read_cr4, read_cs,
+};
+use crate::faults;
+use crate::kpti::{
+    build_and_seal_clean_xsave_page, setup_gdt_tss_idt, verify_kpti_section_bounds,
+    KPTI_ENTRY_STACK, KPTI_GDT_PAGE,
+};
+use crate::paging::{
+    build_and_audit_kpti_domains, init_dom1_column_sentinels, isolate_col_a_and_unmap_col_b,
+    restore_col_b_ro_and_read, setup_m2b_paging_and_pat, COL_A_PAGE, KERNEL_SECRET_PAGE,
+    PT_POOL_COUNT,
+};
+use crate::pci::{seal_pci_and_unmap_ecam, PciSealStats};
+use crate::ring3::{
+    paint_gop_heartbeat, paint_optical_telemetry_bar, read_dom1_col_u32_at, read_dom1_col_u64_at,
+    read_dom2_col_u32_at, read_dom2_col_u64_at, run_dom1_once_raw, run_dom2_once_raw,
+    stage_dom1_code_sealed, stage_dom2_code, write_dom1_col_u32_at, write_dom1_col_u64_at,
+    write_dom2_col_u32_at, write_dom2_col_u64_at, write_dom2_ro_col_u64, zero_dom1_col_prefix,
+    zero_dom2_col,
+};
+use crate::uefi::{collect_and_exit_boot, AcpiInfo, PeLayout};
+use crate::iommu::seal_intel_vtd_and_unmap_dmar;
+
+/// Distinct physical address newtype (no `Default`).
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct PhysAddr(u64);
+
+impl PhysAddr {
+    #[inline(always)]
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    #[inline(always)]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// Distinct virtual address newtype (no `Default`).
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct VirtAddr(u64);
+
+impl VirtAddr {
+    #[inline(always)]
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    #[inline(always)]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// Distinct KPTI domain CR3 physical address (no `Default`).
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct DomainCr3(u64);
+
+impl DomainCr3 {
+    #[inline(always)]
+    pub(crate) const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    #[inline(always)]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// Distinct TSC timestamp counter value (no `Default`).
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub struct TscTicks(u64);
+
+impl TscTicks {
+    #[inline(always)]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    #[inline(always)]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// Safe read-only snapshot of a Ring-3 trap frame returned to `kernel_core`.
+#[derive(Copy, Clone)]
+pub struct TrapInfo {
+    pub vec: u64,
+    pub err: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub user_rflags: u64,
+    pub user_rsp: u64,
+    pub user_ss: u64,
+    pub cr2: u64,
+    pub ring0_rflags: u64,
+    pub rax: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct GopInfo {
+    pub fb_base: PhysAddr,
+    pub fb_size: u64,
+    pub h_res: u32,
+    pub v_res: u32,
+    pub ppsl: u32,
+}
+
+#[derive(Copy, Clone)]
+pub struct CpuFeatures {
+    pub has_smep: bool,
+    pub has_smap: bool,
+    pub has_umip: bool,
+    pub has_md_clear: bool,
+    pub has_ibrs_ibpb: bool,
+    pub is_hypervisor: bool,
+    pub has_tsc_deadline: bool,
+    pub has_inv_tsc: bool,
+    pub crystal_tsc_hz: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct BootInfo {
+    pub image_base: PhysAddr,
+    pub image_size: u64,
+    pub gop: GopInfo,
+    pub ecam_base: PhysAddr,
+    pub dmar0_base: PhysAddr,
+    pub dmar1_base: PhysAddr,
+    pub pe_sections: u64,
+    pub features: CpuFeatures,
+}
+
+#[derive(Copy, Clone)]
+pub struct GdtSealReport {
+    pub old_cs: u16,
+    pub alias_slot: usize,
+    pub new_cs: u16,
+}
+
+#[derive(Copy, Clone)]
+pub struct PagingReport {
+    pub pat_msr: u64,
+    pub cr0_wp: u64,
+    pub audited_leaves: u64,
+    pub split_pts: u64,
+    pub cap_audited: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct T8SealReport {
+    pub cr0: u64,
+    pub cr4: u64,
+    pub efer: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct SpecCtrlReport {
+    pub spec_ctrl_val: u64,
+    pub has_ibrs_ibpb: bool,
+    pub bsp_core_type: u32,
+}
+
+#[derive(Copy, Clone)]
+pub struct VtdSealReport {
+    pub units: u32,
+    pub tes_mask: u32,
+    pub deny_all_mask: u32,
+    pub ires_mask: u32,
+    pub igpu_bios_te: u32,
+    pub clflush: bool,
+}
+
+#[derive(Copy, Clone)]
+pub struct TimerInitReport {
+    pub apic_phys_base: u64,
+    pub ioapic_masked: u32,
+    pub beat_ticks: u64,
+    pub beat_rem: u64,
+    pub tsc_hz: u64,
+    pub lapic_hz: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct KptiDomainsReport {
+    pub dom1_cr3: DomainCr3,
+    pub dom2_cr3: DomainCr3,
+    pub audited_entries: u64,
+    pub do_verw: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct HostileTargetAddrs {
+    pub kernel_secret: PhysAddr,
+    pub kpti_gdt: PhysAddr,
+    pub kpti_entry_stack: PhysAddr,
+    pub dom1_col_a: PhysAddr,
+}
+
+#[derive(Copy, Clone)]
+pub struct Avx2SealReport {
+    pub xcr0: u64,
+    pub xsave_sz: u32,
+    pub mxcsr: u32,
+    pub xstate_bv: u64,
+}
+
+// ===========================================================================
+// Linear Affine Boot Typestates (non-Copy, non-Clone, private constructors)
+// ===========================================================================
+
+/// Phase 0: Raw UEFI handoff token. Consumed once by `exit_boot_services()`.
+pub struct UefiBoot {
+    image_handle: *mut c_void,
+    st_raw: *mut c_void,
+    _sealed: (),
+}
+
+impl UefiBoot {
+    pub(crate) unsafe fn from_raw(image_handle: *mut c_void, st_raw: *mut c_void) -> Self {
+        Self {
+            image_handle,
+            st_raw,
+            _sealed: (),
+        }
+    }
+
+    pub fn collect_and_exit(self) -> ExitedBoot {
+        unsafe { collect_and_exit_boot(self.image_handle, self.st_raw) }
+    }
+}
+
+/// Phase 1: UEFI BootServices exited (`IF=0`), ACPI + GOP + PE W^X layout parsed.
+pub struct ExitedBoot {
+    info: BootInfo,
+    acpi: AcpiInfo,
+    pe: PeLayout,
+    _sealed: (),
+}
+
+impl ExitedBoot {
+    pub(crate) fn new(info: BootInfo, acpi: AcpiInfo, pe: PeLayout) -> Self {
+        Self {
+            info,
+            acpi,
+            pe,
+            _sealed: (),
+        }
+    }
+
+    pub fn info(&self) -> &BootInfo {
+        &self.info
+    }
+
+    /// Consumes `ExitedBoot`, verifies Verus `boot_guards`, enforces SMEP/SMAP/UMIP + `.kpti`
+    /// bounds, clears debug registers, and seals the two-step GDT + TSS + 256-vector IDT.
+    pub fn seal_cpu_and_gdt(self) -> (CpuSealed, GdtSealReport) {
+        unsafe {
+            let cr0 = read_cr0();
+            let cr4 = read_cr4();
+            let efer = rdmsr(0xC000_0080);
+            let timer_mode = match check_boot_cpu_guards(
+                cr0,
+                cr4,
+                efer,
+                self.info.features.has_inv_tsc,
+                self.info.features.has_tsc_deadline,
+                self.info.features.is_hypervisor,
+            ) {
+                Ok(m) => m,
+                Err(err) => {
+                    let msg = match err {
+                        BootGuardErr::Cr0NotPagedOrProtected => "FATAL: Verus boot_guards err=1 (CR0)\n",
+                        BootGuardErr::Cr4UnsupportedLA57 => "FATAL: Verus boot_guards err=2 (LA57)\n",
+                        BootGuardErr::Cr4UnsupportedPCIDE => "FATAL: Verus boot_guards err=9 (PCIDE)\n",
+                        BootGuardErr::Cr4UnsupportedCET => "FATAL: Verus boot_guards err=3 (CET)\n",
+                        BootGuardErr::Cr4UnsupportedPKS => "FATAL: Verus boot_guards err=4 (PKS)\n",
+                        BootGuardErr::Cr4UnsupportedFRED => "FATAL: Verus boot_guards err=5 (FRED)\n",
+                        BootGuardErr::EferNotLongMode => "FATAL: Verus boot_guards err=6 (EFER)\n",
+                        BootGuardErr::MissingInvariantTscOnBareMetal => "FATAL: Verus boot_guards err=7 (InvTSC)\n",
+                        BootGuardErr::MissingTscDeadlineOnBareMetal => "FATAL: Verus boot_guards err=8 (TscDeadline)\n",
+                    };
+                    fatal_halt(msg);
+                }
+            };
+
+            apply_pre_cr3_minimal_bits();
+            if !self.info.features.has_smep
+                || !self.info.features.has_smap
+                || !self.info.features.has_umip
+            {
+                fatal_halt("FATAL: CPU missing mandatory SMEP/SMAP/UMIP hardware isolation\n");
+            }
+            verify_kpti_section_bounds();
+            clear_debug_regs();
+
+            let (old_cs, alias_slot) = setup_gdt_tss_idt();
+            let report = GdtSealReport {
+                old_cs,
+                alias_slot,
+                new_cs: read_cs(),
+            };
+            (
+                CpuSealed {
+                    info: self.info,
+                    acpi: self.acpi,
+                    pe: self.pe,
+                    timer_mode,
+                    _sealed: (),
+                },
+                report,
+            )
+        }
+    }
+}
+
+/// Phase 2: CPU guards checked + GDT/TSS/IDT sealed.
+pub struct CpuSealed {
+    info: BootInfo,
+    acpi: AcpiInfo,
+    pe: PeLayout,
+    timer_mode: TimerMode,
+    _sealed: (),
+}
+
+impl CpuSealed {
+    pub fn info(&self) -> &BootInfo {
+        &self.info
+    }
+
+    /// Consumes `CpuSealed`, builds 4-level kernel page tables + PAT1=WC + `cap_pt` audit,
+    /// loads CR3, pins T8 control regs, zeroes SYSCALL/SYSENTER MSRs, and locks `IA32_SPEC_CTRL`.
+    pub fn seal_paging_and_t8(self) -> (PagingSealed, PagingReport, T8SealReport, SpecCtrlReport) {
+        unsafe {
+            let apic_info = parse_apic_base(rdmsr(0x1B));
+            if !apic_info.is_enabled {
+                fatal_halt("FATAL: LAPIC not enabled\n");
+            }
+            ptr::write_volatile(ptr::addr_of_mut!(APIC_PHYS_BASE), apic_info.phys_base);
+            ptr::write_volatile(ptr::addr_of_mut!(APIC_IS_X2), apic_info.is_x2apic as u32);
+
+            let mut pt_pool = PtPool::new(PT_POOL_COUNT);
+            let (audited_leaves, split_pts, cap_audited) = setup_m2b_paging_and_pat(
+                &self.pe,
+                self.info.gop.fb_base.raw(),
+                self.info.gop.fb_size,
+                apic_info.phys_base,
+                &self.acpi,
+                &mut pt_pool,
+            );
+            let pg_rep = PagingReport {
+                pat_msr: rdmsr(0x277),
+                cr0_wp: ((read_cr0() >> 16) & 1) as u64,
+                audited_leaves,
+                split_pts,
+                cap_audited,
+            };
+            let (t8_rep, spec_rep) = apply_t8_and_spec_ctrl(&self.info.features);
+
+            // Planted Fault #4 hook (no-op unless `--cfg plant_gdt_ro_fault`)
+            faults::maybe_trigger_gdt_ro_fault();
+
+            (
+                PagingSealed {
+                    info: self.info,
+                    acpi: self.acpi,
+                    pe: self.pe,
+                    timer_mode: self.timer_mode,
+                    apic_phys_base: apic_info.phys_base,
+                    is_x2apic: apic_info.is_x2apic,
+                    pt_pool,
+                    _sealed: (),
+                },
+                pg_rep,
+                t8_rep,
+                spec_rep,
+            )
+        }
+    }
+}
+
+/// Phase 3: Kernel page tables, CR0.WP, T8, and `IA32_SPEC_CTRL` sealed.
+pub struct PagingSealed {
+    info: BootInfo,
+    acpi: AcpiInfo,
+    pe: PeLayout,
+    timer_mode: TimerMode,
+    apic_phys_base: u64,
+    is_x2apic: bool,
+    pt_pool: PtPool,
+    _sealed: (),
+}
+
+impl PagingSealed {
+    /// Consumes `PagingSealed`, quiesces all 256 PCIe buses + NVMe, and unmaps ECAM.
+    pub fn seal_pci_and_unmap_ecam(mut self) -> (PciSealed, PciSealStats) {
+        unsafe {
+            let fb_base = self.info.gop.fb_base.raw();
+            let fb_size = self.info.gop.fb_size;
+            let fb_gi_seal = if fb_base != 0 && fb_size != 0 && fb_base < MAX_PHYS_ADDR {
+                pdpt_index(fb_base)
+            } else {
+                usize::MAX
+            };
+            let stats = seal_pci_and_unmap_ecam(
+                self.acpi.ecam_base,
+                fb_gi_seal,
+                fb_base,
+                fb_size,
+                self.apic_phys_base,
+                &self.acpi,
+                &self.pe,
+                &mut self.pt_pool,
+            );
+            (
+                PciSealed {
+                    info: self.info,
+                    acpi: self.acpi,
+                    timer_mode: self.timer_mode,
+                    apic_phys_base: self.apic_phys_base,
+                    is_x2apic: self.is_x2apic,
+                    pci_stats: stats,
+                    _sealed: (),
+                },
+                stats,
+            )
+        }
+    }
+}
+
+/// Phase 4: PCIe bus masters/interrupts quiesced and ECAM unmapped.
+pub struct PciSealed {
+    info: BootInfo,
+    acpi: AcpiInfo,
+    timer_mode: TimerMode,
+    apic_phys_base: u64,
+    is_x2apic: bool,
+    pci_stats: PciSealStats,
+    _sealed: (),
+}
+
+impl PciSealed {
+    /// Consumes `PciSealed`, seals Intel VT-d deny-all DMA + IRE=1, and unmaps DMAR MMIO.
+    pub fn seal_vtd_and_unmap_dmar(self) -> (VtdLocked, VtdSealReport) {
+        unsafe {
+            let (units, tes_mask, deny_all_mask, ires_mask, igpu_bios_te, clflush) =
+                seal_intel_vtd_and_unmap_dmar(&self.acpi, self.info.features.is_hypervisor);
+            let rep = VtdSealReport {
+                units,
+                tes_mask,
+                deny_all_mask,
+                ires_mask,
+                igpu_bios_te,
+                clflush,
+            };
+
+            // Planted Fault #5 (DMAR) and #3 (ECAM) hooks (no-ops in normal builds)
+            faults::maybe_trigger_dmar_fault(self.acpi.dmar0_base);
+            faults::maybe_trigger_ecam_fault(self.acpi.ecam_base);
+
+            (
+                VtdLocked {
+                    info: self.info,
+                    acpi: self.acpi,
+                    timer_mode: self.timer_mode,
+                    apic_phys_base: self.apic_phys_base,
+                    is_x2apic: self.is_x2apic,
+                    pci_stats: self.pci_stats,
+                    vtd_report: rep,
+                    _sealed: (),
+                },
+                rep,
+            )
+        }
+    }
+}
+
+/// Phase 5: Intel VT-d DMA & Interrupt Remapping locked and DMAR unmapped.
+pub struct VtdLocked {
+    info: BootInfo,
+    acpi: AcpiInfo,
+    timer_mode: TimerMode,
+    apic_phys_base: u64,
+    is_x2apic: bool,
+    pci_stats: PciSealStats,
+    vtd_report: VtdSealReport,
+    _sealed: (),
+}
+
+impl VtdLocked {
+    /// Consumes `VtdLocked`, masks 8259/IOAPIC/LAPIC LVTs, and calibrates beat timers.
+    pub fn init_apic_and_timer(self) -> (TimerReady, TimerInitReport, Rate) {
+        unsafe {
+            let (rep, rate) = init_lapic_and_timers(
+                &self.acpi,
+                self.apic_phys_base,
+                self.is_x2apic,
+                self.timer_mode,
+                self.info.features.crystal_tsc_hz,
+            );
+            (
+                TimerReady {
+                    info: self.info,
+                    timer_mode: self.timer_mode,
+                    apic_phys_base: self.apic_phys_base,
+                    is_x2apic: self.is_x2apic,
+                    pci_stats: self.pci_stats,
+                    vtd_report: self.vtd_report,
+                    timer_report: rep,
+                    _sealed: (),
+                },
+                rep,
+                rate,
+            )
+        }
+    }
+}
+
+/// Phase 6: Timers calibrated, ready to construct audited KPTI Ring-3 domains.
+pub struct TimerReady {
+    info: BootInfo,
+    timer_mode: TimerMode,
+    apic_phys_base: u64,
+    is_x2apic: bool,
+    pci_stats: PciSealStats,
+    vtd_report: VtdSealReport,
+    timer_report: TimerInitReport,
+    _sealed: (),
+}
+
+impl TimerReady {
+    /// Consumes `TimerReady`, builds & audits Domain 1 and Domain 2 KPTI page tables,
+    /// and yields the sole `KernelRuntime` capable of staging and executing Ring-3 code.
+    pub fn build_kpti_domains(self) -> (KernelRuntime, KptiDomainsReport) {
+        unsafe {
+            let (d1, d2, audited_entries) =
+                build_and_audit_kpti_domains(self.apic_phys_base, self.info.gop.fb_base.raw());
+            let do_verw = if self.info.features.has_md_clear { 1 } else { 0 };
+            let rep = KptiDomainsReport {
+                dom1_cr3: DomainCr3::new(d1),
+                dom2_cr3: DomainCr3::new(d2),
+                audited_entries,
+                do_verw,
+            };
+            (
+                KernelRuntime {
+                    info: self.info,
+                    timer_mode: self.timer_mode,
+                    is_x2apic: self.is_x2apic,
+                    pci_stats: self.pci_stats,
+                    vtd_report: self.vtd_report,
+                    timer_report: self.timer_report,
+                    dom1_cr3: rep.dom1_cr3,
+                    dom2_cr3: rep.dom2_cr3,
+                    do_verw,
+                    avx2_enabled: false,
+                    _sealed: (),
+                },
+                rep,
+            )
+        }
+    }
+}
+
+/// Unforgeable token proving DOM1's `U_RX` code page was admitted by Verus `LiveSwapSlot`
+/// (closed-CFG `ud2`-terminated, `ret` banned) AND re-validated post-seal directly on `U_RX` RAM.
+pub struct ValidatedDom1Slot {
+    slot: LiveSwapSlot,
+    _sealed: (),
+}
+
+impl ValidatedDom1Slot {
+    pub fn active_len(&self) -> usize {
+        self.slot.active_len()
+    }
+
+    pub fn active_version(&self) -> u64 {
+        self.slot.active_version()
+    }
+
+    pub fn active_hash(&self) -> u64 {
+        self.slot.active_hash()
+    }
+
+    pub fn active_insns(&self) -> usize {
+        self.slot.active_insns()
+    }
+
+    pub fn active_uses_avx2(&self) -> bool {
+        self.slot.active_uses_avx2()
+    }
+
+    pub fn expected_ud2_rip(&self) -> u64 {
+        crate::paging::USER_CODE_VA
+            .wrapping_add(self.slot.active_len() as u64)
+            .wrapping_sub(2)
+    }
+
+    pub fn snapshot(&self) -> LiveSwapSlot {
+        self.slot
+    }
+}
+
+/// Phase 7: Fully sealed kernel runtime. Only methods on `KernelRuntime` can execute Ring-3!
+pub struct KernelRuntime {
+    info: BootInfo,
+    timer_mode: TimerMode,
+    is_x2apic: bool,
+    pci_stats: PciSealStats,
+    vtd_report: VtdSealReport,
+    timer_report: TimerInitReport,
+    dom1_cr3: DomainCr3,
+    dom2_cr3: DomainCr3,
+    do_verw: u64,
+    avx2_enabled: bool,
+    _sealed: (),
+}
+
+impl KernelRuntime {
+    pub fn info(&self) -> &BootInfo {
+        &self.info
+    }
+
+    pub fn timer_report(&self) -> &TimerInitReport {
+        &self.timer_report
+    }
+
+    pub fn vtd_report(&self) -> &VtdSealReport {
+        &self.vtd_report
+    }
+
+    pub fn pci_stats(&self) -> &PciSealStats {
+        &self.pci_stats
+    }
+
+    pub fn avx2_enabled(&self) -> bool {
+        self.avx2_enabled
+    }
+
+    pub fn hostile_target_addrs(&self) -> HostileTargetAddrs {
+        HostileTargetAddrs {
+            kernel_secret: PhysAddr::new(ptr::addr_of!(KERNEL_SECRET_PAGE) as u64),
+            kpti_gdt: PhysAddr::new(ptr::addr_of!(KPTI_GDT_PAGE) as u64),
+            kpti_entry_stack: PhysAddr::new(ptr::addr_of!(KPTI_ENTRY_STACK) as u64),
+            dom1_col_a: PhysAddr::new(ptr::addr_of!(COL_A_PAGE) as u64),
+        }
+    }
+
+    /// Admit & stage the initial `ud2`-terminated DOM1 block through Verus `LiveSwapSlot` +
+    /// post-seal `validate_block` on `U_RX` memory. Also runs planted-fault #1 hook (WP).
+    pub fn admit_initial_dom1(
+        &mut self,
+        bytes: &[u8],
+        max_insns: usize,
+    ) -> Result<(ValidatedDom1Slot, BlockReport), ValidateErr> {
+        let mut slot = LiveSwapSlot::new();
+        let rep = slot.try_admit_and_swap(bytes, max_insns, self.avx2_enabled)?;
+        unsafe {
+            stage_dom1_code_sealed(bytes, &slot);
+            faults::maybe_trigger_wp_fault();
+        }
+        Ok((ValidatedDom1Slot { slot, _sealed: () }, rep))
+    }
+
+    /// Atomic KEdit live swap on an existing `ValidatedDom1Slot`: refusal changes nothing!
+    pub fn try_live_swap_dom1(
+        &mut self,
+        active: &mut ValidatedDom1Slot,
+        bytes: &[u8],
+        max_insns: usize,
+    ) -> Result<BlockReport, ValidateErr> {
+        let rep = active.slot.try_admit_and_swap(bytes, max_insns, self.avx2_enabled)?;
+        unsafe {
+            stage_dom1_code_sealed(bytes, &active.slot);
+        }
+        Ok(rep)
+    }
+
+    /// Enable AVX2/XSAVE (`CR4.OSXSAVE=1`, `XCR0=0x7`) and build/audit/seal `S_RO` clean XSAVE page.
+    pub fn enable_avx2_and_seal_xsave(&mut self) -> Avx2SealReport {
+        unsafe {
+            let (xcr0, xsave_sz) = enable_avx2_xcr0(&self.info.features);
+            let (mxcsr, xstate_bv) = build_and_seal_clean_xsave_page();
+            self.avx2_enabled = true;
+            faults::maybe_trigger_xsave_ro_fault();
+            Avx2SealReport {
+                xcr0,
+                xsave_sz,
+                mxcsr,
+                xstate_bv,
+            }
+        }
+    }
+
+    /// Execute DOM1 in Ring 3 ONLY with a valid `ValidatedDom1Slot` proof token!
+    pub fn run_dom1_ud2(
+        &mut self,
+        _slot: &ValidatedDom1Slot,
+        arg_rcx: VirtAddr,
+        arg_rdx: u64,
+        preempt_ticks: u64,
+    ) -> (TrapInfo, TscTicks) {
+        unsafe {
+            let (tr, dl) = run_dom1_once_raw(
+                self.dom1_cr3.raw(),
+                arg_rcx.raw(),
+                arg_rdx,
+                self.do_verw,
+                preempt_ticks,
+                self.timer_mode,
+                self.is_x2apic,
+                self.timer_report.tsc_hz,
+                self.timer_report.lapic_hz,
+            );
+            (tr, TscTicks::from_raw(dl))
+        }
+    }
+
+    /// Stage & execute a hostile sandbox payload in isolated DOM2 (self-test only).
+    pub fn run_dom2_hostile(
+        &mut self,
+        code: &[u8],
+        preempt_ticks: u64,
+    ) -> (TrapInfo, TscTicks) {
+        unsafe {
+            stage_dom2_code(code);
+            let (tr, dl) = run_dom2_once_raw(
+                self.dom2_cr3.raw(),
+                self.do_verw,
+                preempt_ticks,
+                self.timer_mode,
+                self.is_x2apic,
+                self.timer_report.tsc_hz,
+                self.timer_report.lapic_hz,
+            );
+            (tr, TscTicks::from_raw(dl))
+        }
+    }
+
+    pub fn init_dom1_sentinels(&mut self, sentinel: u64, ro_magic: u64) {
+        unsafe { init_dom1_column_sentinels(sentinel, ro_magic); }
+    }
+
+    pub fn isolate_dom1_columns_for_beat(&mut self) {
+        unsafe {
+            isolate_col_a_and_unmap_col_b();
+            faults::maybe_trigger_col_isolation_fault();
+        }
+    }
+
+    pub fn restore_col_b_ro_and_read(&mut self) -> u64 {
+        unsafe { restore_col_b_ro_and_read() }
+    }
+
+    pub fn read_dom1_col_u64(&self, index: usize) -> u64 {
+        unsafe { read_dom1_col_u64_at(index) }
+    }
+
+    pub fn read_dom1_col_u32(&self, byte_off: usize) -> u32 {
+        unsafe { read_dom1_col_u32_at(byte_off) }
+    }
+
+    pub fn write_dom1_col_u64(&mut self, index: usize, val: u64) {
+        unsafe { write_dom1_col_u64_at(index, val); }
+    }
+
+    pub fn write_dom1_col_u32(&mut self, byte_off: usize, val: u32) {
+        unsafe { write_dom1_col_u32_at(byte_off, val); }
+    }
+
+    pub fn fill_dom1_col_prefix(&mut self, val: u8, len: usize) {
+        unsafe { zero_dom1_col_prefix(val, len); }
+    }
+
+    pub fn zero_dom2_col(&mut self) {
+        unsafe { zero_dom2_col(); }
+    }
+
+    pub fn write_dom2_ro_sentinel(&mut self, val: u64) {
+        unsafe { write_dom2_ro_col_u64(val); }
+    }
+
+    pub fn write_dom2_col_u64(&mut self, byte_off: usize, val: u64) {
+        unsafe { write_dom2_col_u64_at(byte_off, val); }
+    }
+
+    pub fn write_dom2_col_u32(&mut self, byte_off: usize, val: u32) {
+        unsafe { write_dom2_col_u32_at(byte_off, val); }
+    }
+
+    pub fn read_dom2_col_u64(&self, byte_off: usize) -> u64 {
+        unsafe { read_dom2_col_u64_at(byte_off) }
+    }
+
+    pub fn read_dom2_col_u32(&self, byte_off: usize) -> u32 {
+        unsafe { read_dom2_col_u32_at(byte_off) }
+    }
+
+    pub fn wait_for_beat_target(&mut self, clock: &mut boot_guards::MonotonicClock, target: u64) {
+        unsafe {
+            wait_until_beat_target(
+                clock,
+                target,
+                self.timer_mode,
+                self.is_x2apic,
+                self.timer_report.tsc_hz,
+                self.timer_report.lapic_hz,
+            );
+        }
+    }
+
+    pub fn beat_irq_count(&self) -> u64 {
+        unsafe { read_beat_irq_count() }
+    }
+
+    pub fn spurious_irq_count(&self) -> u64 {
+        unsafe { read_spurious_irq_count() }
+    }
+
+    pub fn paint_heartbeat(&mut self, beat: u64) {
+        unsafe {
+            paint_gop_heartbeat(
+                self.info.gop.fb_base.raw(),
+                self.info.gop.ppsl,
+                self.info.gop.h_res,
+                self.info.gop.v_res,
+                beat,
+            );
+        }
+    }
+
+    pub fn paint_optical_bar(&mut self, payload: &[u8; 7]) {
+        unsafe {
+            paint_optical_telemetry_bar(
+                self.info.gop.fb_base.raw(),
+                self.info.gop.ppsl,
+                self.info.gop.h_res,
+                self.info.gop.v_res,
+                payload,
+            );
+        }
+    }
+}

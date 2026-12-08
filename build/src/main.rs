@@ -352,6 +352,19 @@ fn run_qemu_once(
     Ok((txt, !res.timed_out))
 }
 
+fn common_kernel_rustc_args() -> Vec<String> {
+    vec![
+        "--edition".into(), "2021".into(),
+        "--target".into(), "x86_64-pc-windows-msvc".into(),
+        "-C".into(), "panic=abort".into(),
+        "-C".into(), "overflow-checks=on".into(),
+        "-C".into(), "opt-level=2".into(),
+        "-C".into(), "target-feature=-sse,-sse2".into(),
+        "-C".into(), "no-vectorize-loops".into(),
+        "-C".into(), "no-vectorize-slp".into(),
+    ]
+}
+
 fn build_kernel_variant(
     lock: &ToolLock,
     root: &Path,
@@ -362,22 +375,151 @@ fn build_kernel_variant(
     cache_dir: &Path,
     metrics: &mut BuildMetrics,
 ) -> Result<(PathBuf, PathBuf), String> {
+    let hal_dir = root.join("kernel").join("hal").join("src");
+    let core_dir = root.join("kernel").join("core").join("src");
+    let hal_root = hal_dir.join("lib.rs");
+    let core_root = core_dir.join("lib.rs");
     let kernel_src = root.join("kernel").join("src").join("main.rs");
+
+    let mut hal_files = Vec::new();
+    collect_rs_recursive(&hal_dir, &mut hal_files)?;
+    let mut core_files = Vec::new();
+    collect_rs_recursive(&core_dir, &mut core_files)?;
+
+    let klib_dir = out_dir.join("kernel-libs").join(esp_subdir);
+    fs::create_dir_all(&klib_dir).map_err(|e| e.to_string())?;
+    let hal_rlib = klib_dir.join("libkernel_hal.rlib");
+    let hal_dep = klib_dir.join("kernel_hal.d");
+    let core_rlib = klib_dir.join("libkernel_core.rlib");
+    let core_dep = klib_dir.join("kernel_core.d");
+
+    // -----------------------------------------------------------------------
+    // Layer 1: `kernel_hal` (rlib) — links ONLY Layer 0 Verus crates (NO kernel_core!)
+    // -----------------------------------------------------------------------
+    let mut hal_args = common_kernel_rustc_args();
+    hal_args.push("--crate-type=rlib".into());
+    hal_args.push("--crate-name=kernel_hal".into());
+    let mut hal_inputs: Vec<PathBuf> = hal_files
+        .iter()
+        .filter(|p| *p != &hal_root)
+        .cloned()
+        .collect();
+    for (cname, rpath) in rlibs {
+        if cname == "slots" {
+            continue; // HAL does not depend on slots
+        }
+        hal_args.push("--extern".into());
+        hal_args.push(format!("{cname}={}", rpath.display()));
+        hal_inputs.push(rpath.clone());
+    }
+    for cfg in extra_cfgs {
+        hal_args.push("--cfg".into());
+        hal_args.push((*cfg).into());
+    }
+    hal_args.push("-L".into());
+    hal_args.push(format!("dependency={}", lock.verus_core_dir.display()));
+    hal_args.push("-L".into());
+    hal_args.push(format!("dependency={}", out_dir.join("verified").display()));
+
+    let hal_outputs = vec![("libkernel_hal.rlib".into(), hal_rlib.clone())];
+    let hal_job = format!("kernel_hal:{esp_subdir}");
+    let hal_res = compile_rustc_with_depfile(
+        lock,
+        root,
+        &hal_job,
+        &hal_root,
+        &hal_inputs,
+        &hal_args,
+        &hal_outputs,
+        &hal_dep,
+        cache_dir,
+        Duration::from_secs(60),
+    )?;
+    if !hal_res.undeclared_reads.is_empty() {
+        return Err(format!(
+            "R3 UNDECLARED READS in {hal_job}: {:?}",
+            hal_res.undeclared_reads
+        ));
+    }
+    if !hal_res.ok {
+        return Err(format!("FAIL compiling {hal_job}:\n{}", hal_res.log));
+    }
+    if hal_res.cache_hit {
+        metrics.rustc_cached += 1;
+    } else {
+        metrics.rustc_executed += 1;
+    }
+
+    // -----------------------------------------------------------------------
+    // Layer 2: `kernel_core` (rlib) — ENFORCED `-F unsafe-code` by rustc itself!
+    // -----------------------------------------------------------------------
+    let mut core_args = common_kernel_rustc_args();
+    core_args.push("--crate-type=rlib".into());
+    core_args.push("--crate-name=kernel_core".into());
+    core_args.push("-F".into());
+    core_args.push("unsafe-code".into());
+    let mut core_inputs: Vec<PathBuf> = core_files
+        .iter()
+        .filter(|p| *p != &core_root)
+        .cloned()
+        .collect();
+    for cname in ["boot_guards", "slots", "validator"] {
+        if let Some(rpath) = rlibs.get(cname) {
+            core_args.push("--extern".into());
+            core_args.push(format!("{cname}={}", rpath.display()));
+            core_inputs.push(rpath.clone());
+        }
+    }
+    core_args.push("--extern".into());
+    core_args.push(format!("kernel_hal={}", hal_rlib.display()));
+    core_inputs.push(hal_rlib.clone());
+    core_args.push("-L".into());
+    core_args.push(format!("dependency={}", lock.verus_core_dir.display()));
+    core_args.push("-L".into());
+    core_args.push(format!("dependency={}", out_dir.join("verified").display()));
+    core_args.push("-L".into());
+    core_args.push(format!("dependency={}", klib_dir.display()));
+
+    let core_outputs = vec![("libkernel_core.rlib".into(), core_rlib.clone())];
+    let core_job = format!("kernel_core:{esp_subdir}");
+    let core_res = compile_rustc_with_depfile(
+        lock,
+        root,
+        &core_job,
+        &core_root,
+        &core_inputs,
+        &core_args,
+        &core_outputs,
+        &core_dep,
+        cache_dir,
+        Duration::from_secs(60),
+    )?;
+    if !core_res.undeclared_reads.is_empty() {
+        return Err(format!(
+            "R3 UNDECLARED READS in {core_job}: {:?}",
+            core_res.undeclared_reads
+        ));
+    }
+    if !core_res.ok {
+        return Err(format!("FAIL compiling {core_job}:\n{}", core_res.log));
+    }
+    if core_res.cache_hit {
+        metrics.rustc_cached += 1;
+    } else {
+        metrics.rustc_executed += 1;
+    }
+
+    // -----------------------------------------------------------------------
+    // Layer 3: `kernel` UEFI binary (`kernel/src/main.rs`, thin ~30-line entry)
+    // -----------------------------------------------------------------------
     let esp_boot = out_dir.join(esp_subdir).join("EFI").join("BOOT");
     fs::create_dir_all(&esp_boot).map_err(|e| e.to_string())?;
     let efi_out = esp_boot.join("BOOTX64.EFI");
     let map_out = out_dir.join(format!("kernel-{esp_subdir}.map"));
     let dep_out = out_dir.join(format!("kernel-{esp_subdir}.d"));
 
-    let mut args: Vec<String> = vec![
-        "--edition".into(), "2021".into(),
-        "--target".into(), "x86_64-pc-windows-msvc".into(),
-        "-C".into(), "panic=abort".into(),
-        "-C".into(), "overflow-checks=on".into(),
-        "-C".into(), "opt-level=2".into(),
-        "-C".into(), "target-feature=-sse,-sse2".into(),
-        "-C".into(), "no-vectorize-loops".into(),
-        "-C".into(), "no-vectorize-slp".into(),
+    let mut args = common_kernel_rustc_args();
+    args.extend([
         "-C".into(), "linker=rust-lld".into(),
         "-C".into(), "linker-flavor=lld-link".into(),
         "-C".into(), "link-arg=/subsystem:efi_application".into(),
@@ -386,20 +528,24 @@ fn build_kernel_variant(
         "-C".into(), "link-arg=/Brepro".into(),
         "-C".into(), "link-arg=/DEBUG:NONE".into(),
         "-C".into(), format!("link-arg=/map:{}", map_out.display()),
-    ];
+    ]);
 
     let mut extra_inputs: Vec<PathBuf> = Vec::new();
-    for (cname, rpath) in rlibs {
-        args.push("--extern".into());
-        args.push(format!("{cname}={}", rpath.display()));
+    args.push("--extern".into());
+    args.push(format!("kernel_hal={}", hal_rlib.display()));
+    extra_inputs.push(hal_rlib.clone());
+    args.push("--extern".into());
+    args.push(format!("kernel_core={}", core_rlib.display()));
+    extra_inputs.push(core_rlib.clone());
+    for rpath in rlibs.values() {
         extra_inputs.push(rpath.clone());
-    }
-    for cfg in extra_cfgs {
-        args.push("--cfg".into());
-        args.push((*cfg).into());
     }
     args.push("-L".into());
     args.push(format!("dependency={}", lock.verus_core_dir.display()));
+    args.push("-L".into());
+    args.push(format!("dependency={}", out_dir.join("verified").display()));
+    args.push("-L".into());
+    args.push(format!("dependency={}", klib_dir.display()));
 
     let outputs = vec![
         ("BOOTX64.EFI".into(), efi_out.clone()),
@@ -437,6 +583,35 @@ fn build_kernel_variant(
     Ok((efi_out, map_out))
 }
 
+fn print_live_map(root: &Path) -> Result<(), String> {
+    println!("=== CREATEOS v2 LIVE ARCHITECTURE MAP (generated directly from source) ===");
+    let groups: &[(&str, &str, &str, PathBuf)] = &[
+        ("Layer 0 (Verus OS)", "0 unsafe / 0 asm / Gate 8 total", "verified", root.join("verified")),
+        ("Layer 1 (HAL)", "ONLY crate allowed unsafe + asm (<=275 lines)", "kernel/hal/src", root.join("kernel").join("hal").join("src")),
+        ("Layer 2 (Core)", "#![forbid(unsafe_code)] + rustc -F unsafe-code", "kernel/core/src", root.join("kernel").join("core").join("src")),
+        ("Layer 3 (Entry)", "thin UEFI trampoline (0 asm)", "kernel/src", root.join("kernel").join("src")),
+        ("Build Verus", "0 unsafe / 0 asm / Gate 8 total", "build/verified", root.join("build").join("verified")),
+        ("Build Engine", "pure Rust offline orchestrator", "build/src", root.join("build").join("src")),
+    ];
+    for (layer, policy, _label, dir) in groups {
+        let mut files = Vec::new();
+        collect_rs_recursive(dir, &mut files)?;
+        println!("\n[{layer}] -- {policy}");
+        for f in files {
+            let text = fs::read_to_string(&f).unwrap_or_default();
+            let line_cnt = text.lines().count();
+            let summary = text
+                .lines()
+                .find(|l| l.trim_start().starts_with("//!"))
+                .map(|l| l.trim_start().trim_start_matches("//!").trim())
+                .unwrap_or("(no //! header)");
+            let rel = f.strip_prefix(root).unwrap_or(&f).to_string_lossy().replace('\\', "/");
+            println!("  {rel:<34} ({line_cnt:>4} lines)  {summary}");
+        }
+    }
+    Ok(())
+}
+
 fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) -> Result<(), String> {
     let t_start = Instant::now();
     let out_dir = root.join("out");
@@ -462,9 +637,21 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     // -----------------------------------------------------------------------
     // Construct & verify the real Flat ECS DAG via Verus-proved EcsGraph
     // -----------------------------------------------------------------------
+    let hal_src_dir = root.join("kernel").join("hal").join("src");
+    let core_src_dir = root.join("kernel").join("core").join("src");
+    let mut hal_rs_files: Vec<PathBuf> = Vec::new();
+    let mut core_rs_files: Vec<PathBuf> = Vec::new();
+    collect_rs_recursive(&hal_src_dir, &mut hal_rs_files)?;
+    collect_rs_recursive(&core_src_dir, &mut core_rs_files)?;
+    if hal_rs_files.is_empty() || core_rs_files.is_empty() {
+        return Err("FAIL: missing kernel/hal/src or kernel/core/src files".into());
+    }
+
     let mut all_source_files: Vec<PathBuf> = Vec::new();
     collect_rs_recursive(&root.join("build").join("verified"), &mut all_source_files)?;
     collect_rs_recursive(&root.join("verified"), &mut all_source_files)?;
+    all_source_files.extend(hal_rs_files.iter().cloned());
+    all_source_files.extend(core_rs_files.iter().cloned());
     all_source_files.push(kernel_src.clone());
     all_source_files.push(root.join("tools").join("tools.lock.json"));
 
@@ -498,12 +685,41 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         os_job_ids.push(jid);
         os_rlib_fids.push(out_fid);
     }
+    // Layer 1: kernel_hal (depends ONLY on Layer 0 verified rlibs)
+    let mut hal_fids = Vec::new();
+    for p in &hal_rs_files {
+        let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+        hal_fids.push(intern_file(&mut graph, &rel)?);
+    }
+    let hal_out_fid = intern_file(&mut graph, "out/kernel-libs/esp/libkernel_hal.rlib")?;
+    let mut hal_inputs = hal_fids;
+    hal_inputs.extend_from_slice(&os_rlib_fids);
+    let hal_jid = graph
+        .register_job(hal_inputs, hal_out_fid, os_job_ids.clone())
+        .map_err(|e| format!("ECS register kernel_hal failed: {e:?}"))?;
+
+    // Layer 2: kernel_core (-F unsafe-code; depends on verified + kernel_hal)
+    let mut core_fids = Vec::new();
+    for p in &core_rs_files {
+        let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+        core_fids.push(intern_file(&mut graph, &rel)?);
+    }
+    let core_out_fid = intern_file(&mut graph, "out/kernel-libs/esp/libkernel_core.rlib")?;
+    let mut core_inputs = core_fids;
+    core_inputs.extend_from_slice(&os_rlib_fids);
+    core_inputs.push(hal_out_fid);
+    let mut core_deps = os_job_ids.clone();
+    core_deps.push(hal_jid);
+    let core_jid = graph
+        .register_job(core_inputs, core_out_fid, core_deps)
+        .map_err(|e| format!("ECS register kernel_core failed: {e:?}"))?;
+
+    // Layer 3: kernel UEFI binary (depends on kernel_hal + kernel_core)
     let k_src_fid = intern_file(&mut graph, "kernel/src/main.rs")?;
     let k_out_fid = intern_file(&mut graph, "out/esp/EFI/BOOT/BOOTX64.EFI")?;
-    let mut k_inputs = vec![k_src_fid];
-    k_inputs.extend_from_slice(&os_rlib_fids);
+    let k_inputs = vec![k_src_fid, hal_out_fid, core_out_fid];
     graph
-        .register_job(k_inputs, k_out_fid, os_job_ids)
+        .register_job(k_inputs, k_out_fid, vec![hal_jid, core_jid])
         .map_err(|e| format!("ECS register kernel failed: {e:?}"))?;
 
     let source_key = compute_source_key(root, &all_source_files)?;
@@ -691,21 +907,60 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     // -----------------------------------------------------------------------
     // [3/6] Kernel Trust/Asm Ratchet + Compile with Mandatory `.d` Enforcement
     // -----------------------------------------------------------------------
-    println!("=== [3/6] Kernel Trust Ratchet & R3 Depfile-Enforced Build ===");
-    let mut k_allow: BTreeSet<&str> = BTreeSet::new();
-    k_allow.insert("unsafe");
-    k_allow.insert("asm");
-    let (kv, k_asm) = scan_trust_file(&kernel_src, true, true, &k_allow)?;
+    println!("=== [3/6] Rule E8 Wall (HAL vs Safe Core), Trust Ratchet & R3 Depfile Build ===");
+    // 3a. Layer 2 (`kernel/core/src/**`): ZERO unsafe, ZERO asm, ZERO floats, ZERO std + mandatory `#![forbid(unsafe_code)]`
+    let core_lib_raw = fs::read_to_string(core_src_dir.join("lib.rs"))
+        .map_err(|e| format!("failed reading kernel/core/src/lib.rs: {e}"))?;
+    let core_lib_clean = crate::gates::strip_rust_comments_and_strings(&core_lib_raw);
+    let has_forbid_unsafe = core_lib_clean.contains("#![forbid(unsafe_code)]");
+    let mut core_violations: Vec<String> = Vec::new();
+    if !has_forbid_unsafe {
+        core_violations.push("kernel/core/src/lib.rs missing #![forbid(unsafe_code)]".into());
+    }
+    for src_f in &core_rs_files {
+        let (v, asm_n) = scan_trust_file(src_f, true, true, &empty_allow)?;
+        if !v.is_empty() || asm_n > 0 {
+            core_violations.push(format!("{}: trust={v:?} asm={asm_n}", src_f.display()));
+        }
+    }
+    let core_e8_ok = core_violations.is_empty();
+    run_gated(&mut source_gate, core_e8_ok)?;
+    if !core_e8_ok {
+        return Err(format!("FAIL Rule E8 on kernel/core: {core_violations:?}"));
+    }
+
+    // 3b. Layer 1 (`kernel/hal/src/**`): ONLY layer allowed unsafe + asm (total asm <= MAX_ASM_LINES)
+    let mut hal_allow: BTreeSet<&str> = BTreeSet::new();
+    hal_allow.insert("unsafe");
+    hal_allow.insert("asm");
+    let mut hal_violations: Vec<String> = Vec::new();
+    let mut hal_asm_total: usize = 0;
+    for src_f in &hal_rs_files {
+        let (v, asm_n) = scan_trust_file(src_f, true, true, &hal_allow)?;
+        hal_asm_total += asm_n;
+        if !v.is_empty() {
+            hal_violations.push(format!("{}: trust={v:?}", src_f.display()));
+        }
+    }
+    // 3c. Layer 3 (`kernel/src/main.rs`): thin UEFI entry (0 asm, 0 floats, 0 std)
+    let mut entry_allow: BTreeSet<&str> = BTreeSet::new();
+    entry_allow.insert("unsafe");
+    let (entry_v, entry_asm) = scan_trust_file(&kernel_src, true, true, &entry_allow)?;
+    if !entry_v.is_empty() || entry_asm > 0 {
+        hal_violations.push(format!("kernel/src/main.rs: trust={entry_v:?} asm={entry_asm}"));
+    }
     const MAX_ASM_LINES: usize = 275;
-    let k_trust_ok = kv.is_empty() && k_asm <= MAX_ASM_LINES;
+    let k_trust_ok = hal_violations.is_empty() && hal_asm_total <= MAX_ASM_LINES;
     run_gated(&mut source_gate, k_trust_ok)?;
     if !k_trust_ok {
         return Err(format!(
-            "FAIL kernel trust/asm ratchet: violations={kv:?} asm={k_asm}/{MAX_ASM_LINES}"
+            "FAIL kernel HAL/entry trust ratchet: violations={hal_violations:?} asm={hal_asm_total}/{MAX_ASM_LINES}"
         ));
     }
     println!(
-        "OK: kernel/src/main.rs clean (asm lines: {k_asm}/{MAX_ASM_LINES}, 0 floats, 0 std, 0 proof escapes)."
+        "OK: Rule E8 held — kernel_core ({} files: #![forbid(unsafe_code)], 0 unsafe, 0 asm, 0 std); kernel_hal ({} files: asm {hal_asm_total}/{MAX_ASM_LINES}, 0 floats, 0 std); kernel entry (0 asm).",
+        core_rs_files.len(),
+        hal_rs_files.len()
     );
 
     let (efi_out, map_out) = build_kernel_variant(
@@ -802,14 +1057,15 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             "VTD_SEAL: OK units=1 tes_mask=0x1 deny_all_mask=0x1 ires_mask=0x1 igpu_bios_te=0 clflush=1",
             "DMAR_UNMAPPED: OK",
             "APIC_INIT: OK",
-            "BLOCK_ADMIT: OK len=34 phase=RX expected_sum=16800",
             "KPTI_DOMAINS: OK",
+            "BLOCK_ADMIT: OK len=35 phase=RX exit=ud2 expected_sum=16800",
             "RING3_FLAG_SCRUB: PASS",
             "RING3_TORN_COL: PASS",
             "RING3_HOSTILE_SUITE: PASS 25/25",
             "BEAT_RATE: 60/1",
             "BEAT 1: sum=16800 colB_ok=1 cpl=3",
             "BEAT 15: sum=16800 colB_ok=1 cpl=3",
+            "BEAT_CYCLE_TRAP: PASS",
             "BEAT_RATE_144: 144/1",
             "BEAT144 5: sum=16800 cpl=3",
             "OPTION_A_CHECK: PASS",
@@ -985,6 +1241,7 @@ fn print_usage() {
          \x20 check-lock\n\
          \x20 self-test\n\
          \x20 prove\n\
+         \x20 map\n\
          \x20 build [--no-qemu]\n\
          \x20 probe-m1b [--no-qemu]\n\
          \x20 spike-ring3 [--no-qemu]\n\
@@ -1020,6 +1277,7 @@ fn real_main() -> Result<(), String> {
     let lock = ToolLock::load(&lock_path)?;
 
     match cmd {
+        "map" => print_live_map(&root),
         "check-lock" => {
             let errs = lock.check_all();
             if errs.is_empty() {

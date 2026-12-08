@@ -1,0 +1,947 @@
+//! Layer 1 HAL — Static 4-level kernel & per-domain KPTI page tables + Verus `ptable`/`cap_pt` audits.
+//!
+//! Owns all page-table frames and dedicated domain memory pages privately inside `kernel_hal`.
+
+use core::ptr;
+
+use boot_guards::RING3_EXIT_GUARD_VA;
+use cap_pt::{allowed_rights, audit_pte_for_view, encode_canonical_pte, FrameType, PtPool, RegionList, View, MAX_DOMAINS};
+use ptable::{
+    audit_leaf_entry, classify_page_memtype, encode_column_pte_for_caller, encode_leaf_2m,
+    encode_leaf_4k, encode_table_link, pd_index, pdpt_index, pml4_index, pt_index, MemType,
+    PageRights, ECAM_SIZE_256M, MAX_PHYS_ADDR, PAGE_SIZE_2M, PAGE_SIZE_4K, PAT_CREATEOS_V2,
+    PTE_P, PTE_PS, PHYS_ADDR_MASK_4K,
+};
+
+use crate::cpu::{fatal_halt, halt_forever, invlpg, maybe_qemu_shutdown, rdmsr, read_cr0, read_cr3, read_cr4, read_rsp, serial_hex, serial_str, wbinvd, write_cr0, write_cr3, write_cr4, wrmsr};
+use crate::kpti::{
+    Page4K, PageTable, IST1_GUARDED, IST2_GUARDED, IST3_GUARDED, KPTI_ENTRY_STACK, KPTI_GDT_PAGE, KPTI_IDT_PAGE, KSTACK_GUARDED, __kpti_end, __kpti_start,
+};
+use crate::uefi::{pe_page_rights, AcpiInfo, PeLayout};
+
+/// Static KPTI page-table bundle for one Ring-3 domain (11 pages = 44 KiB).
+#[repr(C, align(4096))]
+struct DomainPtSet {
+    pml4: PageTable,
+    sup_pdpt: PageTable,
+    sup_pds: [PageTable; 2],
+    sup_pts: [PageTable; 4],
+    usr_pdpt: PageTable,
+    usr_pd: PageTable,
+    usr_pt: PageTable,
+    sup_pd_keys: [u64; 2],
+    sup_pt_keys: [u64; 4],
+    sup_pd_used: usize,
+    sup_pt_used: usize,
+}
+
+impl DomainPtSet {
+    const fn new() -> Self {
+        Self {
+            pml4: PageTable([0u64; 512]),
+            sup_pdpt: PageTable([0u64; 512]),
+            sup_pds: [const { PageTable([0u64; 512]) }; 2],
+            sup_pts: [const { PageTable([0u64; 512]) }; 4],
+            usr_pdpt: PageTable([0u64; 512]),
+            usr_pd: PageTable([0u64; 512]),
+            usr_pt: PageTable([0u64; 512]),
+            sup_pd_keys: [u64::MAX; 2],
+            sup_pt_keys: [u64::MAX; 4],
+            sup_pd_used: 0,
+            sup_pt_used: 0,
+        }
+    }
+}
+
+pub(crate) const LOW_GIB_COUNT: usize = 36; // Covers 0..36 GiB (QEMU 256M + Laptop 34.2 GiB RAM + low MMIO)
+pub(crate) const PT_POOL_COUNT: usize = 32; // Split 2 MiB -> 4 KiB tables (kernel, MMIO, GOP boundaries)
+
+// Uniform Ring-3 Domain Virtual Address Layout (PML4[1] = EXIT_VA P=0; PML4[2] = User Window)
+pub const USER_CODE_VA: u64   = 0x0000_0100_0000_0000; // PT[0] U_RX
+pub const USER_STACK_VA: u64  = 0x0000_0100_0000_2000; // PT[2] U_RW (PT[1] P=0 guard)
+pub const USER_COL_VA: u64    = 0x0000_0100_0000_4000; // PT[4] U_RW (PT[3] P=0 guard)
+pub const USER_RO_COL_VA: u64 = 0x0000_0100_0000_6000; // PT[6] U_RO (PT[5] P=0 guard)
+const PTE_US_LINK: u64    = (1u64 << 0) | (1u64 << 1) | (1u64 << 2); // P | RW | US
+const PTE_SUP_LINK: u64   = (1u64 << 0) | (1u64 << 1);               // P | RW (U/S=0!)
+
+
+// Static 4-level kernel page tables (identity-mapped VA == PA < 512 GiB)
+pub(crate) static mut PML4: PageTable = PageTable([0u64; 512]);
+pub(crate) static mut PDPT: PageTable = PageTable([0u64; 512]);
+pub(crate) static mut PD_LOW: [PageTable; LOW_GIB_COUNT] = [const { PageTable([0u64; 512]) }; LOW_GIB_COUNT];
+pub(crate) static mut PD_FB: PageTable = PageTable([0u64; 512]);
+pub(crate) static mut PT_POOL: [PageTable; PT_POOL_COUNT] = [const { PageTable([0u64; 512]) }; PT_POOL_COUNT];
+pub(crate) static mut PT_POOL_USED: usize = 0;
+
+// Per-domain KPTI page tables (Domain 1 = Healthy slots.rs; Domain 2 = 25 Hostile Attack Sandbox)
+pub(crate) static mut DOM1_PT: DomainPtSet = DomainPtSet::new();
+pub(crate) static mut DOM2_PT: DomainPtSet = DomainPtSet::new();
+
+// Dedicated 4 KiB pages for Kernel Secret + Domain 1 + Domain 2 + Isolated COL_B
+pub(crate) static mut KERNEL_SECRET_PAGE: Page4K = Page4K([0xA5u8; 4096]);
+pub(crate) static mut BLOCK_CODE_PAGE: Page4K = Page4K([0u8; 4096]);
+pub(crate) static mut DOM1_STACK_PAGE: Page4K = Page4K([0u8; 4096]);
+pub(crate) static mut COL_A_PAGE: Page4K = Page4K([0u8; 4096]);
+pub(crate) static mut DOM1_RO_COL_PAGE: Page4K = Page4K([0u8; 4096]);
+pub(crate) static mut DOM2_CODE_PAGE: Page4K = Page4K([0u8; 4096]);
+pub(crate) static mut DOM2_STACK_PAGE: Page4K = Page4K([0u8; 4096]);
+pub(crate) static mut DOM2_COL_PAGE: Page4K = Page4K([0u8; 4096]);
+pub(crate) static mut DOM2_RO_COL_PAGE: Page4K = Page4K([0u8; 4096]);
+pub(crate) static mut COL_B_PAGE: Page4K = Page4K([0u8; 4096]);
+#[no_mangle]
+
+pub(crate) unsafe fn get_pd_for_gib(gi: usize, fb_gi: usize) -> Option<*mut PageTable> {
+    if gi < LOW_GIB_COUNT {
+        Some((ptr::addr_of_mut!(PD_LOW) as *mut PageTable).add(gi))
+    } else if gi == fb_gi {
+        Some(ptr::addr_of_mut!(PD_FB))
+    } else {
+        None
+    }
+}
+
+/// Ensures the 2 MiB PDE covering `phys_4k` is split into a 4 KiB PT, returning the PT pointer.
+#[inline(never)]
+pub(crate) unsafe fn ensure_split_pt(
+    phys_4k: u64,
+    fb_gi: usize,
+    fb_base: u64,
+    fb_size: u64,
+    lapic_base: u64,
+    ioapic_base: u64,
+    ecam_base: u64,
+    dmar0_base: u64,
+    dmar1_base: u64,
+    pe: &PeLayout,
+    pool: &mut PtPool,
+) -> Option<*mut PageTable> {
+    if phys_4k >= MAX_PHYS_ADDR {
+        return None;
+    }
+    let gi = pdpt_index(phys_4k);
+    let di = pd_index(phys_4k);
+    let pd = get_pd_for_gib(gi, fb_gi)?;
+    let pde_ptr = (*pd).0.as_mut_ptr().add(di);
+    let cur = *pde_ptr;
+
+    if (cur & PTE_P) != 0 && (cur & PTE_PS) == 0 {
+        return Some((cur & PHYS_ADDR_MASK_4K) as *mut PageTable);
+    }
+
+    let slot = pool.alloc()?;
+    if slot >= PT_POOL_COUNT {
+        return None;
+    }
+    ptr::write_volatile(ptr::addr_of_mut!(PT_POOL_USED), pool.used());
+    let pt = (ptr::addr_of_mut!(PT_POOL) as *mut PageTable).add(slot);
+    let base_2m = phys_4k & !(PAGE_SIZE_2M.wrapping_sub(1));
+
+    let mut ti = 0usize;
+    while ti < 512 {
+        let page_pa = base_2m.wrapping_add((ti as u64).wrapping_mul(PAGE_SIZE_4K));
+        let mt = classify_page_memtype(
+            page_pa,
+            fb_base,
+            fb_size,
+            lapic_base,
+            ioapic_base,
+            ecam_base,
+            dmar0_base,
+            dmar1_base,
+        );
+        let rights = if mt == MemType::Wb {
+            match pe_page_rights(pe, page_pa) {
+                Some(r) => r,
+                None => PageRights::ReadWrite,
+            }
+        } else {
+            PageRights::ReadWrite
+        };
+        let pte = match encode_leaf_4k(page_pa, rights, mt) {
+            Some(v) => v,
+            None => return None,
+        };
+        *(*pt).0.as_mut_ptr().add(ti) = pte;
+        ti = ti.wrapping_add(1);
+    }
+
+    let link = match encode_table_link(pt as u64) {
+        Some(v) => v,
+        None => return None,
+    };
+    *pde_ptr = link;
+    Some(pt)
+}
+
+pub(crate) unsafe fn split_range_to_4k(
+    start: u64,
+    size: u64,
+    fb_gi: usize,
+    fb_base: u64,
+    fb_size: u64,
+    lapic_base: u64,
+    ioapic_base: u64,
+    ecam_base: u64,
+    dmar0_base: u64,
+    dmar1_base: u64,
+    pe: &PeLayout,
+    pool: &mut PtPool,
+) -> bool {
+    if start == 0 || size == 0 {
+        return true;
+    }
+    let end = match start.checked_add(size) {
+        Some(e) => e,
+        None => return false,
+    };
+    let mut cur = start & !(PAGE_SIZE_2M.wrapping_sub(1));
+    while cur < end {
+        if ensure_split_pt(
+            cur,
+            fb_gi,
+            fb_base,
+            fb_size,
+            lapic_base,
+            ioapic_base,
+            ecam_base,
+            dmar0_base,
+            dmar1_base,
+            pe,
+            pool,
+        )
+        .is_none()
+        {
+            return false;
+        }
+        cur = match cur.checked_add(PAGE_SIZE_2M) {
+            Some(n) => n,
+            None => break,
+        };
+    }
+    true
+}
+
+/// Looks up the live 4 KiB PTE pointer for `va` (returns None if not mapped via a 4 KiB PT).
+pub(crate) unsafe fn lookup_pte_4k(va: u64) -> Option<*mut u64> {
+    if va >= MAX_PHYS_ADDR {
+        return None;
+    }
+    let pml4e = *(*ptr::addr_of!(PML4)).0.as_ptr().add(pml4_index(va));
+    if (pml4e & PTE_P) == 0 {
+        return None;
+    }
+    let pdpt = (pml4e & PHYS_ADDR_MASK_4K) as *const PageTable;
+    let pdpte = *(*pdpt).0.as_ptr().add(pdpt_index(va));
+    if (pdpte & PTE_P) == 0 || (pdpte & PTE_PS) != 0 {
+        return None;
+    }
+    let pd = (pdpte & PHYS_ADDR_MASK_4K) as *const PageTable;
+    let pde = *(*pd).0.as_ptr().add(pd_index(va));
+    if (pde & PTE_P) == 0 || (pde & PTE_PS) != 0 {
+        return None;
+    }
+    let pt = (pde & PHYS_ADDR_MASK_4K) as *mut PageTable;
+    Some((*pt).0.as_mut_ptr().add(pt_index(va)))
+}
+
+pub(crate) unsafe fn set_4k_pte_and_invlpg(va: u64, new_pte: u64) -> bool {
+    match lookup_pte_4k(va) {
+        Some(ptr_pte) => {
+            ptr::write_volatile(ptr_pte, new_pte);
+            invlpg(va);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Programs `IA32_PAT = PAT_CREATEOS_V2`, builds static 4-level page tables, audits EVERY leaf
+/// with Verus-proved `ptable::audit_leaf_entry`, clears `CR4.PGE`, loads `CR3`, and locks `CR0.WP=1`.
+#[inline(never)]
+pub(crate) unsafe fn audit_cap_pt_critical_pages(lapic_base: u64) -> u64 {
+    let mut rl = RegionList::new();
+    let kpti_code_va = ptr::addr_of!(__kpti_start) as u64;
+    let kpti_end_va = ptr::addr_of!(__kpti_end) as u64;
+    if (kpti_code_va & 0xFFFu64) != 0 || kpti_end_va <= kpti_code_va || kpti_end_va.wrapping_sub(kpti_code_va) > 4096 {
+        fatal_halt("FATAL: .kpti section misaligned or > 4096 B\n");
+    }
+    let kpti_pfn = kpti_code_va >> 12;
+    let gdt_pfn = (ptr::addr_of!(KPTI_GDT_PAGE) as u64) >> 12;
+    let idt_pfn = (ptr::addr_of!(KPTI_IDT_PAGE) as u64) >> 12;
+    let entry_pfn = (ptr::addr_of!(KPTI_ENTRY_STACK) as u64) >> 12;
+    let ist1_top = (ptr::addr_of!(IST1_GUARDED.stack) as u64) >> 12;
+    let ist2_top = (ptr::addr_of!(IST2_GUARDED.stack) as u64) >> 12;
+    let ist3_top = (ptr::addr_of!(IST3_GUARDED.stack) as u64) >> 12;
+    let kstack_g = (ptr::addr_of!(KSTACK_GUARDED.guard) as u64) >> 12;
+    let ist1_g = (ptr::addr_of!(IST1_GUARDED.guard) as u64) >> 12;
+    let ist2_g = (ptr::addr_of!(IST2_GUARDED.guard) as u64) >> 12;
+    let ist3_g = (ptr::addr_of!(IST3_GUARDED.guard) as u64) >> 12;
+    let lapic_pfn = (lapic_base & !0xFFFu64) >> 12;
+
+    if !rl.add_region(kpti_pfn, kpti_pfn.wrapping_add(1), FrameType::KptiText)
+        || !rl.add_region(gdt_pfn, gdt_pfn.wrapping_add(1), FrameType::KptiRo)
+        || !rl.add_region(idt_pfn, idt_pfn.wrapping_add(1), FrameType::KptiRo)
+        || !rl.add_region(entry_pfn, entry_pfn.wrapping_add(1), FrameType::KptiRw)
+        || !rl.add_region(ist1_top, ist1_top.wrapping_add(1), FrameType::KptiRw)
+        || !rl.add_region(ist2_top, ist2_top.wrapping_add(1), FrameType::KptiRw)
+        || !rl.add_region(ist3_top, ist3_top.wrapping_add(1), FrameType::KptiRw)
+        || !rl.add_region(lapic_pfn, lapic_pfn.wrapping_add(1), FrameType::Mmio)
+    {
+        fatal_halt("FATAL: cap_pt RegionList insert failed\n");
+    }
+
+    let check_pfns: [u64; 12] = [
+        kpti_pfn, gdt_pfn, idt_pfn, entry_pfn, ist1_top, ist2_top, ist3_top,
+        kstack_g, ist1_g, ist2_g, ist3_g, lapic_pfn,
+    ];
+    let mut i = 0usize;
+    while i < 12 {
+        let pfn = *check_pfns.as_ptr().add(i);
+        let pte = match lookup_pte_4k(pfn << 12) {
+            Some(p) => ptr::read_volatile(p),
+            None => fatal_halt("FATAL: cap_pt critical page missing 4K PTE\n"),
+        };
+        if !audit_pte_for_view(&rl, View::Kernel, pfn, pte) {
+            fatal_halt("FATAL: cap_pt::audit_pte_for_view rejected critical kernel PTE\n");
+        }
+        i = i.wrapping_add(1);
+    }
+    12
+}
+
+#[inline(never)]
+pub(crate) unsafe fn setup_m2b_paging_and_pat(
+    pe: &PeLayout,
+    fb_base: u64,
+    fb_size: u64,
+    lapic_base: u64,
+    acpi: &AcpiInfo,
+    pool: &mut PtPool,
+) -> (u64, u64, u64) {
+    // 1. Program IA32_PAT (PAT0=WB, PAT1=WC, PAT3=UC) per Intel SDM Vol 3A §12.12.4:
+    //    IF=0, wbinvd -> CR0.CD=1,NW=0 -> wbinvd -> flush TLBs -> wrmsr(PAT) -> wbinvd -> flush TLBs -> CR0.CD=0,NW=0
+    let cr0_saved = read_cr0();
+    let cr4_no_pge_pre = read_cr4() & !(1u64 << 7);
+    write_cr4(cr4_no_pge_pre);
+    let cur_cr3 = read_cr3();
+    wbinvd();
+    write_cr0((cr0_saved | (1u64 << 30)) & !(1u64 << 29));
+    wbinvd();
+    write_cr3(cur_cr3);
+    wrmsr(0x277, PAT_CREATEOS_V2);
+    wbinvd();
+    write_cr3(cur_cr3);
+    write_cr0(cr0_saved & !((1u64 << 30) | (1u64 << 29)));
+    wbinvd();
+    let pat_rb = rdmsr(0x277);
+    if pat_rb != PAT_CREATEOS_V2 {
+        serial_str("FATAL: IA32_PAT readback mismatch got=");
+        serial_hex(pat_rb);
+        serial_str("\n");
+        maybe_qemu_shutdown();
+        halt_forever();
+    }
+
+    // 2. Wire PML4[0] -> PDPT, PDPT[0..36] -> PD_LOW[0..36], and optional PDPT[fb_gi] -> PD_FB
+    let pml4_ptr = ptr::addr_of_mut!(PML4);
+    let pdpt_ptr = ptr::addr_of_mut!(PDPT);
+    let fb_gi = if fb_base != 0 && fb_size != 0 && fb_base < MAX_PHYS_ADDR {
+        pdpt_index(fb_base)
+    } else {
+        usize::MAX
+    };
+
+    *(*pml4_ptr).0.as_mut_ptr().add(0) = match encode_table_link(pdpt_ptr as u64) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: encode_table_link(PDPT) failed\n"),
+    };
+
+    // Populate 0..36 GiB with 2 MiB leaves (WB for RAM, UC for full 2 MiB ECAM chunks, WC for full 2 MiB FB chunks)
+    let mut gi = 0usize;
+    while gi < LOW_GIB_COUNT {
+        let pd = (ptr::addr_of_mut!(PD_LOW) as *mut PageTable).add(gi);
+        *(*pdpt_ptr).0.as_mut_ptr().add(gi) = match encode_table_link(pd as u64) {
+            Some(v) => v,
+            None => fatal_halt("FATAL: encode_table_link(PD_LOW) failed\n"),
+        };
+        let mut di = 0usize;
+        while di < 512 {
+            let pa_2m = ((gi as u64) << 30).wrapping_add((di as u64) << 21);
+            let mt = if acpi.ecam_base != 0
+                && pa_2m >= acpi.ecam_base
+                && pa_2m < acpi.ecam_base.wrapping_add(ECAM_SIZE_256M)
+            {
+                MemType::Uc
+            } else if fb_base != 0
+                && fb_size != 0
+                && pa_2m >= fb_base
+                && pa_2m.wrapping_add(PAGE_SIZE_2M) <= fb_base.wrapping_add(fb_size)
+            {
+                MemType::Wc
+            } else {
+                MemType::Wb
+            };
+            *(*pd).0.as_mut_ptr().add(di) = match encode_leaf_2m(pa_2m, PageRights::ReadWrite, mt) {
+                Some(v) => v,
+                None => fatal_halt("FATAL: encode_leaf_2m(PD_LOW) failed\n"),
+            };
+            di = di.wrapping_add(1);
+        }
+        gi = gi.wrapping_add(1);
+    }
+
+    // If GOP framebuffer sits >= 36 GiB (e.g., MSI Stealth 16 at 256 GiB = 0x40_0000_0000), map its 1 GiB slot!
+    if fb_gi != usize::MAX && fb_gi >= LOW_GIB_COUNT && fb_gi < 512 {
+        let pd_fb = ptr::addr_of_mut!(PD_FB);
+        *(*pdpt_ptr).0.as_mut_ptr().add(fb_gi) = match encode_table_link(pd_fb as u64) {
+            Some(v) => v,
+            None => fatal_halt("FATAL: encode_table_link(PD_FB) failed\n"),
+        };
+        let mut di = 0usize;
+        while di < 512 {
+            let pa_2m = ((fb_gi as u64) << 30).wrapping_add((di as u64) << 21);
+            let e = if pa_2m >= fb_base
+                && pa_2m.wrapping_add(PAGE_SIZE_2M) <= fb_base.wrapping_add(fb_size)
+            {
+                match encode_leaf_2m(pa_2m, PageRights::ReadWrite, MemType::Wc) {
+                    Some(v) => v,
+                    None => fatal_halt("FATAL: encode_leaf_2m(PD_FB WC) failed\n"),
+                }
+            } else {
+                match encode_leaf_2m(pa_2m, PageRights::Unmapped, MemType::Wb) {
+                    Some(v) => v,
+                    None => fatal_halt("FATAL: encode_leaf_2m(PD_FB 0) failed\n"),
+                }
+            };
+            *(*pd_fb).0.as_mut_ptr().add(di) = e;
+            di = di.wrapping_add(1);
+        }
+    }
+
+    // 3. Split fine-grained regions into 4 KiB PTs:
+    //    - Our kernel PE image (enforces true RX on .text, RO on .rdata/.pdata, RW on .data/.bss)
+    //    - MMIO pages (LAPIC, IOAPIC, DMAR0, DMAR1) -> UC
+    //    - GOP framebuffer start & end boundary 2 MiB regions -> exact WC 4 KiB pages
+    if !split_range_to_4k(
+        pe.image_base,
+        pe.image_end.wrapping_sub(pe.image_base),
+        fb_gi,
+        fb_base,
+        fb_size,
+        lapic_base,
+        acpi.ioapic_base,
+        acpi.ecam_base,
+        acpi.dmar0_base,
+        acpi.dmar1_base,
+        pe,
+        pool,
+    ) {
+        serial_str("FATAL: failed to split kernel PE image into 4 KiB PTs\n");
+        maybe_qemu_shutdown();
+        halt_forever();
+    }
+
+    let mmio_pages = [lapic_base, acpi.ioapic_base, acpi.dmar0_base, acpi.dmar1_base];
+    let mut mi = 0usize;
+    while mi < 4 {
+        let mpa = *mmio_pages.as_ptr().add(mi);
+        if mpa != 0 {
+            if !split_range_to_4k(
+                mpa & !0xFFFu64,
+                PAGE_SIZE_4K,
+                fb_gi,
+                fb_base,
+                fb_size,
+                lapic_base,
+                acpi.ioapic_base,
+                acpi.ecam_base,
+                acpi.dmar0_base,
+                acpi.dmar1_base,
+                pe,
+                pool,
+            ) {
+                serial_str("FATAL: failed to split MMIO page into 4 KiB PT\n");
+                maybe_qemu_shutdown();
+                halt_forever();
+            }
+        }
+        mi = mi.wrapping_add(1);
+    }
+
+    if fb_base != 0 && fb_size != 0 && fb_base < MAX_PHYS_ADDR {
+        let fb_end = fb_base.wrapping_add(fb_size);
+        let start_unaligned = (fb_base & (PAGE_SIZE_2M - 1)) != 0 || fb_size < PAGE_SIZE_2M;
+        let end_unaligned = (fb_end & (PAGE_SIZE_2M - 1)) != 0;
+        if start_unaligned {
+            if !split_range_to_4k(
+                fb_base,
+                PAGE_SIZE_4K,
+                fb_gi,
+                fb_base,
+                fb_size,
+                lapic_base,
+                acpi.ioapic_base,
+                acpi.ecam_base,
+                acpi.dmar0_base,
+                acpi.dmar1_base,
+                pe,
+                pool,
+            ) {
+                serial_str("FATAL: failed to split GOP start boundary\n");
+                maybe_qemu_shutdown();
+                halt_forever();
+            }
+        }
+        if end_unaligned {
+            let last_page = fb_end.wrapping_sub(1) & !0xFFFu64;
+            if !split_range_to_4k(
+                last_page,
+                PAGE_SIZE_4K,
+                fb_gi,
+                fb_base,
+                fb_size,
+                lapic_base,
+                acpi.ioapic_base,
+                acpi.ecam_base,
+                acpi.dmar0_base,
+                acpi.dmar1_base,
+                pe,
+                pool,
+            ) {
+                serial_str("FATAL: failed to split GOP end boundary\n");
+                maybe_qemu_shutdown();
+                halt_forever();
+            }
+        }
+    }
+
+    // M3: Unmap physical page 0 (0x0000..0x1000, P=0) so any kernel NULL deref immediately #PFs!
+    match ensure_split_pt(0, fb_gi, fb_base, fb_size, lapic_base, acpi.ioapic_base, acpi.ecam_base, acpi.dmar0_base, acpi.dmar1_base, pe, pool) {
+        Some(pt0) => ptr::write_volatile((*pt0).0.as_mut_ptr().add(0), 0),
+        None => fatal_halt("FATAL: failed to split NULL guard page 0\n"),
+    }
+    // 4. Unmap the 4 KiB guard pages directly below KSTACK + IST1..3 stacks (P=0!)
+    let stack_guards = [
+        ptr::addr_of!(KSTACK_GUARDED.guard) as u64,
+        ptr::addr_of!(IST1_GUARDED.guard) as u64,
+        ptr::addr_of!(IST2_GUARDED.guard) as u64,
+        ptr::addr_of!(IST3_GUARDED.guard) as u64,
+    ];
+    let mut ig = 0usize;
+    while ig < 4 {
+        let gva = *stack_guards.as_ptr().add(ig);
+        let unmapped = match encode_leaf_4k(gva, PageRights::Unmapped, MemType::Wb) {
+            Some(v) => v,
+            None => fatal_halt("FATAL: encode_leaf_4k(guard) failed\n"),
+        };
+        match lookup_pte_4k(gva) {
+            Some(p) => ptr::write_volatile(p, unmapped),
+            None => fatal_halt("FATAL: stack guard page missing 4 KiB PTE\n"),
+        }
+        ig = ig.wrapping_add(1);
+    }
+
+    // 4b. Seal dedicated 4 KiB KPTI GDT/TSS/CR3 and IDT pages as S_RO (Read-Only, XD=1)!
+    let ro_tables = [ptr::addr_of!(KPTI_GDT_PAGE) as u64, ptr::addr_of!(KPTI_IDT_PAGE) as u64];
+    let mut rt = 0usize;
+    while rt < 2 {
+        let tva = *ro_tables.as_ptr().add(rt);
+        let ro_pte = match encode_leaf_4k(tva, PageRights::ReadOnly, MemType::Wb) {
+            Some(v) => v,
+            None => fatal_halt("FATAL: encode_leaf_4k(GDT/IDT S_RO) failed\n"),
+        };
+        match lookup_pte_4k(tva) {
+            Some(p) => ptr::write_volatile(p, ro_pte),
+            None => fatal_halt("FATAL: GDT/IDT page missing 4 KiB PTE\n"),
+        }
+        rt = rt.wrapping_add(1);
+    }
+
+    // 4c. Cross-audit critical sealed pages against Verus-proved cap_pt::RegionList!
+    let cap_audited = audit_cap_pt_critical_pages(lapic_base);
+
+    // Verify dedicated Hardware-Wall pages each have 4 KiB PTEs
+    let block_phys = ptr::addr_of!(BLOCK_CODE_PAGE) as u64;
+    let col_a_phys = ptr::addr_of!(COL_A_PAGE) as u64;
+    let col_b_phys = ptr::addr_of!(COL_B_PAGE) as u64;
+    if lookup_pte_4k(block_phys).is_none()
+        || lookup_pte_4k(col_a_phys).is_none()
+        || lookup_pte_4k(col_b_phys).is_none()
+    {
+        serial_str("FATAL: Hardware-Wall 4 KiB pages missing 4 KiB PTEs\n");
+        maybe_qemu_shutdown();
+        halt_forever();
+    }
+
+    // 5. Full Pre-CR3 Verus-Proved Audit of EVERY leaf entry (2 MiB + 4 KiB)
+    let mut audited_leaves = 0u64;
+    let mut g = 0usize;
+    while g < 512 {
+        let pdpte = *(*pdpt_ptr).0.as_ptr().add(g);
+        if (pdpte & PTE_P) != 0 {
+            let pd = (pdpte & PHYS_ADDR_MASK_4K) as *const PageTable;
+            let mut d = 0usize;
+            while d < 512 {
+                let pde = *(*pd).0.as_ptr().add(d);
+                if (pde & PTE_P) != 0 {
+                    let base_2m = ((g as u64) << 30).wrapping_add((d as u64) << 21);
+                    if (pde & PTE_PS) != 0 {
+                        if !audit_leaf_entry(base_2m, true, pde) {
+                            serial_str("FATAL: 2M leaf failed Verus audit_leaf_entry\n");
+                            maybe_qemu_shutdown();
+                            halt_forever();
+                        }
+                        audited_leaves = audited_leaves.wrapping_add(1);
+                    } else {
+                        let pt = (pde & PHYS_ADDR_MASK_4K) as *const PageTable;
+                        let mut t = 0usize;
+                        while t < 512 {
+                            let pte = *(*pt).0.as_ptr().add(t);
+                            let expected_4k = base_2m.wrapping_add((t as u64) << 12);
+                            if !audit_leaf_entry(expected_4k, false, pte) {
+                                serial_str("FATAL: 4K leaf failed Verus audit_leaf_entry\n");
+                                maybe_qemu_shutdown();
+                                halt_forever();
+                            }
+                            audited_leaves = audited_leaves.wrapping_add(1);
+                            t = t.wrapping_add(1);
+                        }
+                    }
+                }
+                d = d.wrapping_add(1);
+            }
+        }
+        g = g.wrapping_add(1);
+    }
+
+    // 6. Verify active stack is inside 0..LOW_GIB_COUNT before CR3 switch (L6)
+    let cur_rsp = read_rsp();
+    if cur_rsp >= ((LOW_GIB_COUNT as u64) << 30) {
+        serial_str("FATAL: UEFI stack above static 0..36 GiB identity map rsp=");
+        serial_hex(cur_rsp);
+        serial_str("\n");
+        maybe_qemu_shutdown();
+        halt_forever();
+    }
+    // Clear CR4.PGE -> Load CR3 -> Lock & Verify CR0.WP=1 and EFER.NXE=1
+    let cr4_no_pge = read_cr4() & !(1u64 << 7);
+    write_cr4(cr4_no_pge);
+    let pml4_phys = pml4_ptr as u64;
+    (*ptr::addr_of_mut!(KPTI_GDT_PAGE)).kernel_cr3 = pml4_phys;
+    write_cr3(pml4_phys);
+    let cr0_wp = read_cr0() | (1u64 << 16);
+    write_cr0(cr0_wp);
+    let cr0_rb = read_cr0();
+    let efer_rb = rdmsr(0xC000_0080);
+    if (cr0_rb & (1u64 << 16)) == 0 || (efer_rb & (1u64 << 11)) == 0 {
+        serial_str("FATAL: CR0.WP or EFER.NXE not locked after CR3 switch\n");
+        maybe_qemu_shutdown();
+        halt_forever();
+    }
+
+    (audited_leaves, ptr::read_volatile(ptr::addr_of!(PT_POOL_USED)) as u64, cap_audited)
+}
+
+
+pub(crate) unsafe fn lookup_pte_in_pml4(pml4: *const PageTable, va: u64) -> u64 {
+    let pml4e = *(*pml4).0.as_ptr().add(pml4_index(va));
+    if (pml4e & PTE_P) == 0 {
+        return 0;
+    }
+    let pdpt = (pml4e & PHYS_ADDR_MASK_4K) as *const PageTable;
+    let pdpte = *(*pdpt).0.as_ptr().add(pdpt_index(va));
+    if (pdpte & PTE_P) == 0 || (pdpte & PTE_PS) != 0 {
+        return 0;
+    }
+    let pd = (pdpte & PHYS_ADDR_MASK_4K) as *const PageTable;
+    let pde = *(*pd).0.as_ptr().add(pd_index(va));
+    if (pde & PTE_P) == 0 || (pde & PTE_PS) != 0 {
+        return 0;
+    }
+    let pt = (pde & PHYS_ADDR_MASK_4K) as *const PageTable;
+    *(*pt).0.as_ptr().add(pt_index(va))
+}
+
+#[inline(never)]
+pub(crate) unsafe fn map_kpti_sup_page(d: *mut DomainPtSet, pa: u64, leaf_pte: u64) {
+    let p4_i = pml4_index(pa);
+    if p4_i != 0 {
+        fatal_halt("FATAL: KPTI supervisor page outside PML4[0]\n");
+    }
+    let pdpt_i = pdpt_index(pa);
+    let pd_i = pd_index(pa);
+    let pt_i = pt_index(pa);
+
+    let pdpt_addr = ptr::addr_of_mut!((*d).sup_pdpt) as u64;
+    *(*d).pml4.0.as_mut_ptr().add(0) = pdpt_addr | PTE_SUP_LINK;
+
+    let mut pd_slot = usize::MAX;
+    let mut i = 0usize;
+    while i < (*d).sup_pd_used {
+        if *(*d).sup_pd_keys.as_ptr().add(i) == pdpt_i as u64 {
+            pd_slot = i;
+            break;
+        }
+        i = i.wrapping_add(1);
+    }
+    if pd_slot == usize::MAX {
+        if (*d).sup_pd_used >= 2 {
+            fatal_halt("FATAL: DomainPtSet sup_pds exhausted\n");
+        }
+        pd_slot = (*d).sup_pd_used;
+        (*d).sup_pd_used = pd_slot.wrapping_add(1);
+        *(*d).sup_pd_keys.as_mut_ptr().add(pd_slot) = pdpt_i as u64;
+    }
+    let pd_ptr = (*d).sup_pds.as_mut_ptr().add(pd_slot);
+    *(*d).sup_pdpt.0.as_mut_ptr().add(pdpt_i) = (pd_ptr as u64) | PTE_SUP_LINK;
+
+    let pt_key = ((pdpt_i as u64) << 9) | (pd_i as u64);
+    let mut pt_slot = usize::MAX;
+    let mut j = 0usize;
+    while j < (*d).sup_pt_used {
+        if *(*d).sup_pt_keys.as_ptr().add(j) == pt_key {
+            pt_slot = j;
+            break;
+        }
+        j = j.wrapping_add(1);
+    }
+    if pt_slot == usize::MAX {
+        if (*d).sup_pt_used >= 4 {
+            fatal_halt("FATAL: DomainPtSet sup_pts exhausted\n");
+        }
+        pt_slot = (*d).sup_pt_used;
+        (*d).sup_pt_used = pt_slot.wrapping_add(1);
+        *(*d).sup_pt_keys.as_mut_ptr().add(pt_slot) = pt_key;
+    }
+    let pt_ptr = (*d).sup_pts.as_mut_ptr().add(pt_slot);
+    *(*pd_ptr).0.as_mut_ptr().add(pd_i) = (pt_ptr as u64) | PTE_SUP_LINK;
+    *(*pt_ptr).0.as_mut_ptr().add(pt_i) = leaf_pte;
+}
+
+#[inline(never)]
+pub(crate) unsafe fn build_and_audit_kpti_domains(lapic_base: u64, fb_base: u64) -> (u64, u64, u64) {
+    let kpti_code_pa = ptr::addr_of!(__kpti_start) as u64;
+    let gdt_pa = ptr::addr_of!(KPTI_GDT_PAGE) as u64;
+    let idt_pa = ptr::addr_of!(KPTI_IDT_PAGE) as u64;
+    let entry_pa = ptr::addr_of!(KPTI_ENTRY_STACK) as u64;
+    let ist1_pa = ptr::addr_of!(IST1_GUARDED.stack) as u64;
+    let ist2_pa = ptr::addr_of!(IST2_GUARDED.stack) as u64;
+    let ist3_pa = ptr::addr_of!(IST3_GUARDED.stack) as u64;
+
+    let d1_code_pa = ptr::addr_of!(BLOCK_CODE_PAGE) as u64;
+    let d1_stk_pa = ptr::addr_of!(DOM1_STACK_PAGE) as u64;
+    let d1_col_pa = ptr::addr_of!(COL_A_PAGE) as u64;
+    let d1_ro_pa = ptr::addr_of!(DOM1_RO_COL_PAGE) as u64;
+
+    let d2_code_pa = ptr::addr_of!(DOM2_CODE_PAGE) as u64;
+    let d2_stk_pa = ptr::addr_of!(DOM2_STACK_PAGE) as u64;
+    let d2_col_pa = ptr::addr_of!(DOM2_COL_PAGE) as u64;
+    let d2_ro_pa = ptr::addr_of!(DOM2_RO_COL_PAGE) as u64;
+
+    let secret_pa = ptr::addr_of!(KERNEL_SECRET_PAGE) as u64;
+    let col_b_pa = ptr::addr_of!(COL_B_PAGE) as u64;
+
+    let mut rl = RegionList::new();
+    let entries: [(u64, FrameType); 18] = [
+        (kpti_code_pa >> 12, FrameType::KptiText),
+        (gdt_pa >> 12, FrameType::KptiRo),
+        (idt_pa >> 12, FrameType::KptiRo),
+        (entry_pa >> 12, FrameType::KptiRw),
+        (ist1_pa >> 12, FrameType::KptiRw),
+        (ist2_pa >> 12, FrameType::KptiRw),
+        (ist3_pa >> 12, FrameType::KptiRw),
+        (d1_code_pa >> 12, FrameType::UserCode { dom: 1 }),
+        (d1_stk_pa >> 12, FrameType::UserStack { dom: 1 }),
+        (d1_col_pa >> 12, FrameType::Column { owner: 1, readers_mask: 0 }),
+        (d1_ro_pa >> 12, FrameType::Column { owner: MAX_DOMAINS, readers_mask: 1u64 << 1 }),
+        (d2_code_pa >> 12, FrameType::UserCode { dom: 2 }),
+        (d2_stk_pa >> 12, FrameType::UserStack { dom: 2 }),
+        (d2_col_pa >> 12, FrameType::Column { owner: 2, readers_mask: 0 }),
+        (d2_ro_pa >> 12, FrameType::Column { owner: MAX_DOMAINS, readers_mask: 1u64 << 2 }),
+        (secret_pa >> 12, FrameType::KData),
+        (col_b_pa >> 12, FrameType::Column { owner: 3, readers_mask: 0 }),
+        ((lapic_base & !0xFFFu64) >> 12, FrameType::Mmio),
+    ];
+    let mut idx = 0usize;
+    while idx < 18 {
+        let (pfn, ft) = *entries.as_ptr().add(idx);
+        if !rl.add_region(pfn, pfn.wrapping_add(1), ft) {
+            fatal_halt("FATAL: cap_pt domain RegionList insert failed\n");
+        }
+        idx = idx.wrapping_add(1);
+    }
+
+    let sup_pages: [(u64, FrameType); 7] = [
+        (kpti_code_pa, FrameType::KptiText),
+        (gdt_pa, FrameType::KptiRo),
+        (idt_pa, FrameType::KptiRo),
+        (entry_pa, FrameType::KptiRw),
+        (ist1_pa, FrameType::KptiRw),
+        (ist2_pa, FrameType::KptiRw),
+        (ist3_pa, FrameType::KptiRw),
+    ];
+
+    let dom_specs: [(u16, *mut DomainPtSet, u64, u64, u64, u64, u64); 2] = [
+        (1, ptr::addr_of_mut!(DOM1_PT), d1_code_pa, d1_stk_pa, d1_col_pa, d1_ro_pa, d2_col_pa),
+        (2, ptr::addr_of_mut!(DOM2_PT), d2_code_pa, d2_stk_pa, d2_col_pa, d2_ro_pa, d1_col_pa),
+    ];
+
+    let mut audited = 0u64;
+    let mut di = 0usize;
+    while di < 2 {
+        let (dom, dpt, code_pa, stk_pa, col_pa, ro_pa, sib_col_pa) = *dom_specs.as_ptr().add(di);
+        let view = View::Domain { dom };
+
+        let mut s = 0usize;
+        while s < 7 {
+            let (pa, ft) = *sup_pages.as_ptr().add(s);
+            let pfn = pa >> 12;
+            let pte = encode_canonical_pte(pfn, allowed_rights(view, ft));
+            map_kpti_sup_page(dpt, pa, pte);
+            s = s.wrapping_add(1);
+        }
+
+        *(*dpt).pml4.0.as_mut_ptr().add(1) = 0;
+        *(*dpt).pml4.0.as_mut_ptr().add(2) = (ptr::addr_of_mut!((*dpt).usr_pdpt) as u64) | PTE_US_LINK;
+        *(*dpt).usr_pdpt.0.as_mut_ptr().add(0) = (ptr::addr_of_mut!((*dpt).usr_pd) as u64) | PTE_US_LINK;
+        *(*dpt).usr_pd.0.as_mut_ptr().add(0) = (ptr::addr_of_mut!((*dpt).usr_pt) as u64) | PTE_US_LINK;
+
+        let pte_code = encode_canonical_pte(code_pa >> 12, allowed_rights(view, FrameType::UserCode { dom }));
+        let pte_stk = encode_canonical_pte(stk_pa >> 12, allowed_rights(view, FrameType::UserStack { dom }));
+        let pte_col = encode_canonical_pte(col_pa >> 12, allowed_rights(view, FrameType::Column { owner: dom, readers_mask: 0 }));
+        let pte_ro = encode_canonical_pte(ro_pa >> 12, allowed_rights(view, FrameType::Column { owner: MAX_DOMAINS, readers_mask: 1u64 << dom }));
+
+        let upt = (*dpt).usr_pt.0.as_mut_ptr();
+        *upt.add(0) = pte_code;
+        *upt.add(1) = 0;
+        *upt.add(2) = pte_stk;
+        *upt.add(3) = 0;
+        *upt.add(4) = pte_col;
+        *upt.add(5) = 0;
+        *upt.add(6) = pte_ro;
+
+        // H5: Exhaustive 4-level domain PML4 sweep (ALL 512 entries at every reachable level!),
+        // exact link-flag verification, NO huge pages (PS=0), NO duplicate PFNs, exact 11 leaves!
+        let pml4_c = ptr::addr_of!((*dpt).pml4);
+        let mut seen_pfns = [0u64; 16];
+        let mut seen_cnt = 0usize;
+        let mut i4 = 0usize;
+        while i4 < 512 {
+            let e4 = *(*pml4_c).0.as_ptr().add(i4);
+            if e4 != 0 {
+                let is_user_tree = i4 == 2;
+                let exp_link = if is_user_tree { PTE_US_LINK } else { PTE_SUP_LINK };
+                if (i4 != 0 && i4 != 2) || (e4 & !PHYS_ADDR_MASK_4K) != exp_link {
+                    fatal_halt("FATAL: cap_pt exhaustive sweep rejected PML4 link\n");
+                }
+                let pdpt_p = (e4 & PHYS_ADDR_MASK_4K) as *const PageTable;
+                let mut i3 = 0usize;
+                while i3 < 512 {
+                    let e3 = *(*pdpt_p).0.as_ptr().add(i3);
+                    if e3 != 0 {
+                        if (e3 & !PHYS_ADDR_MASK_4K) != exp_link || (e3 & PTE_PS) != 0 {
+                            fatal_halt("FATAL: cap_pt exhaustive sweep rejected PDPT link\n");
+                        }
+                        let pd_p = (e3 & PHYS_ADDR_MASK_4K) as *const PageTable;
+                        let mut i2 = 0usize;
+                        while i2 < 512 {
+                            let e2 = *(*pd_p).0.as_ptr().add(i2);
+                            if e2 != 0 {
+                                if (e2 & !PHYS_ADDR_MASK_4K) != exp_link || (e2 & PTE_PS) != 0 {
+                                    fatal_halt("FATAL: cap_pt exhaustive sweep rejected PD link\n");
+                                }
+                                let pt_p = (e2 & PHYS_ADDR_MASK_4K) as *const PageTable;
+                                let mut i1 = 0usize;
+                                while i1 < 512 {
+                                    let pte = *(*pt_p).0.as_ptr().add(i1);
+                                    if pte != 0 {
+                                        let pfn = (pte & PHYS_ADDR_MASK_4K) >> 12;
+                                        if !audit_pte_for_view(&rl, view, pfn, pte) {
+                                            fatal_halt("FATAL: cap_pt exhaustive sweep rejected leaf PTE\n");
+                                        }
+                                        let mut dup = 0usize;
+                                        while dup < seen_cnt {
+                                            if *seen_pfns.as_ptr().add(dup) == pfn {
+                                                fatal_halt("FATAL: duplicate PFN aliased inside domain CR3\n");
+                                            }
+                                            dup = dup.wrapping_add(1);
+                                        }
+                                        if seen_cnt >= 16 {
+                                            fatal_halt("FATAL: unexpected extra leaf in domain CR3\n");
+                                        }
+                                        *seen_pfns.as_mut_ptr().add(seen_cnt) = pfn;
+                                        seen_cnt = seen_cnt.wrapping_add(1);
+                                        audited = audited.wrapping_add(1);
+                                    }
+                                    i1 = i1.wrapping_add(1);
+                                }
+                            }
+                            i2 = i2.wrapping_add(1);
+                        }
+                    }
+                    i3 = i3.wrapping_add(1);
+                }
+            }
+            i4 = i4.wrapping_add(1);
+        }
+        if seen_cnt != 11 {
+            fatal_halt("FATAL: domain CR3 leaf count != exact 11 (7 KPTI sup + 4 user)\n");
+        }
+        // Negative cross-checks: forbidden kernel/sibling/MMIO/FB/exit-guard frames MUST be unmapped!
+        let neg_addrs: [u64; 4] = [secret_pa, sib_col_pa, col_b_pa, lapic_base];
+        let mut n = 0usize;
+        while n < 4 {
+            let pa = *neg_addrs.as_ptr().add(n);
+            let got = lookup_pte_in_pml4(pml4_c, pa);
+            if got != 0 || !audit_pte_for_view(&rl, view, pa >> 12, got) {
+                fatal_halt("FATAL: forbidden frame leaked into domain CR3\n");
+            }
+            audited = audited.wrapping_add(1);
+            n = n.wrapping_add(1);
+        }
+        if lookup_pte_in_pml4(pml4_c, RING3_EXIT_GUARD_VA) != 0
+            || (fb_base != 0 && lookup_pte_in_pml4(pml4_c, fb_base) != 0)
+        {
+            fatal_halt("FATAL: EXIT_VA or GOP FB leaked into domain CR3\n");
+        }
+        di = di.wrapping_add(1);
+    }
+
+    (
+        ptr::addr_of!(DOM1_PT.pml4) as u64,
+        ptr::addr_of!(DOM2_PT.pml4) as u64,
+        audited,
+    )
+}
+
+
+pub(crate) unsafe fn isolate_col_a_and_unmap_col_b() {
+    let col_a_phys = ptr::addr_of!(COL_A_PAGE) as u64;
+    let col_b_phys = ptr::addr_of!(COL_B_PAGE) as u64;
+    let pte_a = match encode_column_pte_for_caller(col_a_phys, 1, 1, true) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: encode_column_pte(A) failed\n"),
+    };
+    let pte_b_unmapped = match encode_column_pte_for_caller(col_b_phys, 2, 1, true) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: encode_column_pte(B=0) failed\n"),
+    };
+    set_4k_pte_and_invlpg(col_a_phys, pte_a);
+    set_4k_pte_and_invlpg(col_b_phys, pte_b_unmapped);
+}
+
+pub(crate) unsafe fn restore_col_b_ro_and_read() -> u64 {
+    let col_b_phys = ptr::addr_of!(COL_B_PAGE) as u64;
+    let pte_b_ro = match encode_column_pte_for_caller(col_b_phys, 2, 2, false) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: encode_column_pte(B=RO) failed\n"),
+    };
+    set_4k_pte_and_invlpg(col_b_phys, pte_b_ro);
+    ptr::read_volatile(col_b_phys as *const u64)
+}
+
+pub(crate) unsafe fn init_dom1_column_sentinels(sentinel: u64, ro_magic: u64) {
+    let col_b_phys = ptr::addr_of!(COL_B_PAGE) as u64;
+    ptr::write_volatile(col_b_phys as *mut u64, sentinel);
+    ptr::write_volatile((*ptr::addr_of_mut!(DOM1_RO_COL_PAGE)).0.as_mut_ptr() as *mut u64, ro_magic);
+}

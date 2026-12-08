@@ -1,0 +1,220 @@
+//! Layer 2 Core — Explicit Gregory 6.1 top-to-bottom boot sequence over affine HAL typestates.
+//!
+//! Every phase consumes the previous linear token so no phase can be skipped or reordered:
+//! `UefiBoot -> ExitedBoot -> CpuSealed -> PagingSealed -> PciSealed -> VtdLocked -> TimerReady -> KernelRuntime`.
+
+use kernel_hal::cpu::{halt_with_fatal, hold_and_cold_reboot, log_dec, log_hex, log_init, log_str, shutdown_or_halt};
+use kernel_hal::types::UefiBoot;
+use slots::{expected_smoke_checksum, smoke_block_byte};
+
+use crate::beat::run_60hz_and_144hz_beats;
+use crate::selftest::{run_hostile_ring3_suite, run_option_a_self_test, run_slice6_phase2};
+
+pub fn run_kernel(uefi: UefiBoot) -> ! {
+    log_init();
+    log_str("\n=== CreateOS v2 M2b Hardware-Wall + 60 Hz Heartbeat ===\n");
+
+    // Step 1: Collect UEFI/GOP/ACPI/PE W^X + ExitBootServices (IF=0)
+    let exited = uefi.collect_and_exit();
+    {
+        let info = exited.info();
+        log_str("UEFI_INFO: img=");
+        log_hex(info.image_base.raw());
+        log_str(" size=");
+        log_hex(info.image_size);
+        log_str(" fb=");
+        log_hex(info.gop.fb_base.raw());
+        log_str(" fb_sz=");
+        log_hex(info.gop.fb_size);
+        log_str(" res=");
+        log_dec(info.gop.h_res as u64);
+        log_str("x");
+        log_dec(info.gop.v_res as u64);
+        log_str(" ecam=");
+        log_hex(info.ecam_base.raw());
+        log_str(" dmar0=");
+        log_hex(info.dmar0_base.raw());
+        log_str(" dmar1=");
+        log_hex(info.dmar1_base.raw());
+        log_str(" hv=");
+        log_dec(info.features.is_hypervisor as u64);
+        log_str("\nEXIT_BOOT_SERVICES: OK (IF=0)\n");
+    }
+
+    // Step 2: Verus boot_guards + SMEP/SMAP/UMIP + .kpti bounds + sealed GDT/TSS/IDT
+    let (cpu_sealed, gdt_rep) = exited.seal_cpu_and_gdt();
+    log_str("GDT_SEALED: OK limit=55 old_cs=");
+    log_hex(gdt_rep.old_cs as u64);
+    log_str(" alias_slot=");
+    log_dec(gdt_rep.alias_slot as u64);
+    log_str(" new_cs=");
+    log_hex(gdt_rep.new_cs as u64);
+    log_str("\n");
+
+    // Step 3: PAT1=WC + 4-level kernel page tables + cap_pt audit + T8 pin + IA32_SPEC_CTRL
+    let pe_secs = cpu_sealed.info().pe_sections;
+    let feat = cpu_sealed.info().features;
+    let (paging_sealed, pg_rep, t8_rep, spec_rep) = cpu_sealed.seal_paging_and_t8();
+    log_str("M2B_PAGING_PAT: OK pat=");
+    log_hex(pg_rep.pat_msr);
+    log_str(" cr0_wp=");
+    log_dec(pg_rep.cr0_wp);
+    log_str(" audited_leaves=");
+    log_dec(pg_rep.audited_leaves);
+    log_str(" split_pts=");
+    log_dec(pg_rep.split_pts);
+    log_str(" pe_secs=");
+    log_dec(pe_secs);
+    log_str("\nCAP_PT_AUDIT: OK critical_pages=");
+    log_dec(pg_rep.cap_audited);
+    log_str("\nCPU_T8_SEAL: OK cr0=");
+    log_hex(t8_rep.cr0);
+    log_str(" cr4=");
+    log_hex(t8_rep.cr4);
+    log_str(" efer=");
+    log_hex(t8_rep.efer);
+    log_str(" smep=");
+    log_dec(feat.has_smep as u64);
+    log_str(" smap=");
+    log_dec(feat.has_smap as u64);
+    log_str(" umip=");
+    log_dec(feat.has_umip as u64);
+    log_str("\nSPEC_CTRL_SEAL: OK spec_ctrl=");
+    log_hex(spec_rep.spec_ctrl_val);
+    log_str(" ibrs_ibpb=");
+    log_dec(spec_rep.has_ibrs_ibpb as u64);
+    log_str(" core_type=");
+    log_hex(spec_rep.bsp_core_type as u64);
+    log_str("\n");
+
+    // Step 4: 256-bus PCIe BME/MSI/MSI-X/NVMe seal + 256 MiB ECAM unmap
+    let (pci_sealed, pci_stats) = paging_sealed.seal_pci_and_unmap_ecam();
+    log_str("PCI_SEAL: OK funcs=");
+    log_dec(pci_stats.total_funcs as u64);
+    log_str(" bme_off=");
+    log_dec(pci_stats.bme_cleared as u64);
+    log_str(" msi_off=");
+    log_dec(pci_stats.msi_cleared as u64);
+    log_str(" msix_off=");
+    log_dec(pci_stats.msix_cleared as u64);
+    log_str(" nvme_off=");
+    log_dec(pci_stats.nvme_quiesced as u64);
+    log_str("\nECAM_UNMAPPED: OK\n");
+
+    // Step 5: Intel VT-d deny-all DMA + empty IRE=1 + DMAR MMIO unmap
+    let (vtd_locked, vtd_rep) = pci_sealed.seal_vtd_and_unmap_dmar();
+    log_str("VTD_SEAL: OK units=");
+    log_dec(vtd_rep.units as u64);
+    log_str(" tes_mask=");
+    log_hex(vtd_rep.tes_mask as u64);
+    log_str(" deny_all_mask=");
+    log_hex(vtd_rep.deny_all_mask as u64);
+    log_str(" ires_mask=");
+    log_hex(vtd_rep.ires_mask as u64);
+    log_str(" igpu_bios_te=");
+    log_dec(vtd_rep.igpu_bios_te as u64);
+    log_str(" clflush=");
+    log_dec(vtd_rep.clflush as u64);
+    log_str("\nDMAR_UNMAPPED: OK\n");
+
+    // Step 6: Legacy 8259/IOAPIC mask + LAPIC timer calibration
+    let (timer_ready, timer_rep, beat_rate) = vtd_locked.init_apic_and_timer();
+    log_str("APIC_INIT: OK base=");
+    log_hex(timer_rep.apic_phys_base);
+    log_str(" ioapic_masked=");
+    log_dec(timer_rep.ioapic_masked as u64);
+    log_str(" beat_ticks=");
+    log_dec(timer_rep.beat_ticks);
+    log_str("\nBEAT_RATE: 60/1 base_ticks=");
+    log_dec(timer_rep.beat_ticks);
+    log_str(" rem=");
+    log_dec(timer_rep.beat_rem);
+    log_str("\n");
+
+    // Step 7: Build & audit KPTI domains (now yields the sole KernelRuntime!)
+    let (mut rt, dom_rep) = timer_ready.build_kpti_domains();
+    log_str("KPTI_DOMAINS: OK dom1_cr3=");
+    log_hex(dom_rep.dom1_cr3.raw());
+    log_str(" dom2_cr3=");
+    log_hex(dom_rep.dom2_cr3.raw());
+    log_str(" audited=");
+    log_dec(dom_rep.audited_entries);
+    log_str(" verw=");
+    log_dec(dom_rep.do_verw);
+    log_str("\n");
+
+    // Step 8: Unified ud2-only V1 admission via Verus LiveSwapSlot + post-seal validate_block
+    let mut v1_ud2_block = [0u8; 35];
+    let mut i = 0usize;
+    while i < 33 {
+        v1_ud2_block[i] = match smoke_block_byte(i) {
+            Some(b) => b,
+            None => halt_with_fatal("FATAL: smoke_block_byte out of range\n"),
+        };
+        i += 1;
+    }
+    v1_ud2_block[33] = 0x0F; // ud2
+    v1_ud2_block[34] = 0x0B;
+
+    let smoke_count: u64 = 64;
+    let expected_sum = match expected_smoke_checksum(smoke_count) {
+        Some(v) => v,
+        None => halt_with_fatal("FATAL: expected_smoke_checksum failed\n"),
+    };
+    let (mut dom1_slot, v1_rep) = match rt.admit_initial_dom1(&v1_ud2_block, 128) {
+        Ok(pair) => pair,
+        Err(_) => halt_with_fatal("FATAL: LiveSwapSlot rejected valid ud2 V1 block\n"),
+    };
+    let sentinel: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    rt.init_dom1_sentinels(sentinel, 0x5A5A_1234_ABCD_EF01);
+
+    log_str("BLOCK_ADMIT: OK len=");
+    log_dec(v1_rep.byte_len as u64);
+    log_str(" phase=RX exit=ud2 expected_sum=");
+    log_dec(expected_sum);
+    log_str("\n");
+
+    // Step 9: Isolated Ring-3 hostile sandbox verification (25/25)
+    let hostile = run_hostile_ring3_suite(&mut rt);
+
+    // Step 10: Unified ud2-only 60 Hz (15 beats) + 144 Hz (5 beats) + Gregory RDTSC cycle trap
+    run_60hz_and_144hz_beats(&mut rt, &dom1_slot, beat_rate, smoke_count, expected_sum, sentinel);
+
+    // Step 11: Option-A SMI blame + n=3 quarantine self-test
+    run_option_a_self_test(timer_rep.beat_ticks);
+
+    // Step 12: Slice 6 Phase 2 (KEdit atomic live swap + AVX2 XRSTOR zero-leak + FTZ+DAZ compute)
+    run_slice6_phase2(&mut rt, &mut dom1_slot, expected_sum);
+
+    log_str("SPURIOUS_IRQS: ");
+    log_dec(rt.spurious_irq_count());
+    log_str("\n=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===\n");
+
+    // Step 13: Bare-metal optical telemetry bar + clean CF9 cold reboot (or QEMU shutdown)
+    if !rt.info().features.is_hypervisor {
+        let f = rt.info().features;
+        let vtd_r = *rt.vtd_report();
+        let pci_s = *rt.pci_stats();
+        let b0: u8 = 0xFF;
+        let b1: u8 = hostile.passed as u8;
+        let b2: u8 = 15;
+        let b3: u8 = 5;
+        let b4: u8 = (((vtd_r.units & 0xF) << 4)
+            | ((vtd_r.deny_all_mask & 3) << 2)
+            | (vtd_r.ires_mask & 3)) as u8;
+        let b5: u8 = (f.has_smep as u8)
+            | ((f.has_smap as u8) << 1)
+            | ((f.has_umip as u8) << 2)
+            | ((f.has_md_clear as u8) << 3)
+            | ((hostile.flag_scrub_ok as u8) << 4)
+            | ((hostile.torn_col_ok as u8) << 5)
+            | (1u8 << 6)
+            | (((pci_s.nvme_quiesced > 0) as u8) << 7);
+        let b6: u8 = b0 ^ b1 ^ b2 ^ b3 ^ b4 ^ b5;
+        let payload: [u8; 7] = [b0, b1, b2, b3, b4, b5, b6];
+        rt.paint_optical_bar(&payload);
+        hold_and_cold_reboot(rt.timer_report().tsc_hz);
+    }
+
+    shutdown_or_halt();
+}

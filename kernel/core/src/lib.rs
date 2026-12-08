@@ -1,0 +1,17 @@
+//! Layer 2 Core (`kernel_core`) — 100% Safe Rust orchestration (`#![forbid(unsafe_code)]`).
+//!
+//! Compiled with `rustc -F unsafe-code` AND scanned by Gate 2 (`0` unsafe, `0` asm, `0` static mut).
+//! Calls Layer 0 Verus-proved crates and Layer 1 `kernel_hal` strictly through affine typestates
+//! and unforgeable `ValidatedDom1Slot` capability tokens.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate boot_guards;
+extern crate kernel_hal;
+extern crate slots;
+extern crate validator;
+
+pub mod beat;
+pub mod boot;
+pub mod selftest;

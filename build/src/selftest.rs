@@ -48,7 +48,7 @@ pub fn run_self_test(lock: &ToolLock) -> Result<(), String> {
     if !lock_errs.is_empty() {
         return Err(format!("FAIL [Gate 1 tools.lock.json]: {:?}", lock_errs));
     }
-    println!("PASS [1/7 Gate 1 & SHA-256] NIST vectors ok; all locked tool SHA-256 hashes match.");
+    println!("PASS [1/8 Gate 1 & SHA-256] NIST vectors ok; all locked tool SHA-256 hashes match.");
 
     // -----------------------------------------------------------------------
     // 2. Verus-Proved Flat ECS N vs 10N Scaling Count Gate + Planted Faults
@@ -113,7 +113,7 @@ pub fn run_self_test(lock: &ToolLock) -> Result<(), String> {
         }
     }
     println!(
-        "PASS [2/7 Proved Flat ECS N vs 10N] {} (O(1) visits); rejected dup-producer, cycle, bad-id, extra_scan.",
+        "PASS [2/8 Proved Flat ECS N vs 10N] {} (O(1) visits); rejected dup-producer, cycle, bad-id, extra_scan.",
         scaling_report.join(", ")
     );
 
@@ -166,7 +166,7 @@ pub fn run_self_test(lock: &ToolLock) -> Result<(), String> {
             return Err("FAIL [plant wrong_image]: tampered BOOTX64.EFI key was permitted!".into());
         }
     }
-    println!("PASS [3/7 Proved O(1) Release Gate] Clean publish ok; rejected stale_ticket, failed_wins, wrong_image.");
+    println!("PASS [3/8 Proved O(1) Release Gate] Clean publish ok; rejected stale_ticket, failed_wins, wrong_image.");
 
     // -----------------------------------------------------------------------
     // 4. Verus-Proved Cost Gate (R11) + Planted Faults
@@ -187,7 +187,7 @@ pub fn run_self_test(lock: &ToolLock) -> Result<(), String> {
             return Err("FAIL [plant cost_overflow]: expected UNKNOWN".into());
         }
     }
-    println!("PASS [4/7 Proved Cost Gate] WITHIN / OVER / UNKNOWN (zero-margin, overflow) verified.");
+    println!("PASS [4/8 Proved Cost Gate] WITHIN / OVER / UNKNOWN (zero-margin, overflow) verified.");
 
     // -----------------------------------------------------------------------
     // 5. Runner Trust Plants (R3 .d undeclared_read, cache tamper/swap, timeout)
@@ -197,7 +197,7 @@ pub fn run_self_test(lock: &ToolLock) -> Result<(), String> {
     let _ = fs::remove_dir_all(&tdir);
     res?;
 
-    println!("=== ALL 7 BUILD ENGINE & M0 GATE SUITES PASSED ===");
+    println!("=== ALL 8 BUILD ENGINE & M0 GATE SUITES PASSED ===");
     Ok(())
 }
 
@@ -332,7 +332,7 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
             ));
         }
     }
-    println!("PASS [5/7 Runner Trust & R3] Caught undeclared_read (cache blocked), foreign_cache, swapped_outputs, job_rename, job_timeout.");
+    println!("PASS [5/8 Runner Trust & R3] Caught undeclared_read (cache blocked), foreign_cache, swapped_outputs, job_rename, job_timeout.");
 
     // -----------------------------------------------------------------------
     // 6. Gate 2 (Trust), Gate 8 (Totality), Gate 3 & 4 (Verus Cache + Anti-Vacuity)
@@ -445,7 +445,7 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
             return Err("FAIL [Gate 4 anti-vacuity]: assert(false) was NOT rejected!".into());
         }
     }
-    println!("PASS [6/7 Gates 2, 3, 4 & 8] Caught 8 trust plants, 2 Gate 8 plants; Verus Miss->Hit & assert(false) verified.");
+    println!("PASS [6/8 Gates 2, 3, 4 & 8] Caught 8 trust plants, 2 Gate 8 plants; Verus Miss->Hit & assert(false) verified.");
 
     // -----------------------------------------------------------------------
     // 7. Hardened Gate 5, Gate 5b (Privileged Census & .kpti), Gate 6 (.pdata)
@@ -625,10 +625,47 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
             return Err(format!("FAIL [Gate 6 .pdata]: ok={st_ok:?} fail={st_fail:?}"));
         }
         println!(
-            "PASS [7/7 Gates 5, 5b & 6] Caught {} SSE ops + 8 hardened SIMD/x87 + 6 banned priv + >4KB .kpti; clean.efi 0 hits, {} .pdata fn (max={}B), rejected 256B plant.",
+            "PASS [7/8 Gates 5, 5b & 6] Caught {} SSE ops + 8 hardened SIMD/x87 + 6 banned priv + >4KB .kpti; clean.efi 0 hits, {} .pdata fn (max={}B), rejected 256B plant.",
             sse_audit.simd_hits.len(),
             st_ok.entry_count,
             st_ok.max_single_frame_bytes
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. Rule E8 Wall Negative Control (`rustc -F unsafe-code` + Gate 2)
+    // -----------------------------------------------------------------------
+    {
+        let e8_src = tdir.join("e8_plant.rs");
+        let bad_core = "#![no_std]
+pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
+";
+        fs::write(&e8_src, bad_core).map_err(|e| e.to_string())?;
+        let empty_allow: BTreeSet<&str> = BTreeSet::new();
+        let (tv, _) = scan_trust_str("e8_plant.rs", bad_core, true, true, &empty_allow);
+        if tv.is_empty() {
+            return Err("FAIL [Rule E8 Gate 2 plant]: unsafe in safe core was NOT caught!".into());
+        }
+        let e8_out = tdir.join("libe8_plant.rlib");
+        let e8_args: Vec<String> = vec![
+            "--edition".into(), "2021".into(),
+            "--crate-type=rlib".into(),
+            "-F".into(), "unsafe-code".into(),
+            e8_src.to_string_lossy().into_owned(),
+            "-o".into(), e8_out.to_string_lossy().into_owned(),
+        ];
+        let p_e8 = run_command_with_timeout(
+            &lock.rustc_exe()?.path,
+            &e8_args,
+            None,
+            &[("RUSTUP_TOOLCHAIN", &lock.toolchain_name)],
+            Duration::from_secs(30),
+        )?;
+        if p_e8.exit_code == Some(0) {
+            return Err("FAIL [Rule E8 rustc -F unsafe-code plant]: unsafe compiled!".into());
+        }
+        println!(
+            "PASS [8/8 Rule E8 Wall Negative Control] Both `rustc -F unsafe-code` and Gate 2 rejected planted `unsafe` in safe core."
         );
     }
 

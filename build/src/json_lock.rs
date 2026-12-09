@@ -482,6 +482,12 @@ impl ToolLock {
             .ok_or_else(|| "tools.lock.json missing edk2-x86_64-code.fd".into())
     }
 
+    pub fn z3_exe(&self) -> Result<&LockedFile, String> {
+        self.verus_core_files
+            .get("z3.exe")
+            .ok_or_else(|| "tools.lock.json missing verus_core/z3.exe".into())
+    }
+
     /// Gate 1: Verify exact byte size and SHA-256 of EVERY locked binary & artifact directly
     /// over open `FILE_SHARE_READ` handles, and retain those handles for the lifetime of `ToolLock`
     /// to prevent check-then-exec TOCTOU replacement (NEON-1).

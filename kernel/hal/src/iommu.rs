@@ -94,7 +94,10 @@ unsafe fn map_igpu_slpt_range(
         return;
     }
     let mut cur = base & !(VTD_PAGE_SIZE_2M - 1);
-    let lim = (end_excl.saturating_add(VTD_PAGE_SIZE_2M - 1)) & !(VTD_PAGE_SIZE_2M - 1);
+    let lim = match end_excl.checked_add(VTD_PAGE_SIZE_2M - 1) {
+        Some(v) => v & !(VTD_PAGE_SIZE_2M - 1),
+        None => fatal_halt("FATAL: iGPU VT-d SLPT end_excl overflow\n"),
+    };
     while cur < lim {
         if !is_2m_disjoint_from_range(cur, pe.image_base, pe.image_end) {
             fatal_halt("FATAL: iGPU VT-d SLPT range overlaps kernel PE image\n");
@@ -180,10 +183,79 @@ unsafe fn map_igpu_slpt_range(
 /// Builds and exhaustively audits our kernel-owned VT-d Root/Context/SLPT hierarchy confining
 /// iGPU `{00:02.0}` exclusively to Read-Only (`R=1, W=0`) GOP framebuffer + Read-Write (`R=1, W=1`)
 /// ACPI DMAR RMRR stolen memory (DSM/GSM), strictly disjoint from kernel PE image and live stack.
+/// Fail-closed exclusion check for any iGPU VT-d SLPT range `[lo, hi)` (GOP framebuffer or ACPI RMRR):
+/// refuses overlap with SMRR/SMRAM, the full 1 MiB x86 MSI interrupt aperture `[0xFEE0_0000, 0xFEF0_0000)`,
+/// the live relocated LAPIC page `[apic_phys_base & !0xFFF, +0x1000)`, HPET/TPM/Intel TXT MMIO
+/// `[0xFED0_0000, 0xFED5_0000)`, IOAPIC, PCIe ECAM, and DMAR0/DMAR1 MMIO registers.
+#[inline(never)]
+unsafe fn check_igpu_range_exclusions(
+    lo: u64,
+    hi: u64,
+    apic_phys_base: u64,
+    acpi: &AcpiInfo,
+) {
+    let overlaps = |b0: u64, b1: u64| -> bool { lo < b1 && b0 < hi };
+    if let Some((smrr_b, smrr_e)) = crate::cpu::smrr_range() {
+        if overlaps(smrr_b, smrr_e) {
+            fatal_halt("FATAL: iGPU VT-d SLPT range overlaps SMRR/SMRAM\n");
+        }
+    }
+    if overlaps(0xFEE0_0000u64, 0xFEF0_0000u64) {
+        fatal_halt("FATAL: iGPU VT-d SLPT range overlaps x86 1 MiB MSI/LAPIC aperture\n");
+    }
+    if apic_phys_base != 0 {
+        let la = apic_phys_base & !0xFFFu64;
+        let la_end = match la.checked_add(0x1000) {
+            Some(v) => v,
+            None => fatal_halt("FATAL: LAPIC phys_base overflow\n"),
+        };
+        if overlaps(la, la_end) {
+            fatal_halt("FATAL: iGPU VT-d SLPT range overlaps live relocated LAPIC MMIO\n");
+        }
+    }
+    if overlaps(0xFED0_0000u64, 0xFED5_0000u64) {
+        fatal_halt("FATAL: iGPU VT-d SLPT range overlaps HPET/TPM/TXT MMIO aperture\n");
+    }
+    if acpi.ioapic_base != 0 {
+        let ioa = acpi.ioapic_base & !0xFFFu64;
+        if let Some(ioa_end) = ioa.checked_add(0x1000) {
+            if overlaps(ioa, ioa_end) {
+                fatal_halt("FATAL: iGPU VT-d SLPT range overlaps IOAPIC MMIO\n");
+            }
+        }
+    }
+    if acpi.ecam_base != 0 {
+        let ecam_end = match acpi.ecam_base.checked_add(ptable::ECAM_SIZE_256M) {
+            Some(v) => v,
+            None => fatal_halt("FATAL: ECAM base overflow\n"),
+        };
+        if overlaps(acpi.ecam_base, ecam_end) {
+            fatal_halt("FATAL: iGPU VT-d SLPT range overlaps PCIe ECAM\n");
+        }
+    }
+    if acpi.dmar0_base != 0 {
+        let d0 = acpi.dmar0_base & !0xFFFu64;
+        if let Some(d0_end) = d0.checked_add(0x1000) {
+            if overlaps(d0, d0_end) {
+                fatal_halt("FATAL: iGPU VT-d SLPT range overlaps DMAR0 MMIO\n");
+            }
+        }
+    }
+    if acpi.dmar1_base != 0 {
+        let d1 = acpi.dmar1_base & !0xFFFu64;
+        if let Some(d1_end) = d1.checked_add(0x1000) {
+            if overlaps(d1, d1_end) {
+                fatal_halt("FATAL: iGPU VT-d SLPT range overlaps DMAR1 MMIO\n");
+            }
+        }
+    }
+}
+
 #[inline(never)]
 unsafe fn build_and_audit_igpu_slpt(
     fb_base: u64,
     fb_size: u64,
+    apic_phys_base: u64,
     acpi: &AcpiInfo,
     pe: &PeLayout,
     agaw_levels: u8,
@@ -232,11 +304,21 @@ unsafe fn build_and_audit_igpu_slpt(
     let mut l2_gib = [u64::MAX; 4];
     let mut fb_2m_pages = 0u32;
 
-    // GOP framebuffer: strictly Read-Only (R=1, W=0)
+    // GOP framebuffer: strictly Read-Only (R=1, W=0), checked against SMRR and critical MMIO apertures.
     if fb_base != 0 && fb_size != 0 {
+        let fb_end = match fb_base.checked_add(fb_size) {
+            Some(v) => v,
+            None => fatal_halt("FATAL: GOP framebuffer range overflow\n"),
+        };
+        let fb_lo = fb_base & !(VTD_PAGE_SIZE_2M - 1);
+        let fb_hi = match fb_end.checked_add(VTD_PAGE_SIZE_2M - 1) {
+            Some(v) => v & !(VTD_PAGE_SIZE_2M - 1),
+            None => fatal_halt("FATAL: GOP framebuffer 2 MiB align overflow\n"),
+        };
+        check_igpu_range_exclusions(fb_lo, fb_hi, apic_phys_base, acpi);
         map_igpu_slpt_range(
             fb_base,
-            fb_base.saturating_add(fb_size),
+            fb_end,
             false,
             pe,
             stack_lo,
@@ -264,6 +346,8 @@ unsafe fn build_and_audit_igpu_slpt(
         if !crate::uefi::is_uefi_reserved_range(rb, r_end) {
             fatal_halt("FATAL: ACPI DMAR iGPU RMRR overlaps non-EfiReservedMemoryType RAM\n");
         }
+        // Exclude SMRR (SMRAM/TSEG is also UEFI type 0!), 1 MiB MSI aperture, relocated LAPIC, HPET/TPM/TXT, IOAPIC, ECAM, DMAR.
+        check_igpu_range_exclusions(rb, r_end, apic_phys_base, acpi);
         map_igpu_slpt_range(
             rb,
             r_end,
@@ -596,6 +680,7 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
     pe: &PeLayout,
     fb_base: u64,
     fb_size: u64,
+    apic_phys_base: u64,
     is_hypervisor: bool,
 ) -> (u32, u32, u32, u32, u32, bool, IgpuSlptReport) {
     let root_pa = ptr::addr_of_mut!(VTD_ROOT_TABLE) as u64;
@@ -646,7 +731,7 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
         4u8
     };
     let (igpu_root_pa, mut igpu_rep) =
-        build_and_audit_igpu_slpt(fb_base, fb_size, acpi, pe, igpu_agaw_levels);
+        build_and_audit_igpu_slpt(fb_base, fb_size, apic_phys_base, acpi, pe, igpu_agaw_levels);
 
     let mut units = 0u32;
     let mut tes_mask = 0u32;

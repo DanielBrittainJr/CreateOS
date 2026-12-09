@@ -245,6 +245,18 @@ pub struct SpecCtrlReport {
     pub bsp_core_type: u32,
     pub is_hybrid: bool,
     pub bsp_is_pcore: bool,
+    pub cpu_sig: u32,
+    pub ucode_rev: u32,
+    pub ucode_bpi_ok: bool,
+    pub rfds_no: bool,
+    pub rfds_clear: bool,
+    pub rfds_ecore_ok: bool,
+    pub ssbd_on: bool,
+    pub rrsba_dis_s_on: bool,
+    pub bhi_dis_s_on: bool,
+    pub feature_ctrl_locked: bool,
+    pub smrr_valid: bool,
+    pub gate9_mandatory_ok: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -524,6 +536,7 @@ impl KStackSealed {
                     boot_pe(),
                     self.info.gop.fb_base.raw(),
                     self.info.gop.fb_size,
+                    self.apic_phys_base,
                     self.info.features.is_hypervisor,
                 );
             let rep = VtdSealReport {
@@ -716,6 +729,9 @@ impl TimerReady {
         unsafe {
             let (d1, d2, audited_entries) =
                 build_and_audit_kpti_domains(self.apic_phys_base, self.info.gop.fb_base.raw());
+            if !self.info.features.is_hypervisor && !self.info.features.has_md_clear {
+                fatal_halt("FATAL: bare-metal CPU lacks MD_CLEAR for mandatory VERW scrub\n");
+            }
             let do_verw = if self.info.features.has_md_clear { 1 } else { 0 };
             let rep = KptiDomainsReport {
                 dom1_cr3: DomainCr3::new(d1),

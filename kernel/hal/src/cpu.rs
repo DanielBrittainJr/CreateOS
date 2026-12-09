@@ -5,14 +5,32 @@
 use core::arch::asm;
 use core::ptr;
 
-use boot_guards::{compute_t8_control_regs, CR4_PGE, EFER_NXE, EFER_SCE};
+use boot_guards::{
+    check_platform_assurance, compute_spec_ctrl_mask, compute_t8_control_regs,
+    ARCH_CAP_IBRS_ALL, ARCH_CAP_PBRSB_NO, ARCH_CAP_SSB_NO, CPUID_7_0_EDX_ARCH_CAP,
+    CPUID_7_0_EDX_HYBRID, CPUID_7_0_EDX_IBRS_IBPB, CPUID_7_0_EDX_SSBD,
+    CPUID_7_2_EDX_BHI_CTRL, CPUID_7_2_EDX_RRSBA_CTRL, CR4_PGE, EFER_NXE, EFER_SCE,
+    INTEL_CORE_TYPE_PCORE, SPEC_CTRL_BHI_DIS_S, SPEC_CTRL_RRSBA_DIS_S, SPEC_CTRL_SSBD,
+};
 use validator::{compute_xcr0_avx2, XSAVE_MIN_AREA_BYTES};
 
 use crate::types::{CpuFeatures, SpecCtrlReport, T8SealReport, TscTicks};
 
 pub(crate) static mut IS_HYPERVISOR_GLOBAL: bool = false;
 pub(crate) static mut HAS_IBRS_IBPB_GLOBAL: bool = false;
+static mut SMRR_BASE_GLOBAL: u64 = 0;
+static mut SMRR_END_GLOBAL: u64 = 0;
 static mut SERIAL_DEAD: bool = false;
+
+pub(crate) unsafe fn smrr_range() -> Option<(u64, u64)> {
+    let base = ptr::read_volatile(ptr::addr_of!(SMRR_BASE_GLOBAL));
+    let end = ptr::read_volatile(ptr::addr_of!(SMRR_END_GLOBAL));
+    if base != 0 && end > base {
+        Some((base, end))
+    } else {
+        None
+    }
+}
 
 /// Safe serial logging helpers exposed to `#![forbid(unsafe_code)]` `kernel_core`.
 pub fn log_str(s: &str) {
@@ -169,39 +187,99 @@ pub(crate) unsafe fn apply_t8_and_spec_ctrl(features: &CpuFeatures) -> (T8SealRe
     wrmsr(0xC000_0083, 0);
     wrmsr(0xC000_0084, 0);
 
-    // H4: Speculation controls (IBRS + RRSBA_DIS_S + BHI_DIS_S + initial IBPB)
-    let max_leaf = cpuid(0, 0).0;
-    let cp7_0 = if max_leaf >= 7 { cpuid(7, 0) } else { (0, 0, 0, 0) };
-    let has_ibrs_ibpb = (cp7_0.3 & (1u32 << 26)) != 0;
-    let has_arch_cap = (cp7_0.3 & (1u32 << 29)) != 0;
-    let arch_cap = if has_arch_cap { rdmsr(0x10A) } else { 0u64 };
-    let has_ibrs_all = has_arch_cap && ((arch_cap & (1u64 << 1)) != 0);
-    let has_pbrsb_no = has_arch_cap && ((arch_cap & (1u64 << 24)) != 0);
-    if !features.is_hypervisor && (!has_ibrs_ibpb || !has_ibrs_all) {
-        fatal_halt("FATAL: bare-metal CPU lacks persistent eIBRS (IBRS_IBPB=0 or IA32_ARCH_CAPABILITIES.IBRS_ALL=0)\n");
-    }
-    ptr::write_volatile(ptr::addr_of_mut!(HAS_IBRS_IBPB_GLOBAL), has_ibrs_ibpb);
-    let mut spec_ctrl_val = 0u64;
-    if has_ibrs_ibpb {
-        spec_ctrl_val |= 1u64 << 0; // IBRS / eIBRS
-        if cp7_0.0 >= 2 {
-            let cp7_2 = cpuid(7, 2);
-            if (cp7_2.3 & (1u32 << 2)) != 0 {
-                spec_ctrl_val |= 1u64 << 5; // RRSBA_DIS_S
-            }
-            if (cp7_2.3 & (1u32 << 4)) != 0 {
-                spec_ctrl_val |= 1u64 << 10; // BHI_DIS_S
+    // Gate 9 MVP + H4: Microcode handshake (Intel SDM Vol. 3A §9.11.7), SMRR/FeatureControl
+    // capture, Verus-proved IA32_SPEC_CTRL (IBRS + SSBD + RRSBA_DIS_S[bit 6] + BHI_DIS_S[bit 10]),
+    // readback verification, and initial IBPB flush.
+    let (cpu_sig, ucode_rev, feature_ctrl_locked, smrr_valid) = if !features.is_hypervisor {
+        // Intel SDM Vol. 3A §9.11.7: write 0 to IA32_BIOS_SIGN_ID (0x8B), execute CPUID(1,0),
+        // then read upper 32 bits of MSR 0x8B for the active microcode update signature.
+        wrmsr(0x8B, 0);
+        let (sig, _, ecx1, _) = cpuid(1, 0);
+        let rev = (rdmsr(0x8B) >> 32) as u32;
+        let has_vmx_or_smx = (ecx1 & ((1u32 << 5) | (1u32 << 6))) != 0;
+        let fc_locked = if has_vmx_or_smx {
+            (rdmsr(0x3A) & 1u64) != 0
+        } else {
+            false
+        };
+        let mut smrr_ok = false;
+        let mtrrcap = rdmsr(0xFE);
+        if (mtrrcap & (1u64 << 11)) != 0 {
+            let smrr_base_msr = rdmsr(0x1F2);
+            let smrr_mask_msr = rdmsr(0x1F3);
+            // Intel SDM Vol. 3A §11.11.2.4 & Vol. 4 Table 2-2: IA32_SMRR_PHYSBASE (0x1F2) and
+            // IA32_SMRR_PHYSMASK (0x1F3) define PhysBase/PhysMask strictly in bits [31:12] (32-bit).
+            if (smrr_mask_msr & (1u64 << 11)) != 0 {
+                let sbase = smrr_base_msr & 0xFFFF_F000u64;
+                let smask = smrr_mask_msr & 0xFFFF_F000u64;
+                let ssize = (!smask & 0xFFFF_F000u64).wrapping_add(0x1000u64);
+                if sbase != 0
+                    && ssize >= 0x1000
+                    && ssize.is_power_of_two()
+                    && (sbase & (ssize - 1)) == 0
+                {
+                    if let Some(send) = sbase.checked_add(ssize) {
+                        if send <= (1u64 << 32) {
+                            ptr::write_volatile(ptr::addr_of_mut!(SMRR_BASE_GLOBAL), sbase);
+                            ptr::write_volatile(ptr::addr_of_mut!(SMRR_END_GLOBAL), send);
+                            smrr_ok = true;
+                        }
+                    }
+                }
             }
         }
-        wrmsr(0x48, spec_ctrl_val);
-        wrmsr(0x49, 1); // Initial IBPB flush
-    }
+        (sig, rev, fc_locked, smrr_ok)
+    } else {
+        (cpuid(1, 0).0, 0u32, false, false)
+    };
+
+    let max_leaf = cpuid(0, 0).0;
+    let cp7_0 = if max_leaf >= 7 { cpuid(7, 0) } else { (0, 0, 0, 0) };
     let cp7_0_edx = cp7_0.3;
-    let is_hybrid = (cp7_0_edx & (1u32 << 15)) != 0;
+    let cp7_2_edx = if max_leaf >= 7 && cp7_0.0 >= 2 { cpuid(7, 2).3 } else { 0u32 };
+    let has_ibrs_ibpb = (cp7_0_edx & CPUID_7_0_EDX_IBRS_IBPB) != 0;
+    let has_arch_cap = (cp7_0_edx & CPUID_7_0_EDX_ARCH_CAP) != 0;
+    let arch_cap = if has_arch_cap { rdmsr(0x10A) } else { 0u64 };
+    let has_ibrs_all = has_arch_cap && ((arch_cap & ARCH_CAP_IBRS_ALL) != 0);
+    let has_pbrsb_no = has_arch_cap && ((arch_cap & ARCH_CAP_PBRSB_NO) != 0);
+    let has_ssb_no = has_arch_cap && ((arch_cap & ARCH_CAP_SSB_NO) != 0);
+    let has_ssbd = (cp7_0_edx & CPUID_7_0_EDX_SSBD) != 0;
+    let has_rrsba_ctrl = (cp7_2_edx & CPUID_7_2_EDX_RRSBA_CTRL) != 0;
+    let has_bhi_ctrl = (cp7_2_edx & CPUID_7_2_EDX_BHI_CTRL) != 0;
+    let is_hybrid = (cp7_0_edx & CPUID_7_0_EDX_HYBRID) != 0;
     let bsp_core_type = if max_leaf >= 0x1A { (cpuid(0x1A, 0).0 >> 24) & 0xFF } else { 0 };
-    let bsp_is_pcore = !is_hybrid || bsp_core_type == 0x40;
-    if is_hybrid && !features.is_hypervisor && bsp_core_type != 0x40 {
-        fatal_halt("FATAL: hybrid Intel CPU booted BSP on non-P-core (expected CPUID.0x1A == 0x40)\n");
+    let bsp_is_pcore = !is_hybrid || bsp_core_type == INTEL_CORE_TYPE_PCORE;
+
+    let assurance = check_platform_assurance(
+        cpu_sig,
+        ucode_rev,
+        arch_cap,
+        has_arch_cap,
+        cp7_0_edx,
+        cp7_2_edx,
+        bsp_core_type,
+        smrr_valid,
+        features.is_hypervisor,
+    );
+    if !assurance.mandatory_ok {
+        fatal_halt("FATAL: Gate 9 platform assurance failed (eIBRS / MD_CLEAR / P-core / RFDS / BHI / ucode / SMRR)\n");
+    }
+
+    ptr::write_volatile(ptr::addr_of_mut!(HAS_IBRS_IBPB_GLOBAL), has_ibrs_ibpb);
+    let spec_ctrl_val = compute_spec_ctrl_mask(
+        has_ibrs_ibpb,
+        has_rrsba_ctrl,
+        has_bhi_ctrl,
+        has_ssbd,
+        has_ssb_no,
+    );
+    if has_ibrs_ibpb {
+        wrmsr(0x48, spec_ctrl_val);
+        let rb_spec_ctrl = rdmsr(0x48);
+        if rb_spec_ctrl != spec_ctrl_val {
+            fatal_halt("FATAL: IA32_SPEC_CTRL (MSR 0x48) readback mismatch\n");
+        }
+        wrmsr(0x49, 1); // Initial IBPB flush
     }
 
     (
@@ -218,6 +296,18 @@ pub(crate) unsafe fn apply_t8_and_spec_ctrl(features: &CpuFeatures) -> (T8SealRe
             bsp_core_type,
             is_hybrid,
             bsp_is_pcore,
+            cpu_sig,
+            ucode_rev,
+            ucode_bpi_ok: assurance.ucode_bpi_ok,
+            rfds_no: assurance.rfds_no,
+            rfds_clear: assurance.rfds_clear,
+            rfds_ecore_ok: assurance.rfds_ecore_ok,
+            ssbd_on: (spec_ctrl_val & SPEC_CTRL_SSBD) != 0,
+            rrsba_dis_s_on: (spec_ctrl_val & SPEC_CTRL_RRSBA_DIS_S) != 0,
+            bhi_dis_s_on: (spec_ctrl_val & SPEC_CTRL_BHI_DIS_S) != 0,
+            feature_ctrl_locked,
+            smrr_valid,
+            gate9_mandatory_ok: assurance.mandatory_ok,
         },
     )
 }

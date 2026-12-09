@@ -571,13 +571,24 @@ pub fn prove_verus_crate(
         "--triggers-mode".into(),
         "silent".into(),
     ];
+    let mut dep_dirs: Vec<PathBuf> = Vec::new();
     for (imp_name, vir_p, rlib_opt) in imports {
         cmd_args.push("--import".into());
         cmd_args.push(format!("{imp_name}={}", vir_p.display()));
         if let Some(rp) = rlib_opt {
             cmd_args.push("--extern".into());
             cmd_args.push(format!("{imp_name}={}", rp.display()));
+            if let Some(parent) = rp.parent() {
+                let pb = parent.to_path_buf();
+                if !dep_dirs.contains(&pb) {
+                    dep_dirs.push(pb);
+                }
+            }
         }
+    }
+    for dd in &dep_dirs {
+        cmd_args.push("-L".into());
+        cmd_args.push(format!("dependency={}", dd.display()));
     }
     if export_vir {
         cmd_args.push("--export".into());

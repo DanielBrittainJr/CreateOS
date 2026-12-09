@@ -426,6 +426,7 @@ pub struct Region {
     pub ftype: FrameType,
 }
 
+#[derive(Copy, Clone)]
 pub struct RegionList {
     regions: [Region; MAX_REGIONS],
     len: usize,
@@ -493,10 +494,19 @@ impl RegionList {
         }
     }
 
+    pub closed spec fn max_end_spec(&self) -> u64 {
+        if self.len == 0 {
+            0u64
+        } else {
+            self.regions[(self.len - 1) as int].end_pfn
+        }
+    }
+
     /// Total constructor (Gate 8: ZERO `requires`).
     pub fn new() -> (rl: Self)
         ensures
             rl.len_spec() == 0,
+            rl.max_end_spec() == 0u64,
             forall|p: u64| rl.ft_at(p) == FrameType::Unused,
     {
         let empty = Region { start_pfn: 0, end_pfn: 0, ftype: FrameType::Unused };
@@ -547,12 +557,18 @@ impl RegionList {
         ensures
             !ok ==> (
                 final(self).len_spec() == old(self).len_spec()
+                && final(self).max_end_spec() == old(self).max_end_spec()
                 && forall|p: u64| final(self).ft_at(p) == old(self).ft_at(p)
             ),
+            (start_pfn < end_pfn
+                && end_pfn <= MAX_PFN_39
+                && old(self).len_spec() < MAX_REGIONS
+                && start_pfn >= old(self).max_end_spec()) ==> ok,
             ok ==> (
                 final(self).len_spec() == old(self).len_spec() + 1
                 && start_pfn < end_pfn
                 && end_pfn <= MAX_PFN_39
+                && (start_pfn >= old(self).max_end_spec() ==> final(self).max_end_spec() == end_pfn)
                 && (forall|p: u64| start_pfn <= p && p < end_pfn ==> final(self).ft_at(p) == ftype)
                 && (forall|p: u64| !(start_pfn <= p && p < end_pfn) ==> final(self).ft_at(p) == old(self).ft_at(p))
             ),
@@ -572,6 +588,16 @@ impl RegionList {
             decreases self.len - pos,
         {
             pos = pos.wrapping_add(1);
+        }
+
+        proof {
+            if start_pfn >= self.max_end_spec() && pos < self.len {
+                if (pos as int) < (self.len - 1) {
+                    assert(self.regions[pos as int].end_pfn <= self.regions[(self.len - 1) as int].start_pfn);
+                    assert(self.regions[(self.len - 1) as int].start_pfn < self.regions[(self.len - 1) as int].end_pfn);
+                }
+                assert(self.regions[pos as int].end_pfn <= start_pfn);
+            }
         }
 
         // Check non-overlap with region at `pos` (if any)
@@ -939,6 +965,534 @@ pub fn audit_kernel_cr3_leaf(
         return false;
     }
     true
+}
+
+
+// ---------------------------------------------------------------------------
+// Atmosphere-Style 4-Level x86-64 Page-Table Walk Refinement
+// ---------------------------------------------------------------------------
+// Connects concrete 4-level hardware address-space translation (PML4 -> PDPT -> PD -> PT)
+// to `allowed_rights_spec(view, regions.ft_at(pfn))` across ALL virtual addresses.
+
+pub open spec fn va_pml4_idx(va: u64) -> u64 { (va >> 39u64) & 0x1FFu64 }
+pub open spec fn va_pdpt_idx(va: u64) -> u64 { (va >> 30u64) & 0x1FFu64 }
+pub open spec fn va_pd_idx(va: u64) -> u64 { (va >> 21u64) & 0x1FFu64 }
+pub open spec fn va_pt_idx(va: u64) -> u64 { (va >> 12u64) & 0x1FFu64 }
+pub open spec fn pte_target_pfn(entry: u64) -> u64 { (entry & PTE_ADDR_MASK_4K) >> 12u64 }
+
+/// Result of a concrete 4-level x86-64 hardware page-table walk (Intel SDM Vol. 3A §4.6).
+pub struct WalkResult {
+    pub pfn: u64,
+    pub user: bool,
+    pub writable: bool,
+    pub executable: bool,
+}
+
+/// Explicit outcome of a 4-level x86-64 hardware page-table walk distinguishing unmapped
+/// (`P=0`) entries from illegal `PS=1` huge pages (1 GiB PDPTE / 2 MiB PDE / reserved PML4E PS=1)
+/// and illegal non-`PageTable` intermediate table frames.
+/// Per Intel SDM Vol. 3A Table 4-20, bit 7 on a 4 KiB level-1 leaf PTE is `PAT` (NOT `PS`),
+/// so any present level-1 leaf is returned verbatim as `WalkStatus::Leaf(e1)` and checked against
+/// `canonical_pte_spec(...)` (rejecting unauthorized `PAT=1` leaves!).
+pub enum WalkStatus {
+    Unmapped,
+    IllegalHugePage,
+    IllegalTableFrame,
+    Leaf(u64),
+}
+
+pub open spec fn walk_4level_status(
+    pt_mem: spec_fn(u64, u64) -> u64,
+    cr3_pfn: u64,
+    regions: &RegionList,
+    va: u64,
+) -> WalkStatus {
+    if cr3_pfn >= MAX_PFN_39 || regions.ft_at(cr3_pfn) != FrameType::PageTable {
+        WalkStatus::IllegalTableFrame
+    } else {
+        let e4 = pt_mem(cr3_pfn, va_pml4_idx(va));
+        if !pte_is_present(e4) {
+            WalkStatus::Unmapped
+        } else if pte_is_ps(e4) {
+            WalkStatus::IllegalHugePage
+        } else {
+            let p3 = pte_target_pfn(e4);
+            if p3 >= MAX_PFN_39 || regions.ft_at(p3) != FrameType::PageTable {
+                WalkStatus::IllegalTableFrame
+            } else {
+                let e3 = pt_mem(p3, va_pdpt_idx(va));
+                if !pte_is_present(e3) {
+                    WalkStatus::Unmapped
+                } else if pte_is_ps(e3) {
+                    WalkStatus::IllegalHugePage
+                } else {
+                    let p2 = pte_target_pfn(e3);
+                    if p2 >= MAX_PFN_39 || regions.ft_at(p2) != FrameType::PageTable {
+                        WalkStatus::IllegalTableFrame
+                    } else {
+                        let e2 = pt_mem(p2, va_pd_idx(va));
+                        if !pte_is_present(e2) {
+                            WalkStatus::Unmapped
+                        } else if pte_is_ps(e2) {
+                            WalkStatus::IllegalHugePage
+                        } else {
+                            let p1 = pte_target_pfn(e2);
+                            if p1 >= MAX_PFN_39 || regions.ft_at(p1) != FrameType::PageTable {
+                                WalkStatus::IllegalTableFrame
+                            } else {
+                                let e1 = pt_mem(p1, va_pt_idx(va));
+                                if !pte_is_present(e1) {
+                                    WalkStatus::Unmapped
+                                } else {
+                                    WalkStatus::Leaf(e1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Pure specification of x86-64 4-level 4 KiB page-table walk over physical table memory
+/// `pt_mem(table_pfn, idx) -> raw_u64_entry`. Models hierarchical Intel SDM Vol. 3A §4.6
+/// permission intersection (`U/S`, `R/W`, `!XD`). Note: bit 7 on a 4 KiB leaf PTE (`e1`) is
+/// `PAT` (NOT `PS`), so present `e1` is ALWAYS walked (never silently dropped as `None`).
+pub open spec fn walk_4level(
+    pt_mem: spec_fn(u64, u64) -> u64,
+    cr3_pfn: u64,
+    va: u64,
+) -> Option<WalkResult> {
+    let e4 = pt_mem(cr3_pfn, va_pml4_idx(va));
+    if !pte_is_present(e4) || pte_is_ps(e4) {
+        None
+    } else {
+        let e3 = pt_mem(pte_target_pfn(e4), va_pdpt_idx(va));
+        if !pte_is_present(e3) || pte_is_ps(e3) {
+            None
+        } else {
+            let e2 = pt_mem(pte_target_pfn(e3), va_pd_idx(va));
+            if !pte_is_present(e2) || pte_is_ps(e2) {
+                None
+            } else {
+                let e1 = pt_mem(pte_target_pfn(e2), va_pt_idx(va));
+                if !pte_is_present(e1) {
+                    None
+                } else {
+                    Some(WalkResult {
+                        pfn: pte_target_pfn(e1),
+                        user: pte_is_user(e4) && pte_is_user(e3) && pte_is_user(e2) && pte_is_user(e1),
+                        writable: pte_is_writable(e4) && pte_is_writable(e3) && pte_is_writable(e2) && pte_is_writable(e1),
+                        executable: pte_is_executable(e4) && pte_is_executable(e3) && pte_is_executable(e2) && pte_is_executable(e1),
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Leaf PTE extracted at the end of a present 4-level walk for `va` (does NOT ignore `PAT=1`).
+pub open spec fn walk_4level_leaf_pte(
+    pt_mem: spec_fn(u64, u64) -> u64,
+    cr3_pfn: u64,
+    va: u64,
+) -> Option<u64> {
+    let e4 = pt_mem(cr3_pfn, va_pml4_idx(va));
+    if !pte_is_present(e4) || pte_is_ps(e4) {
+        None
+    } else {
+        let e3 = pt_mem(pte_target_pfn(e4), va_pdpt_idx(va));
+        if !pte_is_present(e3) || pte_is_ps(e3) {
+            None
+        } else {
+            let e2 = pt_mem(pte_target_pfn(e3), va_pd_idx(va));
+            if !pte_is_present(e2) || pte_is_ps(e2) {
+                None
+            } else {
+                let e1 = pt_mem(pte_target_pfn(e2), va_pt_idx(va));
+                if !pte_is_present(e1) {
+                    None
+                } else {
+                    Some(e1)
+                }
+            }
+        }
+    }
+}
+
+/// Address-space refinement predicate (Atmosphere-style, sound against huge-page & PAT bypasses):
+///   - `WalkStatus::IllegalHugePage` (`PS=1` on present PML4E/PDPTE/PDE) => **FALSE**!
+///   - `WalkStatus::IllegalTableFrame` (CR3 or any intermediate table PFN not `FrameType::PageTable`) => **FALSE**!
+///   - `WalkStatus::Leaf(leaf)` (ANY present 4 KiB leaf, including `PAT=1`) => MUST have `pfn < MAX_PFN_39`
+///     and equal the EXACT `canonical_pte_spec(pfn, allowed_rights_spec(view, regions.ft_at(pfn)))`!
+///   - `WalkStatus::Unmapped` (`P=0` along the walk) => `true`.
+pub open spec fn address_space_refines_view(
+    pt_mem: spec_fn(u64, u64) -> u64,
+    cr3_pfn: u64,
+    regions: &RegionList,
+    view: View,
+) -> bool {
+    forall|va: u64| match #[trigger] walk_4level_status(pt_mem, cr3_pfn, regions, va) {
+        WalkStatus::Unmapped => true,
+        WalkStatus::IllegalHugePage => false,
+        WalkStatus::IllegalTableFrame => false,
+        WalkStatus::Leaf(leaf) => {
+            let pfn = pte_target_pfn(leaf);
+            pfn < MAX_PFN_39
+            && leaf == canonical_pte_spec(pfn, allowed_rights_spec(view, regions.ft_at(pfn)))
+        },
+    }
+}
+
+/// Bit-vector proof that `canonical_pte_spec(pfn, r)` preserves `pfn` in bits `[51:12]`.
+pub proof fn lemma_canonical_pte_target_pfn(pfn: u64, r: Rights)
+    requires
+        r.present,
+        pfn < MAX_PFN_39,
+    ensures
+        pte_target_pfn(canonical_pte_spec(pfn, r)) == pfn,
+{
+    let pa: u64 = pfn << 12u64;
+    let is_w = r.writable;
+    let is_u = r.user;
+    let is_x = r.executable;
+    let is_wc = r.pat_wc;
+    let is_uc = r.pat_uc;
+    let rw: u64 = if is_w { PTE_RW | PTE_D } else { 0u64 };
+    let us: u64 = if is_u { PTE_US } else { 0u64 };
+    let xd: u64 = if is_x { 0u64 } else { PTE_XD };
+    let mt: u64 = if is_uc {
+        PTE_PWT | PTE_PCD
+    } else if is_wc {
+        PTE_PWT
+    } else {
+        0u64
+    };
+    let pte: u64 = pa | PTE_P | PTE_A | rw | us | xd | mt;
+    assert(
+        (pfn < 0x0800_0000u64) ==> (((pte & 0x000F_FFFF_FFFF_F000u64) >> 12u64) == pfn)
+    ) by (bit_vector)
+        requires
+            pa == (pfn << 12u64),
+            rw == (if is_w { (1u64 << 1) | (1u64 << 6) } else { 0u64 }),
+            us == (if is_u { 1u64 << 2 } else { 0u64 }),
+            xd == (if is_x { 0u64 } else { 1u64 << 63 }),
+            mt == (if is_uc { (1u64 << 3) | (1u64 << 4) } else if is_wc { 1u64 << 3 } else { 0u64 }),
+            pte == (pa | (1u64 << 0) | (1u64 << 5) | rw | us | xd | mt);
+}
+
+/// Top-Level 4-Level Address-Space Refinement Theorem:
+/// Any successful 4-level hardware page-table walk in a refined address space obeys
+/// `allowed_rights_spec(view, regions.ft_at(res.pfn))` AND global hardware W^X!
+pub proof fn theorem_walk_4level_refines_cap_pt(
+    pt_mem: spec_fn(u64, u64) -> u64,
+    cr3_pfn: u64,
+    regions: &RegionList,
+    view: View,
+    va: u64,
+)
+    requires
+        address_space_refines_view(pt_mem, cr3_pfn, regions, view),
+    ensures
+        walk_4level_status(pt_mem, cr3_pfn, regions, va) !== WalkStatus::IllegalHugePage,
+        walk_4level_status(pt_mem, cr3_pfn, regions, va) !== WalkStatus::IllegalTableFrame,
+        match walk_4level(pt_mem, cr3_pfn, va) {
+            Some(res) => {
+                let r = allowed_rights_spec(view, regions.ft_at(res.pfn));
+                &&& res.pfn < MAX_PFN_39
+                &&& r.present
+                &&& (res.user ==> r.user)
+                &&& (res.writable ==> r.writable)
+                &&& (res.executable ==> r.executable)
+                &&& !(res.writable && res.executable)
+            },
+            None => true,
+        },
+{
+    let st = walk_4level_status(pt_mem, cr3_pfn, regions, va);
+    match st {
+        WalkStatus::Leaf(leaf) => {
+            let pfn = pte_target_pfn(leaf);
+            let ft = regions.ft_at(pfn);
+            let r = allowed_rights_spec(view, ft);
+            assert(leaf == canonical_pte_spec(pfn, r));
+            lemma_global_wx(view, ft);
+            lemma_canonical_pte_hw_bits(pfn, r);
+        },
+        WalkStatus::Unmapped => {},
+        WalkStatus::IllegalHugePage => {},
+        WalkStatus::IllegalTableFrame => {},
+    }
+}
+
+/// Top-Level 4-Level Cross-Domain KPTI Isolation Theorem (even under arbitrary VA aliasing!):
+/// For any two distinct domains `d1 != d2` and ANY two virtual addresses `va1`, `va2` that walk
+/// to the same physical frame `pfn`:
+///   1. Exclusive Writer: `d1` and `d2` can NEVER both obtain user-writable hardware access.
+///   2. Channel Law: if `d1` has user-write and `d2` has user-read, `pfn` MUST be an authorized
+///      `Column { owner: d1, readers_mask }` with `domain_can_read_col(d2, readers_mask)`.
+///   3. Kernel/PT/MMIO/FB/Unused frames are NEVER mapped in `d1` (`walk_4level` returns `None`).
+///   4. KPTI supervisor pages NEVER grant `user == true`.
+///   5. User-executable frames in `d1` are `UserCode { dom: d1 }`, non-writable, and invisible to `d2`.
+pub proof fn theorem_walk_4level_kpti_isolation(
+    pt1: spec_fn(u64, u64) -> u64,
+    cr3_1: u64,
+    pt2: spec_fn(u64, u64) -> u64,
+    cr3_2: u64,
+    regions: &RegionList,
+    d1: u16,
+    d2: u16,
+    va1: u64,
+    va2: u64,
+)
+    requires
+        d1 != d2,
+        address_space_refines_view(pt1, cr3_1, regions, View::Domain { dom: d1 }),
+        address_space_refines_view(pt2, cr3_2, regions, View::Domain { dom: d2 }),
+    ensures
+        walk_4level_status(pt1, cr3_1, regions, va1) !== WalkStatus::IllegalHugePage,
+        walk_4level_status(pt1, cr3_1, regions, va1) !== WalkStatus::IllegalTableFrame,
+        walk_4level_status(pt2, cr3_2, regions, va2) !== WalkStatus::IllegalHugePage,
+        walk_4level_status(pt2, cr3_2, regions, va2) !== WalkStatus::IllegalTableFrame,
+        match walk_4level(pt1, cr3_1, va1) {
+            Some(r1) => {
+                &&& match regions.ft_at(r1.pfn) {
+                    FrameType::Unused
+                    | FrameType::KText
+                    | FrameType::KRo
+                    | FrameType::KData
+                    | FrameType::KStack
+                    | FrameType::PageTable
+                    | FrameType::Framebuffer
+                    | FrameType::Mmio => false,
+                    FrameType::KptiText | FrameType::KptiRo | FrameType::KptiRw => !r1.user,
+                    _ => true,
+                }
+                &&& match walk_4level(pt2, cr3_2, va2) {
+                    Some(r2) if r1.pfn == r2.pfn => {
+                        &&& !(r1.user && r1.writable && r2.user && r2.writable)
+                        &&& ((r1.user && r1.writable && r2.user) ==> (
+                            exists|rm: u64|
+                                regions.ft_at(r1.pfn) == (FrameType::Column { owner: d1, readers_mask: rm })
+                                && domain_can_read_col(d2, rm)
+                        ))
+                        &&& ((r1.user && r1.executable) ==> (
+                            !r1.writable
+                            && !r2.user
+                            && regions.ft_at(r1.pfn) == (FrameType::UserCode { dom: d1 })
+                        ))
+                    },
+                    _ => true,
+                }
+            },
+            None => true,
+        },
+{
+    theorem_walk_4level_refines_cap_pt(pt1, cr3_1, regions, View::Domain { dom: d1 }, va1);
+    theorem_walk_4level_refines_cap_pt(pt2, cr3_2, regions, View::Domain { dom: d2 }, va2);
+    match walk_4level(pt1, cr3_1, va1) {
+        Some(r1) => {
+            let leaf1 = walk_4level_leaf_pte(pt1, cr3_1, va1)->Some_0;
+            let ft = regions.ft_at(r1.pfn);
+            lemma_domain_kpti_isolation(d1, ft);
+            lemma_canonical_pte_hw_bits(r1.pfn, allowed_rights_spec(View::Domain { dom: d1 }, ft));
+            match walk_4level(pt2, cr3_2, va2) {
+                Some(r2) if r1.pfn == r2.pfn => {
+                    let leaf2 = walk_4level_leaf_pte(pt2, cr3_2, va2)->Some_0;
+                    theorem_hardware_kpti_noninterference(regions, d1, d2, r1.pfn, leaf1, leaf2);
+                },
+                _ => {},
+            }
+        },
+        None => {},
+    }
+}
+
+/// Non-Vacuity Satisfiability Witness for `walk_4level` & `address_space_refines_view`:
+/// Proves the 4-level refinement hypotheses are concretely satisfiable with a real
+/// Producer (dom 1, U_RW) -> Consumer (dom 2, U_RO) shared column at PFN `0x100`.
+pub proof fn lemma_walk_4level_witness(regions: &RegionList)
+    requires
+        regions.ft_at(10u64) == FrameType::PageTable,
+        regions.ft_at(11u64) == FrameType::PageTable,
+        regions.ft_at(12u64) == FrameType::PageTable,
+        regions.ft_at(13u64) == FrameType::PageTable,
+        regions.ft_at(20u64) == FrameType::PageTable,
+        regions.ft_at(21u64) == FrameType::PageTable,
+        regions.ft_at(22u64) == FrameType::PageTable,
+        regions.ft_at(23u64) == FrameType::PageTable,
+        regions.ft_at(0x100u64) == (FrameType::Column { owner: 1u16, readers_mask: 1u64 << 2u64 }),
+    ensures
+        exists|pt1: spec_fn(u64, u64) -> u64, pt2: spec_fn(u64, u64) -> u64|
+            address_space_refines_view(pt1, 10u64, regions, View::Domain { dom: 1u16 })
+            && address_space_refines_view(pt2, 20u64, regions, View::Domain { dom: 2u16 })
+            && walk_4level(pt1, 10u64, 0x1000u64) == Some(WalkResult {
+                pfn: 0x100u64, user: true, writable: true, executable: false,
+            })
+            && walk_4level(pt2, 20u64, 0x1000u64) == Some(WalkResult {
+                pfn: 0x100u64, user: true, writable: false, executable: false,
+            }),
+{
+    let l11: u64 = (11u64 << 12u64) | PTE_P | PTE_RW | PTE_US;
+    let l12: u64 = (12u64 << 12u64) | PTE_P | PTE_RW | PTE_US;
+    let l13: u64 = (13u64 << 12u64) | PTE_P | PTE_RW | PTE_US;
+    let l21: u64 = (21u64 << 12u64) | PTE_P | PTE_RW | PTE_US;
+    let l22: u64 = (22u64 << 12u64) | PTE_P | PTE_RW | PTE_US;
+    let l23: u64 = (23u64 << 12u64) | PTE_P | PTE_RW | PTE_US;
+    let r1 = allowed_rights_spec(View::Domain { dom: 1u16 }, regions.ft_at(0x100u64));
+    let r2 = allowed_rights_spec(View::Domain { dom: 2u16 }, regions.ft_at(0x100u64));
+    let leaf1 = canonical_pte_spec(0x100u64, r1);
+    let leaf2 = canonical_pte_spec(0x100u64, r2);
+    assert(domain_can_read_col(2u16, 1u64 << 2u64)) by {
+        assert((((1u64 << 2u64) >> 2u64) & 1u64) == 1u64) by (bit_vector);
+    };
+    assert(r1.present && r1.user && r1.writable && !r1.executable);
+    assert(r2.present && r2.user && !r2.writable && !r2.executable);
+    lemma_canonical_pte_hw_bits(0x100u64, r1);
+    lemma_canonical_pte_hw_bits(0x100u64, r2);
+    lemma_canonical_pte_target_pfn(0x100u64, r1);
+    lemma_canonical_pte_target_pfn(0x100u64, r2);
+
+    let pt1 = |tbl: u64, idx: u64| -> u64 {
+        if tbl == 10u64 && idx == 0u64 { l11 }
+        else if tbl == 11u64 && idx == 0u64 { l12 }
+        else if tbl == 12u64 && idx == 0u64 { l13 }
+        else if tbl == 13u64 && idx == 1u64 { leaf1 }
+        else { 0u64 }
+    };
+    let pt2 = |tbl: u64, idx: u64| -> u64 {
+        if tbl == 20u64 && idx == 0u64 { l21 }
+        else if tbl == 21u64 && idx == 0u64 { l22 }
+        else if tbl == 22u64 && idx == 0u64 { l23 }
+        else if tbl == 23u64 && idx == 1u64 { leaf2 }
+        else { 0u64 }
+    };
+
+    assert(
+        va_pml4_idx(0x1000u64) == 0u64
+        && va_pdpt_idx(0x1000u64) == 0u64
+        && va_pd_idx(0x1000u64) == 0u64
+        && va_pt_idx(0x1000u64) == 1u64
+        && pte_is_present(l11) && !pte_is_ps(l11) && pte_is_user(l11) && pte_is_writable(l11) && pte_is_executable(l11) && pte_target_pfn(l11) == 11u64
+        && pte_is_present(l12) && !pte_is_ps(l12) && pte_is_user(l12) && pte_is_writable(l12) && pte_is_executable(l12) && pte_target_pfn(l12) == 12u64
+        && pte_is_present(l13) && !pte_is_ps(l13) && pte_is_user(l13) && pte_is_writable(l13) && pte_is_executable(l13) && pte_target_pfn(l13) == 13u64
+        && pte_is_present(l21) && !pte_is_ps(l21) && pte_is_user(l21) && pte_is_writable(l21) && pte_is_executable(l21) && pte_target_pfn(l21) == 21u64
+        && pte_is_present(l22) && !pte_is_ps(l22) && pte_is_user(l22) && pte_is_writable(l22) && pte_is_executable(l22) && pte_target_pfn(l22) == 22u64
+        && pte_is_present(l23) && !pte_is_ps(l23) && pte_is_user(l23) && pte_is_writable(l23) && pte_is_executable(l23) && pte_target_pfn(l23) == 23u64
+        && !pte_is_present(0u64)
+    ) by (bit_vector)
+        requires
+            l11 == (11u64 << 12u64) | PTE_P | PTE_RW | PTE_US,
+            l12 == (12u64 << 12u64) | PTE_P | PTE_RW | PTE_US,
+            l13 == (13u64 << 12u64) | PTE_P | PTE_RW | PTE_US,
+            l21 == (21u64 << 12u64) | PTE_P | PTE_RW | PTE_US,
+            l22 == (22u64 << 12u64) | PTE_P | PTE_RW | PTE_US,
+            l23 == (23u64 << 12u64) | PTE_P | PTE_RW | PTE_US;
+
+    assert(address_space_refines_view(pt1, 10u64, regions, View::Domain { dom: 1u16 }));
+    assert(address_space_refines_view(pt2, 20u64, regions, View::Domain { dom: 2u16 }));
+    assert(walk_4level(pt1, 10u64, 0x1000u64) == Some(WalkResult {
+        pfn: 0x100u64, user: true, writable: true, executable: false,
+    }));
+    assert(walk_4level(pt2, 20u64, 0x1000u64) == Some(WalkResult {
+        pfn: 0x100u64, user: true, writable: false, executable: false,
+    }));
+}
+
+/// Soundness Proof (Red-Team Engagement #3 Finding #2): explicitly proves that
+/// `address_space_refines_view` REJECTS (evaluates to `false` on):
+///   1. A 2 MiB `PS=1` PDE huge page,
+///   2. A 1 GiB `PS=1` PDPTE huge page, AND
+///   3. A 4 KiB leaf PTE with bit 7 (`PAT=1`) set!
+pub proof fn lemma_walk_4level_rejects_huge_and_pat(regions: &RegionList)
+    requires
+        regions.ft_at(10u64) == FrameType::PageTable,
+        regions.ft_at(11u64) == FrameType::PageTable,
+        regions.ft_at(12u64) == FrameType::PageTable,
+        regions.ft_at(13u64) == FrameType::PageTable,
+        regions.ft_at(0x100u64) == (FrameType::Column { owner: 1u16, readers_mask: 0u64 }),
+    ensures
+        ({
+            let l11: u64 = (11u64 << 12u64) | PTE_P | PTE_RW | PTE_US;
+            let l12: u64 = (12u64 << 12u64) | PTE_P | PTE_RW | PTE_US;
+            let l13: u64 = (13u64 << 12u64) | PTE_P | PTE_RW | PTE_US;
+            let huge_2m: u64 = (0x200u64 << 12u64) | PTE_P | PTE_RW | PTE_US | PTE_PS;
+            let huge_1g: u64 = (0x400u64 << 12u64) | PTE_P | PTE_RW | PTE_US | PTE_PS;
+            let pat_leaf: u64 = (0x100u64 << 12u64) | PTE_P | PTE_RW | PTE_US | PTE_PS;
+            let pt_2m = |tbl: u64, idx: u64| -> u64 {
+                if tbl == 10u64 && idx == 0u64 { l11 }
+                else if tbl == 11u64 && idx == 0u64 { l12 }
+                else if tbl == 12u64 && idx == 0u64 { huge_2m }
+                else { 0u64 }
+            };
+            let pt_1g = |tbl: u64, idx: u64| -> u64 {
+                if tbl == 10u64 && idx == 0u64 { l11 }
+                else if tbl == 11u64 && idx == 0u64 { huge_1g }
+                else { 0u64 }
+            };
+            let pt_pat = |tbl: u64, idx: u64| -> u64 {
+                if tbl == 10u64 && idx == 0u64 { l11 }
+                else if tbl == 11u64 && idx == 0u64 { l12 }
+                else if tbl == 12u64 && idx == 0u64 { l13 }
+                else if tbl == 13u64 && idx == 1u64 { pat_leaf }
+                else { 0u64 }
+            };
+            !address_space_refines_view(pt_2m, 10u64, regions, View::Domain { dom: 1u16 })
+            && !address_space_refines_view(pt_1g, 10u64, regions, View::Domain { dom: 1u16 })
+            && !address_space_refines_view(pt_pat, 10u64, regions, View::Domain { dom: 1u16 })
+        }),
+{
+    let l11: u64 = (11u64 << 12u64) | PTE_P | PTE_RW | PTE_US;
+    let l12: u64 = (12u64 << 12u64) | PTE_P | PTE_RW | PTE_US;
+    let l13: u64 = (13u64 << 12u64) | PTE_P | PTE_RW | PTE_US;
+    let huge_2m: u64 = (0x200u64 << 12u64) | PTE_P | PTE_RW | PTE_US | PTE_PS;
+    let huge_1g: u64 = (0x400u64 << 12u64) | PTE_P | PTE_RW | PTE_US | PTE_PS;
+    let pat_leaf: u64 = (0x100u64 << 12u64) | PTE_P | PTE_RW | PTE_US | PTE_PS;
+    let pt_2m = |tbl: u64, idx: u64| -> u64 {
+        if tbl == 10u64 && idx == 0u64 { l11 }
+        else if tbl == 11u64 && idx == 0u64 { l12 }
+        else if tbl == 12u64 && idx == 0u64 { huge_2m }
+        else { 0u64 }
+    };
+    let pt_1g = |tbl: u64, idx: u64| -> u64 {
+        if tbl == 10u64 && idx == 0u64 { l11 }
+        else if tbl == 11u64 && idx == 0u64 { huge_1g }
+        else { 0u64 }
+    };
+    let pt_pat = |tbl: u64, idx: u64| -> u64 {
+        if tbl == 10u64 && idx == 0u64 { l11 }
+        else if tbl == 11u64 && idx == 0u64 { l12 }
+        else if tbl == 12u64 && idx == 0u64 { l13 }
+        else if tbl == 13u64 && idx == 1u64 { pat_leaf }
+        else { 0u64 }
+    };
+    let r1 = allowed_rights_spec(View::Domain { dom: 1u16 }, regions.ft_at(0x100u64));
+    let can1 = canonical_pte_spec(0x100u64, r1);
+    lemma_canonical_pte_hw_bits(0x100u64, r1);
+    assert(
+        va_pml4_idx(0x1000u64) == 0u64
+        && va_pdpt_idx(0x1000u64) == 0u64
+        && va_pd_idx(0x1000u64) == 0u64
+        && va_pt_idx(0x1000u64) == 1u64
+        && pte_is_present(l11) && !pte_is_ps(l11) && pte_target_pfn(l11) == 11u64
+        && pte_is_present(l12) && !pte_is_ps(l12) && pte_target_pfn(l12) == 12u64
+        && pte_is_present(l13) && !pte_is_ps(l13) && pte_target_pfn(l13) == 13u64
+        && pte_is_present(huge_2m) && pte_is_ps(huge_2m)
+        && pte_is_present(huge_1g) && pte_is_ps(huge_1g)
+        && pte_is_present(pat_leaf) && pte_is_ps(pat_leaf) && pte_target_pfn(pat_leaf) == 0x100u64
+    ) by (bit_vector)
+        requires
+            l11 == (11u64 << 12u64) | PTE_P | PTE_RW | PTE_US,
+            l12 == (12u64 << 12u64) | PTE_P | PTE_RW | PTE_US,
+            l13 == (13u64 << 12u64) | PTE_P | PTE_RW | PTE_US,
+            huge_2m == (0x200u64 << 12u64) | PTE_P | PTE_RW | PTE_US | PTE_PS,
+            huge_1g == (0x400u64 << 12u64) | PTE_P | PTE_RW | PTE_US | PTE_PS,
+            pat_leaf == (0x100u64 << 12u64) | PTE_P | PTE_RW | PTE_US | PTE_PS;
+    assert(walk_4level_status(pt_2m, 10u64, regions, 0x1000u64) == WalkStatus::IllegalHugePage);
+    assert(walk_4level_status(pt_1g, 10u64, regions, 0x1000u64) == WalkStatus::IllegalHugePage);
+    assert(walk_4level_status(pt_pat, 10u64, regions, 0x1000u64) == WalkStatus::Leaf(pat_leaf));
+    assert(pat_leaf != can1);
 }
 
 // ---------------------------------------------------------------------------

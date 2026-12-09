@@ -404,8 +404,15 @@ pub fn scan_trust_str(
             "exec_allows_no_decreases_clause" => {
                 push_hit(ln, "exec_allows_no_decreases_clause", "forbidden `exec_allows_no_decreases_clause`");
             }
-            "verus_keep_ghost" => push_hit(ln, "verus_keep_ghost", "forbidden `verus_keep_ghost`"),
+            "verus_keep_ghost"
+            | "verus_keep_ghost_body"
+            | "verus_in_verification"
+            | "verus_verify_core" => {
+                push_hit(ln, "verus_keep_ghost", "forbidden Verus internal cfg flag");
+            }
             "cut_for" => push_hit(ln, "cut_for", "forbidden `cut_for`"),
+            "broadcast" => push_hit(ln, "broadcast", "forbidden Verus `broadcast` axiom/group"),
+            "integer_ring" => push_hit(ln, "integer_ring", "forbidden Verus `integer_ring` solver"),
             "include" | "include_str" | "include_bytes" if next == "!" => {
                 push_hit(ln, "include_macro", "forbidden `include_macro`");
             }

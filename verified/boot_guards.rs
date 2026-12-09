@@ -1535,6 +1535,229 @@ proof fn lemma_laptop_rates_exact()
 {
 }
 
+
+// ---------------------------------------------------------------------------
+// 1b. Intel IA32_SPEC_CTRL (MSR 0x48) & Gate 9 Platform Assurance Policy
+//     [Intel SDM Vol. 4 Table 2-2; INTEL-SA-01083 (RFDS), INTEL-SA-01247 (BPI)]
+// ---------------------------------------------------------------------------
+pub const SPEC_CTRL_IBRS: u64 = 1u64 << 0;
+pub const SPEC_CTRL_SSBD: u64 = 1u64 << 2;
+/// Bit 5 is RRSBA_DIS_U (user-mode); supervisor mitigation MUST use bit 6!
+pub const SPEC_CTRL_RRSBA_DIS_U: u64 = 1u64 << 5;
+/// Bit 6 is RRSBA_DIS_S (supervisor-mode) [Intel SDM Vol. 4].
+pub const SPEC_CTRL_RRSBA_DIS_S: u64 = 1u64 << 6;
+/// Bit 10 is BHI_DIS_S (supervisor-mode branch history injection control).
+pub const SPEC_CTRL_BHI_DIS_S: u64 = 1u64 << 10;
+
+pub const ARCH_CAP_IBRS_ALL: u64 = 1u64 << 1;
+pub const ARCH_CAP_SSB_NO: u64 = 1u64 << 4;
+pub const ARCH_CAP_PBRSB_NO: u64 = 1u64 << 24;
+pub const ARCH_CAP_RFDS_NO: u64 = 1u64 << 27;
+pub const ARCH_CAP_RFDS_CLEAR: u64 = 1u64 << 28;
+
+pub const CPUID_7_0_EDX_MD_CLEAR: u32 = 1u32 << 10;
+pub const CPUID_7_0_EDX_HYBRID: u32 = 1u32 << 15;
+pub const CPUID_7_0_EDX_IBRS_IBPB: u32 = 1u32 << 26;
+pub const CPUID_7_0_EDX_ARCH_CAP: u32 = 1u32 << 29;
+pub const CPUID_7_0_EDX_SSBD: u32 = 1u32 << 31;
+
+pub const CPUID_7_2_EDX_RRSBA_CTRL: u32 = 1u32 << 2;
+pub const CPUID_7_2_EDX_BHI_CTRL: u32 = 1u32 << 4;
+
+pub const INTEL_CORE_TYPE_PCORE: u32 = 0x40;
+/// Raptor Lake-H (i7-13620H) CPUID.01H.EAX signature family/model mask & base (0x000B_06Ax).
+pub const INTEL_RPL_H_SIG_MASK: u32 = 0x0FFF_FFF0;
+pub const INTEL_RPL_H_SIG_BASE: u32 = 0x000B_06A0;
+/// May 2025 INTEL-SA-01247 / CVE-2024-45332 (Branch Privilege Injection) microcode floor for RPL-H.
+pub const INTEL_RPL_H_MIN_UCODE_BPI: u32 = 0x4128;
+
+/// Computes the exact `IA32_SPEC_CTRL` (MSR 0x48) bitmask with machine-checked bit positions.
+/// Guarantees `RRSBA_DIS_S` is bit 6 (never bit 5 `RRSBA_DIS_U`), `SSBD` is bit 2 iff
+/// `has_ssbd && !has_ssb_no`, `BHI_DIS_S` is bit 10, and zero reserved bits are set.
+pub fn compute_spec_ctrl_mask(
+    has_ibrs_ibpb: bool,
+    has_rrsba_ctrl: bool,
+    has_bhi_ctrl: bool,
+    has_ssbd: bool,
+    has_ssb_no: bool,
+) -> (mask: u64)
+    ensures
+        !has_ibrs_ibpb ==> mask == 0u64,
+        has_ibrs_ibpb ==> (mask & SPEC_CTRL_IBRS) != 0u64,
+        (mask & SPEC_CTRL_RRSBA_DIS_U) == 0u64,
+        ((mask & SPEC_CTRL_RRSBA_DIS_S) != 0u64) <==> (has_ibrs_ibpb && has_rrsba_ctrl),
+        ((mask & SPEC_CTRL_BHI_DIS_S) != 0u64) <==> (has_ibrs_ibpb && has_bhi_ctrl),
+        ((mask & SPEC_CTRL_SSBD) != 0u64) <==> (has_ibrs_ibpb && has_ssbd && !has_ssb_no),
+        (mask & !(SPEC_CTRL_IBRS | SPEC_CTRL_SSBD | SPEC_CTRL_RRSBA_DIS_S | SPEC_CTRL_BHI_DIS_S)) == 0u64,
+{
+    if !has_ibrs_ibpb {
+        assert(
+            (0u64 & SPEC_CTRL_RRSBA_DIS_U) == 0u64
+            && (0u64 & SPEC_CTRL_RRSBA_DIS_S) == 0u64
+            && (0u64 & SPEC_CTRL_BHI_DIS_S) == 0u64
+            && (0u64 & SPEC_CTRL_SSBD) == 0u64
+            && (0u64 & !(SPEC_CTRL_IBRS | SPEC_CTRL_SSBD | SPEC_CTRL_RRSBA_DIS_S | SPEC_CTRL_BHI_DIS_S)) == 0u64
+        ) by (bit_vector);
+        return 0u64;
+    }
+    let want_ssbd = has_ssbd && !has_ssb_no;
+    let b_ibrs: u64 = SPEC_CTRL_IBRS;
+    let b_ssbd: u64 = if want_ssbd { SPEC_CTRL_SSBD } else { 0u64 };
+    let b_rrsba: u64 = if has_rrsba_ctrl { SPEC_CTRL_RRSBA_DIS_S } else { 0u64 };
+    let b_bhi: u64 = if has_bhi_ctrl { SPEC_CTRL_BHI_DIS_S } else { 0u64 };
+    let mask = b_ibrs | b_ssbd | b_rrsba | b_bhi;
+    assert(
+        (mask & SPEC_CTRL_IBRS) != 0u64
+        && (mask & SPEC_CTRL_RRSBA_DIS_U) == 0u64
+        && (((mask & SPEC_CTRL_RRSBA_DIS_S) != 0u64) <==> has_rrsba_ctrl)
+        && (((mask & SPEC_CTRL_BHI_DIS_S) != 0u64) <==> has_bhi_ctrl)
+        && (((mask & SPEC_CTRL_SSBD) != 0u64) <==> want_ssbd)
+        && (mask & !(SPEC_CTRL_IBRS | SPEC_CTRL_SSBD | SPEC_CTRL_RRSBA_DIS_S | SPEC_CTRL_BHI_DIS_S)) == 0u64
+    ) by (bit_vector)
+        requires
+            b_ibrs == SPEC_CTRL_IBRS,
+            b_ssbd == (if want_ssbd { SPEC_CTRL_SSBD } else { 0u64 }),
+            b_rrsba == (if has_rrsba_ctrl { SPEC_CTRL_RRSBA_DIS_S } else { 0u64 }),
+            b_bhi == (if has_bhi_ctrl { SPEC_CTRL_BHI_DIS_S } else { 0u64 }),
+            mask == (b_ibrs | b_ssbd | b_rrsba | b_bhi);
+    mask
+}
+
+/// Gate 9 MVP — Verified runtime platform security policy report.
+/// Separates mandatory bare-metal admission walls (`mandatory_ok`) from advisory
+/// BIOS microcode revision telemetry (`ucode_bpi_ok`) and explicitly evaluates
+/// RFDS applicability (`rfds_no`, `rfds_clear`, `rfds_ecore_ok`, `rfds_policy_ok`).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct PlatformAssurance {
+    pub is_rpl_h: bool,
+    pub ibrs_ok: bool,
+    pub md_clear_ok: bool,
+    pub pcore_ok: bool,
+    pub rfds_no: bool,
+    pub rfds_clear: bool,
+    pub rfds_ecore_ok: bool,
+    pub rfds_policy_ok: bool,
+    pub bhi_ok: bool,
+    pub ucode_present: bool,
+    pub smrr_ok: bool,
+    pub ucode_bpi_ok: bool,
+    pub mandatory_ok: bool,
+}
+
+/// Gate 9 MVP total platform policy checker (0 `requires`).
+/// On bare metal (`!is_hv`):
+///   - Requires persistent eIBRS (`IBRS_IBPB && IBRS_ALL`), `MD_CLEAR` (mandatory `VERW`),
+///     P-core BSP (`0x40`) on hybrid silicon, valid RFDS policy (P-core BSP OR `RFDS_NO` OR
+///     `RFDS_CLEAR && MD_CLEAR`), `RRSBA_DIS_S + BHI_DIS_S` on Raptor Lake-H, non-zero
+///     microcode revision from Intel SDM §9.11.7 `MSR 0x8B` handshake, and valid 32-bit
+///     aligned SMRR (`IA32_SMRR_PHYSBASE`/`PHYSMASK` bits `[31:12]`) so SMRAM/TSEG cannot
+///     be silently skipped during VT-d RMRR exclusion.
+///   - Evaluates `ucode_bpi_ok` (`ucode_rev >= 0x4128` on Raptor Lake-H) for `CVE-2024-45332`
+///     (Branch Privilege Injection) telemetry without bricking un-flashed BIOS machines.
+pub fn check_platform_assurance(
+    cpu_sig: u32,
+    ucode_rev: u32,
+    arch_cap: u64,
+    has_arch_cap: bool,
+    cp7_0_edx: u32,
+    cp7_2_edx: u32,
+    bsp_core_type: u32,
+    smrr_valid: bool,
+    is_hv: bool,
+) -> (rep: PlatformAssurance)
+    ensures
+        rep.is_rpl_h == ((cpu_sig & INTEL_RPL_H_SIG_MASK) == INTEL_RPL_H_SIG_BASE),
+        rep.rfds_no == (has_arch_cap && ((arch_cap & ARCH_CAP_RFDS_NO) != 0u64)),
+        rep.rfds_clear == (has_arch_cap && ((arch_cap & ARCH_CAP_RFDS_CLEAR) != 0u64)),
+        rep.rfds_ecore_ok == (rep.rfds_no || (rep.rfds_clear && ((cp7_0_edx & CPUID_7_0_EDX_MD_CLEAR) != 0u32))),
+        rep.smrr_ok == (is_hv || smrr_valid),
+        rep.mandatory_ok == (
+            rep.ibrs_ok
+            && rep.md_clear_ok
+            && rep.pcore_ok
+            && rep.rfds_policy_ok
+            && rep.bhi_ok
+            && rep.ucode_present
+            && rep.smrr_ok
+        ),
+        (!is_hv && rep.mandatory_ok) ==> (
+            ((cp7_0_edx & CPUID_7_0_EDX_IBRS_IBPB) != 0u32)
+            && has_arch_cap
+            && ((arch_cap & ARCH_CAP_IBRS_ALL) != 0u64)
+            && ((cp7_0_edx & CPUID_7_0_EDX_MD_CLEAR) != 0u32)
+            && ucode_rev != 0u32
+            && smrr_valid
+            && (((cp7_0_edx & CPUID_7_0_EDX_HYBRID) != 0u32) ==> bsp_core_type == INTEL_CORE_TYPE_PCORE)
+            && (rep.is_rpl_h ==> (
+                ((cp7_2_edx & CPUID_7_2_EDX_RRSBA_CTRL) != 0u32)
+                && ((cp7_2_edx & CPUID_7_2_EDX_BHI_CTRL) != 0u32)
+            ))
+        ),
+        (!is_hv && rep.is_rpl_h) ==> (rep.ucode_bpi_ok == (ucode_rev >= INTEL_RPL_H_MIN_UCODE_BPI)),
+        is_hv ==> (rep.mandatory_ok && rep.ucode_bpi_ok && rep.smrr_ok),
+{
+    let is_rpl_h = (cpu_sig & INTEL_RPL_H_SIG_MASK) == INTEL_RPL_H_SIG_BASE;
+    let has_ibrs_ibpb = (cp7_0_edx & CPUID_7_0_EDX_IBRS_IBPB) != 0u32;
+    let has_md_clear = (cp7_0_edx & CPUID_7_0_EDX_MD_CLEAR) != 0u32;
+    let is_hybrid = (cp7_0_edx & CPUID_7_0_EDX_HYBRID) != 0u32;
+    let has_ibrs_all = has_arch_cap && ((arch_cap & ARCH_CAP_IBRS_ALL) != 0u64);
+    let has_rrsba_ctrl = (cp7_2_edx & CPUID_7_2_EDX_RRSBA_CTRL) != 0u32;
+    let has_bhi_ctrl = (cp7_2_edx & CPUID_7_2_EDX_BHI_CTRL) != 0u32;
+
+    let rfds_no = has_arch_cap && ((arch_cap & ARCH_CAP_RFDS_NO) != 0u64);
+    let rfds_clear = has_arch_cap && ((arch_cap & ARCH_CAP_RFDS_CLEAR) != 0u64);
+    let rfds_ecore_ok = rfds_no || (rfds_clear && has_md_clear);
+
+    let ibrs_ok = is_hv || (has_ibrs_ibpb && has_ibrs_all);
+    let md_clear_ok = is_hv || has_md_clear;
+    let pcore_ok = is_hv || !is_hybrid || bsp_core_type == INTEL_CORE_TYPE_PCORE;
+    // RFDS affects Gracemont E-cores (0x20), not Golden/Raptor Cove P-cores (0x40).
+    // On hybrid P-core BSP, P-core immunity applies; on any non-P-core, require RFDS_NO or (RFDS_CLEAR && MD_CLEAR).
+    let rfds_policy_ok = is_hv || (is_hybrid && bsp_core_type == INTEL_CORE_TYPE_PCORE) || rfds_ecore_ok;
+    let bhi_ok = is_hv || !is_rpl_h || (has_rrsba_ctrl && has_bhi_ctrl);
+    let ucode_present = is_hv || ucode_rev != 0u32;
+    let smrr_ok = is_hv || smrr_valid;
+    let ucode_bpi_ok = is_hv || !is_rpl_h || ucode_rev >= INTEL_RPL_H_MIN_UCODE_BPI;
+    let mandatory_ok = ibrs_ok && md_clear_ok && pcore_ok && rfds_policy_ok && bhi_ok && ucode_present && smrr_ok;
+
+    PlatformAssurance {
+        is_rpl_h,
+        ibrs_ok,
+        md_clear_ok,
+        pcore_ok,
+        rfds_no,
+        rfds_clear,
+        rfds_ecore_ok,
+        rfds_policy_ok,
+        bhi_ok,
+        ucode_present,
+        smrr_ok,
+        ucode_bpi_ok,
+        mandatory_ok,
+    }
+}
+
+/// Non-vacuity witness: bit 6 is RRSBA_DIS_S, bit 5 (RRSBA_DIS_U) stays 0, and
+/// bit 2 (SSBD) + bit 10 (BHI_DIS_S) + bit 0 (IBRS) combine cleanly.
+proof fn lemma_spec_ctrl_bits_witness()
+    ensures
+        SPEC_CTRL_IBRS == 0x001u64,
+        SPEC_CTRL_SSBD == 0x004u64,
+        SPEC_CTRL_RRSBA_DIS_U == 0x020u64,
+        SPEC_CTRL_RRSBA_DIS_S == 0x040u64,
+        SPEC_CTRL_BHI_DIS_S == 0x400u64,
+        ((SPEC_CTRL_IBRS | SPEC_CTRL_SSBD | SPEC_CTRL_RRSBA_DIS_S | SPEC_CTRL_BHI_DIS_S) & SPEC_CTRL_RRSBA_DIS_U) == 0u64,
+{
+    assert(
+        SPEC_CTRL_IBRS == 0x001u64
+        && SPEC_CTRL_SSBD == 0x004u64
+        && SPEC_CTRL_RRSBA_DIS_U == 0x020u64
+        && SPEC_CTRL_RRSBA_DIS_S == 0x040u64
+        && SPEC_CTRL_BHI_DIS_S == 0x400u64
+        && ((SPEC_CTRL_IBRS | SPEC_CTRL_SSBD | SPEC_CTRL_RRSBA_DIS_S | SPEC_CTRL_BHI_DIS_S) & SPEC_CTRL_RRSBA_DIS_U) == 0u64
+    ) by (bit_vector);
+}
+
 /// Proof check: MXCSR_CREATEOS_V2 sets FTZ (bit 15), DAZ (bit 6), and masks all 6 FP exceptions.
 proof fn lemma_mxcsr_bits()
     ensures

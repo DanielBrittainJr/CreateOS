@@ -96,6 +96,28 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
     log_dec(spec_rep.is_hybrid as u64);
     log_str(" pcore_ok=");
     log_dec(spec_rep.bsp_is_pcore as u64);
+    log_str(" sig=");
+    log_hex(spec_rep.cpu_sig as u64);
+    log_str(" ucode=");
+    log_hex(spec_rep.ucode_rev as u64);
+    log_str(" bpi_ok=");
+    log_dec(spec_rep.ucode_bpi_ok as u64);
+    log_str(" rfds_no=");
+    log_dec(spec_rep.rfds_no as u64);
+    log_str(" rfds_clr=");
+    log_dec(spec_rep.rfds_clear as u64);
+    log_str(" rrsba_s=");
+    log_dec(spec_rep.rrsba_dis_s_on as u64);
+    log_str(" bhi_s=");
+    log_dec(spec_rep.bhi_dis_s_on as u64);
+    log_str(" ssbd=");
+    log_dec(spec_rep.ssbd_on as u64);
+    log_str(" smrr=");
+    log_dec(spec_rep.smrr_valid as u64);
+    log_str(" fc_lock=");
+    log_dec(spec_rep.feature_ctrl_locked as u64);
+    log_str(" g9=");
+    log_dec(spec_rep.gate9_mandatory_ok as u64);
     log_str("\n");
 
     // Step 3b: Permanently switch RSP off UEFI stack onto KSTACK_GUARDED.stack (above P=0 guard page)
@@ -153,6 +175,14 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
     log_dec(pci_stats.msix_cleared as u64);
     log_str(" nvme_off=");
     log_dec(pci_stats.nvme_quiesced as u64);
+    log_str(" ats_off=");
+    log_dec(pci_stats.ats_cleared as u64);
+    log_str(" pri_off=");
+    log_dec(pci_stats.pri_cleared as u64);
+    log_str(" pasid_off=");
+    log_dec(pci_stats.pasid_cleared as u64);
+    log_str(" acs=");
+    log_dec(pci_stats.acs_caps as u64);
     log_str("\nECAM_UNMAPPED: OK\nKPT_UPPER_RO: OK pages=");
     log_dec(upper_ro);
     log_str("\nKERNEL_PT_SWEEP: OK leaves_2m=");

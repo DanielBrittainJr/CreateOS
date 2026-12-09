@@ -103,6 +103,10 @@ pub struct PciSealStats {
     pub msi_cleared: u32,
     pub msix_cleared: u32,
     pub nvme_quiesced: u32,
+    pub ats_cleared: u32,
+    pub pri_cleared: u32,
+    pub pasid_cleared: u32,
+    pub acs_caps: u32,
 }
 
 /// Full 256-bus PCIe seal: quiesces NVMe (`CC.EN=0`), clears `CMD.BME` and sets `INTX_DIS`
@@ -125,6 +129,10 @@ pub(crate) unsafe fn seal_pci_and_unmap_ecam(
         msi_cleared: 0,
         msix_cleared: 0,
         nvme_quiesced: 0,
+        ats_cleared: 0,
+        pri_cleared: 0,
+        pasid_cleared: 0,
+        acs_caps: 0,
     };
     if ecam_base == 0 || ecam_base >= ((LOW_GIB_COUNT as u64) << 30) {
         if !ptr::read_volatile(ptr::addr_of!(IS_HYPERVISOR_GLOBAL)) {
@@ -225,6 +233,8 @@ pub(crate) unsafe fn seal_pci_and_unmap_ecam(
                 }
 
                 // 3) Walk PCI Capability List (bounded <= 48 hops): disable MSI (0x05) & MSI-X (0x11)
+                //    and detect PCIe Capability (0x10) for Extended Capability hygiene.
+                let mut has_pcie_cap = false;
                 let status = ptr::read_volatile((cfg.wrapping_add(0x06)) as *const u16);
                 if (status & 0x0010) != 0 {
                     let mut cap_off = (ptr::read_volatile((cfg.wrapping_add(0x34)) as *const u8) & 0xFC) as u64;
@@ -247,12 +257,58 @@ pub(crate) unsafe fn seal_pci_and_unmap_ecam(
                                 );
                                 stats.msix_cleared = stats.msix_cleared.wrapping_add(1);
                             }
+                        } else if cap_id == 0x10 {
+                            has_pcie_cap = true;
                         }
                         if next_off == cap_off {
                             break;
                         }
                         cap_off = next_off;
                         hops = hops.wrapping_add(1);
+                    }
+                }
+
+                // 3b) Walk PCIe Extended Capabilities (0x100..0xFFC, bounded <= 48 hops):
+                //     Disable ATS (0x000F), PRI (0x0013), and PASID (0x001B) Enable bits, and count ACS (0x000D).
+                if has_pcie_cap {
+                    let mut ext_off = 0x100u64;
+                    let mut ext_hops = 0u32;
+                    while ext_off >= 0x100 && ext_off <= 0xFF8 && (ext_off & 3) == 0 && ext_hops < 48 {
+                        let ext_hdr = ptr::read_volatile((cfg.wrapping_add(ext_off)) as *const u32);
+                        if ext_hdr == 0 || ext_hdr == 0xFFFF_FFFF {
+                            break;
+                        }
+                        let ext_id = (ext_hdr & 0xFFFF) as u16;
+                        let next_ext = ((ext_hdr >> 20) & 0xFFC) as u64;
+                        if ext_id == 0x000D {
+                            stats.acs_caps = stats.acs_caps.wrapping_add(1);
+                        } else if ext_id == 0x000F {
+                            // ATS Control (+0x06) bit 15 = Enable
+                            let ctrl = ptr::read_volatile((cfg.wrapping_add(ext_off.wrapping_add(6))) as *const u16);
+                            if (ctrl & 0x8000) != 0 {
+                                ptr::write_volatile((cfg.wrapping_add(ext_off.wrapping_add(6))) as *mut u16, ctrl & !0x8000u16);
+                                stats.ats_cleared = stats.ats_cleared.wrapping_add(1);
+                            }
+                        } else if ext_id == 0x0013 {
+                            // PRI Control (+0x04) bit 0 = Enable
+                            let ctrl = ptr::read_volatile((cfg.wrapping_add(ext_off.wrapping_add(4))) as *const u16);
+                            if (ctrl & 0x0001) != 0 {
+                                ptr::write_volatile((cfg.wrapping_add(ext_off.wrapping_add(4))) as *mut u16, ctrl & !0x0001u16);
+                                stats.pri_cleared = stats.pri_cleared.wrapping_add(1);
+                            }
+                        } else if ext_id == 0x001B {
+                            // PASID Control (+0x06) bit 0 = PASID Enable
+                            let ctrl = ptr::read_volatile((cfg.wrapping_add(ext_off.wrapping_add(6))) as *const u16);
+                            if (ctrl & 0x0001) != 0 {
+                                ptr::write_volatile((cfg.wrapping_add(ext_off.wrapping_add(6))) as *mut u16, ctrl & !0x0001u16);
+                                stats.pasid_cleared = stats.pasid_cleared.wrapping_add(1);
+                            }
+                        }
+                        if next_ext == 0 || next_ext == ext_off {
+                            break;
+                        }
+                        ext_off = next_ext;
+                        ext_hops = ext_hops.wrapping_add(1);
                     }
                 }
 

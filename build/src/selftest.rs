@@ -30,7 +30,7 @@ fn make_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-pub fn run_self_test(lock: &ToolLock) -> Result<(), String> {
+pub fn run_self_test(lock: &ToolLock, root: &Path) -> Result<(), String> {
     println!("=== CREATEOS v2 BUILD ENGINE SELF-TEST & SCALING SUITE ===");
 
     // -----------------------------------------------------------------------
@@ -193,15 +193,15 @@ pub fn run_self_test(lock: &ToolLock) -> Result<(), String> {
     // 5. Runner Trust Plants (R3 .d undeclared_read, cache tamper/swap, timeout)
     // -----------------------------------------------------------------------
     let tdir = make_temp_dir("createos-v2-selftest")?;
-    let res = run_temp_tests(lock, &tdir);
+    let res = run_temp_tests(lock, root, &tdir);
     let _ = fs::remove_dir_all(&tdir);
     res?;
 
-    println!("=== ALL 8 BUILD ENGINE & M0 GATE SUITES PASSED ===");
+    println!("=== ALL 9 BUILD ENGINE & M0/GATE-2B SUITES PASSED ===");
     Ok(())
 }
 
-fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
+fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), String> {
     // 5a. Runner cache tamper / foreign key / swapped output / job rename
     {
         let cdir = tdir.join("cache-trust");
@@ -343,6 +343,9 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
             ("assume", "fn f() { assume(false); }\n", true),
             ("ext_body", "#[verifier::external_body]\nfn f() {}\n", true),
             ("ghost_split", "#[cfg(verus_keep_ghost)]\nfn f() {}\n", true),
+            ("ghost_body_split", "#[cfg(verus_keep_ghost_body)]\nfn f() {}\n", true),
+            ("in_verif_split", "#[cfg(verus_in_verification)]\nfn f() {}\n", true),
+            ("verify_core_split", "#[cfg(verus_verify_core)]\nfn f() {}\n", true),
             ("kernel_float", "fn f(x: f32) -> f32 { x }\n", true),
             ("no_dec", "#[verifier::exec_allows_no_decreases_clause]\nfn f() {}\n", true),
             ("macro_rules", "macro_rules! m { () => {}; }\n", true),
@@ -361,6 +364,8 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
             ("core_no_mangle", "#[no_mangle]\npub fn spoof() {}\n", true),
             ("core_link_section", "#[link_section = \".kpti\"]\npub fn spoof() {}\n", true),
             ("external_path_attr", "#[path = \"C:/tmp/evil.rs\"]\nmod evil;\n", true),
+            ("verus_broadcast", "broadcast proof fn ax() ensures true {}\n", true),
+            ("verus_integer_ring", "proof fn r(x: int) { assert(x == x) by (integer_ring); }\n", true),
         ];
         for (name, code, ban_std) in plants {
             let (v, _) = scan_trust_str(name, code, true, ban_std, &empty_allow);
@@ -706,7 +711,264 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
             return Err("FAIL [Rule E8 rustc -F unsafe-code plant]: unsafe compiled!".into());
         }
         println!(
-            "PASS [8/8 Rule E8 Wall Negative Control] Both `rustc -F unsafe-code` and Gate 2 rejected planted `unsafe` in safe core."
+            "PASS [8/9 Rule E8 Wall Negative Control] Both `rustc -F unsafe-code` and Gate 2 rejected planted `unsafe` in safe core."
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 9. Gate 2b — Real OS-Crate Anti-Vacuity Canary & Real Spec-Mutation Suite
+    // -----------------------------------------------------------------------
+    {
+        let mut_dir = tdir.join("gate2b");
+        fs::create_dir_all(&mut_dir).map_err(|e| e.to_string())?;
+        let ecs_cache = root.join("out").join("ecs-cache");
+        let os_out = mut_dir.join("os_out");
+        let verified_dir = root.join("verified");
+
+        // 9a. Prove/restore the REAL OS crates (`boot_guards`, `cap_pt`, `validator`, `sched`,
+        // `block_ir`, `block_emit`, `system_isolation`) via the shared ECS cache, then verify
+        // a cross-crate `assert(false)` canary importing them!
+        let base_crates: [(&str, usize, &[&str]); 7] = [
+            ("boot_guards", 155, &[]),
+            ("cap_pt", 53, &[]),
+            ("validator", 88, &[]),
+            ("sched", 35, &["validator"]),
+            ("block_ir", 180, &[]),
+            ("block_emit", 130, &["block_ir", "validator"]),
+            ("system_isolation", 65, &["cap_pt", "validator", "sched", "block_ir", "block_emit"]),
+        ];
+        for (cname, min_v, deps) in base_crates {
+            let imp: Vec<(String, PathBuf, Option<PathBuf>)> = deps
+                .iter()
+                .map(|d| {
+                    (
+                        (*d).to_string(),
+                        os_out.join(format!("{d}.vir")),
+                        Some(os_out.join(format!("lib{d}.rlib"))),
+                    )
+                })
+                .collect();
+            let rb = prove_verus_crate(
+                lock,
+                "core",
+                cname,
+                &verified_dir.join(format!("{cname}.rs")),
+                &os_out,
+                &ecs_cache,
+                &imp,
+                true,
+                true,
+                min_v,
+                Duration::from_secs(120),
+            )?;
+            if !rb.ok {
+                return Err(format!("FAIL [Gate 2b real OS crate {cname}]: {}", rb.log));
+            }
+        }
+
+        let canary_rs = mut_dir.join("g2b_real_canary.rs");
+        fs::write(
+            &canary_rs,
+            concat!(
+                "#![no_std]\n",
+                "extern crate boot_guards;\n",
+                "extern crate cap_pt;\n",
+                "extern crate validator;\n",
+                "extern crate sched;\n",
+                "extern crate system_isolation;\n",
+                "use vstd::prelude::*;\n",
+                "verus! {\n",
+                "pub proof fn real_os_cross_crate_canary() {\n",
+                "    let _ = boot_guards::SPEC_CTRL_RRSBA_DIS_S;\n",
+                "    let _ = cap_pt::PTE_XD;\n",
+                "    let _ = sched::MAX_SCHED_DOMAINS;\n",
+                "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
+                "    assert(false);\n",
+                "}\n",
+                "}\n"
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        let canary_imp: Vec<(String, PathBuf, Option<PathBuf>)> = base_crates
+            .iter()
+            .map(|(cname, _, _)| {
+                (
+                    (*cname).to_string(),
+                    os_out.join(format!("{cname}.vir")),
+                    Some(os_out.join(format!("lib{cname}.rlib"))),
+                )
+            })
+            .collect();
+        let rc = prove_verus_crate(
+            lock,
+            "core",
+            "g2b_real_canary",
+            &canary_rs,
+            &mut_dir.join("canary_out"),
+            &mut_dir.join("vcache"),
+            &canary_imp,
+            false,
+            false,
+            1,
+            Duration::from_secs(90),
+        )?;
+        if rc.ok || rc.error_count == 0 || !rc.log.contains("verification results::") {
+            return Err(format!(
+                "FAIL [Gate 2b real OS cross-crate assert(false) canary]: ok={} errors={}\n{}",
+                rc.ok, rc.error_count, rc.log
+            ));
+        }
+
+        // 9b. Three targeted spec-mutation negative controls directly against temp copies of the
+        // REAL `verified/boot_guards.rs`, `verified/cap_pt.rs`, and `verified/sched.rs`!
+        let real_mutants: [(&str, &str, &str, &str, &[&str]); 3] = [
+            (
+                "mut_real_boot_guards_rrsba_bit5",
+                "boot_guards.rs",
+                "let b_rrsba: u64 = if has_rrsba_ctrl { SPEC_CTRL_RRSBA_DIS_S } else { 0u64 };",
+                "let b_rrsba: u64 = if has_rrsba_ctrl { SPEC_CTRL_RRSBA_DIS_U } else { 0u64 };",
+                &[],
+            ),
+            (
+                "mut_real_cap_pt_wx_usercode",
+                "cap_pt.rs",
+                "FrameType::UserCode { dom: d } => {\n                if d == dom {\n                    Rights {\n                        present: true, user: true, writable: false, executable: true,",
+                "FrameType::UserCode { dom: d } => {\n                if d == dom {\n                    Rights {\n                        present: true, user: true, writable: true, executable: true,",
+                &[],
+            ),
+            (
+                "mut_real_sched_drop_torn_barrier",
+                "sched.rs",
+                "if dep.running || dep.torn || dep.quarantined || !dep.has_committed || dep.clean_beat != self.current_beat {",
+                "if dep.running || dep.quarantined || !dep.has_committed || dep.clean_beat != self.current_beat {",
+                &["validator"],
+            ),
+        ];
+        let mut_cache = mut_dir.join("mut_cache");
+        for (mname, src_file, needle, replacement, deps) in real_mutants {
+            let orig = fs::read_to_string(verified_dir.join(src_file))
+                .map_err(|e| format!("failed reading verified/{src_file}: {e}"))?;
+            let orig_norm = orig.replace("\r\n", "\n");
+            if !orig_norm.contains(needle) {
+                return Err(format!(
+                    "FAIL [Gate 2b mutant {mname}]: anchor not found in verified/{src_file}!"
+                ));
+            }
+            let mutated = orig_norm.replacen(needle, replacement, 1);
+            let mp = mut_dir.join(format!("{mname}.rs"));
+            fs::write(&mp, mutated).map_err(|e| e.to_string())?;
+            let imp: Vec<(String, PathBuf, Option<PathBuf>)> = deps
+                .iter()
+                .map(|d| {
+                    (
+                        (*d).to_string(),
+                        os_out.join(format!("{d}.vir")),
+                        Some(os_out.join(format!("lib{d}.rlib"))),
+                    )
+                })
+                .collect();
+            let rm = prove_verus_crate(
+                lock,
+                "core",
+                mname,
+                &mp,
+                &mut_dir.join(format!("{mname}_out")),
+                &mut_cache,
+                &imp,
+                false,
+                false,
+                1,
+                Duration::from_secs(120),
+            )?;
+            if rm.ok || rm.error_count == 0 || !rm.log.contains("verification results::") {
+                return Err(format!(
+                    "FAIL [Gate 2b real spec mutant {mname}]: NOT REJECTED BY SMT! ok={} errors={}\n{}",
+                    rm.ok, rm.error_count, rm.log
+                ));
+            }
+        }
+        // 9c. Runtime execution of the verified 3-domain non-vacuity witness (`system_isolation`):
+        // proves `prove_three_domain_witness_non_vacuous()` returns `true` and runs two beats of
+        // `build_witness_three_domain_system(0x1111)` vs `(0x9999)` with divergent outcomes on Domain 2!
+        let wit_rs = mut_dir.join("witness_exec.rs");
+        let wit_exe = mut_dir.join("witness_exec.exe");
+        let wit_src = r#"extern crate system_isolation;
+extern crate sched;
+fn main() {
+    assert!(system_isolation::prove_three_domain_witness_non_vacuous());
+    let mut s1 = system_isolation::build_witness_three_domain_system(0x1111).expect("s1");
+    let mut s2 = system_isolation::build_witness_three_domain_system(0x9999).expect("s2");
+    assert_eq!(s1.get_cell(2, 0), Some(0x1111));
+    assert_eq!(s2.get_cell(2, 0), Some(0x9999));
+    // Beat 1: Domain 2 commits cleanly in s1, faults (torn) in s2.
+    assert_eq!(s1.begin_beat(), Some(1));
+    assert_eq!(s2.begin_beat(), Some(1));
+    assert!(s1.step_domain_exec(0, 10, 0, sched::SlotExitKind::CleanUd2).is_ok());
+    assert!(s2.step_domain_exec(0, 10, 0, sched::SlotExitKind::CleanUd2).is_ok());
+    assert!(s1.step_domain_exec(1, 10, 0, sched::SlotExitKind::CleanUd2).is_ok());
+    assert!(s2.step_domain_exec(1, 10, 0, sched::SlotExitKind::CleanUd2).is_ok());
+    assert!(s1.step_domain_exec(2, 10, 0, sched::SlotExitKind::CleanUd2).is_ok());
+    assert!(s2.step_domain_exec(2, 999, 0, sched::SlotExitKind::Faulted).is_ok());
+    assert_eq!(s1.get_cell(1, 0), Some(43));
+    assert_eq!(s2.get_cell(1, 0), Some(43));
+    // Reset torn Domain 2 in s2, then run Beat 2.
+    assert!(s2.reset_torn_column(2));
+    assert_eq!(s1.begin_beat(), Some(2));
+    assert_eq!(s2.begin_beat(), Some(2));
+    assert!(s1.step_domain_exec(0, 10, 0, sched::SlotExitKind::CleanUd2).is_ok());
+    assert!(s2.step_domain_exec(0, 10, 0, sched::SlotExitKind::CleanUd2).is_ok());
+    assert!(s1.step_domain_exec(1, 10, 0, sched::SlotExitKind::CleanUd2).is_ok());
+    assert!(s2.step_domain_exec(1, 10, 0, sched::SlotExitKind::CleanUd2).is_ok());
+    assert_eq!(s1.get_cell(1, 0), Some(43));
+    assert_eq!(s2.get_cell(1, 0), Some(43));
+}
+"#;
+        fs::write(&wit_rs, wit_src).map_err(|e| e.to_string())?;
+        let wit_args: Vec<String> = vec![
+            "--edition".into(),
+            "2021".into(),
+            "-C".into(),
+            "panic=abort".into(),
+            "--extern".into(),
+            format!("system_isolation={}", os_out.join("libsystem_isolation.rlib").display()),
+            "--extern".into(),
+            format!("sched={}", os_out.join("libsched.rlib").display()),
+            "-L".into(),
+            format!("dependency={}", os_out.display()),
+            "-L".into(),
+            format!("dependency={}", lock.verus_core_dir.display()),
+            wit_rs.to_string_lossy().into_owned(),
+            "-o".into(),
+            wit_exe.to_string_lossy().into_owned(),
+        ];
+        let wit_build = run_command_with_timeout(
+            &lock.rustc_exe()?.path,
+            &wit_args,
+            None,
+            &[("RUSTUP_TOOLCHAIN", &lock.toolchain_name)],
+            Duration::from_secs(30),
+        )?;
+        if wit_build.exit_code != Some(0) {
+            return Err(format!(
+                "FAIL [Gate 2b witness runner compile]: {}{}",
+                wit_build.stdout, wit_build.stderr
+            ));
+        }
+        let wit_run = run_command_with_timeout(
+            &wit_exe,
+            &[],
+            None,
+            &[],
+            Duration::from_secs(15),
+        )?;
+        if wit_run.exit_code != Some(0) {
+            return Err(format!(
+                "FAIL [Gate 2b witness runner exec]: {}{}",
+                wit_run.stdout, wit_run.stderr
+            ));
+        }
+        println!(
+            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Cross-crate assert(false) canary (7 real OS .vir crates) + 3 REAL OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier) rejected by Verus SMT + 3-domain witness executed at runtime (2 beats, divergent Domain 2 outcomes)."
         );
     }
 

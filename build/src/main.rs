@@ -408,8 +408,8 @@ fn build_kernel_variant(
         .cloned()
         .collect();
     for (cname, rpath) in rlibs {
-        if cname == "slots" || cname == "block_ir" || cname == "block_emit" {
-            continue; // HAL does not depend on slots, block_ir, or block_emit
+        if cname == "slots" || cname == "block_ir" || cname == "block_emit" || cname == "system_isolation" {
+            continue; // HAL does not depend on slots, block_ir, block_emit, or system_isolation
         }
         hal_args.push("--extern".into());
         hal_args.push(format!("{cname}={}", rpath.display()));
@@ -627,16 +627,17 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), 8usize),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), 20usize),
     ];
-    let os_verified_crates: [(&str, PathBuf, usize, &[&str]); 9] = [
-        ("boot_guards", root.join("verified").join("boot_guards.rs"), 129usize, &[]),
+    let os_verified_crates: [(&str, PathBuf, usize, &[&str]); 10] = [
+        ("boot_guards", root.join("verified").join("boot_guards.rs"), 155usize, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), 62usize, &[]),
         ("slots", root.join("verified").join("slots.rs"), 7usize, &[]),
-        ("cap_pt", root.join("verified").join("cap_pt.rs"), 35usize, &[]),
+        ("cap_pt", root.join("verified").join("cap_pt.rs"), 53usize, &[]),
         ("vtd", root.join("verified").join("vtd.rs"), 108usize, &[]),
         ("validator", root.join("verified").join("validator.rs"), 88usize, &[]),
-        ("sched", root.join("verified").join("sched.rs"), 31usize, &["validator"]),
+        ("sched", root.join("verified").join("sched.rs"), 35usize, &["validator"]),
         ("block_ir", root.join("verified").join("block_ir.rs"), 189usize, &[]),
         ("block_emit", root.join("verified").join("block_emit.rs"), 138usize, &["block_ir", "validator"]),
+        ("system_isolation", root.join("verified").join("system_isolation.rs"), 20usize, &["cap_pt", "validator", "sched", "block_ir", "block_emit"]),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -773,12 +774,25 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         graph.job_count()
     );
     let lock_errs = lock.check_all();
-    run_gated(&mut source_gate, lock_errs.is_empty())?;
+    let z3_ver_out = run_command_with_timeout(
+        &lock.z3_exe()?.path,
+        &["--version".to_string()],
+        None,
+        &[],
+        Duration::from_secs(10),
+    )?;
+    let z3_ver = z3_ver_out.stdout.trim().to_string();
+    let z3_ok = z3_ver_out.exit_code == Some(0)
+        && z3_ver.contains("Z3 version 4.16.0");
+    run_gated(&mut source_gate, lock_errs.is_empty() && z3_ok)?;
     if !lock_errs.is_empty() {
         return Err(format!("FAIL Gate 1 tool lock:\n{}", lock_errs.join("\n")));
     }
+    if !z3_ok {
+        return Err(format!("FAIL Gate 1 Z3 solver version audit: `{z3_ver}`"));
+    }
     println!(
-        "OK: all locked tool SHA-256 hashes verified (lock={}, sha256={}...).",
+        "OK: all locked tool SHA-256 hashes verified (lock={}, sha256={}..., solver=`{z3_ver}`).",
         lock.lock_path.display(),
         &lock.lock_sha256[..16.min(lock.lock_sha256.len())]
     );
@@ -919,6 +933,73 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             return Err(format!("FAIL Verus verified/{cname}:\n{}", r.log));
         }
         rlibs.insert((*cname).to_string(), os_ver_out.join(format!("lib{cname}.rlib")));
+    }
+
+    // Gate 2b (Main Pipeline): Real Cross-Crate Anti-Vacuity Canary importing ALL 10 compiled
+    // OS `.vir` files (`boot_guards`, `ptable`, `slots`, `cap_pt`, `vtd`, `validator`, `sched`,
+    // `block_ir`, `block_emit`, `system_isolation`). If ANY axiom/spec contradiction exists across
+    // the OS verification suite, Z3 would accept `assert(false)` and Gate 2b fails closed!
+    {
+        let canary_dir = out_dir.join("gate2b-canary");
+        fs::create_dir_all(&canary_dir).map_err(|e| e.to_string())?;
+        let canary_rs = canary_dir.join("os_cross_crate_canary.rs");
+        fs::write(
+            &canary_rs,
+            concat!(
+                "#![no_std]\n",
+                "extern crate boot_guards;\n",
+                "extern crate cap_pt;\n",
+                "extern crate sched;\n",
+                "extern crate system_isolation;\n",
+                "use vstd::prelude::*;\n",
+                "verus! {\n",
+                "pub proof fn gate2b_real_os_cross_crate_canary() {\n",
+                "    let _ = boot_guards::SPEC_CTRL_RRSBA_DIS_S;\n",
+                "    let _ = cap_pt::PTE_XD;\n",
+                "    let _ = sched::MAX_SCHED_DOMAINS;\n",
+                "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
+                "    assert(false);\n",
+                "}\n",
+                "}\n"
+            ),
+        )
+        .map_err(|e| format!("failed writing Gate 2b canary: {e}"))?;
+        let all_os_imports: Vec<(String, PathBuf, Option<PathBuf>)> = os_verified_crates
+            .iter()
+            .map(|(cname, _, _, _)| {
+                (
+                    (*cname).to_string(),
+                    os_ver_out.join(format!("{cname}.vir")),
+                    Some(os_ver_out.join(format!("lib{cname}.rlib"))),
+                )
+            })
+            .collect();
+        let rc = prove_verus_crate(
+            lock,
+            "core",
+            "os_cross_crate_canary",
+            &canary_rs,
+            &canary_dir,
+            &cache_dir,
+            &all_os_imports,
+            false,
+            false,
+            1,
+            Duration::from_secs(90),
+        )?;
+        let canary_rejected_by_smt =
+            !rc.ok && rc.error_count >= 1 && rc.log.contains("verification results::");
+        run_gated(&mut source_gate, canary_rejected_by_smt)?;
+        if !canary_rejected_by_smt {
+            return Err(format!(
+                "FAIL Gate 2b real cross-crate assert(false) canary (ok={}, errors={}):\n{}",
+                rc.ok, rc.error_count, rc.log
+            ));
+        }
+        println!(
+            "  [Gate 2b] Real cross-crate anti-vacuity canary (all 10 OS .vir crates imported) rejected by Z3 ({} errors, {}ms).",
+            rc.error_count, rc.elapsed_ms
+        );
     }
 
     if prove_only {
@@ -1472,7 +1553,7 @@ fn real_main() -> Result<(), String> {
                 Err(errs.join("\n"))
             }
         }
-        "self-test" => run_self_test(&lock),
+        "self-test" => run_self_test(&lock, &root),
         "prove" => run_pipeline(&lock, &root, true, false),
         "build" => {
             let no_qemu = rest.iter().any(|a| a == "--no-qemu");

@@ -196,6 +196,7 @@ pub open spec fn finish_slot_next_entry_spec(
     }
 }
 
+#[derive(Copy, Clone)]
 pub struct BeatScheduler {
     beat_budget: u64,
     used_budget: u64,
@@ -237,17 +238,23 @@ impl BeatScheduler {
         self.entries@[slot]
     }
 
-    pub closed spec fn no_running_spec(&self) -> bool {
-        no_slot_running_spec(self.entries@, self.count as int)
+    pub open spec fn no_running_spec(&self) -> bool {
+        forall|k: int| 0 <= k < self.count_spec() ==> !self.entry_at_spec(k).running
     }
 
-    pub closed spec fn can_dispatch_spec(&self, slot: int) -> bool {
-        &&& 0 <= slot < self.count
-        &&& !self.entries@[slot].quarantined
-        &&& !self.entries@[slot].torn
-        &&& !self.entries@[slot].running
-        &&& !(self.entries@[slot].has_committed && self.entries@[slot].clean_beat == self.current_beat)
-        &&& deps_ready_spec(self.entries@, slot, self.current_beat)
+    pub open spec fn can_dispatch_spec(&self, slot: int) -> bool {
+        &&& 0 <= slot < self.count_spec()
+        &&& !self.entry_at_spec(slot).quarantined
+        &&& !self.entry_at_spec(slot).torn
+        &&& !self.entry_at_spec(slot).running
+        &&& !(self.entry_at_spec(slot).has_committed && self.entry_at_spec(slot).clean_beat == self.current_beat_spec())
+        &&& (forall|j: int| 0 <= j < slot && dep_in_mask(self.entry_at_spec(slot).deps_mask, j) ==> (
+            !self.entry_at_spec(j).running
+            && !self.entry_at_spec(j).torn
+            && !self.entry_at_spec(j).quarantined
+            && self.entry_at_spec(j).has_committed
+            && self.entry_at_spec(j).clean_beat == self.current_beat_spec()
+        ))
     }
 
     /// Creates a new deterministic beat scheduler with total beat budget `beat_budget`.
@@ -426,6 +433,7 @@ impl BeatScheduler {
     /// Advances the scheduler to the next monotonic beat index ONLY when no slot is in flight.
     pub fn begin_beat(&mut self) -> (res: Option<u64>)
         ensures
+            res.is_some() <==> (old(self).current_beat_spec() < u64::MAX && old(self).no_running_spec()),
             match res {
                 Some(b) => {
                     &&& old(self).current_beat_spec() < u64::MAX
@@ -433,7 +441,7 @@ impl BeatScheduler {
                     &&& b == old(self).current_beat_spec() + 1
                     &&& final(self).current_beat_spec() == b
                     &&& final(self).count_spec() == old(self).count_spec()
-                    &&& forall|k: int| 0 <= k < final(self).count_spec() ==>
+                    &&& forall|k: int| 0 <= k < MAX_SCHED_DOMAINS ==>
                             final(self).entry_at_spec(k) == old(self).entry_at_spec(k)
                 }
                 None => *final(self) == *old(self),
@@ -451,6 +459,7 @@ impl BeatScheduler {
             decreases self.count - i,
         {
             if self.entries[i].running {
+                proof { assert(self.entry_at_spec(i as int).running); }
                 return None;
             }
             i = i + 1;
@@ -526,17 +535,23 @@ impl BeatScheduler {
     /// upstream dependency is not cleanly committed on `current_beat`.
     pub fn start_slot(&mut self, slot: usize) -> (res: Result<u64, SchedErr>)
         ensures
+            res.is_ok() <==> (slot < old(self).count_spec() && old(self).can_dispatch_spec(slot as int)),
             match res {
                 Ok(budget) => {
                     &&& old(self).can_dispatch_spec(slot as int)
                     &&& slot < final(self).count_spec()
                     &&& budget == final(self).entry_at_spec(slot as int).budget_ticks
                     &&& budget > 0
+                    &&& final(self).entry_at_spec(slot as int) == DomainEntry {
+                            running: true,
+                            torn: true,
+                            ..old(self).entry_at_spec(slot as int)
+                        }
                     &&& final(self).entry_at_spec(slot as int).running
                     &&& final(self).entry_at_spec(slot as int).torn
                     &&& final(self).count_spec() == old(self).count_spec()
                     &&& final(self).current_beat_spec() == old(self).current_beat_spec()
-                    &&& forall|k: int| 0 <= k < final(self).count_spec() && k != slot ==>
+                    &&& forall|k: int| 0 <= k < MAX_SCHED_DOMAINS && k != slot ==>
                             final(self).entry_at_spec(k) == old(self).entry_at_spec(k)
                 }
                 Err(_) => *final(self) == *old(self),
@@ -571,6 +586,7 @@ impl BeatScheduler {
         exit_kind: SlotExitKind,
     ) -> (res: Result<SlotVerdict, SchedErr>)
         ensures
+            res.is_ok() <==> (slot < old(self).count_spec() && old(self).entry_at_spec(slot as int).running),
             match res {
                 Ok(verdict) => {
                     &&& slot < final(self).count_spec()
@@ -579,7 +595,7 @@ impl BeatScheduler {
                     &&& !final(self).entry_at_spec(slot as int).running
                     &&& final(self).count_spec() == old(self).count_spec()
                     &&& final(self).current_beat_spec() == old(self).current_beat_spec()
-                    &&& forall|k: int| 0 <= k < final(self).count_spec() && k != slot ==>
+                    &&& forall|k: int| 0 <= k < MAX_SCHED_DOMAINS && k != slot ==>
                             final(self).entry_at_spec(k) == old(self).entry_at_spec(k)
                     &&& (verdict == SlotVerdict::CommittedClean ==> (
                         exit_kind == SlotExitKind::CleanUd2
@@ -673,6 +689,11 @@ impl BeatScheduler {
     /// and remapped its torn column page. Does NOT mark `current_beat` as committed.
     pub fn reset_torn_after_zero(&mut self, slot: usize) -> (ok: bool)
         ensures
+            ok <==> (
+                slot < old(self).count_spec()
+                && old(self).entry_at_spec(slot as int).torn
+                && !old(self).entry_at_spec(slot as int).running
+            ),
             ok ==> (
                 slot < final(self).count_spec()
                 && !old(self).entry_at_spec(slot as int).running
@@ -683,7 +704,13 @@ impl BeatScheduler {
                 && final(self).entry_at_spec(slot as int).has_committed == old(self).entry_at_spec(slot as int).has_committed
                 && final(self).entry_at_spec(slot as int).strikes == old(self).entry_at_spec(slot as int).strikes
                 && final(self).entry_at_spec(slot as int).quarantined == old(self).entry_at_spec(slot as int).quarantined
-                && forall|k: int| 0 <= k < final(self).count_spec() && k != slot ==>
+                && final(self).entry_at_spec(slot as int) == DomainEntry {
+                    torn: false,
+                    ..old(self).entry_at_spec(slot as int)
+                }
+                && final(self).count_spec() == old(self).count_spec()
+                && final(self).current_beat_spec() == old(self).current_beat_spec()
+                && forall|k: int| 0 <= k < MAX_SCHED_DOMAINS && k != slot ==>
                         final(self).entry_at_spec(k) == old(self).entry_at_spec(k)
             ),
             !ok ==> *final(self) == *old(self),
@@ -730,8 +757,19 @@ impl BeatScheduler {
                 && live_slot.spec_len() >= 2
                 && live_slot.spec_version() >= 1
                 && live_slot.spec_hash() != 0
+                && final(self).entry_at_spec(slot as int) == DomainEntry {
+                    admitted_version: live_slot.spec_version(),
+                    admitted_hash: live_slot.spec_hash(),
+                    ..old(self).entry_at_spec(slot as int)
+                }
+                && !final(self).entry_at_spec(slot as int).running
                 && final(self).entry_at_spec(slot as int).admitted_version == live_slot.spec_version()
                 && final(self).entry_at_spec(slot as int).admitted_hash == live_slot.spec_hash()
+                && final(self).entry_at_spec(slot as int).dom_id == old(self).entry_at_spec(slot as int).dom_id
+                && final(self).entry_at_spec(slot as int).deps_mask == old(self).entry_at_spec(slot as int).deps_mask
+                && final(self).entry_at_spec(slot as int).budget_ticks == old(self).entry_at_spec(slot as int).budget_ticks
+                && final(self).count_spec() == old(self).count_spec()
+                && final(self).current_beat_spec() == old(self).current_beat_spec()
                 && forall|k: int| 0 <= k < final(self).count_spec() && k != slot ==>
                         final(self).entry_at_spec(k) == old(self).entry_at_spec(k)
             ),
@@ -777,6 +815,11 @@ impl BeatScheduler {
                 && final(self).entry_at_spec(slot as int).strikes == 0
                 && final(self).entry_at_spec(slot as int).consecutive_smi_sheds == 0
                 && !final(self).entry_at_spec(slot as int).has_committed
+                && final(self).entry_at_spec(slot as int).dom_id == old(self).entry_at_spec(slot as int).dom_id
+                && final(self).entry_at_spec(slot as int).deps_mask == old(self).entry_at_spec(slot as int).deps_mask
+                && final(self).entry_at_spec(slot as int).budget_ticks == old(self).entry_at_spec(slot as int).budget_ticks
+                && final(self).count_spec() == old(self).count_spec()
+                && final(self).current_beat_spec() == old(self).current_beat_spec()
                 && forall|k: int| 0 <= k < final(self).count_spec() && k != slot ==>
                         final(self).entry_at_spec(k) == old(self).entry_at_spec(k)
             ),
@@ -805,6 +848,71 @@ impl BeatScheduler {
         self.entries[slot] = e;
         true
     }
+
+    /// Updates a healthy (non-quarantined, `!running && !torn`) slot's bound code version and
+    /// digest after an atomic `LiveSwapSlot` replacement (`swap_version > admitted_version`).
+    /// On any failure, leaves `self` completely unchanged.
+    pub fn commit_live_swap(&mut self, slot: usize, live_slot: &LiveSwapSlot) -> (ok: bool)
+        ensures
+            ok ==> (
+                slot < final(self).count_spec()
+                && !old(self).entry_at_spec(slot as int).running
+                && !old(self).entry_at_spec(slot as int).torn
+                && !old(self).entry_at_spec(slot as int).quarantined
+                && live_slot.spec_len() >= 2
+                && live_slot.spec_version() > old(self).entry_at_spec(slot as int).admitted_version
+                && live_slot.spec_hash() != 0
+                && final(self).entry_at_spec(slot as int).admitted_version == live_slot.spec_version()
+                && final(self).entry_at_spec(slot as int).admitted_hash == live_slot.spec_hash()
+                && final(self).entry_at_spec(slot as int).deps_mask == old(self).entry_at_spec(slot as int).deps_mask
+                && final(self).entry_at_spec(slot as int).budget_ticks == old(self).entry_at_spec(slot as int).budget_ticks
+                && final(self).entry_at_spec(slot as int).dom_id == old(self).entry_at_spec(slot as int).dom_id
+                && !final(self).entry_at_spec(slot as int).running
+                && !final(self).entry_at_spec(slot as int).torn
+                && !final(self).entry_at_spec(slot as int).quarantined
+                && final(self).count_spec() == old(self).count_spec()
+                && final(self).current_beat_spec() == old(self).current_beat_spec()
+                && forall|k: int| 0 <= k < final(self).count_spec() && k != slot ==>
+                        final(self).entry_at_spec(k) == old(self).entry_at_spec(k)
+            ),
+            !ok ==> *final(self) == *old(self),
+    {
+        proof { use_type_invariant(&*self); }
+        if slot >= self.count || slot >= MAX_SCHED_DOMAINS {
+            return false;
+        }
+        let swap_version = live_slot.active_version();
+        let swap_hash = live_slot.active_hash();
+        let swap_len = live_slot.active_len();
+        let mut e = self.entries[slot];
+        if e.torn || e.running || e.quarantined || swap_len < 2 || swap_version <= e.admitted_version || swap_hash == 0 {
+            return false;
+        }
+        e.admitted_version = swap_version;
+        e.admitted_hash = swap_hash;
+        proof {
+            lemma_sum_budgets_preserved(self.entries@, self.entries@.update(slot as int, e), self.count as int);
+        }
+        self.entries[slot] = e;
+        true
+    }
+
+    pub proof fn lemma_sched_wf(tracked &self)
+        ensures
+            self.wf(),
+            0 <= self.count_spec() <= MAX_SCHED_DOMAINS,
+            forall|d: int| 0 <= d < self.count_spec() ==> entry_wf(self.entry_at_spec(d), d),
+    {
+        use_type_invariant(self);
+    }
+
+    pub proof fn lemma_sched_entry_wf(&self, d: int)
+        requires
+            self.wf(),
+            0 <= d < self.count_spec(),
+        ensures
+            entry_wf(self.entry_at_spec(d), d),
+    {}
 }
 
 /// Proof Theorem 1: Any dependency edge `j -> i` in a well-formed `BeatScheduler` satisfies `j < i`
@@ -873,6 +981,54 @@ pub proof fn lemma_quarantined_cannot_finish(s: &BeatScheduler, slot: int)
         !s.can_dispatch_spec(slot),
 {
     assert(entry_wf(s.entry_at_spec(slot), slot));
+}
+
+/// Proof Theorem 5: Dispatch decision for `slot` depends ONLY on `current_beat`, `count`,
+/// `entry_at_spec(slot)`, and entries `j` in `slot`'s `deps_mask` (used by `system_isolation`
+/// to prove Step Consistency under `equiv_for`).
+pub proof fn lemma_can_dispatch_depends_on_self_and_deps(
+    s1: &BeatScheduler,
+    s2: &BeatScheduler,
+    slot: int,
+)
+    requires
+        s1.wf(),
+        s2.wf(),
+        s1.count_spec() == s2.count_spec(),
+        s1.current_beat_spec() == s2.current_beat_spec(),
+        0 <= slot < s1.count_spec(),
+        s1.entry_at_spec(slot) == s2.entry_at_spec(slot),
+        forall|j: int| 0 <= j < slot && dep_in_mask(s1.entry_at_spec(slot).deps_mask, j) ==>
+            s1.entry_at_spec(j) == s2.entry_at_spec(j),
+    ensures
+        s1.can_dispatch_spec(slot) == s2.can_dispatch_spec(slot),
+{
+    assert(entry_wf(s1.entry_at_spec(slot), slot));
+    assert(entry_wf(s2.entry_at_spec(slot), slot));
+    if s1.can_dispatch_spec(slot) {
+        assert forall|j: int| 0 <= j < slot && dep_in_mask(s2.entries@[slot].deps_mask, j) implies (
+            !s2.entries@[j].running
+            && !s2.entries@[j].torn
+            && !s2.entries@[j].quarantined
+            && s2.entries@[j].has_committed
+            && s2.entries@[j].clean_beat == s2.current_beat
+        ) by {
+            assert(dep_in_mask(s1.entry_at_spec(slot).deps_mask, j));
+            assert(s1.entry_at_spec(j) == s2.entry_at_spec(j));
+        };
+    }
+    if s2.can_dispatch_spec(slot) {
+        assert forall|j: int| 0 <= j < slot && dep_in_mask(s1.entries@[slot].deps_mask, j) implies (
+            !s1.entries@[j].running
+            && !s1.entries@[j].torn
+            && !s1.entries@[j].quarantined
+            && s1.entries@[j].has_committed
+            && s1.entries@[j].clean_beat == s1.current_beat
+        ) by {
+            assert(dep_in_mask(s1.entry_at_spec(slot).deps_mask, j));
+            assert(s1.entry_at_spec(j) == s2.entry_at_spec(j));
+        };
+    }
 }
 
 } // verus!

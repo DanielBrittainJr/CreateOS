@@ -796,6 +796,7 @@ fn real_main() -> Result<i32, String> {
     let canon_vh_dir = fs::canonicalize(&verus_host_dir)
         .map_err(|e| format!("PRE-HASH AFFINITY verus_host.dir: {e}"))?;
     let mut verus_host_exe = PathBuf::new();
+    let mut verus_host_z3 = PathBuf::new();
     for entry in VERUS_HOST_ENTRIES {
         let (p, h) = verify_locked_entry(&lock_txt, &canon_lock_txt, "\"verus_host\"", entry)?;
         let cp = fs::canonicalize(&p)
@@ -810,6 +811,8 @@ fn real_main() -> Result<i32, String> {
         }
         if entry == "verus.exe" {
             verus_host_exe = p;
+        } else if entry == "z3.exe" {
+            verus_host_z3 = p;
         }
         pinned_handles.push(h);
     }
@@ -862,7 +865,20 @@ fn real_main() -> Result<i32, String> {
             let vir = ver_out.join(format!("{crate_name}.vir"));
             let rlib = ver_out.join(format!("lib{crate_name}.rlib"));
             let mut cmd = Command::new(&verus_host_exe);
+            for var in [
+                "VERUS_Z3_PATH",
+                "VERUS_SINGULAR_PATH",
+                "RUSTC_WRAPPER",
+                "RUSTC_WORKSPACE_WRAPPER",
+                "RUSTFLAGS",
+                "CARGO_ENCODED_RUSTFLAGS",
+                "LINK",
+                "_LINK_",
+            ] {
+                cmd.env_remove(var);
+            }
             cmd.env("RUSTUP_TOOLCHAIN", &toolchain_name)
+                .env("VERUS_Z3_PATH", &verus_host_z3)
                 .arg("--sysroot")
                 .arg(&sysroot_cli)
                 .arg(&src)
@@ -875,6 +891,18 @@ fn real_main() -> Result<i32, String> {
         }
 
         let mut cmd = Command::new(&rustc_path);
+        for var in [
+            "VERUS_Z3_PATH",
+            "VERUS_SINGULAR_PATH",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "LINK",
+            "_LINK_",
+        ] {
+            cmd.env_remove(var);
+        }
         cmd.env("RUSTUP_TOOLCHAIN", &toolchain_name)
             .arg("--sysroot")
             .arg(&sysroot_cli)

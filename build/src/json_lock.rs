@@ -238,6 +238,12 @@ pub struct ToolLock {
     pub verus_core_files: BTreeMap<String, LockedFile>,
     pub verus_host_dir: PathBuf,
     pub verus_host_files: BTreeMap<String, LockedFile>,
+    /// Canonicalized QEMU directory, enforced for binary + DLL closure affinity.
+    pub qemu_dir: PathBuf,
+    /// Canonical SHA-256 digest over the complete locked QEMU runtime DLL closure (	ools/qemu.lock.json).
+    pub qemu_closure_sha256: String,
+    /// Complete QEMU runtime DLL closure (<qemu_dir>/*.dll).
+    pub qemu_dll_files: BTreeMap<String, LockedFile>,
     pub qemu_files: BTreeMap<String, LockedFile>,
     /// Open read-only `FILE_SHARE_READ` handles retained across the build run to eliminate
     /// check-then-exec TOCTOU replacement of toolchain, sysroot libraries, Verus, QEMU, and OVMF (NEON-1 / DB3-3).
@@ -367,6 +373,7 @@ impl ToolLock {
         let verus_host_dir = PathBuf::from(expand_env_vars(vh.get("dir")?.as_str()?)?);
         let verus_host_files = parse_file_map(vh.get("files")?)?;
         let qm = root.get("qemu")?;
+        let raw_qemu_dir = PathBuf::from(expand_env_vars(qm.get("dir")?.as_str()?)?);
         let qemu_files = parse_file_map(qm.get("files")?)?;
 
         // NEON-1: Unconditionally cross-check EVERY entry's (size, sha256) against git-tracked
@@ -522,8 +529,7 @@ impl ToolLock {
             }
             let sz = val.get("size")?.as_u64()?;
             let sh = val.get("sha256")?.as_str()?.to_ascii_lowercase();
-            closure_hasher.update(format!("{rel} {sz} {sh}
-").as_bytes());
+            closure_hasher.update(format!("{rel}\0{sz}\0{sh}\n").as_bytes());
             let mut full = canon_sysroot.clone();
             for part in rel.split('/') {
                 full.push(part);
@@ -537,7 +543,90 @@ impl ToolLock {
             ));
         }
 
+        // Enforce strict QEMU directory affinity and cross-check + load `tools/qemu.lock.json`
+        // so the host QMP oracle cannot load tampered or unlisted runtime DLLs from `qemu.dir`.
+        let canon_qemu_dir = canon_dir(&raw_qemu_dir, "qemu.dir")?;
+        let qemu_exe_lf = qemu_files
+            .get("qemu-system-x86_64.exe")
+            .ok_or_else(|| "tools.lock.json missing qemu/qemu-system-x86_64.exe".to_string())?;
+        let qemu_exe_canon = canon_dir(&qemu_exe_lf.path, "qemu/qemu-system-x86_64.exe")?;
+        if qemu_exe_canon != canon_qemu_dir.join("qemu-system-x86_64.exe") {
+            return Err(format!(
+                "LOCK AFFINITY VIOLATION in `qemu/qemu-system-x86_64.exe`: `{}` != `{}`",
+                qemu_exe_canon.display(),
+                canon_qemu_dir.join("qemu-system-x86_64.exe").display()
+            ));
+        }
+        let ovmf_lf = qemu_files
+            .get("edk2-x86_64-code.fd")
+            .ok_or_else(|| "tools.lock.json missing qemu/edk2-x86_64-code.fd".to_string())?;
+        let ovmf_canon = canon_dir(&ovmf_lf.path, "qemu/edk2-x86_64-code.fd")?;
+        let expected_ovmf = canon_qemu_dir.join("share").join("edk2-x86_64-code.fd");
+        if ovmf_canon != expected_ovmf {
+            return Err(format!(
+                "LOCK AFFINITY VIOLATION in `qemu/edk2-x86_64-code.fd`: `{}` != `{}`",
+                ovmf_canon.display(),
+                expected_ovmf.display()
+            ));
+        }
+
+        let canon_qm = canon_root.get("qemu")?;
+        let canon_qdm = canon_qm.get("dll_manifest")?;
+        let canon_qdm_size = canon_qdm.get("size")?.as_u64()?;
+        let canon_qdm_sha = canon_qdm.get("sha256")?.as_str()?.to_ascii_lowercase();
+        let canon_qdm_closure = canon_qdm.get("closure_sha256")?.as_str()?.to_ascii_lowercase();
+        let canon_qdm_count = canon_qdm.get("file_count")?.as_u64()? as usize;
+        let active_qdm = qm.get("dll_manifest")?;
+        if active_qdm.get("size")?.as_u64()? != canon_qdm_size
+            || active_qdm.get("sha256")?.as_str()?.to_ascii_lowercase() != canon_qdm_sha
+            || active_qdm.get("closure_sha256")?.as_str()?.to_ascii_lowercase() != canon_qdm_closure
+            || active_qdm.get("file_count")?.as_u64()? as usize != canon_qdm_count
+        {
+            return Err("LOCK TAMPER: active qemu.dll_manifest disagrees with canonical tools/tools.lock.json".into());
+        }
+        let qemu_manifest_path = canonical_lock_path
+            .parent()
+            .ok_or_else(|| "canonical lock has no parent dir".to_string())?
+            .join("qemu.lock.json");
+        let mut qm_file = open_read_pinned(&qemu_manifest_path)?;
+        let (qm_actual_size, qm_actual_sha) = hash_open_file_hex(&mut qm_file)?;
+        if qm_actual_size != canon_qdm_size || qm_actual_sha != canon_qdm_sha {
+            return Err(format!(
+                "QEMU DLL MANIFEST TAMPER ({}): expected size={canon_qdm_size} sha256={canon_qdm_sha}, got size={qm_actual_size} sha256={qm_actual_sha}",
+                qemu_manifest_path.display()
+            ));
+        }
+        let qm_text = fs::read_to_string(&qemu_manifest_path)
+            .map_err(|e| format!("failed to read {}: {e}", qemu_manifest_path.display()))?;
+        let qm_root = parse_json(&qm_text)?;
+        let qm_files_obj = qm_root.get("files")?.as_obj()?;
+        if qm_files_obj.len() != canon_qdm_count || qm_files_obj.is_empty() {
+            return Err(format!(
+                "QEMU DLL MANIFEST count mismatch: expected {canon_qdm_count}, got {}",
+                qm_files_obj.len()
+            ));
+        }
+        let mut qemu_dll_files = BTreeMap::new();
+        let mut qemu_closure_hasher = crate::sha256::Sha256::new();
+        for (rel, val) in qm_files_obj {
+            if rel.contains("..") || rel.contains('/') || rel.contains('\\') || !rel.to_ascii_lowercase().ends_with(".dll") {
+                return Err(format!("QEMU DLL MANIFEST invalid DLL entry: `{rel}`"));
+            }
+            let sz = val.get("size")?.as_u64()?;
+            let sh = val.get("sha256")?.as_str()?.to_ascii_lowercase();
+            qemu_closure_hasher.update(format!("{rel}\0{sz}\0{sh}\n").as_bytes());
+            let full = canon_qemu_dir.join(rel);
+            qemu_dll_files.insert(rel.clone(), LockedFile { path: full, size: sz, sha256: sh });
+        }
+        let computed_qemu_closure = crate::sha256::to_hex(&qemu_closure_hasher.finalize());
+        if computed_qemu_closure != canon_qdm_closure {
+            return Err(format!(
+                "QEMU DLL MANIFEST closure_sha256 mismatch: expected {canon_qdm_closure}, computed {computed_qemu_closure}"
+            ));
+        }
+
         let sysroot_dir = strip_verbatim_prefix(&canon_sysroot);
+        let qemu_dir = strip_verbatim_prefix(&canon_qemu_dir);
 
         Ok(Self {
             lock_path: lock_path.to_path_buf(),
@@ -551,6 +640,9 @@ impl ToolLock {
             verus_core_files,
             verus_host_dir,
             verus_host_files,
+            qemu_dir,
+            qemu_closure_sha256: computed_qemu_closure,
+            qemu_dll_files,
             qemu_files,
             pinned_handles: std::cell::RefCell::new(Vec::new()),
         })
@@ -592,18 +684,25 @@ impl ToolLock {
             .ok_or_else(|| "tools.lock.json missing verus_core/z3.exe".into())
     }
 
+    pub fn z3_host_exe(&self) -> Result<&LockedFile, String> {
+        self.verus_host_files
+            .get("z3.exe")
+            .ok_or_else(|| "tools.lock.json missing verus_host/z3.exe".into())
+    }
+
     /// Gate 1: Verify exact byte size and SHA-256 of EVERY locked binary & artifact directly
     /// over open `FILE_SHARE_READ` handles, and retain those handles for the lifetime of `ToolLock`
     /// to prevent check-then-exec TOCTOU replacement (NEON-1).
     pub fn check_all(&self) -> Vec<String> {
         let mut errors = Vec::new();
         let mut handles = Vec::new();
-        let groups: [(&str, &BTreeMap<String, LockedFile>); 5] = [
+        let groups: [(&str, &BTreeMap<String, LockedFile>); 6] = [
             ("toolchain", &self.toolchain_binaries),
             ("sysroot", &self.sysroot_files),
             ("verus_core", &self.verus_core_files),
             ("verus_host", &self.verus_host_files),
             ("qemu", &self.qemu_files),
+            ("qemu_dll", &self.qemu_dll_files),
         ];
         for (gname, map) in groups {
             for (name, info) in map {
@@ -689,6 +788,29 @@ impl ToolLock {
                 }
             }
             Err(e) => errors.push(format!("FAILED reading sysroot bin dir {}: {e}", bin_dir.display())),
+        }
+
+        // Reject ANY unlisted `.dll` in `qemu.dir` so the host QMP oracle cannot load side-loaded DLLs!
+        match fs::read_dir(&self.qemu_dir) {
+            Ok(rd) => {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_file() {
+                        let is_dll = p
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("dll"))
+                            .unwrap_or(false);
+                        if is_dll {
+                            let fname = ent.file_name().to_string_lossy().into_owned();
+                            if !self.qemu_dll_files.contains_key(&fname) {
+                                errors.push(format!("UNLISTED QEMU DLL: {fname}"));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("FAILED reading qemu dir {}: {e}", self.qemu_dir.display())),
         }
 
         *self.pinned_handles.borrow_mut() = handles;

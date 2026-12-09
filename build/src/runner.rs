@@ -43,6 +43,19 @@ pub fn run_command_with_timeout(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    // Scrub ambient solver/compiler/linker hijacking environment variables before applying explicit pins.
+    for var in [
+        "VERUS_Z3_PATH",
+        "VERUS_SINGULAR_PATH",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "LINK",
+        "_LINK_",
+    ] {
+        cmd.env_remove(var);
+    }
     for (k, v) in env_overrides {
         cmd.env(k, v);
     }
@@ -622,11 +635,19 @@ pub fn prove_verus_crate(
         cmd_args.push(rlib_out.to_string_lossy().into_owned());
     }
 
+    let z3_path = if mode == "core" {
+        lock.z3_exe()?.path.to_string_lossy().into_owned()
+    } else {
+        lock.z3_host_exe()?.path.to_string_lossy().into_owned()
+    };
     let res = run_command_with_timeout(
         &verus_exe,
         &cmd_args,
         Some(out_dir),
-        &[("RUSTUP_TOOLCHAIN", &lock.toolchain_name)],
+        &[
+            ("RUSTUP_TOOLCHAIN", &lock.toolchain_name),
+            ("VERUS_Z3_PATH", &z3_path),
+        ],
         timeout,
     )?;
 

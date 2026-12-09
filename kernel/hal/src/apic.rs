@@ -9,6 +9,7 @@ use boot_guards::{
 };
 
 use crate::cpu::{cpu_pause, drain_irr_pulse, fatal_halt, inb, mfence, outb, rdmsr, rdtsc, wrmsr};
+use crate::kpti::KPTI_ENTRY_STACK;
 use crate::paging::set_4k_pte_and_invlpg;
 use crate::types::TimerInitReport;
 use crate::uefi::AcpiInfo;
@@ -17,8 +18,6 @@ use crate::uefi::AcpiInfo;
 pub static mut BEAT_FIRED: u64 = 0;
 #[no_mangle]
 pub static mut BEAT_IRQ_COUNT: u64 = 0;
-#[no_mangle]
-pub static mut SPURIOUS_IRQ_COUNT: u64 = 0;
 #[no_mangle]
 pub static mut APIC_PHYS_BASE: u64 = 0xFEE0_0000;
 #[no_mangle]
@@ -187,7 +186,7 @@ pub(crate) unsafe fn init_lapic_and_timers(
     ptr::write_volatile(ptr::addr_of_mut!(DRAINING_IRR), 0);
     ptr::write_volatile(ptr::addr_of_mut!(BEAT_FIRED), 0);
     ptr::write_volatile(ptr::addr_of_mut!(BEAT_IRQ_COUNT), 0);
-    ptr::write_volatile(ptr::addr_of_mut!(SPURIOUS_IRQ_COUNT), 0);
+    ptr::write_volatile((ptr::addr_of_mut!(KPTI_ENTRY_STACK.0) as *mut u8).add(16) as *mut u64, 0);
 
     (
         TimerInitReport {
@@ -247,5 +246,5 @@ pub(crate) unsafe fn read_beat_irq_count() -> u64 {
 }
 
 pub(crate) unsafe fn read_spurious_irq_count() -> u64 {
-    ptr::read_volatile(ptr::addr_of!(SPURIOUS_IRQ_COUNT))
+    ptr::read_volatile((ptr::addr_of!(KPTI_ENTRY_STACK.0) as *const u8).add(16) as *const u64)
 }

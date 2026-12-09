@@ -48,7 +48,14 @@ pub fn run_self_test(lock: &ToolLock, root: &Path) -> Result<(), String> {
     if !lock_errs.is_empty() {
         return Err(format!("FAIL [Gate 1 tools.lock.json]: {:?}", lock_errs));
     }
-    println!("PASS [1/8 Gate 1 & SHA-256] NIST vectors ok; all locked tool SHA-256 hashes match.");
+    if lock.qemu_dll_files.is_empty() {
+        return Err("FAIL [Gate 1 qemu.lock.json]: empty QEMU DLL closure!".into());
+    }
+    println!(
+        "PASS [1/8 Gate 1 & SHA-256] NIST vectors ok; all locked tool + {} sysroot + {} QEMU DLL SHA-256 hashes match.",
+        lock.sysroot_files.len(),
+        lock.qemu_dll_files.len()
+    );
 
     // -----------------------------------------------------------------------
     // 2. Verus-Proved Flat ECS N vs 10N Scaling Count Gate + Planted Faults
@@ -365,6 +372,10 @@ fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), Strin
             ("core_link_section", "#[link_section = \".kpti\"]\npub fn spoof() {}\n", true),
             ("external_path_attr", "#[path = \"C:/tmp/evil.rs\"]\nmod evil;\n", true),
             ("verus_broadcast", "broadcast proof fn ax() ensures true {}\n", true),
+            ("verus_axiom_fn", "verus! { axiom fn ax() ensures false; }\n", true),
+            ("verus_verify_external", "#[verus_verify(external)]\npub fn f() -> bool { false }\n", true),
+            ("verus_spec_attr", "#[verus_spec]\npub fn f() -> bool { false }\n", true),
+            ("attr_external_generic", "#[vstd::contrib::external]\npub fn f() -> bool { false }\n", true),
             ("verus_integer_ring", "proof fn r(x: int) { assert(x == x) by (integer_ring); }\n", true),
         ];
         for (name, code, ban_std) in plants {
@@ -491,7 +502,7 @@ fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), Strin
             return Err("FAIL [Gate 4 anti-vacuity]: assert(false) was NOT rejected!".into());
         }
     }
-    println!("PASS [6/8 Gates 2, 3, 4 & 8] Caught 19 trust plants (incl. verifier(external)/naked_asm/linker_attr/path), split+semi asm ratchet, 3 Gate 8 plants; Verus Miss->Hit & assert(false) verified.");
+    println!("PASS [6/8 Gates 2, 3, 4 & 8] Caught 28 trust plants (incl. axiom/verus_verify(external)/verifier(external)/naked_asm/linker_attr/path), split+semi asm ratchet, 5 Gate 8 plants; Verus Miss->Hit & assert(false) verified.");
 
     // -----------------------------------------------------------------------
     // 7. Hardened Gate 5, Gate 5b (Privileged Census & .kpti), Gate 6 (.pdata)

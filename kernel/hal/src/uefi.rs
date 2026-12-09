@@ -524,11 +524,12 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
         fatal_halt("FATAL: ACPI RSDP v1 checksum invalid\n");
     }
     let rsdp_rev = r_u8(rsdp, 15);
-    if rsdp_rev >= 2 {
-        let rsdp_len = r_u32(rsdp, 20) as usize;
-        if rsdp_len < 36 || rsdp_len > 256 || !acpi_checksum_ok(rsdp, rsdp_len) {
-            fatal_halt("FATAL: ACPI RSDP v2 checksum/length invalid\n");
-        }
+    if rsdp_rev < 2 {
+        fatal_halt("FATAL: ACPI RSDP v1 (< rev 2) unsupported\n");
+    }
+    let rsdp_len = r_u32(rsdp, 20) as usize;
+    if rsdp_len < 36 || rsdp_len > 256 || !acpi_checksum_ok(rsdp, rsdp_len) {
+        fatal_halt("FATAL: ACPI RSDP v2 checksum/length invalid\n");
     }
     let xsdt_addr = r_u64(rsdp, 24);
     if xsdt_addr == 0 {
@@ -799,9 +800,10 @@ pub(crate) unsafe fn parse_pe_layout(image_base: u64, image_size: u64) -> Option
         return None;
     }
 
+    let image_end = image_base.checked_add(image_size)?.checked_add(0xFFF)? & !0xFFFu64;
     let mut layout = PeLayout {
         image_base,
-        image_end: (image_base.wrapping_add(image_size).wrapping_add(0xFFF)) & !0xFFFu64,
+        image_end,
         sections: [PeSection {
             start: 0,
             end: 0,

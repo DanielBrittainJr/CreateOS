@@ -1,0 +1,464 @@
+{
+  "schema": 1,
+  "component": "qemu-system-x86_64",
+  "file_count": 114,
+  "closure_sha256": "09053425f084e55af220b7b5927bc43c395b28724250fc29cead7936f7d206af",
+  "files": {
+    "SDL2.dll": {
+      "size": 2412441,
+      "sha256": "47a3b27654832d9f7e5719c88078210a3dbfd6407b559c5a3c4eb8ab7d0ebdb6"
+    },
+    "SDL2_image.dll": {
+      "size": 136769,
+      "sha256": "af7bdfa2a2333291776297e85acdecf7801bde20b4025229de304a3d1555a2ef"
+    },
+    "brlapi-0.8.dll": {
+      "size": 115200,
+      "sha256": "de4dcc2ed566e5f900eac322007a55a39cc51a5e157211df5e4f366e095b965a"
+    },
+    "libEGL.dll": {
+      "size": 261632,
+      "sha256": "da93c851b7e2e1614787dcd59bcebb61126e3905fa8e196ba57de44811ce251b"
+    },
+    "libEGL_vulkan_secondaries.dll": {
+      "size": 261632,
+      "sha256": "fb0fdf92968926680f068cfbdc14dec6547f4a36beee7f1ed93d67ab26d7a51a"
+    },
+    "libGLESv1_CM.dll": {
+      "size": 28672,
+      "sha256": "1fa5c6f2d7d6aaf8a48742a44ff2776f7fe388cd2688f1a20afc4e86e171c95e"
+    },
+    "libGLESv2.dll": {
+      "size": 11627008,
+      "sha256": "50ec0a8e4b060fa3a965bf922dd244752122c794bff2b0a851a5f4780e254add"
+    },
+    "libGLESv2_vulkan_secondaries.dll": {
+      "size": 11610112,
+      "sha256": "145deba3953b135e53ad224b4253f091ad1a28d1ecfc6f275449f245d27d8c92"
+    },
+    "libGLESv2_with_capture.dll": {
+      "size": 13489664,
+      "sha256": "9682f155f14a51347bc34f865a537b4e7ef5fedcb6177222ec34f8d063de1e6c"
+    },
+    "libLerc.dll": {
+      "size": 804265,
+      "sha256": "6887fb5aeabf382a835a4cb693025e8d48d9c90e82ca4eae5d2d8ffb70c6ca9a"
+    },
+    "libSvtAv1Enc-4.dll": {
+      "size": 7573028,
+      "sha256": "c4d9e2ae03f80d43c0a16d1461503e1768b160cdba9f3fe9e95e339f69fc2b24"
+    },
+    "libVkICD_mock_icd.dll": {
+      "size": 210944,
+      "sha256": "94934ad4f273c2261cff08a2790094923098662f44e9f86c3e2788bbea8da636"
+    },
+    "libaom.dll": {
+      "size": 9424346,
+      "sha256": "bc6feb90adf4a423f89b34ae975642024461c2f624019443ca3886309a69f3c3"
+    },
+    "libatk-1.0-0.dll": {
+      "size": 159478,
+      "sha256": "e705edd64fc3ba7da51b942e0331d55ebaeebad467d782be6b218be349384ee2"
+    },
+    "libavif-16.dll": {
+      "size": 335578,
+      "sha256": "47afa7f14e332e220325c8d6fc837064fbc0fdcbfc3901dfc340fbb93102300e"
+    },
+    "libbrotlicommon.dll": {
+      "size": 143429,
+      "sha256": "ca7bc06ead80259971badf2cd0bfc688db9154dad65f139f49a38b4be9976f97"
+    },
+    "libbrotlidec.dll": {
+      "size": 62461,
+      "sha256": "a142dc6cfa77cb907028aa9426f486f3d8de37855e8db2ae2894147908121881"
+    },
+    "libbrotlienc.dll": {
+      "size": 788364,
+      "sha256": "50c3aca8abcf0d5576f0b62dbd608be285246f8fd1b48ef87d58fa6b8b744e5f"
+    },
+    "libbz2-1.dll": {
+      "size": 100964,
+      "sha256": "b79cd3a7102e359ef6324e98966a67939e58ec2b651ae2847cae84a4dfa453f7"
+    },
+    "libcacard-0.dll": {
+      "size": 109915,
+      "sha256": "16aadf1283fdcb0c74abb84faaec11dcfdb315e5e073d047273414b11b3d94d6"
+    },
+    "libcairo-2.dll": {
+      "size": 1247164,
+      "sha256": "c474166543aed18b389b20122ca2741189504994dafd86cd5ed121e95bd82ce4"
+    },
+    "libcairo-gobject-2.dll": {
+      "size": 35639,
+      "sha256": "faf68e5929b89461ad58c5d26c549cde07bc06b368fb89ace82923df645c9bd5"
+    },
+    "libcapstone.dll": {
+      "size": 8022840,
+      "sha256": "191098a054c186ecc8e1063f109bef0b07450b48c0ca9bce5d89f23cf2df2f71"
+    },
+    "libcrypto-3-x64.dll": {
+      "size": 5495118,
+      "sha256": "4d2e724eb852f78ec0adbd1b7265325f79f503c9572658a26434f27f0cedb051"
+    },
+    "libcurl-4.dll": {
+      "size": 1226963,
+      "sha256": "3d302f9690e810fdfd950254e2f0663d0ff768737f350c602a4ed3a06e9b6b2b"
+    },
+    "libdatrie-1.dll": {
+      "size": 35033,
+      "sha256": "2f784872e6404e57847201fe1e7e591bd5b5be4a319ef38ebcb36014ac7f385d"
+    },
+    "libdav1d-7.dll": {
+      "size": 1931258,
+      "sha256": "29385f5f9b9f8c945eac3366403f529b3bd4bd59aa6eb492e043ffd2d82268c0"
+    },
+    "libdb-6.2.dll": {
+      "size": 1534932,
+      "sha256": "4035b713d0b127c87a6f369950fe9fde052f042438e5a7cf53df0959a8349c90"
+    },
+    "libdeflate.dll": {
+      "size": 99228,
+      "sha256": "3f3fc3a73bc3623dc93b37bb321c484d3731d93006fd01c0495d15711826eb44"
+    },
+    "libepoxy-0.dll": {
+      "size": 1771389,
+      "sha256": "8e7d48294d79eb5b1f44cd7c2a637239d8ddcdabaedea12bf9fb7ca919d1a37a"
+    },
+    "libexpat-1.dll": {
+      "size": 237567,
+      "sha256": "1ace13a4460a04cccb4b1e532af98a8e4610581f7ed55413a5ccb615e7d1e1ca"
+    },
+    "libfdt-1.dll": {
+      "size": 42010,
+      "sha256": "bc6e57d01be355f7ede6576a86cddefab8e61160e4c123bbc1b2802df4a453ef"
+    },
+    "libfeature_support.dll": {
+      "size": 326656,
+      "sha256": "f85e6c34d20760180c4e84f926b3321afddd58625b8170078b6853492fdf47fe"
+    },
+    "libffi-8.dll": {
+      "size": 40945,
+      "sha256": "390e4bf8abd037abd0e1dd1f311606715e43f8efe812e5c5b8775acf2cb2f21e"
+    },
+    "libfontconfig-1.dll": {
+      "size": 508462,
+      "sha256": "bed1827dbb226483026b2b33127866ce173aa2423d89ae7da6f88d6328792ec9"
+    },
+    "libfreetype-6.dll": {
+      "size": 790651,
+      "sha256": "bbb3e6390ee229c867ef31f10e42a49a61a92e434a11d40c6139a2608ebc6194"
+    },
+    "libfribidi-0.dll": {
+      "size": 156403,
+      "sha256": "84930fd86a3b46b62794a3bbaff21fbbaeaade5ff7cdc70be7f717ad29af87ed"
+    },
+    "libgcc_s_seh-1.dll": {
+      "size": 150998,
+      "sha256": "b37c1770c8ca092700875845b34918803ee6311573eba1c32ff4b1166e4a0e1e"
+    },
+    "libgdk-3-0.dll": {
+      "size": 1384574,
+      "sha256": "2deedc5411a5b452f1aa35347984fef6293ac87a17c54a7676a81547b19362fd"
+    },
+    "libgdk_pixbuf-2.0-0.dll": {
+      "size": 362253,
+      "sha256": "de8c9155341167121f1890224a152da4d283753bac74a0325dee770d76ce30ab"
+    },
+    "libgio-2.0-0.dll": {
+      "size": 1913623,
+      "sha256": "50a134823cd2f5849f3d43889077164a16f5fc79ec8a9f26e8af77ef3e9906ca"
+    },
+    "libglib-2.0-0.dll": {
+      "size": 1566649,
+      "sha256": "7b5c19f5540857ec2288323f3b1654cbe5655fc3ea21417a25da69bece489eec"
+    },
+    "libgmodule-2.0-0.dll": {
+      "size": 26748,
+      "sha256": "8dbef9e9647d773433cddfdfba84fd34dd699955c78cceea6ff7d7fc45efc495"
+    },
+    "libgmp-10.dll": {
+      "size": 679747,
+      "sha256": "37248cda33845e7c5c35a574e57da762dd0a8268f0270d179f30a33746809681"
+    },
+    "libgnutls-30.dll": {
+      "size": 2316158,
+      "sha256": "aca67ef2c8429557e9ac3a02ad313e9fdad35a1416972a248f0a205f83d39fbd"
+    },
+    "libgobject-2.0-0.dll": {
+      "size": 359475,
+      "sha256": "912936c8782605f29db0abfd528aeecbc550c45782ae14d7e2f0aa0c4809136f"
+    },
+    "libgraphite2.dll": {
+      "size": 167155,
+      "sha256": "063a9ad34a5ec87d038b4646660957395224ecf2cf707917256b7d251a7c5f57"
+    },
+    "libgstapp-1.0-0.dll": {
+      "size": 100140,
+      "sha256": "0ac57076a157071327736d483a97a8d7e81a0b2ccd0b187525787c8643f48b1d"
+    },
+    "libgstbase-1.0-0.dll": {
+      "size": 546663,
+      "sha256": "000711b65a0c39c879f3d73be442754b9297a8092894a309b19eea04e78b8722"
+    },
+    "libgstreamer-1.0-0.dll": {
+      "size": 1481894,
+      "sha256": "e20ce49a194f891022503b7bbcb0608ca0526ab6c909452b70ec50b11b61dfcd"
+    },
+    "libgtk-3-0.dll": {
+      "size": 7165030,
+      "sha256": "e2cc2698e2e04214e04b18d685550b76558423ebdb2b0a0782171876fe13eb9c"
+    },
+    "libharfbuzz-0.dll": {
+      "size": 1530181,
+      "sha256": "cbc66233d9291f499aa38f6991f6e74570950502d8913df852d35a90f6da861b"
+    },
+    "libhogweed-7.dll": {
+      "size": 275389,
+      "sha256": "8a4785b98e5418c32035f570904f65360c89825358702954b53c77ee2df8c97d"
+    },
+    "libhwy.dll": {
+      "size": 88615,
+      "sha256": "4cd65f4bb3c123471a23f3eed734adbb31522b012c2c1776640d9634fbeb623c"
+    },
+    "libiconv-2.dll": {
+      "size": 1143148,
+      "sha256": "7a282a854e01be726c6cccfe46f548c716aa45b3014818468253aaa4efbcd067"
+    },
+    "libidn2-0.dll": {
+      "size": 247081,
+      "sha256": "9880b52651a0247640a2531d777380f7c35fac7efa7e3979b265ddcb78db8642"
+    },
+    "libintl-8.dll": {
+      "size": 298731,
+      "sha256": "0537c3dd2378218508ebe3cc416d72a99ee2d24ae1c5525e23458f32544ef861"
+    },
+    "libjack64.dll": {
+      "size": 312511,
+      "sha256": "34065f120befc2ebf913754a0d8fdd54c4bb3fa09bea4a79ffa369fe5cf1cd28"
+    },
+    "libjbig-0.dll": {
+      "size": 62083,
+      "sha256": "275a827ba6839d47cfdbe059db1b1b403a92ff26e2b76a29362915487868bef2"
+    },
+    "libjpeg-8.dll": {
+      "size": 967968,
+      "sha256": "b564d34adaca83e73af0e2231719dd0198ea6cd074c64b2ba85bfd7182f27db7"
+    },
+    "libjsoncpp-26.dll": {
+      "size": 281584,
+      "sha256": "bb0d8799fca2da9738b87397c0eae726cf5507d1d684db546b73003215365d08"
+    },
+    "libjxl.dll": {
+      "size": 6218625,
+      "sha256": "d8d1ba0ba4c12ae74a15d44e06a798eafe18842dde71130653dd982dab5fe2a1"
+    },
+    "libjxl_cms.dll": {
+      "size": 147921,
+      "sha256": "6d822a9ac8288fda334b460cbe008716c7b6e9b20e160b9b6ca23871506f0a00"
+    },
+    "liblcms2-2.dll": {
+      "size": 456345,
+      "sha256": "dc241cbdf2d295846ec564c1eb3c01639d43c0d72415a8758e65d71df31cc0ba"
+    },
+    "liblz4.dll": {
+      "size": 158649,
+      "sha256": "35f917274bca8f19677ba66f1b3cc3c83568c3249fc43215fc16e76439c8e856"
+    },
+    "liblzma-5.dll": {
+      "size": 191836,
+      "sha256": "dc9edb9bd83b0371fe68d96cb3e70cd17b7a5aba958326a18f8210cb812432e9"
+    },
+    "liblzo2-2.dll": {
+      "size": 155548,
+      "sha256": "7c34ad01e75c97c6636a2f609089a85abdb50b75e13c5fda731352ec8aa053e9"
+    },
+    "libncursesw6.dll": {
+      "size": 548227,
+      "sha256": "946a84047652d337349d4880fdfe88e81d64dcd36d5b042b0a28d0b185be45c8"
+    },
+    "libnettle-9.dll": {
+      "size": 360977,
+      "sha256": "208002d990684946c7923a87022bedea588fef8e31286598c08805e37be2a95a"
+    },
+    "libnfs-16.dll": {
+      "size": 361411,
+      "sha256": "d6210876b2ecf7b6016c360bee32f4e16af3e808046e2e7a99c58a02a6984eed"
+    },
+    "libnspr4.dll": {
+      "size": 335552,
+      "sha256": "bbdb3f57a653a6614e9fe6e9510179e478f66649c6526f76bb0cb6b43d49fba0"
+    },
+    "libopus-0.dll": {
+      "size": 500112,
+      "sha256": "90aa25a0a6525d7da48a7ae8dd3306e45b0c28ce09a73d2a02b56cd95418d5be"
+    },
+    "liborc-0.4-0.dll": {
+      "size": 479279,
+      "sha256": "6386359f54e38acc3517774d3f74b72f06f51ad4eb946b6085a7295820456992"
+    },
+    "libp11-kit-0.dll": {
+      "size": 1594910,
+      "sha256": "ada3949f3763db47a754eec56388f3305c41c259eb3bbae188a820fd01c5445b"
+    },
+    "libpango-1.0-0.dll": {
+      "size": 434535,
+      "sha256": "078881c139e7dd422c4cb5f9c43b939712eb7ad4f3d7d25c41639873e8aec6d6"
+    },
+    "libpangocairo-1.0-0.dll": {
+      "size": 83118,
+      "sha256": "b9f800abeafd27c07dc9f9fa4a41bb614564038ce7ac5753ca6c60c1d7d555cc"
+    },
+    "libpangoft2-1.0-0.dll": {
+      "size": 111841,
+      "sha256": "38602e75c85e149bf7294bccb8792f54299daed45509a8ac4b3a18e3921ec56e"
+    },
+    "libpangowin32-1.0-0.dll": {
+      "size": 111376,
+      "sha256": "2fb6d21cce830182c9d4bf22015dec9abbb0846ebce828ca0a5d4cefc74e46c6"
+    },
+    "libpcre2-8-0.dll": {
+      "size": 717955,
+      "sha256": "a499fb8a7eff453d6e4f0842576bc5171d40a1505d8f7f13fff6cee51b738a62"
+    },
+    "libpixman-1-0.dll": {
+      "size": 740378,
+      "sha256": "55ce45825eb8e825c635416171be4736147a6b0b690469f545d8c4ae8e85b4a3"
+    },
+    "libplc4.dll": {
+      "size": 22514,
+      "sha256": "014449ff3f1ba191f9879b2db9ec93915d198a65e159cfffdaa9d78d8c5560e9"
+    },
+    "libplds4.dll": {
+      "size": 19281,
+      "sha256": "8ee6e210d94e9bfc95a30fb8bafa15be6b6b16c5b220db8816b7b5e056e97cdb"
+    },
+    "libpng16-16.dll": {
+      "size": 264269,
+      "sha256": "3737838ee8d6b893df7bdabf7439775371a57dce7e17ee6b35586023c64bd9ab"
+    },
+    "libpsl-5.dll": {
+      "size": 105304,
+      "sha256": "b31fc70eda598a39b65fe2736d815518db0652d641346f75eac40c2a0499b058"
+    },
+    "librav1e.dll": {
+      "size": 3527680,
+      "sha256": "6fe18e4a040c471dc13bcea44ecd2c6a3c040971542c6b798627e4c787056acb"
+    },
+    "libsasl2-3.dll": {
+      "size": 167600,
+      "sha256": "ea10d3aa40ccb6a385af666173b3364fc41f39dfbdc90aa8f2f1d8071cb63537"
+    },
+    "libsharpyuv-0.dll": {
+      "size": 53757,
+      "sha256": "ab0c9f61dc69b6bcdff1011e215f8d5fd6e5096aba9be3386ab87f217fbbeffe"
+    },
+    "libslirp-0.dll": {
+      "size": 217294,
+      "sha256": "098093db72095516c877c371942444a508aaa3c546de563bd2ea36ba2e88a646"
+    },
+    "libsnappy.dll": {
+      "size": 55237,
+      "sha256": "a0692c93212898f29d072d611184828ccaf7add78137fbe977a8504fcc278c21"
+    },
+    "libspice-server-1.dll": {
+      "size": 1198840,
+      "sha256": "23bc03b20fefe99123759c79c59a83b4402a55529c99f3d5dcd1fe1445cb2b33"
+    },
+    "libssh.dll": {
+      "size": 626451,
+      "sha256": "4e872f2b9329edfb3112c433a2c4c98efc915d0bca2b1b935a58e45e37ce0a3b"
+    },
+    "libssh2-1.dll": {
+      "size": 271318,
+      "sha256": "ee7fe3e749859334c99e9261689481dd879811122598d22585421f95d29fc7ae"
+    },
+    "libssl-3-x64.dll": {
+      "size": 994446,
+      "sha256": "b0aaaab67558716ea8cb03516d0e83ab92d1c0e3ddfc774c466032053f8b2331"
+    },
+    "libssp-0.dll": {
+      "size": 43432,
+      "sha256": "cf6037efa19fd9cbd59402741e201e325bb10f44aca16c56aeff8a7c188178d1"
+    },
+    "libstdc++-6.dll": {
+      "size": 2661299,
+      "sha256": "887c21dbe2a211ac4d1a790e4f608b7dee27fae12352856963004e7a715d2e6c"
+    },
+    "libsystre-0.dll": {
+      "size": 14593,
+      "sha256": "2aa59d15365f676356a25c941744d1b75406b426b1fde24ad609b7002a3d85e1"
+    },
+    "libtasn1-6.dll": {
+      "size": 113467,
+      "sha256": "95821132a7d4ea90f7c37540118ad1459809ff23162d6dc3d5600b15755a644b"
+    },
+    "libthai-0.dll": {
+      "size": 72294,
+      "sha256": "5d741974fdec19e0f6cddbcdb539428af0c7392740a056634714c2884157fdb9"
+    },
+    "libtiff-6.dll": {
+      "size": 625178,
+      "sha256": "47fe69165bf8e211aaa84224f51f145dc894e330fe7ca167f7c99419e0c8c894"
+    },
+    "libtre-5.dll": {
+      "size": 100574,
+      "sha256": "5833b2b1f62b67d8b4b3881f1bc05f42b0dee1a9f10cef897cdf44d74d094fdf"
+    },
+    "libu2f-emu-0.dll": {
+      "size": 103045,
+      "sha256": "09cec929ca4f74fb06250b80367a374c7c1b8000aeb8e71e00e7323ba053a759"
+    },
+    "libunistring-5.dll": {
+      "size": 2251328,
+      "sha256": "b91e2850d3668d4931056a8f4d35783b8ec3eea3735485108a936a072cd16071"
+    },
+    "libusb-1.0.dll": {
+      "size": 246863,
+      "sha256": "9858e2381221619e26a78a2824e5970c2a7ec48cdb75071c19eb7b61baa268e2"
+    },
+    "libusbredirparser-1.dll": {
+      "size": 66480,
+      "sha256": "085806c137047cc195608509b1fa935dfcfa633877b4780e6e23fb5e3e0a86cf"
+    },
+    "libvirglrenderer-1.dll": {
+      "size": 881380,
+      "sha256": "df0d6a26ca2328ac54ebc3efb5d03f3315c5bf39a999505d08bc76890e07be6c"
+    },
+    "libvk_swiftshader.dll": {
+      "size": 8521728,
+      "sha256": "d4d9ac7d3215880a8ac24b5a57f4695f12aff7ef1c2e6f84a1211fad9560a058"
+    },
+    "libwebp-7.dll": {
+      "size": 749724,
+      "sha256": "c6c21a10f8cfe13270832e64640b82709e1d87b956b5f15af435a6c25acd6bbf"
+    },
+    "libwebpdemux-2.dll": {
+      "size": 25726,
+      "sha256": "10fd43e1820a03dea175e3c4a7c96ba0463d41971f4ec75dbd375d10b585446a"
+    },
+    "libwinpthread-1.dll": {
+      "size": 64419,
+      "sha256": "d54ed5baa6d339e28fe18c0106caffd110ac42612908593e07211d7bb48f5e79"
+    },
+    "libyuv.dll": {
+      "size": 1009713,
+      "sha256": "13ce09a22df9396cae847cb474614a5337c7b2e1a3c5c2d949c771c7297ccad0"
+    },
+    "libzstd.dll": {
+      "size": 1218273,
+      "sha256": "b95c223a9548a9ecf51377c962e0bc8f0c51eb0c6f67a296dbc885996f0dd40d"
+    },
+    "nss3.dll": {
+      "size": 1408181,
+      "sha256": "fff93a74e524ee09376f007373d16d2705fb21a0b3886404c9a7c27865cace73"
+    },
+    "nssutil3.dll": {
+      "size": 172668,
+      "sha256": "31adbd22bb5df93334c8d013cc8814192e21f64500b4113f682fbe8ddfb2c79f"
+    },
+    "zlib1.dll": {
+      "size": 128488,
+      "sha256": "93e9243a44c29200eeacaf9658efe2558581770e4b11ca4b500e18e424a6e3b5"
+    }
+  }
+}

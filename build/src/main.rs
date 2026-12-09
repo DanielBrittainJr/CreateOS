@@ -767,9 +767,11 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         return Err(format!("FAIL Gate 1 Z3 solver version audit: `{z3_ver}`"));
     }
     println!(
-        "OK: all locked tool + sysroot closure ({} files, closure={}...) SHA-256 hashes verified (lock={}, sha256={}..., solver=`{z3_ver}`).",
+        "OK: all locked tool + sysroot closure ({} files, closure={}...) + qemu DLL closure ({} files, closure={}...) SHA-256 hashes verified (lock={}, sha256={}..., solver=`{z3_ver}`).",
         lock.sysroot_files.len(),
         &lock.sysroot_closure_sha256[..16.min(lock.sysroot_closure_sha256.len())],
+        lock.qemu_dll_files.len(),
+        &lock.qemu_closure_sha256[..16.min(lock.qemu_closure_sha256.len())],
         lock.lock_path.display(),
         &lock.lock_sha256[..16.min(lock.lock_sha256.len())]
     );
@@ -1461,6 +1463,18 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
     let blockc_src = root.join("blockc").join("src").join("main.rs");
     let blockc_exe = blockc_out_dir.join("blockc.exe");
     let mut cmd = std::process::Command::new(&lock.rustc_exe()?.path);
+    for var in [
+        "VERUS_Z3_PATH",
+        "VERUS_SINGULAR_PATH",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "LINK",
+        "_LINK_",
+    ] {
+        cmd.env_remove(var);
+    }
     cmd.env("RUSTUP_TOOLCHAIN", &lock.toolchain_name)
         .arg("--sysroot")
         .arg(&lock.sysroot_dir)

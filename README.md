@@ -4,20 +4,21 @@
 
 <img src="docs/assets/createos-banner.png" alt="" />
 
-**CreateOS** is a bare-metal microkernel written in Rust whose core security, scheduling, and code-validation logic is mathematically proved in [Verus](https://github.com/verus-lang/verus).
+**CreateOS** is a bare-metal microkernel written in Rust whose core security, scheduling, system composition, and code-compiler/validator logic is mathematically proved in [Verus](https://github.com/verus-lang/verus).
 
-> **Milestone 1 scope:** Not a general-purpose OS yet (no allocator, filesystem, networking, or user apps). Today it boots on real Intel hardware, locks down the machine, and runs untrusted code inside two independent walls on fixed 60 Hz and 144 Hz beats.
+> **Current scope (Foundation Sealed — Milestones 1 & 2 complete):** Not a general-purpose OS yet (no allocator, filesystem, networking, or user apps). Today it boots on real Intel hardware, locks down the machine, compiles verified compute blocks through a proved compiler backend (`block_ir` → `block_emit` → `validator`), and runs untrusted code inside two independent walls on fixed 60 Hz and 144 Hz beats. Next up: **the Block Language** frontend and Layer 4 apps.
 
 > "What can be guaranteed should be guaranteed. What must be measured should be measured. What remains unknown should be explicit." — [*Correct at Construction*](https://github.com/DanielBrittainJr/correct-at-construction)
 
 ## At a Glance
 
-| Property | Milestone 1 Status |
+| Property | Current Status (Foundation Sealed) |
 |---|---|
-| **Math Proofs** | **561** Verus proofs across 10 crates (`0` errors, `0` proof shortcuts, `0` caller assumptions) |
-| **Real Hardware** | Booted and verified on an Intel i7-13620H laptop (MSI Stealth 16) + **7/7** emulator boots |
-| **Break-In Tests** | **25** hostile test payloads, **6** planted kernel faults, and **19** build-gate break-in tests |
-| **Zero Dependencies** | Pure-Rust build engine — `0` crates.io packages, `0` Python or shell scripts |
+| **Math Proofs** | **1,108** Verus proofs across **15** crates (`0` errors, `0` proof shortcuts, `0` caller assumptions) |
+| **Real Hardware & Oracle** | Booted and verified on an Intel i7-13620H laptop (MSI Stealth 16) + **7/7** independent host-side QMP + TCG oracle boots |
+| **Break-In Tests** | **25** hostile Ring-3 payloads, **6** planted kernel faults, **28** build-gate break-in plants, and **4** real OS-crate proof-mutation tests |
+| **Zero Dependencies & Sealed Tools** | Pure-Rust build engine (`0` crates.io packages, `0` Python/shell scripts) with **329** locked Rust sysroot files + **114** locked QEMU runtime DLLs |
+| **Security Audits** | 4 full-repo Daybreak adversarial scans converging **`6 → 5 → 4 → 1 Medium`** (sole remaining Medium is an intentional laptop microcode telemetry policy) |
 
 ## Why CreateOS Exists
 
@@ -43,79 +44,89 @@ Links: [bare-metal telemetry decode](docs/raw/cut8-laptop-telemetry-decode.txt) 
 flowchart TD
     L3["Boot Entry (32 lines)"] --> L2["Safe Kernel Core (0 unsafe code)"]
     L2 --> L1["Hardware Layer (isolated unsafe)"]
-    L1 --> L0["Math Proofs (7 Verus crates)"]
+    L1 --> L0["Math Proofs (12 OS Verus crates)"]
 
-    U["Untrusted Code"] --> W1["Wall 1: Verified Code Inspector"]
-    W1 --> W2["Wall 2: CPU & Memory Sandbox"]
-    W2 --> S["60 / 144 Hz Beat Scheduler"]
+    B["Block IR (verified/block_ir)"] --> E["Verified Emitter (verified/block_emit)"]
+    E --> W1["Wall 1: Verified Code Inspector (verified/validator)"]
+    W1 --> W2["Wall 2: CPU & Memory Sandbox (KPTI + VT-d)"]
+    W2 --> S["60 / 144 Hz Beat Scheduler & System Governor"]
 ```
 
-- **Proofs you can't misuse:** Public functions in all 10 verified crates allow *zero* preconditions — buggy unverified callers cannot break a proof.
+- **Proofs you can't misuse:** Public functions in all 15 verified crates allow *zero* preconditions — buggy unverified callers cannot break a proof.
 - **Boot order as a compile error:** Each hardware lockdown step consumes the previous one in [`kernel/core/src/boot.rs`](kernel/core/src/boot.rs) — skip or reorder a step and it won't compile.
-- **Every catch becomes a permanent wall:** After a review found a `ret` stack-hijack trick, `ret` was banned completely in [`verified/validator.rs`](verified/validator.rs) (only an explicit `ud2` trap exit is allowed), and bad hot-swaps are proved to leave running code untouched.
+- **Every catch becomes a permanent wall:** After reviews caught `ret` stack-hijacking, ambient `VERUS_Z3_PATH` injection, `axiom fn` trust escapes, and unlocked QEMU DLLs, every single one became a permanent compiler/gate/lock check with its own break-in test.
+- **Independent verification oracle:** The build engine does not just trust guest serial logs — it inspects live QEMU CPU registers (`CR0`/`CR4`/`EFER`/`GDT`), VT-d `GSTS`, `gva2gpa` page walks, and TCG `-d int` exception traces from the host side over QMP.
 - **Measured on real silicon first:** Probing a real laptop caught a 256 GB screen address, half-configured firmware DMA protection, and active Wi-Fi interrupts that emulators hide.
 
 ## Works Today vs. Still Ahead
 
-| Area | Works Today (Milestone 1) | Still Ahead / Caveats |
+| Area | Works Today (Foundation Sealed) | Still Ahead / Caveats |
 |---|---|---|
-| **Math Proofs** | 561 Verus proofs across 10 crates (`0` errors). | Proves policy, scheduling, and validation — not the low-level hardware glue yet. |
-| **Hardware Sandbox** | Safe core vs. isolated unsafe layer, guarded kernel stack, separated user memory. | Some dynamic page tables stay writable for live swaps; single CPU core only. |
-| **Timed Pipeline** | 2 isolated domains on 60/144 Hz beats; broken producers are blocked in proof & hardware. | Fixed 2-domain pipeline; dynamic app spawning and multi-core come later. |
-| **Code Inspector** | Raw machine code checked before running; rejected updates change nothing. | Deterministic instruction subset only; infinite loops stopped by a hardware timer. |
-| **OS Basics** | Device DMA lockdown, display output, and optical telemetry. | No dynamic allocator, filesystem, networking, audio drivers, or userland apps. |
+| **Math Proofs** | **1,108** Verus proofs across **15** crates (`0` errors), including cross-crate `system_isolation` composition and `block_ir` → `block_emit` → `validator` round-trip soundness. | Proves policy, scheduling, compiler backend, and validation — not the low-level hardware glue yet. |
+| **Hardware Sandbox** | Safe core vs. isolated unsafe layer (`299` asm lines), guarded kernel stack, separated user memory, `VERW` on every Ring-3 return (`kpti_enter_user` & `isr_spurious`), and kernel-owned Intel VT-d. | Some dynamic leaf page tables stay writable for live swaps; single CPU core only. |
+| **Timed Pipeline** | Verified DAG `BeatScheduler` + `KernelSystemGovernor` on 60/144 Hz beats; broken producers are blocked in proof & hardware. | Fixed domain pipeline; dynamic app spawning and multi-core come later. |
+| **Verified Compiler Backend** | `block_ir` + `block_emit` + `blockc` CLI emit x86-64/AVX2 machine code proved to pass `validator`; rejected live swaps change nothing. | Deterministic instruction subset only; **the Block Language** high-level syntax & Layer 4 runtime are next. |
+| **OS Basics** | Device DMA lockdown, display output, SHA-256 hashing, and optical telemetry. | No dynamic allocator, filesystem, networking, audio drivers, or userland apps. |
 
 <details>
-<summary>Full Technical Specs &amp; Cuts 1–8 Audit Metrics (for engineers &amp; agents)</summary>
+<summary>Full Technical Specs &amp; Foundation-Seal Audit Metrics (for engineers &amp; agents)</summary>
 
-- **Verus Proofs (`561` verified, `0` errors):** `498` across the 7 `#![no_std]` OS crates (`boot_guards.rs`: `129`, `ptable.rs`: `62`, `slots.rs`: `7`, `cap_pt.rs`: `49`, `vtd.rs`: `138`, `validator.rs`: `83`, `sched.rs`: `30`) + `63` across the 3 build-engine crates (`ecs_graph.rs`, `release_gate.rs`, `cost_gate.rs`), 100% Gate 8 total.
-- **3-Layer Boundary & Binary Gates (`build/src/gates.rs`):** `275/275` HAL assembly lines (`0` in `kernel/core` under `#![forbid(unsafe_code)]` + `rustc -F unsafe-code`), `0` disallowed SIMD/FP/x87 instructions (allowlisting `1` `xrstor64` in `.kpti` and `1` `xsetbv` in `.text`), `.kpti = 980 B <= 4,096 B` with `<unknown>`/`(bad)` rejected, `87` `.pdata` functions (`max = 2,392 B <= 4,096 B`), `__CxxFrameHandler3` stripped from link map, and `8/8` `cargo xtask self-test` (including 19 Gate 2 plants, 3 Gate 8 plants, and Rule E8 negative control).
+- **Verus Proofs (`1,108` verified, `0` errors):** `1,032` across the 12 `#![no_std]` OS crates (`boot_guards.rs`: `157`, `ptable.rs`: `62`, `slots.rs`: `7`, `cap_pt.rs`: `59`, `vtd.rs`: `152`, `sha256.rs`: `34`, `validator.rs`: `89`, `sched.rs`: `38`, `sys_gov.rs`: `27`, `block_ir.rs`: `189`, `block_emit.rs`: `138`, `system_isolation.rs`: `80`) + `76` across the 3 build-engine crates (`release_gate.rs`: `35`, `cost_gate.rs`: `11`, `ecs_graph.rs`: `30`), 100% Gate 8 total, plus Gate 2b real cross-crate anti-vacuity (`assert(false)` importing all 12 OS `.vir` crates) and 4 real OS-crate proof-mutation negative controls.
+- **Sealed Supply Chain & Build Engine (`build/`):** Gate 1 hashes and pins open `FILE_SHARE_READ` handles over all locked toolchain binaries, all **329** Rust sysroot files (`tools/sysroot.lock.json`), Verus core/host, QEMU + OVMF, and all **114** QEMU runtime DLLs (`tools/qemu.lock.json`), rejecting unlisted sysroot/QEMU DLLs and scrubbing ambient `VERUS_Z3_PATH`, `VERUS_SINGULAR_PATH`, `RUSTC_WRAPPER`, `RUSTFLAGS`, and `LINK` before pinning exact `VERUS_Z3_PATH`.
+- **3-Layer Boundary & Binary Gates (`build/src/gates.rs`):** `299/305` HAL assembly lines (`0` in `kernel/core` under `#![forbid(unsafe_code)]` + `rustc -F unsafe-code`), `0` disallowed SIMD/FP/x87 instructions (allowlisting `1` `xrstor64` in `.kpti` and `1` `xsetbv` in `.text`), `.kpti = 1,042 B <= 4,096 B` with `<unknown>`/`(bad)` rejected, `verw=2` (`kpti_enter_user` + `isr_spurious` CPL=3 return), `113` `.pdata` functions (`max = 3,000 B <= 4,096 B`), `__CxxFrameHandler3` stripped from link map, and `9/9` `cargo xtask self-test` (including 28 Gate 2 plants covering `axiom`/`verus_verify`/`verus_spec`/`external`, 5 Gate 8 plants, Rule E8 negative control, and Gate 2b real OS-crate mutants).
 - **Post-Step-12 Kernel CR3, VT-d & XSAVE Audit:** `39` upper Kernel CR3 PT pages sealed `S_RO` under `CR0.WP=1`, `13` VT-d pages `S_RO` (kernel-owned iGPU `{00:02.0}` SLPT: GOP `R=1, W=0`, ACPI RMRR `R=1, W=1` disjoint from PE & live stack, `DRHD#1` deny-all, empty IR `IRE=1, CFI=0`, `FSTS == 0` live on silicon), `xsave_ro=1` (832-byte clean image, `MXCSR=0x9FC0` FTZ+DAZ, `XCR0=0x7`), NULL page `0` + `4` stack guard pages + `128 × 2 MiB` ECAM slots + DMAR + IOAPIC verified unmapped (`P=0`) across all 4 PT levels, `VA==PA`, `user=0`, `wx_violations=0`, and exhaustive 4-level `audit_domain_pml4_exhaustive` over `DOM2_PT`.
-- **QEMU & Bare-Metal Silicon Proof:** `7/7` QEMU TCG boots (`42` normal-boot markers + `6` planted Ring-0 faults), `25/25` hostile Ring-3 payloads, live `DOM1 -> DOM2` hardware torn-producer `#PF(err=0x4, cr2=USER_RO_COL_VA)` (`hw_torn_ro_pf=1`), and bare-metal Cut 8 MSI Stealth 16 (`i7-13620H`) optical payload `[0xFF, 0x19, 0x0F, 0x05, 0x2B, 0xFF, 0x38]` (`XOR=0x38`, `b5` bit 6 = `1` for `bsp_is_pcore && igpu_slpt_hw && fsts_clean`, clean `0xCF9` return to Windows), yielding **`PUBLISH=PERMITTED`**.
+- **Host-Side QMP + TCG Oracle & Bare-Metal Proof:** `7/7` QEMU Q35 + OVMF + Intel VT-d boots verified via host-side QMP register/VT-d/`gva2gpa` queries + TCG `-d int` exception telemetry (`normal boot` + `6` planted Ring-0 faults), `25/25` hostile Ring-3 payloads, live `DOM1 -> DOM2` hardware torn-producer `#PF(err=0x4, cr2=USER_RO_COL_VA)` (`hw_torn_ro_pf=1`), and bare-metal Cut 8 MSI Stealth 16 (`i7-13620H`) optical payload `[0xFF, 0x19, 0x0F, 0x05, 0x2B, 0xFF, 0x38]` (`XOR=0x38`, `b5` bit 6 = `1` for `bsp_is_pcore && igpu_slpt_hw && fsts_clean`, clean `0xCF9` return to Windows), yielding **`PUBLISH=PERMITTED`**.
+- **Daybreak Full-Repo Security Scans:** Scan #1 (`6` findings) → Scan #2 (`5` findings) → Scan #3 (`4` findings) → Scan #4 (`0 Critical, 0 High, 1 Medium, 0 Low` — sole remaining Medium is the intentional Raptor Lake-H `UCODE_REV >= 0x4128` telemetry-only policy documented in [`SECURITY-MODEL.md`](SECURITY-MODEL.md)).
 
 </details>
 
 ## Where the Guarantees Stop
 
-Verus proves the kernel's **decision logic** (memory rules, scheduling, device tables, code validation, and build gates). The low-level **hardware layer** ([`kernel/hal/src/`](kernel/hal/src/lib.rs), 275 lines of assembly) is still unverified trusted code — see [`SECURITY-MODEL.md`](SECURITY-MODEL.md) for the exact proved-vs-trusted boundary and comparisons to seL4, Atmosphere, Singularity, and Linux.
+Verus proves the kernel's **decision logic** (memory rules, scheduling, device tables, system composition, compiler backend, code validation, and build gates). The low-level **hardware layer** ([`kernel/hal/src/`](kernel/hal/src/lib.rs), 299 lines of assembly) is still unverified trusted code — see [`SECURITY-MODEL.md`](SECURITY-MODEL.md) for the exact proved-vs-trusted boundary and comparisons to seL4, Atmosphere, Singularity, and Linux.
 
 ## Run the Proofs
 
-All 10 proof crates verify directly on any OS with stock [Verus](https://github.com/verus-lang/verus) (tested against release `0.2026.11.02.8bf68ee`, Rust `1.99.1`):
+All 15 proof crates verify directly on any OS with stock [Verus](https://github.com/verus-lang/verus) (tested against release `0.2026.11.02.8bf68ee`, Rust `1.99.1`):
 
 ```bash
-# Build-engine proofs:
+# Build-engine proofs (3 crates):
 verus --crate-type=lib build/verified/release_gate.rs
 verus --crate-type=lib build/verified/cost_gate.rs
 verus --crate-type=lib build/verified/ecs_graph.rs
 
-# Kernel #![no_std] proofs:
+# Kernel & compiler-backend #![no_std] proofs (12 crates):
 verus --crate-type=lib verified/boot_guards.rs
 verus --crate-type=lib verified/ptable.rs
 verus --crate-type=lib verified/slots.rs
 verus --crate-type=lib verified/cap_pt.rs
 verus --crate-type=lib verified/vtd.rs
+verus --crate-type=lib verified/sha256.rs
 verus --crate-type=lib verified/validator.rs
 verus --crate-type=lib verified/sched.rs
+verus --crate-type=lib verified/sys_gov.rs
+verus --crate-type=lib verified/block_ir.rs
+verus --crate-type=lib verified/block_emit.rs
+verus --crate-type=lib verified/system_isolation.rs
 ```
 
-*(Note on `verus-core`: standalone proof checking works with stock Verus above. Linking the 7 OS crates as `#![no_std]` `.rlib`s into `BOOTX64.EFI` uses a `no_std` `vstd` build via `vargo build --vstd-no-std`.)*
+*(Note: cross-crate proofs such as `block_emit.rs` and `system_isolation.rs` import `.vir` libraries exported from upstream crates; `cargo xtask build` wires the full dependency DAG automatically. Linking the 12 OS crates as `#![no_std]` `.rlib`s into `BOOTX64.EFI` uses a `no_std` `vstd` build via `vargo build --vstd-no-std`.)*
 
 <details>
-<summary>Full Windows x86-64 UEFI Build, Binary Gates &amp; 7/7 QEMU Suite</summary>
+<summary>Full Windows x86-64 UEFI Build, Binary Gates &amp; 7/7 Host QMP Oracle Suite</summary>
 
-The full UEFI image build, `llvm-objdump` binary gates, and QEMU `q35` / OVMF / `intel-iommu` test suite target **Windows x86-64** hosts with locked tool binaries:
+The full UEFI image build, `llvm-objdump` binary gates, and QEMU `q35` / OVMF / `intel-iommu` host-oracle suite target **Windows x86-64** hosts with locked tool binaries:
 
 1. **Toolchain:** [`rust-toolchain.toml`](rust-toolchain.toml) pins Rust `1.99.1` to match the Verus release's `version.json` (`1.99.1-x86_64-pc-windows-msvc`). Required rustup components/targets: `llvm-tools` (for `llvm-objdump`) and `x86_64-unknown-uefi`.
-2. **External tool binaries:** Provide a Windows Verus host build, a `no_std` Verus `vstd` build (`verus-core`), and QEMU (`qemu-system-x86_64.exe` + `edk2-x86_64-code.fd` OVMF firmware).
+2. **External tool binaries:** Provide a Windows Verus host build, a `no_std` Verus `vstd` build (`verus-core`), and QEMU (`qemu-system-x86_64.exe` + `edk2-x86_64-code.fd` OVMF firmware + runtime DLLs matching [`tools/qemu.lock.json`](tools/qemu.lock.json)).
 3. **Configure tool paths** (no paths are hardcoded in the repo):
    - Either set environment variables `RUST_SYSROOT`, `VERUS_CORE_DIR`, `VERUS_HOST_DIR`, and `QEMU_DIR` matching [`tools/tools.lock.json`](tools/tools.lock.json), **or**
-   - Copy [`tools/tools.lock.json`](tools/tools.lock.json) to gitignored `tools/tools.lock.local.json` with your local paths and binary SHA-256s (or set `CREATEOS_TOOLS_LOCK`).
+   - Copy [`tools/tools.lock.json`](tools/tools.lock.json) to gitignored `tools/tools.lock.local.json` with your local paths (all digests are cross-checked unconditionally against canonical `tools/tools.lock.json`, `tools/sysroot.lock.json`, and `tools/qemu.lock.json`).
 4. **Run:**
    ```bash
-   cargo xtask self-test   # 8/8 build-engine, Rule E8 & M0 gate self-tests (19 Gate 2 plants + assert(false) anti-vacuity)
+   cargo xtask self-test   # 9/9 build-engine, Rule E8 & Gate 2b real OS-crate mutation self-tests (28 Gate 2 plants)
    cargo xtask map         # Live architecture & layer-boundary index
-   cargo xtask build       # Full Verus proof cache, Gates 1-8, BOOTX64.EFI build & 7/7 QEMU suite
+   cargo xtask build       # Full Verus proof cache (15 crates), Gates 1-8, BOOTX64.EFI build & 7/7 QMP+TCG oracle
+   cargo xtask blockc      # Build & run the verified block_ir -> block_emit -> validator CLI
    cargo xtask check-efi out/esp/EFI/BOOT/BOOTX64.EFI --allow-kpti-xrstor
    ```
    *(Standalone bootstrap without Cargo: create `out/` first, then `rustc build/bootstrap.rs -o out/xtask.exe` and run `out/xtask.exe build`.)*
@@ -126,11 +137,13 @@ The full UEFI image build, `llvm-objdump` binary gates, and QEMU `q35` / OVMF / 
 
 | Path | Role |
 |---|---|
-| [`verified/`](verified/) | 7 formally verified `#![no_std]` kernel policy, scheduler, and validator crates |
+| [`verified/`](verified/) | 12 formally verified `#![no_std]` kernel policy, scheduler, SHA-256, governor, isolation, and compiler-backend crates |
+| [`blockc/`](blockc/) | Host CLI driver compiling `block_ir` programs through verified `block_emit` + `validator` |
 | [`kernel/core/src/`](kernel/core/src/lib.rs) | Safe kernel core (`#![forbid(unsafe_code)]`, boot sequence, beat loops, self-tests) |
 | [`kernel/hal/src/`](kernel/hal/src/lib.rs) | Isolated hardware abstraction layer (sole crate allowed `unsafe` and assembly) |
 | [`kernel/src/main.rs`](kernel/src/main.rs) | 32-line UEFI boot entry point |
-| [`build/`](build/) | Zero-dependency pure-Rust build & release engine (plus 3 verified crates in [`build/verified/`](build/verified/)) |
+| [`build/`](build/) | Zero-dependency pure-Rust build, QMP host oracle & release engine (plus 3 verified crates in [`build/verified/`](build/verified/)) |
+| [`tools/`](tools/) | Canonical SHA-256 locks (`tools.lock.json`, 329-file `sysroot.lock.json`, 114-DLL `qemu.lock.json`) |
 | [`probes/`](probes/) | Read-only hardware probes run on real Intel silicon before writing kernel code |
 | [`docs/`](docs/) | Hardware reports, optical captures, and adversarial review logs |
 | [`SECURITY-MODEL.md`](SECURITY-MODEL.md) · [`RELEASE-BAR.md`](RELEASE-BAR.md) · [`SLICE.md`](SLICE.md) · [`DECISIONS.md`](DECISIONS.md) | Deep technical docs for auditors and agents |
@@ -138,12 +151,12 @@ The full UEFI image build, `llvm-objdump` binary gates, and QEMU `q35` / OVMF / 
 <details>
 <summary>Glossary &amp; Gate 1–8 Reference</summary>
 
-- **Gate 1–8:** Build-time enforcement stages (`1` locked binary hashes, `2` proof-escape/float/`std` source scan, `3` cached Verus verification, `4` anti-vacuity `assert(false)` plant, `5`/`5b` `llvm-objdump` SIMD/x87 & privileged-op disassembly audit, `6` PE32+ `.pdata` stack-frame ceiling, `7` link-map `__CxxFrameHandler3` strip, `8` zero-`requires` total `pub` API).
+- **Gate 1–8:** Build-time enforcement stages (`1` locked binary + sysroot + QEMU DLL hashes & pinned `FILE_SHARE_READ` handles, `2` proof-escape/float/`std` source scan + `2b` cross-crate anti-vacuity & OS-crate mutation checks, `3` cached Verus verification, `4` anti-vacuity `assert(false)` plant, `5`/`5b` `llvm-objdump` SIMD/x87 & privileged-op disassembly audit, `6` PE32+ `.pdata` stack-frame ceiling, `7` link-map `__CxxFrameHandler3` strip, `8` zero-`requires` total `pub` API).
 - **KPTI:** Kernel Page-Table Isolation — Ring-3 domains execute on a minimal CR3 mapping only the 1-page `.kpti` trampoline, descriptors, stacks, and the domain's own pages.
 - **`S_RO` / `U_RO` / `U_RX`:** Supervisor read-only PTE (`CR0.WP=1`, `NX=1`) / User read-only data PTE (`NX=1`) / User read+execute code PTE (W^X).
 - **`KEdit` / `LiveSwapSlot`:** Atomic code-block admission and swap state machine (`verified/validator.rs`) whose refusal path leaves active state unchanged.
-- **`BeatScheduler`:** Deterministic fixed-cap DAG beat scheduler (`verified/sched.rs`) proving acyclicity, budget soundness, Option-A SMI immunity, quarantine, and zero torn-column cross-domain reads.
-- **`PUBLISH=PERMITTED`:** Final verdict from `build/verified/release_gate.rs` only after all required build/QEMU tickets match the source tree and re-hashed `BOOTX64.EFI`.
+- **`BeatScheduler` / `KernelSystemGovernor`:** Deterministic fixed-cap DAG beat scheduler (`verified/sched.rs`) and system governor (`verified/sys_gov.rs`) composed with KPTI/VT-d/validator invariants in `verified/system_isolation.rs`.
+- **`PUBLISH=PERMITTED`:** Final verdict from `build/verified/release_gate.rs` only after all required build/QMP-oracle tickets match the source tree and re-hashed `BOOTX64.EFI`.
 
 </details>
 

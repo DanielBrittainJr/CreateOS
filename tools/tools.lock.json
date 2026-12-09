@@ -169,6 +169,13 @@
         "size": 3653632,
         "sha256": "33090cc07675baa5190d9f1e84bf5176b33bcbfa9bacac522961150cdb6dbb2a"
       }
+    },
+    "dll_manifest": {
+      "path": "tools/qemu.lock.json",
+      "size": 16329,
+      "sha256": "221204f1b67e93af7f3b55068e51bfe5fd1e26fe8cd0cf450008769b918290cd",
+      "closure_sha256": "09053425f084e55af220b7b5927bc43c395b28724250fc29cead7936f7d206af",
+      "file_count": 114
     }
   }
 }

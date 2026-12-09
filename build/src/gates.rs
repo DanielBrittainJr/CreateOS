@@ -353,6 +353,9 @@ pub fn scan_trust_str(
                 "path" if next == "=" => {
                     push_hit(ln, "path_attr", "forbidden `#[path = ...]` attribute");
                 }
+                "external" => {
+                    push_hit(ln, "external", "forbidden `external` inside attribute");
+                }
                 _ => {}
             }
         }
@@ -412,6 +415,9 @@ pub fn scan_trust_str(
             }
             "cut_for" => push_hit(ln, "cut_for", "forbidden `cut_for`"),
             "broadcast" => push_hit(ln, "broadcast", "forbidden Verus `broadcast` axiom/group"),
+            "axiom" => push_hit(ln, "axiom", "forbidden Verus `axiom` declaration"),
+            "verus_verify" => push_hit(ln, "verus_verify", "forbidden `verus_verify` attribute"),
+            "verus_spec" => push_hit(ln, "verus_spec", "forbidden `verus_spec` attribute"),
             "integer_ring" => push_hit(ln, "integer_ring", "forbidden Verus `integer_ring` solver"),
             "include" | "include_str" | "include_bytes" if next == "!" => {
                 push_hit(ln, "include_macro", "forbidden `include_macro`");

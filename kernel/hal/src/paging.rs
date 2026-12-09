@@ -494,6 +494,17 @@ pub(crate) unsafe fn setup_m2b_paging_and_pat(
                 maybe_qemu_shutdown();
                 halt_forever();
             }
+            if fb_gi != usize::MAX && fb_gi >= LOW_GIB_COUNT {
+                // Unmap any unbacked prefix `[align_down_2m(fb_base), align_down_4k(fb_base))` in high PD_FB (P=0)
+                let mut pre_va = fb_base & !(PAGE_SIZE_2M - 1);
+                let pre_end = fb_base & !0xFFFu64;
+                while pre_va < pre_end {
+                    if let Some(p) = lookup_pte_4k(pre_va) {
+                        ptr::write_volatile(p, 0);
+                    }
+                    pre_va = pre_va.wrapping_add(PAGE_SIZE_4K);
+                }
+            }
         }
         if end_unaligned {
             let last_page = fb_end.wrapping_sub(1) & !0xFFFu64;

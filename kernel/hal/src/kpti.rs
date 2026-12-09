@@ -340,17 +340,11 @@ KPTI_VEC isr_unexpected, 254
 isr_spurious:
     cld
     clac
-    push rax
-    push rcx
-    mov rcx, cr3
-    mov rax, [rip + KPTI_GDT_PAGE + 0x180]
-    test rax, rax
-    cmovz rax, rcx
-    mov cr3, rax
-    inc qword ptr [rip + SPURIOUS_IRQ_COUNT]
-    mov cr3, rcx
-    pop rcx
-    pop rax
+    inc qword ptr [rip + KPTI_ENTRY_STACK + 16]
+    test qword ptr [rsp + 8], 3
+    jz 1f
+    verw word ptr [rip + KPTI_GDT_PAGE + 0x188]
+1:
     iretq
 
 kpti_isr_common:

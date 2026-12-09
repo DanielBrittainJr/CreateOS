@@ -4,9 +4,9 @@
 
 <img src="docs/assets/createos-banner.png" alt="" />
 
-**CreateOS** is a bare-metal microkernel written in Rust whose core security, scheduling, and code-validation logic is mathematically proved in [Verus](https://github.com/verus-lang/verus).
+**CreateOS** is a human-first, agent-first operating system foundation — designed from first principles to be fast, non-arbitrary, and backed by mathematical proofs ([Verus](https://github.com/verus-lang/verus)) that guarantee what can and cannot be permitted.
 
-> **Milestone 1 scope:** Not a general-purpose OS yet (no allocator, filesystem, networking, or user apps). Today it boots on real Intel hardware, locks down the machine, and runs untrusted code inside two independent walls on fixed 60 Hz and 144 Hz beats.
+Milestone 1 is a bare-metal x86-64 microkernel written in Rust (not a general-purpose OS yet) that boots on real Intel hardware, locks down the machine, and runs isolated code on deterministic 60 Hz and 144 Hz beats.
 
 > "What can be guaranteed should be guaranteed. What must be measured should be measured. What remains unknown should be explicit." — [*Correct at Construction*](https://github.com/DanielBrittainJr/correct-at-construction)
 

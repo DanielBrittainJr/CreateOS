@@ -10,6 +10,8 @@
 
 > "What can be guaranteed should be guaranteed. What must be measured should be measured. What remains unknown should be explicit." — [*Correct at Construction*](https://github.com/DanielBrittainJr/correct-at-construction)
 
+**Jump to:** [At a Glance](#at-a-glance) · [Why CreateOS Exists](#why-createos-exists) · [Real Hardware](#running-on-real-hardware) · [How It Works](#how-it-works) · [Works Today](#works-today-vs-still-ahead) · [Guarantees](#where-the-guarantees-stop) · [Run the Proofs](#run-the-proofs) · [Repo Map](#repository-map)
+
 ## At a Glance
 
 | Property | Milestone 1 Status |
@@ -122,7 +124,7 @@ The full UEFI image build, `llvm-objdump` binary gates, and QEMU `q35` / OVMF / 
 
 </details>
 
-## Repository Map & Docs
+## Repository Map
 
 | Path | Role |
 |---|---|

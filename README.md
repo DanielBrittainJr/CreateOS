@@ -1,6 +1,6 @@
 <img src="docs/assets/createos-blackhole.webp" alt="" />
 
-*Rendered during boot in CreateOS v1.*
+<p align="center"><sub><em>Rendered during boot in CreateOS v1.</em></sub></p>
 
 <img src="docs/assets/createos-banner.png" alt="" />
 

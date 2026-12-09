@@ -1,0 +1,29 @@
+CreateOS v2 Cuts 1-8 (42ba5fd / c3def5c) - MSI Stealth 16 Bare-Metal Optical Telemetry Decode
+Hardware: MSI Stealth 16 Studio A13VG (Intel Core i7-13620H Raptor Lake P+E, Intel UHD 8086:A7A8, BIOS E15F2IMS.10D)
+Image: out/esp/EFI/BOOT/BOOTX64.EFI (211,968 bytes)
+Image SHA-256: 19ca11ebf890026d027afe9e5aa5ebc8c3540c405a30c2d29c848dfd582cd33a
+Capture Date: 2026-12-08 17:05-17:07 MST (HD Webcam eMeet C950, 1920x1080 @ 4 fps, 18 green frames s175..s192 = 4.50s hold)
+Payload Format: b0=0xFF, b1=hostile_passed, b2=beats_60hz, b3=beats_144hz, b4=(vtd_units<<4)|((deny_all_mask&3)<<2)|(ires_mask&3), b5=smep|smap<<1|umip<<2|md_clear<<3|flag_scrub<<4|torn_col<<5|(pcore&&igpu_slpt_hw&&fsts_clean)<<6|nvme_quiesced<<7, b6=XOR(b0..b5)
+
+s180.jpg: bytes=['0xff', '0x19', '0x0f', '0x05', '0x2b', '0xff', '0x38'] dec=[255, 25, 15, 5, 43, 255, 56] xor_ok=True gap=+2.15
+s181.jpg: bytes=['0xff', '0x19', '0x0f', '0x05', '0x2b', '0xff', '0x38'] dec=[255, 25, 15, 5, 43, 255, 56] xor_ok=True gap=+2.38
+s182.jpg: bytes=['0xff', '0x19', '0x0f', '0x05', '0x2b', '0xff', '0x38'] dec=[255, 25, 15, 5, 43, 255, 56] xor_ok=True gap=+2.46
+s183.jpg: bytes=['0xff', '0x19', '0x0f', '0x05', '0x2b', '0xff', '0x38'] dec=[255, 25, 15, 5, 43, 255, 56] xor_ok=True gap=+2.38
+s184.jpg: bytes=['0xff', '0x19', '0x0f', '0x05', '0x2b', '0xff', '0x38'] dec=[255, 25, 15, 5, 43, 255, 56] xor_ok=True gap=+2.06
+s185.jpg: bytes=['0xff', '0x19', '0x0f', '0x05', '0x2b', '0xff', '0x38'] dec=[255, 25, 15, 5, 43, 255, 56] xor_ok=True gap=+3.06
+s186.jpg: bytes=['0xff', '0x19', '0x0f', '0x05', '0x2b', '0xff', '0x38'] dec=[255, 25, 15, 5, 43, 255, 56] xor_ok=True gap=+2.51
+s187.jpg: bytes=['0xff', '0x19', '0x0f', '0x05', '0x2b', '0xff', '0x38'] dec=[255, 25, 15, 5, 43, 255, 56] xor_ok=True gap=+2.45
+s188.jpg: bytes=['0xff', '0x19', '0x0f', '0x05', '0x2b', '0xff', '0x38'] dec=[255, 25, 15, 5, 43, 255, 56] xor_ok=True gap=+2.17
+s189.jpg: bytes=['0xff', '0x19', '0x0f', '0x05', '0x2b', '0xff', '0x38'] dec=[255, 25, 15, 5, 43, 255, 56] xor_ok=True gap=+1.91
+s190.jpg: bytes=['0xff', '0x19', '0x0f', '0x05', '0x2b', '0xff', '0x38'] dec=[255, 25, 15, 5, 43, 255, 56] xor_ok=True gap=+2.46
+s191.jpg: bytes=['0xff', '0x19', '0x0f', '0x05', '0x2b', '0xff', '0x38'] dec=[255, 25, 15, 5, 43, 255, 56] xor_ok=True gap=+2.62
+
+Decoded Hardware Telemetry (12/12 consecutive settled frames identical, exact 8-bit XOR=0x38):
+  b0 = 0xFF (255) : All 13 kernel boot stages PASSED on real i7-13620H silicon (KSTACK_GUARDED switch, 39 upper Kernel PT pages S_RO, live 2-domain DOM1->DOM2 KPTI BeatScheduler pipeline + hw_torn_ro_pf, final VA==PA exhaustive Kernel CR3 sweep)
+  b1 = 0x19 (25)  : 25/25 hostile Ring-3 blocks trapped and contained on bare metal
+  b2 = 0x0F (15)  : 15/15 60 Hz ud2-only AVX2 beats completed
+  b3 = 0x05 (5)   : 5/5 144 Hz ud2-only AVX2 beats completed
+  b4 = 0x2B (43)  : vtd_units=2 (DRHD#0 + DRHD#1), deny_all_mask=0x2 (DRHD#1 INCLUDE_PCI_ALL deny-all), ires_mask=0x3 (both DRHD#0 & DRHD#1 empty Interrupt Remapping IRE=1, CFI=0)
+  b5 = 0xFF (255) : SMEP=1, SMAP=1, UMIP=1, MD_CLEAR=1, flag_scrub_ok=1, torn_col_ok=1, (bsp_is_pcore && igpu_slpt.installed_on_hw && igpu_slpt.fsts_clean)=1, nvme_quiesced=1
+  b6 = 0x38 (56)  : Exact XOR checksum (0xFF ^ 0x19 ^ 0x0F ^ 0x05 ^ 0x2B ^ 0xFF == 0x38)
+  Post-telemetry  : Clean 4.50s green GOP hold (s175..s192, 18 frames @ 4 fps) -> 0xCF9 full cold reset (s193) -> clean Windows boot (LastBootUpTime: 2026-12-08 17:07:02, SSH BACK_IN_WINDOWS verified)

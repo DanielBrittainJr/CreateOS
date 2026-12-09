@@ -597,7 +597,9 @@ fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), Strin
         )
         .map_err(|e| e.to_string())?;
 
+        let sysroot_str = lock.sysroot_dir.to_string_lossy().into_owned();
         let base_args: Vec<String> = [
+            "--sysroot", sysroot_str.as_str(),
             "--edition", "2021",
             "--target", "x86_64-pc-windows-msvc",
             "-C", "panic=abort",
@@ -694,6 +696,7 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
         }
         let e8_out = tdir.join("libe8_plant.rlib");
         let e8_args: Vec<String> = vec![
+            "--sysroot".into(), lock.sysroot_dir.to_string_lossy().into_owned(),
             "--edition".into(), "2021".into(),
             "--crate-type=rlib".into(),
             "-F".into(), "unsafe-code".into(),
@@ -960,12 +963,58 @@ fn main() {
     assert!(s2.step_domain_exec(1, 10, 0, sched::SlotExitKind::CleanUd2).is_ok());
     assert_eq!(s1.get_cell(1, 0), Some(43));
     assert_eq!(s2.get_cell(1, 0), Some(43));
+
+    // Daybreak #3 Finding #4 remediation test: checksum-valid MADTs of length 36..=43 MUST be rejected
+    for short_len in 36usize..=43usize {
+        assert!(!vtd::validate_madt_bounds(short_len), "MADT length {} must be rejected", short_len);
+    }
+    assert!(vtd::validate_madt_bounds(44));
+    assert!(vtd::validate_madt_bounds(128));
+    assert!(!vtd::validate_dmar_bounds(47));
+    assert!(vtd::validate_dmar_bounds(48));
+    assert!(!vtd::validate_mcfg_bounds(43));
+    assert!(!vtd::validate_mcfg_bounds(50));
+    assert!(vtd::validate_mcfg_bounds(60));
+
+    // Daybreak #3 Finding #1 remediation test: DMAR topology requester-coverage admission
+    let igpu = vtd::DmarDrhdDesc { reg_base: 0xfed9_0000, seg: 0, incl_all: false, igpu_only_scope: true, explicit_scope_covers_all_ecam: false };
+    let all0 = vtd::DmarDrhdDesc { reg_base: 0xfed9_1000, seg: 0, incl_all: true, igpu_only_scope: false, explicit_scope_covers_all_ecam: false };
+    let exp_ok = vtd::DmarDrhdDesc { reg_base: 0xfed9_0000, seg: 0, incl_all: false, igpu_only_scope: false, explicit_scope_covers_all_ecam: true };
+    let zero = vtd::DmarDrhdDesc { reg_base: 0, seg: 0, incl_all: false, igpu_only_scope: false, explicit_scope_covers_all_ecam: false };
+    let narrow_other = vtd::DmarDrhdDesc { reg_base: 0xfed9_2000, seg: 0, incl_all: false, igpu_only_scope: false, explicit_scope_covers_all_ecam: false };
+    let seg1_all = vtd::DmarDrhdDesc { reg_base: 0xfed9_1000, seg: 1, incl_all: true, igpu_only_scope: false, explicit_scope_covers_all_ecam: false };
+    // Valid bare-metal 2-unit topology (either order)
+    assert!(vtd::admit_dmar_topology(2, igpu, all0, 0, false));
+    assert!(vtd::admit_dmar_topology(2, all0, igpu, 0, false));
+    // Valid QEMU 1-unit INCLUDE_PCI_ALL or exhaustively ECAM-verified explicit-scope topology
+    assert!(vtd::admit_dmar_topology(1, all0, zero, 0, true));
+    assert!(vtd::admit_dmar_topology(1, exp_ok, zero, 0, true));
+    // Rejected: bare-metal 1-unit without iGPU DRHD or explicit-scope-only
+    assert!(!vtd::admit_dmar_topology(1, all0, zero, 0, false));
+    assert!(!vtd::admit_dmar_topology(1, exp_ok, zero, 0, false));
+    // Rejected: narrow non-iGPU DRHD without INCLUDE_PCI_ALL / full ECAM coverage
+    assert!(!vtd::admit_dmar_topology(1, narrow_other, zero, 0, true));
+    assert!(!vtd::admit_dmar_topology(2, igpu, narrow_other, 0, false));
+    // Bus-0 PCI Endpoint device-scope bitmap witness
+    assert!(vtd::dmar_bus0_scope_contains(1u64 | (1u64 << 8), 0, 0, 0, 0, 1, 0));
+    assert!(!vtd::dmar_bus0_scope_contains(1u64 | (1u64 << 8), 0, 0, 0, 0, 2, 0));
+    assert!(!vtd::dmar_bus0_scope_contains(!0u64, !0u64, !0u64, !0u64, 1, 0, 0));
+    // Rejected: non-zero DRHD segment or non-zero MCFG segment
+    assert!(!vtd::admit_dmar_topology(2, igpu, seg1_all, 0, false));
+    assert!(!vtd::admit_dmar_topology(2, igpu, all0, 1, false));
+    // Rejected: duplicate register bases
+    let all_dup = vtd::DmarDrhdDesc { reg_base: 0xfed9_0000, seg: 0, incl_all: true, igpu_only_scope: false, explicit_scope_covers_all_ecam: false };
+    assert!(!vtd::admit_dmar_topology(2, igpu, all_dup, 0, false));
 }
 "#;
         fs::write(&wit_rs, wit_src).map_err(|e| e.to_string())?;
         let wit_args: Vec<String> = vec![
+            "--sysroot".into(),
+            lock.sysroot_dir.to_string_lossy().into_owned(),
             "--edition".into(),
             "2021".into(),
+            "--extern".into(),
+            format!("vtd={}", os_out.join("libvtd.rlib").display()),
             "-C".into(),
             "panic=abort".into(),
             "--extern".into(),

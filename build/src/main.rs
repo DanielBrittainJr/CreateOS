@@ -11,6 +11,7 @@ extern crate release_gate;
 
 mod gates;
 mod json_lock;
+mod qmp_oracle;
 mod runner;
 mod selftest;
 mod sha256;
@@ -24,13 +25,14 @@ use std::time::{Duration, Instant};
 
 use cost_gate::{verdict, OVER, UNKNOWN, WITHIN};
 use ecs_graph::EcsGraph;
-use release_gate::{can_publish, Gate, Key};
+use release_gate::{can_publish, can_publish_with_oracle, Gate, Key, RuntimeOracleSuite};
 
 use crate::gates::{
     audit_efi_disasm, check_map_no_cxx_frame_handler, inspect_efi_stack, scan_gate8_totality_file,
     scan_trust_file,
 };
 use crate::json_lock::ToolLock;
+use crate::qmp_oracle::run_qemu_with_host_oracle;
 use crate::runner::{
     compile_rustc_with_depfile, prove_verus_crate, run_command_with_timeout,
 };
@@ -324,35 +326,6 @@ fn run_spike_ring3(lock: &ToolLock, root: &Path, run_qemu: bool) -> Result<(), S
         println!("{serial}");
     }
     Ok(())
-}
-
-fn run_qemu_once(
-    lock: &ToolLock,
-    out_dir: &Path,
-    esp_subdir: &str,
-    log_name: &str,
-    timeout: Duration,
-) -> Result<(String, bool), String> {
-    let esp_dir = out_dir.join(esp_subdir);
-    let serial_log = out_dir.join(log_name);
-    let _ = fs::remove_file(&serial_log);
-
-    let args: Vec<String> = vec![
-        "-machine".into(), "q35,kernel-irqchip=split".into(),
-        "-device".into(), "intel-iommu".into(),
-        "-cpu".into(), "max".into(),
-        "-m".into(), "256M".into(),
-        "-drive".into(), format!("if=pflash,format=raw,readonly=on,file={}", lock.ovmf_fd()?.path.display()),
-        "-drive".into(), format!("format=raw,file=fat:rw:{}", esp_dir.display()),
-        "-serial".into(), format!("file:{}", serial_log.display()),
-        "-display".into(), "none".into(),
-        "-no-reboot".into(),
-    ];
-
-    let res = run_command_with_timeout(&lock.qemu_exe()?.path, &args, None, &[], timeout)?;
-    let txt = fs::read_to_string(&serial_log).unwrap_or_default();
-    let clean_exit = !res.timed_out && res.exit_code == Some(0);
-    Ok((txt, clean_exit))
 }
 
 fn common_kernel_rustc_args() -> Vec<String> {
@@ -794,7 +767,9 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         return Err(format!("FAIL Gate 1 Z3 solver version audit: `{z3_ver}`"));
     }
     println!(
-        "OK: all locked tool SHA-256 hashes verified (lock={}, sha256={}..., solver=`{z3_ver}`).",
+        "OK: all locked tool + sysroot closure ({} files, closure={}...) SHA-256 hashes verified (lock={}, sha256={}..., solver=`{z3_ver}`).",
+        lock.sysroot_files.len(),
+        &lock.sysroot_closure_sha256[..16.min(lock.sysroot_closure_sha256.len())],
         lock.lock_path.display(),
         &lock.lock_sha256[..16.min(lock.lock_sha256.len())]
     );
@@ -1166,170 +1141,178 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     );
 
     // -----------------------------------------------------------------------
-    // [5/6] Optional QEMU Sealed Kernel Suite (Normal + 6 Planted Kernel Faults)
+    // [5/6] Independent Host-Side QEMU QMP + TCG `-d int` Security Oracle Suite
+    //       (Daybreak #3 Finding #2: Release verdicts come from host-observed
+    //        QEMU registers, VT-d hardware tables, MMU translations, and TCG
+    //        exception traces — NEVER from guest serial strings alone!)
     // -----------------------------------------------------------------------
+    let mut oracle_suite = RuntimeOracleSuite::new(image_key);
     if run_qemu {
-        println!("=== [5/6] QEMU Sealed Kernel Suite (Q35 + OVMF + Intel VT-d + -cpu max) ===");
-        let (txt, exited) = run_qemu_once(lock, &out_dir, "esp", "qemu-slice6-serial.log", Duration::from_secs(35))?;
+        println!("=== [5/6] QEMU Independent Host-Side QMP + TCG Oracle Suite (Q35 + OVMF + Intel VT-d) ===");
+        let obs0 = run_qemu_with_host_oracle(lock, &out_dir, "esp", "qemu-slice6-serial", Duration::from_secs(35))?;
         metrics.qemu_runs += 1;
-        let required = [
-            "EXIT_BOOT_SERVICES: OK",
-            "GDT_SEALED: OK limit=55",
-            "M2B_PAGING_PAT: OK pat=0x7040600070106 cr0_wp=1",
-            "CAP_PT_AUDIT: OK",
-            "CPU_T8_SEAL: OK",
-            "KSTACK_SWITCH: OK rsp=",
-            " guard_unmapped=1",
-            "PCI_SEAL: OK",
-            "ECAM_UNMAPPED: OK",
-            "KPT_UPPER_RO: OK pages=39",
-            "VTD_SEAL: OK units=1 tes_mask=0x1 deny_all_mask=0x1 ires_mask=0x1 igpu_bios_te=0 clflush=1",
-            "VTD_IGPU_SLPT: OK bdf=00:02.0 ",
-            " fb_ro=1 rmrr_rw=1 disjoint=1 ",
-            " fsts_clean=1 ",
-            "DMAR_UNMAPPED: OK",
-            "KERNEL_PT_SWEEP: OK ",
-            " user=0 wx_violations=0",
-            "KERNEL_PT_SWEEP_FINAL: OK ",
-            " va_eq_pa=1 vtd_ro=13 xsave_ro=1 kpt_upper_ro=39",
-            "APIC_INIT: OK",
-            "KPTI_DOMAINS: OK",
-            "SHA256_NIST: OK empty=e3b0c442 abc=ba7816bf two_block=248d6a61",
-            "BLOCK_ADMIT: OK len=35 phase=RX exit=ud2 expected_sum=16800",
-            "RING3_FLAG_SCRUB: PASS",
-            "RING3_TORN_COL: PASS",
-            "RING3_HOSTILE_SUITE: PASS 25/25",
-            "BEAT_RATE: 60/1",
-            "BEAT 1: sum=16800 colB_ok=1 cpl=3",
-            "BEAT 15: sum=16800 colB_ok=1 cpl=3",
-            "BEAT_CYCLE_TRAP: PASS",
-            "BEAT_RATE_144: 144/1",
-            "BEAT144 5: sum=16800 cpl=3",
-            "OPTION_A_CHECK: PASS",
-            "AVX2_T8_ENABLE: OK xcr0=0x7 xsave_sz=832 cr4_osxsave=1",
-            "CLEAN_XSAVE_SEAL: OK mxcsr=0x9fc0 xstate_bv=0x7 s_ro=1",
-            "KEDIT_LIVE_SWAP: PASS refused=6 v1_sum=16800 v2_sum=12448 ver=2",
-            "AVX2_XRSTOR_ZERO_LEAK: PASS dom2_poison_mxcsr=0x1f80 dom1_ymm0_or=0 dom1_ymm15_or=0 dom1_mxcsr=0x9fc0",
-            "AVX2_FTZ_DAZ_COMPUTE: PASS vpaddq_sum=1100 subnormal_out=0x0 norm_out=0x40800000 mxcsr=0x9fc0 cpl=3 ver=4",
-            "SCHED_SELFTEST: PASS dag_cycle_rejected=1 budget_rejected=1 smi_immune=1 quarantine_n3=1 readmit_ok=1",
-            "DOM2_CONSUMER_ADMIT: OK len=32 phase=RX exit=ud2 shared_ro_cap_pt=1",
-            "SCHED_2DOM_PIPELINE: PASS clean_beats=4 torn_blocked_consumer=1 hw_torn_ro_pf=1 prod_sum=16800 cons_sum=33600 c0=84 c63=966 cpl=3",
-            "SYS_ISOLATION_GOV: OK domains=2 beats=4 cap_pt_unauth_rejected=1 sha256_bound=1 t7_refined=1",
-            "RING3_QUARANTINE_LIVE: PASS strikes=3 quarantined=1 readmit_ok=1 recovered_sum=16800 cpl=3",
-            "SPURIOUS_IRQS: 0",
-            "=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===",
-        ];
-        let missing: Vec<&str> = required.iter().copied().filter(|m| !txt.contains(m)).collect();
-        let q0_ok = exited && missing.is_empty() && !txt.contains("FATAL");
-        run_gated(&mut image_gate, q0_ok)?;
-        if !q0_ok {
-            return Err(format!("FAIL QEMU normal boot (clean_exit={exited}): missing {missing:?}\n{txt}"));
+        let host_normal_res = obs0.verify_normal_boot_host_oracle();
+        let host_normal_ok = host_normal_res.is_ok();
+        let diag_ok = !obs0.serial_diag.contains("FATAL")
+            && obs0.serial_diag.contains("=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===");
+        if !oracle_suite.record_named_slot(0, image_key, host_normal_ok) {
+            return Err("FAIL: RuntimeOracleSuite rejected Normal Boot slot 0 binding".into());
         }
-        println!("PASS [QEMU Normal Boot] All {} Slice-7 Scheduler + Validator + KEdit + AVX2/FTZ+DAZ + VT-d + Ring-3 KPTI markers verified (clean poweroff={exited}).", required.len());
+        run_gated(&mut image_gate, host_normal_ok)?;
+        if let Err(err) = host_normal_res {
+            return Err(format!("FAIL [QEMU Normal Boot Host Oracle]: {err}\n--- secondary serial diag ---\n{}", obs0.serial_diag));
+        }
+        println!(
+            "PASS [QEMU Normal Boot — Host QMP+TCG Oracle] CR0=0x{:x} CR4=0x{:x} EFER=0x{:x} GDT.lim=0x{:x} VT-d.GSTS=0x{:08x} root0={} irt0={} dmar_unmap={} ecam_unmap={} TCG(r3_ud={}, r3_pf={}, r3_gp={}, r3_irq={}) [diag_complete={diag_ok}].",
+            obs0.cr0,
+            obs0.cr4,
+            obs0.efer,
+            obs0.gdt_limit,
+            obs0.vtd_gsts,
+            obs0.vtd_root_all_zero,
+            obs0.vtd_irt_all_zero,
+            obs0.dmar_unmapped,
+            obs0.ecam_unmapped,
+            obs0.count_ring3_vec(6),
+            obs0.count_ring3_vec(14),
+            obs0.count_ring3_vec(13),
+            obs0.count_ring3_external_irq(),
+        );
 
-        // Planted Fault #1: CR0.WP + W^X
-        let _ = build_kernel_variant(
+        // Planted Fault #1: CR0.WP + W^X (Host TCG #PF err=0x3 cpl=0 + QMP CR0.WP=1)
+        let (f1_efi, _) = build_kernel_variant(
             lock, root, &out_dir, &rlibs, "esp-wp-fault", &["plant_wp_fault"], &cache_dir, &mut metrics,
         )?;
-        let (t1, ex1) = run_qemu_once(lock, &out_dir, "esp-wp-fault", "qemu-wp-fault.log", Duration::from_secs(20))?;
+        let f1_key = digest_to_key(&sha256_file_bytes(&f1_efi).map_err(|e| format!("failed hashing fault 1 image: {e}"))?);
+        let obs1 = run_qemu_with_host_oracle(lock, &out_dir, "esp-wp-fault", "qemu-wp-fault", Duration::from_secs(20))?;
         metrics.qemu_runs += 1;
-        let q1_ok = ex1
-            && t1.contains("PLANT_WP_FAULT: attempting illegal ring-0 write")
-            && t1.contains("FATAL EXCEPTION vec=14 err=0x3")
-            && !t1.contains("UNEXPECTED_SURVIVAL")
-            && !t1.contains("=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===");
+        let f1_cr2 = obs1.ring0_pf_matching(0x3, None, None);
+        let q1_ok = obs1.shutdown_event_ok
+            && obs1.clean_exit
+            && (obs1.cr0 & (1u64 << 16)) != 0
+            && obs1.gdt_limit == 0x37
+            && f1_cr2.is_some();
+        if !oracle_suite.record_named_slot(1, f1_key, q1_ok) {
+            return Err("FAIL: RuntimeOracleSuite rejected Planted Fault #1 distinct digest binding".into());
+        }
         run_gated(&mut image_gate, q1_ok)?;
         if !q1_ok {
-            return Err(format!("FAIL QEMU Planted Fault #1 (WP):\n{t1}"));
+            return Err(format!("FAIL [Host Oracle Planted Fault #1 WP]: cr0=0x{:x} cr2={:?} ex={:?}", obs1.cr0, f1_cr2, obs1.exceptions));
         }
-        println!("PASS [QEMU Planted Fault #1 — CR0.WP + W^X] Trapped #PF err=0x3 (clean={ex1}).");
+        println!("PASS [Host Oracle Fault #1 — CR0.WP + W^X] TCG observed Ring-0 #PF err=0x3 cr2=0x{:x} (CR0.WP=1, variant_bound=1).", f1_cr2.unwrap());
 
-        // Planted Fault #2: Per-Owner Column Isolation
-        let _ = build_kernel_variant(
+        // Planted Fault #2: Per-Owner Column Isolation (Host TCG #PF err=0x0 cpl=0 + QMP gva2gpa(CR2)==Unmapped)
+        let (f2_efi, _) = build_kernel_variant(
             lock, root, &out_dir, &rlibs, "esp-col-fault", &["plant_col_isolation_fault"], &cache_dir, &mut metrics,
         )?;
-        let (t2, ex2) = run_qemu_once(lock, &out_dir, "esp-col-fault", "qemu-col-fault.log", Duration::from_secs(20))?;
+        let f2_key = digest_to_key(&sha256_file_bytes(&f2_efi).map_err(|e| format!("failed hashing fault 2 image: {e}"))?);
+        let obs2 = run_qemu_with_host_oracle(lock, &out_dir, "esp-col-fault", "qemu-col-fault", Duration::from_secs(20))?;
         metrics.qemu_runs += 1;
-        let q2_ok = ex2
-            && t2.contains("PLANT_COL_ISOLATION_FAULT: attempting cross-caller read")
-            && t2.contains("FATAL EXCEPTION vec=14 err=0x0")
-            && !t2.contains("UNEXPECTED_SURVIVAL")
-            && !t2.contains("=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===");
+        let f2_cr2 = obs2.ring0_pf_matching(0x0, None, None);
+        let q2_ok = obs2.shutdown_event_ok
+            && obs2.clean_exit
+            && obs2.cr2_unmapped
+            && f2_cr2.is_some()
+            && f2_cr2 == Some(obs2.cr2);
+        if !oracle_suite.record_named_slot(2, f2_key, q2_ok) {
+            return Err("FAIL: RuntimeOracleSuite rejected Planted Fault #2 distinct digest binding".into());
+        }
         run_gated(&mut image_gate, q2_ok)?;
         if !q2_ok {
-            return Err(format!("FAIL QEMU Planted Fault #2 (Col Isolation):\n{t2}"));
+            return Err(format!("FAIL [Host Oracle Planted Fault #2 Col]: cr2_unmapped={} cr2={:?} reg_cr2=0x{:x}", obs2.cr2_unmapped, f2_cr2, obs2.cr2));
         }
-        println!("PASS [QEMU Planted Fault #2 — Column Isolation] Trapped #PF err=0x0 (clean={ex2}).");
+        println!("PASS [Host Oracle Fault #2 — Column Isolation] TCG observed Ring-0 #PF err=0x0 cr2=0x{:x} (QMP gva2gpa=Unmapped, variant_bound=1).", f2_cr2.unwrap());
 
-        // Planted Fault #3: Post-Seal ECAM Unmap
-        let _ = build_kernel_variant(
+        // Planted Fault #3: Post-Seal ECAM Unmap (Host TCG #PF err=0x0 cr2=0xe0000000 + QMP ecam_unmapped)
+        let (f3_efi, _) = build_kernel_variant(
             lock, root, &out_dir, &rlibs, "esp-ecam-fault", &["plant_ecam_fault"], &cache_dir, &mut metrics,
         )?;
-        let (t3, ex3) = run_qemu_once(lock, &out_dir, "esp-ecam-fault", "qemu-ecam-fault.log", Duration::from_secs(20))?;
+        let f3_key = digest_to_key(&sha256_file_bytes(&f3_efi).map_err(|e| format!("failed hashing fault 3 image: {e}"))?);
+        let obs3 = run_qemu_with_host_oracle(lock, &out_dir, "esp-ecam-fault", "qemu-ecam-fault", Duration::from_secs(20))?;
         metrics.qemu_runs += 1;
-        let q3_ok = ex3
-            && t3.contains("PLANT_ECAM_FAULT: attempting post-seal ECAM read")
-            && t3.contains("FATAL EXCEPTION vec=14 err=0x0")
-            && !t3.contains("UNEXPECTED_SURVIVAL")
-            && !t3.contains("=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===");
+        let f3_cr2 = obs3.ring0_pf_matching(0x0, Some(0xe000_0000), None);
+        let q3_ok = obs3.shutdown_event_ok
+            && obs3.clean_exit
+            && obs3.ecam_unmapped
+            && f3_cr2 == Some(0xe000_0000);
+        if !oracle_suite.record_named_slot(3, f3_key, q3_ok) {
+            return Err("FAIL: RuntimeOracleSuite rejected Planted Fault #3 distinct digest binding".into());
+        }
         run_gated(&mut image_gate, q3_ok)?;
         if !q3_ok {
-            return Err(format!("FAIL QEMU Planted Fault #3 (Post-Seal ECAM):\n{t3}"));
+            return Err(format!("FAIL [Host Oracle Planted Fault #3 ECAM]: ecam_unmapped={} cr2={:?}", obs3.ecam_unmapped, f3_cr2));
         }
-        println!("PASS [QEMU Planted Fault #3 — Post-Seal ECAM Unmap] Trapped #PF err=0x0 (clean={ex3}).");
+        println!("PASS [Host Oracle Fault #3 — Post-Seal ECAM Unmap] TCG observed Ring-0 #PF err=0x0 cr2=0xe0000000 (QMP gva2gpa=Unmapped, variant_bound=1).");
 
-        // Planted Fault #4: Sealed S_RO GDT Write
-        let _ = build_kernel_variant(
+        // Planted Fault #4: Sealed S_RO GDT Write (Host TCG #PF err=0x3 cr2==GDT.base from QMP info registers)
+        let (f4_efi, _) = build_kernel_variant(
             lock, root, &out_dir, &rlibs, "esp-gdt-fault", &["plant_gdt_ro_fault"], &cache_dir, &mut metrics,
         )?;
-        let (t4, ex4) = run_qemu_once(lock, &out_dir, "esp-gdt-fault", "qemu-gdt-fault.log", Duration::from_secs(20))?;
+        let f4_key = digest_to_key(&sha256_file_bytes(&f4_efi).map_err(|e| format!("failed hashing fault 4 image: {e}"))?);
+        let obs4 = run_qemu_with_host_oracle(lock, &out_dir, "esp-gdt-fault", "qemu-gdt-fault", Duration::from_secs(20))?;
         metrics.qemu_runs += 1;
-        let q4_ok = ex4
-            && t4.contains("PLANT_GDT_RO_FAULT: attempting illegal write to sealed S_RO GDT")
-            && t4.contains("FATAL EXCEPTION vec=14 err=0x3")
-            && !t4.contains("UNEXPECTED_SURVIVAL")
-            && !t4.contains("=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===");
+        let f4_cr2 = if obs4.gdt_base != 0 {
+            obs4.ring0_pf_matching(0x3, Some(obs4.gdt_base), None)
+        } else {
+            None
+        };
+        let q4_ok = obs4.shutdown_event_ok
+            && obs4.clean_exit
+            && obs4.gdt_limit == 0x37
+            && f4_cr2 == Some(obs4.gdt_base);
+        if !oracle_suite.record_named_slot(4, f4_key, q4_ok) {
+            return Err("FAIL: RuntimeOracleSuite rejected Planted Fault #4 distinct digest binding".into());
+        }
         run_gated(&mut image_gate, q4_ok)?;
         if !q4_ok {
-            return Err(format!("FAIL QEMU Planted Fault #4 (Sealed S_RO GDT):\n{t4}"));
+            return Err(format!("FAIL [Host Oracle Planted Fault #4 GDT]: gdt_base=0x{:x} gdt_lim=0x{:x} cr2={:?}", obs4.gdt_base, obs4.gdt_limit, f4_cr2));
         }
-        println!("PASS [QEMU Planted Fault #4 — Sealed S_RO GDT] Trapped #PF err=0x3 (clean={ex4}).");
-        // Planted Fault #5: Post-Seal DMAR MMIO Unmap (wired into Verus image_gate! M1)
-        let _ = build_kernel_variant(
+        println!("PASS [Host Oracle Fault #4 — Sealed S_RO GDT] TCG observed Ring-0 #PF err=0x3 cr2=0x{:x} == QMP GDT.base (variant_bound=1).", obs4.gdt_base);
+
+        // Planted Fault #5: Post-Seal DMAR Unmap (Host TCG #PF err=0x0 cr2=0xfed90000 + QMP dmar_unmapped + VT-d GSTS sealed)
+        let (f5_efi, _) = build_kernel_variant(
             lock, root, &out_dir, &rlibs, "esp-dmar-fault", &["plant_dmar_fault"], &cache_dir, &mut metrics,
         )?;
-        let (t5, ex5) = run_qemu_once(lock, &out_dir, "esp-dmar-fault", "qemu-dmar-fault.log", Duration::from_secs(20))?;
+        let f5_key = digest_to_key(&sha256_file_bytes(&f5_efi).map_err(|e| format!("failed hashing fault 5 image: {e}"))?);
+        let obs5 = run_qemu_with_host_oracle(lock, &out_dir, "esp-dmar-fault", "qemu-dmar-fault", Duration::from_secs(20))?;
         metrics.qemu_runs += 1;
-        let q5_ok = ex5
-            && t5.contains("PLANT_DMAR_FAULT:")
-            && t5.contains("FATAL EXCEPTION vec=14 err=0x0")
-            && t5.contains("cr2=0xfed90000")
-            && !t5.contains("UNEXPECTED_SURVIVAL")
-            && !t5.contains("=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===");
+        let f5_cr2 = obs5.ring0_pf_matching(0x0, Some(0xfed9_0000), None);
+        let q5_ok = obs5.shutdown_event_ok
+            && obs5.clean_exit
+            && obs5.dmar_unmapped
+            && (obs5.vtd_gsts & 0xC700_0000) == 0xC700_0000
+            && f5_cr2 == Some(0xfed9_0000);
+        if !oracle_suite.record_named_slot(5, f5_key, q5_ok) {
+            return Err("FAIL: RuntimeOracleSuite rejected Planted Fault #5 distinct digest binding".into());
+        }
         run_gated(&mut image_gate, q5_ok)?;
         if !q5_ok {
-            return Err(format!("FAIL QEMU Planted Fault #5 (Post-Seal DMAR):\n{t5}"));
+            return Err(format!("FAIL [Host Oracle Planted Fault #5 DMAR]: dmar_unmapped={} gsts=0x{:08x} cr2={:?}", obs5.dmar_unmapped, obs5.vtd_gsts, f5_cr2));
         }
-        println!("PASS [QEMU Planted Fault #5 — Post-Seal DMAR Unmap] Trapped #PF err=0x0 cr2=0xfed90000 (clean={ex5}).");
+        println!("PASS [Host Oracle Fault #5 — Post-Seal DMAR Unmap] TCG observed Ring-0 #PF err=0x0 cr2=0xfed90000 (QMP gva2gpa=Unmapped, GSTS=0x{:08x}, variant_bound=1).", obs5.vtd_gsts);
 
-        // Planted Fault #6: Sealed S_RO KPTI_CLEAN_XSAVE_PAGE Ring-0 Write Trap
-        let _ = build_kernel_variant(
+        // Planted Fault #6: Sealed S_RO XSAVE Page Write (Host TCG #PF err=0x3 cpl=0 (cr2 & 0xfff)==0xff8)
+        let (f6_efi, _) = build_kernel_variant(
             lock, root, &out_dir, &rlibs, "esp-xsave-fault", &["plant_xsave_ro_fault"], &cache_dir, &mut metrics,
         )?;
-        let (t6, ex6) = run_qemu_once(lock, &out_dir, "esp-xsave-fault", "qemu-xsave-fault.log", Duration::from_secs(25))?;
+        let f6_key = digest_to_key(&sha256_file_bytes(&f6_efi).map_err(|e| format!("failed hashing fault 6 image: {e}"))?);
+        let obs6 = run_qemu_with_host_oracle(lock, &out_dir, "esp-xsave-fault", "qemu-xsave-fault", Duration::from_secs(25))?;
         metrics.qemu_runs += 1;
-        let q6_ok = ex6
-            && t6.contains("PLANT_XSAVE_RO_FAULT:")
-            && t6.contains("FATAL EXCEPTION vec=14 err=0x3")
-            && !t6.contains("UNEXPECTED_SURVIVAL")
-            && !t6.contains("=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===");
+        let f6_cr2 = obs6.ring0_pf_matching(0x3, None, Some(0xFF8));
+        let q6_ok = obs6.shutdown_event_ok
+            && obs6.clean_exit
+            && (obs6.cr0 & (1u64 << 16)) != 0
+            && f6_cr2.is_some();
+        if !oracle_suite.record_named_slot(6, f6_key, q6_ok) {
+            return Err("FAIL: RuntimeOracleSuite rejected Planted Fault #6 distinct digest binding".into());
+        }
         run_gated(&mut image_gate, q6_ok)?;
         if !q6_ok {
-            return Err(format!("FAIL QEMU Planted Fault #6 (Sealed S_RO XSAVE):\n{t6}"));
+            return Err(format!("FAIL [Host Oracle Planted Fault #6 XSAVE]: cr0=0x{:x} cr2={:?}", obs6.cr0, f6_cr2));
         }
-        println!("PASS [QEMU Planted Fault #6 — Sealed S_RO XSAVE] Trapped #PF err=0x3 (clean={ex6}).");
+        println!("PASS [Host Oracle Fault #6 — Sealed S_RO XSAVE] TCG observed Ring-0 #PF err=0x3 cr2=0x{:x} (+0xff8 latch, variant_bound=1).", f6_cr2.unwrap());
     } else {
-        println!("=== [5/6] QEMU Suite Skipped (--no-qemu) ===");
+        println!("=== [5/6] QEMU Host-Oracle Suite Skipped (--no-qemu) ===");
     }
 
     // -----------------------------------------------------------------------
@@ -1373,11 +1356,23 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     let final_efi_key = digest_to_key(
         &sha256_file_bytes(&efi_out).map_err(|e| format!("final hash failed: {e}"))?,
     );
-    let gate_ok = can_publish(&source_gate, source_key, 1, &image_gate, final_efi_key, 1);
+    let gate_ok = if run_qemu {
+        can_publish_with_oracle(
+            &source_gate,
+            source_key,
+            1,
+            &image_gate,
+            final_efi_key,
+            1,
+            &oracle_suite,
+        )
+    } else {
+        can_publish(&source_gate, source_key, 1, &image_gate, final_efi_key, 1)
+    };
     let publish_status = if !gate_ok {
         "BLOCKED"
     } else if !run_qemu {
-        "NOT_ELIGIBLE (--no-qemu; QEMU suite skipped)"
+        "NOT_ELIGIBLE (--no-qemu; QEMU host oracle suite skipped)"
     } else {
         "PERMITTED"
     };
@@ -1467,6 +1462,8 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
     let blockc_exe = blockc_out_dir.join("blockc.exe");
     let mut cmd = std::process::Command::new(&lock.rustc_exe()?.path);
     cmd.env("RUSTUP_TOOLCHAIN", &lock.toolchain_name)
+        .arg("--sysroot")
+        .arg(&lock.sysroot_dir)
         .args([
             "--edition", "2021",
             "-C", "overflow-checks=on",

@@ -227,6 +227,12 @@ pub struct ToolLock {
     pub lock_path: PathBuf,
     pub lock_sha256: String,
     pub toolchain_name: String,
+    /// Canonicalized Rust sysroot directory (Daybreak #3 Finding #3), passed explicitly via `--sysroot`.
+    pub sysroot_dir: PathBuf,
+    /// Canonical SHA-256 digest over the complete locked Rust sysroot library closure (`tools/sysroot.lock.json`).
+    pub sysroot_closure_sha256: String,
+    /// Complete host/target sysroot library closure (`lib/rustlib/x86_64-pc-windows-msvc/lib/*` + `bin/*.dll`).
+    pub sysroot_files: BTreeMap<String, LockedFile>,
     pub toolchain_binaries: BTreeMap<String, LockedFile>,
     pub verus_core_dir: PathBuf,
     pub verus_core_files: BTreeMap<String, LockedFile>,
@@ -234,8 +240,17 @@ pub struct ToolLock {
     pub verus_host_files: BTreeMap<String, LockedFile>,
     pub qemu_files: BTreeMap<String, LockedFile>,
     /// Open read-only `FILE_SHARE_READ` handles retained across the build run to eliminate
-    /// check-then-exec TOCTOU replacement of toolchain, Verus, QEMU, and OVMF artifacts (NEON-1).
+    /// check-then-exec TOCTOU replacement of toolchain, sysroot libraries, Verus, QEMU, and OVMF (NEON-1 / DB3-3).
     pinned_handles: std::cell::RefCell<Vec<File>>,
+}
+
+fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
 }
 
 fn expand_env_vars(raw: &str) -> Result<String, String> {
@@ -412,24 +427,47 @@ impl ToolLock {
         check_dir_affinity("verus_core", &verus_core_dir, &verus_core_files)?;
         check_dir_affinity("verus_host", &verus_host_dir, &verus_host_files)?;
 
+        // Daybreak #3 Finding #3: Bind and canonicalize the selected Rust sysroot, verify
+        // every toolchain binary lives at its exact canonical path under `sysroot_dir`, and
+        // load + cross-check the complete canonical `tools/sysroot.lock.json` library closure.
+        let raw_sysroot = PathBuf::from(expand_env_vars(tc.get("sysroot")?.as_str()?)?);
+        let canon_sysroot = canon_dir(&raw_sysroot, "toolchain.sysroot")?;
+        let expected_bin_dir = canon_sysroot.join("bin");
+        let expected_tbin_dir = canon_sysroot
+            .join("lib")
+            .join("rustlib")
+            .join("x86_64-pc-windows-msvc")
+            .join("bin");
+
         let rustc_lf = toolchain_binaries
             .get("rustc.exe")
             .ok_or_else(|| "tools.lock.json missing toolchain/rustc.exe".to_string())?;
         let rustc_canon = canon_dir(&rustc_lf.path, "toolchain/rustc.exe")?;
-        let rustc_parent = rustc_canon
-            .parent()
-            .ok_or_else(|| "LOCK AFFINITY: rustc.exe has no parent dir".to_string())?;
+        if rustc_canon != expected_bin_dir.join("rustc.exe") {
+            return Err(format!(
+                "LOCK AFFINITY VIOLATION: rustc.exe `{}` != expected `{}`",
+                rustc_canon.display(),
+                expected_bin_dir.join("rustc.exe").display()
+            ));
+        }
         let mut saw_driver = false;
         for (name, lf) in &toolchain_binaries {
+            let fp = canon_dir(&lf.path, &format!("toolchain/{name}"))?;
             if name.starts_with("rustc_driver-") && name.ends_with(".dll") {
                 saw_driver = true;
-                let dp = canon_dir(&lf.path, &format!("toolchain/{name}"))?;
-                let dparent = dp.parent().ok_or_else(|| format!("LOCK AFFINITY: {name} has no parent dir"))?;
-                if dparent != rustc_parent {
+                if fp != expected_bin_dir.join(name) {
                     return Err(format!(
-                        "LOCK AFFINITY VIOLATION in `toolchain/{name}`: parent `{}` != rustc.exe dir `{}`",
-                        dparent.display(),
-                        rustc_parent.display()
+                        "LOCK AFFINITY VIOLATION in `toolchain/{name}`: `{}` != `{}`",
+                        fp.display(),
+                        expected_bin_dir.join(name).display()
+                    ));
+                }
+            } else if name == "rust-lld.exe" || name == "llvm-objdump.exe" {
+                if fp != expected_tbin_dir.join(name) {
+                    return Err(format!(
+                        "LOCK AFFINITY VIOLATION in `toolchain/{name}`: `{}` != `{}`",
+                        fp.display(),
+                        expected_tbin_dir.join(name).display()
                     ));
                 }
             }
@@ -438,10 +476,76 @@ impl ToolLock {
             return Err("LOCK AFFINITY: tools.lock.json missing pinned rustc_driver-*.dll".into());
         }
 
+        // Cross-check canonical `toolchain.sysroot_manifest` entry against `tools/sysroot.lock.json`
+        let canon_sm = canon_tc.get("sysroot_manifest")?;
+        let canon_sm_size = canon_sm.get("size")?.as_u64()?;
+        let canon_sm_sha = canon_sm.get("sha256")?.as_str()?.to_ascii_lowercase();
+        let canon_sm_closure = canon_sm.get("closure_sha256")?.as_str()?.to_ascii_lowercase();
+        let canon_sm_count = canon_sm.get("file_count")?.as_u64()? as usize;
+        let active_sm = tc.get("sysroot_manifest")?;
+        if active_sm.get("size")?.as_u64()? != canon_sm_size
+            || active_sm.get("sha256")?.as_str()?.to_ascii_lowercase() != canon_sm_sha
+            || active_sm.get("closure_sha256")?.as_str()?.to_ascii_lowercase() != canon_sm_closure
+        {
+            return Err("LOCK TAMPER: active toolchain.sysroot_manifest disagrees with canonical tools/tools.lock.json".into());
+        }
+        let sysroot_manifest_path = canonical_lock_path
+            .parent()
+            .ok_or_else(|| "canonical lock has no parent dir".to_string())?
+            .join("sysroot.lock.json");
+        let mut sm_file = open_read_pinned(&sysroot_manifest_path)?;
+        let (sm_actual_size, sm_actual_sha) = hash_open_file_hex(&mut sm_file)?;
+        if sm_actual_size != canon_sm_size || sm_actual_sha != canon_sm_sha {
+            return Err(format!(
+                "SYSROOT MANIFEST TAMPER ({}): expected size={canon_sm_size} sha256={canon_sm_sha}, got size={sm_actual_size} sha256={sm_actual_sha}",
+                sysroot_manifest_path.display()
+            ));
+        }
+        let sm_text = fs::read_to_string(&sysroot_manifest_path)
+            .map_err(|e| format!("failed to read {}: {e}", sysroot_manifest_path.display()))?;
+        let sm_root = parse_json(&sm_text)?;
+        if sm_root.get("toolchain")?.as_str()? != canon_tc_name {
+            return Err("SYSROOT MANIFEST toolchain mismatch".into());
+        }
+        let sm_files_obj = sm_root.get("files")?.as_obj()?;
+        if sm_files_obj.len() != canon_sm_count || sm_files_obj.is_empty() {
+            return Err(format!(
+                "SYSROOT MANIFEST count mismatch: expected {canon_sm_count}, got {}",
+                sm_files_obj.len()
+            ));
+        }
+        let mut sysroot_files = BTreeMap::new();
+        let mut closure_hasher = crate::sha256::Sha256::new();
+        for (rel, val) in sm_files_obj {
+            if rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') {
+                return Err(format!("SYSROOT MANIFEST invalid relative path: `{rel}`"));
+            }
+            let sz = val.get("size")?.as_u64()?;
+            let sh = val.get("sha256")?.as_str()?.to_ascii_lowercase();
+            closure_hasher.update(format!("{rel} {sz} {sh}
+").as_bytes());
+            let mut full = canon_sysroot.clone();
+            for part in rel.split('/') {
+                full.push(part);
+            }
+            sysroot_files.insert(rel.clone(), LockedFile { path: full, size: sz, sha256: sh });
+        }
+        let computed_closure = crate::sha256::to_hex(&closure_hasher.finalize());
+        if computed_closure != canon_sm_closure {
+            return Err(format!(
+                "SYSROOT MANIFEST closure_sha256 mismatch: expected {canon_sm_closure}, computed {computed_closure}"
+            ));
+        }
+
+        let sysroot_dir = strip_verbatim_prefix(&canon_sysroot);
+
         Ok(Self {
             lock_path: lock_path.to_path_buf(),
             lock_sha256,
             toolchain_name,
+            sysroot_dir,
+            sysroot_closure_sha256: computed_closure,
+            sysroot_files,
             toolchain_binaries,
             verus_core_dir,
             verus_core_files,
@@ -494,8 +598,9 @@ impl ToolLock {
     pub fn check_all(&self) -> Vec<String> {
         let mut errors = Vec::new();
         let mut handles = Vec::new();
-        let groups: [(&str, &BTreeMap<String, LockedFile>); 4] = [
+        let groups: [(&str, &BTreeMap<String, LockedFile>); 5] = [
             ("toolchain", &self.toolchain_binaries),
+            ("sysroot", &self.sysroot_files),
             ("verus_core", &self.verus_core_files),
             ("verus_host", &self.verus_host_files),
             ("qemu", &self.qemu_files),
@@ -533,6 +638,59 @@ impl ToolLock {
                 }
             }
         }
+        // Daybreak #3 Finding #3: Reject ANY unlisted library/DLL in sysroot target lib/ or bin/!
+        let tlib_dir = self
+            .sysroot_dir
+            .join("lib")
+            .join("rustlib")
+            .join("x86_64-pc-windows-msvc")
+            .join("lib");
+        match fs::read_dir(&tlib_dir) {
+            Ok(rd) => {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_file() {
+                        let is_pdb = p
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("pdb"))
+                            .unwrap_or(false);
+                        if !is_pdb {
+                            let fname = ent.file_name().to_string_lossy().into_owned();
+                            let rel = format!("lib/rustlib/x86_64-pc-windows-msvc/lib/{fname}");
+                            if !self.sysroot_files.contains_key(&rel) {
+                                errors.push(format!("UNLISTED SYSROOT LIBRARY: {rel}"));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("FAILED reading sysroot target lib dir {}: {e}", tlib_dir.display())),
+        }
+        let bin_dir = self.sysroot_dir.join("bin");
+        match fs::read_dir(&bin_dir) {
+            Ok(rd) => {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_file() {
+                        let is_dll = p
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("dll"))
+                            .unwrap_or(false);
+                        if is_dll {
+                            let fname = ent.file_name().to_string_lossy().into_owned();
+                            let rel = format!("bin/{fname}");
+                            if !self.sysroot_files.contains_key(&rel) {
+                                errors.push(format!("UNLISTED SYSROOT BIN DLL: {rel}"));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("FAILED reading sysroot bin dir {}: {e}", bin_dir.display())),
+        }
+
         *self.pinned_handles.borrow_mut() = handles;
         errors
     }

@@ -3,6 +3,7 @@
 use core::ptr;
 
 use vtd::{
+    admit_dmar_topology, DmarDrhdDesc,
     audit_igpu_context_entry, audit_root_entry_present, audit_slpt_leaf_2m_ro,
     audit_slpt_leaf_2m_rw, encode_igpu_context_entry, encode_root_entry_present,
     encode_slpt_leaf_2m_ro, encode_slpt_leaf_2m_rw, encode_slpt_link_ro, encode_slpt_link_rw,
@@ -23,6 +24,7 @@ use crate::cpu::{clflush_line, clflush_range, cpu_pause, fatal_halt, mfence, rdt
 use crate::kpti::Page4K;
 use crate::memset;
 use crate::paging::set_4k_pte_and_invlpg;
+use crate::pci::early_clear_pci_bme_with_readback;
 use crate::uefi::{AcpiInfo, PeLayout};
 
 pub(crate) static mut VTD_ROOT_TABLE: Page4K = Page4K([0; 4096]);
@@ -683,6 +685,54 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
     apic_phys_base: u64,
     is_hypervisor: bool,
 ) -> (u32, u32, u32, u32, u32, bool, IgpuSlptReport) {
+    // Daybreak #3 Finding #1 (1/2): Early pre-VT-d BME-clear + posted-write readback fence
+    // + exhaustive ECAM requester-vs-DMAR-device-scope audit BEFORE reprogramming VT-d!
+    let (_early_bme_cleared, dmar0_explicit_all_ecam) = early_clear_pci_bme_with_readback(
+        acpi.ecam_base,
+        acpi.ecam_end_bus,
+        is_hypervisor,
+        acpi.dmar0_bus0_scope_mask,
+    );
+
+    // Daybreak #3 Finding #1 (2/2): Fail-closed Verus-proved DMAR requester-coverage admission!
+    // Proves EVERY segment-0 DMA requester is strictly covered before programming VT-d.
+    let d0_desc = DmarDrhdDesc {
+        reg_base: acpi.dmar0_base,
+        seg: acpi.dmar0_seg,
+        incl_all: acpi.dmar0_incl_all,
+        igpu_only_scope: acpi.dmar0_igpu_only_scope,
+        explicit_scope_covers_all_ecam: dmar0_explicit_all_ecam,
+    };
+    let d1_desc = DmarDrhdDesc {
+        reg_base: acpi.dmar1_base,
+        seg: acpi.dmar1_seg,
+        incl_all: acpi.dmar1_incl_all,
+        igpu_only_scope: acpi.dmar1_igpu_only_scope,
+        explicit_scope_covers_all_ecam: false,
+    };
+    if !acpi.has_dmar
+        || !admit_dmar_topology(
+            acpi.dmar_total_drhds,
+            d0_desc,
+            d1_desc,
+            acpi.ecam_seg,
+            is_hypervisor,
+        )
+    {
+        crate::cpu::log_str("DMAR_REJECT: has="); crate::cpu::log_dec(acpi.has_dmar as u64);
+        crate::cpu::log_str(" n="); crate::cpu::log_dec(acpi.dmar_total_drhds as u64);
+        crate::cpu::log_str(" d0="); crate::cpu::log_hex(acpi.dmar0_base);
+        crate::cpu::log_str(" s0="); crate::cpu::log_dec(acpi.dmar0_seg as u64);
+        crate::cpu::log_str(" all0="); crate::cpu::log_dec(acpi.dmar0_incl_all as u64);
+        crate::cpu::log_str(" exp0="); crate::cpu::log_dec(dmar0_explicit_all_ecam as u64);
+        crate::cpu::log_str(" igpu0="); crate::cpu::log_dec(acpi.dmar0_igpu_only_scope as u64);
+        crate::cpu::log_str(" d1="); crate::cpu::log_hex(acpi.dmar1_base);
+        crate::cpu::log_str(" eseg="); crate::cpu::log_dec(acpi.ecam_seg as u64);
+        crate::cpu::log_str(" hv="); crate::cpu::log_dec(is_hypervisor as u64);
+        crate::cpu::log_str("\n");
+        fatal_halt("FATAL: Verus vtd::admit_dmar_topology rejected incomplete/uncovered DMAR topology\n");
+    }
+
     let root_pa = ptr::addr_of_mut!(VTD_ROOT_TABLE) as u64;
     let irt_pa = ptr::addr_of_mut!(VTD_IRT_TABLE) as u64;
     let status_pa = ptr::addr_of_mut!(VTD_QI_STATUS) as u64;
@@ -784,10 +834,18 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
         }
         if clf { used_clflush = true; }
     }
+    let expected_deny_mask: u32 = if is_hypervisor {
+        (if acpi.dmar0_base != 0 { 1 } else { 0 }) | (if acpi.dmar1_base != 0 { 2 } else { 0 })
+    } else {
+        (if acpi.dmar0_base != 0 && acpi.dmar0_incl_all { 1 } else { 0 })
+            | (if acpi.dmar1_base != 0 && acpi.dmar1_incl_all { 2 } else { 0 })
+    };
     if units == 0
         || acpi.dmar_total_drhds != units
         || igpu_kernel_slpt_units > 1
         || deny_all_mask == 0
+        || deny_all_mask != expected_deny_mask
+        || (!is_hypervisor && igpu_kernel_slpt_units != 1)
         || deny_all_mask.count_ones().wrapping_add(igpu_kernel_slpt_units) != units
     {
         fatal_halt("FATAL: unsealed, missing, or non-kernel-owned ACPI DMAR DRHD units\n");

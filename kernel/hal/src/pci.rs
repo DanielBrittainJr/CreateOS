@@ -4,6 +4,7 @@ use core::ptr;
 
 use cap_pt::PtPool;
 use ptable::{encode_leaf_4k, pd_index, pdpt_index, MemType, PageRights, ECAM_SIZE_256M, PAGE_SIZE_2M, PAGE_SIZE_4K};
+use vtd::dmar_bus0_scope_contains;
 
 use crate::cpu::{cpu_pause, fatal_halt, rdtsc, read_cr3, write_cr3, IS_HYPERVISOR_GLOBAL};
 use crate::kpti::PageTable;
@@ -94,6 +95,97 @@ unsafe fn validate_nvme_bar0(
         return None;
     }
     Some(raw_bar)
+}
+
+
+/// Early pre-VT-d PCIe Bus-Master-Enable (BME) clearing + posted-write readback fence
+/// (Daybreak #3 Finding #1). Runs BEFORE VT-d reprogramming so no non-iGPU PCIe requester can
+/// issue in-flight DMA before or during VT-d root-table installation.
+///
+/// Exempts ONLY:
+///   - `{00:00.0}` Host Bridge
+///   - `{00:1F.0}` LPC/ISA Bridge (class `0x0601`)
+///   - `{00:02.0}` Intel iGPU on bare metal (`!is_hypervisor`), which is confined by the
+///     Verus-proved Read-Only GOP-FB + RMRR SLPT in Step 4 and then cleared in Step 5.
+#[inline(never)]
+pub(crate) unsafe fn early_clear_pci_bme_with_readback(
+    ecam_base: u64,
+    ecam_end_bus: u8,
+    is_hypervisor: bool,
+    dmar0_bus0_scope_mask: [u64; 4],
+) -> (u32, bool) {
+    if ecam_base == 0 || ecam_base >= ((LOW_GIB_COUNT as u64) << 30) {
+        if !is_hypervisor {
+            fatal_halt("FATAL: early pre-VT-d BME pass missing mapped bare-metal ECAM\n");
+        }
+        return (0, false);
+    }
+    let mut cleared = 0u32;
+    let mut present_count = 0u32;
+    let mut all_covered_by_dmar0_scope = true;
+    let max_bus = ecam_end_bus as u64;
+    let mut bus = 0u64;
+    while bus <= max_bus {
+        let mut dev = 0u64;
+        while dev < 32 {
+            let mut func = 0u64;
+            while func < 8 {
+                let cfg = ecam_base
+                    .wrapping_add(bus << 20)
+                    .wrapping_add(dev << 15)
+                    .wrapping_add(func << 12);
+                let vid_did = ptr::read_volatile(cfg as *const u32);
+                if (vid_did & 0xFFFF) == 0xFFFF {
+                    if func == 0 {
+                        break;
+                    }
+                    func = func.wrapping_add(1);
+                    continue;
+                }
+                present_count = present_count.wrapping_add(1);
+                let hdr_type = ptr::read_volatile((cfg.wrapping_add(0x0E)) as *const u8);
+                let class_rev = ptr::read_volatile((cfg.wrapping_add(0x08)) as *const u32);
+                let cls16 = (class_rev >> 16) & 0xFFFF;
+                let in_dmar0_scope = dmar_bus0_scope_contains(
+                    dmar0_bus0_scope_mask[0],
+                    dmar0_bus0_scope_mask[1],
+                    dmar0_bus0_scope_mask[2],
+                    dmar0_bus0_scope_mask[3],
+                    bus as u8,
+                    dev as u8,
+                    func as u8,
+                );
+                if !in_dmar0_scope || cls16 == 0x0604 {
+                    all_covered_by_dmar0_scope = false;
+                }
+                let is_host_or_lpc = bus == 0
+                    && ((dev == 0 && func == 0) || (dev == 0x1F && func == 0 && cls16 == 0x0601));
+                let is_bare_metal_igpu = !is_hypervisor && bus == 0 && dev == 2 && func == 0;
+                if !is_host_or_lpc && !is_bare_metal_igpu {
+                    let cmd = ptr::read_volatile((cfg.wrapping_add(0x04)) as *const u16);
+                    if (cmd & 0x0004) != 0 || (cmd & 0x0400) == 0 {
+                        let new_cmd = (cmd & !0x0004u16) | 0x0400u16;
+                        ptr::write_volatile((cfg.wrapping_add(0x04)) as *mut u16, new_cmd);
+                        // Mandatory posted-write flush readback: guarantees config write reached endpoint
+                        let rb = ptr::read_volatile((cfg.wrapping_add(0x04)) as *const u16);
+                        if (rb & 0x0004) != 0 {
+                            fatal_halt("FATAL: PCIe device refused early CMD.BME clear before VT-d seal\n");
+                        }
+                        if (cmd & 0x0004) != 0 {
+                            cleared = cleared.wrapping_add(1);
+                        }
+                    }
+                }
+                if func == 0 && (hdr_type & 0x80) == 0 {
+                    break;
+                }
+                func = func.wrapping_add(1);
+            }
+            dev = dev.wrapping_add(1);
+        }
+        bus = bus.wrapping_add(1);
+    }
+    (cleared, present_count > 0 && all_covered_by_dmar0_scope)
 }
 
 #[derive(Copy, Clone)]

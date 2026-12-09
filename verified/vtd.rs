@@ -852,6 +852,255 @@ pub proof fn theorem_igpu_dma_confinement(
     assert((0u64 & 1u64) == 0u64) by (bit_vector);
 }
 
+
+/// Verified ACPI table fixed-header minimum length check (Daybreak #3 Finding #4):
+///   - MADT (`APIC`): fixed header is 44 bytes (36 SDT + 4 LAPIC addr + 4 flags at +40..+44)
+///   - MCFG: fixed header is 44 bytes (36 SDT + 8 reserved), allocations are 16 bytes each
+///   - DMAR: fixed header is 48 bytes (36 SDT + 1 HAW + 1 flags + 10 reserved)
+/// Enforces `min_len <= tlen <= 65536` BEFORE any table-specific field offset is read.
+pub const ACPI_MIN_LEN_SDT: usize = 36;
+pub const ACPI_MIN_LEN_MADT: usize = 44;
+pub const ACPI_MIN_LEN_MCFG: usize = 44;
+pub const ACPI_MIN_LEN_DMAR: usize = 48;
+pub const ACPI_MAX_TABLE_LEN: usize = 65536;
+
+pub fn validate_madt_bounds(tlen: usize) -> (ok: bool)
+    ensures
+        ok == (tlen >= ACPI_MIN_LEN_MADT && tlen <= ACPI_MAX_TABLE_LEN),
+        ok ==> (40usize + 4usize <= tlen),
+{
+    tlen >= ACPI_MIN_LEN_MADT && tlen <= ACPI_MAX_TABLE_LEN
+}
+
+pub fn validate_mcfg_bounds(tlen: usize) -> (ok: bool)
+    ensures
+        ok == (tlen >= ACPI_MIN_LEN_MCFG
+            && tlen <= ACPI_MAX_TABLE_LEN
+            && ((tlen as int - ACPI_MIN_LEN_MCFG as int) % 16 == 0)),
+{
+    tlen >= ACPI_MIN_LEN_MCFG
+        && tlen <= ACPI_MAX_TABLE_LEN
+        && ((tlen - ACPI_MIN_LEN_MCFG) % 16usize == 0usize)
+}
+
+pub fn validate_dmar_bounds(tlen: usize) -> (ok: bool)
+    ensures
+        ok == (tlen >= ACPI_MIN_LEN_DMAR && tlen <= ACPI_MAX_TABLE_LEN),
+{
+    tlen >= ACPI_MIN_LEN_DMAR && tlen <= ACPI_MAX_TABLE_LEN
+}
+
+/// Verus-proved bus-0 PCI Endpoint device-scope membership check against a 256-bit bitmap
+/// (`w0` = devfn 0..63, `w1` = 64..127, `w2` = 128..191, `w3` = 192..255).
+pub open spec fn dmar_bus0_scope_contains_spec(
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> bool {
+    if bus != 0u8 || dev >= 32u8 || func >= 8u8 {
+        false
+    } else {
+        let devfn: u8 = ((dev << 3u8) | func);
+        let word_idx: u8 = devfn >> 6u8;
+        let bit_idx: u8 = devfn & 63u8;
+        let word: u64 = if word_idx == 0u8 {
+            w0
+        } else if word_idx == 1u8 {
+            w1
+        } else if word_idx == 2u8 {
+            w2
+        } else {
+            w3
+        };
+        ((word >> (bit_idx as u64)) & 1u64) != 0u64
+    }
+}
+
+/// Gate-8 total exec witness for `dmar_bus0_scope_contains_spec`.
+pub fn dmar_bus0_scope_contains(
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> (covered: bool)
+    ensures
+        covered == dmar_bus0_scope_contains_spec(w0, w1, w2, w3, bus, dev, func),
+{
+    if bus != 0u8 || dev >= 32u8 || func >= 8u8 {
+        return false;
+    }
+    let devfn: u8 = (dev << 3u8) | func;
+    let word_idx: u8 = devfn >> 6u8;
+    let bit_idx: u8 = devfn & 63u8;
+    proof { assert((devfn & 63u8) < 64u8) by (bit_vector); }
+    let word: u64 = if word_idx == 0u8 {
+        w0
+    } else if word_idx == 1u8 {
+        w1
+    } else if word_idx == 2u8 {
+        w2
+    } else {
+        w3
+    };
+    ((word >> (bit_idx as u64)) & 1u64) != 0u64
+}
+
+/// Verified DMAR DRHD descriptor for fail-closed requester-coverage admission (Daybreak #3 Finding #1).
+#[derive(Copy, Clone)]
+pub struct DmarDrhdDesc {
+    pub reg_base: u64,
+    pub seg: u16,
+    pub incl_all: bool,
+    pub igpu_only_scope: bool,
+    /// True ONLY when an exhaustive ECAM scan across `0..=ecam_end_bus` verified zero
+    /// unmodeled PCI-to-PCI bridges and proved via `dmar_bus0_scope_contains` that EVERY
+    /// present PCIe function is explicitly listed in this DRHD's parsed device scopes.
+    pub explicit_scope_covers_all_ecam: bool,
+}
+
+impl DmarDrhdDesc {
+    pub open spec fn is_valid_page_aligned_seg0(self) -> bool {
+        self.reg_base != 0u64 && (self.reg_base & 0xFFFu64) == 0u64 && self.seg == 0u16
+    }
+
+    pub open spec fn is_seg0_igpu_exact(self) -> bool {
+        self.is_valid_page_aligned_seg0() && !self.incl_all && self.igpu_only_scope
+    }
+
+    pub open spec fn is_seg0_include_pci_all(self) -> bool {
+        self.is_valid_page_aligned_seg0() && self.incl_all && !self.igpu_only_scope
+    }
+
+    /// Valid single-unit explicit-scope DRHD (e.g., QEMU 11.x Q35 `-device intel-iommu`, which
+    /// emits `flags=0` and enumerates every bus-0 PCI endpoint in explicit device scopes).
+    pub open spec fn is_seg0_explicit_all_ecam(self) -> bool {
+        self.is_valid_page_aligned_seg0()
+            && !self.incl_all
+            && !self.igpu_only_scope
+            && self.explicit_scope_covers_all_ecam
+    }
+
+    /// Spec predicate: does this admitted DRHD cover segment-0 PCIe requester `(bus, dev, func)`?
+    pub open spec fn covers_seg0_requester(self, bus: u8, dev: u8, func: u8) -> bool {
+        if bus == 0u8 && dev == 2u8 && func == 0u8 {
+            self.is_seg0_igpu_exact()
+                || self.is_seg0_include_pci_all()
+                || self.is_seg0_explicit_all_ecam()
+        } else {
+            self.is_seg0_include_pci_all() || self.is_seg0_explicit_all_ecam()
+        }
+    }
+}
+
+/// Spec predicate: platform DMAR + MCFG topology strictly covers EVERY DMA-capable requester
+/// on the sole admitted PCI segment (segment 0).
+pub open spec fn dmar_topology_admitted_spec(
+    drhd_count: u32,
+    d0: DmarDrhdDesc,
+    d1: DmarDrhdDesc,
+    mcfg_seg: u16,
+    is_hypervisor: bool,
+) -> bool {
+    let two_unit_bare_metal =
+        drhd_count == 2u32
+        && d0.reg_base != d1.reg_base
+        && (
+            (d0.is_seg0_igpu_exact() && d1.is_seg0_include_pci_all())
+            || (d1.is_seg0_igpu_exact() && d0.is_seg0_include_pci_all())
+        );
+    let one_unit_hypervisor =
+        is_hypervisor
+        && drhd_count == 1u32
+        && (d0.is_seg0_include_pci_all() || d0.is_seg0_explicit_all_ecam())
+        && d1.reg_base == 0u64;
+    mcfg_seg == 0u16 && (two_unit_bare_metal || one_unit_hypervisor)
+}
+
+/// Fail-closed Verus-proved DMAR topology admission gate (Daybreak #3 Finding #1):
+///   - Requires MCFG PCI segment == 0 (multi-segment topologies rejected earlier in parser).
+///   - On bare metal (`!is_hypervisor`): requires EXACTLY 2 distinct page-aligned segment-0 DRHDs:
+///     one exact `{00:02.0}` iGPU DRHD AND one distinct segment-0 `INCLUDE_PCI_ALL` DRHD.
+///   - On hypervisor (`is_hypervisor`, e.g., QEMU Q35 `-device intel-iommu`): permits either
+///     the same 2-unit topology, OR 1 segment-0 `INCLUDE_PCI_ALL` DRHD, OR 1 segment-0
+///     explicit-scope DRHD ONLY when exhaustive ECAM scan proved every present PCIe requester
+///     (with zero bridges) is listed in that DRHD's parsed device scopes.
+pub fn admit_dmar_topology(
+    drhd_count: u32,
+    d0: DmarDrhdDesc,
+    d1: DmarDrhdDesc,
+    mcfg_seg: u16,
+    is_hypervisor: bool,
+) -> (ok: bool)
+    ensures
+        ok == dmar_topology_admitted_spec(drhd_count, d0, d1, mcfg_seg, is_hypervisor),
+{
+    if mcfg_seg != 0u16 {
+        return false;
+    }
+    let d0_valid = d0.reg_base != 0u64 && (d0.reg_base & 0xFFFu64) == 0u64 && d0.seg == 0u16;
+    let d1_valid = d1.reg_base != 0u64 && (d1.reg_base & 0xFFFu64) == 0u64 && d1.seg == 0u16;
+    let d0_igpu = d0_valid && !d0.incl_all && d0.igpu_only_scope;
+    let d0_all = d0_valid && d0.incl_all && !d0.igpu_only_scope;
+    let d0_explicit_all =
+        d0_valid && !d0.incl_all && !d0.igpu_only_scope && d0.explicit_scope_covers_all_ecam;
+    let d1_igpu = d1_valid && !d1.incl_all && d1.igpu_only_scope;
+    let d1_all = d1_valid && d1.incl_all && !d1.igpu_only_scope;
+
+    if drhd_count == 2u32 {
+        d0.reg_base != d1.reg_base && ((d0_igpu && d1_all) || (d1_igpu && d0_all))
+    } else if is_hypervisor && drhd_count == 1u32 {
+        (d0_all || d0_explicit_all) && d1.reg_base == 0u64
+    } else {
+        false
+    }
+}
+
+/// Top-Level Verus Coverage Theorem (Daybreak #3 Finding #1):
+/// Whenever `admit_dmar_topology` accepts a platform's DMAR + MCFG topology, EVERY present PCIe
+/// requester `(bus, dev, func)` on segment 0 is strictly covered by an admitted DRHD unit
+/// (`d0` or `d1`), AND every non-`{00:02.0}` requester is strictly covered by a Deny-All DRHD
+/// (either `INCLUDE_PCI_ALL` or hypervisor-explicit-scope proven to cover all ECAM functions).
+pub proof fn theorem_dmar_topology_covers_all_requesters(
+    drhd_count: u32,
+    d0: DmarDrhdDesc,
+    d1: DmarDrhdDesc,
+    mcfg_seg: u16,
+    is_hypervisor: bool,
+    bus: u8,
+    dev: u8,
+    func: u8,
+)
+    requires
+        dmar_topology_admitted_spec(drhd_count, d0, d1, mcfg_seg, is_hypervisor),
+    ensures
+        mcfg_seg == 0u16,
+        d0.covers_seg0_requester(bus, dev, func)
+            || (drhd_count == 2u32 && d1.covers_seg0_requester(bus, dev, func)),
+        !(bus == 0u8 && dev == 2u8 && func == 0u8) ==> (
+            d0.is_seg0_include_pci_all()
+            || d0.is_seg0_explicit_all_ecam()
+            || (drhd_count == 2u32 && d1.is_seg0_include_pci_all())
+        ),
+{
+}
+
+/// Proof witness for Daybreak #3 Finding #4: every short MADT length in `36..=43` is rejected
+/// BEFORE offset 40 (`flags`) can ever be read.
+proof fn lemma_short_madt_rejected(tlen: usize)
+    requires
+        36usize <= tlen && tlen <= 43usize,
+    ensures
+        !(tlen >= ACPI_MIN_LEN_MADT && tlen <= ACPI_MAX_TABLE_LEN),
+{
+}
+
 proof fn lemma_silicon_vtd_witnesses()
 {
     // Real MSI Stealth 16 DRHD#0 CAP = 0x01c0_000c_4066_0462: SAGAW=4 (4-level), SLLPS[0]=1 (2M), ESRTPS=0

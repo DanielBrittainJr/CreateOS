@@ -1,0 +1,554 @@
+//! Independent Host-Side QEMU QMP + TCG `-d int` Security Oracle (Daybreak #3 Finding #2).
+//!
+//! Replaces guest-serial trust with host-observed hardware/emulator ground truth:
+//!   1. Launches QEMU with `-no-shutdown -d int -D <int.log> -qmp tcp:127.0.0.1:<port>,server=on,wait=off`.
+//!   2. Waits for QEMU's genuine QMP `SHUTDOWN` (`guest-shutdown`) event so the VM freezes
+//!      in-place at the exact post-seal or post-fault architectural state.
+//!   3. Queries QEMU directly via QMP `human-monitor-command` (outside guest control):
+//!      - `info registers`  -> CR0 (PG/PE/WP), CR2, CR3, CR4 (SMEP/SMAP/UMIP/OSXSAVE/!PGE/!PCIDE/!LA57),
+//!                             EFER (LME/LMA/NXE/!SCE), GDT (base, limit), IDT (base, limit).
+//!      - `xp /1wx 0xfed9001c` -> Intel VT-d GSTS (TES/RTPS/QIES/IRES/IRTPS).
+//!      - `xp /1gx 0xfed90020` + `xp /512gx <root_pa>` -> VT-d Legacy RTADDR & all-zero Deny-All root table.
+//!      - `xp /1gx 0xfed900b8` + `xp /512gx <irt_pa>`  -> VT-d IRTA (256-entry) & all-zero empty IRT.
+//!      - `gva2gpa 0xfed90000` / `gva2gpa 0xe0000000` / `gva2gpa <CR2>` -> MMU unmapped verification.
+//!   4. Parses QEMU TCG's host-written `-d int` trace for genuine hardware traps (`vec`, `err`, `cpl`, `CR2`).
+//!
+//! A fake or modified guest printing spoofed serial strings CANNOT forge QMP register/VT-d/MMU state
+//! or QEMU TCG's host-emitted exception trace.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::json_lock::ToolLock;
+
+#[derive(Debug, Clone)]
+pub struct TcgException {
+    pub vec: u8,
+    pub err: u32,
+    pub cpl: u8,
+    pub cr2: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostQemuObservation {
+    pub shutdown_event_ok: bool,
+    pub clean_exit: bool,
+    pub cr0: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub efer: u64,
+    pub gdt_base: u64,
+    pub gdt_limit: u32,
+    pub idt_base: u64,
+    pub idt_limit: u32,
+    pub vtd_gsts: u32,
+    pub vtd_rtaddr: u64,
+    pub vtd_root_all_zero: bool,
+    pub vtd_irta: u64,
+    pub vtd_irt_all_zero: bool,
+    pub dmar_unmapped: bool,
+    pub ecam_unmapped: bool,
+    pub cr2_unmapped: bool,
+    pub exceptions: Vec<TcgException>,
+    /// Secondary diagnostics only (never authoritative without host oracle verification).
+    pub serial_diag: String,
+}
+
+impl HostQemuObservation {
+    pub fn count_ring3_vec(&self, vec: u8) -> usize {
+        self.exceptions
+            .iter()
+            .filter(|e| e.cpl == 3 && e.vec == vec)
+            .count()
+    }
+
+    pub fn has_ring3_pf_cr2(&self, target_cr2: u64) -> bool {
+        self.exceptions
+            .iter()
+            .any(|e| e.cpl == 3 && e.vec == 14 && e.cr2 == Some(target_cr2))
+    }
+
+    pub fn count_ring3_external_irq(&self) -> usize {
+        self.exceptions
+            .iter()
+            .filter(|e| e.cpl == 3 && e.vec >= 32)
+            .count()
+    }
+
+    pub fn ring0_pf_matching(&self, expected_err: u32, exact_cr2: Option<u64>, cr2_low12: Option<u64>) -> Option<u64> {
+        for e in &self.exceptions {
+            if e.cpl == 0 && e.vec == 14 && e.err == expected_err {
+                if let Some(c) = e.cr2 {
+                    if let Some(want) = exact_cr2 {
+                        if c != want {
+                            continue;
+                        }
+                    }
+                    if let Some(lo) = cr2_low12 {
+                        if (c & 0xFFF) != lo {
+                            continue;
+                        }
+                    }
+                    return Some(c);
+                }
+            }
+        }
+        None
+    }
+
+    /// Authoritative host-side oracle check for Normal Boot security controls.
+    pub fn verify_normal_boot_host_oracle(&self) -> Result<(), String> {
+        if !self.shutdown_event_ok || !self.clean_exit {
+            return Err(format!(
+                "HOST ORACLE: missing genuine QMP guest-shutdown or non-zero exit (shutdown={}, clean_exit={})",
+                self.shutdown_event_ok, self.clean_exit
+            ));
+        }
+        // CR0: PG(31), WP(16), NE(5), PE(0)
+        let cr0_req = (1u64 << 31) | (1u64 << 16) | (1u64 << 5) | 1u64;
+        if (self.cr0 & cr0_req) != cr0_req {
+            return Err(format!("HOST ORACLE: CR0=0x{:x} missing PG/WP/NE/PE", self.cr0));
+        }
+        // CR4: SMAP(21), SMEP(20), OSXSAVE(18), UMIP(11), PAE(5); FORBIDDEN: PCIDE(17), LA57(12), PGE(7)
+        let cr4_req = (1u64 << 21) | (1u64 << 20) | (1u64 << 18) | (1u64 << 11) | (1u64 << 5);
+        let cr4_forbid = (1u64 << 17) | (1u64 << 12) | (1u64 << 7);
+        if (self.cr4 & cr4_req) != cr4_req || (self.cr4 & cr4_forbid) != 0 {
+            return Err(format!(
+                "HOST ORACLE: CR4=0x{:x} failed SMEP/SMAP/UMIP/OSXSAVE/!PGE/!PCIDE/!LA57 check",
+                self.cr4
+            ));
+        }
+        // EFER: NXE(11), LMA(10), LME(8); FORBIDDEN: SCE(0)
+        let efer_req = (1u64 << 11) | (1u64 << 10) | (1u64 << 8);
+        if (self.efer & efer_req) != efer_req || (self.efer & 1u64) != 0 {
+            return Err(format!("HOST ORACLE: EFER=0x{:x} failed NXE/LMA/LME/!SCE check", self.efer));
+        }
+        // Sealed GDT limit == 0x37 (55 bytes = 7 descriptors) & 256-vector IDT limit == 0x0fff
+        if self.gdt_limit != 0x37 || self.gdt_base == 0 {
+            return Err(format!(
+                "HOST ORACLE: GDT base=0x{:x} limit=0x{:x} != 0x37",
+                self.gdt_base, self.gdt_limit
+            ));
+        }
+        if self.idt_limit != 0x0fff || self.idt_base == 0 {
+            return Err(format!(
+                "HOST ORACLE: IDT base=0x{:x} limit=0x{:x} != 0xfff",
+                self.idt_base, self.idt_limit
+            ));
+        }
+        // Intel VT-d GSTS: TES(31), RTPS(30), QIES(26), IRES(25), IRTPS(24); CFI(23) MUST be 0
+        let vtd_req = 0xC700_0000u32;
+        if (self.vtd_gsts & vtd_req) != vtd_req || (self.vtd_gsts & (1u32 << 23)) != 0 {
+            return Err(format!(
+                "HOST ORACLE: VT-d GSTS=0x{:08x} failed TES/RTPS/QIES/IRES/IRTPS/!CFI check",
+                self.vtd_gsts
+            ));
+        }
+        if self.vtd_rtaddr == 0 || (self.vtd_rtaddr & 0xFFF) != 0 || !self.vtd_root_all_zero {
+            return Err(format!(
+                "HOST ORACLE: VT-d RTADDR=0x{:x} root_all_zero={} failed deny-all root check",
+                self.vtd_rtaddr, self.vtd_root_all_zero
+            ));
+        }
+        if (self.vtd_irta & 0xF) != 7 || !self.vtd_irt_all_zero {
+            return Err(format!(
+                "HOST ORACLE: VT-d IRTA=0x{:x} irt_all_zero={} failed empty 256-entry IRT check",
+                self.vtd_irta, self.vtd_irt_all_zero
+            ));
+        }
+        if !self.dmar_unmapped {
+            return Err("HOST ORACLE: DMAR MMIO 0xfed90000 is STILL MAPPED in active CR3!".into());
+        }
+        if !self.ecam_unmapped {
+            return Err("HOST ORACLE: PCIe ECAM 0xe0000000 is STILL MAPPED in active CR3!".into());
+        }
+        // Host-observed TCG `-d int` proves genuine Ring-3 execution, hostile traps, torn-col #PF,
+        // live quarantine strikes, and timer preemption occurred on the virtual CPU!
+        let r3_ud = self.count_ring3_vec(6);
+        let r3_pf = self.count_ring3_vec(14);
+        let r3_gp = self.count_ring3_vec(13);
+        let r3_irq = self.count_ring3_external_irq();
+        if r3_ud < 20 {
+            return Err(format!("HOST ORACLE: TCG observed only {r3_ud} Ring-3 #UD exits (expected >=20)"));
+        }
+        if r3_pf < 10 {
+            return Err(format!("HOST ORACLE: TCG observed only {r3_pf} Ring-3 #PF traps (expected >=10)"));
+        }
+        if r3_gp < 5 {
+            return Err(format!("HOST ORACLE: TCG observed only {r3_gp} Ring-3 #GP traps (expected >=5)"));
+        }
+        if r3_irq < 1 {
+            return Err("HOST ORACLE: TCG observed 0 Ring-3 external timer preempts".into());
+        }
+        if !self.has_ring3_pf_cr2(0x0000_0100_0000_6000) {
+            return Err("HOST ORACLE: TCG did not observe genuine Ring-3 torn-column #PF at 0x10000006000".into());
+        }
+        if !self.has_ring3_pf_cr2(0) {
+            return Err("HOST ORACLE: TCG did not observe genuine Ring-3 quarantine null-write #PF at CR2=0".into());
+        }
+        Ok(())
+    }
+}
+
+fn allocate_ephemeral_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("QMP ephemeral port bind failed: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("QMP local_addr failed: {e}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+fn unescape_json_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                }
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn extract_qmp_return_string(line: &str) -> Option<String> {
+    let needle = "\"return\": \"";
+    let start = line.find(needle)? + needle.len();
+    let bytes = line.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some(unescape_json_str(&line[start..i]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn qmp_hmp(
+    writer: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    cmd_line: &str,
+) -> Result<String, String> {
+    let escaped = cmd_line.replace('\\', "\\\\").replace('"', "\\\"");
+    let req = format!(
+        "{{\"execute\":\"human-monitor-command\",\"arguments\":{{\"command-line\":\"{escaped}\"}}}}\n"
+    );
+    writer
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("QMP write `{cmd_line}` failed: {e}"))?;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("QMP read `{cmd_line}` failed: {e}"))?;
+        if n == 0 {
+            return Err(format!("QMP EOF waiting for `{cmd_line}`"));
+        }
+        if line.contains("\"return\"") {
+            if let Some(s) = extract_qmp_return_string(&line) {
+                return Ok(s);
+            }
+            return Ok(String::new());
+        }
+        if line.contains("\"error\"") {
+            return Err(format!("QMP error on `{cmd_line}`: {}", line.trim()));
+        }
+    }
+}
+
+fn parse_hex_after(text: &str, prefix: &str) -> Option<u64> {
+    let pos = text.find(prefix)?;
+    let rest = text[pos + prefix.len()..].trim_start();
+    let rest = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")).unwrap_or(rest);
+    let hex_len = rest.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+    if hex_len == 0 {
+        return None;
+    }
+    u64::from_str_radix(&rest[..hex_len], 16).ok()
+}
+
+fn parse_desc_table(text: &str, label: &str) -> Option<(u64, u32)> {
+    let pos = text.find(label)?;
+    let rest = text[pos + label.len()..].trim_start();
+    let mut parts = rest.split_whitespace();
+    let base_s = parts.next()?;
+    let lim_s = parts.next()?;
+    let base = u64::from_str_radix(base_s, 16).ok()?;
+    let lim = u32::from_str_radix(lim_s, 16).ok()?;
+    Some((base, lim))
+}
+
+fn parse_xp_values(xp_out: &str) -> Vec<u64> {
+    let mut vals = Vec::new();
+    for line in xp_out.lines() {
+        if let Some(colon) = line.find(':') {
+            for tok in line[colon + 1..].split_whitespace() {
+                if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+                    if let Ok(v) = u64::from_str_radix(hex, 16) {
+                        vals.push(v);
+                    }
+                }
+            }
+        }
+    }
+    vals
+}
+
+fn parse_tcg_int_log(log_text: &str) -> Vec<TcgException> {
+    let mut out = Vec::new();
+    for line in log_text.lines() {
+        // Format: `  244: v=0e e=0004 i=0 cpl=3 IP=... CR2=0000010000006000`
+        if !line.contains(" v=") || !line.contains(" cpl=") {
+            continue;
+        }
+        let vec = match parse_hex_after(line, " v=") {
+            Some(v) if v <= 0xFF => v as u8,
+            _ => continue,
+        };
+        let err = parse_hex_after(line, " e=").unwrap_or(0) as u32;
+        let cpl = parse_hex_after(line, " cpl=").unwrap_or(0) as u8;
+        let cr2 = parse_hex_after(line, " CR2=");
+        out.push(TcgException { vec, err, cpl, cr2 });
+    }
+    out
+}
+
+/// Runs QEMU under the independent host-side QMP + TCG `-d int` oracle.
+pub fn run_qemu_with_host_oracle(
+    lock: &ToolLock,
+    out_dir: &Path,
+    esp_subdir: &str,
+    log_stem: &str,
+    timeout: Duration,
+) -> Result<HostQemuObservation, String> {
+    let esp_dir = out_dir.join(esp_subdir);
+    let serial_log = out_dir.join(format!("{log_stem}.log"));
+    let int_log = out_dir.join(format!("{log_stem}.int.log"));
+    let _ = fs::remove_file(&serial_log);
+    let _ = fs::remove_file(&int_log);
+
+    let port = allocate_ephemeral_port()?;
+    let qmp_arg = format!("tcp:127.0.0.1:{port},server=on,wait=off");
+
+    let mut child = Command::new(&lock.qemu_exe()?.path)
+        .args([
+            "-machine", "q35,kernel-irqchip=split",
+            "-device", "intel-iommu",
+            "-cpu", "max",
+            "-m", "256M",
+            "-drive", &format!("if=pflash,format=raw,readonly=on,file={}", lock.ovmf_fd()?.path.display()),
+            "-drive", &format!("format=raw,file=fat:rw:{}", esp_dir.display()),
+            "-serial", &format!("file:{}", serial_log.display()),
+            "-display", "none",
+            "-no-reboot",
+            "-no-shutdown",
+            "-d", "int",
+            "-D", &int_log.to_string_lossy(),
+            "-qmp", &qmp_arg,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed spawning QEMU oracle: {e}"))?;
+
+    let start = Instant::now();
+    let mut stream_opt: Option<TcpStream> = None;
+    while start.elapsed() < Duration::from_secs(5) {
+        if let Ok(s) = TcpStream::connect_timeout(
+            &format!("127.0.0.1:{port}").parse().unwrap(),
+            Duration::from_millis(200),
+        ) {
+            stream_opt = Some(s);
+            break;
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(format!("QEMU exited before QMP connected (status={st})"));
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    let mut writer = match stream_opt {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("QMP failed to connect to QEMU within 5s".into());
+        }
+    };
+    let _ = writer.set_read_timeout(Some(timeout));
+    let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
+    let reader_sock = writer
+        .try_clone()
+        .map_err(|e| format!("QMP socket clone failed: {e}"))?;
+    let mut reader = BufReader::new(reader_sock);
+
+    // 1) QMP handshake
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("QMP greeting read failed: {e}"))?;
+    writer
+        .write_all(b"{\"execute\":\"qmp_capabilities\"}\n")
+        .map_err(|e| format!("QMP capabilities write failed: {e}"))?;
+    line.clear();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("QMP capabilities ack failed: {e}"))?;
+
+    // 2) Wait for genuine QEMU SHUTDOWN event (guest-shutdown)
+    let mut shutdown_event_ok = false;
+    while start.elapsed() < timeout {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.contains("\"event\": \"SHUTDOWN\"") || line.contains("\"event\":\"SHUTDOWN\"") {
+                    shutdown_event_ok = line.contains("guest-shutdown");
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let mut obs = HostQemuObservation {
+        shutdown_event_ok,
+        clean_exit: false,
+        cr0: 0,
+        cr2: 0,
+        cr3: 0,
+        cr4: 0,
+        efer: 0,
+        gdt_base: 0,
+        gdt_limit: 0,
+        idt_base: 0,
+        idt_limit: 0,
+        vtd_gsts: 0,
+        vtd_rtaddr: 0,
+        vtd_root_all_zero: false,
+        vtd_irta: 0,
+        vtd_irt_all_zero: false,
+        dmar_unmapped: false,
+        ecam_unmapped: false,
+        cr2_unmapped: false,
+        exceptions: Vec::new(),
+        serial_diag: String::new(),
+    };
+
+    // 3) Inspect frozen architectural/MMU/VT-d state directly from QEMU host monitor!
+    if shutdown_event_ok {
+        let _ = writer.set_read_timeout(Some(Duration::from_secs(10)));
+        if let Ok(regs) = qmp_hmp(&mut writer, &mut reader, "info registers") {
+            obs.cr0 = parse_hex_after(&regs, "CR0=").unwrap_or(0);
+            obs.cr2 = parse_hex_after(&regs, "CR2=").unwrap_or(0);
+            obs.cr3 = parse_hex_after(&regs, "CR3=").unwrap_or(0);
+            obs.cr4 = parse_hex_after(&regs, "CR4=").unwrap_or(0);
+            obs.efer = parse_hex_after(&regs, "EFER=").unwrap_or(0);
+            if let Some((b, l)) = parse_desc_table(&regs, "GDT=") {
+                obs.gdt_base = b;
+                obs.gdt_limit = l;
+            }
+            if let Some((b, l)) = parse_desc_table(&regs, "IDT=") {
+                obs.idt_base = b;
+                obs.idt_limit = l;
+            }
+        }
+        if let Ok(gsts_s) = qmp_hmp(&mut writer, &mut reader, "xp /1wx 0xfed9001c") {
+            let vals = parse_xp_values(&gsts_s);
+            if let Some(&v) = vals.first() {
+                obs.vtd_gsts = v as u32;
+            }
+        }
+        if let Ok(rt_s) = qmp_hmp(&mut writer, &mut reader, "xp /1gx 0xfed90020") {
+            let vals = parse_xp_values(&rt_s);
+            if let Some(&v) = vals.first() {
+                obs.vtd_rtaddr = v;
+                if v != 0 && (v & 0xFFF) == 0 {
+                    if let Ok(tbl_s) = qmp_hmp(&mut writer, &mut reader, &format!("xp /512gx 0x{v:x}")) {
+                        let entries = parse_xp_values(&tbl_s);
+                        obs.vtd_root_all_zero = entries.len() == 512 && entries.iter().all(|&x| x == 0);
+                    }
+                }
+            }
+        }
+        if let Ok(irta_s) = qmp_hmp(&mut writer, &mut reader, "xp /1gx 0xfed900b8") {
+            let vals = parse_xp_values(&irta_s);
+            if let Some(&v) = vals.first() {
+                obs.vtd_irta = v;
+                let irt_pa = v & !0xFFFu64;
+                if irt_pa != 0 && (v & 0xF) == 7 {
+                    if let Ok(tbl_s) = qmp_hmp(&mut writer, &mut reader, &format!("xp /512gx 0x{irt_pa:x}")) {
+                        let entries = parse_xp_values(&tbl_s);
+                        obs.vtd_irt_all_zero = entries.len() == 512 && entries.iter().all(|&x| x == 0);
+                    }
+                }
+            }
+        }
+        if let Ok(s) = qmp_hmp(&mut writer, &mut reader, "gva2gpa 0xfed90000") {
+            obs.dmar_unmapped = s.contains("Unmapped");
+        }
+        if let Ok(s) = qmp_hmp(&mut writer, &mut reader, "gva2gpa 0xe0000000") {
+            obs.ecam_unmapped = s.contains("Unmapped");
+        }
+        if obs.cr2 != 0 {
+            if let Ok(s) = qmp_hmp(&mut writer, &mut reader, &format!("gva2gpa 0x{:x}", obs.cr2)) {
+                obs.cr2_unmapped = s.contains("Unmapped");
+            }
+        }
+        let _ = writer.write_all(b"{\"execute\":\"quit\"}\n");
+    } else {
+        let _ = child.kill();
+    }
+    drop(reader);
+    drop(writer);
+
+    let wait_start = Instant::now();
+    while wait_start.elapsed() < Duration::from_secs(5) {
+        if let Ok(Some(st)) = child.try_wait() {
+            obs.clean_exit = st.code() == Some(0);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    if !obs.clean_exit {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let int_txt = fs::read_to_string(&int_log).unwrap_or_default();
+    obs.exceptions = parse_tcg_int_log(&int_txt);
+    obs.serial_diag = fs::read_to_string(&serial_log).unwrap_or_default();
+    Ok(obs)
+}

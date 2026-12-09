@@ -420,6 +420,237 @@ fn verify_locked_entry(
     Ok((path, file))
 }
 
+
+fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// Daybreak #3 Finding #3: Pre-hash verify the complete Rust host/target sysroot library closure
+/// (`tools/sysroot.lock.json`), reject any unlisted library/DLL in target `lib/` or `bin/`,
+/// pin `FILE_SHARE_READ` handles for every file across compilation, and return `(sysroot_cli, closure_sha)`.
+fn verify_and_pin_sysroot_closure(
+    root: &Path,
+    active_lock_txt: &str,
+    canon_lock_txt: &str,
+    rustc_path: &Path,
+    lld_path: &Path,
+    objdump_path: &Path,
+    pinned_handles: &mut Vec<File>,
+) -> Result<(PathBuf, String), String> {
+    let raw_sysroot = PathBuf::from(expand_env_vars(&extract_json_str_after(
+        active_lock_txt,
+        "\"toolchain\"",
+        "sysroot",
+    )?)?);
+    let canon_sysroot = fs::canonicalize(&raw_sysroot)
+        .map_err(|e| format!("PRE-HASH SYSROOT canonicalize `{}`: {e}", raw_sysroot.display()))?;
+    let expected_bin = canon_sysroot.join("bin");
+    let expected_tbin = canon_sysroot
+        .join("lib")
+        .join("rustlib")
+        .join("x86_64-pc-windows-msvc")
+        .join("bin");
+
+    let c_rustc = fs::canonicalize(rustc_path).map_err(|e| format!("PRE-HASH rustc canon: {e}"))?;
+    if c_rustc != expected_bin.join("rustc.exe") {
+        return Err(format!(
+            "PRE-HASH SYSROOT AFFINITY VIOLATION: rustc.exe `{}` != `{}`",
+            c_rustc.display(),
+            expected_bin.join("rustc.exe").display()
+        ));
+    }
+    let c_lld = fs::canonicalize(lld_path).map_err(|e| format!("PRE-HASH rust-lld canon: {e}"))?;
+    if c_lld != expected_tbin.join("rust-lld.exe") {
+        return Err(format!(
+            "PRE-HASH SYSROOT AFFINITY VIOLATION: rust-lld.exe `{}` != `{}`",
+            c_lld.display(),
+            expected_tbin.join("rust-lld.exe").display()
+        ));
+    }
+    let c_obj = fs::canonicalize(objdump_path).map_err(|e| format!("PRE-HASH llvm-objdump canon: {e}"))?;
+    if c_obj != expected_tbin.join("llvm-objdump.exe") {
+        return Err(format!(
+            "PRE-HASH SYSROOT AFFINITY VIOLATION: llvm-objdump.exe `{}` != `{}`",
+            c_obj.display(),
+            expected_tbin.join("llvm-objdump.exe").display()
+        ));
+    }
+
+    let active_tc = extract_json_object_after(active_lock_txt, "\"toolchain\"")?;
+    let canon_tc = extract_json_object_after(canon_lock_txt, "\"toolchain\"")?;
+    let active_sm = extract_json_object_after(active_tc, "\"sysroot_manifest\"")?;
+    let canon_sm = extract_json_object_after(canon_tc, "\"sysroot_manifest\"")?;
+
+    let canon_sm_size = extract_json_u64(canon_sm, "size")?;
+    let canon_sm_sha = extract_json_str_after(canon_sm, "{", "sha256")?.to_ascii_lowercase();
+    let canon_sm_closure = extract_json_str_after(canon_sm, "{", "closure_sha256")?.to_ascii_lowercase();
+    let canon_sm_count = extract_json_u64(canon_sm, "file_count")? as usize;
+
+    let active_sm_size = extract_json_u64(active_sm, "size")?;
+    let active_sm_sha = extract_json_str_after(active_sm, "{", "sha256")?.to_ascii_lowercase();
+    let active_sm_closure = extract_json_str_after(active_sm, "{", "closure_sha256")?.to_ascii_lowercase();
+    if active_sm_size != canon_sm_size
+        || active_sm_sha != canon_sm_sha
+        || active_sm_closure != canon_sm_closure
+    {
+        return Err("PRE-HASH LOCK TAMPER: active sysroot_manifest disagrees with canonical tools/tools.lock.json".into());
+    }
+
+    let sm_path = root.join("tools").join("sysroot.lock.json");
+    let mut sm_file = open_read_pinned(&sm_path)?;
+    let (sm_actual_sz, sm_actual_sha) = hash_open_file(&mut sm_file)?;
+    if sm_actual_sz != canon_sm_size || sm_actual_sha != canon_sm_sha {
+        return Err(format!(
+            "PRE-HASH SYSROOT MANIFEST TAMPER ({}): expected size={canon_sm_size} sha256={canon_sm_sha}, got size={sm_actual_sz} sha256={sm_actual_sha}",
+            sm_path.display()
+        ));
+    }
+    pinned_handles.push(sm_file);
+
+    let sm_txt = fs::read_to_string(&sm_path)
+        .map_err(|e| format!("PRE-HASH failed reading {}: {e}", sm_path.display()))?;
+    let files_obj = extract_json_object_after(&sm_txt, "\"files\"")?;
+
+    // Parse flat map `"rel/path": { "size": N, "sha256": "..." }`
+    let mut verified_rels = std::collections::BTreeSet::new();
+    let mut entries: Vec<(String, u64, String)> = Vec::with_capacity(canon_sm_count);
+    let b = files_obj.as_bytes();
+    let mut i = 1usize; // skip leading '{'
+    while i < b.len() {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n' | b',') {
+            i += 1;
+        }
+        if i >= b.len() || b[i] == b'}' {
+            break;
+        }
+        if b[i] != b'"' {
+            return Err(format!("PRE-HASH sysroot.lock.json malformed key at byte {i}"));
+        }
+        i += 1;
+        let kstart = i;
+        while i < b.len() && b[i] != b'"' {
+            i += 1;
+        }
+        let rel = files_obj[kstart..i].to_string();
+        i += 1;
+        while i < b.len() && b[i] != b'{' {
+            i += 1;
+        }
+        let obj_start = i;
+        let mut depth = 0usize;
+        let mut in_s = false;
+        while i < b.len() {
+            if in_s {
+                if b[i] == b'\\' { i += 2; continue; }
+                if b[i] == b'"' { in_s = false; }
+            } else {
+                match b[i] {
+                    b'"' => in_s = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 { i += 1; break; }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        let sub_obj = &files_obj[obj_start..i];
+        let sz = extract_json_u64(sub_obj, "size")?;
+        let sh = extract_json_str_after(sub_obj, "{", "sha256")?.to_ascii_lowercase();
+        entries.push((rel, sz, sh));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    if entries.len() != canon_sm_count {
+        return Err(format!(
+            "PRE-HASH sysroot.lock.json count mismatch: expected {canon_sm_count}, parsed {}",
+            entries.len()
+        ));
+    }
+
+    let mut ch = Sha256::new();
+    for (rel, expected_sz, expected_sha) in &entries {
+        if rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') {
+            return Err(format!("PRE-HASH invalid sysroot rel path `{rel}`"));
+        }
+        ch.update(format!("{rel}\0{expected_sz}\0{expected_sha}\n").as_bytes());
+        let mut full = canon_sysroot.clone();
+        for part in rel.split('/') {
+            full.push(part);
+        }
+        let mut f = open_read_pinned(&full)?;
+        let (actual_sz, actual_sha) = hash_open_file(&mut f)?;
+        if actual_sz != *expected_sz || actual_sha != *expected_sha {
+            return Err(format!(
+                "PRE-HASH SYSROOT FILE TAMPER `{rel}`: expected size={expected_sz} sha256={expected_sha}, got size={actual_sz} sha256={actual_sha}"
+            ));
+        }
+        pinned_handles.push(f);
+        verified_rels.insert(rel.clone());
+    }
+    let computed_closure = to_hex(&ch.finalize());
+    if computed_closure != canon_sm_closure {
+        return Err(format!(
+            "PRE-HASH SYSROOT CLOSURE MISMATCH: expected {canon_sm_closure}, computed {computed_closure}"
+        ));
+    }
+
+    // Reject ANY unlisted non-pdb file in target lib/ or unlisted dll in bin/
+    let tlib = canon_sysroot
+        .join("lib")
+        .join("rustlib")
+        .join("x86_64-pc-windows-msvc")
+        .join("lib");
+    for ent in fs::read_dir(&tlib)
+        .map_err(|e| format!("PRE-HASH read_dir {}: {e}", tlib.display()))?
+        .flatten()
+    {
+        let p = ent.path();
+        if p.is_file() {
+            let is_pdb = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|e| e.eq_ignore_ascii_case("pdb"))
+                .unwrap_or(false);
+            if !is_pdb {
+                let fname = ent.file_name().to_string_lossy().into_owned();
+                let rel = format!("lib/rustlib/x86_64-pc-windows-msvc/lib/{fname}");
+                if !verified_rels.contains(&rel) {
+                    return Err(format!("PRE-HASH UNLISTED SYSROOT LIBRARY: {rel}"));
+                }
+            }
+        }
+    }
+    for ent in fs::read_dir(&expected_bin)
+        .map_err(|e| format!("PRE-HASH read_dir {}: {e}", expected_bin.display()))?
+        .flatten()
+    {
+        let p = ent.path();
+        if p.is_file() {
+            let is_dll = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|e| e.eq_ignore_ascii_case("dll"))
+                .unwrap_or(false);
+            if is_dll {
+                let fname = ent.file_name().to_string_lossy().into_owned();
+                let rel = format!("bin/{fname}");
+                if !verified_rels.contains(&rel) {
+                    return Err(format!("PRE-HASH UNLISTED SYSROOT BIN DLL: {rel}"));
+                }
+            }
+        }
+    }
+
+    Ok((strip_verbatim_prefix(&canon_sysroot), computed_closure))
+}
+
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("read_dir {} failed: {e}", dir.display()))?;
@@ -439,12 +670,14 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 /// Deterministic SHA-256 fingerprint over canonical lock + active lock + all `build/**/*.rs` files.
-fn compute_build_inputs_fingerprint(root: &Path, canon_lock: &Path, active_lock: &Path) -> Result<String, String> {
+fn compute_build_inputs_fingerprint(root: &Path, canon_lock: &Path, active_lock: &Path, sysroot_closure_sha: &str) -> Result<String, String> {
     let mut files = Vec::new();
     collect_rs_files(&root.join("build"), &mut files)?;
     files.sort();
 
     let mut h = Sha256::new();
+    h.update(b"SYSROOT_CLOSURE:");
+    h.update(sysroot_closure_sha.as_bytes());
     for p in [canon_lock, active_lock] {
         let data = fs::read(p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
         h.update(b"LOCK:");
@@ -527,12 +760,22 @@ fn real_main() -> Result<i32, String> {
             canon_rustc_dir.display()
         ));
     }
-    let (_lld_path, h_lld) =
+    let (lld_path, h_lld) =
         verify_locked_entry(&lock_txt, &canon_lock_txt, "\"toolchain\"", "rust-lld.exe")?;
     pinned_handles.push(h_lld);
-    let (_objdump_path, h_objdump) =
+    let (objdump_path, h_objdump) =
         verify_locked_entry(&lock_txt, &canon_lock_txt, "\"toolchain\"", "llvm-objdump.exe")?;
     pinned_handles.push(h_objdump);
+
+    let (sysroot_cli, sysroot_closure_sha) = verify_and_pin_sysroot_closure(
+        &root,
+        &lock_txt,
+        &canon_lock_txt,
+        &rustc_path,
+        &lld_path,
+        &objdump_path,
+        &mut pinned_handles,
+    )?;
 
     const VERUS_HOST_ENTRIES: [&str; 9] = [
         "verus.exe",
@@ -579,7 +822,7 @@ fn real_main() -> Result<i32, String> {
     fs::create_dir_all(&ver_out).map_err(|e| e.to_string())?;
     fs::create_dir_all(&eng_out).map_err(|e| e.to_string())?;
 
-    let inputs_fp = compute_build_inputs_fingerprint(&root, &canon_lock_path, &lock_path)?;
+    let inputs_fp = compute_build_inputs_fingerprint(&root, &canon_lock_path, &lock_path, &sysroot_closure_sha)?;
 
     // Verify existing createos-build.exe against its recorded content-hash stamp;
     // rebuild cleanly on ANY input drift or binary hash mismatch (never trust mtime alone!).
@@ -620,6 +863,8 @@ fn real_main() -> Result<i32, String> {
             let rlib = ver_out.join(format!("lib{crate_name}.rlib"));
             let mut cmd = Command::new(&verus_host_exe);
             cmd.env("RUSTUP_TOOLCHAIN", &toolchain_name)
+                .arg("--sysroot")
+                .arg(&sysroot_cli)
                 .arg(&src)
                 .args(["--crate-name", crate_name, "--crate-type", "lib", "--triggers-mode", "silent"])
                 .arg("--export")
@@ -631,6 +876,8 @@ fn real_main() -> Result<i32, String> {
 
         let mut cmd = Command::new(&rustc_path);
         cmd.env("RUSTUP_TOOLCHAIN", &toolchain_name)
+            .arg("--sysroot")
+            .arg(&sysroot_cli)
             .args([
                 "--edition", "2021",
                 "-C", "overflow-checks=on",

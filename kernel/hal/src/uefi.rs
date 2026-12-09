@@ -9,6 +9,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use ptable::PageRights;
+use vtd::{validate_dmar_bounds, validate_madt_bounds, validate_mcfg_bounds};
 
 use crate::cpu::{fatal_halt, probe_cpu_features};
 use crate::types::{BootInfo, ExitedBoot, GopInfo, PhysAddr, UefiBoot};
@@ -401,17 +402,68 @@ unsafe fn r_u64(p: *const u8, off: usize) -> u64 {
     ptr::read_unaligned(p.add(off) as *const u64)
 }
 
+/// Checked bounded view over an authenticated ACPI table extent (Daybreak #3 Finding #4).
+/// Every multi-byte read validates `off + width <= self.len` before dereferencing memory.
+struct AcpiTableView {
+    base: *const u8,
+    len: usize,
+}
+
+impl AcpiTableView {
+    #[inline(always)]
+    unsafe fn new(base: *const u8, len: usize) -> Self {
+        Self { base, len }
+    }
+
+    #[inline(always)]
+    fn check_range(&self, off: usize, width: usize) {
+        match off.checked_add(width) {
+            Some(end) if end <= self.len => {}
+            _ => unsafe { fatal_halt("FATAL: ACPI table bounded read exceeded authenticated table length\n") },
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn read_u8(&self, off: usize) -> u8 {
+        self.check_range(off, 1);
+        r_u8(self.base, off)
+    }
+
+    #[inline(always)]
+    unsafe fn read_u16(&self, off: usize) -> u16 {
+        self.check_range(off, 2);
+        r_u16(self.base, off)
+    }
+
+    #[inline(always)]
+    unsafe fn read_u32(&self, off: usize) -> u32 {
+        self.check_range(off, 4);
+        r_u32(self.base, off)
+    }
+
+    #[inline(always)]
+    unsafe fn read_u64(&self, off: usize) -> u64 {
+        self.check_range(off, 8);
+        r_u64(self.base, off)
+    }
+}
+
 pub(crate) struct AcpiInfo {
     pub(crate) ioapic_base: u64,
     pub(crate) ecam_base: u64,
+    pub(crate) ecam_seg: u16,
+    pub(crate) ecam_start_bus: u8,
     pub(crate) ecam_end_bus: u8,
     pub(crate) dmar0_base: u64,
     pub(crate) dmar1_base: u64,
+    pub(crate) dmar0_seg: u16,
+    pub(crate) dmar1_seg: u16,
     pub(crate) dmar0_incl_all: bool,
     pub(crate) dmar1_incl_all: bool,
     pub(crate) dmar0_igpu_only_scope: bool,
     pub(crate) dmar1_igpu_only_scope: bool,
     pub(crate) dmar_total_drhds: u32,
+    pub(crate) dmar0_bus0_scope_mask: [u64; 4],
     pub(crate) has_pcat_pic: bool,
     pub(crate) has_dmar: bool,
     pub(crate) has_mcfg: bool,
@@ -425,14 +477,19 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
     let mut info = AcpiInfo {
         ioapic_base: 0,
         ecam_base: 0,
+        ecam_seg: 0,
+        ecam_start_bus: 0,
         ecam_end_bus: 255,
         dmar0_base: 0,
         dmar1_base: 0,
+        dmar0_seg: 0,
+        dmar1_seg: 0,
         dmar0_incl_all: false,
         dmar1_incl_all: false,
         dmar0_igpu_only_scope: false,
         dmar1_igpu_only_scope: false,
         dmar_total_drhds: 0,
+        dmar0_bus0_scope_mask: [0u64; 4],
         has_pcat_pic: true,
         has_dmar: false,
         has_mcfg: false,
@@ -482,10 +539,14 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
     if len < 36 || len > 65536 || !acpi_checksum_ok(xsdt, len) {
         fatal_halt("FATAL: ACPI XSDT checksum/length invalid\n");
     }
+    let xsdt_view = AcpiTableView::new(xsdt, len);
     let cnt = len.wrapping_sub(36) >> 3;
+    let mut dmar_tables_seen = 0u32;
+    let mut mcfg_tables_seen = 0u32;
+    let mut madt_tables_seen = 0u32;
     let mut idx = 0usize;
     while idx < cnt {
-        let taddr = r_u64(xsdt, 36usize.wrapping_add(idx << 3));
+        let taddr = xsdt_view.read_u64(36usize.wrapping_add(idx << 3));
         idx = idx.wrapping_add(1);
         if taddr == 0 {
             continue;
@@ -500,64 +561,121 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
         let s2 = r_u8(tbl, 2);
         let s3 = r_u8(tbl, 3);
         if s0 == b'D' && s1 == b'M' && s2 == b'A' && s3 == b'R' {
-            if tlen > 65536 || !acpi_checksum_ok(tbl, tlen) {
-                fatal_halt("FATAL: ACPI DMAR table checksum invalid\n");
+            dmar_tables_seen = dmar_tables_seen.wrapping_add(1);
+            if dmar_tables_seen > 1 {
+                fatal_halt("FATAL: ACPI XSDT declared duplicate DMAR tables\n");
             }
+            if !validate_dmar_bounds(tlen) || !acpi_checksum_ok(tbl, tlen) {
+                fatal_halt("FATAL: ACPI DMAR table length/checksum invalid\n");
+            }
+            let view = AcpiTableView::new(tbl, tlen);
             info.has_dmar = true;
-            // Parse DMAR DRHD (type == 0) register bases starting at offset 48
+            // Parse DMAR remapping structures starting at offset 48 (fail-closed on truncation!)
             let mut off = 48usize;
-            while off.wrapping_add(4) <= tlen {
-                let stype = r_u16(tbl, off);
-                let slen = r_u16(tbl, off.wrapping_add(2)) as usize;
-                if slen < 4 || off.wrapping_add(slen) > tlen {
-                    break;
+            while off < tlen {
+                if off.wrapping_add(4) > tlen {
+                    fatal_halt("FATAL: ACPI DMAR truncated remapping structure header\n");
                 }
-                if stype == 0 && slen >= 16 {
+                let stype = view.read_u16(off);
+                let slen = view.read_u16(off.wrapping_add(2)) as usize;
+                if slen < 4 || off.wrapping_add(slen) > tlen {
+                    fatal_halt("FATAL: ACPI DMAR malformed remapping structure length\n");
+                }
+                if stype == 0 {
+                    if slen < 16 {
+                        fatal_halt("FATAL: ACPI DMAR DRHD structure shorter than 16 bytes\n");
+                    }
                     info.dmar_total_drhds = info.dmar_total_drhds.wrapping_add(1);
-                    let dflags = r_u8(tbl, off.wrapping_add(4));
-                    let reg_base = r_u64(tbl, off.wrapping_add(8));
-                    // Check whether DRHD device scope is strictly a single PCI Endpoint at 00:02.0 (Intel iGPU).
-                    let seg_num = r_u16(tbl, off.wrapping_add(6));
-                    let is_igpu_only = (dflags & 1) == 0
-                        && seg_num == 0
-                        && slen == 24
-                        && r_u8(tbl, off.wrapping_add(16)) == 1
-                        && r_u8(tbl, off.wrapping_add(17)) == 8
-                        && r_u8(tbl, off.wrapping_add(21)) == 0
-                        && r_u8(tbl, off.wrapping_add(22)) == 2
-                        && r_u8(tbl, off.wrapping_add(23)) == 0;
+                    if info.dmar_total_drhds > 2 {
+                        fatal_halt("FATAL: ACPI DMAR declared >2 DRHD units; refusing unmodeled topology\n");
+                    }
+                    let dflags = view.read_u8(off.wrapping_add(4));
+                    let seg_num = view.read_u16(off.wrapping_add(6));
+                    let reg_base = view.read_u64(off.wrapping_add(8));
+                    if (dflags & !1u8) != 0 {
+                        fatal_halt("FATAL: ACPI DMAR DRHD reserved flag bit set\n");
+                    }
+                    if seg_num != 0 {
+                        fatal_halt("FATAL: ACPI DMAR DRHD on unsupported PCI segment != 0\n");
+                    }
+                    if reg_base == 0 || (reg_base & 0xFFFu64) != 0 {
+                        fatal_halt("FATAL: ACPI DMAR DRHD register base zero or unaligned\n");
+                    }
+                    // Exhaustively validate every device-scope entry inside this DRHD (fail-closed!)
+                    let mut ds = off.wrapping_add(16);
+                    let ds_end = off.wrapping_add(slen);
+                    let mut scope_count = 0u32;
+                    let mut scope_exact_igpu = false;
+                    let mut bus0_mask = [0u64; 4];
+                    while ds < ds_end {
+                        if ds.wrapping_add(8) > ds_end {
+                            fatal_halt("FATAL: ACPI DMAR DRHD truncated device-scope entry\n");
+                        }
+                        let dtype = view.read_u8(ds);
+                        let dlen = view.read_u8(ds.wrapping_add(1)) as usize;
+                        if dlen < 8 || ((dlen - 6) & 1) != 0 || ds.wrapping_add(dlen) > ds_end {
+                            fatal_halt("FATAL: ACPI DMAR DRHD malformed device-scope length\n");
+                        }
+                        if dtype == 1 && dlen == 8 {
+                            let sbus = view.read_u8(ds.wrapping_add(5));
+                            let sdev = view.read_u8(ds.wrapping_add(6));
+                            let sfn = view.read_u8(ds.wrapping_add(7));
+                            if sbus == 0 && sdev < 32 && sfn < 8 {
+                                let devfn = ((sdev as usize) << 3) | (sfn as usize);
+                                bus0_mask[devfn >> 6] |= 1u64 << (devfn & 63);
+                                if sdev == 2 && sfn == 0 {
+                                    scope_exact_igpu = true;
+                                }
+                            }
+                        }
+                        scope_count = scope_count.wrapping_add(1);
+                        ds = ds.wrapping_add(dlen);
+                    }
+                    let incl_all = (dflags & 1) != 0;
+                    let is_igpu_only = !incl_all && scope_count == 1 && scope_exact_igpu;
                     if info.dmar0_base == 0 {
                         info.dmar0_base = reg_base;
-                        info.dmar0_incl_all = (dflags & 1) != 0;
+                        info.dmar0_seg = seg_num;
+                        info.dmar0_incl_all = incl_all;
                         info.dmar0_igpu_only_scope = is_igpu_only;
+                        info.dmar0_bus0_scope_mask = bus0_mask;
                     } else if info.dmar1_base == 0 {
+                        if reg_base == info.dmar0_base {
+                            fatal_halt("FATAL: ACPI DMAR declared duplicate DRHD register base\n");
+                        }
                         info.dmar1_base = reg_base;
-                        info.dmar1_incl_all = (dflags & 1) != 0;
+                        info.dmar1_seg = seg_num;
+                        info.dmar1_incl_all = incl_all;
                         info.dmar1_igpu_only_scope = is_igpu_only;
                     }
-                } else if stype == 1 && slen >= 24 {
+                } else if stype == 1 {
+                    if slen < 24 {
+                        fatal_halt("FATAL: ACPI DMAR RMRR structure shorter than 24 bytes\n");
+                    }
                     // ACPI DMAR RMRR (type 1): collect reserved memory ranges scoped to iGPU {00:02.0}
-                    let seg_num = r_u16(tbl, off.wrapping_add(6));
-                    let r_base = r_u64(tbl, off.wrapping_add(8));
-                    let r_limit = r_u64(tbl, off.wrapping_add(16));
+                    let seg_num = view.read_u16(off.wrapping_add(6));
+                    let r_base = view.read_u64(off.wrapping_add(8));
+                    let r_limit = view.read_u64(off.wrapping_add(16));
                     if seg_num == 0 && r_base <= r_limit {
                         let mut ds = off.wrapping_add(24);
                         let end = off.wrapping_add(slen);
                         let mut matches_igpu = false;
-                        while ds.wrapping_add(8) <= end {
-                            let dtype = r_u8(tbl, ds);
-                            let dlen = r_u8(tbl, ds.wrapping_add(1)) as usize;
-                            if dlen < 8 || ds.wrapping_add(dlen) > end {
-                                break;
+                        while ds < end {
+                            if ds.wrapping_add(8) > end {
+                                fatal_halt("FATAL: ACPI DMAR RMRR truncated device-scope entry\n");
+                            }
+                            let dtype = view.read_u8(ds);
+                            let dlen = view.read_u8(ds.wrapping_add(1)) as usize;
+                            if dlen < 8 || ((dlen - 6) & 1) != 0 || ds.wrapping_add(dlen) > end {
+                                fatal_halt("FATAL: ACPI DMAR RMRR malformed device-scope length\n");
                             }
                             if dtype == 1
                                 && dlen == 8
-                                && r_u8(tbl, ds.wrapping_add(5)) == 0
-                                && r_u8(tbl, ds.wrapping_add(6)) == 2
-                                && r_u8(tbl, ds.wrapping_add(7)) == 0
+                                && view.read_u8(ds.wrapping_add(5)) == 0
+                                && view.read_u8(ds.wrapping_add(6)) == 2
+                                && view.read_u8(ds.wrapping_add(7)) == 0
                             {
                                 matches_igpu = true;
-                                break;
                             }
                             ds = ds.wrapping_add(dlen);
                         }
@@ -575,33 +693,59 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
                 off = off.wrapping_add(slen);
             }
         } else if s0 == b'M' && s1 == b'C' && s2 == b'F' && s3 == b'G' {
-            if tlen > 65536 || !acpi_checksum_ok(tbl, tlen) {
-                fatal_halt("FATAL: ACPI MCFG table checksum invalid\n");
+            mcfg_tables_seen = mcfg_tables_seen.wrapping_add(1);
+            if mcfg_tables_seen > 1 {
+                fatal_halt("FATAL: ACPI XSDT declared duplicate MCFG tables\n");
             }
+            if !validate_mcfg_bounds(tlen) || !acpi_checksum_ok(tbl, tlen) {
+                fatal_halt("FATAL: ACPI MCFG table length/checksum invalid\n");
+            }
+            let view = AcpiTableView::new(tbl, tlen);
             info.has_mcfg = true;
             let n_allocs = tlen.saturating_sub(44) / 16;
             if n_allocs > 1 {
                 fatal_halt("FATAL: ACPI MCFG declared >1 PCIe ECAM segment; refusing unsealed segment\n");
             }
-            if tlen >= 60 {
-                info.ecam_base = r_u64(tbl, 44);
-                info.ecam_end_bus = ptr::read_unaligned(tbl.add(55));
+            if n_allocs == 1 {
+                let ecam_base = view.read_u64(44);
+                let ecam_seg = view.read_u16(52);
+                let ecam_start_bus = view.read_u8(54);
+                let ecam_end_bus = view.read_u8(55);
+                if ecam_seg != 0 || ecam_start_bus != 0 || ecam_base == 0 {
+                    fatal_halt("FATAL: ACPI MCFG non-zero PCI segment/start_bus or zero base rejected\n");
+                }
+                info.ecam_base = ecam_base;
+                info.ecam_seg = ecam_seg;
+                info.ecam_start_bus = ecam_start_bus;
+                info.ecam_end_bus = ecam_end_bus;
             }
         } else if s0 == b'A' && s1 == b'P' && s2 == b'I' && s3 == b'C' {
-            if tlen > 65536 || !acpi_checksum_ok(tbl, tlen) {
-                fatal_halt("FATAL: ACPI MADT table checksum invalid\n");
+            madt_tables_seen = madt_tables_seen.wrapping_add(1);
+            if madt_tables_seen > 1 {
+                fatal_halt("FATAL: ACPI XSDT declared duplicate MADT tables\n");
             }
-            info.has_pcat_pic = (r_u32(tbl, 40) & 1) != 0;
+            // Daybreak #3 Finding #4: enforce 44-byte MADT fixed-header minimum BEFORE offset 40 read!
+            if !validate_madt_bounds(tlen) || !acpi_checksum_ok(tbl, tlen) {
+                fatal_halt("FATAL: ACPI MADT table shorter than 44-byte fixed header or checksum invalid\n");
+            }
+            let view = AcpiTableView::new(tbl, tlen);
+            info.has_pcat_pic = (view.read_u32(40) & 1) != 0;
             let mut off = 44usize;
             let mut ioapic_seen = 0usize;
-            while off.wrapping_add(2) <= tlen {
-                let et = r_u8(tbl, off);
-                let el = r_u8(tbl, off.wrapping_add(1)) as usize;
-                if el < 2 || off.wrapping_add(el) > tlen {
-                    break;
+            while off < tlen {
+                if off.wrapping_add(2) > tlen {
+                    fatal_halt("FATAL: ACPI MADT truncated sub-entry header\n");
                 }
-                if et == 1 && el >= 12 {
-                    let base_addr = r_u32(tbl, off.wrapping_add(4)) as u64;
+                let et = view.read_u8(off);
+                let el = view.read_u8(off.wrapping_add(1)) as usize;
+                if el < 2 || off.wrapping_add(el) > tlen {
+                    fatal_halt("FATAL: ACPI MADT malformed sub-entry length\n");
+                }
+                if et == 1 {
+                    if el < 12 {
+                        fatal_halt("FATAL: ACPI MADT IOAPIC entry shorter than 12 bytes\n");
+                    }
+                    let base_addr = view.read_u32(off.wrapping_add(4)) as u64;
                     if ioapic_seen == 0 {
                         info.ioapic_base = base_addr;
                     } else if base_addr != info.ioapic_base {
@@ -615,7 +759,6 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
     }
     info
 }
-
 
 #[derive(Copy, Clone)]
 pub(crate) struct PeSection {

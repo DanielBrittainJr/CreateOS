@@ -27,6 +27,13 @@
         "size": 37962752,
         "sha256": "2f93abc19ae65237c701f75a7347f724ca7ea34e4e933700cde8df11a6dc0ebe"
       }
+    },
+    "sysroot_manifest": {
+      "path": "tools/sysroot.lock.json",
+      "size": 66792,
+      "sha256": "73688208e873fcb09af90d963ffc666aa7492cc7c95f94ce23013d8819d08b96",
+      "closure_sha256": "0c3d159f89d00ca13533dae849ea7f39175c8ad92f55953697ddd8e22bf4c62d",
+      "file_count": 329
     }
   },
   "verus_core": {

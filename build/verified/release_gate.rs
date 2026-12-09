@@ -358,4 +358,256 @@ pub fn can_publish(
         && total_blocking(source, image) == 0
 }
 
+
+/// Named host-side runtime oracle slot identifiers (Daybreak #3 Finding #2):
+///   0 = Normal Boot QMP + TCG host oracle (bound to exact release `BOOTX64.EFI` Key)
+///   1..=6 = 6 distinct planted-fault variants (each bound to its own distinct EFI Key)
+pub const ORACLE_SLOT_COUNT: usize = 7;
+
+#[derive(Copy, Clone)]
+pub struct NamedOracleSlot {
+    pub slot_id: u8,
+    pub populated: bool,
+    pub artifact_key: Key,
+    pub host_oracle_passed: bool,
+}
+
+impl NamedOracleSlot {
+    pub fn empty(slot_id: u8) -> (s: Self)
+        ensures
+            s.slot_id == slot_id,
+            !s.populated,
+            !s.host_oracle_passed,
+    {
+        NamedOracleSlot {
+            slot_id,
+            populated: false,
+            artifact_key: Key(0, 0, 0, 0),
+            host_oracle_passed: false,
+        }
+    }
+}
+
+/// Verus-verified runtime host-oracle suite binding the release image digest + all 6
+/// distinct planted-fault variant digests to their named independent host-oracle verdicts.
+pub struct RuntimeOracleSuite {
+    pub release_key: Key,
+    pub slots: Vec<NamedOracleSlot>,
+}
+
+impl RuntimeOracleSuite {
+    pub closed spec fn wf(&self) -> bool {
+        self.slots.len() == ORACLE_SLOT_COUNT
+    }
+
+    pub closed spec fn slot_verified_at(&self, idx: int) -> bool {
+        0 <= idx < ORACLE_SLOT_COUNT
+        && self.slots@[idx].populated
+        && self.slots@[idx].slot_id == idx as u8
+        && self.slots@[idx].host_oracle_passed
+        && (if idx == 0 {
+                self.slots@[idx].artifact_key == self.release_key
+            } else {
+                self.slots@[idx].artifact_key != self.release_key
+            })
+    }
+
+    pub closed spec fn variant_keys_distinct(&self) -> bool {
+        forall|i: int, j: int|
+            0 <= i < ORACLE_SLOT_COUNT && 0 <= j < ORACLE_SLOT_COUNT && i != j ==>
+                self.slots@[i].artifact_key != self.slots@[j].artifact_key
+    }
+
+    pub closed spec fn all_verified_spec(&self, target_key: Key) -> bool {
+        self.wf()
+        && self.release_key == target_key
+        && (forall|i: int| 0 <= i < ORACLE_SLOT_COUNT ==> self.slot_verified_at(i))
+        && self.variant_keys_distinct()
+    }
+
+    pub fn new(release_key: Key) -> (s: Self)
+        ensures
+            s.wf(),
+            s.release_key == release_key,
+    {
+        let mut slots: Vec<NamedOracleSlot> = Vec::with_capacity(ORACLE_SLOT_COUNT);
+        let mut i: usize = 0;
+        while i < ORACLE_SLOT_COUNT
+            invariant
+                i <= ORACLE_SLOT_COUNT,
+                slots.len() == i,
+            decreases ORACLE_SLOT_COUNT - i,
+        {
+            slots.push(NamedOracleSlot::empty(i as u8));
+            i += 1;
+        }
+        RuntimeOracleSuite { release_key, slots }
+    }
+
+    /// Record a named independent host-oracle verdict bound to an exact EFI artifact digest.
+    /// Rejects out-of-range slots, duplicate writes, release-key mismatch on slot 0, or
+    /// reusing the release key / another variant's key on planted-fault slots 1..=6.
+    pub fn record_named_slot(
+        &mut self,
+        slot_id: usize,
+        artifact_key: Key,
+        host_oracle_passed: bool,
+    ) -> (accepted: bool)
+        ensures
+            old(self).wf() ==> final(self).wf(),
+            final(self).release_key == old(self).release_key,
+            accepted ==> final(self).wf(),
+    {
+        if self.slots.len() != ORACLE_SLOT_COUNT || slot_id >= ORACLE_SLOT_COUNT {
+            return false;
+        }
+        if self.slots[slot_id].populated {
+            return false;
+        }
+        if slot_id == 0 {
+            if !artifact_key.same(self.release_key) {
+                return false;
+            }
+        } else {
+            if artifact_key.same(self.release_key) {
+                return false;
+            }
+        }
+        let mut k: usize = 0;
+        while k < ORACLE_SLOT_COUNT
+            invariant
+                k <= ORACLE_SLOT_COUNT,
+                self.slots.len() == ORACLE_SLOT_COUNT,
+            decreases ORACLE_SLOT_COUNT - k,
+        {
+            if k != slot_id && self.slots[k].populated && self.slots[k].artifact_key.same(artifact_key) {
+                return false;
+            }
+            k += 1;
+        }
+        let entry = NamedOracleSlot {
+            slot_id: slot_id as u8,
+            populated: true,
+            artifact_key,
+            host_oracle_passed,
+        };
+        let mut next_slots: Vec<NamedOracleSlot> = Vec::with_capacity(ORACLE_SLOT_COUNT);
+        let mut j: usize = 0;
+        while j < ORACLE_SLOT_COUNT
+            invariant
+                j <= ORACLE_SLOT_COUNT,
+                self.slots.len() == ORACLE_SLOT_COUNT,
+                next_slots.len() == j,
+            decreases ORACLE_SLOT_COUNT - j,
+        {
+            if j == slot_id {
+                next_slots.push(entry);
+            } else {
+                next_slots.push(self.slots[j]);
+            }
+            j += 1;
+        }
+        self.slots = next_slots;
+        true
+    }
+
+    pub fn all_verified_for(&self, target_key: Key) -> (yes: bool)
+        ensures
+            yes == self.all_verified_spec(target_key),
+    {
+        if self.slots.len() != ORACLE_SLOT_COUNT || !self.release_key.same(target_key) {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < ORACLE_SLOT_COUNT
+            invariant
+                i <= ORACLE_SLOT_COUNT,
+                self.wf(),
+                self.release_key == target_key,
+                forall|m: int| 0 <= m < i as int ==> self.slot_verified_at(m),
+            decreases ORACLE_SLOT_COUNT - i,
+        {
+            let s = self.slots[i];
+            if !s.populated || s.slot_id != i as u8 || !s.host_oracle_passed {
+                proof { assert(!self.slot_verified_at(i as int)); }
+                return false;
+            }
+            if i == 0 {
+                if !s.artifact_key.same(self.release_key) {
+                    proof { assert(!self.slot_verified_at(i as int)); }
+                    return false;
+                }
+            } else {
+                if s.artifact_key.same(self.release_key) {
+                    proof { assert(!self.slot_verified_at(i as int)); }
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        let mut a: usize = 0;
+        while a < ORACLE_SLOT_COUNT
+            invariant
+                a <= ORACLE_SLOT_COUNT,
+                self.wf(),
+                self.release_key == target_key,
+                forall|m: int| 0 <= m < ORACLE_SLOT_COUNT ==> self.slot_verified_at(m),
+                forall|x: int, y: int|
+                    0 <= x < a as int && 0 <= y < ORACLE_SLOT_COUNT && x != y ==>
+                        self.slots@[x].artifact_key != self.slots@[y].artifact_key,
+            decreases ORACLE_SLOT_COUNT - a,
+        {
+            let mut b: usize = 0;
+            while b < ORACLE_SLOT_COUNT
+                invariant
+                    a < ORACLE_SLOT_COUNT,
+                    b <= ORACLE_SLOT_COUNT,
+                    self.wf(),
+                    self.release_key == target_key,
+                    forall|m: int| 0 <= m < ORACLE_SLOT_COUNT ==> self.slot_verified_at(m),
+                    forall|x: int, y: int|
+                        0 <= x < a as int && 0 <= y < ORACLE_SLOT_COUNT && x != y ==>
+                            self.slots@[x].artifact_key != self.slots@[y].artifact_key,
+                    forall|y: int|
+                        0 <= y < b as int && a as int != y ==>
+                            self.slots@[a as int].artifact_key != self.slots@[y].artifact_key,
+                decreases ORACLE_SLOT_COUNT - b,
+            {
+                if a != b && self.slots[a].artifact_key.same(self.slots[b].artifact_key) {
+                    proof {
+                        assert(self.slots@[a as int].artifact_key == self.slots@[b as int].artifact_key);
+                        assert(!self.variant_keys_distinct());
+                    }
+                    return false;
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+        true
+    }
+}
+
+/// Authoritative publication decision requiring BOTH source+image Verus gates AND the
+/// independent host-side runtime oracle suite across the release image + all 6 distinct variants.
+pub fn can_publish_with_oracle(
+    source: &Gate,
+    source_key: Key,
+    source_generation: u64,
+    image: &Gate,
+    image_key: Key,
+    image_generation: u64,
+    oracle: &RuntimeOracleSuite,
+) -> (yes: bool)
+    ensures
+        yes == (source.identity() == (source_key, source_generation)
+            && source.all_passed()
+            && image.identity() == (image_key, image_generation)
+            && image.all_passed()
+            && oracle.all_verified_spec(image_key)),
+{
+    can_publish(source, source_key, source_generation, image, image_key, image_generation)
+        && oracle.all_verified_for(image_key)
+}
+
 } // verus!

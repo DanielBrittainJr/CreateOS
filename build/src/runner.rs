@@ -503,6 +503,7 @@ pub fn prove_verus_crate(
 
     let mut tool_hashes: BTreeMap<String, String> = BTreeMap::new();
     tool_hashes.insert("rustc.exe".into(), lock.rustc_exe()?.sha256.clone());
+    tool_hashes.insert("sysroot_closure".into(), lock.sysroot_closure_sha256.clone());
     for (k, v) in verus_files {
         tool_hashes.insert(format!("verus_{mode}/{k}"), v.sha256.clone());
     }
@@ -539,7 +540,7 @@ pub fn prove_verus_crate(
 
     let job_name = format!("verus:{mode}:{crate_name}");
     let cache_key = compute_recipe_key(
-        "verus-prove-v1",
+        "verus-prove-v2",
         &job_name,
         &tool_hashes,
         &canonical_args,
@@ -566,6 +567,8 @@ pub fn prove_verus_crate(
     }
 
     let mut cmd_args: Vec<String> = vec![
+        "--sysroot".into(),
+        lock.sysroot_dir.to_string_lossy().into_owned(),
         rs_file.to_string_lossy().into_owned(),
         "--crate-name".into(),
         crate_name.into(),
@@ -696,6 +699,7 @@ pub fn compile_rustc_with_depfile(
 ) -> Result<RustcRunResult, String> {
     let mut tool_hashes: BTreeMap<String, String> = BTreeMap::new();
     tool_hashes.insert("rustc.exe".into(), lock.rustc_exe()?.sha256.clone());
+    tool_hashes.insert("sysroot_closure".into(), lock.sysroot_closure_sha256.clone());
     tool_hashes.insert("rust-lld.exe".into(), lock.lld_exe()?.sha256.clone());
 
     let mut declared_inputs_labeled: Vec<(String, PathBuf)> =
@@ -707,7 +711,7 @@ pub fn compile_rustc_with_depfile(
     }
 
     let cache_key = compute_recipe_key(
-        "rustc-depfile-v2",
+        "rustc-depfile-v3",
         job_name,
         &tool_hashes,
         rustc_args,
@@ -739,7 +743,11 @@ pub fn compile_rustc_with_depfile(
     }
     let _ = fs::remove_file(&primary_out.1);
 
-    let mut cmd_args = rustc_args.to_vec();
+    let mut cmd_args = vec![
+        "--sysroot".into(),
+        lock.sysroot_dir.to_string_lossy().into_owned(),
+    ];
+    cmd_args.extend(rustc_args.iter().cloned());
     cmd_args.push(format!(
         "--emit=dep-info={},link={}",
         depfile_path.display(),

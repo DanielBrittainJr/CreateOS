@@ -1,8 +1,8 @@
-<img src="docs/assets/createos-blackhole.webp" alt="Black hole rendered during boot in CreateOS v1" />
+<img src="docs/assets/createos-blackhole.webp" alt="" />
 
 *Rendered during boot in CreateOS v1.*
 
-<img src="docs/assets/createos-banner.png" alt="CreateOS" />
+<img src="docs/assets/createos-banner.png" alt="" />
 
 **CreateOS** is a bare-metal microkernel written in Rust whose core security, scheduling, and code-validation logic is mathematically proved in [Verus](https://github.com/verus-lang/verus).
 

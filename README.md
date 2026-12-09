@@ -31,6 +31,8 @@ Milestone 1 is a bare-metal x86-64 microkernel written in Rust (not a general-pu
 <details>
 <summary><strong>Why CreateOS Exists</strong> — from a game, to a game engine, to an operating system</summary>
 
+> **How do I make it impossible for the agent to make mistakes regardless of intelligence?**
+
 I started out trying to build a game. That turned into a game engine, which turned into an operating system.
 
 The whole time I was chasing one idea: AI agents were already smart enough — they just needed environments that enabled them, that *empowered* them to freely create and innovate without making mistakes, the same way real people do. During my engine rewrite I discovered you can design a codebase whose *structure* prevents mistakes on its own — no brittle rules or code conventions you have to remember and constantly worry about.

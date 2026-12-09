@@ -27,6 +27,9 @@
 
 #![no_std]
 
+extern crate sha256;
+
+use sha256::Sha256Digest;
 use validator::LiveSwapSlot;
 use vstd::prelude::*;
 
@@ -77,6 +80,7 @@ pub struct DomainEntry {
     pub torn: bool,
     pub admitted_version: u64,
     pub admitted_hash: u64,
+    pub admitted_sha256: Sha256Digest,
     pub consecutive_smi_sheds: u64,
 }
 
@@ -95,6 +99,7 @@ impl DomainEntry {
             torn: false,
             admitted_version: 0,
             admitted_hash: 0,
+            admitted_sha256: Sha256Digest::ZERO,
             consecutive_smi_sheds: 0,
         }
     }
@@ -346,6 +351,7 @@ impl BeatScheduler {
                 Ok(slot) => {
                     &&& slot as int == old(self).count_spec()
                     &&& final(self).count_spec() == old(self).count_spec() + 1
+                    &&& final(self).current_beat_spec() == old(self).current_beat_spec()
                     &&& final(self).used_budget_spec() == old(self).used_budget_spec() + budget_ticks
                     &&& final(self).used_budget_spec() <= final(self).beat_budget_spec()
                     &&& final(self).entry_at_spec(slot as int).dom_id == dom_id
@@ -361,6 +367,7 @@ impl BeatScheduler {
                 }
                 Err(_) => *final(self) == *old(self),
             }
+        no_unwind
     {
         proof { use_type_invariant(&*self); }
         if self.count >= MAX_SCHED_DOMAINS {
@@ -411,6 +418,7 @@ impl BeatScheduler {
             torn: false,
             admitted_version: 1,
             admitted_hash: 0,
+            admitted_sha256: Sha256Digest::ZERO,
             consecutive_smi_sheds: 0,
         };
         let mut next_entries = self.entries;
@@ -446,6 +454,7 @@ impl BeatScheduler {
                 }
                 None => *final(self) == *old(self),
             }
+        no_unwind
     {
         proof { use_type_invariant(&*self); }
         if self.current_beat == u64::MAX {
@@ -489,6 +498,7 @@ impl BeatScheduler {
                     && self.entry_at_spec(j).clean_beat == self.current_beat_spec()
                 )
             ),
+        no_unwind
     {
         proof { use_type_invariant(self); }
         if slot >= self.count || slot >= MAX_SCHED_DOMAINS {
@@ -556,6 +566,7 @@ impl BeatScheduler {
                 }
                 Err(_) => *final(self) == *old(self),
             }
+        no_unwind
     {
         proof { use_type_invariant(&*self); }
         if slot >= self.count || slot >= MAX_SCHED_DOMAINS {
@@ -633,6 +644,7 @@ impl BeatScheduler {
                 }
                 Err(_) => *final(self) == *old(self),
             }
+        no_unwind
     {
         proof { use_type_invariant(&*self); }
         if slot >= self.count || slot >= MAX_SCHED_DOMAINS {
@@ -714,6 +726,7 @@ impl BeatScheduler {
                         final(self).entry_at_spec(k) == old(self).entry_at_spec(k)
             ),
             !ok ==> *final(self) == *old(self),
+        no_unwind
     {
         proof { use_type_invariant(&*self); }
         if slot >= self.count || slot >= MAX_SCHED_DOMAINS {
@@ -757,14 +770,17 @@ impl BeatScheduler {
                 && live_slot.spec_len() >= 2
                 && live_slot.spec_version() >= 1
                 && live_slot.spec_hash() != 0
+                && live_slot.spec_sha256().is_nonzero_spec()
                 && final(self).entry_at_spec(slot as int) == DomainEntry {
                     admitted_version: live_slot.spec_version(),
                     admitted_hash: live_slot.spec_hash(),
+                    admitted_sha256: live_slot.spec_sha256(),
                     ..old(self).entry_at_spec(slot as int)
                 }
                 && !final(self).entry_at_spec(slot as int).running
                 && final(self).entry_at_spec(slot as int).admitted_version == live_slot.spec_version()
                 && final(self).entry_at_spec(slot as int).admitted_hash == live_slot.spec_hash()
+                && final(self).entry_at_spec(slot as int).admitted_sha256 == live_slot.spec_sha256()
                 && final(self).entry_at_spec(slot as int).dom_id == old(self).entry_at_spec(slot as int).dom_id
                 && final(self).entry_at_spec(slot as int).deps_mask == old(self).entry_at_spec(slot as int).deps_mask
                 && final(self).entry_at_spec(slot as int).budget_ticks == old(self).entry_at_spec(slot as int).budget_ticks
@@ -774,6 +790,7 @@ impl BeatScheduler {
                         final(self).entry_at_spec(k) == old(self).entry_at_spec(k)
             ),
             !ok ==> *final(self) == *old(self),
+        no_unwind
     {
         proof { use_type_invariant(&*self); }
         if slot >= self.count || slot >= MAX_SCHED_DOMAINS {
@@ -781,13 +798,15 @@ impl BeatScheduler {
         }
         let v = live_slot.active_version();
         let h = live_slot.active_hash();
+        let h256 = live_slot.active_sha256();
         let l = live_slot.active_len();
         let mut e = self.entries[slot];
-        if e.running || e.quarantined || e.admitted_hash != 0 || l < 2 || v < 1 || h == 0 {
+        if e.running || e.quarantined || e.admitted_hash != 0 || l < 2 || v < 1 || h == 0 || !h256.is_nonzero() {
             return false;
         }
         e.admitted_version = v;
         e.admitted_hash = h;
+        e.admitted_sha256 = h256;
         proof {
             lemma_sum_budgets_preserved(self.entries@, self.entries@.update(slot as int, e), self.count as int);
         }
@@ -807,8 +826,11 @@ impl BeatScheduler {
                 && live_slot.spec_version() > old(self).entry_at_spec(slot as int).admitted_version
                 && live_slot.spec_hash() != 0
                 && live_slot.spec_hash() != old(self).entry_at_spec(slot as int).admitted_hash
+                && live_slot.spec_sha256().is_nonzero_spec()
+                && live_slot.spec_sha256().words_spec() != old(self).entry_at_spec(slot as int).admitted_sha256.words_spec()
                 && final(self).entry_at_spec(slot as int).admitted_version == live_slot.spec_version()
                 && final(self).entry_at_spec(slot as int).admitted_hash == live_slot.spec_hash()
+                && final(self).entry_at_spec(slot as int).admitted_sha256 == live_slot.spec_sha256()
                 && !final(self).entry_at_spec(slot as int).running
                 && !final(self).entry_at_spec(slot as int).torn
                 && !final(self).entry_at_spec(slot as int).quarantined
@@ -820,10 +842,11 @@ impl BeatScheduler {
                 && final(self).entry_at_spec(slot as int).budget_ticks == old(self).entry_at_spec(slot as int).budget_ticks
                 && final(self).count_spec() == old(self).count_spec()
                 && final(self).current_beat_spec() == old(self).current_beat_spec()
-                && forall|k: int| 0 <= k < final(self).count_spec() && k != slot ==>
+                && forall|k: int| 0 <= k < MAX_SCHED_DOMAINS && k != slot ==>
                         final(self).entry_at_spec(k) == old(self).entry_at_spec(k)
             ),
             !ok ==> *final(self) == *old(self),
+        no_unwind
     {
         proof { use_type_invariant(&*self); }
         if slot >= self.count || slot >= MAX_SCHED_DOMAINS {
@@ -831,9 +854,15 @@ impl BeatScheduler {
         }
         let swap_version = live_slot.active_version();
         let swap_hash = live_slot.active_hash();
+        let swap_sha256 = live_slot.active_sha256();
         let swap_len = live_slot.active_len();
         let mut e = self.entries[slot];
-        if e.torn || e.running || !e.quarantined || swap_len < 2 || swap_version <= e.admitted_version || swap_hash == 0 || swap_hash == e.admitted_hash {
+        if e.torn || e.running || !e.quarantined || swap_len < 2
+            || swap_version <= e.admitted_version
+            || swap_hash == 0 || swap_hash == e.admitted_hash
+            || !swap_sha256.is_nonzero()
+            || swap_sha256.eq_digest(&e.admitted_sha256)
+        {
             return false;
         }
         e.strikes = 0;
@@ -841,6 +870,7 @@ impl BeatScheduler {
         e.has_committed = false;
         e.admitted_version = swap_version;
         e.admitted_hash = swap_hash;
+        e.admitted_sha256 = swap_sha256;
         e.consecutive_smi_sheds = 0;
         proof {
             lemma_sum_budgets_preserved(self.entries@, self.entries@.update(slot as int, e), self.count as int);
@@ -862,8 +892,16 @@ impl BeatScheduler {
                 && live_slot.spec_len() >= 2
                 && live_slot.spec_version() > old(self).entry_at_spec(slot as int).admitted_version
                 && live_slot.spec_hash() != 0
+                && live_slot.spec_sha256().is_nonzero_spec()
+                && final(self).entry_at_spec(slot as int) == DomainEntry {
+                    admitted_version: live_slot.spec_version(),
+                    admitted_hash: live_slot.spec_hash(),
+                    admitted_sha256: live_slot.spec_sha256(),
+                    ..old(self).entry_at_spec(slot as int)
+                }
                 && final(self).entry_at_spec(slot as int).admitted_version == live_slot.spec_version()
                 && final(self).entry_at_spec(slot as int).admitted_hash == live_slot.spec_hash()
+                && final(self).entry_at_spec(slot as int).admitted_sha256 == live_slot.spec_sha256()
                 && final(self).entry_at_spec(slot as int).deps_mask == old(self).entry_at_spec(slot as int).deps_mask
                 && final(self).entry_at_spec(slot as int).budget_ticks == old(self).entry_at_spec(slot as int).budget_ticks
                 && final(self).entry_at_spec(slot as int).dom_id == old(self).entry_at_spec(slot as int).dom_id
@@ -872,10 +910,11 @@ impl BeatScheduler {
                 && !final(self).entry_at_spec(slot as int).quarantined
                 && final(self).count_spec() == old(self).count_spec()
                 && final(self).current_beat_spec() == old(self).current_beat_spec()
-                && forall|k: int| 0 <= k < final(self).count_spec() && k != slot ==>
+                && forall|k: int| 0 <= k < MAX_SCHED_DOMAINS && k != slot ==>
                         final(self).entry_at_spec(k) == old(self).entry_at_spec(k)
             ),
             !ok ==> *final(self) == *old(self),
+        no_unwind
     {
         proof { use_type_invariant(&*self); }
         if slot >= self.count || slot >= MAX_SCHED_DOMAINS {
@@ -883,13 +922,19 @@ impl BeatScheduler {
         }
         let swap_version = live_slot.active_version();
         let swap_hash = live_slot.active_hash();
+        let swap_sha256 = live_slot.active_sha256();
         let swap_len = live_slot.active_len();
         let mut e = self.entries[slot];
-        if e.torn || e.running || e.quarantined || swap_len < 2 || swap_version <= e.admitted_version || swap_hash == 0 {
+        if e.torn || e.running || e.quarantined || swap_len < 2
+            || swap_version <= e.admitted_version
+            || swap_hash == 0
+            || !swap_sha256.is_nonzero()
+        {
             return false;
         }
         e.admitted_version = swap_version;
         e.admitted_hash = swap_hash;
+        e.admitted_sha256 = swap_sha256;
         proof {
             lemma_sum_budgets_preserved(self.entries@, self.entries@.update(slot as int, e), self.count as int);
         }

@@ -23,6 +23,7 @@ use crate::uefi::{pe_page_rights, AcpiInfo, PeLayout};
 
 /// Static KPTI page-table bundle for one Ring-3 domain (11 pages = 44 KiB).
 #[repr(C, align(4096))]
+#[repr(C)]
 struct DomainPtSet {
     pml4: PageTable,
     sup_pdpt: PageTable,
@@ -760,6 +761,21 @@ unsafe fn populate_domain_region_list(rl: &mut RegionList, lapic_base: u64, dom2
         }
         idx = idx.wrapping_add(1);
     }
+    // RT4-01: Register all 11 contiguous #[repr(C)] PageTable frames of DOM1_PT and DOM2_PT as
+    // FrameType::PageTable (2 RegionList entries -> 20/32 total) so `audit_domain_pml4_exhaustive`
+    // verifies every traversed PML4/PDPT/PD/PT frame against `rl`!
+    let d1_pt_base = (ptr::addr_of!(DOM1_PT.pml4) as u64) >> 12;
+    let d1_pt_last = (ptr::addr_of!(DOM1_PT.usr_pt) as u64) >> 12;
+    let d2_pt_base = (ptr::addr_of!(DOM2_PT.pml4) as u64) >> 12;
+    let d2_pt_last = (ptr::addr_of!(DOM2_PT.usr_pt) as u64) >> 12;
+    if d1_pt_last != d1_pt_base.wrapping_add(10) || d2_pt_last != d2_pt_base.wrapping_add(10) {
+        fatal_halt("FATAL: DomainPtSet PageTable layout non-contiguous\n");
+    }
+    if !rl.add_region(d1_pt_base, d1_pt_base.wrapping_add(11), FrameType::PageTable)
+        || !rl.add_region(d2_pt_base, d2_pt_base.wrapping_add(11), FrameType::PageTable)
+    {
+        fatal_halt("FATAL: cap_pt domain PageTable RegionList insert failed\n");
+    }
 }
 
 /// Exhaustive 4-level domain PML4 sweep (ALL 512 entries at every reachable level!), exact
@@ -776,6 +792,14 @@ unsafe fn audit_domain_pml4_exhaustive(
     let mut audited = 0u64;
     let mut seen_pfns = [0u64; 16];
     let mut seen_cnt = 0usize;
+    let mut table_pfns = [0u64; 16];
+    let mut table_cnt = 0usize;
+    let pml4_pfn = (pml4_c as u64) >> 12;
+    if pml4_pfn >= cap_pt::MAX_PFN_39 {
+        fatal_halt("FATAL: domain PML4 root PFN out of 39-bit bounds\n");
+    }
+    table_pfns[0] = pml4_pfn;
+    table_cnt = 1;
     let mut i4 = 0usize;
     while i4 < 512 {
         let e4 = ptr::read_volatile((*pml4_c).0.as_ptr().add(i4));
@@ -788,27 +812,51 @@ unsafe fn audit_domain_pml4_exhaustive(
             if (i4 != 0 && i4 != 2) || (e4 & link_mask) != exp_link {
                 fatal_halt("FATAL: cap_pt exhaustive sweep rejected PML4 link\n");
             }
+            let pdpt_pfn = (e4 & PHYS_ADDR_MASK_4K) >> 12;
+            if pdpt_pfn >= cap_pt::MAX_PFN_39 || table_cnt >= 16 {
+                fatal_halt("FATAL: domain PDPT PFN out of bounds or table overflow\n");
+            }
+            *table_pfns.as_mut_ptr().add(table_cnt) = pdpt_pfn;
+            table_cnt = table_cnt.wrapping_add(1);
             let pdpt_p = (e4 & PHYS_ADDR_MASK_4K) as *const PageTable;
+            let mut pdpt_has_child = false;
             let mut i3 = 0usize;
             while i3 < 512 {
                 let e3 = ptr::read_volatile((*pdpt_p).0.as_ptr().add(i3));
                 if e3 != 0 {
+                    pdpt_has_child = true;
                     if (e3 & link_mask) != exp_link || (e3 & PTE_PS) != 0 {
                         fatal_halt("FATAL: cap_pt exhaustive sweep rejected PDPT link\n");
                     }
+                    let pd_pfn = (e3 & PHYS_ADDR_MASK_4K) >> 12;
+                    if pd_pfn >= cap_pt::MAX_PFN_39 || table_cnt >= 16 {
+                        fatal_halt("FATAL: domain PD PFN out of bounds or table overflow\n");
+                    }
+                    *table_pfns.as_mut_ptr().add(table_cnt) = pd_pfn;
+                    table_cnt = table_cnt.wrapping_add(1);
                     let pd_p = (e3 & PHYS_ADDR_MASK_4K) as *const PageTable;
+                    let mut pd_has_child = false;
                     let mut i2 = 0usize;
                     while i2 < 512 {
                         let e2 = ptr::read_volatile((*pd_p).0.as_ptr().add(i2));
                         if e2 != 0 {
+                            pd_has_child = true;
                             if (e2 & link_mask) != exp_link || (e2 & PTE_PS) != 0 {
                                 fatal_halt("FATAL: cap_pt exhaustive sweep rejected PD link\n");
                             }
+                            let pt_pfn = (e2 & PHYS_ADDR_MASK_4K) >> 12;
+                            if pt_pfn >= cap_pt::MAX_PFN_39 || table_cnt >= 16 {
+                                fatal_halt("FATAL: domain PT PFN out of bounds or table overflow\n");
+                            }
+                            *table_pfns.as_mut_ptr().add(table_cnt) = pt_pfn;
+                            table_cnt = table_cnt.wrapping_add(1);
                             let pt_p = (e2 & PHYS_ADDR_MASK_4K) as *const PageTable;
+                            let mut pt_has_leaf = false;
                             let mut i1 = 0usize;
                             while i1 < 512 {
                                 let pte = ptr::read_volatile((*pt_p).0.as_ptr().add(i1));
                                 if pte != 0 {
+                                    pt_has_leaf = true;
                                     let pfn = (pte & PHYS_ADDR_MASK_4K) >> 12;
                                     if !audit_pte_for_view(rl, view, pfn, pte) {
                                         fatal_halt("FATAL: cap_pt exhaustive sweep rejected leaf PTE\n");
@@ -829,17 +877,56 @@ unsafe fn audit_domain_pml4_exhaustive(
                                 }
                                 i1 = i1.wrapping_add(1);
                             }
+                            if !pt_has_leaf {
+                                fatal_halt("FATAL: empty present PT frame in domain CR3\n");
+                            }
                         }
                         i2 = i2.wrapping_add(1);
                     }
+                    if !pd_has_child {
+                        fatal_halt("FATAL: empty present PD frame in domain CR3\n");
+                    }
                 }
                 i3 = i3.wrapping_add(1);
+            }
+            if !pdpt_has_child {
+                fatal_halt("FATAL: empty present PDPT frame in domain CR3\n");
             }
         }
         i4 = i4.wrapping_add(1);
     }
     if seen_cnt != 11 {
         fatal_halt("FATAL: domain CR3 leaf count != exact 11 (7 KPTI sup + 4 user)\n");
+    }
+    // RT4-01: Verify every traversed intermediate table PFN is a registered FrameType::PageTable
+    // AND pairwise distinct (closing intermediate-to-intermediate aliasing and stray-frame links!)
+    let mut ta = 0usize;
+    while ta < table_cnt {
+        let tp = *table_pfns.as_ptr().add(ta);
+        if rl.lookup(tp) != FrameType::PageTable {
+            fatal_halt("FATAL: domain CR3 intermediate frame is not registered FrameType::PageTable\n");
+        }
+        let mut tb = ta.wrapping_add(1);
+        while tb < table_cnt {
+            if tp == *table_pfns.as_ptr().add(tb) {
+                fatal_halt("FATAL: duplicate intermediate page-table PFN aliased in domain CR3\n");
+            }
+            tb = tb.wrapping_add(1);
+        }
+        ta = ta.wrapping_add(1);
+    }
+    // Verify zero aliasing between any leaf PFN and any intermediate page-table PFN (PML4/PDPT/PD/PT)
+    let mut li = 0usize;
+    while li < seen_cnt {
+        let lp = *seen_pfns.as_ptr().add(li);
+        let mut ti = 0usize;
+        while ti < table_cnt {
+            if lp == *table_pfns.as_ptr().add(ti) {
+                fatal_halt("FATAL: domain leaf PFN aliases an intermediate page-table PFN\n");
+            }
+            ti = ti.wrapping_add(1);
+        }
+        li = li.wrapping_add(1);
     }
     let mut n = 0usize;
     while n < 4 {

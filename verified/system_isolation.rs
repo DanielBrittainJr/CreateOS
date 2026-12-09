@@ -31,10 +31,14 @@
 #![no_std]
 
 extern crate cap_pt;
+extern crate sha256;
 extern crate validator;
 extern crate sched;
+extern crate sys_gov;
 extern crate block_ir;
 extern crate block_emit;
+
+use sha256::{sha256_bytes, spec_sha256, Sha256Digest};
 
 use vstd::prelude::*;
 
@@ -267,6 +271,9 @@ spec fn sys_slot_wf(
         &&& eb.digest_spec() == spec_block_digest(eb.bytes_spec())
         &&& eb.digest_spec() == ls.spec_hash()
         &&& eb.digest_spec() == e.admitted_hash
+        &&& ls.spec_sha256() == e.admitted_sha256
+        &&& e.admitted_sha256.words_spec() =~= spec_sha256(eb.bytes_spec())
+        &&& e.admitted_sha256.is_nonzero_spec()
         &&& ls.spec_version() == e.admitted_version
         &&& ls.spec_len() >= 2
         &&& ls.spec_hash() != 0
@@ -857,6 +864,7 @@ impl SysState {
                     assert(new_e.dom_id == old_e.dom_id);
                     assert(new_e.deps_mask == old_e.deps_mask);
                     assert(new_e.admitted_hash == old_e.admitted_hash);
+                    assert(new_e.admitted_sha256 == old_e.admitted_sha256);
                     assert(new_e.admitted_version == old_e.admitted_version);
                 }
             };
@@ -964,6 +972,7 @@ impl SysState {
                     assert(new_e.dom_id == old_e.dom_id);
                     assert(new_e.deps_mask == old_e.deps_mask);
                     assert(new_e.admitted_hash == old_e.admitted_hash);
+                    assert(new_e.admitted_sha256 == old_e.admitted_sha256);
                     assert(new_e.admitted_version == old_e.admitted_version);
                 }
             };
@@ -1008,6 +1017,8 @@ impl SysState {
                     &&& final(self).block_at_spec(slot as int) == Some(new_block)
                     &&& final(self).live_slot_at_spec(slot as int).spec_hash() == rep.digest
                     &&& final(self).entry_at_spec(slot as int).admitted_hash == rep.digest
+                    &&& final(self).live_slot_at_spec(slot as int).spec_sha256() == rep.sha256
+                    &&& final(self).entry_at_spec(slot as int).admitted_sha256 == rep.sha256
                     &&& !final(self).entry_at_spec(slot as int).quarantined
                     &&& final(self).table_view_spec() == old(self).table_view_spec()
                     &&& final(self).regions_spec() == old(self).regions_spec()
@@ -1618,6 +1629,7 @@ pub open spec fn abs_slot_wf(st: AbsSysState, d: int) -> bool {
         &&& spec_stream_valid(eb.bytes_spec(), 0, MAX_BLOCK_INSNS as int)
         &&& spec_stream_branches_aligned(eb.bytes_spec(), 0)
         &&& eb.digest_spec() == e.admitted_hash
+        &&& e.admitted_sha256.words_spec() =~= spec_sha256(eb.bytes_spec())
         &&& st.regions.ft_at(code_pfn_spec(d)) == (FrameType::UserCode { dom: d as u16 })
         &&& is_owned_column_ft(st.regions.ft_at(col_pfn_spec(d)), d)
         &&& (forall|c: int| 0 <= c < MAX_COLS && col_in_mask(b.read_mask_spec(), c) ==> (
@@ -1856,6 +1868,7 @@ proof fn lemma_abs_path_to_mf(st: AbsSysState, p: Seq<int>, k: nat)
     }
 }
 
+#[verifier::rlimit(25)]
 proof fn lemma_abs_valid_path_splice(st: AbsSysState, p: Seq<int>, i: int, j: int) -> (shorter: Seq<int>)
     requires
         abs_valid_path(st, p),
@@ -2801,11 +2814,17 @@ pub fn prove_three_domain_witness_non_vacuous() -> (ok: bool)
 
     let ls_dummy = LiveSwapSlot::new();
     let e_empty = DomainEntry::empty();
+    let h0 = sha256_bytes(eb0.as_bytes());
+    let h1 = sha256_bytes(eb1.as_bytes());
+    let h2 = sha256_bytes(eb2.as_bytes());
 
     proof {
         b0.lemma_block_wf();
         b1.lemma_block_wf();
         b2.lemma_block_wf();
+        eb0.lemma_emitted_wf();
+        eb1.lemma_emitted_wf();
+        eb2.lemma_emitted_wf();
         assert(domain_can_read_col(1u16, 1u64 << 1u64)) by {
             assert((((1u64 << 1u64) >> 1u64) & 1u64) == 1u64) by (bit_vector);
         };
@@ -2813,19 +2832,19 @@ pub fn prove_three_domain_witness_non_vacuous() -> (ok: bool)
             active: true, dom_id: 0u16, budget_ticks: 100u64, deps_mask: 0u16,
             strikes: 0u8, quarantined: false, has_committed: false, clean_beat: 0u64,
             running: false, torn: false, admitted_version: 1u64,
-            admitted_hash: eb0.digest_spec(), consecutive_smi_sheds: 0u64,
+            admitted_hash: eb0.digest_spec(), admitted_sha256: h0, consecutive_smi_sheds: 0u64,
         };
         let e1 = DomainEntry {
             active: true, dom_id: 1u16, budget_ticks: 100u64, deps_mask: 1u16,
             strikes: 0u8, quarantined: false, has_committed: false, clean_beat: 0u64,
             running: false, torn: false, admitted_version: 1u64,
-            admitted_hash: eb1.digest_spec(), consecutive_smi_sheds: 0u64,
+            admitted_hash: eb1.digest_spec(), admitted_sha256: h1, consecutive_smi_sheds: 0u64,
         };
         let e2 = DomainEntry {
             active: true, dom_id: 2u16, budget_ticks: 100u64, deps_mask: 0u16,
             strikes: 0u8, quarantined: false, has_committed: false, clean_beat: 0u64,
             running: false, torn: false, admitted_version: 1u64,
-            admitted_hash: eb2.digest_spec(), consecutive_smi_sheds: 0u64,
+            admitted_hash: eb2.digest_spec(), admitted_sha256: h2, consecutive_smi_sheds: 0u64,
         };
         let entries = Seq::new(MAX_SYS_DOMAINS as nat, |d: int|
             if d == 0 { e0 } else if d == 1 { e1 } else if d == 2 { e2 } else { e_empty }
@@ -2979,6 +2998,405 @@ proof fn lemma_no_escape_from_sink(st: SysState, p: Seq<int>)
         assert(pref.last() == 2);
         assert(direct_flow(st, 2, p.last()));
     }
+}
+
+// ===========================================================================
+// 9. Phase 3 Track 1 — Kernel Beat-Loop Refinement (`T7`) over `sys_gov::KernelSystemGovernor`
+// ===========================================================================
+//
+// `sys_gov::KernelSystemGovernor` is the compact, Gate-6-safe (`< 2.5 KiB` stack frames)
+// Layer-0 Ring-0 kernel controller linked into `BOOTX64.EFI`. Below we formally prove
+// that every beat-loop transition of `sys_gov::KernelSystemGovernor` forward-simulates
+// `AbsSysState` (`proj_gov`) bit-for-bit, and inherits full 4-level KPTI isolation:
+//   - `theorem_governor_begin_beat_refines_sys`
+//   - `theorem_governor_hw_step_refines_sys`
+//   - `theorem_governor_reset_torn_refines_sys`
+//   - `theorem_governor_4level_kpti_isolation`
+
+/// Abstract projection of `sys_gov::KernelSystemGovernor` (matching `proj_gov(AbsSysState)`).
+pub struct AbsGovState {
+    pub count: int,
+    pub current_beat: u64,
+    pub regions: RegionList,
+    pub entries: Seq<DomainEntry>,
+}
+
+pub open spec fn proj_gov(s: AbsSysState) -> AbsGovState {
+    AbsGovState {
+        count: s.count,
+        current_beat: s.current_beat,
+        regions: s.regions,
+        entries: s.entries,
+    }
+}
+
+pub open spec fn alpha_gov(g: sys_gov::KernelSystemGovernor) -> AbsGovState {
+    AbsGovState {
+        count: g.count_spec(),
+        current_beat: g.current_beat_spec(),
+        regions: g.regions_spec(),
+        entries: Seq::new(MAX_SYS_DOMAINS as nat, |d: int| g.entry_at_spec(d)),
+    }
+}
+
+/// **T7 Refinement Theorem 1 (`begin_beat`)**: `sys_gov::KernelSystemGovernor::begin_beat`
+/// refines `spec_advance_beat_abs` bit-for-bit under `proj_gov`.
+pub proof fn theorem_governor_begin_beat_refines_sys(
+    s: AbsSysState,
+    g_before: sys_gov::KernelSystemGovernor,
+    g_after: sys_gov::KernelSystemGovernor,
+)
+    requires
+        abs_wf(s),
+        alpha_gov(g_before) == proj_gov(s),
+        g_before.current_beat_spec() < u64::MAX,
+        g_after.count_spec() == g_before.count_spec(),
+        g_after.current_beat_spec() == g_before.current_beat_spec() + 1,
+        g_after.regions_spec() == g_before.regions_spec(),
+        forall|d: int| 0 <= d < MAX_SYS_DOMAINS ==> g_after.entry_at_spec(d) == g_before.entry_at_spec(d),
+    ensures
+        g_before.no_running_spec(),
+        alpha_gov(g_after) =~= proj_gov(spec_advance_beat_abs(s)),
+{
+    assert forall|k: int| 0 <= k < g_before.count_spec() implies !g_before.entry_at_spec(k).running by {
+        assert(abs_slot_wf(s, k));
+        assert(alpha_gov(g_before).entries[k] == proj_gov(s).entries[k]);
+    };
+    assert(alpha_gov(g_after).entries =~= proj_gov(spec_advance_beat_abs(s)).entries) by {
+        assert forall|d: int| 0 <= d < MAX_SYS_DOMAINS implies
+            alpha_gov(g_after).entries[d] == proj_gov(spec_advance_beat_abs(s)).entries[d]
+        by {
+            assert(alpha_gov(g_before).entries[d] == proj_gov(s).entries[d]);
+        };
+    };
+}
+
+/// **T7 Refinement Theorem 2 (Split-Phase Hardware Dispatch)**:
+/// `start_hw_slot(slot)` + Ring-3 execution + `finish_hw_slot(slot, ...)` refines
+/// `spec_step_abstract(s, slot, outcome)` bit-for-bit under `proj_gov`!
+pub proof fn theorem_governor_hw_step_refines_sys(
+    s: AbsSysState,
+    g_before: sys_gov::KernelSystemGovernor,
+    g_mid: sys_gov::KernelSystemGovernor,
+    g_after: sys_gov::KernelSystemGovernor,
+    slot: int,
+    outcome: StepOutcome,
+)
+    requires
+        abs_wf(s),
+        0 <= slot < s.count,
+        alpha_gov(g_before) == proj_gov(s),
+        g_before.sched_can_dispatch_spec(slot),
+        g_mid.count_spec() == g_before.count_spec(),
+        g_mid.current_beat_spec() == g_before.current_beat_spec(),
+        g_mid.regions_spec() == g_before.regions_spec(),
+        g_mid.entry_at_spec(slot) == (DomainEntry {
+            running: true,
+            torn: true,
+            ..g_before.entry_at_spec(slot)
+        }),
+        forall|d: int| 0 <= d < MAX_SYS_DOMAINS && d != slot ==> g_mid.entry_at_spec(d) == g_before.entry_at_spec(d),
+        g_after.count_spec() == g_mid.count_spec(),
+        g_after.current_beat_spec() == g_mid.current_beat_spec(),
+        g_after.regions_spec() == g_mid.regions_spec(),
+        g_after.entry_at_spec(slot) == finish_slot_next_entry_spec(
+            g_mid.entry_at_spec(slot),
+            outcome.elapsed_ticks,
+            outcome.smi_delta,
+            outcome.exit_kind,
+            g_mid.current_beat_spec(),
+        ),
+        forall|d: int| 0 <= d < MAX_SYS_DOMAINS && d != slot ==> g_after.entry_at_spec(d) == g_mid.entry_at_spec(d),
+    ensures
+        abs_can_dispatch(s, slot),
+        alpha_gov(g_after) =~= proj_gov(spec_step_abstract(s, slot, outcome)),
+{
+    assert forall|k: int| 0 <= k < MAX_SYS_DOMAINS implies g_before.entry_at_spec(k) == s.entries[k] by {
+        assert(alpha_gov(g_before).entries[k] == proj_gov(s).entries[k]);
+    };
+    assert(abs_can_dispatch(s, slot));
+    let s_next = spec_step_abstract(s, slot, outcome);
+    assert(alpha_gov(g_after).entries =~= proj_gov(s_next).entries) by {
+        assert forall|d: int| 0 <= d < MAX_SYS_DOMAINS implies
+            alpha_gov(g_after).entries[d] == proj_gov(s_next).entries[d]
+        by {
+            if d == slot {
+                assert(abs_slot_wf(s, slot));
+                assert(g_before.entry_at_spec(slot) == s.entries[slot]);
+                assert(g_mid.entry_at_spec(slot) == (DomainEntry {
+                    running: true,
+                    torn: true,
+                    ..s.entries[slot]
+                }));
+                assert(s.blocks[slot] is Some);
+                assert(s.emitted[slot] is Some);
+            }
+        };
+    };
+}
+
+/// **T7 Refinement Theorem 3 (`reset_torn_hw_slot`)**:
+/// `sys_gov::KernelSystemGovernor::reset_torn_hw_slot` refines `spec_reset_torn_abs` bit-for-bit.
+pub proof fn theorem_governor_reset_torn_refines_sys(
+    s: AbsSysState,
+    g_before: sys_gov::KernelSystemGovernor,
+    g_after: sys_gov::KernelSystemGovernor,
+    slot: int,
+)
+    requires
+        abs_wf(s),
+        0 <= slot < s.count,
+        alpha_gov(g_before) == proj_gov(s),
+        g_before.entry_at_spec(slot).torn,
+        !g_before.entry_at_spec(slot).running,
+        g_after.count_spec() == g_before.count_spec(),
+        g_after.current_beat_spec() == g_before.current_beat_spec(),
+        g_after.regions_spec() == g_before.regions_spec(),
+        g_after.entry_at_spec(slot) == (DomainEntry { torn: false, ..g_before.entry_at_spec(slot) }),
+        forall|d: int| 0 <= d < MAX_SYS_DOMAINS && d != slot ==> g_after.entry_at_spec(d) == g_before.entry_at_spec(d),
+    ensures
+        alpha_gov(g_after) =~= proj_gov(spec_reset_torn_abs(s, slot)),
+{
+    assert forall|k: int| 0 <= k < MAX_SYS_DOMAINS implies g_before.entry_at_spec(k) == s.entries[k] by {
+        assert(alpha_gov(g_before).entries[k] == proj_gov(s).entries[k]);
+    };
+    let s_next = spec_reset_torn_abs(s, slot);
+    assert(alpha_gov(g_after).entries =~= proj_gov(s_next).entries) by {
+        assert forall|d: int| 0 <= d < MAX_SYS_DOMAINS implies
+            alpha_gov(g_after).entries[d] == proj_gov(s_next).entries[d]
+        by {};
+    };
+}
+
+/// **T7 + T1 Hardware 4-Level KPTI Isolation Theorem on `sys_gov::KernelSystemGovernor`**:
+/// Every pair of domains governed by `KernelSystemGovernor` whose hardware 4-level CR3
+/// page tables satisfy `cap_pt::address_space_refines_view` against `gov.regions_spec()`
+/// inherits complete 4-level KPTI spatial isolation.
+pub proof fn theorem_governor_4level_kpti_isolation(
+    gov: &sys_gov::KernelSystemGovernor,
+    pt1: spec_fn(u64, u64) -> u64,
+    cr3_1: u64,
+    pt2: spec_fn(u64, u64) -> u64,
+    cr3_2: u64,
+    d1: u16,
+    d2: u16,
+    va1: u64,
+    va2: u64,
+)
+    requires
+        d1 != d2,
+        address_space_refines_view(pt1, cr3_1, &gov.regions_spec(), cap_pt::View::Domain { dom: d1 }),
+        address_space_refines_view(pt2, cr3_2, &gov.regions_spec(), cap_pt::View::Domain { dom: d2 }),
+    ensures
+        walk_4level_status(pt1, cr3_1, &gov.regions_spec(), va1) !== WalkStatus::IllegalHugePage,
+        walk_4level_status(pt1, cr3_1, &gov.regions_spec(), va1) !== WalkStatus::IllegalTableFrame,
+        walk_4level_status(pt2, cr3_2, &gov.regions_spec(), va2) !== WalkStatus::IllegalHugePage,
+        walk_4level_status(pt2, cr3_2, &gov.regions_spec(), va2) !== WalkStatus::IllegalTableFrame,
+        match walk_4level(pt1, cr3_1, va1) {
+            Some(r1) => {
+                &&& match gov.regions_spec().ft_at(r1.pfn) {
+                    FrameType::Unused
+                    | FrameType::KText
+                    | FrameType::KRo
+                    | FrameType::KData
+                    | FrameType::KStack
+                    | FrameType::PageTable
+                    | FrameType::Framebuffer
+                    | FrameType::Mmio => false,
+                    FrameType::KptiText | FrameType::KptiRo | FrameType::KptiRw => !r1.user,
+                    _ => true,
+                }
+                &&& match walk_4level(pt2, cr3_2, va2) {
+                    Some(r2) if r1.pfn == r2.pfn => {
+                        &&& !(r1.user && r1.writable && r2.user && r2.writable)
+                        &&& ((r1.user && r1.writable && r2.user) ==> (
+                            exists|rm: u64|
+                                gov.regions_spec().ft_at(r1.pfn) == (FrameType::Column { owner: d1, readers_mask: rm })
+                                && domain_can_read_col(d2, rm)
+                        ))
+                        &&& ((r1.user && r1.executable) ==> (
+                            !r1.writable
+                            && !r2.user
+                            && gov.regions_spec().ft_at(r1.pfn) == (FrameType::UserCode { dom: d1 })
+                        ))
+                    },
+                    _ => true,
+                }
+            },
+            None => true,
+        },
+{
+    let regions = gov.regions_spec();
+    theorem_walk_4level_kpti_isolation(
+        pt1, cr3_1, pt2, cr3_2, &regions, d1, d2, va1, va2,
+    );
+}
+
+/// **T7 Refinement Theorem 5 (`live_swap_hw_slot`)**:
+/// Live-swapping or quarantine-recovering a domain through `sys_gov::KernelSystemGovernor::live_swap_hw_slot`
+/// preserves domain count, beat counter, `cap_pt` region geometry, and all other slots, updates the
+/// target slot's version + FNV-1a + 256-bit FIPS 180-4 SHA-256 binding, clears `quarantined`/`torn`/`running`,
+/// and enforces 256-bit SHA-256 cryptographic distinctness whenever recovering from quarantine.
+///
+/// Synthetic-to-physical PFN bijection note: `sys_gov` assigns each domain `d` a canonical disjoint
+/// synthetic PFN pair (`gov_col_pfn_spec(d)` / `gov_code_pfn_spec(d)`), whereas `kernel/hal/src/paging.rs`
+/// (`build_and_audit_kpti_domains` + `audit_domain_pml4_exhaustive`) binds each domain to its concrete
+/// physical RAM pages (`COL_A_PAGE`/`BLOCK_CODE_PAGE` for DOM1, `DOM2_COL_PAGE`/`DOM2_CODE_PAGE` for DOM2)
+/// under an order-preserving bijection verified exhaustively across all 4 hardware page-table levels.
+pub proof fn theorem_governor_live_swap_refines_sys(
+    s: AbsSysState,
+    g_before: sys_gov::KernelSystemGovernor,
+    g_after: sys_gov::KernelSystemGovernor,
+    slot: int,
+    new_ver: u64,
+    new_hash: u64,
+    new_sha256: Sha256Digest,
+)
+    requires
+        abs_wf(s),
+        0 <= slot < s.count,
+        alpha_gov(g_before) == proj_gov(s),
+        g_after.count_spec() == g_before.count_spec(),
+        g_after.current_beat_spec() == g_before.current_beat_spec(),
+        g_after.regions_spec() == g_before.regions_spec(),
+        g_after.entry_at_spec(slot).admitted_version == new_ver,
+        g_after.entry_at_spec(slot).admitted_hash == new_hash,
+        g_after.entry_at_spec(slot).admitted_sha256 == new_sha256,
+        !g_after.entry_at_spec(slot).quarantined,
+        !g_after.entry_at_spec(slot).running,
+        !g_after.entry_at_spec(slot).torn,
+        g_before.entry_at_spec(slot).quarantined ==>
+            new_sha256.words_spec() != g_before.entry_at_spec(slot).admitted_sha256.words_spec(),
+        forall|d: int| 0 <= d < MAX_SYS_DOMAINS && d != slot ==>
+            g_after.entry_at_spec(d) == g_before.entry_at_spec(d),
+    ensures
+        alpha_gov(g_after).count == s.count,
+        alpha_gov(g_after).current_beat == s.current_beat,
+        alpha_gov(g_after).regions == s.regions,
+        alpha_gov(g_after).entries[slot].admitted_version == new_ver,
+        alpha_gov(g_after).entries[slot].admitted_hash == new_hash,
+        alpha_gov(g_after).entries[slot].admitted_sha256 == new_sha256,
+        !alpha_gov(g_after).entries[slot].quarantined,
+        !alpha_gov(g_after).entries[slot].running,
+        !alpha_gov(g_after).entries[slot].torn,
+        s.entries[slot].quarantined ==>
+            new_sha256.words_spec() != s.entries[slot].admitted_sha256.words_spec(),
+        forall|d: int| 0 <= d < MAX_SYS_DOMAINS && d != slot ==>
+            alpha_gov(g_after).entries[d] == s.entries[d],
+{
+    assert(alpha_gov(g_before).entries[slot] == proj_gov(s).entries[slot]);
+    assert forall|d: int| 0 <= d < MAX_SYS_DOMAINS && d != slot implies
+        alpha_gov(g_after).entries[d] == s.entries[d]
+    by {
+        assert(alpha_gov(g_before).entries[d] == proj_gov(s).entries[d]);
+    };
+}
+
+/// **Exec-to-Proof Coupling Witness (RT4-05, Gate 8 total)**:
+/// Executes live `sys_gov::KernelSystemGovernor` transitions (`new`, `register_hw_domain`,
+/// `begin_beat`, `start_hw_slot`, `finish_hw_slot`, `reset_torn_hw_slot`, `live_swap_hw_slot`)
+/// and invokes all four `T7` refinement theorems directly on the actual `sys_gov` exec post-states,
+/// mechanically proving by Z3 SMT that the real `sys_gov` postconditions discharge the exact
+/// `requires` of `theorem_governor_{begin_beat,hw_step,reset_torn,live_swap}_refines_sys`!
+pub fn verify_governor_t7_coupling_witness() -> (ok: bool)
+{
+    let mut ls0 = LiveSwapSlot::new();
+    let code0: [u8; 2] = [0x0F, 0x0B];
+    if ls0.try_admit_and_swap(&code0, 8, false).is_err() {
+        return false;
+    }
+
+
+    let mut gov = sys_gov::KernelSystemGovernor::new(1000u64);
+    if gov.register_hw_domain(500u64, 0u64, 1u8, &ls0).is_err() {
+        return false;
+    }
+
+    // Step 1: begin_beat -> start_hw_slot -> finish_hw_slot(CleanUd2)
+    let ghost g0 = gov;
+    if gov.begin_beat().is_none() {
+        return false;
+    }
+    let ghost g1 = gov;
+    if gov.start_hw_slot(0usize).is_err() {
+        return false;
+    }
+    let ghost g1_mid = gov;
+    if gov.finish_hw_slot(0usize, 10u64, 0u64, SlotExitKind::CleanUd2).is_err() {
+        return false;
+    }
+    let ghost g1_after = gov;
+
+    // Step 2: begin_beat -> start_hw_slot -> finish_hw_slot(Faulted) -> reset_torn_hw_slot -> live_swap_hw_slot
+    if gov.begin_beat().is_none() {
+        return false;
+    }
+    let ghost g2 = gov;
+    if gov.start_hw_slot(0usize).is_err() {
+        return false;
+    }
+    let ghost g2_mid = gov;
+    if gov.finish_hw_slot(0usize, 10u64, 0u64, SlotExitKind::Faulted).is_err() {
+        return false;
+    }
+    let ghost g2_after = gov;
+    if !gov.reset_torn_hw_slot(0usize) {
+        return false;
+    }
+    let ghost g2_rst = gov;
+    let code1: [u8; 3] = [0x90, 0x0F, 0x0B];
+    if ls0.try_admit_and_swap(&code1, 8, false).is_err() {
+        return false;
+    }
+    if !gov.live_swap_hw_slot(0usize, &ls0) {
+        return false;
+    }
+    let ghost g3 = gov;
+
+    proof {
+        // Direct SMT coupling: every `sys_gov` exec post-state discharges the corresponding T7 theorem!
+        assert forall|s0: AbsSysState| abs_wf(s0) && alpha_gov(g0) == proj_gov(s0) implies
+            alpha_gov(g1) =~= proj_gov(spec_advance_beat_abs(s0))
+        by {
+            theorem_governor_begin_beat_refines_sys(s0, g0, g1);
+        };
+        let o1 = StepOutcome { elapsed_ticks: 10u64, smi_delta: 0u64, exit_kind: SlotExitKind::CleanUd2, torn_col: Seq::empty() };
+        assert forall|s1: AbsSysState| abs_wf(s1) && alpha_gov(g1) == proj_gov(s1) implies
+            alpha_gov(g1_after) =~= proj_gov(spec_step_abstract(s1, 0, o1))
+        by {
+            theorem_governor_hw_step_refines_sys(s1, g1, g1_mid, g1_after, 0, o1);
+        };
+        let o2 = StepOutcome { elapsed_ticks: 10u64, smi_delta: 0u64, exit_kind: SlotExitKind::Faulted, torn_col: Seq::empty() };
+        assert forall|s2: AbsSysState| abs_wf(s2) && alpha_gov(g2) == proj_gov(s2) implies
+            alpha_gov(g2_after) =~= proj_gov(spec_step_abstract(s2, 0, o2))
+        by {
+            theorem_governor_hw_step_refines_sys(s2, g2, g2_mid, g2_after, 0, o2);
+        };
+        assert forall|s2a: AbsSysState| abs_wf(s2a) && alpha_gov(g2_after) == proj_gov(s2a) implies
+            alpha_gov(g2_rst) =~= proj_gov(spec_reset_torn_abs(s2a, 0))
+        by {
+            theorem_governor_reset_torn_refines_sys(s2a, g2_after, g2_rst, 0);
+        };
+        assert forall|s2r: AbsSysState| abs_wf(s2r) && alpha_gov(g2_rst) == proj_gov(s2r) implies (
+            alpha_gov(g3).count == s2r.count
+            && alpha_gov(g3).current_beat == s2r.current_beat
+            && alpha_gov(g3).regions == s2r.regions
+            && alpha_gov(g3).entries[0].admitted_sha256 == ls0.spec_sha256()
+            && !alpha_gov(g3).entries[0].quarantined
+            && !alpha_gov(g3).entries[0].torn
+        ) by {
+            theorem_governor_live_swap_refines_sys(
+                s2r,
+                g2_rst,
+                g3,
+                0,
+                ls0.spec_version(),
+                ls0.spec_hash(),
+                ls0.spec_sha256(),
+            );
+        };
+    }
+    true
 }
 
 } // verus!

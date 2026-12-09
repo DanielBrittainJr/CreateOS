@@ -54,6 +54,7 @@ pub(crate) unsafe fn stage_dom1_code_sealed(bytes: &[u8], slot: &LiveSwapSlot) {
             if rep.byte_len == slot.active_len()
                 && rep.insn_count == slot.active_insns()
                 && rep.digest == slot.active_hash()
+                && rep.sha256.eq_digest(&slot.active_sha256())
                 && rep.uses_avx2 == slot.active_uses_avx2() => {}
         _ => fatal_halt("FATAL: post-seal validate_block mismatch against LiveSwapSlot\n"),
     }
@@ -100,6 +101,7 @@ pub(crate) unsafe fn stage_dom2_code_sealed(bytes: &[u8], slot: &LiveSwapSlot) {
             if rep.byte_len == slot.active_len()
                 && rep.insn_count == slot.active_insns()
                 && rep.digest == slot.active_hash()
+                && rep.sha256.eq_digest(&slot.active_sha256())
                 && rep.uses_avx2 == slot.active_uses_avx2() => {}
         _ => fatal_halt("FATAL: post-seal validate_block mismatch on DOM2_CODE_PAGE\n"),
     }

@@ -584,7 +584,9 @@ fn real_main() -> Result<i32, String> {
     // Verify existing createos-build.exe against its recorded content-hash stamp;
     // rebuild cleanly on ANY input drift or binary hash mismatch (never trust mtime alone!).
     let mut pinned_engine: Option<File> = None;
-    let needs_bootstrap = if engine_exe.exists() && stamp_path.exists() {
+    let force_fresh = env::var_os("CREATEOS_FRESH_BUILD").is_some()
+        || env::args().any(|a| a == "--fresh");
+    let needs_bootstrap = if !force_fresh && engine_exe.exists() && stamp_path.exists() {
         let stamp_txt = fs::read_to_string(&stamp_path).unwrap_or_default();
         let mut lines = stamp_txt.lines();
         let rec_inputs = lines.next().unwrap_or("").trim();

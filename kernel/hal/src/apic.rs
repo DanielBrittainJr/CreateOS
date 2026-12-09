@@ -187,6 +187,7 @@ pub(crate) unsafe fn init_lapic_and_timers(
     ptr::write_volatile(ptr::addr_of_mut!(DRAINING_IRR), 0);
     ptr::write_volatile(ptr::addr_of_mut!(BEAT_FIRED), 0);
     ptr::write_volatile(ptr::addr_of_mut!(BEAT_IRQ_COUNT), 0);
+    ptr::write_volatile(ptr::addr_of_mut!(SPURIOUS_IRQ_COUNT), 0);
 
     (
         TimerInitReport {

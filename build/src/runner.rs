@@ -293,6 +293,9 @@ pub fn try_restore_cache(
     cache_key: &str,
     expected_outputs: &[(String, PathBuf)],
 ) -> Option<(String, String)> {
+    if std::env::var_os("CREATEOS_FRESH_BUILD").is_some() {
+        return None;
+    }
     let entry_dir = cache_dir.join(cache_key);
     let manifest_path = entry_dir.join("manifest.txt");
     let log_path = entry_dir.join("log.txt");

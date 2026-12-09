@@ -20,6 +20,7 @@ use boot_guards::{
 };
 use cap_pt::PtPool;
 use ptable::{pdpt_index, MAX_PHYS_ADDR};
+pub use sys_gov::GovErr;
 use validator::{LiveSwapSlot, ValidateErr, BlockReport};
 
 use crate::apic::{
@@ -818,6 +819,10 @@ impl ValidatedDom1Slot {
         self.slot.active_hash()
     }
 
+    pub fn active_sha256(&self) -> sha256::Sha256Digest {
+        self.slot.active_sha256()
+    }
+
     pub fn active_insns(&self) -> usize {
         self.slot.active_insns()
     }
@@ -832,20 +837,148 @@ impl ValidatedDom1Slot {
             .wrapping_sub(2)
     }
 
-    /// NEON-11: Binds this HAL-owned hardware-staged slot into `BeatScheduler` so quarantine
-    /// re-admission requires both a strictly newer swap version and a distinct code hash.
-    pub fn bind_in_scheduler(&self, sched: &mut sched::BeatScheduler, slot_idx: usize) -> bool {
-        sched.bind_initial_slot(slot_idx, &self.slot)
+    /// RT4-04: Opaque identity snapshot (never leaks raw `LiveSwapSlot` to safe `kernel_core`).
+    pub fn identity(&self) -> SlotIdentity {
+        SlotIdentity {
+            version: self.slot.active_version(),
+            hash: self.slot.active_hash(),
+            sha256: self.slot.active_sha256(),
+        }
+    }
+}
+
+/// RT4-04: Opaque immutable slot identity for equality checks in safe `kernel_core`
+/// (prevents safe `kernel_core` from ever receiving or re-submitting raw `LiveSwapSlot` tokens).
+#[derive(Copy, Clone)]
+pub struct SlotIdentity {
+    version: u64,
+    hash: u64,
+    sha256: sha256::Sha256Digest,
+}
+
+impl PartialEq for SlotIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.hash == other.hash
+            && self.sha256.eq_digest(&other.sha256)
+    }
+}
+impl Eq for SlotIdentity {}
+
+/// Error returned by atomic governor-first live swap (`KernelRuntime::try_live_swap_dom1_governed`).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum GovernedSwapErr {
+    Validate(ValidateErr),
+    GovernorRejected,
+}
+
+/// RT4-04: Sealed Ring-0 HAL capability wrapping `sys_gov::KernelSystemGovernor`.
+/// Safe `kernel_core` does NOT link `sys_gov` and CANNOT construct or submit detached `LiveSwapSlot`
+/// instances: domain registration and live-swaps are accepted ONLY via HAL-staged unforgeable tokens
+/// (`ValidatedDom1Slot` / `ValidatedDom2Slot`) and atomic `try_live_swap_dom1_governed`!
+pub struct SealedSystemGovernor {
+    gov: sys_gov::KernelSystemGovernor,
+}
+
+impl SealedSystemGovernor {
+    #[inline(never)]
+    pub fn new(beat_budget: u64) -> Self {
+        Self {
+            gov: sys_gov::KernelSystemGovernor::new(beat_budget),
+        }
     }
 
-    /// NEON-11: Re-admits a quarantined slot exclusively through this unforgeable HAL token
-    /// (preventing safe `kernel_core` from presenting detached `LiveSwapSlot` instances).
-    pub fn readmit_in_scheduler(&self, sched: &mut sched::BeatScheduler, slot_idx: usize) -> bool {
-        sched.readmit_after_live_swap(slot_idx, &self.slot)
+    pub fn is_armed(&self) -> bool {
+        self.gov.is_armed()
     }
 
-    pub fn snapshot(&self) -> LiveSwapSlot {
-        self.slot
+    pub fn domain_count(&self) -> usize {
+        self.gov.domain_count()
+    }
+
+    pub fn current_beat(&self) -> u64 {
+        self.gov.current_beat()
+    }
+
+    pub fn can_dispatch(&self, slot: usize) -> bool {
+        self.gov.can_dispatch(slot)
+    }
+
+    pub fn entry_at(&self, slot: usize) -> Option<sched::DomainEntry> {
+        self.gov.entry_at(slot)
+    }
+
+    #[inline(never)]
+    pub fn register_dom1(
+        &mut self,
+        slot: &ValidatedDom1Slot,
+        budget_ticks: u64,
+        readers_mask: u64,
+        read_mask: u8,
+    ) -> Result<usize, GovErr> {
+        self.gov.register_hw_domain(budget_ticks, readers_mask, read_mask, &slot.slot)
+    }
+
+    #[inline(never)]
+    pub fn register_dom2(
+        &mut self,
+        slot: &ValidatedDom2Slot,
+        budget_ticks: u64,
+        readers_mask: u64,
+        read_mask: u8,
+    ) -> Result<usize, GovErr> {
+        self.gov.register_hw_domain(budget_ticks, readers_mask, read_mask, &slot.slot)
+    }
+
+    #[inline(never)]
+    pub fn begin_beat(&mut self) -> Option<u64> {
+        self.gov.begin_beat()
+    }
+
+    #[inline(never)]
+    pub fn start_hw_slot(&mut self, slot: usize) -> Result<u64, GovErr> {
+        self.gov.start_hw_slot(slot)
+    }
+
+    #[inline(never)]
+    pub fn finish_hw_slot(
+        &mut self,
+        slot: usize,
+        elapsed_ticks: u64,
+        smi_delta: u64,
+        exit_kind: sched::SlotExitKind,
+    ) -> Result<sched::SlotVerdict, GovErr> {
+        self.gov.finish_hw_slot(slot, elapsed_ticks, smi_delta, exit_kind)
+    }
+
+    #[inline(never)]
+    pub fn reset_torn_hw_slot(&mut self, slot: usize) -> bool {
+        self.gov.reset_torn_hw_slot(slot)
+    }
+
+    /// RT4-03: Cryptographically verify that hardware-staged `dom1` matches `gov`'s admitted entry
+    /// (version + FNV-1a + 256-bit SHA-256) before every Ring-3 dispatch!
+    pub fn verify_dom1_bound(&self, slot_idx: usize, dom1: &ValidatedDom1Slot) -> bool {
+        match self.gov.entry_at(slot_idx) {
+            Some(e) => {
+                e.admitted_version == dom1.active_version()
+                    && e.admitted_hash == dom1.active_hash()
+                    && e.admitted_sha256.eq_digest(&dom1.active_sha256())
+            }
+            None => false,
+        }
+    }
+
+    /// RT4-03: Cryptographically verify that hardware-staged `dom2` matches `gov`'s admitted entry
+    /// (version + 256-bit SHA-256) before every Ring-3 dispatch!
+    pub fn verify_dom2_bound(&self, slot_idx: usize, dom2: &ValidatedDom2Slot) -> bool {
+        match self.gov.entry_at(slot_idx) {
+            Some(e) => {
+                e.admitted_version == dom2.active_version()
+                    && e.admitted_sha256.eq_digest(&dom2.active_sha256())
+            }
+            None => false,
+        }
     }
 }
 
@@ -869,6 +1002,11 @@ impl ValidatedDom2Slot {
     pub fn active_insns(&self) -> usize {
         self.slot.active_insns()
     }
+
+    pub fn active_sha256(&self) -> sha256::Sha256Digest {
+        self.slot.active_sha256()
+    }
+
 
     pub fn expected_ud2_rip(&self) -> u64 {
         crate::paging::USER_CODE_VA
@@ -929,7 +1067,7 @@ impl KernelRuntime {
 
 
 
-    /// Atomic KEdit live swap on an existing `ValidatedDom1Slot`: refusal changes nothing!
+    /// Atomic KEdit live swap on an existing `ValidatedDom1Slot` (pre-governor boot self-test): refusal changes nothing!
     pub fn try_live_swap_dom1(
         &mut self,
         active: &mut ValidatedDom1Slot,
@@ -940,6 +1078,34 @@ impl KernelRuntime {
         unsafe {
             stage_dom1_code_sealed(bytes, &active.slot);
         }
+        Ok(rep)
+    }
+
+    /// RT4-03: Atomic governor-first live swap on `ValidatedDom1Slot`!
+    /// 1. Validates `bytes` into a local candidate `LiveSwapSlot` (leaving `active` & physical RAM untouched).
+    /// 2. Authorizes in `SealedSystemGovernor` FIRST (enforcing monotonic version, non-torn, and 256-bit SHA-256 distinctness!).
+    /// 3. ONLY on governor commit stages/seals `BLOCK_CODE_PAGE` (with 256-bit SHA-256 post-seal check) and updates `active`.
+    #[inline(never)]
+    pub fn try_live_swap_dom1_governed(
+        &mut self,
+        gov: &mut SealedSystemGovernor,
+        slot_idx: usize,
+        active: &mut ValidatedDom1Slot,
+        bytes: &[u8],
+        max_insns: usize,
+    ) -> Result<BlockReport, GovernedSwapErr> {
+        let mut cand = active.slot;
+        let rep = match cand.try_admit_and_swap(bytes, max_insns, self.avx2_enabled) {
+            Ok(r) => r,
+            Err(e) => return Err(GovernedSwapErr::Validate(e)),
+        };
+        if !gov.gov.live_swap_hw_slot(slot_idx, &cand) {
+            return Err(GovernedSwapErr::GovernorRejected);
+        }
+        unsafe {
+            stage_dom1_code_sealed(bytes, &cand);
+        }
+        active.slot = cand;
         Ok(rep)
     }
 

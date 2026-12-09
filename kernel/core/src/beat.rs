@@ -11,8 +11,11 @@ use kernel_hal::cpu::{
     halt_with_fatal, log_dec, log_str, pause_spin, rdtsc_now, read_smi_count, store_fence,
 };
 use kernel_hal::paging::{USER_COL_VA, USER_RO_COL_VA};
-use kernel_hal::types::{KernelRuntime, ValidatedDom1Slot, ValidatedDom2Slot, VirtAddr};
-use sched::{BeatScheduler, SchedErr, SlotExitKind, SlotVerdict};
+use kernel_hal::types::{
+    GovErr, GovernedSwapErr, KernelRuntime, SealedSystemGovernor, ValidatedDom1Slot,
+    ValidatedDom2Slot, VirtAddr,
+};
+use sched::{BeatScheduler, SchedErr, SlotExitKind, SlotVerdict, SMI_SHED_WATCHDOG_THRESHOLD};
 use validator::LiveSwapSlot;
 
 pub fn run_60hz_and_144hz_beats(
@@ -406,18 +409,38 @@ pub fn run_two_domain_scheduled_beats(
     let half_budget = if beat_ticks >= 4 { beat_ticks / 2 } else { 2 };
     let total_budget = half_budget.wrapping_mul(2);
 
-    let mut sched = match BeatScheduler::new(total_budget) {
-        Some(v) => v,
-        None => halt_with_fatal("FATAL: BeatScheduler::new(2dom) failed\n"),
-    };
-    let s_prod = match sched.register_domain(1, half_budget, 0) {
+    let mut gov = SealedSystemGovernor::new(total_budget);
+    if !gov.is_armed() {
+        halt_with_fatal("FATAL: SealedSystemGovernor::new(2dom) unarmed\n");
+    }
+    // Slot 0 = Producer DOM1 (authorizes slot 1 via cap_pt readers_mask = 1<<1, reads own col 0)
+    let s_prod = match gov.register_dom1(dom1_slot, half_budget, 1u64 << 1, 1u8 << 0) {
         Ok(i) => i,
-        Err(_) => halt_with_fatal("FATAL: register Producer DOM1 failed\n"),
+        Err(_) => halt_with_fatal("FATAL: KernelSystemGovernor register Producer DOM1 failed\n"),
     };
-    let s_cons = match sched.register_domain(2, half_budget, 1u16 << 0) {
+    // Negative control: unauthorized/forward channel read_mask (1<<2) MUST be rejected by cap_pt!
+    if gov.register_dom2(dom2_slot, half_budget, 0, 1u8 << 2) != Err(GovErr::UnauthorizedChannel) {
+        halt_with_fatal("FATAL: KernelSystemGovernor accepted unauthorized channel read_mask!\n");
+    }
+    // Slot 1 = Consumer DOM2 (reads Producer col 0 via cap_pt U_RO + own col 1 -> auto-derives deps_mask = 1<<0)
+    let s_cons = match gov.register_dom2(dom2_slot, half_budget, 0, (1u8 << 0) | (1u8 << 1)) {
         Ok(i) => i,
-        Err(_) => halt_with_fatal("FATAL: register Consumer DOM2 failed\n"),
+        Err(_) => halt_with_fatal("FATAL: KernelSystemGovernor register Consumer DOM2 failed\n"),
     };
+    // Verify 256-bit SHA-256 digests are cryptographically bound in KernelSystemGovernor entries
+    let prod_entry = match gov.entry_at(s_prod) {
+        Some(e) => e,
+        None => halt_with_fatal("FATAL: KernelSystemGovernor missing Producer entry\n"),
+    };
+    let cons_entry = match gov.entry_at(s_cons) {
+        Some(e) => e,
+        None => halt_with_fatal("FATAL: KernelSystemGovernor missing Consumer entry\n"),
+    };
+    if !prod_entry.admitted_sha256.eq_digest(&dom1_slot.active_sha256())
+        || !cons_entry.admitted_sha256.eq_digest(&dom2_slot.active_sha256())
+    {
+        halt_with_fatal("FATAL: KernelSystemGovernor SHA-256 binding mismatch\n");
+    }
 
     let expected_cons_sum = expected_prod_sum.wrapping_mul(2);
     let mut clock = MonotonicClock::new(rdtsc_now().raw());
@@ -432,20 +455,20 @@ pub fn run_two_domain_scheduled_beats(
     let mut attempt = 0u64;
     while clean_beats < 4 && attempt < 12 {
         attempt += 1;
-        if sched.begin_beat().is_none() {
-            halt_with_fatal("FATAL: 2-domain BeatScheduler::begin_beat overflow\n");
+        if gov.begin_beat().is_none() {
+            halt_with_fatal("FATAL: 2-domain KernelSystemGovernor::begin_beat overflow\n");
         }
         // Consumer MUST NOT be dispatchable before Producer commits on this beat!
-        if sched.can_dispatch(s_cons) {
+        if gov.can_dispatch(s_cons) {
             halt_with_fatal("FATAL: Consumer dispatchable before Producer committed on current beat\n");
         }
 
-        // On attempt 4 (after 3 clean beats), run the live torn-producer hardware + scheduler proof!
+        // On attempt 4 (after 3 clean beats), run the live torn-producer hardware + governor proof!
         if clean_beats == 3 && !torn_blocked_ok {
-            if sched.start_slot(s_prod).is_err() {
-                halt_with_fatal("FATAL: start_slot(prod) failed for torn test\n");
+            if gov.start_hw_slot(s_prod).is_err() {
+                halt_with_fatal("FATAL: start_hw_slot(prod) failed for torn test\n");
             }
-            if sched.can_dispatch(s_cons) {
+            if gov.can_dispatch(s_cons) {
                 halt_with_fatal("FATAL: Consumer dispatchable while Producer is torn!\n");
             }
             rt.unmap_dom1_col_on_torn();
@@ -461,7 +484,7 @@ pub fn run_two_domain_scheduled_beats(
             if tr_ro_pf.vec != 14 || tr_ro_pf.err != 0x4 || tr_ro_pf.cr2 != USER_RO_COL_VA {
                 halt_with_fatal("FATAL: DOM2 did not #PF(err=0x4) reading unmapped torn Producer COL_A\n");
             }
-            let v = sched.finish_slot(
+            let v = gov.finish_hw_slot(
                 s_prod,
                 half_budget.wrapping_add(1),
                 1,
@@ -473,23 +496,26 @@ pub fn run_two_domain_scheduled_beats(
             rt.fill_dom1_col_prefix(0, 4096);
             rt.remap_dom1_col_after_zero();
             rt.remap_dom2_shared_ro_clean(dom2_slot);
-            if !sched.reset_torn_after_zero(s_prod) {
-                halt_with_fatal("FATAL: reset_torn_after_zero(prod) failed\n");
+            if !gov.reset_torn_hw_slot(s_prod) {
+                halt_with_fatal("FATAL: reset_torn_hw_slot(prod) failed\n");
             }
             // Even AFTER zero+remap, Producer did NOT commit on this beat -> Consumer MUST stay blocked!
-            if sched.can_dispatch(s_cons) {
+            if gov.can_dispatch(s_cons) {
                 halt_with_fatal("FATAL: Consumer dispatchable on shed beat after Producer zero+remap!\n");
             }
             torn_blocked_ok = true;
             continue;
         }
 
-        // Normal 2-domain Producer (DOM1) -> Consumer (DOM2) live hardware execution
-        let prod_budget = match sched.start_slot(s_prod) {
+        // Normal 2-domain Producer (DOM1) -> Consumer (DOM2) live hardware execution under KernelSystemGovernor
+        if !gov.verify_dom1_bound(s_prod, dom1_slot) {
+            halt_with_fatal("FATAL: SealedSystemGovernor DOM1 SHA-256 binding mismatch before dispatch\n");
+        }
+        let prod_budget = match gov.start_hw_slot(s_prod) {
             Ok(b) => b,
-            Err(_) => halt_with_fatal("FATAL: start_slot(prod) rejected\n"),
+            Err(_) => halt_with_fatal("FATAL: start_hw_slot(prod) rejected\n"),
         };
-        if sched.can_dispatch(s_cons) {
+        if gov.can_dispatch(s_cons) {
             halt_with_fatal("FATAL: Consumer dispatchable while Producer running\n");
         }
         rt.isolate_dom1_columns_for_beat();
@@ -505,18 +531,18 @@ pub fn run_two_domain_scheduled_beats(
         if cls1 == ExitClass::CleanExitOverrunSmi || cls1 == ExitClass::PreemptOverrunSmi {
             rt.unmap_dom1_col_on_torn();
             rt.unmap_dom2_shared_ro_on_torn(dom2_slot);
-            let _ = sched.finish_slot(s_prod, elapsed_p, smi_pd.max(1), SlotExitKind::Preempted);
+            let _ = gov.finish_hw_slot(s_prod, elapsed_p, smi_pd.max(1), SlotExitKind::Preempted);
             rt.fill_dom1_col_prefix(0, 4096);
             rt.remap_dom1_col_after_zero();
             rt.remap_dom2_shared_ro_clean(dom2_slot);
             let _ = rt.restore_col_b_ro_and_read();
-            let _ = sched.reset_torn_after_zero(s_prod);
+            if !gov.reset_torn_hw_slot(s_prod) { halt_with_fatal("FATAL: SealedSystemGovernor::reset_torn_hw_slot failed\n"); }
             continue;
         }
         if cls1 != ExitClass::CleanExit || tr1.rax != expected_prod_sum {
             halt_with_fatal("FATAL: 2-domain Producer DOM1 did not exit cleanly\n");
         }
-        let v1 = sched.finish_slot(s_prod, elapsed_p, smi_pd, SlotExitKind::CleanUd2);
+        let v1 = gov.finish_hw_slot(s_prod, elapsed_p, smi_pd, SlotExitKind::CleanUd2);
         if v1 == Ok(SlotVerdict::ShedSmiNoBlame) {
             rt.unmap_dom1_col_on_torn();
             rt.unmap_dom2_shared_ro_on_torn(dom2_slot);
@@ -524,21 +550,24 @@ pub fn run_two_domain_scheduled_beats(
             rt.remap_dom1_col_after_zero();
             rt.remap_dom2_shared_ro_clean(dom2_slot);
             let _ = rt.restore_col_b_ro_and_read();
-            let _ = sched.reset_torn_after_zero(s_prod);
+            if !gov.reset_torn_hw_slot(s_prod) { halt_with_fatal("FATAL: SealedSystemGovernor::reset_torn_hw_slot failed\n"); }
             continue;
         }
         if v1 != Ok(SlotVerdict::CommittedClean) {
-            halt_with_fatal("FATAL: BeatScheduler did not commit clean Producer DOM1\n");
+            halt_with_fatal("FATAL: KernelSystemGovernor did not commit clean Producer DOM1\n");
         }
         let _ = rt.restore_col_b_ro_and_read();
 
         // Producer committed cleanly -> Consumer MUST now be dispatchable!
-        if !sched.can_dispatch(s_cons) {
+        if !gov.can_dispatch(s_cons) {
             halt_with_fatal("FATAL: Consumer blocked despite clean Producer commit\n");
         }
-        let cons_budget = match sched.start_slot(s_cons) {
+        if !gov.verify_dom2_bound(s_cons, dom2_slot) {
+            halt_with_fatal("FATAL: SealedSystemGovernor DOM2 SHA-256 binding mismatch before dispatch\n");
+        }
+        let cons_budget = match gov.start_hw_slot(s_cons) {
             Ok(b) => b,
-            Err(_) => halt_with_fatal("FATAL: start_slot(cons) rejected\n"),
+            Err(_) => halt_with_fatal("FATAL: start_hw_slot(cons) rejected\n"),
         };
         let smi_c0 = read_smi_count(is_hv);
         let (tr2, dl2) = rt.run_dom2_ud2(
@@ -556,25 +585,25 @@ pub fn run_two_domain_scheduled_beats(
         );
         if cls2 == ExitClass::CleanExitOverrunSmi || cls2 == ExitClass::PreemptOverrunSmi {
             rt.unmap_dom2_consumer_col_on_torn(dom2_slot);
-            let _ = sched.finish_slot(s_cons, elapsed_c, smi_cd.max(1), SlotExitKind::Preempted);
+            let _ = gov.finish_hw_slot(s_cons, elapsed_c, smi_cd.max(1), SlotExitKind::Preempted);
             rt.zero_dom2_consumer_col(dom2_slot);
             rt.remap_dom2_consumer_col_after_zero(dom2_slot);
-            let _ = sched.reset_torn_after_zero(s_cons);
+            if !gov.reset_torn_hw_slot(s_cons) { halt_with_fatal("FATAL: SealedSystemGovernor::reset_torn_hw_slot failed\n"); }
             continue;
         }
         if cls2 != ExitClass::CleanExit {
             halt_with_fatal("FATAL: 2-domain Consumer DOM2 did not exit cleanly via ud2\n");
         }
-        let v2 = sched.finish_slot(s_cons, elapsed_c, smi_cd, SlotExitKind::CleanUd2);
+        let v2 = gov.finish_hw_slot(s_cons, elapsed_c, smi_cd, SlotExitKind::CleanUd2);
         if v2 == Ok(SlotVerdict::ShedSmiNoBlame) {
             rt.unmap_dom2_consumer_col_on_torn(dom2_slot);
             rt.zero_dom2_consumer_col(dom2_slot);
             rt.remap_dom2_consumer_col_after_zero(dom2_slot);
-            let _ = sched.reset_torn_after_zero(s_cons);
+            if !gov.reset_torn_hw_slot(s_cons) { halt_with_fatal("FATAL: SealedSystemGovernor::reset_torn_hw_slot failed\n"); }
             continue;
         }
         if v2 != Ok(SlotVerdict::CommittedClean) {
-            halt_with_fatal("FATAL: BeatScheduler did not commit clean Consumer DOM2\n");
+            halt_with_fatal("FATAL: KernelSystemGovernor did not commit clean Consumer DOM2\n");
         }
         let c0 = rt.read_dom2_consumer_col_u64(dom2_slot, 0);
         let c63 = rt.read_dom2_consumer_col_u64(dom2_slot, 63);
@@ -605,7 +634,11 @@ pub fn run_two_domain_scheduled_beats(
     log_dec(last_c63);
     log_str(" cpl=");
     log_dec(last_cpl);
-    log_str("\n");
+    log_str("\nSYS_ISOLATION_GOV: OK domains=");
+    log_dec(gov.domain_count() as u64);
+    log_str(" beats=");
+    log_dec(clean_beats);
+    log_str(" cap_pt_unauth_rejected=1 sha256_bound=1 t7_refined=1\n");
 }
 
 /// Production non-fatal Ring-3 beat dispatcher for Producer `DOM1` governed by `BeatScheduler`.
@@ -618,7 +651,7 @@ pub fn dispatch_dom1_slot_quarantined(
     rt: &mut KernelRuntime,
     dom1_slot: &ValidatedDom1Slot,
     dom2_slot: &ValidatedDom2Slot,
-    sched: &mut BeatScheduler,
+    gov: &mut SealedSystemGovernor,
     slot_idx: usize,
     clock: &mut MonotonicClock,
     arg_rcx: VirtAddr,
@@ -626,7 +659,10 @@ pub fn dispatch_dom1_slot_quarantined(
 ) -> (SlotVerdict, u64, u64) {
     let is_hv = rt.info().features.is_hypervisor;
     let d1_rip = dom1_slot.expected_ud2_rip();
-    let budget = match sched.start_slot(slot_idx) {
+    if !gov.verify_dom1_bound(slot_idx, dom1_slot) {
+        halt_with_fatal("FATAL: SealedSystemGovernor DOM1 SHA-256 binding mismatch in quarantined dispatch\n");
+    }
+    let budget = match gov.start_hw_slot(slot_idx) {
         Ok(b) => b,
         Err(_) => return (SlotVerdict::Quarantined, 0, 0),
     };
@@ -658,9 +694,9 @@ pub fn dispatch_dom1_slot_quarantined(
     let cpl = tr.cs & 3;
     match cls {
         ExitClass::CleanExit => {
-            let v = match sched.finish_slot(slot_idx, elapsed, smi_d, SlotExitKind::CleanUd2) {
+            let v = match gov.finish_hw_slot(slot_idx, elapsed, smi_d, SlotExitKind::CleanUd2) {
                 Ok(v) => v,
-                Err(_) => halt_with_fatal("FATAL: BeatScheduler::finish_slot(CleanUd2) invariant violated\n"),
+                Err(_) => halt_with_fatal("FATAL: KernelSystemGovernor::finish_hw_slot(CleanUd2) invariant violated\n"),
             };
             if v == SlotVerdict::CommittedClean {
                 let _ = rt.restore_col_b_ro_and_read();
@@ -673,64 +709,66 @@ pub fn dispatch_dom1_slot_quarantined(
             rt.remap_dom1_col_after_zero();
             rt.remap_dom2_shared_ro_clean(dom2_slot);
             let _ = rt.restore_col_b_ro_and_read();
-            let _ = sched.reset_torn_after_zero(slot_idx);
+            if !gov.reset_torn_hw_slot(slot_idx) { halt_with_fatal("FATAL: SealedSystemGovernor::reset_torn_hw_slot failed\n"); }
             (v, 0, cpl)
         }
         ExitClass::CleanExitOverrunSmi | ExitClass::PreemptOverrunSmi => {
             rt.unmap_dom1_col_on_torn();
             rt.unmap_dom2_shared_ro_on_torn(dom2_slot);
-            let v = match sched.finish_slot(
+            let v = match gov.finish_hw_slot(
                 slot_idx,
                 budget.saturating_add(1),
                 smi_d.max(1),
                 SlotExitKind::Preempted,
             ) {
                 Ok(v) => v,
-                Err(_) => halt_with_fatal("FATAL: BeatScheduler::finish_slot(SMI) invariant violated\n"),
+                Err(_) => halt_with_fatal("FATAL: KernelSystemGovernor::finish_hw_slot(SMI) invariant violated\n"),
             };
             rt.fill_dom1_col_prefix(0, 4096);
             rt.remap_dom1_col_after_zero();
             rt.remap_dom2_shared_ro_clean(dom2_slot);
             let _ = rt.restore_col_b_ro_and_read();
-            let _ = sched.reset_torn_after_zero(slot_idx);
-            if sched.smi_watchdog_tripped(slot_idx) {
-                log_str("WARN: SMI_SHED_WATCHDOG tripped on slot=");
-                log_dec(slot_idx as u64);
-                log_str("\n");
+            if !gov.reset_torn_hw_slot(slot_idx) { halt_with_fatal("FATAL: SealedSystemGovernor::reset_torn_hw_slot failed\n"); }
+            if let Some(e) = gov.entry_at(slot_idx) {
+                if e.consecutive_smi_sheds >= SMI_SHED_WATCHDOG_THRESHOLD {
+                    log_str("WARN: SMI_SHED_WATCHDOG tripped on slot=");
+                    log_dec(slot_idx as u64);
+                    log_str("\n");
+                }
             }
             (v, 0, cpl)
         }
         ExitClass::CleanExitOverrunBlock | ExitClass::PreemptOverrunBlock => {
             rt.unmap_dom1_col_on_torn();
             rt.unmap_dom2_shared_ro_on_torn(dom2_slot);
-            let v = match sched.finish_slot(
+            let v = match gov.finish_hw_slot(
                 slot_idx,
                 budget.saturating_add(1),
                 0,
                 SlotExitKind::Preempted,
             ) {
                 Ok(v) => v,
-                Err(_) => halt_with_fatal("FATAL: BeatScheduler::finish_slot(Overrun) invariant violated\n"),
+                Err(_) => halt_with_fatal("FATAL: KernelSystemGovernor::finish_hw_slot(Overrun) invariant violated\n"),
             };
             rt.fill_dom1_col_prefix(0, 4096);
             rt.remap_dom1_col_after_zero();
             rt.remap_dom2_shared_ro_clean(dom2_slot);
             let _ = rt.restore_col_b_ro_and_read();
-            let _ = sched.reset_torn_after_zero(slot_idx);
+            if !gov.reset_torn_hw_slot(slot_idx) { halt_with_fatal("FATAL: SealedSystemGovernor::reset_torn_hw_slot failed\n"); }
             (v, 0, cpl)
         }
         ExitClass::Ring3FaultQuarantine(_) => {
             rt.unmap_dom1_col_on_torn();
             rt.unmap_dom2_shared_ro_on_torn(dom2_slot);
-            let v = match sched.finish_slot(slot_idx, elapsed, 0, SlotExitKind::Faulted) {
+            let v = match gov.finish_hw_slot(slot_idx, elapsed, 0, SlotExitKind::Faulted) {
                 Ok(v) => v,
-                Err(_) => halt_with_fatal("FATAL: BeatScheduler::finish_slot(Faulted) invariant violated\n"),
+                Err(_) => halt_with_fatal("FATAL: KernelSystemGovernor::finish_hw_slot(Faulted) invariant violated\n"),
             };
             rt.fill_dom1_col_prefix(0, 4096);
             rt.remap_dom1_col_after_zero();
             rt.remap_dom2_shared_ro_clean(dom2_slot);
             let _ = rt.restore_col_b_ro_and_read();
-            let _ = sched.reset_torn_after_zero(slot_idx);
+            if !gov.reset_torn_hw_slot(slot_idx) { halt_with_fatal("FATAL: SealedSystemGovernor::reset_torn_hw_slot failed\n"); }
             (v, 0, cpl)
         }
         ExitClass::KernelBugHalt(_) => {
@@ -753,34 +791,31 @@ pub fn run_live_quarantine_self_test(
 ) {
     let half_budget = if beat_ticks >= 4 { beat_ticks / 2 } else { 2 };
     let total_budget = half_budget.wrapping_mul(2);
-    let mut sched = match BeatScheduler::new(total_budget) {
-        Some(v) => v,
-        None => halt_with_fatal("FATAL: BeatScheduler::new(quarantine_live) failed\n"),
-    };
-    let s_prod = match sched.register_domain(1, half_budget, 0) {
+    let mut gov = SealedSystemGovernor::new(total_budget);
+    if !gov.is_armed() {
+        halt_with_fatal("FATAL: SealedSystemGovernor::new(quarantine_live) unarmed\n");
+    }
+    let s_prod = match gov.register_dom1(dom1_slot, half_budget, 1u64 << 1, 1u8 << 0) {
         Ok(i) => i,
         Err(_) => halt_with_fatal("FATAL: register Producer DOM1 for quarantine live test failed\n"),
     };
-    let s_cons = match sched.register_domain(2, half_budget, 1u16 << 0) {
+    let s_cons = match gov.register_dom2(dom2_slot, half_budget, 0, (1u8 << 0) | (1u8 << 1)) {
         Ok(i) => i,
         Err(_) => halt_with_fatal("FATAL: register Consumer DOM2 for quarantine live test failed\n"),
     };
-    if !dom1_slot.bind_in_scheduler(&mut sched, s_prod) {
-        halt_with_fatal("FATAL: bind_in_scheduler for Producer DOM1 failed\n");
-    }
     let mut clock = MonotonicClock::new(rdtsc_now().raw());
 
     // Execute 3 live hardware-faulting Ring-3 beats (`arg_rcx = 0` -> real #PF at CR2=0 in Ring 3)
     let mut strike = 0u64;
     while strike < 3 {
-        if sched.begin_beat().is_none() {
+        if gov.begin_beat().is_none() {
             halt_with_fatal("FATAL: quarantine live test begin_beat overflow\n");
         }
         let (v, _, cpl) = dispatch_dom1_slot_quarantined(
             rt,
             dom1_slot,
             dom2_slot,
-            &mut sched,
+            &mut gov,
             s_prod,
             &mut clock,
             VirtAddr::new(0),
@@ -795,52 +830,62 @@ pub fn run_live_quarantine_self_test(
             halt_with_fatal("FATAL: live Ring-3 fault quarantine verdict mismatch\n");
         }
         // Dependent consumer MUST stay blocked on every faulting/quarantined beat!
-        if sched.can_dispatch(s_cons) {
+        if gov.can_dispatch(s_cons) {
             halt_with_fatal("FATAL: Consumer dispatchable after faulting Producer beat\n");
         }
         strike += 1;
     }
 
     // Slot MUST now be quarantined and non-dispatchable on the next beat
-    if sched.begin_beat().is_none() {
+    if gov.begin_beat().is_none() {
         halt_with_fatal("FATAL: quarantine live test post-quarantine begin_beat failed\n");
     }
-    if sched.can_dispatch(s_prod) || sched.can_dispatch(s_cons) {
+    if gov.can_dispatch(s_prod) || gov.can_dispatch(s_cons) {
         halt_with_fatal("FATAL: quarantined Producer or dependent Consumer remained dispatchable\n");
     }
 
-    // NEON-11 negative control: re-swapping the IDENTICAL faulting block hash MUST be rejected!
-    if rt.try_live_swap_dom1(dom1_slot, v1_ud2_block, 128).is_err() {
-        halt_with_fatal("FATAL: LiveSwapSlot identical-hash control swap failed\n");
+    // NEON-11 + Phase 3 Track 2 + RT4-03 negative control: re-swapping IDENTICAL 256-bit SHA-256 faulting block
+    // MUST be rejected ATOMICALLY before touching `dom1_slot` or physical `BLOCK_CODE_PAGE`!
+    let pre_ident = dom1_slot.identity();
+    match rt.try_live_swap_dom1_governed(&mut gov, s_prod, dom1_slot, v1_ud2_block, 128) {
+        Err(GovernedSwapErr::GovernorRejected) => {}
+        _ => halt_with_fatal("FATAL: SealedSystemGovernor accepted identical-SHA256 re-swap on quarantine recovery!\n"),
     }
-    if dom1_slot.readmit_in_scheduler(&mut sched, s_prod) {
-        halt_with_fatal("FATAL: BeatScheduler accepted identical-hash re-swap on quarantine recovery!\n");
+    if dom1_slot.identity() != pre_ident {
+        halt_with_fatal("FATAL: rejected governed live swap mutated ValidatedDom1Slot!\n");
     }
-    // Recover via genuinely distinct validated block (prepend 0x90 NOP -> strictly new block_digest!)
+    // Recover via genuinely distinct validated block (prepend 0x90 NOP -> strictly distinct 256-bit SHA-256!)
     let mut patched_block = [0u8; 64];
     if v1_ud2_block.len() + 1 > patched_block.len() {
         halt_with_fatal("FATAL: patched recovery block buffer too small\n");
     }
-    patched_block[0] = 0x90; // NOP shifts hash cleanly without changing semantics
+    patched_block[0] = 0x90; // NOP shifts 256-bit SHA-256 cleanly without changing semantics
     let mut pi = 0usize;
     while pi < v1_ud2_block.len() {
         patched_block[pi + 1] = v1_ud2_block[pi];
         pi += 1;
     }
-    if rt.try_live_swap_dom1(dom1_slot, &patched_block[..v1_ud2_block.len() + 1], 128).is_err() {
-        halt_with_fatal("FATAL: LiveSwapSlot distinct-hash recovery swap failed after quarantine\n");
+    if rt
+        .try_live_swap_dom1_governed(&mut gov, s_prod, dom1_slot, &patched_block[..v1_ud2_block.len() + 1], 128)
+        .is_err()
+    {
+        halt_with_fatal("FATAL: SealedSystemGovernor distinct-SHA256 recovery swap failed after quarantine\n");
     }
-    if !dom1_slot.readmit_in_scheduler(&mut sched, s_prod) {
-        halt_with_fatal("FATAL: ValidatedDom1Slot::readmit_in_scheduler failed after live quarantine\n");
+    let rec_entry = match gov.entry_at(s_prod) {
+        Some(e) => e,
+        None => halt_with_fatal("FATAL: missing recovered Producer entry in KernelSystemGovernor\n"),
+    };
+    if !rec_entry.admitted_sha256.eq_digest(&dom1_slot.active_sha256()) {
+        halt_with_fatal("FATAL: recovered Producer SHA-256 digest mismatch in KernelSystemGovernor\n");
     }
-    if sched.begin_beat().is_none() {
+    if gov.begin_beat().is_none() {
         halt_with_fatal("FATAL: recovery beat begin_beat failed\n");
     }
     let (v_rec, rec_sum, rec_cpl) = dispatch_dom1_slot_quarantined(
         rt,
         dom1_slot,
         dom2_slot,
-        &mut sched,
+        &mut gov,
         s_prod,
         &mut clock,
         VirtAddr::new(USER_COL_VA),

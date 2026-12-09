@@ -728,14 +728,19 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
         // 9a. Prove/restore the REAL OS crates (`boot_guards`, `cap_pt`, `validator`, `sched`,
         // `block_ir`, `block_emit`, `system_isolation`) via the shared ECS cache, then verify
         // a cross-crate `assert(false)` canary importing them!
-        let base_crates: [(&str, usize, &[&str]); 7] = [
+        let base_crates: [(&str, usize, &[&str]); 12] = [
             ("boot_guards", 155, &[]),
+            ("ptable", 55, &[]),
+            ("slots", 5, &[]),
             ("cap_pt", 53, &[]),
-            ("validator", 88, &[]),
-            ("sched", 35, &["validator"]),
+            ("vtd", 130, &[]),
+            ("sha256", 30, &[]),
+            ("validator", 88, &["sha256"]),
+            ("sched", 35, &["sha256", "validator"]),
+            ("sys_gov", 10, &["cap_pt", "sha256", "validator", "sched"]),
             ("block_ir", 180, &[]),
             ("block_emit", 130, &["block_ir", "validator"]),
-            ("system_isolation", 65, &["cap_pt", "validator", "sched", "block_ir", "block_emit"]),
+            ("system_isolation", 70, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
         ];
         for (cname, min_v, deps) in base_crates {
             let imp: Vec<(String, PathBuf, Option<PathBuf>)> = deps
@@ -773,15 +778,19 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
                 "#![no_std]\n",
                 "extern crate boot_guards;\n",
                 "extern crate cap_pt;\n",
+                "extern crate sha256;\n",
                 "extern crate validator;\n",
                 "extern crate sched;\n",
+                "extern crate sys_gov;\n",
                 "extern crate system_isolation;\n",
                 "use vstd::prelude::*;\n",
                 "verus! {\n",
                 "pub proof fn real_os_cross_crate_canary() {\n",
                 "    let _ = boot_guards::SPEC_CTRL_RRSBA_DIS_S;\n",
                 "    let _ = cap_pt::PTE_XD;\n",
+                "    let _ = sha256::MAX_SHA256_MSG_LEN;\n",
                 "    let _ = sched::MAX_SCHED_DOMAINS;\n",
+                "    let _ = sys_gov::MAX_GOV_DOMAINS;\n",
                 "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
                 "    assert(false);\n",
                 "}\n",
@@ -821,7 +830,7 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
 
         // 9b. Three targeted spec-mutation negative controls directly against temp copies of the
         // REAL `verified/boot_guards.rs`, `verified/cap_pt.rs`, and `verified/sched.rs`!
-        let real_mutants: [(&str, &str, &str, &str, &[&str]); 3] = [
+        let real_mutants: [(&str, &str, &str, &str, &[&str]); 4] = [
             (
                 "mut_real_boot_guards_rrsba_bit5",
                 "boot_guards.rs",
@@ -841,7 +850,14 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
                 "sched.rs",
                 "if dep.running || dep.torn || dep.quarantined || !dep.has_committed || dep.clean_beat != self.current_beat {",
                 "if dep.running || dep.quarantined || !dep.has_committed || dep.clean_beat != self.current_beat {",
-                &["validator"],
+                &["sha256", "validator"],
+            ),
+            (
+                "mut_real_sched_drop_sha256_distinct",
+                "sched.rs",
+                "            || !swap_sha256.is_nonzero()\n            || swap_sha256.eq_digest(&e.admitted_sha256)",
+                "            || !swap_sha256.is_nonzero()",
+                &["sha256", "validator"],
             ),
         ];
         let mut_cache = mut_dir.join("mut_cache");
@@ -893,8 +909,31 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
         let wit_rs = mut_dir.join("witness_exec.rs");
         let wit_exe = mut_dir.join("witness_exec.exe");
         let wit_src = r#"extern crate system_isolation;
+extern crate sys_gov;
+extern crate sha256;
+extern crate validator;
 extern crate sched;
 fn main() {
+    // Phase 3 Track 2: FIPS 180-4 SHA-256 NIST vector verification at runtime
+    assert!(sha256::verify_nist_sha256_vectors());
+    // Phase 3 Track 1: KernelSystemGovernor live registration, channel enforcement & SHA-256 swap check
+    let mut ls0 = validator::LiveSwapSlot::new();
+    let mut ls1 = validator::LiveSwapSlot::new();
+    assert!(ls0.try_admit_and_swap(&[0x0F, 0x0B], 8, false).is_ok());
+    assert!(ls1.try_admit_and_swap(&[0x90, 0x0F, 0x0B], 8, false).is_ok());
+    let mut gov = sys_gov::KernelSystemGovernor::new(1000);
+    assert!(gov.is_armed());
+    assert!(matches!(gov.register_hw_domain(500, 1u64 << 1, 1u8 << 0, &ls0), Ok(0)));
+    assert!(matches!(gov.register_hw_domain(500, 0, 1u8 << 2, &ls1), Err(sys_gov::GovErr::UnauthorizedChannel)));
+    assert!(matches!(gov.register_hw_domain(500, 0, (1u8 << 0) | (1u8 << 1), &ls1), Ok(1)));
+    assert_eq!(gov.begin_beat(), Some(1));
+    assert!(!gov.can_dispatch(1));
+    assert!(matches!(gov.start_hw_slot(0), Ok(500)));
+    assert!(matches!(gov.finish_hw_slot(0, 10, 0, sched::SlotExitKind::CleanUd2), Ok(sched::SlotVerdict::CommittedClean)));
+    assert!(gov.can_dispatch(1));
+    // Phase 3 RT4-05 exec-to-proof T7 refinement coupling witness
+    assert!(system_isolation::verify_governor_t7_coupling_witness());
+    // Phase 2 non-vacuity 3-domain witness execution
     assert!(system_isolation::prove_three_domain_witness_non_vacuous());
     let mut s1 = system_isolation::build_witness_three_domain_system(0x1111).expect("s1");
     let mut s2 = system_isolation::build_witness_three_domain_system(0x9999).expect("s2");
@@ -932,6 +971,12 @@ fn main() {
             "--extern".into(),
             format!("system_isolation={}", os_out.join("libsystem_isolation.rlib").display()),
             "--extern".into(),
+            format!("sys_gov={}", os_out.join("libsys_gov.rlib").display()),
+            "--extern".into(),
+            format!("sha256={}", os_out.join("libsha256.rlib").display()),
+            "--extern".into(),
+            format!("validator={}", os_out.join("libvalidator.rlib").display()),
+            "--extern".into(),
             format!("sched={}", os_out.join("libsched.rlib").display()),
             "-L".into(),
             format!("dependency={}", os_out.display()),
@@ -968,7 +1013,7 @@ fn main() {
             ));
         }
         println!(
-            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Cross-crate assert(false) canary (7 real OS .vir crates) + 3 REAL OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier) rejected by Verus SMT + 3-domain witness executed at runtime (2 beats, divergent Domain 2 outcomes)."
+            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Cross-crate assert(false) canary (all 12 real OS .vir crates) + 4 REAL OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier, sched SHA-256 distinctness) rejected by Verus SMT + SHA-256 NIST + KernelSystemGovernor + 3-domain witness executed at runtime."
         );
     }
 

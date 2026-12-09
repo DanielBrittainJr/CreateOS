@@ -9,6 +9,9 @@
 extern crate boot_guards;
 extern crate cap_pt;
 extern crate ptable;
+extern crate sched;
+extern crate sha256;
+extern crate sys_gov;
 extern crate validator;
 extern crate vtd;
 

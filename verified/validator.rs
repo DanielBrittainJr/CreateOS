@@ -32,7 +32,10 @@
 //!      (x87 regs, `XMM0..15`, `XCOMP_BV`, reserved `528..576`, `YMM0_H..15_H`) is `0u8`.
 
 #![no_std]
-#[allow(unused_imports)]
+
+extern crate sha256;
+
+use sha256::{sha256_bytes, spec_sha256, Sha256Digest};
 use vstd::prelude::*;
 
 verus! {
@@ -80,6 +83,7 @@ pub struct BlockReport {
     pub insn_count: usize,
     pub uses_avx2: bool,
     pub digest: u64,
+    pub sha256: Sha256Digest,
 }
 
 // ---------------------------------------------------------------------------
@@ -1475,6 +1479,7 @@ pub fn validate_block(code: &[u8], max_insns: usize) -> (res: Result<BlockReport
             &&& 1 <= r.insn_count <= max_insns
             &&& r.insn_count <= MAX_BLOCK_INSNS
             &&& r.digest == spec_block_digest(code@)
+            &&& r.sha256.words_spec() =~= spec_sha256(code@)
             &&& r.uses_avx2 == spec_stream_uses_avx2(code@, 0)
             &&& spec_stream_valid(code@, 0, max_insns as int)
             &&& spec_stream_branches_aligned(code@, 0)
@@ -1616,11 +1621,13 @@ pub fn validate_block(code: &[u8], max_insns: usize) -> (res: Result<BlockReport
     }
 
     let digest = block_digest(code);
+    let sha256 = sha256_bytes(code);
     Ok(BlockReport {
         byte_len: code.len(),
         insn_count: insns,
         uses_avx2,
         digest,
+        sha256,
     })
 }
 
@@ -1632,6 +1639,7 @@ pub fn validate_block(code: &[u8], max_insns: usize) -> (res: Result<BlockReport
 pub struct LiveSwapSlot {
     active_version: u64,
     active_hash: u64,
+    active_sha256: Sha256Digest,
     active_len: usize,
     active_insns: usize,
     active_uses_avx2: bool,
@@ -1655,6 +1663,7 @@ impl LiveSwapSlot {
 
     pub closed spec fn spec_version(self) -> u64 { self.active_version }
     pub closed spec fn spec_hash(self) -> u64 { self.active_hash }
+    pub closed spec fn spec_sha256(self) -> Sha256Digest { self.active_sha256 }
     pub closed spec fn spec_len(self) -> usize { self.active_len }
     pub closed spec fn spec_insns(self) -> usize { self.active_insns }
     pub closed spec fn spec_uses_avx2(self) -> bool { self.active_uses_avx2 }
@@ -1664,6 +1673,7 @@ impl LiveSwapSlot {
         ensures
             s.spec_version() == 0,
             s.spec_hash() == 0,
+            s.spec_sha256() == Sha256Digest::ZERO,
             s.spec_len() == 0,
             s.spec_insns() == 0,
             !s.spec_uses_avx2(),
@@ -1672,6 +1682,7 @@ impl LiveSwapSlot {
         LiveSwapSlot {
             active_version: 0,
             active_hash: 0,
+            active_sha256: Sha256Digest::ZERO,
             active_len: 0,
             active_insns: 0,
             active_uses_avx2: false,
@@ -1681,18 +1692,28 @@ impl LiveSwapSlot {
 
     pub fn active_version(&self) -> (v: u64)
         ensures v == self.spec_version(),
+        no_unwind
     {
         self.active_version
     }
 
     pub fn active_hash(&self) -> (h: u64)
         ensures h == self.spec_hash(),
+        no_unwind
     {
         self.active_hash
     }
 
+    pub fn active_sha256(&self) -> (h: Sha256Digest)
+        ensures h == self.spec_sha256(),
+        no_unwind
+    {
+        self.active_sha256
+    }
+
     pub fn active_len(&self) -> (n: usize)
         ensures n == self.spec_len(),
+        no_unwind
     {
         self.active_len
     }
@@ -1739,10 +1760,12 @@ impl LiveSwapSlot {
                 &&& final(self).spec_version() == old(self).spec_version() + 1
                 &&& final(self).spec_swap_count() == old(self).spec_swap_count() + 1
                 &&& final(self).spec_hash() == r.digest
+                &&& final(self).spec_sha256() == r.sha256
                 &&& final(self).spec_len() == code.len()
                 &&& final(self).spec_insns() == r.insn_count
                 &&& final(self).spec_uses_avx2() == r.uses_avx2
                 &&& r.digest == spec_block_digest(code@)
+                &&& r.sha256.words_spec() =~= spec_sha256(code@)
             },
     {
         proof { use_type_invariant(&*self); }
@@ -1759,6 +1782,7 @@ impl LiveSwapSlot {
         *self = LiveSwapSlot {
             active_version: self.active_version.wrapping_add(1),
             active_hash: rep.digest,
+            active_sha256: rep.sha256,
             active_len: rep.byte_len,
             active_insns: rep.insn_count,
             active_uses_avx2: rep.uses_avx2,

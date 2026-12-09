@@ -300,10 +300,10 @@ pub fn run_slice6_phase2(
 
     // 1. Pre-AVX2 refusal check: AVX2 block MUST be refused when avx2_enabled=false!
     let avx2_probe_only: [u8; 5] = [0xC5, 0xF8, 0x77, 0x0F, 0x0B];
-    let snap_before_avx_refuse = dom1_slot.snapshot();
+    let snap_before_avx_refuse = dom1_slot.identity();
     match rt.try_live_swap_dom1(dom1_slot, &avx2_probe_only, 128) {
         Err(ValidateErr::Avx2Disabled) => {
-            if dom1_slot.snapshot() != snap_before_avx_refuse {
+            if dom1_slot.identity() != snap_before_avx_refuse {
                 halt_with_fatal("FATAL: LiveSwapSlot mutated on Avx2Disabled refusal\n");
             }
         }
@@ -329,7 +329,7 @@ pub fn run_slice6_phase2(
     let hostile_vldmxcsr: [u8; 6] = [0xC5, 0xF8, 0xAE, 0x11, 0x0F, 0x0B];
     let hostile_branch_smuggle: [u8; 11] = [0xEB, 0x01, 0x48, 0xC7, 0xC0, 0x0F, 0x05, 0x00, 0x00, 0x0F, 0x0B];
 
-    let snap_v1 = dom1_slot.snapshot();
+    let snap_v1 = dom1_slot.identity();
     let v1_hash = dom1_slot.active_hash();
     let r_ret = rt.try_live_swap_dom1(dom1_slot, &hostile_ret, 128);
     let r_sret = rt.try_live_swap_dom1(dom1_slot, &hostile_stack_ret, 128);
@@ -341,7 +341,7 @@ pub fn run_slice6_phase2(
         || r_rdtsc != Err(ValidateErr::DisallowedInsn)
         || r_vld != Err(ValidateErr::DisallowedInsn)
         || r_smug != Err(ValidateErr::InvalidBranchTarget)
-        || dom1_slot.snapshot() != snap_v1
+        || dom1_slot.identity() != snap_v1
         || dom1_slot.active_version() != 1
         || dom1_slot.active_hash() != v1_hash
     {

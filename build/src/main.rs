@@ -409,7 +409,7 @@ fn build_kernel_variant(
         .collect();
     for (cname, rpath) in rlibs {
         if cname == "slots" || cname == "block_ir" || cname == "block_emit" || cname == "system_isolation" {
-            continue; // HAL does not depend on slots, block_ir, block_emit, or system_isolation
+            continue; // HAL links compact Layer-0 crates including sha256 + sys_gov (never heavy SysState!)
         }
         hal_args.push("--extern".into());
         hal_args.push(format!("{cname}={}", rpath.display()));
@@ -466,7 +466,7 @@ fn build_kernel_variant(
         .filter(|p| *p != &core_root)
         .cloned()
         .collect();
-    for cname in ["boot_guards", "slots", "validator", "sched"] {
+    for cname in ["boot_guards", "slots", "sha256", "cap_pt", "validator", "sched"] {
         if let Some(rpath) = rlibs.get(cname) {
             core_args.push("--extern".into());
             core_args.push(format!("{cname}={}", rpath.display()));
@@ -627,17 +627,19 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), 8usize),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), 20usize),
     ];
-    let os_verified_crates: [(&str, PathBuf, usize, &[&str]); 10] = [
+    let os_verified_crates: [(&str, PathBuf, usize, &[&str]); 12] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), 155usize, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), 62usize, &[]),
         ("slots", root.join("verified").join("slots.rs"), 7usize, &[]),
         ("cap_pt", root.join("verified").join("cap_pt.rs"), 53usize, &[]),
         ("vtd", root.join("verified").join("vtd.rs"), 108usize, &[]),
-        ("validator", root.join("verified").join("validator.rs"), 88usize, &[]),
-        ("sched", root.join("verified").join("sched.rs"), 35usize, &["validator"]),
+        ("sha256", root.join("verified").join("sha256.rs"), 30usize, &[]),
+        ("validator", root.join("verified").join("validator.rs"), 88usize, &["sha256"]),
+        ("sched", root.join("verified").join("sched.rs"), 35usize, &["sha256", "validator"]),
+        ("sys_gov", root.join("verified").join("sys_gov.rs"), 10usize, &["cap_pt", "sha256", "validator", "sched"]),
         ("block_ir", root.join("verified").join("block_ir.rs"), 189usize, &[]),
         ("block_emit", root.join("verified").join("block_emit.rs"), 138usize, &["block_ir", "validator"]),
-        ("system_isolation", root.join("verified").join("system_isolation.rs"), 20usize, &["cap_pt", "validator", "sched", "block_ir", "block_emit"]),
+        ("system_isolation", root.join("verified").join("system_isolation.rs"), 70usize, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -935,9 +937,9 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         rlibs.insert((*cname).to_string(), os_ver_out.join(format!("lib{cname}.rlib")));
     }
 
-    // Gate 2b (Main Pipeline): Real Cross-Crate Anti-Vacuity Canary importing ALL 10 compiled
-    // OS `.vir` files (`boot_guards`, `ptable`, `slots`, `cap_pt`, `vtd`, `validator`, `sched`,
-    // `block_ir`, `block_emit`, `system_isolation`). If ANY axiom/spec contradiction exists across
+    // Gate 2b (Main Pipeline): Real Cross-Crate Anti-Vacuity Canary importing ALL 12 compiled
+    // OS `.vir` files (`boot_guards`, `ptable`, `slots`, `cap_pt`, `vtd`, `sha256`, `validator`,
+    // `sched`, `sys_gov`, `block_ir`, `block_emit`, `system_isolation`). If ANY axiom/spec contradiction exists across
     // the OS verification suite, Z3 would accept `assert(false)` and Gate 2b fails closed!
     {
         let canary_dir = out_dir.join("gate2b-canary");
@@ -949,14 +951,18 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
                 "#![no_std]\n",
                 "extern crate boot_guards;\n",
                 "extern crate cap_pt;\n",
+                "extern crate sha256;\n",
                 "extern crate sched;\n",
+                "extern crate sys_gov;\n",
                 "extern crate system_isolation;\n",
                 "use vstd::prelude::*;\n",
                 "verus! {\n",
                 "pub proof fn gate2b_real_os_cross_crate_canary() {\n",
                 "    let _ = boot_guards::SPEC_CTRL_RRSBA_DIS_S;\n",
                 "    let _ = cap_pt::PTE_XD;\n",
+                "    let _ = sha256::MAX_SHA256_MSG_LEN;\n",
                 "    let _ = sched::MAX_SCHED_DOMAINS;\n",
+                "    let _ = sys_gov::MAX_GOV_DOMAINS;\n",
                 "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
                 "    assert(false);\n",
                 "}\n",
@@ -997,7 +1003,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             ));
         }
         println!(
-            "  [Gate 2b] Real cross-crate anti-vacuity canary (all 10 OS .vir crates imported) rejected by Z3 ({} errors, {}ms).",
+            "  [Gate 2b] Real cross-crate anti-vacuity canary (all 12 OS .vir crates imported) rejected by Z3 ({} errors, {}ms).",
             rc.error_count, rc.elapsed_ms
         );
     }
@@ -1188,6 +1194,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             " va_eq_pa=1 vtd_ro=13 xsave_ro=1 kpt_upper_ro=39",
             "APIC_INIT: OK",
             "KPTI_DOMAINS: OK",
+            "SHA256_NIST: OK empty=e3b0c442 abc=ba7816bf two_block=248d6a61",
             "BLOCK_ADMIT: OK len=35 phase=RX exit=ud2 expected_sum=16800",
             "RING3_FLAG_SCRUB: PASS",
             "RING3_TORN_COL: PASS",
@@ -1207,6 +1214,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             "SCHED_SELFTEST: PASS dag_cycle_rejected=1 budget_rejected=1 smi_immune=1 quarantine_n3=1 readmit_ok=1",
             "DOM2_CONSUMER_ADMIT: OK len=32 phase=RX exit=ud2 shared_ro_cap_pt=1",
             "SCHED_2DOM_PIPELINE: PASS clean_beats=4 torn_blocked_consumer=1 hw_torn_ro_pf=1 prod_sum=16800 cons_sum=33600 c0=84 c63=966 cpl=3",
+            "SYS_ISOLATION_GOV: OK domains=2 beats=4 cap_pt_unauth_rejected=1 sha256_bound=1 t7_refined=1",
             "RING3_QUARANTINE_LIVE: PASS strikes=3 quarantined=1 readmit_ok=1 recovered_sum=16800 cpl=3",
             "SPURIOUS_IRQS: 0",
             "=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===",
@@ -1394,7 +1402,7 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
     }
 
     let empty_allow: BTreeSet<&str> = BTreeSet::new();
-    for name in ["block_ir.rs", "validator.rs", "block_emit.rs"] {
+    for name in ["sha256.rs", "block_ir.rs", "validator.rs", "block_emit.rs"] {
         let p = root.join("verified").join(name);
         let (v, asm_n) = scan_trust_file(&p, true, true, &empty_allow)?;
         if !v.is_empty() || asm_n > 0 {
@@ -1414,9 +1422,10 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
     fs::create_dir_all(&blockc_out_dir).map_err(|e| e.to_string())?;
 
     println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (block_ir, validator, block_emit) ===");
-    let specs: [(&str, usize, &[&str]); 3] = [
+    let specs: [(&str, usize, &[&str]); 4] = [
+        ("sha256", 30usize, &[]),
         ("block_ir", 189usize, &[]),
-        ("validator", 88usize, &[]),
+        ("validator", 88usize, &["sha256"]),
         ("block_emit", 138usize, &["block_ir", "validator"]),
     ];
     for (cname, min_v, deps) in specs {
@@ -1554,9 +1563,17 @@ fn real_main() -> Result<(), String> {
             }
         }
         "self-test" => run_self_test(&lock, &root),
-        "prove" => run_pipeline(&lock, &root, true, false),
+        "prove" => {
+            if rest.iter().any(|a| a == "--fresh") {
+                env::set_var("CREATEOS_FRESH_BUILD", "1");
+            }
+            run_pipeline(&lock, &root, true, false)
+        }
         "build" => {
             let no_qemu = rest.iter().any(|a| a == "--no-qemu");
+            if rest.iter().any(|a| a == "--fresh") {
+                env::set_var("CREATEOS_FRESH_BUILD", "1");
+            }
             run_pipeline(&lock, &root, false, !no_qemu)
         }
         "probe-m1b" => {

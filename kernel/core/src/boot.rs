@@ -221,6 +221,18 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
     log_dec(dom_rep.do_verw);
     log_str("\n");
 
+    // Step 7b: Phase 3 Track 2 — Verus FIPS 180-4 SHA-256 NIST test-vector verification
+    if !sha256::verify_nist_sha256_vectors() {
+        halt_with_fatal("FATAL: Verus FIPS 180-4 SHA-256 NIST self-test failed\n");
+    }
+    let h_empty = sha256::sha256_bytes(&[]);
+    let h_abc = sha256::sha256_bytes(b"abc");
+    let h_two = sha256::sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    if h_empty.words[0] != 0xe3b0c442 || h_abc.words[0] != 0xba7816bf || h_two.words[0] != 0x248d6a61 {
+        halt_with_fatal("FATAL: SHA-256 NIST prefix digest mismatch\n");
+    }
+    log_str("SHA256_NIST: OK empty=e3b0c442 abc=ba7816bf two_block=248d6a61\n");
+
     // Step 8: Unified ud2-only V1 admission via Verus LiveSwapSlot + post-seal validate_block
     let mut v1_ud2_block = [0u8; 35];
     let mut i = 0usize;
@@ -251,6 +263,8 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
     log_dec(v1_rep.byte_len as u64);
     log_str(" phase=RX exit=ud2 expected_sum=");
     log_dec(expected_sum);
+    log_str(" sha256_w0=");
+    log_hex(dom1_slot.active_sha256().words[0] as u64);
     log_str("\n");
 
     // Step 9: Isolated Ring-3 hostile sandbox verification (25/25)
@@ -291,7 +305,9 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
     };
     log_str("DOM2_CONSUMER_ADMIT: OK len=");
     log_dec(d2_rep.byte_len as u64);
-    log_str(" phase=RX exit=ud2 shared_ro_cap_pt=1\n");
+    log_str(" phase=RX exit=ud2 shared_ro_cap_pt=1 sha256_w0=");
+    log_hex(dom2_slot.active_sha256().words[0] as u64);
+    log_str("\n");
     run_two_domain_scheduled_beats(
         &mut rt,
         &mut dom1_slot,

@@ -2,23 +2,19 @@
 
 <p align="center"><sub><em>Rendered during boot in CreateOS v1.</em></sub></p>
 
-<br>
-
 <img src="docs/assets/createos-banner.png" alt="" />
 
-<br>
+**CreateOS** is a human-first, agent-first operating system foundation built in Rust and [Verus](https://github.com/verus-lang/verus).
 
-**CreateOS** is a human-first, agent-first operating system foundation — designed from first principles to be fast, non-arbitrary, and backed by mathematical proofs ([Verus](https://github.com/verus-lang/verus)) that guarantee what can and cannot be permitted.
+- **Fast & non-arbitrary** — designed from first principles for real Intel hardware and deterministic 60 / 144 Hz beats.
+- **Mathematically guaranteed** — formal proofs define what can and cannot be permitted.
+- **Milestone 1** — a bare-metal microkernel foundation today (not a general-purpose OS yet).
 
-Milestone 1 is a bare-metal x86-64 microkernel written in Rust (not a general-purpose OS yet) that boots on real Intel hardware, locks down the machine, and runs isolated code on deterministic 60 Hz and 144 Hz beats.
-
-> "What can be guaranteed should be guaranteed. What must be measured should be measured. What remains unknown should be explicit." — [*Correct at Construction*](https://github.com/DanielBrittainJr/correct-at-construction)
-
-<br>
+> *"What can be guaranteed should be guaranteed. What must be measured should be measured. What remains unknown should be explicit."* — [Correct at Construction](https://github.com/DanielBrittainJr/correct-at-construction)
 
 ---
 
-<br>
+### Overview
 
 <details>
 <summary><strong>At a Glance</strong></summary>
@@ -30,11 +26,7 @@ Milestone 1 is a bare-metal x86-64 microkernel written in Rust (not a general-pu
 | **Break-In Tests** | **25** hostile test payloads, **6** planted kernel faults, and **19** build-gate break-in tests |
 | **Zero Dependencies** | Pure-Rust build engine — `0` crates.io packages, `0` Python or shell scripts |
 
-<br>
-
 </details>
-
-<br>
 
 <details>
 <summary><strong>Why CreateOS Exists</strong></summary>
@@ -49,11 +41,7 @@ Along the way I learned something I never expected: math is the most powerful th
 
 Put those two together and you get the goal of CreateOS: the opposite of a pile of rules — an environment that empowers both people and agents to build freely, without worrying about a house of cards underneath. (The full philosophy is in [Correct at Construction](https://github.com/DanielBrittainJr/correct-at-construction).)
 
-<br>
-
 </details>
-
-<br>
 
 <details>
 <summary><strong>Running on Real Hardware</strong></summary>
@@ -64,11 +52,9 @@ Modern laptops don't have serial ports. CreateOS boots from USB on a real MSI St
 
 Links: [bare-metal telemetry decode](docs/raw/cut8-laptop-telemetry-decode.txt) · [first laptop boot milestone](https://github.com/DanielBrittainJr/createos-boot)
 
-<br>
-
 </details>
 
-<br>
+### Architecture & Code
 
 <details>
 <summary><strong>How It Works</strong></summary>
@@ -89,11 +75,7 @@ flowchart TD
 - **Every catch becomes a permanent wall:** After a review found a `ret` stack-hijack trick, `ret` was banned completely in [`verified/validator.rs`](verified/validator.rs) (only an explicit `ud2` trap exit is allowed), and bad hot-swaps are proved to leave running code untouched.
 - **Measured on real silicon first:** Probing a real laptop caught a 256 GB screen address, half-configured firmware DMA protection, and active Wi-Fi interrupts that emulators hide.
 
-<br>
-
 </details>
-
-<br>
 
 <details>
 <summary><strong>Walk Through the Code</strong></summary>
@@ -110,11 +92,7 @@ Follow execution from power-on to the timed beat loop, file by file:
 | **6. Timed 60 / 144 Hz beat pipeline** | Runs isolated Producer -> Consumer domains on fixed beats under the proved DAG scheduler, blocking broken producers in both proof and hardware. | [`beat.rs`](kernel/core/src/beat.rs) · [`sched.rs`](verified/sched.rs) |
 | **7. Build & verification engine** | Zero-dependency Rust tool that checks source rules, runs all 561 Verus proofs, audits `BOOTX64.EFI`, and boots the 7/7 QEMU suite. | [`main.rs`](build/src/main.rs) · [`gates.rs`](build/src/gates.rs) · [`build/verified/`](build/verified/) |
 
-<br>
-
 </details>
-
-<br>
 
 <details>
 <summary><strong>Works Today vs. Still Ahead</strong></summary>
@@ -137,22 +115,16 @@ Follow execution from power-on to the timed beat loop, file by file:
 
 </details>
 
-<br>
-
 </details>
 
-<br>
+### Verification & Docs
 
 <details>
 <summary><strong>Where the Guarantees Stop</strong></summary>
 
 Verus proves the kernel's **decision logic** (memory rules, scheduling, device tables, code validation, and build gates). The low-level **hardware layer** ([`kernel/hal/src/`](kernel/hal/src/lib.rs), 275 lines of assembly) is still unverified trusted code — see [`SECURITY-MODEL.md`](SECURITY-MODEL.md) for the exact proved-vs-trusted boundary and comparisons to seL4, Atmosphere, Singularity, and Linux.
 
-<br>
-
 </details>
-
-<br>
 
 <details>
 <summary><strong>Run the Proofs</strong></summary>
@@ -198,11 +170,7 @@ The full UEFI image build, `llvm-objdump` binary gates, and QEMU `q35` / OVMF / 
 
 </details>
 
-<br>
-
 </details>
-
-<br>
 
 <details>
 <summary><strong>Deep Docs &amp; Glossary</strong></summary>
@@ -224,15 +192,9 @@ The full UEFI image build, `llvm-objdump` binary gates, and QEMU `q35` / OVMF / 
 
 </details>
 
-<br>
-
 </details>
 
-<br>
-
 ---
-
-<br>
 
 **Related:** [Correct at Construction](https://github.com/DanielBrittainJr/correct-at-construction) (philosophy) · [createos-boot](https://github.com/DanielBrittainJr/createos-boot) (first hardware boot) · [faster-formal-verification](https://github.com/DanielBrittainJr/faster-formal-verification) (solver speedup research)
 

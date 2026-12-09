@@ -156,7 +156,8 @@ fn run_qemu_with_cpu(
 
     let res = run_command_with_timeout(&lock.qemu_exe()?.path, &args, None, &[], timeout)?;
     let txt = fs::read_to_string(&serial_log).unwrap_or_default();
-    Ok((txt, !res.timed_out))
+    let clean_exit = !res.timed_out && res.exit_code == Some(0);
+    Ok((txt, clean_exit))
 }
 
 fn build_standalone_efi(
@@ -183,7 +184,8 @@ fn build_standalone_efi(
         "-C".into(), "target-feature=-sse,-sse2".into(),
         "-C".into(), "no-vectorize-loops".into(),
         "-C".into(), "no-vectorize-slp".into(),
-        "-C".into(), "linker=rust-lld".into(),
+        "-C".into(), format!("linker={}", lock.lld_exe()?.path.display()),
+        "-C".into(), "link-self-contained=no".into(),
         "-C".into(), "linker-flavor=lld-link".into(),
         "-C".into(), "link-arg=/subsystem:efi_application".into(),
         "-C".into(), "link-arg=/entry:efi_main".into(),
@@ -253,8 +255,8 @@ fn run_probe_m1b(lock: &ToolLock, root: &Path, run_qemu: bool) -> Result<(), Str
             "max",
             Duration::from_secs(30),
         )?;
-        if !serial.contains("=== M1B SECURITY PROBE COMPLETE ===") || !serial.contains("FILE_WRITE: code=0") {
-            return Err(format!("FAIL M1b QEMU (exited={exited}):\n{serial}"));
+        if !exited || !serial.contains("=== M1B SECURITY PROBE COMPLETE ===") || !serial.contains("FILE_WRITE: code=0") {
+            return Err(format!("FAIL M1b QEMU (clean_exit={exited}):\n{serial}"));
         }
         println!("PASS M1b QEMU (exited={exited}, FILE_WRITE verified inside UEFI):");
         println!("{serial}");
@@ -313,9 +315,9 @@ fn run_spike_ring3(lock: &ToolLock, root: &Path, run_qemu: bool) -> Result<(), S
             "=== SPIKE_RING3_ALL_8_PASS ===",
         ];
         let missing: Vec<&str> = required.iter().copied().filter(|m| !serial.contains(m)).collect();
-        if !missing.is_empty() {
+        if !exited || !missing.is_empty() {
             return Err(format!(
-                "FAIL Ring-3 spike QEMU (exited={exited}): missing {missing:?}\n{serial}"
+                "FAIL Ring-3 spike QEMU (clean_exit={exited}): missing {missing:?}\n{serial}"
             ));
         }
         println!("PASS Ring-3 Spike QEMU (exited={exited}, 8/8 checks verified):");
@@ -349,7 +351,8 @@ fn run_qemu_once(
 
     let res = run_command_with_timeout(&lock.qemu_exe()?.path, &args, None, &[], timeout)?;
     let txt = fs::read_to_string(&serial_log).unwrap_or_default();
-    Ok((txt, !res.timed_out))
+    let clean_exit = !res.timed_out && res.exit_code == Some(0);
+    Ok((txt, clean_exit))
 }
 
 fn common_kernel_rustc_args() -> Vec<String> {
@@ -405,8 +408,8 @@ fn build_kernel_variant(
         .cloned()
         .collect();
     for (cname, rpath) in rlibs {
-        if cname == "slots" || cname == "sched" {
-            continue; // HAL does not depend on slots or sched
+        if cname == "slots" || cname == "block_ir" || cname == "block_emit" {
+            continue; // HAL does not depend on slots, block_ir, or block_emit
         }
         hal_args.push("--extern".into());
         hal_args.push(format!("{cname}={}", rpath.display()));
@@ -520,7 +523,7 @@ fn build_kernel_variant(
 
     let mut args = common_kernel_rustc_args();
     args.extend([
-        "-C".into(), "linker=rust-lld".into(),
+        "-C".into(), format!("linker={}", lock.lld_exe()?.path.display()),
         "-C".into(), "linker-flavor=lld-link".into(),
         "-C".into(), "link-arg=/subsystem:efi_application".into(),
         "-C".into(), "link-arg=/entry:efi_main".into(),
@@ -587,7 +590,7 @@ fn print_live_map(root: &Path) -> Result<(), String> {
     println!("=== CREATEOS v2 LIVE ARCHITECTURE MAP (generated directly from source) ===");
     let groups: &[(&str, &str, &str, PathBuf)] = &[
         ("Layer 0 (Verus OS)", "0 unsafe / 0 asm / Gate 8 total", "verified", root.join("verified")),
-        ("Layer 1 (HAL)", "ONLY crate allowed unsafe + asm (<=275 lines)", "kernel/hal/src", root.join("kernel").join("hal").join("src")),
+        ("Layer 1 (HAL)", "ONLY crate allowed unsafe + asm (<=305 lines)", "kernel/hal/src", root.join("kernel").join("hal").join("src")),
         ("Layer 2 (Core)", "#![forbid(unsafe_code)] + rustc -F unsafe-code", "kernel/core/src", root.join("kernel").join("core").join("src")),
         ("Layer 3 (Entry)", "thin UEFI trampoline (0 asm)", "kernel/src", root.join("kernel").join("src")),
         ("Build Verus", "0 unsafe / 0 asm / Gate 8 total", "build/verified", root.join("build").join("verified")),
@@ -624,14 +627,16 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), 8usize),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), 20usize),
     ];
-    let os_verified_crates = [
-        ("boot_guards", root.join("verified").join("boot_guards.rs"), 129usize),
-        ("ptable", root.join("verified").join("ptable.rs"), 62usize),
-        ("slots", root.join("verified").join("slots.rs"), 7usize),
-        ("cap_pt", root.join("verified").join("cap_pt.rs"), 35usize),
-        ("vtd", root.join("verified").join("vtd.rs"), 108usize),
-        ("validator", root.join("verified").join("validator.rs"), 83usize),
-        ("sched", root.join("verified").join("sched.rs"), 30usize),
+    let os_verified_crates: [(&str, PathBuf, usize, &[&str]); 9] = [
+        ("boot_guards", root.join("verified").join("boot_guards.rs"), 129usize, &[]),
+        ("ptable", root.join("verified").join("ptable.rs"), 62usize, &[]),
+        ("slots", root.join("verified").join("slots.rs"), 7usize, &[]),
+        ("cap_pt", root.join("verified").join("cap_pt.rs"), 35usize, &[]),
+        ("vtd", root.join("verified").join("vtd.rs"), 108usize, &[]),
+        ("validator", root.join("verified").join("validator.rs"), 88usize, &[]),
+        ("sched", root.join("verified").join("sched.rs"), 31usize, &["validator"]),
+        ("block_ir", root.join("verified").join("block_ir.rs"), 189usize, &[]),
+        ("block_emit", root.join("verified").join("block_emit.rs"), 138usize, &["block_ir", "validator"]),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -677,12 +682,23 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             .register_job(vec![src_fid], out_fid, vec![])
             .map_err(|e| format!("ECS register build/{name} failed: {e:?}"))?;
     }
-    for (name, _, _) in &os_verified_crates {
+    let mut os_job_by_name: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for (name, _, _, deps) in &os_verified_crates {
         let src_fid = intern_file(&mut graph, &format!("verified/{name}.rs"))?;
         let out_fid = intern_file(&mut graph, &format!("out/verified/lib{name}.rlib"))?;
+        let mut job_inputs = vec![src_fid];
+        let mut job_deps = Vec::new();
+        for dep in *deps {
+            let &(dep_jid, dep_fid) = os_job_by_name
+                .get(*dep)
+                .ok_or_else(|| format!("unknown verified dep `{dep}` for `{name}`"))?;
+            job_inputs.push(dep_fid);
+            job_deps.push(dep_jid);
+        }
         let jid = graph
-            .register_job(vec![src_fid], out_fid, vec![])
+            .register_job(job_inputs, out_fid, job_deps)
             .map_err(|e| format!("ECS register verified/{name} failed: {e:?}"))?;
+        os_job_by_name.insert((*name).to_string(), (jid, out_fid));
         os_job_ids.push(jid);
         os_rlib_fids.push(out_fid);
     }
@@ -861,7 +877,17 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     }
 
     let mut rlibs: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for (cname, src, min_v) in &os_verified_crates {
+    for (cname, src, min_v, deps) in &os_verified_crates {
+        let imp_list: Vec<(String, PathBuf, Option<PathBuf>)> = deps
+            .iter()
+            .map(|dep| {
+                (
+                    (*dep).to_string(),
+                    os_ver_out.join(format!("{dep}.vir")),
+                    Some(os_ver_out.join(format!("lib{dep}.rlib"))),
+                )
+            })
+            .collect();
         let r = prove_verus_crate(
             lock,
             "core",
@@ -869,7 +895,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             src,
             &os_ver_out,
             &cache_dir,
-            &[],
+            &imp_list,
             true,
             true,
             *min_v,
@@ -962,7 +988,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             entry_no_unsafe_v.len()
         ));
     }
-    const MAX_ASM_LINES: usize = 275;
+    const MAX_ASM_LINES: usize = 305;
     let k_trust_ok = hal_violations.is_empty() && hal_asm_total <= MAX_ASM_LINES;
     run_gated(&mut source_gate, k_trust_ok)?;
     if !k_trust_ok {
@@ -1100,14 +1126,15 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             "SCHED_SELFTEST: PASS dag_cycle_rejected=1 budget_rejected=1 smi_immune=1 quarantine_n3=1 readmit_ok=1",
             "DOM2_CONSUMER_ADMIT: OK len=32 phase=RX exit=ud2 shared_ro_cap_pt=1",
             "SCHED_2DOM_PIPELINE: PASS clean_beats=4 torn_blocked_consumer=1 hw_torn_ro_pf=1 prod_sum=16800 cons_sum=33600 c0=84 c63=966 cpl=3",
+            "RING3_QUARANTINE_LIVE: PASS strikes=3 quarantined=1 readmit_ok=1 recovered_sum=16800 cpl=3",
             "SPURIOUS_IRQS: 0",
             "=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===",
         ];
         let missing: Vec<&str> = required.iter().copied().filter(|m| !txt.contains(m)).collect();
-        let q0_ok = missing.is_empty() && !txt.contains("FATAL");
+        let q0_ok = exited && missing.is_empty() && !txt.contains("FATAL");
         run_gated(&mut image_gate, q0_ok)?;
         if !q0_ok {
-            return Err(format!("FAIL QEMU normal boot: missing {missing:?}\n{txt}"));
+            return Err(format!("FAIL QEMU normal boot (clean_exit={exited}): missing {missing:?}\n{txt}"));
         }
         println!("PASS [QEMU Normal Boot] All {} Slice-7 Scheduler + Validator + KEdit + AVX2/FTZ+DAZ + VT-d + Ring-3 KPTI markers verified (clean poweroff={exited}).", required.len());
 
@@ -1117,9 +1144,11 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         )?;
         let (t1, ex1) = run_qemu_once(lock, &out_dir, "esp-wp-fault", "qemu-wp-fault.log", Duration::from_secs(20))?;
         metrics.qemu_runs += 1;
-        let q1_ok = t1.contains("PLANT_WP_FAULT: attempting illegal ring-0 write")
+        let q1_ok = ex1
+            && t1.contains("PLANT_WP_FAULT: attempting illegal ring-0 write")
             && t1.contains("FATAL EXCEPTION vec=14 err=0x3")
-            && !t1.contains("UNEXPECTED_SURVIVAL");
+            && !t1.contains("UNEXPECTED_SURVIVAL")
+            && !t1.contains("=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===");
         run_gated(&mut image_gate, q1_ok)?;
         if !q1_ok {
             return Err(format!("FAIL QEMU Planted Fault #1 (WP):\n{t1}"));
@@ -1132,9 +1161,11 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         )?;
         let (t2, ex2) = run_qemu_once(lock, &out_dir, "esp-col-fault", "qemu-col-fault.log", Duration::from_secs(20))?;
         metrics.qemu_runs += 1;
-        let q2_ok = t2.contains("PLANT_COL_ISOLATION_FAULT: attempting cross-caller read")
+        let q2_ok = ex2
+            && t2.contains("PLANT_COL_ISOLATION_FAULT: attempting cross-caller read")
             && t2.contains("FATAL EXCEPTION vec=14 err=0x0")
-            && !t2.contains("UNEXPECTED_SURVIVAL");
+            && !t2.contains("UNEXPECTED_SURVIVAL")
+            && !t2.contains("=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===");
         run_gated(&mut image_gate, q2_ok)?;
         if !q2_ok {
             return Err(format!("FAIL QEMU Planted Fault #2 (Col Isolation):\n{t2}"));
@@ -1147,9 +1178,11 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         )?;
         let (t3, ex3) = run_qemu_once(lock, &out_dir, "esp-ecam-fault", "qemu-ecam-fault.log", Duration::from_secs(20))?;
         metrics.qemu_runs += 1;
-        let q3_ok = t3.contains("PLANT_ECAM_FAULT: attempting post-seal ECAM read")
+        let q3_ok = ex3
+            && t3.contains("PLANT_ECAM_FAULT: attempting post-seal ECAM read")
             && t3.contains("FATAL EXCEPTION vec=14 err=0x0")
-            && !t3.contains("UNEXPECTED_SURVIVAL");
+            && !t3.contains("UNEXPECTED_SURVIVAL")
+            && !t3.contains("=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===");
         run_gated(&mut image_gate, q3_ok)?;
         if !q3_ok {
             return Err(format!("FAIL QEMU Planted Fault #3 (Post-Seal ECAM):\n{t3}"));
@@ -1162,9 +1195,11 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         )?;
         let (t4, ex4) = run_qemu_once(lock, &out_dir, "esp-gdt-fault", "qemu-gdt-fault.log", Duration::from_secs(20))?;
         metrics.qemu_runs += 1;
-        let q4_ok = t4.contains("PLANT_GDT_RO_FAULT: attempting illegal write to sealed S_RO GDT")
+        let q4_ok = ex4
+            && t4.contains("PLANT_GDT_RO_FAULT: attempting illegal write to sealed S_RO GDT")
             && t4.contains("FATAL EXCEPTION vec=14 err=0x3")
-            && !t4.contains("UNEXPECTED_SURVIVAL");
+            && !t4.contains("UNEXPECTED_SURVIVAL")
+            && !t4.contains("=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===");
         run_gated(&mut image_gate, q4_ok)?;
         if !q4_ok {
             return Err(format!("FAIL QEMU Planted Fault #4 (Sealed S_RO GDT):\n{t4}"));
@@ -1176,10 +1211,12 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         )?;
         let (t5, ex5) = run_qemu_once(lock, &out_dir, "esp-dmar-fault", "qemu-dmar-fault.log", Duration::from_secs(20))?;
         metrics.qemu_runs += 1;
-        let q5_ok = t5.contains("PLANT_DMAR_FAULT:")
+        let q5_ok = ex5
+            && t5.contains("PLANT_DMAR_FAULT:")
             && t5.contains("FATAL EXCEPTION vec=14 err=0x0")
             && t5.contains("cr2=0xfed90000")
-            && !t5.contains("UNEXPECTED_SURVIVAL");
+            && !t5.contains("UNEXPECTED_SURVIVAL")
+            && !t5.contains("=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===");
         run_gated(&mut image_gate, q5_ok)?;
         if !q5_ok {
             return Err(format!("FAIL QEMU Planted Fault #5 (Post-Seal DMAR):\n{t5}"));
@@ -1192,9 +1229,11 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         )?;
         let (t6, ex6) = run_qemu_once(lock, &out_dir, "esp-xsave-fault", "qemu-xsave-fault.log", Duration::from_secs(25))?;
         metrics.qemu_runs += 1;
-        let q6_ok = t6.contains("PLANT_XSAVE_RO_FAULT:")
+        let q6_ok = ex6
+            && t6.contains("PLANT_XSAVE_RO_FAULT:")
             && t6.contains("FATAL EXCEPTION vec=14 err=0x3")
-            && !t6.contains("UNEXPECTED_SURVIVAL");
+            && !t6.contains("UNEXPECTED_SURVIVAL")
+            && !t6.contains("=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===");
         run_gated(&mut image_gate, q6_ok)?;
         if !q6_ok {
             return Err(format!("FAIL QEMU Planted Fault #6 (Sealed S_RO XSAVE):\n{t6}"));
@@ -1245,17 +1284,135 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     let final_efi_key = digest_to_key(
         &sha256_file_bytes(&efi_out).map_err(|e| format!("final hash failed: {e}"))?,
     );
-    let publish_ok = can_publish(&source_gate, source_key, 1, &image_gate, final_efi_key, 1);
+    let gate_ok = can_publish(&source_gate, source_key, 1, &image_gate, final_efi_key, 1);
+    let publish_status = if !gate_ok {
+        "BLOCKED"
+    } else if !run_qemu {
+        "NOT_ELIGIBLE (--no-qemu; QEMU suite skipped)"
+    } else {
+        "PERMITTED"
+    };
     println!(
         "  RELEASE GATE (Verus O(1) can_publish): source_slots={} (blocking={}), image_slots={} (blocking={}) -> PUBLISH={}",
         source_gate.slot_count(),
         source_gate.blocking_count(),
         image_gate.slot_count(),
         image_gate.blocking_count(),
-        if publish_ok { "PERMITTED" } else { "BLOCKED" }
+        publish_status
     );
-    if !publish_ok {
+    if !gate_ok {
         return Err("FAIL: Verus release_gate::can_publish BLOCKED publication!".into());
+    }
+    Ok(())
+}
+
+fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), String> {
+    let lock_errs = lock.check_all();
+    if !lock_errs.is_empty() {
+        return Err(format!("FAIL Gate 1 tool lock:\n{}", lock_errs.join("\n")));
+    }
+
+    let empty_allow: BTreeSet<&str> = BTreeSet::new();
+    for name in ["block_ir.rs", "validator.rs", "block_emit.rs"] {
+        let p = root.join("verified").join(name);
+        let (v, asm_n) = scan_trust_file(&p, true, true, &empty_allow)?;
+        if !v.is_empty() || asm_n > 0 {
+            return Err(format!("FAIL Gate 2 trust on verified/{name}: {v:?} asm={asm_n}"));
+        }
+        let g8 = scan_gate8_totality_file(&p)?;
+        if !g8.is_empty() {
+            return Err(format!("FAIL Gate 8 totality on verified/{name}:\n{}", g8.join("\n")));
+        }
+    }
+
+    let out_dir = root.join("out");
+    let cache_dir = out_dir.join("ecs-cache");
+    let host_ver_dir = out_dir.join("host-verified");
+    let blockc_out_dir = out_dir.join("blockc");
+    fs::create_dir_all(&host_ver_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&blockc_out_dir).map_err(|e| e.to_string())?;
+
+    println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (block_ir, validator, block_emit) ===");
+    let specs: [(&str, usize, &[&str]); 3] = [
+        ("block_ir", 189usize, &[]),
+        ("validator", 88usize, &[]),
+        ("block_emit", 138usize, &["block_ir", "validator"]),
+    ];
+    for (cname, min_v, deps) in specs {
+        let src_path = root.join("verified").join(format!("{cname}.rs"));
+        let imports: Vec<(String, PathBuf, Option<PathBuf>)> = deps
+            .iter()
+            .map(|d| {
+                (
+                    (*d).to_string(),
+                    host_ver_dir.join(format!("{d}.vir")),
+                    Some(host_ver_dir.join(format!("lib{d}.rlib"))),
+                )
+            })
+            .collect();
+        let vr = prove_verus_crate(
+            lock,
+            "host",
+            cname,
+            &src_path,
+            &host_ver_dir,
+            &cache_dir,
+            &imports,
+            true,
+            true,
+            min_v,
+            Duration::from_secs(120),
+        )?;
+        let tag = if vr.cache_hit { "CACHE HIT" } else { "VERIFIED" };
+        println!(
+            "  [host/{cname}] [{tag}] {} verified, {} errors ({}ms)",
+            vr.verified_count, vr.error_count, vr.elapsed_ms
+        );
+        if !vr.ok {
+            return Err(format!("FAIL Verus host/{cname}:\n{}", vr.log));
+        }
+    }
+
+    let blockc_src = root.join("blockc").join("src").join("main.rs");
+    let blockc_exe = blockc_out_dir.join("blockc.exe");
+    let mut cmd = std::process::Command::new(&lock.rustc_exe()?.path);
+    cmd.env("RUSTUP_TOOLCHAIN", &lock.toolchain_name)
+        .args([
+            "--edition", "2021",
+            "-C", "overflow-checks=on",
+            "-C", "opt-level=2",
+            "-D", "warnings",
+            "--extern",
+        ])
+        .arg(format!("block_ir={}", host_ver_dir.join("libblock_ir.rlib").display()))
+        .arg("--extern")
+        .arg(format!("validator={}", host_ver_dir.join("libvalidator.rlib").display()))
+        .arg("--extern")
+        .arg(format!("block_emit={}", host_ver_dir.join("libblock_emit.rlib").display()))
+        .arg("-L")
+        .arg(format!("dependency={}", host_ver_dir.display()))
+        .arg("-L")
+        .arg(format!("dependency={}", lock.verus_host_dir.display()))
+        .arg(&blockc_src)
+        .arg("-o")
+        .arg(&blockc_exe);
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to spawn rustc for blockc: {e}"))?;
+    if !status.success() {
+        return Err(format!("rustc failed building blockc (status={status})"));
+    }
+    println!("  [blockc] Built {}", blockc_exe.display());
+
+    let mut run_cmd = std::process::Command::new(&blockc_exe);
+    run_cmd
+        .env("CREATEOS_OBJDUMP", &lock.objdump_exe()?.path)
+        .args(args);
+    let run_status = run_cmd
+        .status()
+        .map_err(|e| format!("failed to run {}: {e}", blockc_exe.display()))?;
+    if !run_status.success() {
+        return Err(format!("blockc exited with status {run_status}"));
     }
     Ok(())
 }
@@ -1271,6 +1428,7 @@ fn print_usage() {
          \x20 build [--no-qemu]\n\
          \x20 probe-m1b [--no-qemu]\n\
          \x20 spike-ring3 [--no-qemu]\n\
+         \x20 blockc [verify|inspect|bench|all]\n\
          \x20 check-trust <file> [--allow a,b] [--max-asm-lines N] [--ban-std]\n\
          \x20 check-totality <file>\n\
          \x20 check-efi <efi> [--max-frame-bytes N] [--allow-max-ldmxcsr N] [--allow-kpti-xrstor]"
@@ -1300,7 +1458,8 @@ fn real_main() -> Result<(), String> {
     idx += 1;
     let rest = &args[idx..];
 
-    let lock = ToolLock::load(&lock_path)?;
+    let canon_lock_path = root.join("tools").join("tools.lock.json");
+    let lock = ToolLock::load(&lock_path, &canon_lock_path)?;
 
     match cmd {
         "map" => print_live_map(&root),
@@ -1320,13 +1479,22 @@ fn real_main() -> Result<(), String> {
             run_pipeline(&lock, &root, false, !no_qemu)
         }
         "probe-m1b" => {
+            let errs = lock.check_all();
+            if !errs.is_empty() {
+                return Err(format!("FAIL Gate 1 tool lock:\n{}", errs.join("\n")));
+            }
             let no_qemu = rest.iter().any(|a| a == "--no-qemu");
             run_probe_m1b(&lock, &root, !no_qemu)
         }
         "spike-ring3" => {
+            let errs = lock.check_all();
+            if !errs.is_empty() {
+                return Err(format!("FAIL Gate 1 tool lock:\n{}", errs.join("\n")));
+            }
             let no_qemu = rest.iter().any(|a| a == "--no-qemu");
             run_spike_ring3(&lock, &root, !no_qemu)
         }
+        "blockc" => run_blockc(&lock, &root, rest),
         "check-trust" => {
             let file = PathBuf::from(rest.first().ok_or("check-trust requires <file>")?);
             let mut allow_owned: Vec<String> = Vec::new();
@@ -1432,3 +1600,4 @@ fn main() {
         process::exit(1);
     }
 }
+

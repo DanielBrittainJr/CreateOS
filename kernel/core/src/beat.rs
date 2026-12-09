@@ -13,6 +13,7 @@ use kernel_hal::cpu::{
 use kernel_hal::paging::{USER_COL_VA, USER_RO_COL_VA};
 use kernel_hal::types::{KernelRuntime, ValidatedDom1Slot, ValidatedDom2Slot, VirtAddr};
 use sched::{BeatScheduler, SchedErr, SlotExitKind, SlotVerdict};
+use validator::LiveSwapSlot;
 
 pub fn run_60hz_and_144hz_beats(
     rt: &mut KernelRuntime,
@@ -183,6 +184,8 @@ pub fn run_60hz_and_144hz_beats(
     log_str("\n");
 
     let mut bc144 = BeatClock::new(rate144, clock.observe(rdtsc_now().raw()));
+    let mut health144 = BlockHealth::new();
+    let mut col144_state = DomainColState::new();
     let mut b144 = 1u64;
     while b144 <= 5 {
         let tgt = match bc144.step() {
@@ -192,45 +195,80 @@ pub fn run_60hz_and_144hz_beats(
         while clock.observe(rdtsc_now().raw()) < tgt {
             pause_spin();
         }
-        rt.isolate_dom1_columns_for_beat();
+        let wake144 = clock.observe(rdtsc_now().raw());
         let smi144_before = read_smi_count(is_hv);
-        let (trap144, dl144) = rt.run_dom1_ud2(
-            dom1_slot,
-            VirtAddr::new(USER_COL_VA),
-            smoke_count,
-            beat144_ticks,
-        );
-        let done144 = clock.observe(rdtsc_now().raw());
-        let smi144_delta = read_smi_count(is_hv).wrapping_sub(smi144_before);
-        let cls144 = classify_exit_ud2(
-            trap144.vec as u8,
-            trap144.err,
-            trap144.cs as u16,
-            trap144.rip,
-            expected_ud2_rip,
-            smi144_delta,
-            done144,
-            dl144.raw(),
-        );
-        if cls144 == ExitClass::CleanExitOverrunSmi || cls144 == ExitClass::PreemptOverrunSmi {
-            rt.unmap_dom1_col_on_torn();
-            rt.fill_dom1_col_prefix(0, 4096);
-            rt.remap_dom1_col_after_zero();
-        } else if cls144 != ExitClass::CleanExit || trap144.rax != expected_sum {
-            halt_with_fatal("FATAL: Ring-3 144 Hz ud2 beat failed\n");
-        }
-        let b144_sentinel = rt.restore_col_b_ro_and_read();
-        if b144_sentinel != sentinel {
-            halt_with_fatal("FATAL: Ring-3 144 Hz COL_B isolation mismatch\n");
+        let mut sum144 = 0u64;
+        let mut cpl144 = 0u64;
+        if health144.is_admissible() && !col144_state.is_torn() {
+            col144_state.begin_beat();
+            rt.isolate_dom1_columns_for_beat();
+            let (trap144, dl144) = rt.run_dom1_ud2(
+                dom1_slot,
+                VirtAddr::new(USER_COL_VA),
+                smoke_count,
+                beat144_ticks,
+            );
+            let done144 = clock.observe(rdtsc_now().raw());
+            let smi144_delta = read_smi_count(is_hv).wrapping_sub(smi144_before);
+            let cls144 = classify_exit_ud2(
+                trap144.vec as u8,
+                trap144.err,
+                trap144.cs as u16,
+                trap144.rip,
+                expected_ud2_rip,
+                smi144_delta,
+                done144,
+                dl144.raw(),
+            );
+            if let ExitClass::KernelBugHalt(_) = cls144 {
+                halt_with_fatal("FATAL: Ring-0 exception during 144 Hz beat\n");
+            }
+            if cls144 == ExitClass::CleanExit && trap144.rax == expected_sum {
+                col144_state.commit_clean(b144);
+                if !col144_state.can_read_same_beat(b144) {
+                    halt_with_fatal("FATAL: Domain 1 144 Hz DomainColState commit_clean invariant failed\n");
+                }
+                sum144 = trap144.rax;
+                cpl144 = trap144.cs & 3;
+                let work144 = done144.wrapping_sub(wake144);
+                if health144.is_admissible() {
+                    let _ = health144.record_outcome(work144, beat144_ticks, smi144_delta);
+                }
+            } else if cls144 == ExitClass::CleanExitOverrunSmi || cls144 == ExitClass::PreemptOverrunSmi {
+                col144_state.mark_torn();
+                rt.unmap_dom1_col_on_torn();
+                rt.fill_dom1_col_prefix(0, 4096);
+                rt.remap_dom1_col_after_zero();
+                col144_state.reset_after_zero();
+                if health144.is_admissible() {
+                    let _ = health144.record_outcome(beat144_ticks.saturating_add(1), beat144_ticks, smi144_delta.max(1));
+                }
+                cpl144 = trap144.cs & 3;
+            } else {
+                // NEON-6: Ring-3 fault/overrun in 144 Hz loop runs torn-column defense before fatal self-test check
+                col144_state.mark_torn();
+                rt.unmap_dom1_col_on_torn();
+                rt.fill_dom1_col_prefix(0, 4096);
+                rt.remap_dom1_col_after_zero();
+                col144_state.reset_after_zero();
+                if health144.is_admissible() {
+                    let _ = health144.record_outcome(beat144_ticks.saturating_add(1), beat144_ticks, 0);
+                }
+                halt_with_fatal("FATAL: Ring-3 144 Hz ud2 self-test beat unexpectedly faulted\n");
+            }
+            let b144_sentinel = rt.restore_col_b_ro_and_read();
+            if b144_sentinel != sentinel {
+                halt_with_fatal("FATAL: Ring-3 144 Hz COL_B isolation mismatch\n");
+            }
         }
         rt.paint_heartbeat(b144.wrapping_add(15));
         store_fence();
         log_str("BEAT144 ");
         log_dec(b144);
         log_str(": sum=");
-        log_dec(trap144.rax);
+        log_dec(sum144);
         log_str(" cpl=");
-        log_dec(trap144.cs & 3);
+        log_dec(cpl144);
         log_str("\n");
         b144 += 1;
     }
@@ -297,8 +335,8 @@ pub fn run_sched_self_test(beat_ticks: u64) {
         Some(e) => e,
         None => halt_with_fatal("FATAL: BeatScheduler missing slot0\n"),
     };
-    if e_after_smi.strikes != 0 || e_after_smi.quarantined {
-        halt_with_fatal("FATAL: BeatScheduler blamed SMI overrun\n");
+    if e_after_smi.strikes != 0 || e_after_smi.quarantined || e_after_smi.consecutive_smi_sheds != 10 {
+        halt_with_fatal("FATAL: BeatScheduler blamed SMI overrun or miscounted consecutive_smi_sheds\n");
     }
     // 5. n=3 non-SMI faults -> StrikeRecorded, StrikeRecorded, Quarantined!
     let mut strike_i = 0u64;
@@ -324,11 +362,23 @@ pub fn run_sched_self_test(beat_ticks: u64) {
     if s.finish_slot(slot0, 1, 0, SlotExitKind::CleanUd2) != Err(SchedErr::NotRunning) {
         halt_with_fatal("FATAL: Quarantined slot bypassed via finish_slot!\n");
     }
-    // 6. Monotonic LiveSwapSlot re-admission recovery (stale ver=1 rejected, ver=2 admitted)
-    if s.readmit_after_live_swap(slot0, 1) {
-        halt_with_fatal("FATAL: BeatScheduler accepted stale swap_version=1 on re-admission\n");
+    // 6. NEON-6 + NEON-11: LiveSwapSlot re-admission requires strictly newer version AND distinct code hash!
+    let mut proof_slot = LiveSwapSlot::new();
+    const MIN_UD2: [u8; 2] = [0x0F, 0x0B];
+    const MIN_NOP_UD2: [u8; 3] = [0x90, 0x0F, 0x0B];
+    if s.readmit_after_live_swap(slot0, &proof_slot) {
+        halt_with_fatal("FATAL: BeatScheduler accepted unarmed LiveSwapSlot on re-admission\n");
     }
-    if !s.readmit_after_live_swap(slot0, 2) || !s.can_dispatch(slot0) {
+    if proof_slot.try_admit_and_swap(&MIN_UD2, 8, false).is_err() {
+        halt_with_fatal("FATAL: LiveSwapSlot::try_admit_and_swap(v1) failed in sched self-test\n");
+    }
+    if s.readmit_after_live_swap(slot0, &proof_slot) {
+        halt_with_fatal("FATAL: BeatScheduler accepted stale LiveSwapSlot ver=1 on re-admission\n");
+    }
+    if proof_slot.try_admit_and_swap(&MIN_NOP_UD2, 8, false).is_err() {
+        halt_with_fatal("FATAL: LiveSwapSlot::try_admit_and_swap(v2) failed in sched self-test\n");
+    }
+    if !s.readmit_after_live_swap(slot0, &proof_slot) || !s.can_dispatch(slot0) {
         halt_with_fatal("FATAL: BeatScheduler LiveSwapSlot re-admission failed\n");
     }
 
@@ -555,5 +605,254 @@ pub fn run_two_domain_scheduled_beats(
     log_dec(last_c63);
     log_str(" cpl=");
     log_dec(last_cpl);
+    log_str("\n");
+}
+
+/// Production non-fatal Ring-3 beat dispatcher for Producer `DOM1` governed by `BeatScheduler`.
+///
+/// - Ring-0 faults (`ExitClass::KernelBugHalt` / `(cs & 3) != 3`) ALWAYS fail-closed (`halt_with_fatal`).
+/// - Ring-3 faults (`ExitClass::Ring3FaultQuarantine`) and non-SMI overruns NEVER halt the kernel:
+///   they unmap the torn column + consumer `U_RO` alias, record a strike / `n=3` quarantine via
+///   `BeatScheduler::finish_slot`, zero & remap the column cleanly, and return the `SlotVerdict` + `rax` + `cpl`.
+pub fn dispatch_dom1_slot_quarantined(
+    rt: &mut KernelRuntime,
+    dom1_slot: &ValidatedDom1Slot,
+    dom2_slot: &ValidatedDom2Slot,
+    sched: &mut BeatScheduler,
+    slot_idx: usize,
+    clock: &mut MonotonicClock,
+    arg_rcx: VirtAddr,
+    arg_rdx: u64,
+) -> (SlotVerdict, u64, u64) {
+    let is_hv = rt.info().features.is_hypervisor;
+    let d1_rip = dom1_slot.expected_ud2_rip();
+    let budget = match sched.start_slot(slot_idx) {
+        Ok(b) => b,
+        Err(_) => return (SlotVerdict::Quarantined, 0, 0),
+    };
+    rt.isolate_dom1_columns_for_beat();
+    let smi0 = read_smi_count(is_hv);
+    let (tr, dl) = rt.run_dom1_ud2(dom1_slot, arg_rcx, arg_rdx, budget);
+    let t1 = clock.observe(rdtsc_now().raw());
+    let smi_d = read_smi_count(is_hv).wrapping_sub(smi0);
+    let start_t = dl.raw().wrapping_sub(budget);
+    let elapsed = t1.saturating_sub(start_t);
+    let cls = classify_exit_ud2(
+        tr.vec as u8,
+        tr.err,
+        tr.cs as u16,
+        tr.rip,
+        d1_rip,
+        smi_d,
+        t1,
+        dl.raw(),
+    );
+
+    if let ExitClass::KernelBugHalt(_) = cls {
+        halt_with_fatal("FATAL: Ring-0 exception inside dispatch_dom1_slot_quarantined!\n");
+    }
+    if (tr.cs & 3) != 3 {
+        halt_with_fatal("FATAL: non-Ring-3 trap returned from run_dom1_ud2!\n");
+    }
+
+    let cpl = tr.cs & 3;
+    match cls {
+        ExitClass::CleanExit => {
+            let v = match sched.finish_slot(slot_idx, elapsed, smi_d, SlotExitKind::CleanUd2) {
+                Ok(v) => v,
+                Err(_) => halt_with_fatal("FATAL: BeatScheduler::finish_slot(CleanUd2) invariant violated\n"),
+            };
+            if v == SlotVerdict::CommittedClean {
+                let _ = rt.restore_col_b_ro_and_read();
+                return (v, tr.rax, cpl);
+            }
+            // Rare race: elapsed exceeded budget after ud2 -> treat as torn, recover cleanly without halting.
+            rt.unmap_dom1_col_on_torn();
+            rt.unmap_dom2_shared_ro_on_torn(dom2_slot);
+            rt.fill_dom1_col_prefix(0, 4096);
+            rt.remap_dom1_col_after_zero();
+            rt.remap_dom2_shared_ro_clean(dom2_slot);
+            let _ = rt.restore_col_b_ro_and_read();
+            let _ = sched.reset_torn_after_zero(slot_idx);
+            (v, 0, cpl)
+        }
+        ExitClass::CleanExitOverrunSmi | ExitClass::PreemptOverrunSmi => {
+            rt.unmap_dom1_col_on_torn();
+            rt.unmap_dom2_shared_ro_on_torn(dom2_slot);
+            let v = match sched.finish_slot(
+                slot_idx,
+                budget.saturating_add(1),
+                smi_d.max(1),
+                SlotExitKind::Preempted,
+            ) {
+                Ok(v) => v,
+                Err(_) => halt_with_fatal("FATAL: BeatScheduler::finish_slot(SMI) invariant violated\n"),
+            };
+            rt.fill_dom1_col_prefix(0, 4096);
+            rt.remap_dom1_col_after_zero();
+            rt.remap_dom2_shared_ro_clean(dom2_slot);
+            let _ = rt.restore_col_b_ro_and_read();
+            let _ = sched.reset_torn_after_zero(slot_idx);
+            if sched.smi_watchdog_tripped(slot_idx) {
+                log_str("WARN: SMI_SHED_WATCHDOG tripped on slot=");
+                log_dec(slot_idx as u64);
+                log_str("\n");
+            }
+            (v, 0, cpl)
+        }
+        ExitClass::CleanExitOverrunBlock | ExitClass::PreemptOverrunBlock => {
+            rt.unmap_dom1_col_on_torn();
+            rt.unmap_dom2_shared_ro_on_torn(dom2_slot);
+            let v = match sched.finish_slot(
+                slot_idx,
+                budget.saturating_add(1),
+                0,
+                SlotExitKind::Preempted,
+            ) {
+                Ok(v) => v,
+                Err(_) => halt_with_fatal("FATAL: BeatScheduler::finish_slot(Overrun) invariant violated\n"),
+            };
+            rt.fill_dom1_col_prefix(0, 4096);
+            rt.remap_dom1_col_after_zero();
+            rt.remap_dom2_shared_ro_clean(dom2_slot);
+            let _ = rt.restore_col_b_ro_and_read();
+            let _ = sched.reset_torn_after_zero(slot_idx);
+            (v, 0, cpl)
+        }
+        ExitClass::Ring3FaultQuarantine(_) => {
+            rt.unmap_dom1_col_on_torn();
+            rt.unmap_dom2_shared_ro_on_torn(dom2_slot);
+            let v = match sched.finish_slot(slot_idx, elapsed, 0, SlotExitKind::Faulted) {
+                Ok(v) => v,
+                Err(_) => halt_with_fatal("FATAL: BeatScheduler::finish_slot(Faulted) invariant violated\n"),
+            };
+            rt.fill_dom1_col_prefix(0, 4096);
+            rt.remap_dom1_col_after_zero();
+            rt.remap_dom2_shared_ro_clean(dom2_slot);
+            let _ = rt.restore_col_b_ro_and_read();
+            let _ = sched.reset_torn_after_zero(slot_idx);
+            (v, 0, cpl)
+        }
+        ExitClass::KernelBugHalt(_) => {
+            halt_with_fatal("FATAL: unreachable Ring-0 fault\n");
+        }
+    }
+}
+
+/// Live hardware QEMU + bare-metal proof that a faulting Ring-3 slot (real `#PF` at CR2=0 inside KPTI)
+/// NEVER halts the kernel: `dispatch_dom1_slot_quarantined` absorbs 3 strikes, quarantines the slot at
+/// `n=3`, blocks dependent consumers, and cleanly recovers via monotonic `LiveSwapSlot` re-admission!
+pub fn run_live_quarantine_self_test(
+    rt: &mut KernelRuntime,
+    dom1_slot: &mut ValidatedDom1Slot,
+    dom2_slot: &ValidatedDom2Slot,
+    v1_ud2_block: &[u8],
+    beat_ticks: u64,
+    smoke_count: u64,
+    expected_prod_sum: u64,
+) {
+    let half_budget = if beat_ticks >= 4 { beat_ticks / 2 } else { 2 };
+    let total_budget = half_budget.wrapping_mul(2);
+    let mut sched = match BeatScheduler::new(total_budget) {
+        Some(v) => v,
+        None => halt_with_fatal("FATAL: BeatScheduler::new(quarantine_live) failed\n"),
+    };
+    let s_prod = match sched.register_domain(1, half_budget, 0) {
+        Ok(i) => i,
+        Err(_) => halt_with_fatal("FATAL: register Producer DOM1 for quarantine live test failed\n"),
+    };
+    let s_cons = match sched.register_domain(2, half_budget, 1u16 << 0) {
+        Ok(i) => i,
+        Err(_) => halt_with_fatal("FATAL: register Consumer DOM2 for quarantine live test failed\n"),
+    };
+    if !dom1_slot.bind_in_scheduler(&mut sched, s_prod) {
+        halt_with_fatal("FATAL: bind_in_scheduler for Producer DOM1 failed\n");
+    }
+    let mut clock = MonotonicClock::new(rdtsc_now().raw());
+
+    // Execute 3 live hardware-faulting Ring-3 beats (`arg_rcx = 0` -> real #PF at CR2=0 in Ring 3)
+    let mut strike = 0u64;
+    while strike < 3 {
+        if sched.begin_beat().is_none() {
+            halt_with_fatal("FATAL: quarantine live test begin_beat overflow\n");
+        }
+        let (v, _, cpl) = dispatch_dom1_slot_quarantined(
+            rt,
+            dom1_slot,
+            dom2_slot,
+            &mut sched,
+            s_prod,
+            &mut clock,
+            VirtAddr::new(0),
+            smoke_count,
+        );
+        let expected = if strike < 2 {
+            SlotVerdict::StrikeRecorded
+        } else {
+            SlotVerdict::Quarantined
+        };
+        if v != expected || cpl != 3 {
+            halt_with_fatal("FATAL: live Ring-3 fault quarantine verdict mismatch\n");
+        }
+        // Dependent consumer MUST stay blocked on every faulting/quarantined beat!
+        if sched.can_dispatch(s_cons) {
+            halt_with_fatal("FATAL: Consumer dispatchable after faulting Producer beat\n");
+        }
+        strike += 1;
+    }
+
+    // Slot MUST now be quarantined and non-dispatchable on the next beat
+    if sched.begin_beat().is_none() {
+        halt_with_fatal("FATAL: quarantine live test post-quarantine begin_beat failed\n");
+    }
+    if sched.can_dispatch(s_prod) || sched.can_dispatch(s_cons) {
+        halt_with_fatal("FATAL: quarantined Producer or dependent Consumer remained dispatchable\n");
+    }
+
+    // NEON-11 negative control: re-swapping the IDENTICAL faulting block hash MUST be rejected!
+    if rt.try_live_swap_dom1(dom1_slot, v1_ud2_block, 128).is_err() {
+        halt_with_fatal("FATAL: LiveSwapSlot identical-hash control swap failed\n");
+    }
+    if dom1_slot.readmit_in_scheduler(&mut sched, s_prod) {
+        halt_with_fatal("FATAL: BeatScheduler accepted identical-hash re-swap on quarantine recovery!\n");
+    }
+    // Recover via genuinely distinct validated block (prepend 0x90 NOP -> strictly new block_digest!)
+    let mut patched_block = [0u8; 64];
+    if v1_ud2_block.len() + 1 > patched_block.len() {
+        halt_with_fatal("FATAL: patched recovery block buffer too small\n");
+    }
+    patched_block[0] = 0x90; // NOP shifts hash cleanly without changing semantics
+    let mut pi = 0usize;
+    while pi < v1_ud2_block.len() {
+        patched_block[pi + 1] = v1_ud2_block[pi];
+        pi += 1;
+    }
+    if rt.try_live_swap_dom1(dom1_slot, &patched_block[..v1_ud2_block.len() + 1], 128).is_err() {
+        halt_with_fatal("FATAL: LiveSwapSlot distinct-hash recovery swap failed after quarantine\n");
+    }
+    if !dom1_slot.readmit_in_scheduler(&mut sched, s_prod) {
+        halt_with_fatal("FATAL: ValidatedDom1Slot::readmit_in_scheduler failed after live quarantine\n");
+    }
+    if sched.begin_beat().is_none() {
+        halt_with_fatal("FATAL: recovery beat begin_beat failed\n");
+    }
+    let (v_rec, rec_sum, rec_cpl) = dispatch_dom1_slot_quarantined(
+        rt,
+        dom1_slot,
+        dom2_slot,
+        &mut sched,
+        s_prod,
+        &mut clock,
+        VirtAddr::new(USER_COL_VA),
+        smoke_count,
+    );
+    if v_rec != SlotVerdict::CommittedClean || rec_sum != expected_prod_sum || rec_cpl != 3 {
+        halt_with_fatal("FATAL: live Ring-3 post-quarantine recovery beat failed\n");
+    }
+
+    log_str("RING3_QUARANTINE_LIVE: PASS strikes=3 quarantined=1 readmit_ok=1 recovered_sum=");
+    log_dec(rec_sum);
+    log_str(" cpl=");
+    log_dec(rec_cpl);
     log_str("\n");
 }

@@ -247,14 +247,26 @@ unsafe fn build_and_audit_igpu_slpt(
             &mut fb_2m_pages,
         );
     }
-    // ACPI DMAR RMRR stolen VRAM (e.g. 0x7000_0000..=0x743F_FFFF): Read-Write (R=1, W=1) per Intel VT-d spec
+    // ACPI DMAR RMRR stolen VRAM (e.g. 0x7000_0000..=0x743F_FFFF): Read-Write (R=1, W=1) per Intel VT-d spec.
+    // NEON-3: Fail-closed unless RMRR is strictly 2 MiB-aligned (zero adjacent-RAM over-mapping)
+    // AND 100% backed by UEFI `EfiReservedMemoryType` (type 0) in `MMAP_BUF`!
     let mut r_idx = 0usize;
     while r_idx < acpi.igpu_rmrr_count {
         let rb = *acpi.igpu_rmrr_base.as_ptr().add(r_idx);
         let rl = *acpi.igpu_rmrr_limit.as_ptr().add(r_idx);
+        let r_end = match rl.checked_add(1) {
+            Some(v) if v > rb => v,
+            _ => fatal_halt("FATAL: ACPI DMAR iGPU RMRR range invalid/overflow\n"),
+        };
+        if (rb & (VTD_PAGE_SIZE_2M - 1)) != 0 || (r_end & (VTD_PAGE_SIZE_2M - 1)) != 0 {
+            fatal_halt("FATAL: ACPI DMAR iGPU RMRR not 2 MiB aligned; refusing over-map into host RAM\n");
+        }
+        if !crate::uefi::is_uefi_reserved_range(rb, r_end) {
+            fatal_halt("FATAL: ACPI DMAR iGPU RMRR overlaps non-EfiReservedMemoryType RAM\n");
+        }
         map_igpu_slpt_range(
             rb,
-            rl.saturating_add(1),
+            r_end,
             true,
             pe,
             stack_lo,
@@ -410,10 +422,11 @@ unsafe fn seal_one_vtd_unit(
     if use_kernel_igpu_slpt && !caps.supports_2m_sl {
         fatal_halt("FATAL: iGPU VT-d DRHD lacks mandatory CAP.SLLPS[0] 2 MiB superpage support\n");
     }
-    if (init_gsts & VTD_GCMD_TE) != 0 && !caps.esrtps {
+    // NEON-3 (Intel VT-d §10.4.4): Changing RTADDR.TTM while TES=1 is illegal regardless of CAP.ESRTPS!
+    if (init_gsts & VTD_GCMD_TE) != 0 {
         let old_ttm = (vtd_r64(base, VTD_REG_RTADDR) >> 10) & 0x3;
         if old_ttm != 0 {
-            fatal_halt("FATAL: Intel VT-d BIOS booted non-Legacy RTADDR.TTM under TES=1 with ESRTPS=0\n");
+            fatal_halt("FATAL: Intel VT-d BIOS booted non-Legacy RTADDR.TTM under TES=1\n");
         }
     }
     let active_root_pa = if use_kernel_igpu_slpt { igpu_root_pa } else { deny_root_pa };
@@ -710,6 +723,9 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
         let post_fsts = vtd_r32(igpu_drhd_base, VTD_REG_FSTS);
         igpu_rep.fsts_raw = post_fsts;
         igpu_rep.fsts_clean = (post_fsts & VTD_FSTS_CLEAR_ALL) == 0;
+        if !igpu_rep.fsts_clean {
+            fatal_halt("FATAL: Intel VT-d iGPU SLPT recorded active DMA fault in FSTS\n");
+        }
     }
 
     // Seal ALL 13 kernel-owned VT-d tables (deny-all + IRT + iGPU SLPT + IQ0/IQ1/status) as S_RO (ReadOnly, XD=1)!

@@ -581,10 +581,82 @@ pub fn scan_gate8_totality_str(label: &str, raw: &str) -> Vec<String> {
         i += 1;
     }
 
-    // Pass 2: Enforce zero `requires` on `pub` exec `fn` and private fields on invariant structs.
+    // Pass 2: Enforce zero `requires` on `pub` exec `fn`, `pub trait` exec methods, and
+    // `impl <Trait> for <Type>` exec methods (NEON-7), plus private fields on invariant structs.
+    let mut p2_brace_depth = 0usize;
+    let mut trait_block_depth: Option<usize> = None;
     i = 0;
     while i < toks.len() {
-        if toks[i].text == "pub" {
+        let cur_t = toks[i].text.as_str();
+        if cur_t == "{" {
+            p2_brace_depth += 1;
+        } else if cur_t == "}" {
+            if trait_block_depth == Some(p2_brace_depth) {
+                trait_block_depth = None;
+            }
+            p2_brace_depth = p2_brace_depth.saturating_sub(1);
+        }
+
+        // Detect `pub trait ... {` or `impl ... for ... {` entering a trait-method scope (NEON-7)
+        if trait_block_depth.is_none()
+            && ((cur_t == "pub"
+                && i + 1 < toks.len()
+                && toks[i + 1].text == "trait")
+                || cur_t == "impl")
+        {
+            let is_pub_trait = cur_t == "pub";
+            let mut j = i + 1;
+            let mut ad = 0usize;
+            let mut saw_for = false;
+            while j < toks.len() && toks[j].text != "{" && toks[j].text != ";" {
+                let w = toks[j].text.as_str();
+                if w == "<" {
+                    ad += 1;
+                } else if w == ">" {
+                    ad = ad.saturating_sub(1);
+                } else if ad == 0 && w == "for" {
+                    saw_for = true;
+                }
+                j += 1;
+            }
+            if j < toks.len() && toks[j].text == "{" && (is_pub_trait || saw_for) {
+                trait_block_depth = Some(p2_brace_depth + 1);
+            }
+        }
+
+        let check_fn_at = |fn_idx: usize, decl_line: usize, kind: &str, out: &mut Vec<String>| {
+            let fn_name = toks.get(fn_idx + 1).map(|t| t.text.as_str()).unwrap_or("<anon>");
+            let mut k = fn_idx + 1;
+            let mut pdepth = 0usize;
+            let mut adepth = 0usize;
+            while k < toks.len() {
+                let w = toks[k].text.as_str();
+                match w {
+                    "(" => pdepth += 1,
+                    ")" => {
+                        pdepth = pdepth.saturating_sub(1);
+                        if pdepth == 0 {
+                            adepth = 0;
+                        }
+                    }
+                    "->" | "where" if pdepth == 0 => adepth = 0,
+                    "<" => adepth += 1,
+                    ">" => adepth = adepth.saturating_sub(1),
+                    "{" | "}" | ";" if pdepth == 0 => break,
+                    "requires" if pdepth == 0 && adepth == 0 => {
+                        out.push(format!(
+                            "{label}:{}: Gate 8 violation: `{kind} {fn_name}` (line {decl_line}) has a `requires` clause; public exec edge API must be total",
+                            toks[k].line
+                        ));
+                        break;
+                    }
+                    _ => {}
+                }
+                k += 1;
+            }
+        };
+
+        if cur_t == "pub" {
             let pub_line = toks[i].line;
             if i + 1 < toks.len() && toks[i + 1].text == "(" {
                 i += 1;
@@ -603,43 +675,35 @@ pub fn scan_gate8_totality_str(label: &str, raw: &str) -> Vec<String> {
                 } else if w == "fn" {
                     found_fn = true;
                     break;
-                } else if matches!(w, "const" | "unsafe" | "extern" | "async") {
-                    // valid exec modifier
+                } else if matches!(w, "const" | "unsafe" | "extern" | "async" | "exec") {
+                    // valid exec modifier (including Verus `pub exec fn`, NEON-12)
                 } else {
                     break;
                 }
                 j += 1;
             }
             if found_fn && !is_spec_or_proof {
-                let fn_name = toks.get(j + 1).map(|t| t.text.as_str()).unwrap_or("<anon>");
-                let mut k = j + 1;
-                let mut pdepth = 0usize;
-                let mut adepth = 0usize;
-                while k < toks.len() {
-                    let w = toks[k].text.as_str();
-                    match w {
-                        "(" => pdepth += 1,
-                        ")" => {
-                            pdepth = pdepth.saturating_sub(1);
-                            if pdepth == 0 {
-                                adepth = 0;
-                            }
-                        }
-                        "->" | "where" if pdepth == 0 => adepth = 0,
-                        "<" => adepth += 1,
-                        ">" => adepth = adepth.saturating_sub(1),
-                        "{" | "}" | ";" if pdepth == 0 => break,
-                        "requires" if pdepth == 0 && adepth == 0 => {
-                            violations.push(format!(
-                                "{label}:{}: Gate 8 violation: `pub fn {fn_name}` (line {pub_line}) has a `requires` clause; public exec edge API must be total",
-                                toks[k].line
-                            ));
-                            break;
-                        }
-                        _ => {}
-                    }
-                    k += 1;
+                check_fn_at(j, pub_line, "pub fn", &mut violations);
+            }
+        } else if cur_t == "fn" && trait_block_depth == Some(p2_brace_depth) {
+            // Method inside `pub trait` or `impl Trait for Type` (never prefixed with `pub`!)
+            let mut is_spec_or_proof = false;
+            let mut b = i;
+            let mut steps = 0usize;
+            while b > 0 && steps < 6 {
+                b -= 1;
+                steps += 1;
+                let pw = toks[b].text.as_str();
+                if matches!(pw, "spec" | "proof" | "open" | "closed" | "broadcast" | "uninterp") {
+                    is_spec_or_proof = true;
+                    break;
                 }
+                if !matches!(pw, "const" | "unsafe" | "extern" | "async" | "exec") {
+                    break;
+                }
+            }
+            if !is_spec_or_proof {
+                check_fn_at(i, toks[i].line, "trait fn", &mut violations);
             }
         }
 
@@ -833,6 +897,8 @@ pub fn audit_efi_disasm_str(
     const BANNED_PRIV: &[&str] = &[
         "syscall", "sysret", "sysretq", "swapgs", "popfq", "popf",
         "std", "stac", "sysenter", "sysexit", "sysexitq", "clts", "invd",
+        "lmsw", "invpcid", "wrpkru", "rdpkru",
+        "wrfsbase", "wrgsbase", "rdfsbase", "rdgsbase",
         "vmcall", "vmxon", "vmxoff", "vmlaunch", "vmresume", "vmread", "vmwrite",
         "vmptrld", "vmptrst", "vmclear", "vmfunc", "invept", "invvpid",
     ];

@@ -27,12 +27,14 @@
 
 #![no_std]
 
+use validator::LiveSwapSlot;
 use vstd::prelude::*;
 
 verus! {
 
 pub const MAX_SCHED_DOMAINS: usize = 16;
 pub const MAX_STRIKES: u8 = 3;
+pub const SMI_SHED_WATCHDOG_THRESHOLD: u64 = 64;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum SchedErr {
@@ -74,6 +76,8 @@ pub struct DomainEntry {
     pub running: bool,
     pub torn: bool,
     pub admitted_version: u64,
+    pub admitted_hash: u64,
+    pub consecutive_smi_sheds: u64,
 }
 
 impl DomainEntry {
@@ -90,6 +94,8 @@ impl DomainEntry {
             running: false,
             torn: false,
             admitted_version: 0,
+            admitted_hash: 0,
+            consecutive_smi_sheds: 0,
         }
     }
 }
@@ -165,11 +171,18 @@ pub open spec fn finish_slot_next_entry_spec(
             clean_beat: current_beat,
             strikes: 0,
             quarantined: false,
+            consecutive_smi_sheds: 0,
             ..e
         }
     } else if smi_delta > 0 && exit_kind != SlotExitKind::Faulted {
+        let next_smi: u64 = if e.consecutive_smi_sheds < u64::MAX {
+            (e.consecutive_smi_sheds + 1) as u64
+        } else {
+            u64::MAX
+        };
         DomainEntry {
             running: false,
+            consecutive_smi_sheds: next_smi,
             ..e
         }
     } else {
@@ -390,6 +403,8 @@ impl BeatScheduler {
             running: false,
             torn: false,
             admitted_version: 1,
+            admitted_hash: 0,
+            consecutive_smi_sheds: 0,
         };
         let mut next_entries = self.entries;
         next_entries[slot] = new_entry;
@@ -626,9 +641,16 @@ impl BeatScheduler {
             e.clean_beat = self.current_beat;
             e.strikes = 0;
             e.quarantined = false;
+            e.consecutive_smi_sheds = 0;
             SlotVerdict::CommittedClean
         } else if smi_delta > 0 && !is_faulted {
             // Option-A SMI immunity: shed beat (`running=false`, `torn=true` until zero+remap), ZERO blame!
+            // Track consecutive SMI sheds for NEON-6 anti-evasion telemetry/watchdog.
+            e.consecutive_smi_sheds = if e.consecutive_smi_sheds < u64::MAX {
+                e.consecutive_smi_sheds + 1
+            } else {
+                u64::MAX
+            };
             SlotVerdict::ShedSmiNoBlame
         } else {
             let next_strikes = if e.strikes < MAX_STRIKES { e.strikes + 1 } else { MAX_STRIKES };
@@ -682,19 +704,78 @@ impl BeatScheduler {
         true
     }
 
-    /// Re-admits a quarantined domain ONLY after any torn column has been zeroed (`!torn && !running`)
-    /// AND a strictly newer verified `LiveSwapSlot` replacement (`swap_version > admitted_version`)
-    /// has been admitted.
-    pub fn readmit_after_live_swap(&mut self, slot: usize, swap_version: u64) -> (ok: bool)
+    /// NEON-6 anti-evasion telemetry: returns true iff `slot` has experienced at least
+    /// `SMI_SHED_WATCHDOG_THRESHOLD` consecutive SMI-shed beats without a clean commit.
+    pub fn smi_watchdog_tripped(&self, slot: usize) -> (tripped: bool)
+        ensures
+            tripped <==> (
+                slot < self.count_spec()
+                && self.entry_at_spec(slot as int).consecutive_smi_sheds >= SMI_SHED_WATCHDOG_THRESHOLD
+            ),
+    {
+        proof { use_type_invariant(&*self); }
+        if slot >= self.count || slot >= MAX_SCHED_DOMAINS {
+            return false;
+        }
+        self.entries[slot].consecutive_smi_sheds >= SMI_SHED_WATCHDOG_THRESHOLD
+    }
+
+    /// Binds a registered slot's initial `(admitted_version, admitted_hash)` to an admitted
+    /// `LiveSwapSlot` so quarantine re-admission can prove the replacement code genuinely changed
+    /// (NEON-11: rejects identical-hash re-swaps of the same faulting block).
+    pub fn bind_initial_slot(&mut self, slot: usize, live_slot: &LiveSwapSlot) -> (ok: bool)
         ensures
             ok ==> (
                 slot < final(self).count_spec()
-                && swap_version > old(self).entry_at_spec(slot as int).admitted_version
-                && final(self).entry_at_spec(slot as int).admitted_version == swap_version
+                && live_slot.spec_len() >= 2
+                && live_slot.spec_version() >= 1
+                && live_slot.spec_hash() != 0
+                && final(self).entry_at_spec(slot as int).admitted_version == live_slot.spec_version()
+                && final(self).entry_at_spec(slot as int).admitted_hash == live_slot.spec_hash()
+                && forall|k: int| 0 <= k < final(self).count_spec() && k != slot ==>
+                        final(self).entry_at_spec(k) == old(self).entry_at_spec(k)
+            ),
+            !ok ==> *final(self) == *old(self),
+    {
+        proof { use_type_invariant(&*self); }
+        if slot >= self.count || slot >= MAX_SCHED_DOMAINS {
+            return false;
+        }
+        let v = live_slot.active_version();
+        let h = live_slot.active_hash();
+        let l = live_slot.active_len();
+        let mut e = self.entries[slot];
+        if e.running || e.quarantined || e.admitted_hash != 0 || l < 2 || v < 1 || h == 0 {
+            return false;
+        }
+        e.admitted_version = v;
+        e.admitted_hash = h;
+        proof {
+            lemma_sum_budgets_preserved(self.entries@, self.entries@.update(slot as int, e), self.count as int);
+        }
+        self.entries[slot] = e;
+        true
+    }
+
+    /// Re-admits a quarantined domain ONLY after any torn column has been zeroed (`!torn && !running`)
+    /// AND a real, Verus-verified `LiveSwapSlot` replacement (`live_slot.active_len() >= 2`,
+    /// `live_slot.active_version() > admitted_version`, AND `live_slot.active_hash() != 0 && != admitted_hash`)
+    /// is presented (NEON-6 + NEON-11: unforgeable version + code-hash change proof).
+    pub fn readmit_after_live_swap(&mut self, slot: usize, live_slot: &LiveSwapSlot) -> (ok: bool)
+        ensures
+            ok ==> (
+                slot < final(self).count_spec()
+                && live_slot.spec_len() >= 2
+                && live_slot.spec_version() > old(self).entry_at_spec(slot as int).admitted_version
+                && live_slot.spec_hash() != 0
+                && live_slot.spec_hash() != old(self).entry_at_spec(slot as int).admitted_hash
+                && final(self).entry_at_spec(slot as int).admitted_version == live_slot.spec_version()
+                && final(self).entry_at_spec(slot as int).admitted_hash == live_slot.spec_hash()
                 && !final(self).entry_at_spec(slot as int).running
                 && !final(self).entry_at_spec(slot as int).torn
                 && !final(self).entry_at_spec(slot as int).quarantined
                 && final(self).entry_at_spec(slot as int).strikes == 0
+                && final(self).entry_at_spec(slot as int).consecutive_smi_sheds == 0
                 && !final(self).entry_at_spec(slot as int).has_committed
                 && forall|k: int| 0 <= k < final(self).count_spec() && k != slot ==>
                         final(self).entry_at_spec(k) == old(self).entry_at_spec(k)
@@ -705,14 +786,19 @@ impl BeatScheduler {
         if slot >= self.count || slot >= MAX_SCHED_DOMAINS {
             return false;
         }
+        let swap_version = live_slot.active_version();
+        let swap_hash = live_slot.active_hash();
+        let swap_len = live_slot.active_len();
         let mut e = self.entries[slot];
-        if e.torn || e.running || !e.quarantined || swap_version <= e.admitted_version {
+        if e.torn || e.running || !e.quarantined || swap_len < 2 || swap_version <= e.admitted_version || swap_hash == 0 || swap_hash == e.admitted_hash {
             return false;
         }
         e.strikes = 0;
         e.quarantined = false;
         e.has_committed = false;
         e.admitted_version = swap_version;
+        e.admitted_hash = swap_hash;
+        e.consecutive_smi_sheds = 0;
         proof {
             lemma_sum_budgets_preserved(self.entries@, self.entries@.update(slot as int, e), self.count as int);
         }

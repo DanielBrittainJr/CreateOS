@@ -14,8 +14,9 @@
 //!    - Proves in `ensures`:
 //!      * `spec_stream_valid(code@, 0, max_insns as int)` (every instruction matches
 //!        `spec_decode_one_insn` and `1 <= insns <= max_insns`)
-//!      * `spec_stream_branches_aligned(code@, 0)` (every `EB`/`70..7F` branch target lands
-//!        strictly on a decoded instruction boundary in `spec_stream_is_start(code@, 0, tgt)`)
+//!      * `spec_stream_branches_aligned(code@, 0)` (every short `EB`/`70..7F` rel8 and near
+//!        `E9`/`0F 80..8F` rel32 branch target lands strictly on a decoded instruction boundary
+//!        in `spec_stream_is_start(code@, 0, tgt)`)
 //!      * `r.uses_avx2 == spec_stream_uses_avx2(code@, 0)`
 //!      * `code@[code.len() - 2] == 0x0Fu8 && code@[code.len() - 1] == 0x0Bu8`
 //!      * `r.digest == spec_block_digest(code@)`
@@ -275,6 +276,137 @@ pub open spec fn spec_decode_modrm_tail(bytes: Seq<u8>, modrm_pos: int) -> Optio
 /// Returns `Some((len, is_term_ud2, is_avx2, rel_branch_target))`.
 /// - `ret` (`0xC3`) and all indirect transfers are EXCLUDED.
 /// - `ud2` (`0x0F 0x0B`) is ONLY admitted at `pos + 2 == bytes.len()`.
+#[verifier::opaque]
+pub open spec fn spec_decode_rel32_u32(bytes: Seq<u8>, disp_pos: int) -> u32 {
+    (bytes[disp_pos] as u32)
+        | ((bytes[disp_pos + 1] as u32) << 8u32)
+        | ((bytes[disp_pos + 2] as u32) << 16u32)
+        | ((bytes[disp_pos + 3] as u32) << 24u32)
+}
+
+pub proof fn lemma_decode_rel32_u32_bytes(bytes: Seq<u8>, disp_pos: int)
+    requires
+        0 <= disp_pos,
+        disp_pos + 4 <= bytes.len(),
+    ensures
+        spec_decode_rel32_u32(bytes, disp_pos) == (
+            (bytes[disp_pos] as u32)
+            | ((bytes[disp_pos + 1] as u32) << 8u32)
+            | ((bytes[disp_pos + 2] as u32) << 16u32)
+            | ((bytes[disp_pos + 3] as u32) << 24u32)
+        ),
+{
+    reveal(spec_decode_rel32_u32);
+}
+
+pub open spec fn spec_decode_rel32_target(
+    bytes: Seq<u8>,
+    disp_pos: int,
+    next_ip: int,
+) -> Option<int> {
+    if disp_pos < 0 || disp_pos + 4 > bytes.len() || next_ip < 0 || next_ip > bytes.len() {
+        None
+    } else {
+        let rel = spec_decode_rel32_u32(bytes, disp_pos);
+        if rel < 0x8000_0000u32 {
+            let fwd = rel as int;
+            if next_ip + fwd < bytes.len() { Some(next_ip + fwd) } else { None }
+        } else {
+            let back = 0x1_0000_0000int - (rel as int);
+            if back <= next_ip && next_ip - back < bytes.len() {
+                Some(next_ip - back)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub open spec fn spec_decode_scalar_alu(
+    bytes: Seq<u8>,
+    b0: u8,
+    has_rex: bool,
+    prefix_len: int,
+    op_pos: int,
+    op: u8,
+) -> Option<(int, bool, bool, Option<int>)> {
+    if b0 >= 0x48u8 && b0 <= 0x4Fu8 && op >= 0xB8u8 && op <= 0xBFu8 {
+        if bytes.len() - op_pos >= 9 {
+            Some((prefix_len + 9, false, false, None))
+        } else {
+            None
+        }
+    } else if has_rex && op == 0x0Fu8 {
+        if op_pos + 2 < bytes.len() && bytes[op_pos + 1] == 0xAFu8 {
+            match spec_decode_modrm_tail(bytes, op_pos + 2) {
+                Some(t) => Some((prefix_len + 2 + t, false, false, None)),
+                None => None,
+            }
+        } else {
+            None
+        }
+    } else if op == 0x01u8
+        || op == 0x03u8
+        || op == 0x09u8
+        || op == 0x0Bu8
+        || op == 0x21u8
+        || op == 0x23u8
+        || op == 0x29u8
+        || op == 0x2Bu8
+        || op == 0x31u8
+        || op == 0x33u8
+        || op == 0x39u8
+        || op == 0x3Bu8
+        || op == 0x89u8
+        || op == 0x8Bu8
+    {
+        match spec_decode_modrm_tail(bytes, op_pos + 1) {
+            Some(t) => Some((prefix_len + 1 + t, false, false, None)),
+            None => None,
+        }
+    } else if op == 0x83u8 {
+        match spec_decode_modrm_tail(bytes, op_pos + 1) {
+            Some(t) => if bytes.len() - (op_pos + 1) >= t + 1 {
+                Some((prefix_len + 1 + t + 1, false, false, None))
+            } else { None },
+            None => None,
+        }
+    } else if op == 0x81u8 {
+        match spec_decode_modrm_tail(bytes, op_pos + 1) {
+            Some(t) => if bytes.len() - (op_pos + 1) >= t + 4 {
+                Some((prefix_len + 1 + t + 4, false, false, None))
+            } else { None },
+            None => None,
+        }
+    } else if op == 0xC7u8 {
+        if op_pos + 1 >= bytes.len() {
+            None
+        } else if ((bytes[op_pos + 1] >> 3u8) & 7u8) != 0u8 {
+            None
+        } else {
+            match spec_decode_modrm_tail(bytes, op_pos + 1) {
+                Some(t) => if bytes.len() - (op_pos + 1) >= t + 4 {
+                    Some((prefix_len + 1 + t + 4, false, false, None))
+                } else { None },
+                None => None,
+            }
+        }
+    } else if op == 0xFFu8 {
+        if op_pos + 1 >= bytes.len() {
+            None
+        } else if ((bytes[op_pos + 1] >> 3u8) & 7u8) > 1u8 {
+            None
+        } else {
+            match spec_decode_modrm_tail(bytes, op_pos + 1) {
+                Some(t) => Some((prefix_len + 1 + t, false, false, None)),
+                None => None,
+            }
+        }
+    } else {
+        None
+    }
+}
+
 pub open spec fn spec_decode_one_insn(
     bytes: Seq<u8>,
     pos: int,
@@ -357,9 +489,14 @@ pub open spec fn spec_decode_one_insn(
                 }
             }
         } else if b0 == 0x0Fu8 {
-            // Sole admitted 0x0F instruction: `ud2` (0x0F 0x0B) strictly at final 2 bytes!
+            // `ud2` (0x0F 0x0B) strictly at final 2 bytes, or `jcc rel32` (0x0F 0x80..=0x8F) with aligned target.
             if pos + 2 == bytes.len() && bytes[pos + 1] == 0x0Bu8 {
                 Some((2, true, false, None))
+            } else if rem >= 6 && bytes[pos + 1] >= 0x80u8 && bytes[pos + 1] <= 0x8Fu8 {
+                match spec_decode_rel32_target(bytes, pos + 2, pos + 6) {
+                    Some(t) => Some((6, false, false, Some(t))),
+                    None => None,
+                }
             } else {
                 None
             }
@@ -395,61 +532,17 @@ pub open spec fn spec_decode_one_insn(
                             None => None,
                         }
                     }
-                } else if op == 0x01u8
-                    || op == 0x03u8
-                    || op == 0x29u8
-                    || op == 0x2Bu8
-                    || op == 0x31u8
-                    || op == 0x33u8
-                    || op == 0x39u8
-                    || op == 0x3Bu8
-                    || op == 0x89u8
-                    || op == 0x8Bu8
-                {
-                    match spec_decode_modrm_tail(bytes, op_pos + 1) {
-                        Some(t) => Some((prefix_len + 1 + t, false, false, None)),
-                        None => None,
-                    }
-                } else if op == 0x83u8 {
-                    match spec_decode_modrm_tail(bytes, op_pos + 1) {
-                        Some(t) => if bytes.len() - (op_pos + 1) >= t + 1 {
-                            Some((prefix_len + 1 + t + 1, false, false, None))
-                        } else { None },
-                        None => None,
-                    }
-                } else if op == 0x81u8 {
-                    match spec_decode_modrm_tail(bytes, op_pos + 1) {
-                        Some(t) => if bytes.len() - (op_pos + 1) >= t + 4 {
-                            Some((prefix_len + 1 + t + 4, false, false, None))
-                        } else { None },
-                        None => None,
-                    }
-                } else if op == 0xC7u8 {
-                    if op_pos + 1 >= bytes.len() {
-                        None
-                    } else if ((bytes[op_pos + 1] >> 3u8) & 7u8) != 0u8 {
+                } else if !has_rex && op == 0xE9u8 {
+                    if bytes.len() - op_pos < 5 {
                         None
                     } else {
-                        match spec_decode_modrm_tail(bytes, op_pos + 1) {
-                            Some(t) => if bytes.len() - (op_pos + 1) >= t + 4 {
-                                Some((prefix_len + 1 + t + 4, false, false, None))
-                            } else { None },
-                            None => None,
-                        }
-                    }
-                } else if op == 0xFFu8 {
-                    if op_pos + 1 >= bytes.len() {
-                        None
-                    } else if ((bytes[op_pos + 1] >> 3u8) & 7u8) > 1u8 {
-                        None
-                    } else {
-                        match spec_decode_modrm_tail(bytes, op_pos + 1) {
-                            Some(t) => Some((prefix_len + 1 + t, false, false, None)),
+                        match spec_decode_rel32_target(bytes, op_pos + 1, op_pos + 5) {
+                            Some(t) => Some((5, false, false, Some(t))),
                             None => None,
                         }
                     }
                 } else {
-                    None
+                    spec_decode_scalar_alu(bytes, b0, has_rex, prefix_len, op_pos, op)
                 }
             }
         }
@@ -501,8 +594,8 @@ pub open spec fn spec_stream_is_start(bytes: Seq<u8>, pos: int, target: int) -> 
     }
 }
 
-/// True iff every short relative branch in `bytes[pos..]` lands strictly on a decoded
-/// instruction start boundary of `bytes` from offset 0.
+/// True iff every relative branch (`EB`/`70..7F` rel8 and `E9`/`0F 80..8F` rel32) in
+/// `bytes[pos..]` lands strictly on a decoded instruction start boundary of `bytes` from offset 0.
 pub open spec fn spec_stream_branches_aligned(bytes: Seq<u8>, pos: int) -> bool
     decreases bytes.len() - pos,
 {
@@ -904,10 +997,56 @@ fn decode_modrm_tail(code: &[u8], modrm_pos: usize) -> (res: Option<usize>)
 }
 
 #[inline(always)]
-fn decode_one_insn(code: &[u8], pos: usize) -> (res: Option<(usize, bool, bool, Option<usize>)>)
+fn decode_rel32_target(code: &[u8], disp_pos: usize, next_ip: usize) -> (res: Option<usize>)
+    requires
+        code.len() <= MAX_BLOCK_BYTES,
+        disp_pos + 4 <= code.len(),
+        next_ip <= code.len(),
+    ensures
+        match (res, spec_decode_rel32_target(code@, disp_pos as int, next_ip as int)) {
+            (Some(a), Some(b)) => (a as int) == b && a < code.len(),
+            (None, None) => true,
+            _ => false,
+        },
+{
+    let b0 = byte_at(code, disp_pos)?;
+    let b1 = byte_at(code, disp_pos.wrapping_add(1))?;
+    let b2 = byte_at(code, disp_pos.wrapping_add(2))?;
+    let b3 = byte_at(code, disp_pos.wrapping_add(3))?;
+    proof { reveal(spec_decode_rel32_u32); }
+    let rel: u32 = (b0 as u32)
+        | ((b1 as u32) << 8u32)
+        | ((b2 as u32) << 16u32)
+        | ((b3 as u32) << 24u32);
+    if rel < 0x8000_0000u32 {
+        let fwd: usize = rel as usize;
+        if fwd < code.len() && next_ip < code.len().wrapping_sub(fwd) {
+            Some(next_ip.wrapping_add(fwd))
+        } else {
+            None
+        }
+    } else {
+        let back_u32: u32 = 0u32.wrapping_sub(rel);
+        proof {
+            assert((rel >= 0x8000_0000u32) ==> ((0u32.wrapping_sub(rel) as int) == 0x1_0000_0000int - (rel as int)))
+                by (nonlinear_arith);
+        }
+        let back: usize = back_u32 as usize;
+        if back <= next_ip {
+            let t = next_ip.wrapping_sub(back);
+            if t < code.len() { Some(t) } else { None }
+        } else {
+            None
+        }
+    }
+}
+
+#[inline(always)]
+fn decode_vex_insn(code: &[u8], pos: usize) -> (res: Option<(usize, bool, bool, Option<usize>)>)
     requires
         pos < code.len(),
         code.len() <= MAX_BLOCK_BYTES,
+        code@[pos as int] == 0xC5u8,
     ensures
         match (res, spec_decode_one_insn(code@, pos as int)) {
             (Some((len, is_term, is_avx2, tgt)), Some((slen, sterm, savx2, stgt))) => {
@@ -926,129 +1065,141 @@ fn decode_one_insn(code: &[u8], pos: usize) -> (res: Option<(usize, bool, bool, 
             _ => false,
         },
 {
-    let b0 = byte_at(code, pos)?;
     let rem = code.len().wrapping_sub(pos);
+    if rem < 3 {
+        return None;
+    }
+    let v1 = byte_at(code, pos.wrapping_add(1))?;
+    let op = byte_at(code, pos.wrapping_add(2))?;
 
-    if b0 == 0xC5 {
-        if rem < 3 {
+    if v1 == 0xF8 && op == 0x77 {
+        return Some((3, false, true, None));
+    }
+
+    if v1 == 0xF8 && op == 0xAE {
+        let mp = pos.wrapping_add(3);
+        let modrm = byte_at(code, mp)?;
+        let mod_bits = (modrm >> 6) & 3;
+        let reg_ext = (modrm >> 3) & 7;
+        if mod_bits == 3 || reg_ext != 3 {
             return None;
         }
-        let v1 = byte_at(code, pos.wrapping_add(1))?;
-        let op = byte_at(code, pos.wrapping_add(2))?;
-
-        if v1 == 0xF8 && op == 0x77 {
-            return Some((3, false, true, None));
-        }
-
-        if v1 == 0xF8 && op == 0xAE {
-            let mp = pos.wrapping_add(3);
-            let modrm = byte_at(code, mp)?;
-            let mod_bits = (modrm >> 6) & 3;
-            let reg_ext = (modrm >> 3) & 7;
-            if mod_bits == 3 || reg_ext != 3 {
-                return None;
-            }
-            let t = decode_modrm_tail(code, mp)?;
-            return Some((t.wrapping_add(3), false, true, None));
-        }
-
-        if (op == 0x6F || op == 0x7F) && (v1 == 0xFE || v1 == 0xFA || v1 == 0x7E || v1 == 0x7A) {
-            let mp = pos.wrapping_add(3);
-            if mp >= code.len() {
-                return None;
-            }
-            let t = decode_modrm_tail(code, mp)?;
-            return Some((t.wrapping_add(3), false, true, None));
-        }
-
-        let pp = v1 & 3;
-        let l_bit = (v1 >> 2) & 1;
-
-        if pp == 1
-            && (op == 0xD4
-                || op == 0xFB
-                || op == 0xFE
-                || op == 0xFA
-                || op == 0xEF
-                || op == 0xDB
-                || op == 0xEB)
-        {
-            let mp = pos.wrapping_add(3);
-            if mp >= code.len() {
-                return None;
-            }
-            let t = decode_modrm_tail(code, mp)?;
-            return Some((t.wrapping_add(3), false, true, None));
-        }
-
-        if l_bit == 0
-            && (pp == 2 || pp == 3)
-            && (op == 0x10 || op == 0x11 || op == 0x58 || op == 0x59 || op == 0x5C)
-        {
-            let mp = pos.wrapping_add(3);
-            let modrm = byte_at(code, mp)?;
-            let mod_bits = (modrm >> 6) & 3;
-            if (op == 0x10 || op == 0x11) && mod_bits != 3 && ((v1 & 0x78) != 0x78) {
-                return None;
-            }
-            let t = decode_modrm_tail(code, mp)?;
-            return Some((t.wrapping_add(3), false, true, None));
-        }
-
-        return None;
+        let t = decode_modrm_tail(code, mp)?;
+        return Some((t.wrapping_add(3), false, true, None));
     }
 
-    if b0 == 0x0F {
-        if pos.wrapping_add(2) == code.len() {
-            let b1 = byte_at(code, pos.wrapping_add(1))?;
-            if b1 == 0x0B {
-                return Some((2, true, false, None));
-            }
+    if (op == 0x6F || op == 0x7F) && (v1 == 0xFE || v1 == 0xFA || v1 == 0x7E || v1 == 0x7A) {
+        let mp = pos.wrapping_add(3);
+        if mp >= code.len() {
+            return None;
         }
-        return None;
+        let t = decode_modrm_tail(code, mp)?;
+        return Some((t.wrapping_add(3), false, true, None));
     }
 
-    let has_rex = b0 >= 0x40 && b0 <= 0x4F;
-    let prefix_len: usize = if has_rex { 1 } else { 0 };
-    let op_pos = pos.wrapping_add(prefix_len);
-    let op = byte_at(code, op_pos)?;
+    let pp = v1 & 3;
+    let l_bit = (v1 >> 2) & 1;
 
-    if !has_rex {
-        if op == 0x90 {
-            return Some((1, false, false, None));
+    if pp == 1
+        && (op == 0xD4
+            || op == 0xFB
+            || op == 0xFE
+            || op == 0xFA
+            || op == 0xEF
+            || op == 0xDB
+            || op == 0xEB)
+    {
+        let mp = pos.wrapping_add(3);
+        if mp >= code.len() {
+            return None;
         }
-        if op == 0xEB || (op >= 0x70 && op <= 0x7F) {
-            if code.len().wrapping_sub(op_pos) < 2 {
-                return None;
-            }
-            let rel = byte_at(code, op_pos.wrapping_add(1))?;
-            let next_ip = op_pos.wrapping_add(2);
-            let target_opt: Option<usize> = if rel < 128 {
-                let fwd = rel as usize;
-                if fwd < code.len() && next_ip <= code.len().wrapping_sub(1).wrapping_sub(fwd) {
-                    Some(next_ip.wrapping_add(fwd))
-                } else {
-                    None
+        let t = decode_modrm_tail(code, mp)?;
+        return Some((t.wrapping_add(3), false, true, None));
+    }
+
+    if l_bit == 0
+        && (pp == 2 || pp == 3)
+        && (op == 0x10 || op == 0x11 || op == 0x58 || op == 0x59 || op == 0x5C)
+    {
+        let mp = pos.wrapping_add(3);
+        let modrm = byte_at(code, mp)?;
+        let mod_bits = (modrm >> 6) & 3;
+        if (op == 0x10 || op == 0x11) && mod_bits != 3 && ((v1 & 0x78) != 0x78) {
+            return None;
+        }
+        let t = decode_modrm_tail(code, mp)?;
+        return Some((t.wrapping_add(3), false, true, None));
+    }
+
+    None
+}
+
+#[inline(always)]
+fn decode_scalar_alu_insn(
+    code: &[u8],
+    pos: usize,
+    b0: u8,
+    has_rex: bool,
+    prefix_len: usize,
+    op_pos: usize,
+    op: u8,
+) -> (res: Option<(usize, bool, bool, Option<usize>)>)
+    requires
+        pos < code.len(),
+        code.len() <= MAX_BLOCK_BYTES,
+        has_rex == (b0 >= 0x40 && b0 <= 0x4F),
+        prefix_len == (if has_rex { 1usize } else { 0usize }),
+        op_pos == pos + prefix_len,
+        op_pos < code.len(),
+        b0 == code@[pos as int],
+        op == code@[op_pos as int],
+    ensures
+        match (res, spec_decode_scalar_alu(code@, b0, has_rex, prefix_len as int, op_pos as int, op)) {
+            (Some((len, is_term, is_avx2, tgt)), Some((slen, sterm, savx2, stgt))) => {
+                &&& len as int == slen
+                &&& is_term == sterm
+                &&& is_avx2 == savx2
+                &&& match (tgt, stgt) {
+                    (Some(t), Some(st)) => t as int == st && t < code.len(),
+                    (None, None) => true,
+                    _ => false,
                 }
-            } else {
-                let back = 256usize.wrapping_sub(rel as usize);
-                if back <= next_ip {
-                    let t = next_ip.wrapping_sub(back);
-                    if t < code.len() { Some(t) } else { None }
-                } else {
-                    None
-                }
-            };
-            let target = target_opt?;
-            return Some((2, false, false, Some(target)));
-        }
-    }
-
+                &&& 1 <= len
+                &&& pos + len <= code.len()
+            }
+            (None, None) => true,
+            _ => false,
+        },
+{
     let mp = op_pos.wrapping_add(1);
     let base_len = prefix_len.wrapping_add(1);
 
+    if b0 >= 0x48 && b0 <= 0x4F && op >= 0xB8 && op <= 0xBF {
+        if code.len().wrapping_sub(op_pos) < 9 {
+            return None;
+        }
+        return Some((prefix_len.wrapping_add(9), false, false, None));
+    }
+
+    if has_rex && op == 0x0F {
+        if op_pos.wrapping_add(2) >= code.len() {
+            return None;
+        }
+        let op2 = byte_at(code, op_pos.wrapping_add(1))?;
+        if op2 != 0xAF {
+            return None;
+        }
+        let mp2 = op_pos.wrapping_add(2);
+        let t = decode_modrm_tail(code, mp2)?;
+        return Some((prefix_len.wrapping_add(2).wrapping_add(t), false, false, None));
+    }
+
     if op == 0x01
         || op == 0x03
+        || op == 0x09
+        || op == 0x0B
+        || op == 0x21
+        || op == 0x23
         || op == 0x29
         || op == 0x2B
         || op == 0x31
@@ -1110,6 +1261,98 @@ fn decode_one_insn(code: &[u8], pos: usize) -> (res: Option<(usize, bool, bool, 
     }
 
     None
+}
+
+fn decode_one_insn(code: &[u8], pos: usize) -> (res: Option<(usize, bool, bool, Option<usize>)>)
+    requires
+        pos < code.len(),
+        code.len() <= MAX_BLOCK_BYTES,
+    ensures
+        match (res, spec_decode_one_insn(code@, pos as int)) {
+            (Some((len, is_term, is_avx2, tgt)), Some((slen, sterm, savx2, stgt))) => {
+                &&& (len as int) == slen
+                &&& is_term == sterm
+                &&& is_avx2 == savx2
+                &&& match (tgt, stgt) {
+                    (Some(a), Some(b)) => (a as int) == b && a < code.len(),
+                    (None, None) => true,
+                    _ => false,
+                }
+                &&& 1 <= len
+                &&& pos + len <= code.len()
+            }
+            (None, None) => true,
+            _ => false,
+        },
+{
+    let b0 = byte_at(code, pos)?;
+    let rem = code.len().wrapping_sub(pos);
+
+    if b0 == 0xC5 {
+        return decode_vex_insn(code, pos);
+    }
+
+    if b0 == 0x0F {
+        if pos.wrapping_add(2) == code.len() {
+            let b1 = byte_at(code, pos.wrapping_add(1))?;
+            if b1 == 0x0B {
+                return Some((2, true, false, None));
+            }
+        }
+        if rem >= 6 {
+            let b1 = byte_at(code, pos.wrapping_add(1))?;
+            if b1 >= 0x80 && b1 <= 0x8F {
+                let target = decode_rel32_target(code, pos.wrapping_add(2), pos.wrapping_add(6))?;
+                return Some((6, false, false, Some(target)));
+            }
+        }
+        return None;
+    }
+
+    let has_rex = b0 >= 0x40 && b0 <= 0x4F;
+    let prefix_len: usize = if has_rex { 1 } else { 0 };
+    let op_pos = pos.wrapping_add(prefix_len);
+    let op = byte_at(code, op_pos)?;
+
+    if !has_rex {
+        if op == 0x90 {
+            return Some((1, false, false, None));
+        }
+        if op == 0xEB || (op >= 0x70 && op <= 0x7F) {
+            if code.len().wrapping_sub(op_pos) < 2 {
+                return None;
+            }
+            let rel = byte_at(code, op_pos.wrapping_add(1))?;
+            let next_ip = op_pos.wrapping_add(2);
+            let target_opt: Option<usize> = if rel < 128 {
+                let fwd = rel as usize;
+                if fwd < code.len() && next_ip <= code.len().wrapping_sub(1).wrapping_sub(fwd) {
+                    Some(next_ip.wrapping_add(fwd))
+                } else {
+                    None
+                }
+            } else {
+                let back = 256usize.wrapping_sub(rel as usize);
+                if back <= next_ip {
+                    let t = next_ip.wrapping_sub(back);
+                    if t < code.len() { Some(t) } else { None }
+                } else {
+                    None
+                }
+            };
+            let target = target_opt?;
+            return Some((2, false, false, Some(target)));
+        }
+        if op == 0xE9 {
+            if code.len().wrapping_sub(op_pos) < 5 {
+                return None;
+            }
+            let target = decode_rel32_target(code, op_pos.wrapping_add(1), op_pos.wrapping_add(5))?;
+            return Some((5, false, false, Some(target)));
+        }
+    }
+
+    decode_scalar_alu_insn(code, pos, b0, has_rex, prefix_len, op_pos, op)
 }
 
 // ---------------------------------------------------------------------------

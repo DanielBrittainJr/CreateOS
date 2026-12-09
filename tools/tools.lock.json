@@ -12,6 +12,11 @@
         "size": 110592,
         "sha256": "ba03e3ba03a73d9fef19ab3659140f94b43615ec1d587fe9befc9aed3bd5aa72"
       },
+      "rustc_driver-58995fd3f1c8ecc6.dll": {
+        "path": "${RUST_SYSROOT}\\bin\\rustc_driver-58995fd3f1c8ecc6.dll",
+        "size": 206004736,
+        "sha256": "49372ce03e58bc7556d228c3a9e0d92d6643ba881a5563c76aa610646196d495"
+      },
       "rust-lld.exe": {
         "path": "${RUST_SYSROOT}\\lib\\rustlib\\x86_64-pc-windows-msvc\\bin\\rust-lld.exe",
         "size": 122606592,

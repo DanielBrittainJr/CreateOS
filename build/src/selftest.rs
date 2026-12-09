@@ -408,6 +408,14 @@ fn run_temp_tests(lock: &ToolLock, tdir: &Path) -> Result<(), String> {
         if scan_gate8_totality_str("g8_path_impl", g8_bad_path_impl).is_empty() {
             return Err("FAIL [Gate 8 plant impl crate::S]: NOT CAUGHT!".into());
         }
+        let g8_bad_pub_exec = "pub exec fn bypass(x: u64) -> u64 requires x > 0 { x }\n";
+        if scan_gate8_totality_str("g8_pub_exec", g8_bad_pub_exec).is_empty() {
+            return Err("FAIL [Gate 8 plant pub exec fn]: NOT CAUGHT!".into());
+        }
+        let g8_bad_trait = "pub trait Bypass { fn bad(&self, x: u64) -> u64 requires x > 0 { x } }\n";
+        if scan_gate8_totality_str("g8_pub_trait", g8_bad_trait).is_empty() {
+            return Err("FAIL [Gate 8 plant pub trait fn]: NOT CAUGHT!".into());
+        }
         let g8_good = "pub struct S { x: u32 }\nimpl S {\n  #[verifier::type_invariant]\n  spec fn inv(self) -> bool { self.x < 5 }\n  pub proof fn lemma(a: int) requires a > 0 {}\n  pub fn total(x: u32) -> u32 ensures true { x }\n}\n";
         let g8_ok = scan_gate8_totality_str("g8_good", g8_good);
         if !g8_ok.is_empty() {

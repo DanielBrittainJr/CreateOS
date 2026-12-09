@@ -4,7 +4,7 @@
 //! - Distinct newtypes (`PhysAddr`, `VirtAddr`, `DomainCr3`, `TscTicks`) have NO `Default`
 //!   zero value so raw integers cannot be silently swapped across address spaces.
 //! - Linear boot typestates (`UefiBoot -> ExitedBoot -> CpuSealed -> PagingSealed ->
-//!   KStackSealed -> PciSealed -> VtdLocked -> TimerReady -> KptiDomainsBuilt -> KernelRuntime`)
+//!   KStackSealed -> VtdLocked -> PciSealed -> TimerReady -> KptiDomainsBuilt -> KernelRuntime`)
 //!   are non-`Copy`, non-`Clone`,
 //!   and have private `_sealed: ()` fields. Safe code in `kernel_core` physically cannot
 //!   forge a token or enter Ring 3 before paging, PCI, and VT-d are sealed.
@@ -240,6 +240,8 @@ pub struct T8SealReport {
 pub struct SpecCtrlReport {
     pub spec_ctrl_val: u64,
     pub has_ibrs_ibpb: bool,
+    pub has_ibrs_all: bool,
+    pub has_pbrsb_no: bool,
     pub bsp_core_type: u32,
     pub is_hybrid: bool,
     pub bsp_is_pcore: bool,
@@ -511,9 +513,62 @@ pub struct KStackSealed {
 }
 
 impl KStackSealed {
-    /// Consumes `KStackSealed`, quiesces all 256 PCIe buses + NVMe, unmaps 256 MiB ECAM,
-    /// and seals all 39 upper Kernel CR3 page-table pages (`PML4`, `PDPT`, `PD_LOW[0..36]`, `PD_FB`) `S_RO`.
-    pub fn seal_pci_and_unmap_ecam(mut self) -> (PciSealed, PciSealStats, u64) {
+    /// Phase 4: Consumes `KStackSealed`, locks Intel VT-d deny-all DMA + empty `IRE=1` (`CFI=0`,
+    /// `FECTL.IM=1` masked beforehand), seals all 13 kernel-owned VT-d pages `S_RO`, and unmaps
+    /// DMAR MMIO BEFORE scanning PCIe/ECAM so active firmware DMA is blocked at the IOMMU first.
+    pub fn seal_vtd_and_unmap_dmar(self) -> (VtdLocked, VtdSealReport) {
+        unsafe {
+            let (units, tes_mask, deny_all_mask, ires_mask, igpu_bios_te, clflush, igpu_slpt) =
+                seal_intel_vtd_and_unmap_dmar(
+                    boot_acpi(),
+                    boot_pe(),
+                    self.info.gop.fb_base.raw(),
+                    self.info.gop.fb_size,
+                    self.info.features.is_hypervisor,
+                );
+            let rep = VtdSealReport {
+                units,
+                tes_mask,
+                deny_all_mask,
+                ires_mask,
+                igpu_bios_te,
+                clflush,
+                igpu_slpt,
+            };
+            (
+                VtdLocked {
+                    info: self.info,
+                    timer_mode: self.timer_mode,
+                    apic_phys_base: self.apic_phys_base,
+                    is_x2apic: self.is_x2apic,
+                    pt_pool: self.pt_pool,
+                    vtd_report: rep,
+                    spec_rep: self.spec_rep,
+                    _sealed: (),
+                },
+                rep,
+            )
+        }
+    }
+}
+
+/// Phase 4: Intel VT-d DMA & Interrupt Remapping locked and DMAR MMIO unmapped (prior to PCIe sweep).
+pub struct VtdLocked {
+    info: BootInfo,
+    timer_mode: TimerMode,
+    apic_phys_base: u64,
+    is_x2apic: bool,
+    pt_pool: PtPool,
+    vtd_report: VtdSealReport,
+    spec_rep: SpecCtrlReport,
+    _sealed: (),
+}
+
+impl VtdLocked {
+    /// Phase 5: Consumes `VtdLocked`, quiesces all 256 PCIe buses + validated NVMe BAR0 (`CC.EN=0`),
+    /// unmaps 256 MiB ECAM, seals all 39 upper Kernel CR3 page-table pages `S_RO`, and executes the
+    /// exhaustive 4-level Verus Kernel CR3 sweep covering DMAR unmap + VT-d RO + ECAM unmap + upper KPT RO.
+    pub fn seal_pci_and_unmap_ecam(mut self) -> (PciSealed, PciSealStats, u64, KernelPtSweepReport) {
         unsafe {
             let fb_base = self.info.gop.fb_base.raw();
             let fb_size = self.info.gop.fb_size;
@@ -536,57 +591,8 @@ impl KStackSealed {
             if upper_ro != 39 {
                 fatal_halt("FATAL: upper Kernel PT S_RO seal count != 39\n");
             }
-            (
-                PciSealed {
-                    info: self.info,
-                    timer_mode: self.timer_mode,
-                    apic_phys_base: self.apic_phys_base,
-                    is_x2apic: self.is_x2apic,
-                    pci_stats: stats,
-                    spec_rep: self.spec_rep,
-                    _sealed: (),
-                },
-                stats,
-                upper_ro,
-            )
-        }
-    }
-}
 
-/// Phase 4: PCIe bus masters/interrupts quiesced, ECAM unmapped, and 39 upper Kernel PT pages `S_RO`.
-pub struct PciSealed {
-    info: BootInfo,
-    timer_mode: TimerMode,
-    apic_phys_base: u64,
-    is_x2apic: bool,
-    pci_stats: PciSealStats,
-    spec_rep: SpecCtrlReport,
-    _sealed: (),
-}
-
-impl PciSealed {
-    /// Consumes `PciSealed`, seals Intel VT-d deny-all DMA + IRE=1, and unmaps DMAR MMIO.
-    pub fn seal_vtd_and_unmap_dmar(self) -> (VtdLocked, VtdSealReport, KernelPtSweepReport) {
-        unsafe {
-            let (units, tes_mask, deny_all_mask, ires_mask, igpu_bios_te, clflush, igpu_slpt) =
-                seal_intel_vtd_and_unmap_dmar(
-                    boot_acpi(),
-                    boot_pe(),
-                    self.info.gop.fb_base.raw(),
-                    self.info.gop.fb_size,
-                    self.info.features.is_hypervisor,
-                );
-            let rep = VtdSealReport {
-                units,
-                tes_mask,
-                deny_all_mask,
-                ires_mask,
-                igpu_bios_te,
-                clflush,
-                igpu_slpt,
-            };
-
-            // Exhaustive 4-level Verus-proved hardware sweep of live Kernel CR3 AFTER ECAM & DMAR unmap!
+            // Exhaustive 4-level Verus-proved hardware sweep of live Kernel CR3 AFTER DMAR & ECAM unmap!
             let sweep_rep = sweep_kernel_cr3_exhaustive(boot_pe(), boot_acpi(), false);
 
             // Planted Fault #5 (DMAR) and #3 (ECAM) hooks (no-ops in normal builds)
@@ -594,25 +600,27 @@ impl PciSealed {
             faults::maybe_trigger_ecam_fault(boot_acpi().ecam_base);
 
             (
-                VtdLocked {
+                PciSealed {
                     info: self.info,
                     timer_mode: self.timer_mode,
                     apic_phys_base: self.apic_phys_base,
                     is_x2apic: self.is_x2apic,
-                    pci_stats: self.pci_stats,
-                    vtd_report: rep,
+                    pci_stats: stats,
+                    vtd_report: self.vtd_report,
                     spec_rep: self.spec_rep,
                     _sealed: (),
                 },
-                rep,
+                stats,
+                upper_ro,
                 sweep_rep,
             )
         }
     }
 }
 
-/// Phase 5: Intel VT-d DMA & Interrupt Remapping locked and DMAR unmapped.
-pub struct VtdLocked {
+/// Phase 5: PCIe bus masters/interrupts quiesced, ECAM unmapped, 39 upper Kernel PT pages `S_RO`,
+/// and exhaustive Kernel CR3 sweep verified (with VT-d already locked in Phase 4).
+pub struct PciSealed {
     info: BootInfo,
     timer_mode: TimerMode,
     apic_phys_base: u64,
@@ -623,8 +631,8 @@ pub struct VtdLocked {
     _sealed: (),
 }
 
-impl VtdLocked {
-    /// Consumes `VtdLocked`, masks 8259/IOAPIC/LAPIC LVTs, and calibrates beat timers.
+impl PciSealed {
+    /// Consumes `PciSealed`, masks 8259/IOAPIC/LAPIC LVTs, and calibrates beat timers.
     pub fn init_apic_and_timer(self) -> (TimerReady, TimerInitReport, Rate) {
         unsafe {
             let (rep, rate) = init_lapic_and_timers(
@@ -806,6 +814,18 @@ impl ValidatedDom1Slot {
         crate::paging::USER_CODE_VA
             .wrapping_add(self.slot.active_len() as u64)
             .wrapping_sub(2)
+    }
+
+    /// NEON-11: Binds this HAL-owned hardware-staged slot into `BeatScheduler` so quarantine
+    /// re-admission requires both a strictly newer swap version and a distinct code hash.
+    pub fn bind_in_scheduler(&self, sched: &mut sched::BeatScheduler, slot_idx: usize) -> bool {
+        sched.bind_initial_slot(slot_idx, &self.slot)
+    }
+
+    /// NEON-11: Re-admits a quarantined slot exclusively through this unforgeable HAL token
+    /// (preventing safe `kernel_core` from presenting detached `LiveSwapSlot` instances).
+    pub fn readmit_in_scheduler(&self, sched: &mut sched::BeatScheduler, slot_idx: usize) -> bool {
+        sched.readmit_after_live_swap(slot_idx, &self.slot)
     }
 
     pub fn snapshot(&self) -> LiveSwapSlot {
@@ -1156,6 +1176,7 @@ impl KernelRuntime {
         unsafe {
             paint_gop_heartbeat(
                 self.info.gop.fb_base.raw(),
+                self.info.gop.fb_size,
                 self.info.gop.ppsl,
                 self.info.gop.h_res,
                 self.info.gop.v_res,
@@ -1168,6 +1189,7 @@ impl KernelRuntime {
         unsafe {
             paint_optical_telemetry_bar(
                 self.info.gop.fb_base.raw(),
+                self.info.gop.fb_size,
                 self.info.gop.ppsl,
                 self.info.gop.h_res,
                 self.info.gop.v_res,

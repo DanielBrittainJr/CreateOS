@@ -365,8 +365,19 @@ pub(crate) unsafe fn read_dom2_col_u32_at(byte_off: usize) -> u32 {
     ptr::read_volatile(p)
 }
 
-pub(crate) unsafe fn paint_gop_heartbeat(fb_base: u64, ppsl: u32, h_res: u32, v_res: u32, beat: u64) {
+pub(crate) unsafe fn paint_gop_heartbeat(
+    fb_base: u64,
+    fb_size: u64,
+    ppsl: u32,
+    h_res: u32,
+    v_res: u32,
+    beat: u64,
+) {
     if fb_base == 0 || fb_base >= MAX_PHYS_ADDR || h_res < 32 || v_res < 32 || ppsl < h_res {
+        return;
+    }
+    let need_bytes = (24u64).checked_mul(ppsl as u64).and_then(|p| p.checked_mul(4));
+    if need_bytes.map_or(true, |b| b > fb_size) {
         return;
     }
     let fb = fb_base as *mut u32;
@@ -387,12 +398,17 @@ pub(crate) unsafe fn paint_gop_heartbeat(fb_base: u64, ppsl: u32, h_res: u32, v_
 
 pub(crate) unsafe fn paint_optical_telemetry_bar(
     fb_base: u64,
+    fb_size: u64,
     ppsl: u32,
     h_res: u32,
     v_res: u32,
     payload: &[u8; 7],
 ) {
     if fb_base == 0 || fb_base >= MAX_PHYS_ADDR || h_res < 640 || v_res < 360 || ppsl < h_res {
+        return;
+    }
+    let need_bytes = (v_res as u64).checked_mul(ppsl as u64).and_then(|p| p.checked_mul(4));
+    if need_bytes.map_or(true, |b| b > fb_size) {
         return;
     }
     let fb = fb_base as *mut u32;

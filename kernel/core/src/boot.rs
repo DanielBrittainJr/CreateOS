@@ -1,13 +1,16 @@
 //! Layer 2 Core — Explicit Gregory 6.1 top-to-bottom boot sequence over affine HAL typestates.
 //!
 //! Every phase consumes the previous linear token so no phase can be skipped or reordered:
-//! `UefiBoot -> ExitedBoot -> CpuSealed -> PagingSealed -> KStackSealed -> PciSealed -> VtdLocked -> TimerReady -> KptiDomainsBuilt -> KernelRuntime`.
+//! `UefiBoot -> ExitedBoot -> CpuSealed -> PagingSealed -> KStackSealed -> VtdLocked -> PciSealed -> TimerReady -> KptiDomainsBuilt -> KernelRuntime`.
 
 use kernel_hal::cpu::{halt_with_fatal, hold_and_cold_reboot, log_dec, log_hex, log_init, log_str, shutdown_or_halt};
 use kernel_hal::types::{KStackReport, KStackSealed, UefiBoot};
 use slots::{expected_smoke_checksum, smoke_block_byte};
 
-use crate::beat::{run_60hz_and_144hz_beats, run_sched_self_test, run_two_domain_scheduled_beats};
+use crate::beat::{
+    run_60hz_and_144hz_beats, run_live_quarantine_self_test, run_sched_self_test,
+    run_two_domain_scheduled_beats,
+};
 use crate::selftest::{run_hostile_ring3_suite, run_option_a_self_test, run_slice6_phase2};
 
 pub fn run_kernel(uefi: UefiBoot) -> ! {
@@ -83,6 +86,10 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
     log_hex(spec_rep.spec_ctrl_val);
     log_str(" ibrs_ibpb=");
     log_dec(spec_rep.has_ibrs_ibpb as u64);
+    log_str(" ibrs_all=");
+    log_dec(spec_rep.has_ibrs_all as u64);
+    log_str(" pbrsb_no=");
+    log_dec(spec_rep.has_pbrsb_no as u64);
     log_str(" core_type=");
     log_hex(spec_rep.bsp_core_type as u64);
     log_str(" hybrid=");
@@ -106,24 +113,8 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
     log_dec(ks_rep.guard_unmapped as u64);
     log_str("\n");
 
-    // Step 4: 256-bus PCIe BME/MSI/MSI-X/NVMe seal + 256 MiB ECAM unmap + seal 39 upper KPT pages S_RO
-    let (pci_sealed, pci_stats, upper_ro) = kstack_sealed.seal_pci_and_unmap_ecam();
-    log_str("PCI_SEAL: OK funcs=");
-    log_dec(pci_stats.total_funcs as u64);
-    log_str(" bme_off=");
-    log_dec(pci_stats.bme_cleared as u64);
-    log_str(" msi_off=");
-    log_dec(pci_stats.msi_cleared as u64);
-    log_str(" msix_off=");
-    log_dec(pci_stats.msix_cleared as u64);
-    log_str(" nvme_off=");
-    log_dec(pci_stats.nvme_quiesced as u64);
-    log_str("\nECAM_UNMAPPED: OK\nKPT_UPPER_RO: OK pages=");
-    log_dec(upper_ro);
-    log_str("\n");
-
-    // Step 5: Intel VT-d deny-all DMA + empty IRE=1 + DMAR MMIO unmap
-    let (vtd_locked, vtd_rep, pt_sweep) = pci_sealed.seal_vtd_and_unmap_dmar();
+    // Step 4: Intel VT-d deny-all DMA + empty IRE=1 + DMAR MMIO unmap (BEFORE PCIe/ECAM sweep!)
+    let (vtd_locked, vtd_rep) = kstack_sealed.seal_vtd_and_unmap_dmar();
     log_str("VTD_SEAL: OK units=");
     log_dec(vtd_rep.units as u64);
     log_str(" tes_mask=");
@@ -148,7 +139,23 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
     log_dec(vtd_rep.igpu_slpt.fsts_clean as u64);
     log_str(" fsts=");
     log_hex(vtd_rep.igpu_slpt.fsts_raw as u64);
-    log_str("\nDMAR_UNMAPPED: OK\nKERNEL_PT_SWEEP: OK leaves_2m=");
+    log_str("\nDMAR_UNMAPPED: OK\n");
+
+    // Step 5: 256-bus PCIe BME/MSI/MSI-X/NVMe seal + 256 MiB ECAM unmap + 39 upper KPT S_RO + CR3 sweep
+    let (pci_sealed, pci_stats, upper_ro, pt_sweep) = vtd_locked.seal_pci_and_unmap_ecam();
+    log_str("PCI_SEAL: OK funcs=");
+    log_dec(pci_stats.total_funcs as u64);
+    log_str(" bme_off=");
+    log_dec(pci_stats.bme_cleared as u64);
+    log_str(" msi_off=");
+    log_dec(pci_stats.msi_cleared as u64);
+    log_str(" msix_off=");
+    log_dec(pci_stats.msix_cleared as u64);
+    log_str(" nvme_off=");
+    log_dec(pci_stats.nvme_quiesced as u64);
+    log_str("\nECAM_UNMAPPED: OK\nKPT_UPPER_RO: OK pages=");
+    log_dec(upper_ro);
+    log_str("\nKERNEL_PT_SWEEP: OK leaves_2m=");
     log_dec(pt_sweep.leaves_2m);
     log_str(" leaves_4k=");
     log_dec(pt_sweep.leaves_4k);
@@ -159,7 +166,7 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
     log_str("\n");
 
     // Step 6: Legacy 8259/IOAPIC mask + LAPIC timer calibration
-    let (timer_ready, timer_rep, beat_rate) = vtd_locked.init_apic_and_timer();
+    let (timer_ready, timer_rep, beat_rate) = pci_sealed.init_apic_and_timer();
     log_str("APIC_INIT: OK base=");
     log_hex(timer_rep.apic_phys_base);
     log_str(" ioapic_masked=");
@@ -256,6 +263,15 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
     log_dec(d2_rep.byte_len as u64);
     log_str(" phase=RX exit=ud2 shared_ro_cap_pt=1\n");
     run_two_domain_scheduled_beats(
+        &mut rt,
+        &mut dom1_slot,
+        &dom2_slot,
+        &v1_ud2_block,
+        timer_rep.beat_ticks,
+        smoke_count,
+        expected_sum,
+    );
+    run_live_quarantine_self_test(
         &mut rt,
         &mut dom1_slot,
         &dom2_slot,

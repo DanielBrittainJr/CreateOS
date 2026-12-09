@@ -14,7 +14,137 @@ use crate::cpu::{fatal_halt, probe_cpu_features};
 use crate::types::{BootInfo, ExitedBoot, GopInfo, PhysAddr, UefiBoot};
 
 static mut MMAP_BUF: [u8; 65536] = [0u8; 65536];
+static mut MMAP_SIZE_SAVED: usize = 0;
+static mut MMAP_DESC_SIZE_SAVED: usize = 0;
 static BOOT_ACQUIRED: AtomicBool = AtomicBool::new(false);
+
+#[repr(C)]
+struct UefiMemoryDescriptor {
+    ty: u32,
+    _pad: u32,
+    phys_start: u64,
+    virt_start: u64,
+    num_pages: u64,
+    attr: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<UefiMemoryDescriptor>() == 40);
+
+/// Fail-closed UEFI memory-map check for PCIe BAR MMIO ranges `[start, start + size)`.
+/// Allows ONLY ranges that overlap zero UEFI descriptors (unlisted PCI MMIO hole) or strictly
+/// `EfiMemoryMappedIO` (type 11). Rejects `EfiReservedMemoryType` (type 0 — SMRAM/TSEG/stolen RAM)
+/// and ALL RAM, ACPI, runtime, and firmware descriptor types.
+#[inline(never)]
+pub(crate) unsafe fn is_uefi_mmio_safe_range(start: u64, size: u64) -> bool {
+    if size == 0 {
+        return false;
+    }
+    let end = match start.checked_add(size) {
+        Some(v) => v,
+        None => return false,
+    };
+    let map_size = ptr::read_volatile(ptr::addr_of!(MMAP_SIZE_SAVED));
+    let desc_size = ptr::read_volatile(ptr::addr_of!(MMAP_DESC_SIZE_SAVED));
+    let min_desc = core::mem::size_of::<UefiMemoryDescriptor>();
+    if map_size == 0 || map_size > 65536 || desc_size < min_desc || desc_size > map_size {
+        return false;
+    }
+    let base = ptr::addr_of!(MMAP_BUF) as *const u8;
+    let mut off = 0usize;
+    while let Some(next_off) = off.checked_add(desc_size) {
+        if next_off > map_size {
+            break;
+        }
+        let d = ptr::read_unaligned(base.add(off) as *const UefiMemoryDescriptor);
+        let d_bytes = match d.num_pages.checked_mul(4096) {
+            Some(v) => v,
+            None => return false,
+        };
+        if d_bytes != 0 {
+            let d_end = match d.phys_start.checked_add(d_bytes) {
+                Some(v) => v,
+                None => return false,
+            };
+            if start < d_end && d.phys_start < end {
+                // Only EfiMemoryMappedIO (11) is permitted for a PCIe MMIO BAR overlap.
+                if d.ty != 11 {
+                    return false;
+                }
+            }
+        }
+        off = next_off;
+    }
+    true
+}
+
+/// Fail-closed UEFI memory-map check for ACPI DMAR iGPU RMRR ranges `[start, end)` (NEON-3).
+/// Requires `[start, end)` to be 100% covered by `EfiReservedMemoryType` (type 0) with zero gaps
+/// and zero overlap with any non-reserved memory descriptor (`EfiConventionalMemory`, etc.).
+#[inline(never)]
+pub(crate) unsafe fn is_uefi_reserved_range(start: u64, end: u64) -> bool {
+    if end <= start {
+        return false;
+    }
+    let map_size = ptr::read_volatile(ptr::addr_of!(MMAP_SIZE_SAVED));
+    let desc_size = ptr::read_volatile(ptr::addr_of!(MMAP_DESC_SIZE_SAVED));
+    let min_desc = core::mem::size_of::<UefiMemoryDescriptor>();
+    if map_size == 0 || map_size > 65536 || desc_size < min_desc || desc_size > map_size {
+        return false;
+    }
+    let base = ptr::addr_of!(MMAP_BUF) as *const u8;
+    // Pass 1 (NEON-10): validate all descriptor arithmetic and reject ANY overlapping non-reserved descriptor.
+    let mut off = 0usize;
+    while let Some(next_off) = off.checked_add(desc_size) {
+        if next_off > map_size {
+            break;
+        }
+        let d = ptr::read_unaligned(base.add(off) as *const UefiMemoryDescriptor);
+        let d_bytes = match d.num_pages.checked_mul(4096) {
+            Some(v) => v,
+            None => return false,
+        };
+        if d_bytes != 0 {
+            let d_end = match d.phys_start.checked_add(d_bytes) {
+                Some(v) => v,
+                None => return false,
+            };
+            if start < d_end && d.phys_start < end && d.ty != 0 {
+                return false;
+            }
+        }
+        off = next_off;
+    }
+    // Pass 2 (NEON-10): monotonic cursor from `start` to `end` — immune to duplicate/overlapping descriptors.
+    let mut cur = start;
+    while cur < end {
+        let mut best = cur;
+        let mut scan = 0usize;
+        while let Some(next_scan) = scan.checked_add(desc_size) {
+            if next_scan > map_size {
+                break;
+            }
+            let d = ptr::read_unaligned(base.add(scan) as *const UefiMemoryDescriptor);
+            if d.ty == 0 && d.num_pages != 0 {
+                if let Some(d_bytes) = d.num_pages.checked_mul(4096) {
+                    if let Some(d_end) = d.phys_start.checked_add(d_bytes) {
+                        if d.phys_start <= cur && d_end > cur {
+                            let reach = if d_end < end { d_end } else { end };
+                            if reach > best {
+                                best = reach;
+                            }
+                        }
+                    }
+                }
+            }
+            scan = next_scan;
+        }
+        if best <= cur {
+            return false;
+        }
+        cur = best;
+    }
+    cur == end
+}
 
 /// Called ONLY ONCE from the tiny UEFI entry stub in `kernel/src/main.rs`.
 pub unsafe fn acquire_boot(image_handle: *mut c_void, st_raw: *mut c_void) -> UefiBoot {
@@ -83,6 +213,8 @@ pub(crate) unsafe fn collect_and_exit_boot(
             &mut desc_ver,
         );
         if gst == 0 && (bs.exit_boot_services)(image_handle, map_key) == 0 {
+            ptr::write_volatile(ptr::addr_of_mut!(MMAP_SIZE_SAVED), map_size);
+            ptr::write_volatile(ptr::addr_of_mut!(MMAP_DESC_SIZE_SAVED), desc_size);
             exited = true;
             break;
         }
@@ -321,14 +453,34 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
     if rsdp.is_null() {
         return info;
     }
+    // NEON-3: Verify ACPI RSDP v1 (20B) + v2 (36B) and XSDT checksums before trusting pointers!
+    let acpi_checksum_ok = |ptr_base: *const u8, byte_len: usize| -> bool {
+        let mut sum: u8 = 0;
+        let mut ci = 0usize;
+        while ci < byte_len {
+            sum = sum.wrapping_add(r_u8(ptr_base, ci));
+            ci = ci.wrapping_add(1);
+        }
+        sum == 0
+    };
+    if !acpi_checksum_ok(rsdp, 20) {
+        fatal_halt("FATAL: ACPI RSDP v1 checksum invalid\n");
+    }
+    let rsdp_rev = r_u8(rsdp, 15);
+    if rsdp_rev >= 2 {
+        let rsdp_len = r_u32(rsdp, 20) as usize;
+        if rsdp_len < 36 || rsdp_len > 256 || !acpi_checksum_ok(rsdp, rsdp_len) {
+            fatal_halt("FATAL: ACPI RSDP v2 checksum/length invalid\n");
+        }
+    }
     let xsdt_addr = r_u64(rsdp, 24);
     if xsdt_addr == 0 {
         return info;
     }
     let xsdt = xsdt_addr as *const u8;
     let len = r_u32(xsdt, 4) as usize;
-    if len < 36 {
-        return info;
+    if len < 36 || len > 65536 || !acpi_checksum_ok(xsdt, len) {
+        fatal_halt("FATAL: ACPI XSDT checksum/length invalid\n");
     }
     let cnt = len.wrapping_sub(36) >> 3;
     let mut idx = 0usize;
@@ -348,6 +500,9 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
         let s2 = r_u8(tbl, 2);
         let s3 = r_u8(tbl, 3);
         if s0 == b'D' && s1 == b'M' && s2 == b'A' && s3 == b'R' {
+            if tlen > 65536 || !acpi_checksum_ok(tbl, tlen) {
+                fatal_halt("FATAL: ACPI DMAR table checksum invalid\n");
+            }
             info.has_dmar = true;
             // Parse DMAR DRHD (type == 0) register bases starting at offset 48
             let mut off = 48usize;
@@ -420,22 +575,39 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
                 off = off.wrapping_add(slen);
             }
         } else if s0 == b'M' && s1 == b'C' && s2 == b'F' && s3 == b'G' {
+            if tlen > 65536 || !acpi_checksum_ok(tbl, tlen) {
+                fatal_halt("FATAL: ACPI MCFG table checksum invalid\n");
+            }
             info.has_mcfg = true;
+            let n_allocs = tlen.saturating_sub(44) / 16;
+            if n_allocs > 1 {
+                fatal_halt("FATAL: ACPI MCFG declared >1 PCIe ECAM segment; refusing unsealed segment\n");
+            }
             if tlen >= 60 {
                 info.ecam_base = r_u64(tbl, 44);
                 info.ecam_end_bus = ptr::read_unaligned(tbl.add(55));
             }
         } else if s0 == b'A' && s1 == b'P' && s2 == b'I' && s3 == b'C' {
+            if tlen > 65536 || !acpi_checksum_ok(tbl, tlen) {
+                fatal_halt("FATAL: ACPI MADT table checksum invalid\n");
+            }
             info.has_pcat_pic = (r_u32(tbl, 40) & 1) != 0;
             let mut off = 44usize;
+            let mut ioapic_seen = 0usize;
             while off.wrapping_add(2) <= tlen {
                 let et = r_u8(tbl, off);
                 let el = r_u8(tbl, off.wrapping_add(1)) as usize;
                 if el < 2 || off.wrapping_add(el) > tlen {
                     break;
                 }
-                if et == 1 && el >= 12 && info.ioapic_base == 0 {
-                    info.ioapic_base = r_u32(tbl, off.wrapping_add(4)) as u64;
+                if et == 1 && el >= 12 {
+                    let base_addr = r_u32(tbl, off.wrapping_add(4)) as u64;
+                    if ioapic_seen == 0 {
+                        info.ioapic_base = base_addr;
+                    } else if base_addr != info.ioapic_base {
+                        fatal_halt("FATAL: ACPI MADT declared >1 IOAPIC; refusing unsealed secondary IOAPIC\n");
+                    }
+                    ioapic_seen = ioapic_seen.wrapping_add(1);
                 }
                 off = off.wrapping_add(el);
             }
@@ -506,12 +678,22 @@ pub(crate) unsafe fn parse_pe_layout(image_base: u64, image_size: u64) -> Option
         let raw_size = r_u32(p, off.wrapping_add(16)) as u64;
         let chars = r_u32(p, off.wrapping_add(36));
         let span = if virt_size > raw_size { virt_size } else { raw_size };
-        let start = image_base.wrapping_add(virt_addr) & !0xFFFu64;
-        let end = image_base
-            .wrapping_add(virt_addr)
-            .wrapping_add(span)
-            .wrapping_add(0xFFF)
-            & !0xFFFu64;
+        let raw_start = image_base.checked_add(virt_addr)?;
+        let raw_end = raw_start.checked_add(span)?;
+        let start = raw_start & !0xFFFu64;
+        let end = raw_end.checked_add(0xFFF)? & !0xFFFu64;
+        // NEON-8: Reject out-of-bounds or inverted PE sections and any page overlap between sections!
+        if start < layout.image_base || end < start || end > layout.image_end {
+            return None;
+        }
+        let mut prev_i = 0usize;
+        while prev_i < layout.count {
+            let prev = &*layout.sections.as_ptr().add(prev_i);
+            if start < prev.end && prev.start < end {
+                return None;
+            }
+            prev_i = prev_i.wrapping_add(1);
+        }
 
         let is_exec = (chars & 0x2000_0000) != 0;
         let is_write = (chars & 0x8000_0000) != 0;

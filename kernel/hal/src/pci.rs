@@ -5,10 +5,96 @@ use core::ptr;
 use cap_pt::PtPool;
 use ptable::{encode_leaf_4k, pd_index, pdpt_index, MemType, PageRights, ECAM_SIZE_256M, PAGE_SIZE_2M, PAGE_SIZE_4K};
 
-use crate::cpu::{cpu_pause, fatal_halt, read_cr3, write_cr3, IS_HYPERVISOR_GLOBAL};
+use crate::cpu::{cpu_pause, fatal_halt, rdtsc, read_cr3, write_cr3, IS_HYPERVISOR_GLOBAL};
 use crate::kpti::PageTable;
 use crate::paging::{set_4k_pte_and_invlpg, split_range_to_4k, LOW_GIB_COUNT, PD_LOW};
-use crate::uefi::{AcpiInfo, PeLayout};
+use crate::uefi::{is_uefi_mmio_safe_range, AcpiInfo, PeLayout};
+
+#[inline(always)]
+fn ranges_overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    a0 < b1 && b0 < a1
+}
+
+/// Validates an NVMe controller BAR0 register value fail-closed BEFORE mapping/writing UC MMIO:
+/// - Memory BAR (`bar0_lo & 1 == 0`) with valid type `0` (32-bit) or `2` (64-bit)
+/// - 4 KiB aligned (`raw_bar & 0xFFF == 0`), `>= 1 MiB` (excludes ISA/VGA/BIOS/null hole)
+/// - 16 KiB NVMe MMIO window `[raw_bar, raw_bar + 0x4000)` does not overflow and fits `< LOW_GIB_COUNT GiB`
+/// - Strictly disjoint from PE image, GOP framebuffer, LAPIC, IOAPIC, ECAM (256 MiB), and DMAR0/DMAR1
+/// - Passes fail-closed UEFI memory-map check (unlisted MMIO hole or `EfiMemoryMappedIO` type 11 ONLY).
+#[inline(never)]
+unsafe fn validate_nvme_bar0(
+    cfg: u64,
+    fb_base: u64,
+    fb_size: u64,
+    lapic_base: u64,
+    ecam_base: u64,
+    acpi: &AcpiInfo,
+    pe: &PeLayout,
+) -> Option<u64> {
+    let bar0_lo = ptr::read_volatile((cfg.wrapping_add(0x10)) as *const u32);
+    if (bar0_lo & 1) != 0 {
+        return None; // I/O space BAR, invalid for NVMe
+    }
+    let bar_type = (bar0_lo >> 1) & 3;
+    let bar0_hi = match bar_type {
+        0 => 0u32,
+        2 => ptr::read_volatile((cfg.wrapping_add(0x14)) as *const u32),
+        _ => return None, // Reserved PCI BAR type (1 or 3)
+    };
+    let raw_bar = ((bar0_hi as u64) << 32) | ((bar0_lo & !0xFu32) as u64);
+    if (raw_bar & 0xFFF) != 0 || raw_bar < 0x10_0000 {
+        return None;
+    }
+    const NVME_MMIO_MIN_WINDOW: u64 = 0x4000;
+    let bar_end = raw_bar.checked_add(NVME_MMIO_MIN_WINDOW)?;
+    let max_mapped = (LOW_GIB_COUNT as u64) << 30;
+    if bar_end > max_mapped {
+        return None;
+    }
+    if ranges_overlap(raw_bar, bar_end, pe.image_base, pe.image_end) {
+        return None;
+    }
+    if fb_base != 0 && fb_size != 0 {
+        let fb_end = fb_base.saturating_add(fb_size);
+        if ranges_overlap(raw_bar, bar_end, fb_base, fb_end) {
+            return None;
+        }
+    }
+    if lapic_base != 0 {
+        let la = lapic_base & !0xFFFu64;
+        if ranges_overlap(raw_bar, bar_end, la, la.saturating_add(PAGE_SIZE_4K)) {
+            return None;
+        }
+    }
+    if acpi.ioapic_base != 0 {
+        let ioa = acpi.ioapic_base & !0xFFFu64;
+        if ranges_overlap(raw_bar, bar_end, ioa, ioa.saturating_add(PAGE_SIZE_4K)) {
+            return None;
+        }
+    }
+    if ecam_base != 0 {
+        let ecam_end = ecam_base.saturating_add(ECAM_SIZE_256M);
+        if ranges_overlap(raw_bar, bar_end, ecam_base, ecam_end) {
+            return None;
+        }
+    }
+    if acpi.dmar0_base != 0 {
+        let d0 = acpi.dmar0_base & !0xFFFu64;
+        if ranges_overlap(raw_bar, bar_end, d0, d0.saturating_add(PAGE_SIZE_4K)) {
+            return None;
+        }
+    }
+    if acpi.dmar1_base != 0 {
+        let d1 = acpi.dmar1_base & !0xFFFu64;
+        if ranges_overlap(raw_bar, bar_end, d1, d1.saturating_add(PAGE_SIZE_4K)) {
+            return None;
+        }
+    }
+    if !is_uefi_mmio_safe_range(raw_bar, NVME_MMIO_MIN_WINDOW) {
+        return None;
+    }
+    Some(raw_bar)
+}
 
 #[derive(Copy, Clone)]
 pub struct PciSealStats {
@@ -73,17 +159,10 @@ pub(crate) unsafe fn seal_pci_and_unmap_ecam(
                 let prog_if = (class_rev >> 8) & 0xFF;
                 let cmd = ptr::read_volatile((cfg.wrapping_add(0x04)) as *const u16);
 
-                // 1) NVMe controller quiesce (class 0x0108, prog_if 0x02): clear CC.EN -> poll CSTS.RDY==0
+                // 1) NVMe controller quiesce (class 0x0108, prog_if 0x02): validate BAR0 fail-closed
+                //    against UEFI memory map & reserved windows before clearing CC.EN -> poll CSTS.RDY==0.
                 if cls16 == 0x0108 && prog_if == 0x02 && (cmd & 0x0002) != 0 {
-                    let bar0_lo = ptr::read_volatile((cfg.wrapping_add(0x10)) as *const u32);
-                    let is_64 = ((bar0_lo >> 1) & 3) == 2;
-                    let bar0_hi = if is_64 {
-                        ptr::read_volatile((cfg.wrapping_add(0x14)) as *const u32)
-                    } else {
-                        0
-                    };
-                    let nvme_bar = (((bar0_hi as u64) << 32) | ((bar0_lo & !0xFu32) as u64)) & !0xFFFu64;
-                    if nvme_bar != 0 && nvme_bar < ((LOW_GIB_COUNT as u64) << 30) {
+                    if let Some(nvme_bar) = validate_nvme_bar0(cfg, fb_base, fb_size, lapic_base, ecam_base, acpi, pe) {
                         if split_range_to_4k(
                             nvme_bar,
                             PAGE_SIZE_4K,
@@ -100,19 +179,27 @@ pub(crate) unsafe fn seal_pci_and_unmap_ecam(
                         ) {
                             if let Some(uc_pte) = encode_leaf_4k(nvme_bar, PageRights::ReadWrite, MemType::Uc) {
                                 set_4k_pte_and_invlpg(nvme_bar, uc_pte);
+                                let cap_lo = ptr::read_volatile((nvme_bar.wrapping_add(0x00)) as *const u32);
+                                let to_units = ((cap_lo >> 24) & 0xFF) as u64;
+                                // NEON-4: Calibrate bounded wait from NVMe CAP.TO (500ms units, clamped 1..=6 -> ~0.5s..3s @ ~3GHz)
+                                let to_clamped = if to_units == 0 { 1 } else if to_units > 6 { 6 } else { to_units };
+                                let max_tsc = to_clamped.wrapping_mul(1_500_000_000u64);
                                 let cc = ptr::read_volatile((nvme_bar.wrapping_add(0x14)) as *const u32);
                                 if (cc & 1) != 0 {
                                     ptr::write_volatile((nvme_bar.wrapping_add(0x14)) as *mut u32, cc & !1u32);
-                                    let mut spins = 0u32;
-                                    while spins < 500_000 {
+                                    let t0 = rdtsc();
+                                    let mut ready_cleared = false;
+                                    while rdtsc().wrapping_sub(t0) < max_tsc {
                                         let csts = ptr::read_volatile((nvme_bar.wrapping_add(0x1C)) as *const u32);
                                         if (csts & 1) == 0 {
+                                            ready_cleared = true;
                                             break;
                                         }
                                         cpu_pause();
-                                        spins = spins.wrapping_add(1);
                                     }
-                                    stats.nvme_quiesced = stats.nvme_quiesced.wrapping_add(1);
+                                    if ready_cleared {
+                                        stats.nvme_quiesced = stats.nvme_quiesced.wrapping_add(1);
+                                    }
                                 }
                                 // Post-quiesce: unmap NVMe BAR0 page (P=0)
                                 set_4k_pte_and_invlpg(nvme_bar, 0);
@@ -121,13 +208,20 @@ pub(crate) unsafe fn seal_pci_and_unmap_ecam(
                     }
                 }
 
-                // 2) Clear CMD.BME (bit 2) & disable legacy INTx (bit 10) on all devices
-                //    except Host Bridge (0x0600) and LPC/eSPI Bridge (0x0601).
-                let is_host_or_lpc = (bus == 0 && dev == 0 && func == 0) || cls16 == 0x0600 || cls16 == 0x0601;
-                if !is_host_or_lpc && (cmd & 0x0004) != 0 {
-                    let new_cmd = (cmd & !0x0004u16) | 0x0400u16;
-                    ptr::write_volatile((cfg.wrapping_add(0x04)) as *mut u16, new_cmd);
-                    stats.bme_cleared = stats.bme_cleared.wrapping_add(1);
+                // 2) NEON-4: Pin Host/LPC exemption strictly to Bus 0 ({00:00.0} / {00:1F.0}),
+                //    and unconditionally set INTX_DIS (bit 10) while clearing CMD.BME (bit 2).
+                let is_host_or_lpc = bus == 0
+                    && ((dev == 0 && func == 0) || (dev == 0x1F && func == 0 && cls16 == 0x0601));
+                if !is_host_or_lpc {
+                    let had_bme = (cmd & 0x0004) != 0;
+                    let need_intx_dis = (cmd & 0x0400) == 0;
+                    if had_bme || need_intx_dis {
+                        let new_cmd = (cmd & !0x0004u16) | 0x0400u16;
+                        ptr::write_volatile((cfg.wrapping_add(0x04)) as *mut u16, new_cmd);
+                        if had_bme {
+                            stats.bme_cleared = stats.bme_cleared.wrapping_add(1);
+                        }
+                    }
                 }
 
                 // 3) Walk PCI Capability List (bounded <= 48 hops): disable MSI (0x05) & MSI-X (0x11)

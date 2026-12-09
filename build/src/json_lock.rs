@@ -1,8 +1,12 @@
 //! Minimal strict JSON parser + `tools/tools.lock.json` loader + Gate 1 SHA-256 tool lock verifier.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 
 use crate::sha256::sha256_file;
 
@@ -218,7 +222,7 @@ pub struct LockedFile {
     pub sha256: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ToolLock {
     pub lock_path: PathBuf,
     pub lock_sha256: String,
@@ -229,6 +233,9 @@ pub struct ToolLock {
     pub verus_host_dir: PathBuf,
     pub verus_host_files: BTreeMap<String, LockedFile>,
     pub qemu_files: BTreeMap<String, LockedFile>,
+    /// Open read-only `FILE_SHARE_READ` handles retained across the build run to eliminate
+    /// check-then-exec TOCTOU replacement of toolchain, Verus, QEMU, and OVMF artifacts (NEON-1).
+    pinned_handles: std::cell::RefCell<Vec<File>>,
 }
 
 fn expand_env_vars(raw: &str) -> Result<String, String> {
@@ -267,8 +274,70 @@ fn parse_file_map(v: &JsonVal) -> Result<BTreeMap<String, LockedFile>, String> {
     Ok(out)
 }
 
+fn parse_canonical_digests(v: &JsonVal) -> Result<BTreeMap<String, (u64, String)>, String> {
+    let mut out = BTreeMap::new();
+    for (name, entry) in v.as_obj()? {
+        let size = entry.get("size")?.as_u64()?;
+        let sha256 = entry.get("sha256")?.as_str()?.to_ascii_lowercase();
+        out.insert(name.clone(), (size, sha256));
+    }
+    Ok(out)
+}
+
+fn verify_group_against_canonical(
+    group: &str,
+    active: &BTreeMap<String, LockedFile>,
+    canon: &BTreeMap<String, (u64, String)>,
+) -> Result<(), String> {
+    if active.len() != canon.len() {
+        return Err(format!(
+            "LOCK TAMPER in `{group}`: active lock has {} entries, canonical tools/tools.lock.json has {}",
+            active.len(),
+            canon.len()
+        ));
+    }
+    for (name, (c_size, c_sha)) in canon {
+        let a = active.get(name).ok_or_else(|| {
+            format!("LOCK TAMPER in `{group}`: missing canonical entry `{name}`")
+        })?;
+        if a.size != *c_size || a.sha256.to_ascii_lowercase() != *c_sha {
+            return Err(format!(
+                "LOCK TAMPER in `{group}/{name}`: active (size={}, sha256={}) != canonical tools/tools.lock.json (size={c_size}, sha256={c_sha})",
+                a.size, a.sha256
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn open_read_pinned(path: &Path) -> Result<File, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        opts.share_mode(1); // FILE_SHARE_READ: allow exec/reads, deny write/delete/rename
+    }
+    opts.open(path)
+        .map_err(|e| format!("failed to open locked tool {}: {e}", path.display()))
+}
+
+fn hash_open_file_hex(file: &mut File) -> Result<(u64, String), String> {
+    let mut h = crate::sha256::Sha256::new();
+    let mut buf = vec![0u8; 1 << 18];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, crate::sha256::to_hex(&h.finalize())))
+}
+
 impl ToolLock {
-    pub fn load(lock_path: &Path) -> Result<Self, String> {
+    pub fn load(lock_path: &Path, canonical_lock_path: &Path) -> Result<Self, String> {
         let text = fs::read_to_string(lock_path)
             .map_err(|e| format!("failed to read {}: {e}", lock_path.display()))?;
         let lock_sha256 = sha256_file(lock_path).map_err(|e| format!("failed hashing {}: {e}", lock_path.display()))?;
@@ -284,6 +353,91 @@ impl ToolLock {
         let verus_host_files = parse_file_map(vh.get("files")?)?;
         let qm = root.get("qemu")?;
         let qemu_files = parse_file_map(qm.get("files")?)?;
+
+        // NEON-1: Unconditionally cross-check EVERY entry's (size, sha256) against git-tracked
+        // canonical `tools/tools.lock.json` so `--lock` / `tools.lock.local.json` can NEVER
+        // substitute tool digests (paths only!).
+        let canon_text = fs::read_to_string(canonical_lock_path).map_err(|e| {
+            format!("failed to read canonical {}: {e}", canonical_lock_path.display())
+        })?;
+        let canon_root = parse_json(&canon_text)?;
+        let canon_tc = canon_root.get("toolchain")?;
+        let canon_tc_name = canon_tc.get("name")?.as_str()?;
+        if toolchain_name != canon_tc_name {
+            return Err(format!(
+                "LOCK TAMPER: toolchain.name `{toolchain_name}` != canonical `{canon_tc_name}`"
+            ));
+        }
+        verify_group_against_canonical(
+            "toolchain",
+            &toolchain_binaries,
+            &parse_canonical_digests(canon_tc.get("binaries")?)?,
+        )?;
+        verify_group_against_canonical(
+            "verus_core",
+            &verus_core_files,
+            &parse_canonical_digests(canon_root.get("verus_core")?.get("files")?)?,
+        )?;
+        verify_group_against_canonical(
+            "verus_host",
+            &verus_host_files,
+            &parse_canonical_digests(canon_root.get("verus_host")?.get("files")?)?,
+        )?;
+        verify_group_against_canonical(
+            "qemu",
+            &qemu_files,
+            &parse_canonical_digests(canon_root.get("qemu")?.get("files")?)?,
+        )?;
+
+        // NEON-9: Enforce strict directory affinity so `--lock` cannot decouple `verus_*.dir`
+        // (passed to `-L dependency=...`) or `rustc_driver-*.dll` from the verified executable dirs.
+        let canon_dir = |p: &Path, label: &str| -> Result<PathBuf, String> {
+            fs::canonicalize(p).map_err(|e| format!("LOCK AFFINITY: failed to canonicalize {label} ({}): {e}", p.display()))
+        };
+        let check_dir_affinity = |group: &str, dir: &Path, files: &BTreeMap<String, LockedFile>| -> Result<(), String> {
+            let expected_dir = canon_dir(dir, &format!("{group}.dir"))?;
+            for (name, lf) in files {
+                let fp = canon_dir(&lf.path, &format!("{group}/{name}"))?;
+                let parent = fp.parent().ok_or_else(|| format!("LOCK AFFINITY: {group}/{name} has no parent dir"))?;
+                if parent != expected_dir {
+                    return Err(format!(
+                        "LOCK AFFINITY VIOLATION in `{group}/{name}`: parent `{}` != `{group}.dir` `{}`",
+                        parent.display(),
+                        expected_dir.display()
+                    ));
+                }
+            }
+            Ok(())
+        };
+        check_dir_affinity("verus_core", &verus_core_dir, &verus_core_files)?;
+        check_dir_affinity("verus_host", &verus_host_dir, &verus_host_files)?;
+
+        let rustc_lf = toolchain_binaries
+            .get("rustc.exe")
+            .ok_or_else(|| "tools.lock.json missing toolchain/rustc.exe".to_string())?;
+        let rustc_canon = canon_dir(&rustc_lf.path, "toolchain/rustc.exe")?;
+        let rustc_parent = rustc_canon
+            .parent()
+            .ok_or_else(|| "LOCK AFFINITY: rustc.exe has no parent dir".to_string())?;
+        let mut saw_driver = false;
+        for (name, lf) in &toolchain_binaries {
+            if name.starts_with("rustc_driver-") && name.ends_with(".dll") {
+                saw_driver = true;
+                let dp = canon_dir(&lf.path, &format!("toolchain/{name}"))?;
+                let dparent = dp.parent().ok_or_else(|| format!("LOCK AFFINITY: {name} has no parent dir"))?;
+                if dparent != rustc_parent {
+                    return Err(format!(
+                        "LOCK AFFINITY VIOLATION in `toolchain/{name}`: parent `{}` != rustc.exe dir `{}`",
+                        dparent.display(),
+                        rustc_parent.display()
+                    ));
+                }
+            }
+        }
+        if !saw_driver {
+            return Err("LOCK AFFINITY: tools.lock.json missing pinned rustc_driver-*.dll".into());
+        }
+
         Ok(Self {
             lock_path: lock_path.to_path_buf(),
             lock_sha256,
@@ -294,6 +448,7 @@ impl ToolLock {
             verus_host_dir,
             verus_host_files,
             qemu_files,
+            pinned_handles: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -327,9 +482,12 @@ impl ToolLock {
             .ok_or_else(|| "tools.lock.json missing edk2-x86_64-code.fd".into())
     }
 
-    /// Gate 1: Verify exact byte size and SHA-256 of EVERY locked binary & artifact.
+    /// Gate 1: Verify exact byte size and SHA-256 of EVERY locked binary & artifact directly
+    /// over open `FILE_SHARE_READ` handles, and retain those handles for the lifetime of `ToolLock`
+    /// to prevent check-then-exec TOCTOU replacement (NEON-1).
     pub fn check_all(&self) -> Vec<String> {
         let mut errors = Vec::new();
+        let mut handles = Vec::new();
         let groups: [(&str, &BTreeMap<String, LockedFile>); 4] = [
             ("toolchain", &self.toolchain_binaries),
             ("verus_core", &self.verus_core_files),
@@ -339,35 +497,37 @@ impl ToolLock {
         for (gname, map) in groups {
             for (name, info) in map {
                 let label = format!("{gname}/{name}");
-                let meta = match fs::metadata(&info.path) {
-                    Ok(m) => m,
+                let mut f = match open_read_pinned(&info.path) {
+                    Ok(f) => f,
                     Err(_) => {
                         errors.push(format!("MISSING locked tool {label}: {}", info.path.display()));
                         continue;
                     }
                 };
-                if meta.len() != info.size {
-                    errors.push(format!(
-                        "SIZE MISMATCH {label}: expected {}, got {}",
-                        info.size,
-                        meta.len()
-                    ));
-                    continue;
-                }
-                match sha256_file(&info.path) {
-                    Ok(actual) => {
-                        if actual != info.sha256 {
+                match hash_open_file_hex(&mut f) {
+                    Ok((actual_size, actual_sha)) => {
+                        if actual_size != info.size {
+                            errors.push(format!(
+                                "SIZE MISMATCH {label}: expected {}, got {actual_size}",
+                                info.size
+                            ));
+                            continue;
+                        }
+                        if actual_sha != info.sha256.to_ascii_lowercase() {
                             errors.push(format!(
                                 "SHA-256 MISMATCH {label}: expected {}..., got {}...",
                                 &info.sha256[..16.min(info.sha256.len())],
-                                &actual[..16.min(actual.len())]
+                                &actual_sha[..16.min(actual_sha.len())]
                             ));
+                            continue;
                         }
+                        handles.push(f);
                     }
                     Err(e) => errors.push(format!("HASH ERROR {label}: {e}")),
                 }
             }
         }
+        *self.pinned_handles.borrow_mut() = handles;
         errors
     }
 }

@@ -487,12 +487,16 @@ pub fn prove_verus_crate(
     min_verified: usize,
     timeout: Duration,
 ) -> Result<VerusRunResult, String> {
-    let (verus_dir, verus_files) = match mode {
+    let (_verus_dir, verus_files) = match mode {
         "core" => (&lock.verus_core_dir, &lock.verus_core_files),
         "host" => (&lock.verus_host_dir, &lock.verus_host_files),
         other => return Err(format!("unknown verus mode `{other}`")),
     };
-    let verus_exe = verus_dir.join("verus.exe");
+    let verus_exe = verus_files
+        .get("verus.exe")
+        .ok_or_else(|| format!("tools.lock missing verus_{mode}/verus.exe"))?
+        .path
+        .clone();
 
     let mut tool_hashes: BTreeMap<String, String> = BTreeMap::new();
     tool_hashes.insert("rustc.exe".into(), lock.rustc_exe()?.sha256.clone());

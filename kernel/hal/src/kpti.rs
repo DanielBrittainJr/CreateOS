@@ -334,8 +334,13 @@ KPTI_VEC isr_exc_\n, \n
 KPTI_ERR \n
 .endr
 KPTI_VEC isr_beat_timer, 64
-KPTI_VEC isr_spurious, 255
 KPTI_VEC isr_unexpected, 254
+
+.global isr_spurious
+isr_spurious:
+    cld
+    clac
+    iretq
 
 kpti_isr_common:
     test qword ptr [rsp + 24], 3
@@ -388,6 +393,28 @@ kpti_isr_common:
     rep stosq
 
     mov rsp, [r10 + 0]
+    mov qword ptr [r10 + 0], 0
+    mov qword ptr [r10 + 8], 0
+
+    mov ecx, 16
+91:
+    call 92f
+93:
+    pause
+    lfence
+    jmp 93b
+92:
+    call 94f
+95:
+    pause
+    lfence
+    jmp 95b
+94:
+    add rsp, 16
+    dec ecx
+    jnz 91b
+    lfence
+
     pop r15
     pop r14
     pop r13
@@ -415,8 +442,6 @@ kpti_isr_common:
     mov rax, [rsp + 24]
     cmp rax, 64
     je 21f
-    cmp rax, 255
-    je 22f
     cmp dword ptr [rip + DRAINING_IRR], 0
     je 25f
     cmp rax, 32
@@ -438,9 +463,6 @@ kpti_isr_common:
     xor eax, eax
     xor edx, edx
     wrmsr
-    jmp 29f
-22:
-    inc qword ptr [rip + SPURIOUS_IRQ_COUNT]
 29:
     pop rdx
     pop rcx

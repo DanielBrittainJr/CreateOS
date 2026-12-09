@@ -173,10 +173,17 @@ pub(crate) unsafe fn apply_t8_and_spec_ctrl(features: &CpuFeatures) -> (T8SealRe
     let max_leaf = cpuid(0, 0).0;
     let cp7_0 = if max_leaf >= 7 { cpuid(7, 0) } else { (0, 0, 0, 0) };
     let has_ibrs_ibpb = (cp7_0.3 & (1u32 << 26)) != 0;
+    let has_arch_cap = (cp7_0.3 & (1u32 << 29)) != 0;
+    let arch_cap = if has_arch_cap { rdmsr(0x10A) } else { 0u64 };
+    let has_ibrs_all = has_arch_cap && ((arch_cap & (1u64 << 1)) != 0);
+    let has_pbrsb_no = has_arch_cap && ((arch_cap & (1u64 << 24)) != 0);
+    if !features.is_hypervisor && (!has_ibrs_ibpb || !has_ibrs_all) {
+        fatal_halt("FATAL: bare-metal CPU lacks persistent eIBRS (IBRS_IBPB=0 or IA32_ARCH_CAPABILITIES.IBRS_ALL=0)\n");
+    }
     ptr::write_volatile(ptr::addr_of_mut!(HAS_IBRS_IBPB_GLOBAL), has_ibrs_ibpb);
     let mut spec_ctrl_val = 0u64;
     if has_ibrs_ibpb {
-        spec_ctrl_val |= 1u64 << 0; // IBRS
+        spec_ctrl_val |= 1u64 << 0; // IBRS / eIBRS
         if cp7_0.0 >= 2 {
             let cp7_2 = cpuid(7, 2);
             if (cp7_2.3 & (1u32 << 2)) != 0 {
@@ -206,6 +213,8 @@ pub(crate) unsafe fn apply_t8_and_spec_ctrl(features: &CpuFeatures) -> (T8SealRe
         SpecCtrlReport {
             spec_ctrl_val,
             has_ibrs_ibpb,
+            has_ibrs_all,
+            has_pbrsb_no,
             bsp_core_type,
             is_hybrid,
             bsp_is_pcore,

@@ -4,11 +4,7 @@
 
 <img src="docs/assets/createos-banner.png" alt="" />
 
-**CreateOS** is a human-first, agent-first operating system foundation built in Rust and [Verus](https://github.com/verus-lang/verus).
-
-- **Fast & non-arbitrary** — designed from first principles for real Intel hardware and deterministic 60 / 144 Hz beats.
-- **Mathematically guaranteed** — formal proofs define what can and cannot be permitted.
-- **Milestone 1** — a bare-metal microkernel foundation today (not a general-purpose OS yet).
+**CreateOS** is a human-first, agent-first operating system foundation. Fast, non-arbitrary, and backed by mathematical proofs ([Verus](https://github.com/verus-lang/verus)) that guarantee what can and cannot be permitted.
 
 > *"What can be guaranteed should be guaranteed. What must be measured should be measured. What remains unknown should be explicit."* — [Correct at Construction](https://github.com/DanielBrittainJr/correct-at-construction)
 

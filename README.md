@@ -10,9 +10,12 @@
 
 > "What can be guaranteed should be guaranteed. What must be measured should be measured. What remains unknown should be explicit." — [*Correct at Construction*](https://github.com/DanielBrittainJr/correct-at-construction)
 
-**Jump to:** [At a Glance](#at-a-glance) · [Why CreateOS Exists](#why-createos-exists) · [Real Hardware](#running-on-real-hardware) · [How It Works](#how-it-works) · [Walk Through the Code](#walk-through-the-code) · [Works Today](#works-today-vs-still-ahead) · [Guarantees](#where-the-guarantees-stop) · [Run the Proofs](#run-the-proofs)
+**Jump to:** [At a Glance](#at-a-glance) · [Why CreateOS Exists](#why-createos-exists) · [Real Hardware](#running-on-real-hardware) · [How It Works](#how-it-works) · [Walk Through the Code](#walk-through-the-code) · [Works Today](#works-today-vs-still-ahead) · [Guarantees](#where-the-guarantees-stop) · [Run the Proofs](#run-the-proofs) · [Deep Docs](#deep-docs)
 
-## At a Glance
+<a id="at-a-glance"></a>
+
+<details>
+<summary><strong>At a Glance</strong> — 561 Verus proofs, real laptop silicon, 25 break-in tests, zero dependencies</summary>
 
 | Property | Milestone 1 Status |
 |---|---|
@@ -21,7 +24,12 @@
 | **Break-In Tests** | **25** hostile test payloads, **6** planted kernel faults, and **19** build-gate break-in tests |
 | **Zero Dependencies** | Pure-Rust build engine — `0` crates.io packages, `0` Python or shell scripts |
 
-## Why CreateOS Exists
+</details>
+
+<a id="why-createos-exists"></a>
+
+<details>
+<summary><strong>Why CreateOS Exists</strong> — from a game, to a game engine, to an operating system</summary>
 
 I started out trying to build a game. That turned into a game engine, which turned into an operating system.
 
@@ -31,7 +39,12 @@ Along the way I learned something I never expected: math is the most powerful th
 
 Put those two together and you get the goal of CreateOS: the opposite of a pile of rules — an environment that empowers both people and agents to build freely, without worrying about a house of cards underneath. (The full philosophy is in [Correct at Construction](https://github.com/DanielBrittainJr/correct-at-construction).)
 
-## Running on Real Hardware
+</details>
+
+<a id="running-on-real-hardware"></a>
+
+<details>
+<summary><strong>Running on Real Hardware</strong> — USB boot and webcam optical barcode on an MSI Stealth 16</summary>
 
 ![CreateOS running on an MSI Stealth 16 laptop displaying its checksummed optical telemetry barcode](docs/raw/cut8-laptop-optical-s191.jpg)
 
@@ -39,7 +52,12 @@ Modern laptops don't have serial ports. CreateOS boots from USB on a real MSI St
 
 Links: [bare-metal telemetry decode](docs/raw/cut8-laptop-telemetry-decode.txt) · [first laptop boot milestone](https://github.com/DanielBrittainJr/createos-boot)
 
-## How It Works
+</details>
+
+<a id="how-it-works"></a>
+
+<details>
+<summary><strong>How It Works</strong> — 3-layer Rust architecture, dual isolation walls, and 4 core ideas</summary>
 
 ```mermaid
 flowchart TD
@@ -57,7 +75,12 @@ flowchart TD
 - **Every catch becomes a permanent wall:** After a review found a `ret` stack-hijack trick, `ret` was banned completely in [`verified/validator.rs`](verified/validator.rs) (only an explicit `ud2` trap exit is allowed), and bad hot-swaps are proved to leave running code untouched.
 - **Measured on real silicon first:** Probing a real laptop caught a 256 GB screen address, half-configured firmware DMA protection, and active Wi-Fi interrupts that emulators hide.
 
-## Walk Through the Code
+</details>
+
+<a id="walk-through-the-code"></a>
+
+<details>
+<summary><strong>Walk Through the Code</strong> — follow execution step by step from power-on to the beat loop</summary>
 
 Follow execution from power-on to the timed beat loop, file by file:
 
@@ -71,7 +94,12 @@ Follow execution from power-on to the timed beat loop, file by file:
 | **6. Timed 60 / 144 Hz beat pipeline** | Runs isolated Producer -> Consumer domains on fixed beats under the proved DAG scheduler, blocking broken producers in both proof and hardware. | [`kernel/core/src/beat.rs`](kernel/core/src/beat.rs) + [`verified/sched.rs`](verified/sched.rs) |
 | **7. Build & verification engine** | Zero-dependency Rust tool that checks source rules, runs all 561 Verus proofs, audits `BOOTX64.EFI`, and boots the 7/7 QEMU suite. | [`build/src/main.rs`](build/src/main.rs) -> [`gates.rs`](build/src/gates.rs) + [`build/verified/`](build/verified/) |
 
-## Works Today vs. Still Ahead
+</details>
+
+<a id="works-today-vs-still-ahead"></a>
+
+<details>
+<summary><strong>Works Today vs. Still Ahead</strong> — honest Milestone 1 status and full Cuts 1–8 audit metrics</summary>
 
 | Area | Works Today (Milestone 1) | Still Ahead / Caveats |
 |---|---|---|
@@ -91,11 +119,21 @@ Follow execution from power-on to the timed beat loop, file by file:
 
 </details>
 
-## Where the Guarantees Stop
+</details>
+
+<a id="where-the-guarantees-stop"></a>
+
+<details>
+<summary><strong>Where the Guarantees Stop</strong> — what Verus proves vs. what remains unverified trusted code</summary>
 
 Verus proves the kernel's **decision logic** (memory rules, scheduling, device tables, code validation, and build gates). The low-level **hardware layer** ([`kernel/hal/src/`](kernel/hal/src/lib.rs), 275 lines of assembly) is still unverified trusted code — see [`SECURITY-MODEL.md`](SECURITY-MODEL.md) for the exact proved-vs-trusted boundary and comparisons to seL4, Atmosphere, Singularity, and Linux.
 
-## Run the Proofs
+</details>
+
+<a id="run-the-proofs"></a>
+
+<details>
+<summary><strong>Run the Proofs</strong> — verify all 10 Verus crates on any OS, or run the full Windows UEFI suite</summary>
 
 All 10 proof crates verify directly on any OS with stock [Verus](https://github.com/verus-lang/verus) (tested against release `0.2026.11.02.8bf68ee`, Rust `1.99.1`):
 
@@ -138,7 +176,12 @@ The full UEFI image build, `llvm-objdump` binary gates, and QEMU `q35` / OVMF / 
 
 </details>
 
-## Deep Docs
+</details>
+
+<a id="deep-docs"></a>
+
+<details>
+<summary><strong>Deep Docs &amp; Glossary</strong> — security model, release bar, hardware probes, and Gate 1–8 reference</summary>
 
 - [`SECURITY-MODEL.md`](SECURITY-MODEL.md) — Complete proved-vs-trusted boundary, threat model, and comparisons
 - [`RELEASE-BAR.md`](RELEASE-BAR.md) — Milestone 1 checklist with MET / PARTIAL / NOT YET status
@@ -154,6 +197,8 @@ The full UEFI image build, `llvm-objdump` binary gates, and QEMU `q35` / OVMF / 
 - **`KEdit` / `LiveSwapSlot`:** Atomic code-block admission and swap state machine (`verified/validator.rs`) whose refusal path leaves active state unchanged.
 - **`BeatScheduler`:** Deterministic fixed-cap DAG beat scheduler (`verified/sched.rs`) proving acyclicity, budget soundness, Option-A SMI immunity, quarantine, and zero torn-column cross-domain reads.
 - **`PUBLISH=PERMITTED`:** Final verdict from `build/verified/release_gate.rs` only after all required build/QEMU tickets match the source tree and re-hashed `BOOTX64.EFI`.
+
+</details>
 
 </details>
 

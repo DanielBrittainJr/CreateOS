@@ -1502,6 +1502,12 @@ pub struct X86State {
     pub zf: bool,
     pub sf: bool,
     pub of: bool,
+    /// Explicit flag-validity invariant (BL-002):
+    ///   - `CMP` establishes exact `(cf, zf, sf, of)` and sets `flags_valid = true`.
+    ///   - Flag-clobbering ALU/shift/RSP/loop-counter ops set `flags_valid = false`.
+    ///   - Flag-preserving `MOV`/`SETcc`/`CMOVcc`/`JMP` preserve `flags_valid`.
+    ///   - Flag-consuming `JAE`/`SETcc`/`CMOVcc` fault immediately if `!flags_valid`.
+    pub flags_valid: bool,
     pub halted: bool,
     pub faulted: bool,
     pub table: Seq<Seq<u64>>,
@@ -1520,6 +1526,7 @@ pub open spec fn init_x86_state_arb(
     zf0: bool,
     sf0: bool,
     of0: bool,
+    flags_valid0: bool,
     scratch0: Seq<u64>,
 ) -> X86State {
     X86State {
@@ -1535,6 +1542,7 @@ pub open spec fn init_x86_state_arb(
         zf: zf0,
         sf: sf0,
         of: of0,
+        flags_valid: flags_valid0,
         halted: false,
         faulted: false,
         table: s,
@@ -1551,6 +1559,7 @@ pub open spec fn init_x86_state(s: Seq<Seq<u64>>, nrows: nat) -> X86State {
         0u64,
         0u64,
         0u64,
+        false,
         false,
         false,
         false,
@@ -1727,7 +1736,7 @@ pub open spec fn spec_step_x86_b2(
                     let res = if ext == 4u8 { u64_shl(v, imm) }
                         else if ext == 5u8 { u64_shr(v, imm) }
                         else { u64_sar(v, imm) };
-                    write_phys_reg(X86State { rip: (p + 4) as nat, ..st }, dst, res)
+                    write_phys_reg(X86State { rip: (p + 4) as nat, flags_valid: false, ..st }, dst, res)
                 }
                 None => x86_fault(st),
             }
@@ -1751,6 +1760,7 @@ pub open spec fn spec_step_x86_b2(
                     zf: a == b,
                     sf: spec_sub_sf(a, b),
                     of: spec_sub_of(a, b),
+                    flags_valid: true,
                     ..st
                 }
             }
@@ -1777,6 +1787,7 @@ pub open spec fn spec_step_x86_b2(
                         zf: a == b,
                         sf: spec_sub_sf(a, b),
                         of: spec_sub_of(a, b),
+                        flags_valid: true,
                         ..st
                     }
                 } else {
@@ -1799,6 +1810,7 @@ pub open spec fn spec_step_x86_b2(
                     zf: a == 0u64,
                     sf: spec_sign_bit(a),
                     of: false,
+                    flags_valid: true,
                     ..st
                 }
             }
@@ -1814,7 +1826,7 @@ pub open spec fn spec_step_x86_b2(
             Some(dst) => {
                 let disp = spec_sign_ext_i32(spec_read_u32_le(code, p + 5));
                 let off = st.rsp + disp;
-                if -FRAME_BYTES <= off && off < 0 && off % 8 == 0
+                if st.flags_valid && -FRAME_BYTES <= off && off < 0 && off % 8 == 0
                     && st.scratch.len() == MAX_NODES
                 {
                     let slot = (off + FRAME_BYTES) / 8;
@@ -1841,11 +1853,15 @@ pub open spec fn spec_step_x86_b2(
             decode_phys_reg(rex_b, code[p + 3] & 7u8),
         ) {
             (Some(dst), Some(src)) => {
-                let cond = if code[p + 2] == 0x44u8 { st.zf } else { !st.zf };
-                if cond {
-                    write_phys_reg(X86State { rip: (p + 4) as nat, ..st }, dst, read_phys_reg(st, src))
+                if !st.flags_valid {
+                    x86_fault(st)
                 } else {
-                    X86State { rip: (p + 4) as nat, ..st }
+                    let cond = if code[p + 2] == 0x44u8 { st.zf } else { !st.zf };
+                    if cond {
+                        write_phys_reg(X86State { rip: (p + 4) as nat, ..st }, dst, read_phys_reg(st, src))
+                    } else {
+                        X86State { rip: (p + 4) as nat, ..st }
+                    }
                 }
             }
             _ => x86_fault(st),
@@ -1872,16 +1888,20 @@ pub open spec fn spec_step_x86(code: Seq<u8>, st: X86State) -> X86State {
                 if p + 2 <= code.len() && code[p + 1] == 0x0Bu8 {
                     X86State { rip: p as nat, halted: true, ..st }
                 } else if p + 6 <= code.len() && code[p + 1] == 0x83u8 {
-                    let next_ip = p + 6;
-                    let tgt = next_ip + spec_sign_ext_i32(spec_read_u32_le(code, p + 2));
-                    if !st.cf {
-                        if 0 <= tgt && tgt < code.len() {
-                            X86State { rip: tgt as nat, ..st }
-                        } else {
-                            x86_fault(st)
-                        }
+                    if !st.flags_valid {
+                        x86_fault(st)
                     } else {
-                        X86State { rip: next_ip as nat, ..st }
+                        let next_ip = p + 6;
+                        let tgt = next_ip + spec_sign_ext_i32(spec_read_u32_le(code, p + 2));
+                        if !st.cf {
+                            if 0 <= tgt && tgt < code.len() {
+                                X86State { rip: tgt as nat, ..st }
+                            } else {
+                                x86_fault(st)
+                            }
+                        } else {
+                            X86State { rip: next_ip as nat, ..st }
+                        }
                     }
                 } else {
                     x86_fault(st)
@@ -1916,6 +1936,7 @@ pub open spec fn spec_step_x86(code: Seq<u8>, st: X86State) -> X86State {
                                 rip: (p + 7) as nat,
                                 rsp: st.rsp - imm,
                                 cf: spec_u64_mod(st.rsp) < spec_u64_mod(imm),
+                                flags_valid: false,
                                 ..st
                             }
                         } else {
@@ -1923,6 +1944,7 @@ pub open spec fn spec_step_x86(code: Seq<u8>, st: X86State) -> X86State {
                                 rip: (p + 7) as nat,
                                 rsp: st.rsp + imm,
                                 cf: spec_u64_mod(st.rsp) + spec_u64_mod(imm) >= 0x1_0000_0000_0000_0000int,
+                                flags_valid: false,
                                 ..st
                             }
                         }
@@ -1934,14 +1956,23 @@ pub open spec fn spec_step_x86(code: Seq<u8>, st: X86State) -> X86State {
                             rip: (p + 4) as nat,
                             r8: u64_add(st.r8, imm),
                             cf: spec_add_cf(st.r8, imm),
+                            flags_valid: false,
                             ..st
                         }
                     } else if b0 == 0x4Du8 && p + 3 <= code.len() && op == 0x01u8 && code[p + 2] == 0xC9u8 {
-                        X86State { rip: (p + 3) as nat, r9: u64_add(st.r9, st.r9), cf: spec_add_cf(st.r9, st.r9), ..st }
+                        X86State { rip: (p + 3) as nat, r9: u64_add(st.r9, st.r9), cf: spec_add_cf(st.r9, st.r9), flags_valid: false, ..st }
                     } else if b0 == 0x4Du8 && p + 3 <= code.len() && op == 0x31u8 && code[p + 2] == 0xC0u8 {
-                        X86State { rip: (p + 3) as nat, r8: u64_xor(st.r8, st.r8), cf: false, ..st }
+                        X86State { rip: (p + 3) as nat, r8: u64_xor(st.r8, st.r8), cf: false, flags_valid: false, ..st }
                     } else if b0 == 0x4Du8 && p + 3 <= code.len() && op == 0x39u8 && code[p + 2] == 0xC8u8 {
-                        X86State { rip: (p + 3) as nat, cf: st.r8 < st.r9, ..st }
+                        X86State {
+                            rip: (p + 3) as nat,
+                            cf: st.r8 < st.r9,
+                            zf: st.r8 == st.r9,
+                            sf: spec_sub_sf(st.r8, st.r9),
+                            of: spec_sub_of(st.r8, st.r9),
+                            flags_valid: true,
+                            ..st
+                        }
                     // --- Generalized PhysReg instructions ---
                     // 1. movabs r64, imm64 (10B)
                     } else if rex_r == 0u8 && rex_x == 0u8 && 0xB8u8 <= op && op <= 0xBFu8 && p + 10 <= code.len() {
@@ -2038,7 +2069,7 @@ pub open spec fn spec_step_x86(code: Seq<u8>, st: X86State) -> X86State {
                                     let cf = if op == 0x03u8 { spec_add_cf(lhs, rhs) }
                                         else if op == 0x2Bu8 { lhs < rhs }
                                         else { false };
-                                    write_phys_reg(X86State { rip: (p + 8) as nat, cf, ..st }, dst, res)
+                                    write_phys_reg(X86State { rip: (p + 8) as nat, cf, flags_valid: false, ..st }, dst, res)
                                 } else {
                                     x86_fault(st)
                                 }
@@ -2061,7 +2092,7 @@ pub open spec fn spec_step_x86(code: Seq<u8>, st: X86State) -> X86State {
                                     let lhs = read_phys_reg(st, dst);
                                     let rhs = st.scratch[slot];
                                     write_phys_reg(
-                                        X86State { rip: (p + 9) as nat, cf: spec_imul_cf(lhs, rhs), ..st },
+                                        X86State { rip: (p + 9) as nat, cf: spec_imul_cf(lhs, rhs), flags_valid: false, ..st },
                                         dst,
                                         u64_mul(lhs, rhs),
                                     )
@@ -2084,7 +2115,7 @@ pub open spec fn spec_step_x86(code: Seq<u8>, st: X86State) -> X86State {
                                 let lhs = read_phys_reg(st, dst);
                                 let rhs = read_phys_reg(st, src);
                                 write_phys_reg(
-                                    X86State { rip: (p + 4) as nat, cf: spec_imul_cf(lhs, rhs), ..st },
+                                    X86State { rip: (p + 4) as nat, cf: spec_imul_cf(lhs, rhs), flags_valid: false, ..st },
                                     dst,
                                     u64_mul(lhs, rhs),
                                 )
@@ -2114,7 +2145,7 @@ pub open spec fn spec_step_x86(code: Seq<u8>, st: X86State) -> X86State {
                                     let cf = if op == 0x01u8 { spec_add_cf(lhs, rhs) }
                                         else if op == 0x29u8 { lhs < rhs }
                                         else { false };
-                                    write_phys_reg(X86State { rip: (p + 3) as nat, cf, ..st }, dst, res)
+                                    write_phys_reg(X86State { rip: (p + 3) as nat, cf, flags_valid: false, ..st }, dst, res)
                                 }
                             }
                             _ => x86_fault(st),
@@ -2131,15 +2162,19 @@ pub open spec fn spec_step_x86(code: Seq<u8>, st: X86State) -> X86State {
                 {
                     match decode_phys_reg(b0 & 1u8, code[p + 3] & 7u8) {
                         Some(dst) => {
-                            let cond = if code[p + 2] == 0x94u8 {
-                                st.zf
-                            } else if code[p + 2] == 0x92u8 {
-                                st.cf
+                            if !st.flags_valid {
+                                x86_fault(st)
                             } else {
-                                st.sf != st.of
-                            };
-                            let nv = spec_write_low_byte(read_phys_reg(st, dst), cond);
-                            write_phys_reg(X86State { rip: (p + 4) as nat, ..st }, dst, nv)
+                                let cond = if code[p + 2] == 0x94u8 {
+                                    st.zf
+                                } else if code[p + 2] == 0x92u8 {
+                                    st.cf
+                                } else {
+                                    st.sf != st.of
+                                };
+                                let nv = spec_write_low_byte(read_phys_reg(st, dst), cond);
+                                write_phys_reg(X86State { rip: (p + 4) as nat, ..st }, dst, nv)
+                            }
                         }
                         None => x86_fault(st),
                     }
@@ -3361,6 +3396,7 @@ proof fn lemma_b2_reg_bits(r: PhysReg)
 proof fn lemma_decode_shift_reg(code: Seq<u8>, pos: int, op: ShiftOp, dst: PhysReg, imm: u8)
     requires
         code.len() <= validator::MAX_BLOCK_BYTES,
+        imm < 64u8,
         matches_at(code, pos, insn_shift_reg(op, dst, imm)),
     ensures
         validator::spec_decode_one_insn(code, pos) == Some((4int, false, false, None)),
@@ -3832,6 +3868,10 @@ proof fn lemma_decode_one_node_plan_chain(
 )
     requires
         code.len() <= validator::MAX_BLOCK_BYTES,
+        match node {
+            ExprNode::Shl(_, imm) | ExprNode::Shr(_, imm) | ExprNode::Sar(_, imm) => imm < 64u8,
+            _ => true,
+        },
         0 <= idx < MAX_NODES,
         matches_at(code, pos, spec_emit_node_plan(node, plan, idx)),
         pos + spec_emit_node_plan(node, plan, idx).len() < code.len(),
@@ -3908,6 +3948,7 @@ proof fn lemma_decode_shift_reg2_chain(
 )
     requires
         code.len() <= validator::MAX_BLOCK_BYTES,
+        imm < 64u8,
         matches_at(code, pos, insn_load_loc(d, a_loc) + insn_shift_reg(op, d, imm)),
         pos + (insn_load_loc(d, a_loc) + insn_shift_reg(op, d, imm)).len() < code.len(),
         max_rem >= 2,
@@ -3942,6 +3983,7 @@ proof fn lemma_decode_shift_spill_chain(
 )
     requires
         code.len() <= validator::MAX_BLOCK_BYTES,
+        imm < 64u8,
         matches_at(code, pos, insn_load_loc(PhysReg::R10, a_loc) + insn_shift_reg(op, PhysReg::R10, imm) + insn_store_spill(PhysReg::R10, ds as nat)),
         pos + (insn_load_loc(PhysReg::R10, a_loc) + insn_shift_reg(op, PhysReg::R10, imm) + insn_store_spill(PhysReg::R10, ds as nat)).len() < code.len(),
         max_rem >= 3,
@@ -3980,6 +4022,7 @@ proof fn lemma_decode_shift_node_plan_chain(
 )
     requires
         code.len() <= validator::MAX_BLOCK_BYTES,
+        imm < 64u8,
         matches_at(code, pos, spec_emit_shift_bytes(op, dst, a_loc, imm)),
         pos + spec_emit_shift_bytes(op, dst, a_loc, imm).len() < code.len(),
         max_rem >= spec_emit_shift_insns(dst, a_loc) as int,
@@ -4390,10 +4433,12 @@ proof fn lemma_decode_nodes_plan_suffix(
         let pos = spec_node_offset_plan(b.nodes_spec(), plan, k);
         let rem_insns = (spec_nodes_insns_plan(b.nodes_spec(), plan, n)
             - spec_nodes_insns_plan(b.nodes_spec(), plan, k)) as int;
+        assert(block_ir::node_wf_at(b.nodes_spec()[k], k, b.read_mask_spec()));
         lemma_decode_one_node_plan_chain(code, pos, b.nodes_spec()[k], plan, k, max_rem_end + rem_insns, target);
     }
 }
 
+#[verifier::rlimit(30)]
 proof fn lemma_admit_walk_prologue_plan(
     code: Seq<u8>,
     has_frame: bool,
@@ -4729,7 +4774,7 @@ proof fn lemma_step_sub_rsp_256(code: Seq<u8>, st: X86State)
         !st.halted && !st.faulted,
         matches_at(code, st.rip as int, insn_sub_rsp_256()),
     ensures
-        spec_step_x86(code, st) == (X86State { rip: st.rip + 7, rsp: st.rsp - 256, cf: spec_u64_mod(st.rsp) < 256int, ..st }),
+        spec_step_x86(code, st) == (X86State { rip: st.rip + 7, rsp: st.rsp - 256, cf: spec_u64_mod(st.rsp) < 256int, flags_valid: false, ..st }),
 {
     reveal(spec_step_x86);
     let p = st.rip as int;
@@ -4745,7 +4790,7 @@ proof fn lemma_step_add_rsp_256(code: Seq<u8>, st: X86State)
         !st.halted && !st.faulted,
         matches_at(code, st.rip as int, insn_add_rsp_256()),
     ensures
-        spec_step_x86(code, st) == (X86State { rip: st.rip + 7, rsp: st.rsp + 256, cf: spec_u64_mod(st.rsp) + 256int >= 0x1_0000_0000_0000_0000int, ..st }),
+        spec_step_x86(code, st) == (X86State { rip: st.rip + 7, rsp: st.rsp + 256, cf: spec_u64_mod(st.rsp) + 256int >= 0x1_0000_0000_0000_0000int, flags_valid: false, ..st }),
 {
     reveal(spec_step_x86);
     let p = st.rip as int;
@@ -4774,7 +4819,7 @@ proof fn lemma_step_add_r9_r9(code: Seq<u8>, st: X86State)
         !st.halted && !st.faulted,
         matches_at(code, st.rip as int, insn_add_r9_r9()),
     ensures
-        spec_step_x86(code, st) == (X86State { rip: st.rip + 3, r9: u64_add(st.r9, st.r9), cf: spec_add_cf(st.r9, st.r9), ..st }),
+        spec_step_x86(code, st) == (X86State { rip: st.rip + 3, r9: u64_add(st.r9, st.r9), cf: spec_add_cf(st.r9, st.r9), flags_valid: false, ..st }),
 {
     reveal(spec_step_x86);
     let p = st.rip as int;
@@ -4787,7 +4832,7 @@ proof fn lemma_step_xor_r8_r8(code: Seq<u8>, st: X86State)
         !st.halted && !st.faulted,
         matches_at(code, st.rip as int, insn_xor_r8_r8()),
     ensures
-        spec_step_x86(code, st) == (X86State { rip: st.rip + 3, r8: 0u64, cf: false, ..st }),
+        spec_step_x86(code, st) == (X86State { rip: st.rip + 3, r8: 0u64, cf: false, flags_valid: false, ..st }),
 {
     reveal(spec_step_x86);
     let p = st.rip as int;
@@ -4802,7 +4847,15 @@ proof fn lemma_step_cmp_r8_r9(code: Seq<u8>, st: X86State)
         !st.halted && !st.faulted,
         matches_at(code, st.rip as int, insn_cmp_r8_r9()),
     ensures
-        spec_step_x86(code, st) == (X86State { rip: st.rip + 3, cf: st.r8 < st.r9, ..st }),
+        spec_step_x86(code, st) == (X86State {
+            rip: st.rip + 3,
+            cf: st.r8 < st.r9,
+            zf: st.r8 == st.r9,
+            sf: spec_sub_sf(st.r8, st.r9),
+            of: spec_sub_of(st.r8, st.r9),
+            flags_valid: true,
+            ..st
+        }),
 {
     reveal(spec_step_x86);
     let p = st.rip as int;
@@ -4813,6 +4866,7 @@ proof fn lemma_step_cmp_r8_r9(code: Seq<u8>, st: X86State)
 proof fn lemma_step_jae_not_taken(code: Seq<u8>, st: X86State, rel: u32)
     requires
         !st.halted && !st.faulted,
+        st.flags_valid,
         st.cf,
         matches_at(code, st.rip as int, insn_jae_rel32(rel)),
     ensures
@@ -4827,6 +4881,7 @@ proof fn lemma_step_jae_not_taken(code: Seq<u8>, st: X86State, rel: u32)
 proof fn lemma_step_jae_taken(code: Seq<u8>, st: X86State, tgt: int)
     requires
         !st.halted && !st.faulted,
+        st.flags_valid,
         !st.cf,
         st.rip + 6 < tgt < code.len(),
         tgt - (st.rip as int + 6) < 0x8000_0000int,
@@ -4849,7 +4904,7 @@ proof fn lemma_step_add_r8_8(code: Seq<u8>, st: X86State)
         !st.halted && !st.faulted,
         matches_at(code, st.rip as int, insn_add_r8_8()),
     ensures
-        spec_step_x86(code, st) == (X86State { rip: st.rip + 4, r8: u64_add(st.r8, 8u64), cf: spec_add_cf(st.r8, 8u64), ..st }),
+        spec_step_x86(code, st) == (X86State { rip: st.rip + 4, r8: u64_add(st.r8, 8u64), cf: spec_add_cf(st.r8, 8u64), flags_valid: false, ..st }),
 {
     reveal(spec_step_x86);
     let p = st.rip as int;
@@ -5019,7 +5074,7 @@ proof fn lemma_step_alu_reg(code: Seq<u8>, st: X86State, op: BinAluOp, dst: Phys
         let lhs = read_phys_reg(st, dst);
         let rhs = read_phys_reg(st, src);
         spec_step_x86(code, st) == write_phys_reg(
-            X86State { rip: (st.rip + insn_alu_reg(op, dst, src).len()) as nat, cf: eval_bin_op_cf(op, lhs, rhs), ..st },
+            X86State { rip: (st.rip + insn_alu_reg(op, dst, src).len()) as nat, cf: eval_bin_op_cf(op, lhs, rhs), flags_valid: false, ..st },
             dst,
             eval_bin_op(op, lhs, rhs),
         )
@@ -5054,7 +5109,7 @@ proof fn lemma_step_alu_spill(code: Seq<u8>, st: X86State, op: BinAluOp, dst: Ph
         let lhs = read_phys_reg(st, dst);
         let rhs = st.scratch[slot as int];
         spec_step_x86(code, st) == write_phys_reg(
-            X86State { rip: (st.rip + insn_alu_spill(op, dst, slot).len()) as nat, cf: eval_bin_op_cf(op, lhs, rhs), ..st },
+            X86State { rip: (st.rip + insn_alu_spill(op, dst, slot).len()) as nat, cf: eval_bin_op_cf(op, lhs, rhs), flags_valid: false, ..st },
             dst,
             eval_bin_op(op, lhs, rhs),
         )
@@ -5113,7 +5168,7 @@ proof fn lemma_step_alu_loc(code: Seq<u8>, st: X86State, op: BinAluOp, dst: Phys
         let lhs = read_phys_reg(st, dst);
         let rhs = read_alloc_loc(st, src);
         spec_step_x86(code, st) == write_phys_reg(
-            X86State { rip: (st.rip + insn_alu_loc(op, dst, src).len()) as nat, cf: eval_bin_op_cf(op, lhs, rhs), ..st },
+            X86State { rip: (st.rip + insn_alu_loc(op, dst, src).len()) as nat, cf: eval_bin_op_cf(op, lhs, rhs), flags_valid: false, ..st },
             dst,
             eval_bin_op(op, lhs, rhs),
         )
@@ -5132,7 +5187,7 @@ proof fn lemma_step_shift_reg(code: Seq<u8>, st: X86State, op: ShiftOp, dst: Phy
         matches_at(code, st.rip as int, insn_shift_reg(op, dst, imm)),
     ensures
         spec_step_x86(code, st) == write_phys_reg(
-            X86State { rip: (st.rip + 4) as nat, ..st },
+            X86State { rip: (st.rip + 4) as nat, flags_valid: false, ..st },
             dst,
             eval_shift_op(op, read_phys_reg(st, dst), imm),
         ),
@@ -5157,6 +5212,7 @@ proof fn lemma_step_cmp_reg(code: Seq<u8>, st: X86State, lhs: PhysReg, rhs: Phys
             zf: a == b,
             sf: spec_sub_sf(a, b),
             of: spec_sub_of(a, b),
+            flags_valid: true,
             ..st
         }
     }),
@@ -5186,6 +5242,7 @@ proof fn lemma_step_cmp_spill(code: Seq<u8>, st: X86State, lhs: PhysReg, slot: n
             zf: a == b,
             sf: spec_sub_sf(a, b),
             of: spec_sub_of(a, b),
+            flags_valid: true,
             ..st
         }
     }),
@@ -5217,6 +5274,7 @@ proof fn lemma_step_cmp_loc(code: Seq<u8>, st: X86State, lhs: PhysReg, rhs: Allo
             zf: a == b,
             sf: spec_sub_sf(a, b),
             of: spec_sub_of(a, b),
+            flags_valid: true,
             ..st
         }
     }),
@@ -5239,6 +5297,7 @@ proof fn lemma_step_cmp_zero_reg(code: Seq<u8>, st: X86State, reg: PhysReg)
             zf: a == 0u64,
             sf: spec_sign_bit(a),
             of: false,
+            flags_valid: true,
             ..st
         }
     }),
@@ -5254,6 +5313,7 @@ proof fn lemma_step_cmp_zero_reg(code: Seq<u8>, st: X86State, reg: PhysReg)
 proof fn lemma_step_setcc_reg(code: Seq<u8>, st: X86State, op: CmpOp, dst: PhysReg)
     requires
         !st.halted && !st.faulted,
+        st.flags_valid,
         matches_at(code, st.rip as int, insn_setcc_reg(op, dst)),
     ensures
         spec_step_x86(code, st) == write_phys_reg(
@@ -5272,6 +5332,7 @@ proof fn lemma_step_setcc_reg(code: Seq<u8>, st: X86State, op: CmpOp, dst: PhysR
 proof fn lemma_step_cmov_reg(code: Seq<u8>, st: X86State, cc: CmovCc, dst: PhysReg, src: PhysReg)
     requires
         !st.halted && !st.faulted,
+        st.flags_valid,
         matches_at(code, st.rip as int, insn_cmov_reg(cc, dst, src)),
     ensures
         spec_step_x86(code, st) == (if spec_cmov_cond(cc, st) {
@@ -5290,6 +5351,7 @@ proof fn lemma_step_cmov_reg(code: Seq<u8>, st: X86State, cc: CmovCc, dst: PhysR
 proof fn lemma_step_cmov_spill(code: Seq<u8>, st: X86State, cc: CmovCc, dst: PhysReg, slot: nat)
     requires
         !st.halted && !st.faulted,
+        st.flags_valid,
         (slot as int) < MAX_NODES,
         st.rsp == -FRAME_BYTES,
         st.scratch.len() == MAX_NODES,
@@ -5314,6 +5376,7 @@ proof fn lemma_step_cmov_spill(code: Seq<u8>, st: X86State, cc: CmovCc, dst: Phy
 proof fn lemma_step_cmov_loc(code: Seq<u8>, st: X86State, cc: CmovCc, dst: PhysReg, src: AllocLoc)
     requires
         !st.halted && !st.faulted,
+        st.flags_valid,
         matches_at(code, st.rip as int, insn_cmov_loc(cc, dst, src)),
         match src {
             AllocLoc::Reg(_) => true,
@@ -5769,6 +5832,7 @@ proof fn lemma_step_select_prefix(
         &&& st_mid.r9 == st.r9
         &&& st_mid.table == st.table
         &&& st_mid.scratch.len() == MAX_NODES
+        &&& st_mid.flags_valid
         &&& st_mid.zf == (vc == 0u64)
         &&& forall|loc: AllocLoc| match loc {
                 AllocLoc::Reg(_) => true,
@@ -5816,6 +5880,7 @@ proof fn lemma_step_select_suffix(
         match dst { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < (num_spills as int) },
         match t_loc { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < (num_spills as int) },
         match f_loc { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < (num_spills as int) },
+        st_mid.flags_valid,
         st_mid.zf == (vc == 0u64),
         read_alloc_loc(st_mid, t_loc) == vt,
         read_alloc_loc(st_mid, f_loc) == vf,
@@ -6583,6 +6648,7 @@ pub proof fn lemma_spec_emit_plan_exec_refines_ir_arb(
     zf0: bool,
     sf0: bool,
     of0: bool,
+    flags_valid0: bool,
     scratch0: Seq<u64>,
 )
     requires
@@ -6592,7 +6658,7 @@ pub proof fn lemma_spec_emit_plan_exec_refines_ir_arb(
         scratch0.len() == MAX_NODES,
     ensures ({
         let code = spec_emit_block_with_plan(b, plan);
-        let st0 = init_x86_state_arb(s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, scratch0);
+        let st0 = init_x86_state_arb(s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, flags_valid0, scratch0);
         let fin = spec_exec_x86(code, st0, spec_block_steps_plan(b, plan, nrows));
         &&& fin.halted
         &&& !fin.faulted
@@ -6603,7 +6669,7 @@ pub proof fn lemma_spec_emit_plan_exec_refines_ir_arb(
 {
     let hf = spec_has_frame(plan);
     let code = spec_emit_block_with_plan(b, plan);
-    let st0 = init_x86_state_arb(s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, scratch0);
+    let st0 = init_x86_state_arb(s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, flags_valid0, scratch0);
     let pro_steps = spec_prologue_insns(hf);
     let row_steps = 4nat
         + spec_nodes_insns_plan(b.nodes_spec(), plan, b.node_count_spec())
@@ -6638,6 +6704,7 @@ pub proof fn lemma_spec_emit_exec_refines_ir_arb(
     zf0: bool,
     sf0: bool,
     of0: bool,
+    flags_valid0: bool,
     scratch0: Seq<u64>,
 )
     requires
@@ -6646,7 +6713,7 @@ pub proof fn lemma_spec_emit_exec_refines_ir_arb(
         scratch0.len() == MAX_NODES,
     ensures ({
         let code = spec_emit_block(b);
-        let st0 = init_x86_state_arb(s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, scratch0);
+        let st0 = init_x86_state_arb(s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, flags_valid0, scratch0);
         let fin = spec_exec_x86(code, st0, spec_block_steps(b, nrows));
         &&& fin.halted
         &&& !fin.faulted
@@ -6670,6 +6737,7 @@ pub proof fn lemma_spec_emit_exec_refines_ir_arb(
         zf0,
         sf0,
         of0,
+        flags_valid0,
         scratch0,
     );
 }
@@ -6697,6 +6765,7 @@ pub proof fn lemma_spec_emit_exec_refines_ir(b: BlockIr, s: Seq<Seq<u64>>, nrows
         0u64,
         0u64,
         0u64,
+        false,
         false,
         false,
         false,
@@ -7498,6 +7567,7 @@ fn emit_shift_node_plan(
     }
 }
 
+#[verifier::rlimit(25)]
 fn emit_cmp_node_plan(
     buf: &mut [u8; MAX_EMITTED_BYTES],
     pos: &mut usize,
@@ -8158,11 +8228,11 @@ pub fn emit_block_x86_with_plan(b: &BlockIr, plan: &RegPlan) -> (res: Option<Emi
                 &&& validator::spec_stream_branches_aligned(eb.bytes_spec(), 0)
                 &&& !validator::spec_stream_uses_avx2(eb.bytes_spec(), 0)
                 &&& eb.digest_spec() == validator::spec_block_digest(eb.bytes_spec())
-                &&& forall|s: Seq<Seq<u64>>, nrows: nat, rax0: u64, r8_0: u64, r9_0: u64, r10_0: u64, r11_0: u64, cf0: bool, zf0: bool, sf0: bool, of0: bool, scratch0: Seq<u64>|
+                &&& forall|s: Seq<Seq<u64>>, nrows: nat, rax0: u64, r8_0: u64, r9_0: u64, r10_0: u64, r11_0: u64, cf0: bool, zf0: bool, sf0: bool, of0: bool, flags_valid0: bool, scratch0: Seq<u64>|
                     table_wf(s, nrows as int) && scratch0.len() == MAX_NODES ==> ({
                         let fin = spec_exec_x86(
                             eb.bytes_spec(),
-                            #[trigger] init_x86_state_arb(s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, scratch0),
+                            #[trigger] init_x86_state_arb(s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, flags_valid0, scratch0),
                             spec_block_steps_plan(*b, *plan, nrows),
                         );
                         &&& fin.halted
@@ -8251,11 +8321,11 @@ pub fn emit_block_x86_with_plan(b: &BlockIr, plan: &RegPlan) -> (res: Option<Emi
         lemma_buf_matches_spec_emit_block_plan(buf@, *b, *plan);
         assert(pos as int == spec_emit_block_with_plan(*b, *plan).len());
         assert(buf@.subrange(0, pos as int) =~= spec_emit_block_with_plan(*b, *plan));
-        assert forall|s: Seq<Seq<u64>>, nrows: nat, rax0: u64, r8_0: u64, r9_0: u64, r10_0: u64, r11_0: u64, cf0: bool, zf0: bool, sf0: bool, of0: bool, scratch0: Seq<u64>|
+        assert forall|s: Seq<Seq<u64>>, nrows: nat, rax0: u64, r8_0: u64, r9_0: u64, r10_0: u64, r11_0: u64, cf0: bool, zf0: bool, sf0: bool, of0: bool, flags_valid0: bool, scratch0: Seq<u64>|
             table_wf(s, nrows as int) && scratch0.len() == MAX_NODES implies ({
                 let fin = spec_exec_x86(
                     buf@.subrange(0, pos as int),
-                    #[trigger] init_x86_state_arb(s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, scratch0),
+                    #[trigger] init_x86_state_arb(s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, flags_valid0, scratch0),
                     spec_block_steps_plan(*b, *plan, nrows),
                 );
                 &&& fin.halted
@@ -8264,7 +8334,7 @@ pub fn emit_block_x86_with_plan(b: &BlockIr, plan: &RegPlan) -> (res: Option<Emi
                 &&& fin.rsp == 0
                 &&& fin.table =~= eval_block(*b, s, nrows as int)
             }) by {
-            lemma_spec_emit_plan_exec_refines_ir_arb(*b, *plan, s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, scratch0);
+            lemma_spec_emit_plan_exec_refines_ir_arb(*b, *plan, s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, flags_valid0, scratch0);
         };
     }
 
@@ -8294,11 +8364,11 @@ pub fn emit_block_x86(b: &BlockIr) -> (eb: EmittedBlock)
         validator::spec_stream_branches_aligned(eb.bytes_spec(), 0),
         !validator::spec_stream_uses_avx2(eb.bytes_spec(), 0),
         eb.digest_spec() == validator::spec_block_digest(eb.bytes_spec()),
-        forall|s: Seq<Seq<u64>>, nrows: nat, rax0: u64, r8_0: u64, r9_0: u64, r10_0: u64, r11_0: u64, cf0: bool, zf0: bool, sf0: bool, of0: bool, scratch0: Seq<u64>|
+        forall|s: Seq<Seq<u64>>, nrows: nat, rax0: u64, r8_0: u64, r9_0: u64, r10_0: u64, r11_0: u64, cf0: bool, zf0: bool, sf0: bool, of0: bool, flags_valid0: bool, scratch0: Seq<u64>|
             table_wf(s, nrows as int) && scratch0.len() == MAX_NODES ==> ({
                 let fin = spec_exec_x86(
                     eb.bytes_spec(),
-                    #[trigger] init_x86_state_arb(s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, scratch0),
+                    #[trigger] init_x86_state_arb(s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, flags_valid0, scratch0),
                     spec_block_steps(*b, nrows),
                 );
                 &&& fin.halted

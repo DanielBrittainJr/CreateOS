@@ -362,7 +362,11 @@ pub open spec fn spec_decode_scalar_alu(
         if op_pos + 2 < bytes.len() {
             let modrm = bytes[op_pos + 1];
             let ext = (modrm >> 3u8) & 7u8;
-            if (modrm & 0xC0u8) == 0xC0u8 && (ext == 4u8 || ext == 5u8 || ext == 7u8) {
+            let imm = bytes[op_pos + 2];
+            if (modrm & 0xC0u8) == 0xC0u8
+                && (ext == 4u8 || ext == 5u8 || ext == 7u8)
+                && imm < 64u8
+            {
                 Some((prefix_len + 3, false, false, None))
             } else {
                 None
@@ -1232,7 +1236,8 @@ fn decode_scalar_alu_insn(
         }
         let modrm = byte_at(code, mp)?;
         let ext = (modrm >> 3) & 7;
-        if (modrm & 0xC0) != 0xC0 || (ext != 4 && ext != 5 && ext != 7) {
+        let imm = byte_at(code, op_pos.wrapping_add(2))?;
+        if (modrm & 0xC0) != 0xC0 || (ext != 4 && ext != 5 && ext != 7) || imm >= 64 {
             return None;
         }
         return Some((prefix_len.wrapping_add(3), false, false, None));

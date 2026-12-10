@@ -1496,6 +1496,7 @@ pub struct X86Noise {
     pub zf0: bool,
     pub sf0: bool,
     pub of0: bool,
+    pub flags_valid0: bool,
     pub scratch0: Seq<u64>,
 }
 
@@ -1614,6 +1615,7 @@ pub open spec fn spec_step_concrete_x86(
                     noise.zf0,
                     noise.sf0,
                     noise.of0,
+                    noise.flags_valid0,
                     noise.scratch0,
                 ),
                 spec_block_steps(b, st.nrows as nat),
@@ -2020,6 +2022,7 @@ pub proof fn theorem_concrete_x86_refines_abstract_step(
                 noise.zf0,
                 noise.sf0,
                 noise.of0,
+                noise.flags_valid0,
                 noise.scratch0,
             );
             lemma_sys_block_confinement(b, st.table, st.nrows);
@@ -2965,10 +2968,10 @@ pub fn prove_three_domain_witness_non_vacuous() -> (ok: bool)
         let outcomes1 = |_b: nat, _d: int| -> StepOutcome { clean_out };
         let outcomes2 = |_b: nat, d: int| -> StepOutcome { if d == 2 { fault_out } else { clean_out } };
         let noises1 = |_b: nat, _d: int| -> X86Noise {
-            X86Noise { rax0: 1u64, r8_0: 2u64, r9_0: 3u64, r10_0: 4u64, r11_0: 5u64, cf0: false, zf0: false, sf0: false, of0: false, scratch0: Seq::new(MAX_NODES as nat, |_| 0u64) }
+            X86Noise { rax0: 1u64, r8_0: 2u64, r9_0: 3u64, r10_0: 4u64, r11_0: 5u64, cf0: false, zf0: false, sf0: false, of0: false, flags_valid0: false, scratch0: Seq::new(MAX_NODES as nat, |_| 0u64) }
         };
         let noises2 = |_b: nat, _d: int| -> X86Noise {
-            X86Noise { rax0: 0xAAu64, r8_0: 0xBBu64, r9_0: 0xCCu64, r10_0: 0xDDu64, r11_0: 0xEEu64, cf0: true, zf0: true, sf0: true, of0: true, scratch0: Seq::new(MAX_NODES as nat, |_| 0xFFu64) }
+            X86Noise { rax0: 0xAAu64, r8_0: 0xBBu64, r9_0: 0xCCu64, r10_0: 0xDDu64, r11_0: 0xEEu64, cf0: true, zf0: true, sf0: true, of0: true, flags_valid0: true, scratch0: Seq::new(MAX_NODES as nat, |_| 0xFFu64) }
         };
         theorem_multi_beat_noninterference_x86(s1, s2, 2nat, 1, outcomes1, outcomes2, noises1, noises2);
     }

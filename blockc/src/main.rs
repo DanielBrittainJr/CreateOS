@@ -944,10 +944,12 @@ fn cmd_verify() -> Result<(), String> {
     println!("[7/7] Verifying Stage B2 Deterministic Fixed-Point Core (Validator + Edge-Case Silicon + Black Hole Orbit)...");
 
     // (A) Adversarial validator rejection cases for new B2 instruction encodings
-    let hostile_b2: [(&str, &[u8]); 6] = [
+    let hostile_b2: [(&str, &[u8]); 8] = [
         ("rol_rax_1 (C1 /0 rotate forbidden)", &[0x48, 0xC1, 0xC0, 0x01, 0x0F, 0x0B]),
         ("shl32_eax_1 (non-REX.W C1)", &[0xC1, 0xE0, 0x01, 0x0F, 0x0B]),
         ("shl_mem (C1 mod!=11 memory operand)", &[0x48, 0xC1, 0x20, 0x01, 0x0F, 0x0B]),
+        ("shl_rax_64 (C1 /4 imm8==64 noncanonical)", &[0x48, 0xC1, 0xE0, 0x40, 0x0F, 0x0B]),
+        ("sar_rax_255 (C1 /7 imm8==255 noncanonical)", &[0x48, 0xC1, 0xF8, 0xFF, 0x0F, 0x0B]),
         ("sete_mem (0F 94 mod!=11 memory operand)", &[0x40, 0x0F, 0x94, 0x00, 0x0F, 0x0B]),
         ("sete_bad_reg (0F 94 reg!=0)", &[0x40, 0x0F, 0x94, 0xC8, 0x0F, 0x0B]),
         ("cmov32_eax_edx (non-REX.W cmov)", &[0x0F, 0x44, 0xC2, 0x0F, 0x0B]),
@@ -1093,7 +1095,7 @@ fn cmd_verify() -> Result<(), String> {
     }
 
     println!(
-        "  [PASS] Stage B2 Deterministic Fixed-Point Core verified: 6/6 hostile B2 encodings rejected, 3/3 shift>=64 Gate 8 rejects, all 7 ops (regalloc {}B / opt {}B / spill {}B) + 3 Select-alias plans bit-exact across 64 signed/unsigned edge rows on silicon.",
+        "  [PASS] Stage B2 Deterministic Fixed-Point Core verified: 8/8 hostile B2 encodings rejected, 3/3 shift>=64 Gate 8 rejects, all 7 ops (regalloc {}B / opt {}B / spill {}B) + 3 Select-alias plans bit-exact across 64 signed/unsigned edge rows on silicon.",
         eb_b2_reg.as_bytes().len(),
         eb_b2_opt.as_bytes().len(),
         eb_b2_fb.as_bytes().len(),

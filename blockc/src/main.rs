@@ -21,7 +21,10 @@ mod parser;
 mod resolve;
 mod span;
 
-use block_emit::{compile_fused_adjacent_x86, emit_block_x86, EmittedBlock};
+use block_emit::{
+    compile_fused_adjacent_x86, emit_block_x86, emit_block_x86_with_plan, fallback_plan,
+    plan_registers, validate_reg_plan, AllocLoc, EmittedBlock, RegId, RegPlan,
+};
 use block_ir::{
     blocks_equiv_after_opt, check_edit_needs_reverify, fuse_adjacent_in_beat, interp_block,
     optimize_block, BlockIr, ExprNode, FusionReject, IrReject, TableState, MAX_COLS, MAX_NODES,
@@ -356,7 +359,17 @@ impl GuardedTable {
 
 fn diff_check_single(name: &str, b: &BlockIr, nrows: usize, seed: u64) -> Result<ExecBlock, String> {
     let eb = emit_block_x86(b);
-    let exec = ExecBlock::from_emitted(&eb)?;
+    diff_check_emitted(name, b, &eb, nrows, seed)
+}
+
+fn diff_check_emitted(
+    name: &str,
+    b: &BlockIr,
+    eb: &EmittedBlock,
+    nrows: usize,
+    seed: u64,
+) -> Result<ExecBlock, String> {
+    let exec = ExecBlock::from_emitted(eb)?;
 
     let mut hw = GuardedTable::new_seeded(seed);
     let orig = hw.cols;
@@ -734,6 +747,187 @@ fn cmd_verify() -> Result<(), String> {
 
     println!(
         "  [PASS] All adversarial negative checks passed (IR overlap/cap, fusion observer/3rd-block/domain, validator syscall/cli/missing-ud2 + 6 new-opcode checks)."
+    );
+
+    // ========================================================================
+    // Stage B1 CompCert-style Register Allocation: Hostile, Spill, Anti-Dep Sub
+    // ========================================================================
+    let pair_sub = make_block(
+        &[
+            ExprNode::ReadCol(0), // %0
+            ExprNode::ReadCol(1), // %1
+            ExprNode::Sub(0, 1),  // %2 = col0 - col1
+        ],
+        0b0011,
+        2,
+        1,
+        0b0111,
+    )
+    .map_err(|e| format!("pair_sub failed: {}", fmt_ir_reject(e)))?;
+
+    // (H1) Hostile: live-value register collision (%0 and %1 both in Rax while both live for %2)
+    let mut hostile_reg_coll = RegPlan {
+        loc: [AllocLoc::Reg(RegId::Rax); MAX_NODES],
+        num_spills: 0,
+    };
+    hostile_reg_coll.loc[0] = AllocLoc::Reg(RegId::Rax);
+    hostile_reg_coll.loc[1] = AllocLoc::Reg(RegId::Rax);
+    hostile_reg_coll.loc[2] = AllocLoc::Reg(RegId::Rax);
+    assert!(!validate_reg_plan(&pair_sub, &hostile_reg_coll));
+    assert!(emit_block_x86_with_plan(&pair_sub, &hostile_reg_coll).is_none());
+
+    // (H2) Hostile: live-value spill collision (%0 and %1 both in Spill(0))
+    let mut hostile_spill_coll = RegPlan {
+        loc: [AllocLoc::Reg(RegId::Rax); MAX_NODES],
+        num_spills: 1,
+    };
+    hostile_spill_coll.loc[0] = AllocLoc::Spill(0);
+    hostile_spill_coll.loc[1] = AllocLoc::Spill(0);
+    hostile_spill_coll.loc[2] = AllocLoc::Reg(RegId::Rax);
+    assert!(!validate_reg_plan(&pair_sub, &hostile_spill_coll));
+    assert!(emit_block_x86_with_plan(&pair_sub, &hostile_spill_coll).is_none());
+
+    // (H3) Hostile: OOB spill slot (Spill(0) when num_spills == 0)
+    let mut hostile_oob_zero = RegPlan {
+        loc: [AllocLoc::Reg(RegId::Rax); MAX_NODES],
+        num_spills: 0,
+    };
+    hostile_oob_zero.loc[0] = AllocLoc::Spill(0);
+    hostile_oob_zero.loc[1] = AllocLoc::Reg(RegId::Rdx);
+    hostile_oob_zero.loc[2] = AllocLoc::Reg(RegId::Rax);
+    assert!(!validate_reg_plan(&pair_sub, &hostile_oob_zero));
+    assert!(emit_block_x86_with_plan(&pair_sub, &hostile_oob_zero).is_none());
+
+    // (H4) Hostile: OOB spill slot (Spill(32) >= MAX_NODES)
+    let mut hostile_oob_32 = RegPlan {
+        loc: [AllocLoc::Reg(RegId::Rax); MAX_NODES],
+        num_spills: 32,
+    };
+    hostile_oob_32.loc[0] = AllocLoc::Spill(32);
+    hostile_oob_32.loc[1] = AllocLoc::Reg(RegId::Rdx);
+    hostile_oob_32.loc[2] = AllocLoc::Reg(RegId::Rax);
+    assert!(!validate_reg_plan(&pair_sub, &hostile_oob_32));
+    assert!(emit_block_x86_with_plan(&pair_sub, &hostile_oob_32).is_none());
+
+    // (H5) Hostile: num_spills > MAX_NODES
+    let hostile_too_many = RegPlan {
+        loc: [AllocLoc::Reg(RegId::Rax); MAX_NODES],
+        num_spills: (MAX_NODES as u8) + 1,
+    };
+    assert!(!validate_reg_plan(&pair_sub, &hostile_too_many));
+    assert!(emit_block_x86_with_plan(&pair_sub, &hostile_too_many).is_none());
+
+    // (S1) Anti-dependent Sub(a, b) with custom valid RegPlans on live x86-64 silicon:
+    // Case A: dst == b_loc (Reg(Rax)), a_loc == Reg(Rdx)
+    let mut anti_sub_reg = RegPlan {
+        loc: [AllocLoc::Reg(RegId::Rax); MAX_NODES],
+        num_spills: 0,
+    };
+    anti_sub_reg.loc[0] = AllocLoc::Reg(RegId::Rdx);
+    anti_sub_reg.loc[1] = AllocLoc::Reg(RegId::Rax);
+    anti_sub_reg.loc[2] = AllocLoc::Reg(RegId::Rax);
+    assert!(validate_reg_plan(&pair_sub, &anti_sub_reg));
+    let eb_anti_reg = emit_block_x86_with_plan(&pair_sub, &anti_sub_reg)
+        .ok_or_else(|| "anti_sub_reg unexpectedly None".to_string())?;
+    // Case B: dst == b_loc (Reg(R11)), a_loc == Spill(0)
+    let mut anti_sub_spill_a = RegPlan {
+        loc: [AllocLoc::Reg(RegId::Rax); MAX_NODES],
+        num_spills: 1,
+    };
+    anti_sub_spill_a.loc[0] = AllocLoc::Spill(0);
+    anti_sub_spill_a.loc[1] = AllocLoc::Reg(RegId::R11);
+    anti_sub_spill_a.loc[2] = AllocLoc::Reg(RegId::R11);
+    assert!(validate_reg_plan(&pair_sub, &anti_sub_spill_a));
+    let eb_anti_spill_a = emit_block_x86_with_plan(&pair_sub, &anti_sub_spill_a)
+        .ok_or_else(|| "anti_sub_spill_a unexpectedly None".to_string())?;
+    // Case C: dst == Spill(0), a_loc == Spill(0), b_loc == Spill(1)
+    let mut anti_sub_all_spill = RegPlan {
+        loc: [AllocLoc::Reg(RegId::Rax); MAX_NODES],
+        num_spills: 2,
+    };
+    anti_sub_all_spill.loc[0] = AllocLoc::Spill(0);
+    anti_sub_all_spill.loc[1] = AllocLoc::Spill(1);
+    anti_sub_all_spill.loc[2] = AllocLoc::Spill(0);
+    assert!(validate_reg_plan(&pair_sub, &anti_sub_all_spill));
+    let eb_anti_all_spill = emit_block_x86_with_plan(&pair_sub, &anti_sub_all_spill)
+        .ok_or_else(|| "anti_sub_all_spill unexpectedly None".to_string())?;
+
+    for &nrows in &[0usize, 1, 7, 63, 64] {
+        let seed = 0xB100_0000u64 ^ (nrows as u64);
+        let _ = diff_check_emitted("anti_sub_reg", &pair_sub, &eb_anti_reg, nrows, seed)?;
+        let _ = diff_check_emitted("anti_sub_spill_a", &pair_sub, &eb_anti_spill_a, nrows, seed + 1)?;
+        let _ = diff_check_emitted("anti_sub_all_spill", &pair_sub, &eb_anti_all_spill, nrows, seed + 2)?;
+    }
+
+    // (S2) Spill-pressure DAG: 6 simultaneously live values (> 3 allocatable GPRs)
+    // Exercises real stack frame (sub rsp, 256 / add rsp, 256), spill stores, memory-operand ALU,
+    // and spill-slot reuse, verified bit-exact on live x86-64 silicon!
+    let spill_dag = make_block(
+        &[
+            ExprNode::ReadCol(0), // %0 live until %11
+            ExprNode::ReadCol(1), // %1 live until %10
+            ExprNode::ReadCol(2), // %2 live until %9
+            ExprNode::ReadCol(3), // %3 live until %12
+            ExprNode::ReadCol(4), // %4 live until %7
+            ExprNode::ReadCol(5), // %5 live until %6
+            ExprNode::Sub(5, 4),  // %6 = c5 - c4
+            ExprNode::Mul(6, 4),  // %7 = (c5 - c4) * c4
+            ExprNode::Xor(7, 3),  // %8
+            ExprNode::Add(8, 2),  // %9
+            ExprNode::Or(9, 1),   // %10
+            ExprNode::Sub(0, 10), // %11 = c0 - %10
+            ExprNode::And(11, 3), // %12 (re-reads %3 -> extends %3 liveness across whole DAG!)
+        ],
+        0b0011_1111,
+        6,
+        1,
+        0b0111_1111,
+    )
+    .map_err(|e| format!("spill_dag failed: {}", fmt_ir_reject(e)))?;
+    let spill_plan = plan_registers(&spill_dag);
+    assert!(
+        validate_reg_plan(&spill_dag, &spill_plan),
+        "plan_registers produced invalid plan for spill_dag"
+    );
+    assert!(
+        spill_plan.num_spills >= 3,
+        "expected >= 3 spills for 6-live DAG, got {}",
+        spill_plan.num_spills
+    );
+    for &nrows in &[0usize, 1, 7, 63, 64] {
+        let _ = diff_check_single("spill_dag_6live", &spill_dag, nrows, 0x5B11_0000 ^ (nrows as u64))?;
+    }
+
+    // (S3) Apples-to-apples fallback_plan (stack-slot) vs emit_block_x86 (Stage B1 regalloc)
+    let mut regalloc_summary = Vec::new();
+    for (label, blk) in [
+        ("w1_fused", &w1_fused),
+        ("w2_fused", &w2_fused),
+        ("spill_dag", &spill_dag),
+    ] {
+        let fb = fallback_plan(blk);
+        assert!(validate_reg_plan(blk, &fb));
+        let eb_stack = emit_block_x86_with_plan(blk, &fb)
+            .ok_or_else(|| format!("fallback_plan emit failed for {label}"))?;
+        let eb_reg = emit_block_x86(blk);
+        assert!(
+            eb_reg.as_bytes().len() < eb_stack.as_bytes().len(),
+            "{label}: regalloc ({}B) should be strictly smaller than stack-slot ({}B)",
+            eb_reg.as_bytes().len(),
+            eb_stack.as_bytes().len()
+        );
+        let _ = diff_check_emitted(&format!("{label}_stack_fb"), blk, &eb_stack, 64, 0xCAFE_1234)?;
+        let _ = diff_check_emitted(&format!("{label}_regalloc"), blk, &eb_reg, 64, 0xCAFE_1234)?;
+        regalloc_summary.push(format!(
+            "{label}: {}B -> {}B",
+            eb_stack.as_bytes().len(),
+            eb_reg.as_bytes().len()
+        ));
+    }
+    println!(
+        "  [PASS] Stage B1 RegAlloc verified: 5/5 hostile RegPlans rejected, 3 anti-dep Sub plans + 6-live spill DAG (spills={}) bit-exact on silicon, stack->reg ({}).",
+        spill_plan.num_spills,
+        regalloc_summary.join(", ")
     );
     Ok(())
 }
@@ -1235,7 +1429,7 @@ fn bench_dram_multi_tile(
 fn cmd_bench() -> Result<(), String> {
     let pinned = win_exec::pin_to_pcore0();
     println!("=== [blockc bench] Honest Multi-Regime x86-64 Silicon A/B Benchmark ===");
-    println!("  NOTE: Host call/ret harness (not Ring-3 KPTI #UD), v0 scalar stack-slot codegen, P-core 0 affinity={pinned}.");
+    println!("  NOTE: Host call/ret harness (not Ring-3 KPTI #UD), Stage B1 Verus-verified RegAlloc (RAX/RDX/R11 + R10 scratch + stack spill), P-core 0 affinity={pinned}.");
     let (w1_a, w1_b) = build_workload1();
     let w1_fused_raw = fuse_adjacent_in_beat(&[w1_a, w1_b], 0, 1u8 << 2, 0)
         .map_err(|e| format!("w1 fusion failed: {}", fmt_fusion_reject(e)))?;

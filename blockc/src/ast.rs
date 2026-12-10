@@ -80,6 +80,15 @@ pub enum BinOp {
     Xor,
     And,
     Or,
+    Shl,
+    Shr,
+    Sar,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +109,10 @@ pub enum ExprKind {
         op: BinOp,
         lhs: Box<Expr>,
         rhs: Box<Expr>,
+    },
+    Call {
+        name: String,
+        args: Vec<Expr>,
     },
 }
 
@@ -124,8 +137,21 @@ impl Expr {
                     BinOp::Xor => "^",
                     BinOp::And => "&",
                     BinOp::Or => "|",
+                    BinOp::Shl => "<<",
+                    BinOp::Shr => ">>",
+                    BinOp::Sar => ">>>",
+                    BinOp::Eq => "==",
+                    BinOp::Ne => "!=",
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
                 };
                 format!("({sym} {} {})", lhs.to_sexp(), rhs.to_sexp())
+            }
+            ExprKind::Call { name, args } => {
+                let parts: Vec<String> = args.iter().map(|a| a.to_sexp()).collect();
+                format!("({name} {})", parts.join(" "))
             }
         }
     }
@@ -155,7 +181,72 @@ impl Expr {
                     BinOp::Xor => a ^ b,
                     BinOp::And => a & b,
                     BinOp::Or => a | b,
+                    BinOp::Shl => {
+                        if b >= 64 {
+                            return Err(format!("AST eval: shift amount {b} >= 64"));
+                        }
+                        a.wrapping_shl(b as u32)
+                    }
+                    BinOp::Shr => {
+                        if b >= 64 {
+                            return Err(format!("AST eval: shift amount {b} >= 64"));
+                        }
+                        a.wrapping_shr(b as u32)
+                    }
+                    BinOp::Sar => {
+                        if b >= 64 {
+                            return Err(format!("AST eval: shift amount {b} >= 64"));
+                        }
+                        ((a as i64) >> (b as u32)) as u64
+                    }
+                    BinOp::Eq => if a == b { 1 } else { 0 },
+                    BinOp::Ne => if a != b { 1 } else { 0 },
+                    BinOp::Lt => if a < b { 1 } else { 0 },
+                    BinOp::Le => if a <= b { 1 } else { 0 },
+                    BinOp::Gt => if a > b { 1 } else { 0 },
+                    BinOp::Ge => if a >= b { 1 } else { 0 },
                 })
+            }
+            ExprKind::Call { name, args } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(a.eval(env)?);
+                }
+                let res = match (name.as_str(), vals.as_slice()) {
+                    ("select", &[c, t, f]) => if c != 0 { t } else { f },
+                    ("shl", &[x, k]) => {
+                        if k >= 64 { return Err(format!("AST eval: shl imm {k} >= 64")); }
+                        x.wrapping_shl(k as u32)
+                    }
+                    ("shr", &[x, k]) => {
+                        if k >= 64 { return Err(format!("AST eval: shr imm {k} >= 64")); }
+                        x.wrapping_shr(k as u32)
+                    }
+                    ("sar", &[x, k]) => {
+                        if k >= 64 { return Err(format!("AST eval: sar imm {k} >= 64")); }
+                        ((x as i64) >> (k as u32)) as u64
+                    }
+                    ("slt", &[a, b]) => if (a as i64) < (b as i64) { 1 } else { 0 },
+                    ("sgt", &[a, b]) => if (a as i64) > (b as i64) { 1 } else { 0 },
+                    ("sle", &[a, b]) => if (a as i64) <= (b as i64) { 1 } else { 0 },
+                    ("sge", &[a, b]) => if (a as i64) >= (b as i64) { 1 } else { 0 },
+                    ("min", &[a, b]) => if a < b { a } else { b },
+                    ("max", &[a, b]) => if a > b { a } else { b },
+                    ("smin", &[a, b]) => if (a as i64) < (b as i64) { a } else { b },
+                    ("smax", &[a, b]) => if (a as i64) > (b as i64) { a } else { b },
+                    ("abs", &[x]) => if (x as i64) < 0 { 0u64.wrapping_sub(x) } else { x },
+                    ("clamp", &[x, lo, hi]) => {
+                        let m = if x > lo { x } else { lo };
+                        if m < hi { m } else { hi }
+                    }
+                    ("sclamp", &[x, lo, hi]) => {
+                        let m = if (x as i64) > (lo as i64) { x } else { lo };
+                        if (m as i64) < (hi as i64) { m } else { hi }
+                    }
+                    ("q16_mul", &[a, b]) => ((a.wrapping_mul(b) as i64) >> 16) as u64,
+                    _ => return Err(format!("AST eval: unknown builtin `{name}` with {} args", vals.len())),
+                };
+                Ok(res)
             }
         }
     }

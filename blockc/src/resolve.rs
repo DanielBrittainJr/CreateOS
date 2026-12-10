@@ -29,6 +29,30 @@ pub struct ResolvedSchema {
     pub pre_mask: u8,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ShiftKind {
+    Shl,
+    Shr,
+    Sar,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BuiltinKind {
+    Select,
+    Slt,
+    Sgt,
+    Sle,
+    Sge,
+    Min,
+    Max,
+    Smin,
+    Smax,
+    Abs,
+    Clamp,
+    Sclamp,
+    Q16Mul,
+}
+
 #[derive(Clone, Debug)]
 pub enum ResolvedExpr {
     IntLit(u64),
@@ -42,6 +66,15 @@ pub enum ResolvedExpr {
         op: BinOp,
         lhs: Box<ResolvedExpr>,
         rhs: Box<ResolvedExpr>,
+    },
+    ShiftImm {
+        op: ShiftKind,
+        expr: Box<ResolvedExpr>,
+        imm: u8,
+    },
+    Builtin {
+        kind: BuiltinKind,
+        args: Vec<ResolvedExpr>,
     },
 }
 
@@ -465,13 +498,113 @@ fn resolve_expr(
             })
         }
         ExprKind::Binary { op, lhs, rhs } => {
-            let l = resolve_expr(lhs, env, declared_read_mask, block_name, used_read_mask)?;
-            let r = resolve_expr(rhs, env, declared_read_mask, block_name, used_read_mask)?;
-            Ok(ResolvedExpr::Binary {
-                op: *op,
-                lhs: Box::new(l),
-                rhs: Box::new(r),
-            })
+            match op {
+                BinOp::Shl | BinOp::Shr | BinOp::Sar => {
+                    let l = resolve_expr(lhs, env, declared_read_mask, block_name, used_read_mask)?;
+                    let imm = match rhs.kind {
+                        ExprKind::IntLit(v) if v < 64 => v as u8,
+                        ExprKind::IntLit(v) => {
+                            return Err(Diagnostic::error(
+                                "E0216",
+                                format!("InvalidShiftImm: shift amount `{v}` must be an integer constant in 0..64"),
+                                rhs.span,
+                            ));
+                        }
+                        _ => {
+                            return Err(Diagnostic::error(
+                                "E0216",
+                                "InvalidShiftImm: shift right-hand side must be a constant integer literal in 0..64",
+                                rhs.span,
+                            ));
+                        }
+                    };
+                    let sk = match op {
+                        BinOp::Shl => ShiftKind::Shl,
+                        BinOp::Shr => ShiftKind::Shr,
+                        _ => ShiftKind::Sar,
+                    };
+                    Ok(ResolvedExpr::ShiftImm {
+                        op: sk,
+                        expr: Box::new(l),
+                        imm,
+                    })
+                }
+                _ => {
+                    let l = resolve_expr(lhs, env, declared_read_mask, block_name, used_read_mask)?;
+                    let r = resolve_expr(rhs, env, declared_read_mask, block_name, used_read_mask)?;
+                    Ok(ResolvedExpr::Binary {
+                        op: *op,
+                        lhs: Box::new(l),
+                        rhs: Box::new(r),
+                    })
+                }
+            }
+        }
+        ExprKind::Call { name, args } => {
+            if matches!(name.as_str(), "shl" | "shr" | "sar") {
+                if args.len() != 2 {
+                    return Err(Diagnostic::error(
+                        "E0218",
+                        format!("builtin `{name}` expects 2 arguments, got {}", args.len()),
+                        expr.span,
+                    ));
+                }
+                let l = resolve_expr(&args[0], env, declared_read_mask, block_name, used_read_mask)?;
+                let imm = match args[1].kind {
+                    ExprKind::IntLit(v) if v < 64 => v as u8,
+                    _ => {
+                        return Err(Diagnostic::error(
+                            "E0216",
+                            format!("InvalidShiftImm: `{name}` shift amount must be a constant integer literal in 0..64"),
+                            args[1].span,
+                        ));
+                    }
+                };
+                let sk = match name.as_str() {
+                    "shl" => ShiftKind::Shl,
+                    "shr" => ShiftKind::Shr,
+                    _ => ShiftKind::Sar,
+                };
+                return Ok(ResolvedExpr::ShiftImm {
+                    op: sk,
+                    expr: Box::new(l),
+                    imm,
+                });
+            }
+            let (kind, expected_arity) = match name.as_str() {
+                "select" => (BuiltinKind::Select, 3),
+                "slt" => (BuiltinKind::Slt, 2),
+                "sgt" => (BuiltinKind::Sgt, 2),
+                "sle" => (BuiltinKind::Sle, 2),
+                "sge" => (BuiltinKind::Sge, 2),
+                "min" => (BuiltinKind::Min, 2),
+                "max" => (BuiltinKind::Max, 2),
+                "smin" => (BuiltinKind::Smin, 2),
+                "smax" => (BuiltinKind::Smax, 2),
+                "abs" => (BuiltinKind::Abs, 1),
+                "clamp" => (BuiltinKind::Clamp, 3),
+                "sclamp" => (BuiltinKind::Sclamp, 3),
+                "q16_mul" => (BuiltinKind::Q16Mul, 2),
+                _ => {
+                    return Err(Diagnostic::error(
+                        "E0217",
+                        format!("unknown builtin `{name}` in block `{block_name}`"),
+                        expr.span,
+                    ));
+                }
+            };
+            if args.len() != expected_arity {
+                return Err(Diagnostic::error(
+                    "E0218",
+                    format!("builtin `{name}` expects {expected_arity} argument(s), got {}", args.len()),
+                    expr.span,
+                ));
+            }
+            let mut rargs = Vec::with_capacity(args.len());
+            for a in args {
+                rargs.push(resolve_expr(a, env, declared_read_mask, block_name, used_read_mask)?);
+            }
+            Ok(ResolvedExpr::Builtin { kind, args: rargs })
         }
     }
 }

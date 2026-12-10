@@ -12,7 +12,7 @@ use block_ir::{
 };
 
 use crate::ast::{BinOp, UnaryOp};
-use crate::resolve::{ResolvedBeat, ResolvedBlock, ResolvedExpr, ResolvedProgram, ResolvedSchema};
+use crate::resolve::{BuiltinKind, ResolvedBeat, ResolvedBlock, ResolvedExpr, ResolvedProgram, ResolvedSchema, ShiftKind};
 use crate::span::Diagnostic;
 
 #[derive(Copy, Clone, Debug)]
@@ -199,16 +199,132 @@ fn lower_expr(
         ResolvedExpr::Binary { op, lhs, rhs } => {
             let a = lower_expr(lhs, nodes, local_node, col_cache, opts, b)?;
             let r = lower_expr(rhs, nodes, local_node, col_cache, opts, b)?;
+            match op {
+                BinOp::Add => emit_node(nodes, ExprNode::Add(a, r), b),
+                BinOp::Sub => emit_node(nodes, ExprNode::Sub(a, r), b),
+                BinOp::Mul => emit_node(nodes, ExprNode::Mul(a, r), b),
+                BinOp::Xor => emit_node(nodes, ExprNode::Xor(a, r), b),
+                BinOp::And => emit_node(nodes, ExprNode::And(a, r), b),
+                BinOp::Or => emit_node(nodes, ExprNode::Or(a, r), b),
+                BinOp::Eq => emit_node(nodes, ExprNode::Eq(a, r), b),
+                BinOp::Ne => {
+                    let eq = emit_node(nodes, ExprNode::Eq(a, r), b)?;
+                    let z = emit_node(nodes, ExprNode::Const(0), b)?;
+                    emit_node(nodes, ExprNode::Eq(eq, z), b)
+                }
+                BinOp::Lt => emit_node(nodes, ExprNode::Lt(a, r), b),
+                BinOp::Gt => emit_node(nodes, ExprNode::Lt(r, a), b),
+                BinOp::Le => {
+                    let gt = emit_node(nodes, ExprNode::Lt(r, a), b)?;
+                    let z = emit_node(nodes, ExprNode::Const(0), b)?;
+                    emit_node(nodes, ExprNode::Eq(gt, z), b)
+                }
+                BinOp::Ge => {
+                    let lt = emit_node(nodes, ExprNode::Lt(a, r), b)?;
+                    let z = emit_node(nodes, ExprNode::Const(0), b)?;
+                    emit_node(nodes, ExprNode::Eq(lt, z), b)
+                }
+                BinOp::Shl | BinOp::Shr | BinOp::Sar => {
+                    unreachable!("shifts are lowered via ResolvedExpr::ShiftImm")
+                }
+            }
+        }
+        ResolvedExpr::ShiftImm { op, expr: inner, imm } => {
+            let a = lower_expr(inner, nodes, local_node, col_cache, opts, b)?;
             let node = match op {
-                BinOp::Add => ExprNode::Add(a, r),
-                BinOp::Sub => ExprNode::Sub(a, r),
-                BinOp::Mul => ExprNode::Mul(a, r),
-                BinOp::Xor => ExprNode::Xor(a, r),
-                BinOp::And => ExprNode::And(a, r),
-                BinOp::Or => ExprNode::Or(a, r),
+                ShiftKind::Shl => ExprNode::Shl(a, *imm),
+                ShiftKind::Shr => ExprNode::Shr(a, *imm),
+                ShiftKind::Sar => ExprNode::Sar(a, *imm),
             };
             emit_node(nodes, node, b)
         }
+        ResolvedExpr::Builtin { kind, args } => match kind {
+            BuiltinKind::Select => {
+                let c = lower_expr(&args[0], nodes, local_node, col_cache, opts, b)?;
+                let t = lower_expr(&args[1], nodes, local_node, col_cache, opts, b)?;
+                let f = lower_expr(&args[2], nodes, local_node, col_cache, opts, b)?;
+                emit_node(nodes, ExprNode::Select(c, t, f), b)
+            }
+            BuiltinKind::Slt => {
+                let a = lower_expr(&args[0], nodes, local_node, col_cache, opts, b)?;
+                let r = lower_expr(&args[1], nodes, local_node, col_cache, opts, b)?;
+                emit_node(nodes, ExprNode::Slt(a, r), b)
+            }
+            BuiltinKind::Sgt => {
+                let a = lower_expr(&args[0], nodes, local_node, col_cache, opts, b)?;
+                let r = lower_expr(&args[1], nodes, local_node, col_cache, opts, b)?;
+                emit_node(nodes, ExprNode::Slt(r, a), b)
+            }
+            BuiltinKind::Sle => {
+                let a = lower_expr(&args[0], nodes, local_node, col_cache, opts, b)?;
+                let r = lower_expr(&args[1], nodes, local_node, col_cache, opts, b)?;
+                let gt = emit_node(nodes, ExprNode::Slt(r, a), b)?;
+                let z = emit_node(nodes, ExprNode::Const(0), b)?;
+                emit_node(nodes, ExprNode::Eq(gt, z), b)
+            }
+            BuiltinKind::Sge => {
+                let a = lower_expr(&args[0], nodes, local_node, col_cache, opts, b)?;
+                let r = lower_expr(&args[1], nodes, local_node, col_cache, opts, b)?;
+                let lt = emit_node(nodes, ExprNode::Slt(a, r), b)?;
+                let z = emit_node(nodes, ExprNode::Const(0), b)?;
+                emit_node(nodes, ExprNode::Eq(lt, z), b)
+            }
+            BuiltinKind::Min => {
+                let a = lower_expr(&args[0], nodes, local_node, col_cache, opts, b)?;
+                let r = lower_expr(&args[1], nodes, local_node, col_cache, opts, b)?;
+                let c = emit_node(nodes, ExprNode::Lt(a, r), b)?;
+                emit_node(nodes, ExprNode::Select(c, a, r), b)
+            }
+            BuiltinKind::Max => {
+                let a = lower_expr(&args[0], nodes, local_node, col_cache, opts, b)?;
+                let r = lower_expr(&args[1], nodes, local_node, col_cache, opts, b)?;
+                let c = emit_node(nodes, ExprNode::Lt(r, a), b)?;
+                emit_node(nodes, ExprNode::Select(c, a, r), b)
+            }
+            BuiltinKind::Smin => {
+                let a = lower_expr(&args[0], nodes, local_node, col_cache, opts, b)?;
+                let r = lower_expr(&args[1], nodes, local_node, col_cache, opts, b)?;
+                let c = emit_node(nodes, ExprNode::Slt(a, r), b)?;
+                emit_node(nodes, ExprNode::Select(c, a, r), b)
+            }
+            BuiltinKind::Smax => {
+                let a = lower_expr(&args[0], nodes, local_node, col_cache, opts, b)?;
+                let r = lower_expr(&args[1], nodes, local_node, col_cache, opts, b)?;
+                let c = emit_node(nodes, ExprNode::Slt(r, a), b)?;
+                emit_node(nodes, ExprNode::Select(c, a, r), b)
+            }
+            BuiltinKind::Abs => {
+                let x = lower_expr(&args[0], nodes, local_node, col_cache, opts, b)?;
+                let z = emit_node(nodes, ExprNode::Const(0), b)?;
+                let neg_x = emit_node(nodes, ExprNode::Sub(z, x), b)?;
+                let is_neg = emit_node(nodes, ExprNode::Slt(x, z), b)?;
+                emit_node(nodes, ExprNode::Select(is_neg, neg_x, x), b)
+            }
+            BuiltinKind::Clamp => {
+                let x = lower_expr(&args[0], nodes, local_node, col_cache, opts, b)?;
+                let lo = lower_expr(&args[1], nodes, local_node, col_cache, opts, b)?;
+                let hi = lower_expr(&args[2], nodes, local_node, col_cache, opts, b)?;
+                let c1 = emit_node(nodes, ExprNode::Lt(lo, x), b)?;
+                let m = emit_node(nodes, ExprNode::Select(c1, x, lo), b)?;
+                let c2 = emit_node(nodes, ExprNode::Lt(m, hi), b)?;
+                emit_node(nodes, ExprNode::Select(c2, m, hi), b)
+            }
+            BuiltinKind::Sclamp => {
+                let x = lower_expr(&args[0], nodes, local_node, col_cache, opts, b)?;
+                let lo = lower_expr(&args[1], nodes, local_node, col_cache, opts, b)?;
+                let hi = lower_expr(&args[2], nodes, local_node, col_cache, opts, b)?;
+                let c1 = emit_node(nodes, ExprNode::Slt(lo, x), b)?;
+                let m = emit_node(nodes, ExprNode::Select(c1, x, lo), b)?;
+                let c2 = emit_node(nodes, ExprNode::Slt(m, hi), b)?;
+                emit_node(nodes, ExprNode::Select(c2, m, hi), b)
+            }
+            BuiltinKind::Q16Mul => {
+                let a = lower_expr(&args[0], nodes, local_node, col_cache, opts, b)?;
+                let r = lower_expr(&args[1], nodes, local_node, col_cache, opts, b)?;
+                let prod = emit_node(nodes, ExprNode::Mul(a, r), b)?;
+                emit_node(nodes, ExprNode::Sar(prod, 16), b)
+            }
+        },
     }
 }
 
@@ -236,6 +352,12 @@ fn mark_used_locals(expr: &ResolvedExpr, live: &mut [bool]) {
             mark_used_locals(lhs, live);
             mark_used_locals(rhs, live);
         }
+        ResolvedExpr::ShiftImm { expr: inner, .. } => mark_used_locals(inner, live),
+        ResolvedExpr::Builtin { args, .. } => {
+            for a in args {
+                mark_used_locals(a, live);
+            }
+        }
     }
 }
 
@@ -256,7 +378,10 @@ pub fn compute_live_intervals(b: &BlockIr) -> Vec<(usize, usize)> {
                 | ExprNode::Mul(a, c)
                 | ExprNode::Xor(a, c)
                 | ExprNode::And(a, c)
-                | ExprNode::Or(a, c) => {
+                | ExprNode::Or(a, c)
+                | ExprNode::Eq(a, c)
+                | ExprNode::Lt(a, c)
+                | ExprNode::Slt(a, c) => {
                     let ai = a as usize;
                     let ci = c as usize;
                     if ai < n && i > last_use[ai] {
@@ -264,6 +389,19 @@ pub fn compute_live_intervals(b: &BlockIr) -> Vec<(usize, usize)> {
                     }
                     if ci < n && i > last_use[ci] {
                         last_use[ci] = i;
+                    }
+                }
+                ExprNode::Shl(a, _) | ExprNode::Shr(a, _) | ExprNode::Sar(a, _) => {
+                    let ai = a as usize;
+                    if ai < n && i > last_use[ai] {
+                        last_use[ai] = i;
+                    }
+                }
+                ExprNode::Select(c, t, f) => {
+                    for u in [c as usize, t as usize, f as usize] {
+                        if u < n && i > last_use[u] {
+                            last_use[u] = i;
+                        }
                     }
                 }
             }
@@ -468,6 +606,7 @@ pub fn fmt_ir_reject_local(r: IrReject) -> &'static str {
         IrReject::UnauthorizedFootprint => "UnauthorizedFootprint",
         IrReject::InvalidNodeRef => "InvalidNodeRef",
         IrReject::UnauthorizedReadCol => "UnauthorizedReadCol",
+        IrReject::InvalidShiftImm => "InvalidShiftImm",
     }
 }
 

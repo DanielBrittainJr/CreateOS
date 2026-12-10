@@ -51,6 +51,143 @@ pub open spec fn u64_or(x: u64, y: u64) -> u64 {
     x | y
 }
 
+pub open spec fn u64_shl(x: u64, imm: u8) -> u64 {
+    x << ((imm & 63u8) as u64)
+}
+
+pub open spec fn u64_shr(x: u64, imm: u8) -> u64 {
+    x >> ((imm & 63u8) as u64)
+}
+
+pub open spec fn u64_sar(x: u64, imm: u8) -> u64 {
+    let s = imm & 63u8;
+    if s == 0u8 {
+        x
+    } else if (x & 0x8000_0000_0000_0000u64) == 0u64 {
+        x >> (s as u64)
+    } else {
+        (x >> (s as u64)) | (0xFFFF_FFFF_FFFF_FFFFu64 << ((64u8 - s) as u64))
+    }
+}
+
+pub open spec fn u64_eq(x: u64, y: u64) -> u64 {
+    if x == y { 1u64 } else { 0u64 }
+}
+
+pub open spec fn u64_lt(x: u64, y: u64) -> u64 {
+    if x < y { 1u64 } else { 0u64 }
+}
+
+pub open spec fn u64_slt(x: u64, y: u64) -> u64 {
+    if (x ^ 0x8000_0000_0000_0000u64) < (y ^ 0x8000_0000_0000_0000u64) { 1u64 } else { 0u64 }
+}
+
+pub open spec fn u64_select(c: u64, t: u64, f: u64) -> u64 {
+    if c != 0u64 { t } else { f }
+}
+
+pub fn wrapping_shl_u64(x: u64, imm: u8) -> (out: u64)
+    ensures
+        out == u64_shl(x, imm),
+{
+    let s: u8 = imm & 63u8;
+    proof {
+        assert(s < 64u8) by (bit_vector) requires s == (imm & 63u8);
+    }
+    let su: u32 = s as u32;
+    let out = x.wrapping_shl(su);
+    proof {
+        assert(x.wrapping_shl(su) == (x << (su as u64))) by (bit_vector) requires su < 64u32;
+    }
+    out
+}
+
+pub fn wrapping_shr_u64(x: u64, imm: u8) -> (out: u64)
+    ensures
+        out == u64_shr(x, imm),
+{
+    let s: u8 = imm & 63u8;
+    proof {
+        assert(s < 64u8) by (bit_vector) requires s == (imm & 63u8);
+    }
+    let su: u32 = s as u32;
+    let out = x.wrapping_shr(su);
+    proof {
+        assert(x.wrapping_shr(su) == (x >> (su as u64))) by (bit_vector) requires su < 64u32;
+    }
+    out
+}
+
+pub fn wrapping_sar_u64(x: u64, imm: u8) -> (out: u64)
+    ensures
+        out == u64_sar(x, imm),
+{
+    let s: u8 = imm & 63u8;
+    proof {
+        assert(s < 64u8) by (bit_vector) requires s == (imm & 63u8);
+    }
+    if s == 0u8 {
+        x
+    } else {
+        let su: u32 = s as u32;
+        let base = x.wrapping_shr(su);
+        proof {
+            assert(x.wrapping_shr(su) == (x >> (su as u64))) by (bit_vector) requires su < 64u32;
+        }
+        if (x & 0x8000_0000_0000_0000u64) == 0u64 {
+            base
+        } else {
+            let rem: u8 = 64u8 - s;
+            let ru: u32 = rem as u32;
+            let fill = 0xFFFF_FFFF_FFFF_FFFFu64.wrapping_shl(ru);
+            proof {
+                assert(0xFFFF_FFFF_FFFF_FFFFu64.wrapping_shl(ru) == (0xFFFF_FFFF_FFFF_FFFFu64 << (ru as u64)))
+                    by (bit_vector) requires ru < 64u32;
+            }
+            base | fill
+        }
+    }
+}
+
+pub fn eq_u64(x: u64, y: u64) -> (out: u64)
+    ensures
+        out == u64_eq(x, y),
+{
+    if x == y { 1u64 } else { 0u64 }
+}
+
+pub fn lt_u64(x: u64, y: u64) -> (out: u64)
+    ensures
+        out == u64_lt(x, y),
+{
+    if x < y { 1u64 } else { 0u64 }
+}
+
+pub fn slt_u64(x: u64, y: u64) -> (out: u64)
+    ensures
+        out == u64_slt(x, y),
+{
+    if (x ^ 0x8000_0000_0000_0000u64) < (y ^ 0x8000_0000_0000_0000u64) { 1u64 } else { 0u64 }
+}
+
+pub fn select_u64(c: u64, t: u64, f: u64) -> (out: u64)
+    ensures
+        out == u64_select(c, t, f),
+{
+    if c != 0u64 { t } else { f }
+}
+
+pub proof fn lemma_shift_zero(x: u64)
+    ensures
+        u64_shl(x, 0u8) == x,
+        u64_shr(x, 0u8) == x,
+        u64_sar(x, 0u8) == x,
+{
+    assert((0u8 & 63u8) == 0u8) by (bit_vector);
+    assert((x << ((0u8 & 63u8) as u64)) == x) by (bit_vector);
+    assert((x >> ((0u8 & 63u8) as u64)) == x) by (bit_vector);
+}
+
 pub fn wrapping_add_u64(x: u64, y: u64) -> (out: u64)
     ensures
         out == u64_add(x, y),
@@ -390,6 +527,13 @@ pub enum ExprNode {
     Xor(u8, u8),
     And(u8, u8),
     Or(u8, u8),
+    Shl(u8, u8),
+    Shr(u8, u8),
+    Sar(u8, u8),
+    Eq(u8, u8),
+    Lt(u8, u8),
+    Slt(u8, u8),
+    Select(u8, u8, u8),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -400,6 +544,7 @@ pub enum IrReject {
     UnauthorizedFootprint,
     InvalidNodeRef,
     UnauthorizedReadCol,
+    InvalidShiftImm,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -532,6 +677,13 @@ pub open spec fn node_wf_at(node: ExprNode, idx: int, read_mask: u8) -> bool {
         ExprNode::Xor(a, b) => (a as int) < idx && (b as int) < idx,
         ExprNode::And(a, b) => (a as int) < idx && (b as int) < idx,
         ExprNode::Or(a, b) => (a as int) < idx && (b as int) < idx,
+        ExprNode::Shl(a, imm) => (a as int) < idx && imm < 64u8,
+        ExprNode::Shr(a, imm) => (a as int) < idx && imm < 64u8,
+        ExprNode::Sar(a, imm) => (a as int) < idx && imm < 64u8,
+        ExprNode::Eq(a, b) => (a as int) < idx && (b as int) < idx,
+        ExprNode::Lt(a, b) => (a as int) < idx && (b as int) < idx,
+        ExprNode::Slt(a, b) => (a as int) < idx && (b as int) < idx,
+        ExprNode::Select(c, t, f) => (c as int) < idx && (t as int) < idx && (f as int) < idx,
     }
 }
 
@@ -625,6 +777,59 @@ pub open spec fn eval_node(
             ExprNode::Or(a, b) => {
                 if (a as int) < idx && (b as int) < idx {
                     u64_or(eval_node(nodes, a as int, state, row), eval_node(nodes, b as int, state, row))
+                } else {
+                    0u64
+                }
+            },
+            ExprNode::Shl(a, imm) => {
+                if (a as int) < idx && imm < 64u8 {
+                    u64_shl(eval_node(nodes, a as int, state, row), imm)
+                } else {
+                    0u64
+                }
+            },
+            ExprNode::Shr(a, imm) => {
+                if (a as int) < idx && imm < 64u8 {
+                    u64_shr(eval_node(nodes, a as int, state, row), imm)
+                } else {
+                    0u64
+                }
+            },
+            ExprNode::Sar(a, imm) => {
+                if (a as int) < idx && imm < 64u8 {
+                    u64_sar(eval_node(nodes, a as int, state, row), imm)
+                } else {
+                    0u64
+                }
+            },
+            ExprNode::Eq(a, b) => {
+                if (a as int) < idx && (b as int) < idx {
+                    u64_eq(eval_node(nodes, a as int, state, row), eval_node(nodes, b as int, state, row))
+                } else {
+                    0u64
+                }
+            },
+            ExprNode::Lt(a, b) => {
+                if (a as int) < idx && (b as int) < idx {
+                    u64_lt(eval_node(nodes, a as int, state, row), eval_node(nodes, b as int, state, row))
+                } else {
+                    0u64
+                }
+            },
+            ExprNode::Slt(a, b) => {
+                if (a as int) < idx && (b as int) < idx {
+                    u64_slt(eval_node(nodes, a as int, state, row), eval_node(nodes, b as int, state, row))
+                } else {
+                    0u64
+                }
+            },
+            ExprNode::Select(c, t, f) => {
+                if (c as int) < idx && (t as int) < idx && (f as int) < idx {
+                    u64_select(
+                        eval_node(nodes, c as int, state, row),
+                        eval_node(nodes, t as int, state, row),
+                        eval_node(nodes, f as int, state, row),
+                    )
                 } else {
                     0u64
                 }
@@ -766,8 +971,29 @@ impl BlockIr {
                 | ExprNode::Mul(a, b)
                 | ExprNode::Xor(a, b)
                 | ExprNode::And(a, b)
-                | ExprNode::Or(a, b) => {
+                | ExprNode::Or(a, b)
+                | ExprNode::Eq(a, b)
+                | ExprNode::Lt(a, b)
+                | ExprNode::Slt(a, b) => {
                     if (a as usize) >= i || (b as usize) >= i {
+                        proof { assert(!node_wf_at(nodes@[i as int], i as int, read_mask)); }
+                        return Err(IrReject::InvalidNodeRef);
+                    }
+                },
+                ExprNode::Shl(a, imm)
+                | ExprNode::Shr(a, imm)
+                | ExprNode::Sar(a, imm) => {
+                    if (a as usize) >= i {
+                        proof { assert(!node_wf_at(nodes@[i as int], i as int, read_mask)); }
+                        return Err(IrReject::InvalidNodeRef);
+                    }
+                    if imm >= 64u8 {
+                        proof { assert(!node_wf_at(nodes@[i as int], i as int, read_mask)); }
+                        return Err(IrReject::InvalidShiftImm);
+                    }
+                },
+                ExprNode::Select(c, t, f) => {
+                    if (c as usize) >= i || (t as usize) >= i || (f as usize) >= i {
                         proof { assert(!node_wf_at(nodes@[i as int], i as int, read_mask)); }
                         return Err(IrReject::InvalidNodeRef);
                     }
@@ -1028,9 +1254,22 @@ pub proof fn lemma_eval_node_depends_only_on_read_mask(
         | ExprNode::Mul(a, b)
         | ExprNode::Xor(a, b)
         | ExprNode::And(a, b)
-        | ExprNode::Or(a, b) => {
+        | ExprNode::Or(a, b)
+        | ExprNode::Eq(a, b)
+        | ExprNode::Lt(a, b)
+        | ExprNode::Slt(a, b) => {
             lemma_eval_node_depends_only_on_read_mask(nodes, count, a as int, read_mask, s1, s2, nrows, row);
             lemma_eval_node_depends_only_on_read_mask(nodes, count, b as int, read_mask, s1, s2, nrows, row);
+        },
+        ExprNode::Shl(a, _)
+        | ExprNode::Shr(a, _)
+        | ExprNode::Sar(a, _) => {
+            lemma_eval_node_depends_only_on_read_mask(nodes, count, a as int, read_mask, s1, s2, nrows, row);
+        },
+        ExprNode::Select(c, t, f) => {
+            lemma_eval_node_depends_only_on_read_mask(nodes, count, c as int, read_mask, s1, s2, nrows, row);
+            lemma_eval_node_depends_only_on_read_mask(nodes, count, t as int, read_mask, s1, s2, nrows, row);
+            lemma_eval_node_depends_only_on_read_mask(nodes, count, f as int, read_mask, s1, s2, nrows, row);
         },
     }
 }
@@ -1151,9 +1390,22 @@ proof fn lemma_eval_node_row_symmetry(
         | ExprNode::Mul(a, b)
         | ExprNode::Xor(a, b)
         | ExprNode::And(a, b)
-        | ExprNode::Or(a, b) => {
+        | ExprNode::Or(a, b)
+        | ExprNode::Eq(a, b)
+        | ExprNode::Lt(a, b)
+        | ExprNode::Slt(a, b) => {
             lemma_eval_node_row_symmetry(nodes, count, a as int, read_mask, s, perm, nrows, row);
             lemma_eval_node_row_symmetry(nodes, count, b as int, read_mask, s, perm, nrows, row);
+        },
+        ExprNode::Shl(a, _)
+        | ExprNode::Shr(a, _)
+        | ExprNode::Sar(a, _) => {
+            lemma_eval_node_row_symmetry(nodes, count, a as int, read_mask, s, perm, nrows, row);
+        },
+        ExprNode::Select(c, t, f) => {
+            lemma_eval_node_row_symmetry(nodes, count, c as int, read_mask, s, perm, nrows, row);
+            lemma_eval_node_row_symmetry(nodes, count, t as int, read_mask, s, perm, nrows, row);
+            lemma_eval_node_row_symmetry(nodes, count, f as int, read_mask, s, perm, nrows, row);
         },
     }
 }
@@ -1284,6 +1536,13 @@ pub fn interp_block(b: &BlockIr, table: &mut TableState) -> (ops: u64)
                 ExprNode::Xor(x, y) => (vals[x as usize] ^ vals[y as usize], 1u64),
                 ExprNode::And(x, y) => (vals[x as usize] & vals[y as usize], 1u64),
                 ExprNode::Or(x, y) => (vals[x as usize] | vals[y as usize], 1u64),
+                ExprNode::Shl(x, imm) => (wrapping_shl_u64(vals[x as usize], imm), 1u64),
+                ExprNode::Shr(x, imm) => (wrapping_shr_u64(vals[x as usize], imm), 1u64),
+                ExprNode::Sar(x, imm) => (wrapping_sar_u64(vals[x as usize], imm), 1u64),
+                ExprNode::Eq(x, y) => (eq_u64(vals[x as usize], vals[y as usize]), 1u64),
+                ExprNode::Lt(x, y) => (lt_u64(vals[x as usize], vals[y as usize]), 1u64),
+                ExprNode::Slt(x, y) => (slt_u64(vals[x as usize], vals[y as usize]), 1u64),
+                ExprNode::Select(c, t, f) => (select_u64(vals[c as usize], vals[t as usize], vals[f as usize]), 1u64),
             };
             vals[i] = v;
             row_ops = row_ops + cost;
@@ -1347,9 +1606,22 @@ proof fn lemma_eval_node_write_above(
         | ExprNode::Mul(a, b)
         | ExprNode::Xor(a, b)
         | ExprNode::And(a, b)
-        | ExprNode::Or(a, b) => {
+        | ExprNode::Or(a, b)
+        | ExprNode::Eq(a, b)
+        | ExprNode::Lt(a, b)
+        | ExprNode::Slt(a, b) => {
             lemma_eval_node_write_above(nodes1, nodes2, len, read_mask, a as int, s, row);
             lemma_eval_node_write_above(nodes1, nodes2, len, read_mask, b as int, s, row);
+        },
+        ExprNode::Shl(a, _)
+        | ExprNode::Shr(a, _)
+        | ExprNode::Sar(a, _) => {
+            lemma_eval_node_write_above(nodes1, nodes2, len, read_mask, a as int, s, row);
+        },
+        ExprNode::Select(c, t, f) => {
+            lemma_eval_node_write_above(nodes1, nodes2, len, read_mask, c as int, s, row);
+            lemma_eval_node_write_above(nodes1, nodes2, len, read_mask, t as int, s, row);
+            lemma_eval_node_write_above(nodes1, nodes2, len, read_mask, f as int, s, row);
         },
     }
 }
@@ -1413,9 +1685,22 @@ pub open spec fn node_reaches(nodes: Seq<ExprNode>, from: int, target: int) -> b
             | ExprNode::Mul(x, y)
             | ExprNode::Xor(x, y)
             | ExprNode::And(x, y)
-            | ExprNode::Or(x, y) => {
+            | ExprNode::Or(x, y)
+            | ExprNode::Eq(x, y)
+            | ExprNode::Lt(x, y)
+            | ExprNode::Slt(x, y) => {
                 ((x as int) < from && node_reaches(nodes, x as int, target))
                 || ((y as int) < from && node_reaches(nodes, y as int, target))
+            },
+            ExprNode::Shl(x, _)
+            | ExprNode::Shr(x, _)
+            | ExprNode::Sar(x, _) => {
+                (x as int) < from && node_reaches(nodes, x as int, target)
+            },
+            ExprNode::Select(c, t, f) => {
+                ((c as int) < from && node_reaches(nodes, c as int, target))
+                || ((t as int) < from && node_reaches(nodes, t as int, target))
+                || ((f as int) < from && node_reaches(nodes, f as int, target))
             },
         }
     }
@@ -1437,11 +1722,28 @@ proof fn lemma_node_reaches_trans(nodes: Seq<ExprNode>, a: int, b: int, c: int)
             | ExprNode::Mul(x, y)
             | ExprNode::Xor(x, y)
             | ExprNode::And(x, y)
-            | ExprNode::Or(x, y) => {
+            | ExprNode::Or(x, y)
+            | ExprNode::Eq(x, y)
+            | ExprNode::Lt(x, y)
+            | ExprNode::Slt(x, y) => {
                 if (x as int) < a && node_reaches(nodes, x as int, b) {
                     lemma_node_reaches_trans(nodes, x as int, b, c);
                 } else {
                     lemma_node_reaches_trans(nodes, y as int, b, c);
+                }
+            },
+            ExprNode::Shl(x, _)
+            | ExprNode::Shr(x, _)
+            | ExprNode::Sar(x, _) => {
+                lemma_node_reaches_trans(nodes, x as int, b, c);
+            },
+            ExprNode::Select(cond, t, f) => {
+                if (cond as int) < a && node_reaches(nodes, cond as int, b) {
+                    lemma_node_reaches_trans(nodes, cond as int, b, c);
+                } else if (t as int) < a && node_reaches(nodes, t as int, b) {
+                    lemma_node_reaches_trans(nodes, t as int, b, c);
+                } else {
+                    lemma_node_reaches_trans(nodes, f as int, b, c);
                 }
             },
         }
@@ -1491,6 +1793,33 @@ spec fn remapped_node_matches(
             && (remap[x as int] as int) < (remap[p] as int)
             && (remap[y as int] as int) < (remap[p] as int)
             && comp[remap[p] as int] == ExprNode::Or(remap[x as int], remap[y as int]),
+        ExprNode::Shl(x, imm) => (x as int) < p && imm < 64u8 && live[x as int]
+            && (remap[x as int] as int) < (remap[p] as int)
+            && comp[remap[p] as int] == ExprNode::Shl(remap[x as int], imm),
+        ExprNode::Shr(x, imm) => (x as int) < p && imm < 64u8 && live[x as int]
+            && (remap[x as int] as int) < (remap[p] as int)
+            && comp[remap[p] as int] == ExprNode::Shr(remap[x as int], imm),
+        ExprNode::Sar(x, imm) => (x as int) < p && imm < 64u8 && live[x as int]
+            && (remap[x as int] as int) < (remap[p] as int)
+            && comp[remap[p] as int] == ExprNode::Sar(remap[x as int], imm),
+        ExprNode::Eq(x, y) => (x as int) < p && (y as int) < p && live[x as int] && live[y as int]
+            && (remap[x as int] as int) < (remap[p] as int)
+            && (remap[y as int] as int) < (remap[p] as int)
+            && comp[remap[p] as int] == ExprNode::Eq(remap[x as int], remap[y as int]),
+        ExprNode::Lt(x, y) => (x as int) < p && (y as int) < p && live[x as int] && live[y as int]
+            && (remap[x as int] as int) < (remap[p] as int)
+            && (remap[y as int] as int) < (remap[p] as int)
+            && comp[remap[p] as int] == ExprNode::Lt(remap[x as int], remap[y as int]),
+        ExprNode::Slt(x, y) => (x as int) < p && (y as int) < p && live[x as int] && live[y as int]
+            && (remap[x as int] as int) < (remap[p] as int)
+            && (remap[y as int] as int) < (remap[p] as int)
+            && comp[remap[p] as int] == ExprNode::Slt(remap[x as int], remap[y as int]),
+        ExprNode::Select(c, t, f) => (c as int) < p && (t as int) < p && (f as int) < p
+            && live[c as int] && live[t as int] && live[f as int]
+            && (remap[c as int] as int) < (remap[p] as int)
+            && (remap[t as int] as int) < (remap[p] as int)
+            && (remap[f as int] as int) < (remap[p] as int)
+            && comp[remap[p] as int] == ExprNode::Select(remap[c as int], remap[t as int], remap[f as int]),
     }
 }
 
@@ -1630,6 +1959,32 @@ proof fn lemma_remapped_node_matches_cur(
                 && (new_remap[x as int] as int) < prev_clen
                 && (new_remap[y as int] as int) < prev_clen
                 && emitted == ExprNode::Or(new_remap[x as int], new_remap[y as int]),
+            ExprNode::Shl(x, imm) => live[x as int] && imm < 64u8
+                && (new_remap[x as int] as int) < prev_clen
+                && emitted == ExprNode::Shl(new_remap[x as int], imm),
+            ExprNode::Shr(x, imm) => live[x as int] && imm < 64u8
+                && (new_remap[x as int] as int) < prev_clen
+                && emitted == ExprNode::Shr(new_remap[x as int], imm),
+            ExprNode::Sar(x, imm) => live[x as int] && imm < 64u8
+                && (new_remap[x as int] as int) < prev_clen
+                && emitted == ExprNode::Sar(new_remap[x as int], imm),
+            ExprNode::Eq(x, y) => live[x as int] && live[y as int]
+                && (new_remap[x as int] as int) < prev_clen
+                && (new_remap[y as int] as int) < prev_clen
+                && emitted == ExprNode::Eq(new_remap[x as int], new_remap[y as int]),
+            ExprNode::Lt(x, y) => live[x as int] && live[y as int]
+                && (new_remap[x as int] as int) < prev_clen
+                && (new_remap[y as int] as int) < prev_clen
+                && emitted == ExprNode::Lt(new_remap[x as int], new_remap[y as int]),
+            ExprNode::Slt(x, y) => live[x as int] && live[y as int]
+                && (new_remap[x as int] as int) < prev_clen
+                && (new_remap[y as int] as int) < prev_clen
+                && emitted == ExprNode::Slt(new_remap[x as int], new_remap[y as int]),
+            ExprNode::Select(c, t, f) => live[c as int] && live[t as int] && live[f as int]
+                && (new_remap[c as int] as int) < prev_clen
+                && (new_remap[t as int] as int) < prev_clen
+                && (new_remap[f as int] as int) < prev_clen
+                && emitted == ExprNode::Select(new_remap[c as int], new_remap[t as int], new_remap[f as int]),
         },
     ensures
         remapped_node_matches(orig, new_c, new_remap, live, k),
@@ -1672,14 +2027,679 @@ proof fn lemma_node_reaches_remap(
             | ExprNode::Mul(x, y)
             | ExprNode::Xor(x, y)
             | ExprNode::And(x, y)
-            | ExprNode::Or(x, y) => {
+            | ExprNode::Or(x, y)
+            | ExprNode::Eq(x, y)
+            | ExprNode::Lt(x, y)
+            | ExprNode::Slt(x, y) => {
                 if (x as int) < from && node_reaches(orig, x as int, target) {
                     lemma_node_reaches_remap(orig, comp, remap, live, mid_len, comp_len, x as int, target);
                 } else {
                     lemma_node_reaches_remap(orig, comp, remap, live, mid_len, comp_len, y as int, target);
                 }
             },
+            ExprNode::Shl(x, _)
+            | ExprNode::Shr(x, _)
+            | ExprNode::Sar(x, _) => {
+                lemma_node_reaches_remap(orig, comp, remap, live, mid_len, comp_len, x as int, target);
+            },
+            ExprNode::Select(c, t, f) => {
+                if (c as int) < from && node_reaches(orig, c as int, target) {
+                    lemma_node_reaches_remap(orig, comp, remap, live, mid_len, comp_len, c as int, target);
+                } else if (t as int) < from && node_reaches(orig, t as int, target) {
+                    lemma_node_reaches_remap(orig, comp, remap, live, mid_len, comp_len, t as int, target);
+                } else {
+                    lemma_node_reaches_remap(orig, comp, remap, live, mid_len, comp_len, f as int, target);
+                }
+            },
         }
+    }
+}
+
+/// Single-node Pass-1 folding for original 8 ExprNode ops (Const, ReadCol, Add..Or).
+fn opt_fold_orig_step(
+    b: &BlockIr,
+    i: usize,
+    out_nodes: &mut [ExprNode; MAX_NODES],
+    out_len: &mut usize,
+    remap: &mut [u8; MAX_NODES],
+)
+    requires
+        b.wf(),
+        0 <= i < b.node_count_spec(),
+        match b.nodes_spec()[i as int] {
+            ExprNode::Const(_) | ExprNode::ReadCol(_)
+            | ExprNode::Add(_, _) | ExprNode::Sub(_, _) | ExprNode::Mul(_, _)
+            | ExprNode::Xor(_, _) | ExprNode::And(_, _) | ExprNode::Or(_, _) => true,
+            _ => false,
+        },
+        0 <= *old(out_len) <= i,
+        old(out_nodes)@.len() == MAX_NODES,
+        old(remap)@.len() == MAX_NODES,
+        forall|k: int| 0 <= k < *old(out_len) ==> node_wf_at(old(out_nodes)@[k], k, b.read_mask_spec()),
+        forall|j: int| 0 <= j < i ==> (old(remap)@[j] as int) < *old(out_len),
+        forall|j: int, s: Seq<Seq<u64>>, nrows: int, row: int|
+            0 <= j < i && table_wf(s, nrows) && 0 <= row < nrows ==>
+                eval_node(old(out_nodes)@, old(remap)@[j] as int, s, row)
+                == eval_node(b.nodes_spec(), j, s, row),
+    ensures
+        *old(out_len) <= *final(out_len) <= *old(out_len) + 1,
+        final(out_nodes)@.len() == MAX_NODES,
+        final(remap)@.len() == MAX_NODES,
+        forall|k: int| 0 <= k < *final(out_len) ==> node_wf_at(final(out_nodes)@[k], k, b.read_mask_spec()),
+        nodes_prefix_cost(final(out_nodes)@, *final(out_len) as int)
+            <= nodes_prefix_cost(old(out_nodes)@, *old(out_len) as int) + node_op_cost(b.nodes_spec()[i as int]),
+        forall|j: int| 0 <= j < i + 1 ==> (final(remap)@[j] as int) < *final(out_len),
+        forall|j: int, s: Seq<Seq<u64>>, nrows: int, row: int|
+            0 <= j < i + 1 && table_wf(s, nrows) && 0 <= row < nrows ==>
+                eval_node(final(out_nodes)@, final(remap)@[j] as int, s, row)
+                == eval_node(b.nodes_spec(), j, s, row),
+{
+    proof {
+        use_type_invariant(b);
+        assert(node_wf_at(b.nodes@[i as int], i as int, b.read_mask));
+    }
+    let ghost prev_out = out_nodes@;
+    let ghost prev_len = *out_len as int;
+    let ghost prev_remap = remap@;
+
+    let mut reused: Option<u8> = None;
+    let mut new_node: ExprNode = b.nodes[i];
+
+    match b.nodes[i] {
+        ExprNode::Const(v) => { new_node = ExprNode::Const(v); },
+        ExprNode::ReadCol(c) => { new_node = ExprNode::ReadCol(c); },
+        ExprNode::Add(a, c) => {
+            let ra = remap[a as usize];
+            let rc = remap[c as usize];
+            match (out_nodes[ra as usize], out_nodes[rc as usize]) {
+                (ExprNode::Const(va), ExprNode::Const(vc)) => {
+                    new_node = ExprNode::Const(wrapping_add_u64(va, vc));
+                },
+                (_, ExprNode::Const(0u64)) => { reused = Some(ra); },
+                (ExprNode::Const(0u64), _) => { reused = Some(rc); },
+                _ => { new_node = ExprNode::Add(ra, rc); },
+            }
+        },
+        ExprNode::Sub(a, c) => {
+            let ra = remap[a as usize];
+            let rc = remap[c as usize];
+            if ra == rc {
+                new_node = ExprNode::Const(0u64);
+            } else {
+                match (out_nodes[ra as usize], out_nodes[rc as usize]) {
+                    (ExprNode::Const(va), ExprNode::Const(vc)) => {
+                        new_node = ExprNode::Const(wrapping_sub_u64(va, vc));
+                    },
+                    (_, ExprNode::Const(0u64)) => { reused = Some(ra); },
+                    _ => { new_node = ExprNode::Sub(ra, rc); },
+                }
+            }
+        },
+        ExprNode::Mul(a, c) => {
+            let ra = remap[a as usize];
+            let rc = remap[c as usize];
+            match (out_nodes[ra as usize], out_nodes[rc as usize]) {
+                (ExprNode::Const(va), ExprNode::Const(vc)) => {
+                    new_node = ExprNode::Const(wrapping_mul_u64(va, vc));
+                },
+                (_, ExprNode::Const(0u64)) | (ExprNode::Const(0u64), _) => {
+                    new_node = ExprNode::Const(0u64);
+                },
+                (_, ExprNode::Const(1u64)) => { reused = Some(ra); },
+                (ExprNode::Const(1u64), _) => { reused = Some(rc); },
+                _ => { new_node = ExprNode::Mul(ra, rc); },
+            }
+        },
+        ExprNode::Xor(a, c) => {
+            let ra = remap[a as usize];
+            let rc = remap[c as usize];
+            if ra == rc {
+                new_node = ExprNode::Const(0u64);
+            } else {
+                match (out_nodes[ra as usize], out_nodes[rc as usize]) {
+                    (ExprNode::Const(va), ExprNode::Const(vc)) => {
+                        new_node = ExprNode::Const(va ^ vc);
+                    },
+                    (_, ExprNode::Const(0u64)) => { reused = Some(ra); },
+                    (ExprNode::Const(0u64), _) => { reused = Some(rc); },
+                    _ => { new_node = ExprNode::Xor(ra, rc); },
+                }
+            }
+        },
+        ExprNode::And(a, c) => {
+            let ra = remap[a as usize];
+            let rc = remap[c as usize];
+            if ra == rc {
+                reused = Some(ra);
+            } else {
+                match (out_nodes[ra as usize], out_nodes[rc as usize]) {
+                    (ExprNode::Const(va), ExprNode::Const(vc)) => {
+                        new_node = ExprNode::Const(va & vc);
+                    },
+                    (_, ExprNode::Const(0u64)) | (ExprNode::Const(0u64), _) => {
+                        new_node = ExprNode::Const(0u64);
+                    },
+                    (_, ExprNode::Const(u64::MAX)) => { reused = Some(ra); },
+                    (ExprNode::Const(u64::MAX), _) => { reused = Some(rc); },
+                    _ => { new_node = ExprNode::And(ra, rc); },
+                }
+            }
+        },
+        ExprNode::Or(a, c) => {
+            let ra = remap[a as usize];
+            let rc = remap[c as usize];
+            if ra == rc {
+                reused = Some(ra);
+            } else {
+                match (out_nodes[ra as usize], out_nodes[rc as usize]) {
+                    (ExprNode::Const(va), ExprNode::Const(vc)) => {
+                        new_node = ExprNode::Const(va | vc);
+                    },
+                    (_, ExprNode::Const(u64::MAX)) | (ExprNode::Const(u64::MAX), _) => {
+                        new_node = ExprNode::Const(u64::MAX);
+                    },
+                    (_, ExprNode::Const(0u64)) => { reused = Some(ra); },
+                    (ExprNode::Const(0u64), _) => { reused = Some(rc); },
+                    _ => { new_node = ExprNode::Or(ra, rc); },
+                }
+            }
+        },
+        _ => {},
+    }
+
+    match reused {
+        Some(idx_u8) => {
+            remap[i] = idx_u8;
+            proof {
+                assert forall|s: Seq<Seq<u64>>, nrows: int, row: int|
+                    table_wf(s, nrows) && 0 <= row < nrows implies
+                    eval_node(out_nodes@, idx_u8 as int, s, row) == eval_node(b.nodes@, i as int, s, row)
+                by {
+                    match b.nodes@[i as int] {
+                        ExprNode::Add(a, c) => {
+                            assert(eval_node(prev_out, prev_remap[a as int] as int, s, row) == eval_node(b.nodes@, a as int, s, row));
+                            assert(eval_node(prev_out, prev_remap[c as int] as int, s, row) == eval_node(b.nodes@, c as int, s, row));
+                            lemma_ring_add_zero(eval_node(b.nodes@, a as int, s, row));
+                            lemma_ring_add_zero(eval_node(b.nodes@, c as int, s, row));
+                        },
+                        ExprNode::Sub(a, c) => {
+                            assert(eval_node(prev_out, prev_remap[a as int] as int, s, row) == eval_node(b.nodes@, a as int, s, row));
+                            assert(eval_node(prev_out, prev_remap[c as int] as int, s, row) == eval_node(b.nodes@, c as int, s, row));
+                            lemma_ring_sub_zero(eval_node(b.nodes@, a as int, s, row));
+                        },
+                        ExprNode::Mul(a, c) => {
+                            assert(eval_node(prev_out, prev_remap[a as int] as int, s, row) == eval_node(b.nodes@, a as int, s, row));
+                            assert(eval_node(prev_out, prev_remap[c as int] as int, s, row) == eval_node(b.nodes@, c as int, s, row));
+                            lemma_ring_mul_one(eval_node(b.nodes@, a as int, s, row));
+                            lemma_ring_mul_one(eval_node(b.nodes@, c as int, s, row));
+                        },
+                        ExprNode::Xor(a, c) => {
+                            assert(eval_node(prev_out, prev_remap[a as int] as int, s, row) == eval_node(b.nodes@, a as int, s, row));
+                            assert(eval_node(prev_out, prev_remap[c as int] as int, s, row) == eval_node(b.nodes@, c as int, s, row));
+                            lemma_bool_xor_zero(eval_node(b.nodes@, a as int, s, row));
+                            lemma_bool_xor_zero(eval_node(b.nodes@, c as int, s, row));
+                        },
+                        ExprNode::And(a, c) => {
+                            assert(eval_node(prev_out, prev_remap[a as int] as int, s, row) == eval_node(b.nodes@, a as int, s, row));
+                            assert(eval_node(prev_out, prev_remap[c as int] as int, s, row) == eval_node(b.nodes@, c as int, s, row));
+                            lemma_bool_and_self(eval_node(b.nodes@, a as int, s, row));
+                            lemma_bool_and_all_ones(eval_node(b.nodes@, a as int, s, row));
+                            lemma_bool_and_all_ones(eval_node(b.nodes@, c as int, s, row));
+                        },
+                        ExprNode::Or(a, c) => {
+                            assert(eval_node(prev_out, prev_remap[a as int] as int, s, row) == eval_node(b.nodes@, a as int, s, row));
+                            assert(eval_node(prev_out, prev_remap[c as int] as int, s, row) == eval_node(b.nodes@, c as int, s, row));
+                            lemma_bool_or_self(eval_node(b.nodes@, a as int, s, row));
+                            lemma_bool_or_zero(eval_node(b.nodes@, a as int, s, row));
+                            lemma_bool_or_zero(eval_node(b.nodes@, c as int, s, row));
+                        },
+                        _ => {},
+                    }
+                };
+            }
+        },
+        None => {
+            let cur_len = *out_len;
+            out_nodes[cur_len] = new_node;
+            remap[i] = cur_len as u8;
+            *out_len = cur_len + 1;
+            proof {
+                lemma_prefix_cost_write_above(prev_out, out_nodes@, prev_len);
+                assert(nodes_prefix_cost(out_nodes@, *out_len as int)
+                    == nodes_prefix_cost(prev_out, prev_len) + node_op_cost(new_node));
+                assert(node_op_cost(new_node) <= node_op_cost(b.nodes@[i as int]));
+                assert forall|j: int, s: Seq<Seq<u64>>, nrows: int, row: int|
+                    0 <= j < i && table_wf(s, nrows) && 0 <= row < nrows implies
+                    eval_node(out_nodes@, remap@[j] as int, s, row) == eval_node(b.nodes@, j, s, row)
+                by {
+                    assert(remap@[j] == prev_remap[j]);
+                    lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, prev_remap[j] as int, s, row);
+                };
+                assert forall|s: Seq<Seq<u64>>, nrows: int, row: int|
+                    table_wf(s, nrows) && 0 <= row < nrows implies
+                    eval_node(out_nodes@, prev_len, s, row) == eval_node(b.nodes@, i as int, s, row)
+                by {
+                    match b.nodes@[i as int] {
+                        ExprNode::Const(_) | ExprNode::ReadCol(_) => {},
+                        ExprNode::Add(a, c) => {
+                            let ra = prev_remap[a as int] as int;
+                            let rc = prev_remap[c as int] as int;
+                            assert(eval_node(prev_out, ra, s, row) == eval_node(b.nodes@, a as int, s, row));
+                            assert(eval_node(prev_out, rc, s, row) == eval_node(b.nodes@, c as int, s, row));
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, ra, s, row);
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rc, s, row);
+                        },
+                        ExprNode::Sub(a, c) => {
+                            let ra = prev_remap[a as int] as int;
+                            let rc = prev_remap[c as int] as int;
+                            assert(eval_node(prev_out, ra, s, row) == eval_node(b.nodes@, a as int, s, row));
+                            assert(eval_node(prev_out, rc, s, row) == eval_node(b.nodes@, c as int, s, row));
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, ra, s, row);
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rc, s, row);
+                            lemma_ring_sub_self(eval_node(b.nodes@, a as int, s, row));
+                        },
+                        ExprNode::Mul(a, c) => {
+                            let ra = prev_remap[a as int] as int;
+                            let rc = prev_remap[c as int] as int;
+                            assert(eval_node(prev_out, ra, s, row) == eval_node(b.nodes@, a as int, s, row));
+                            assert(eval_node(prev_out, rc, s, row) == eval_node(b.nodes@, c as int, s, row));
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, ra, s, row);
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rc, s, row);
+                            lemma_ring_mul_zero(eval_node(b.nodes@, a as int, s, row));
+                            lemma_ring_mul_zero(eval_node(b.nodes@, c as int, s, row));
+                        },
+                        ExprNode::Xor(a, c) => {
+                            let ra = prev_remap[a as int] as int;
+                            let rc = prev_remap[c as int] as int;
+                            assert(eval_node(prev_out, ra, s, row) == eval_node(b.nodes@, a as int, s, row));
+                            assert(eval_node(prev_out, rc, s, row) == eval_node(b.nodes@, c as int, s, row));
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, ra, s, row);
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rc, s, row);
+                            lemma_bool_xor_self(eval_node(b.nodes@, a as int, s, row));
+                        },
+                        ExprNode::And(a, c) => {
+                            let ra = prev_remap[a as int] as int;
+                            let rc = prev_remap[c as int] as int;
+                            assert(eval_node(prev_out, ra, s, row) == eval_node(b.nodes@, a as int, s, row));
+                            assert(eval_node(prev_out, rc, s, row) == eval_node(b.nodes@, c as int, s, row));
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, ra, s, row);
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rc, s, row);
+                            lemma_bool_and_zero(eval_node(b.nodes@, a as int, s, row));
+                            lemma_bool_and_zero(eval_node(b.nodes@, c as int, s, row));
+                        },
+                        ExprNode::Or(a, c) => {
+                            let ra = prev_remap[a as int] as int;
+                            let rc = prev_remap[c as int] as int;
+                            assert(eval_node(prev_out, ra, s, row) == eval_node(b.nodes@, a as int, s, row));
+                            assert(eval_node(prev_out, rc, s, row) == eval_node(b.nodes@, c as int, s, row));
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, ra, s, row);
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rc, s, row);
+                            lemma_bool_or_all_ones(eval_node(b.nodes@, a as int, s, row));
+                            lemma_bool_or_all_ones(eval_node(b.nodes@, c as int, s, row));
+                        },
+                        _ => {},
+                    }
+                };
+            }
+        },
+    }
+}
+
+/// Single-node Pass-1 folding for Stage B2 deterministic fixed-point ops (Shl..Select).
+fn opt_fold_ext_step(
+    b: &BlockIr,
+    i: usize,
+    out_nodes: &mut [ExprNode; MAX_NODES],
+    out_len: &mut usize,
+    remap: &mut [u8; MAX_NODES],
+)
+    requires
+        b.wf(),
+        0 <= i < b.node_count_spec(),
+        match b.nodes_spec()[i as int] {
+            ExprNode::Shl(_, _) | ExprNode::Shr(_, _) | ExprNode::Sar(_, _)
+            | ExprNode::Eq(_, _) | ExprNode::Lt(_, _) | ExprNode::Slt(_, _)
+            | ExprNode::Select(_, _, _) => true,
+            _ => false,
+        },
+        0 <= *old(out_len) <= i,
+        old(out_nodes)@.len() == MAX_NODES,
+        old(remap)@.len() == MAX_NODES,
+        forall|k: int| 0 <= k < *old(out_len) ==> node_wf_at(old(out_nodes)@[k], k, b.read_mask_spec()),
+        forall|j: int| 0 <= j < i ==> (old(remap)@[j] as int) < *old(out_len),
+        forall|j: int, s: Seq<Seq<u64>>, nrows: int, row: int|
+            0 <= j < i && table_wf(s, nrows) && 0 <= row < nrows ==>
+                eval_node(old(out_nodes)@, old(remap)@[j] as int, s, row)
+                == eval_node(b.nodes_spec(), j, s, row),
+    ensures
+        *old(out_len) <= *final(out_len) <= *old(out_len) + 1,
+        final(out_nodes)@.len() == MAX_NODES,
+        final(remap)@.len() == MAX_NODES,
+        forall|k: int| 0 <= k < *final(out_len) ==> node_wf_at(final(out_nodes)@[k], k, b.read_mask_spec()),
+        nodes_prefix_cost(final(out_nodes)@, *final(out_len) as int)
+            <= nodes_prefix_cost(old(out_nodes)@, *old(out_len) as int) + node_op_cost(b.nodes_spec()[i as int]),
+        forall|j: int| 0 <= j < i + 1 ==> (final(remap)@[j] as int) < *final(out_len),
+        forall|j: int, s: Seq<Seq<u64>>, nrows: int, row: int|
+            0 <= j < i + 1 && table_wf(s, nrows) && 0 <= row < nrows ==>
+                eval_node(final(out_nodes)@, final(remap)@[j] as int, s, row)
+                == eval_node(b.nodes_spec(), j, s, row),
+{
+    proof {
+        use_type_invariant(b);
+        assert(node_wf_at(b.nodes@[i as int], i as int, b.read_mask));
+    }
+    let ghost prev_out = out_nodes@;
+    let ghost prev_len = *out_len as int;
+    let ghost prev_remap = remap@;
+
+    let mut reused: Option<u8> = None;
+    let mut new_node: ExprNode = b.nodes[i];
+
+    match b.nodes[i] {
+        ExprNode::Shl(a, imm) => {
+            let ra = remap[a as usize];
+            if imm == 0u8 {
+                reused = Some(ra);
+            } else {
+                match out_nodes[ra as usize] {
+                    ExprNode::Const(va) => {
+                        new_node = ExprNode::Const(wrapping_shl_u64(va, imm));
+                    },
+                    _ => { new_node = ExprNode::Shl(ra, imm); },
+                }
+            }
+        },
+        ExprNode::Shr(a, imm) => {
+            let ra = remap[a as usize];
+            if imm == 0u8 {
+                reused = Some(ra);
+            } else {
+                match out_nodes[ra as usize] {
+                    ExprNode::Const(va) => {
+                        new_node = ExprNode::Const(wrapping_shr_u64(va, imm));
+                    },
+                    _ => { new_node = ExprNode::Shr(ra, imm); },
+                }
+            }
+        },
+        ExprNode::Sar(a, imm) => {
+            let ra = remap[a as usize];
+            if imm == 0u8 {
+                reused = Some(ra);
+            } else {
+                match out_nodes[ra as usize] {
+                    ExprNode::Const(va) => {
+                        new_node = ExprNode::Const(wrapping_sar_u64(va, imm));
+                    },
+                    _ => { new_node = ExprNode::Sar(ra, imm); },
+                }
+            }
+        },
+        ExprNode::Eq(a, c) => {
+            let ra = remap[a as usize];
+            let rc = remap[c as usize];
+            if ra == rc {
+                new_node = ExprNode::Const(1u64);
+            } else {
+                match (out_nodes[ra as usize], out_nodes[rc as usize]) {
+                    (ExprNode::Const(va), ExprNode::Const(vc)) => {
+                        new_node = ExprNode::Const(eq_u64(va, vc));
+                    },
+                    _ => { new_node = ExprNode::Eq(ra, rc); },
+                }
+            }
+        },
+        ExprNode::Lt(a, c) => {
+            let ra = remap[a as usize];
+            let rc = remap[c as usize];
+            if ra == rc {
+                new_node = ExprNode::Const(0u64);
+            } else {
+                match (out_nodes[ra as usize], out_nodes[rc as usize]) {
+                    (ExprNode::Const(va), ExprNode::Const(vc)) => {
+                        new_node = ExprNode::Const(lt_u64(va, vc));
+                    },
+                    _ => { new_node = ExprNode::Lt(ra, rc); },
+                }
+            }
+        },
+        ExprNode::Slt(a, c) => {
+            let ra = remap[a as usize];
+            let rc = remap[c as usize];
+            if ra == rc {
+                new_node = ExprNode::Const(0u64);
+            } else {
+                match (out_nodes[ra as usize], out_nodes[rc as usize]) {
+                    (ExprNode::Const(va), ExprNode::Const(vc)) => {
+                        new_node = ExprNode::Const(slt_u64(va, vc));
+                    },
+                    _ => { new_node = ExprNode::Slt(ra, rc); },
+                }
+            }
+        },
+        ExprNode::Select(cond, t, f) => {
+            let rc = remap[cond as usize];
+            let rt = remap[t as usize];
+            let rf = remap[f as usize];
+            if rt == rf {
+                reused = Some(rt);
+            } else {
+                match out_nodes[rc as usize] {
+                    ExprNode::Const(vc) => {
+                        if vc != 0u64 { reused = Some(rt); } else { reused = Some(rf); }
+                    },
+                    _ => { new_node = ExprNode::Select(rc, rt, rf); },
+                }
+            }
+        },
+        _ => {},
+    }
+
+    match reused {
+        Some(idx_u8) => {
+            remap[i] = idx_u8;
+            proof {
+                assert forall|s: Seq<Seq<u64>>, nrows: int, row: int|
+                    table_wf(s, nrows) && 0 <= row < nrows implies
+                    eval_node(out_nodes@, idx_u8 as int, s, row) == eval_node(b.nodes@, i as int, s, row)
+                by {
+                    match b.nodes@[i as int] {
+                        ExprNode::Shl(a, _) | ExprNode::Shr(a, _) | ExprNode::Sar(a, _) => {
+                            assert(eval_node(prev_out, prev_remap[a as int] as int, s, row) == eval_node(b.nodes@, a as int, s, row));
+                            lemma_shift_zero(eval_node(b.nodes@, a as int, s, row));
+                        },
+                        ExprNode::Select(cond, t, f) => {
+                            assert(eval_node(prev_out, prev_remap[cond as int] as int, s, row) == eval_node(b.nodes@, cond as int, s, row));
+                            assert(eval_node(prev_out, prev_remap[t as int] as int, s, row) == eval_node(b.nodes@, t as int, s, row));
+                            assert(eval_node(prev_out, prev_remap[f as int] as int, s, row) == eval_node(b.nodes@, f as int, s, row));
+                        },
+                        _ => {},
+                    }
+                };
+            }
+        },
+        None => {
+            let cur_len = *out_len;
+            out_nodes[cur_len] = new_node;
+            remap[i] = cur_len as u8;
+            *out_len = cur_len + 1;
+            proof {
+                lemma_prefix_cost_write_above(prev_out, out_nodes@, prev_len);
+                assert(nodes_prefix_cost(out_nodes@, *out_len as int)
+                    == nodes_prefix_cost(prev_out, prev_len) + node_op_cost(new_node));
+                assert(node_op_cost(new_node) <= node_op_cost(b.nodes@[i as int]));
+                assert forall|j: int, s: Seq<Seq<u64>>, nrows: int, row: int|
+                    0 <= j < i && table_wf(s, nrows) && 0 <= row < nrows implies
+                    eval_node(out_nodes@, remap@[j] as int, s, row) == eval_node(b.nodes@, j, s, row)
+                by {
+                    assert(remap@[j] == prev_remap[j]);
+                    lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, prev_remap[j] as int, s, row);
+                };
+                assert forall|s: Seq<Seq<u64>>, nrows: int, row: int|
+                    table_wf(s, nrows) && 0 <= row < nrows implies
+                    eval_node(out_nodes@, prev_len, s, row) == eval_node(b.nodes@, i as int, s, row)
+                by {
+                    match b.nodes@[i as int] {
+                        ExprNode::Shl(a, _) | ExprNode::Shr(a, _) | ExprNode::Sar(a, _) => {
+                            let ra = prev_remap[a as int] as int;
+                            assert(eval_node(prev_out, ra, s, row) == eval_node(b.nodes@, a as int, s, row));
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, ra, s, row);
+                        },
+                        ExprNode::Eq(a, c) | ExprNode::Lt(a, c) | ExprNode::Slt(a, c) => {
+                            let ra = prev_remap[a as int] as int;
+                            let rc = prev_remap[c as int] as int;
+                            assert(eval_node(prev_out, ra, s, row) == eval_node(b.nodes@, a as int, s, row));
+                            assert(eval_node(prev_out, rc, s, row) == eval_node(b.nodes@, c as int, s, row));
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, ra, s, row);
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rc, s, row);
+                        },
+                        ExprNode::Select(cond, t, f) => {
+                            let rc = prev_remap[cond as int] as int;
+                            let rt = prev_remap[t as int] as int;
+                            let rf = prev_remap[f as int] as int;
+                            assert(eval_node(prev_out, rc, s, row) == eval_node(b.nodes@, cond as int, s, row));
+                            assert(eval_node(prev_out, rt, s, row) == eval_node(b.nodes@, t as int, s, row));
+                            assert(eval_node(prev_out, rf, s, row) == eval_node(b.nodes@, f as int, s, row));
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rc, s, row);
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rt, s, row);
+                            lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rf, s, row);
+                        },
+                        _ => {},
+                    }
+                };
+            }
+        },
+    }
+}
+
+fn opt_fold_step(
+    b: &BlockIr,
+    i: usize,
+    out_nodes: &mut [ExprNode; MAX_NODES],
+    out_len: &mut usize,
+    remap: &mut [u8; MAX_NODES],
+)
+    requires
+        b.wf(),
+        0 <= i < b.node_count_spec(),
+        0 <= *old(out_len) <= i,
+        old(out_nodes)@.len() == MAX_NODES,
+        old(remap)@.len() == MAX_NODES,
+        forall|k: int| 0 <= k < *old(out_len) ==> node_wf_at(old(out_nodes)@[k], k, b.read_mask_spec()),
+        forall|j: int| 0 <= j < i ==> (old(remap)@[j] as int) < *old(out_len),
+        forall|j: int, s: Seq<Seq<u64>>, nrows: int, row: int|
+            0 <= j < i && table_wf(s, nrows) && 0 <= row < nrows ==>
+                eval_node(old(out_nodes)@, old(remap)@[j] as int, s, row)
+                == eval_node(b.nodes_spec(), j, s, row),
+    ensures
+        *old(out_len) <= *final(out_len) <= *old(out_len) + 1,
+        final(out_nodes)@.len() == MAX_NODES,
+        final(remap)@.len() == MAX_NODES,
+        forall|k: int| 0 <= k < *final(out_len) ==> node_wf_at(final(out_nodes)@[k], k, b.read_mask_spec()),
+        nodes_prefix_cost(final(out_nodes)@, *final(out_len) as int)
+            <= nodes_prefix_cost(old(out_nodes)@, *old(out_len) as int) + node_op_cost(b.nodes_spec()[i as int]),
+        forall|j: int| 0 <= j < i + 1 ==> (final(remap)@[j] as int) < *final(out_len),
+        forall|j: int, s: Seq<Seq<u64>>, nrows: int, row: int|
+            0 <= j < i + 1 && table_wf(s, nrows) && 0 <= row < nrows ==>
+                eval_node(final(out_nodes)@, final(remap)@[j] as int, s, row)
+                == eval_node(b.nodes_spec(), j, s, row),
+{
+    match b.nodes[i] {
+        ExprNode::Const(_) | ExprNode::ReadCol(_)
+        | ExprNode::Add(_, _) | ExprNode::Sub(_, _) | ExprNode::Mul(_, _)
+        | ExprNode::Xor(_, _) | ExprNode::And(_, _) | ExprNode::Or(_, _) => {
+            opt_fold_orig_step(b, i, out_nodes, out_len, remap);
+        },
+        _ => {
+            opt_fold_ext_step(b, i, out_nodes, out_len, remap);
+        },
+    }
+}
+
+/// Proof helper for Pass 3 compaction eval preservation (keeps optimize_block loop Z3-fast).
+proof fn lemma_compact_eval_cur(
+    out_nodes: Seq<ExprNode>,
+    prev_c: Seq<ExprNode>,
+    compact_nodes: Seq<ExprNode>,
+    prev_cremap: Seq<u8>,
+    live: Seq<bool>,
+    prev_clen: int,
+    prev_crm: u8,
+    compact_read_mask: u8,
+    k: int,
+    read_mask: u8,
+    s: Seq<Seq<u64>>,
+    nrows: int,
+    row: int,
+)
+    requires
+        0 <= k < MAX_NODES,
+        0 <= prev_clen < MAX_NODES,
+        out_nodes.len() == MAX_NODES,
+        prev_c.len() == MAX_NODES,
+        compact_nodes.len() == MAX_NODES,
+        prev_cremap.len() == MAX_NODES,
+        live.len() == MAX_NODES,
+        table_wf(s, nrows),
+        0 <= row < nrows,
+        node_wf_at(out_nodes[k], k, read_mask),
+        forall|p: int| 0 <= p < prev_clen ==> prev_c[p] == compact_nodes[p],
+        forall|p: int| 0 <= p < prev_clen ==> node_wf_at(prev_c[p], p, prev_crm),
+        forall|p: int| 0 <= p < k && live[p] ==> (prev_cremap[p] as int) < prev_clen,
+        forall|p: int| 0 <= p < k && live[p] ==>
+            eval_node(prev_c, prev_cremap[p] as int, s, row) == eval_node(out_nodes, p, s, row),
+        match out_nodes[k] {
+            ExprNode::Const(v) => compact_nodes[prev_clen] == ExprNode::Const(v),
+            ExprNode::ReadCol(c) => compact_nodes[prev_clen] == ExprNode::ReadCol(c),
+            ExprNode::Add(x, y) => live[x as int] && live[y as int] && compact_nodes[prev_clen] == ExprNode::Add(prev_cremap[x as int], prev_cremap[y as int]),
+            ExprNode::Sub(x, y) => live[x as int] && live[y as int] && compact_nodes[prev_clen] == ExprNode::Sub(prev_cremap[x as int], prev_cremap[y as int]),
+            ExprNode::Mul(x, y) => live[x as int] && live[y as int] && compact_nodes[prev_clen] == ExprNode::Mul(prev_cremap[x as int], prev_cremap[y as int]),
+            ExprNode::Xor(x, y) => live[x as int] && live[y as int] && compact_nodes[prev_clen] == ExprNode::Xor(prev_cremap[x as int], prev_cremap[y as int]),
+            ExprNode::And(x, y) => live[x as int] && live[y as int] && compact_nodes[prev_clen] == ExprNode::And(prev_cremap[x as int], prev_cremap[y as int]),
+            ExprNode::Or(x, y) => live[x as int] && live[y as int] && compact_nodes[prev_clen] == ExprNode::Or(prev_cremap[x as int], prev_cremap[y as int]),
+            ExprNode::Shl(x, imm) => live[x as int] && compact_nodes[prev_clen] == ExprNode::Shl(prev_cremap[x as int], imm),
+            ExprNode::Shr(x, imm) => live[x as int] && compact_nodes[prev_clen] == ExprNode::Shr(prev_cremap[x as int], imm),
+            ExprNode::Sar(x, imm) => live[x as int] && compact_nodes[prev_clen] == ExprNode::Sar(prev_cremap[x as int], imm),
+            ExprNode::Eq(x, y) => live[x as int] && live[y as int] && compact_nodes[prev_clen] == ExprNode::Eq(prev_cremap[x as int], prev_cremap[y as int]),
+            ExprNode::Lt(x, y) => live[x as int] && live[y as int] && compact_nodes[prev_clen] == ExprNode::Lt(prev_cremap[x as int], prev_cremap[y as int]),
+            ExprNode::Slt(x, y) => live[x as int] && live[y as int] && compact_nodes[prev_clen] == ExprNode::Slt(prev_cremap[x as int], prev_cremap[y as int]),
+            ExprNode::Select(c, t, f) => live[c as int] && live[t as int] && live[f as int]
+                && compact_nodes[prev_clen] == ExprNode::Select(prev_cremap[c as int], prev_cremap[t as int], prev_cremap[f as int]),
+        },
+        mask_subset(prev_crm, compact_read_mask),
+    ensures
+        eval_node(compact_nodes, prev_clen, s, row) == eval_node(out_nodes, k, s, row),
+{
+    match out_nodes[k] {
+        ExprNode::Const(_) | ExprNode::ReadCol(_) => {},
+        ExprNode::Add(x, y)
+        | ExprNode::Sub(x, y)
+        | ExprNode::Mul(x, y)
+        | ExprNode::Xor(x, y)
+        | ExprNode::And(x, y)
+        | ExprNode::Or(x, y)
+        | ExprNode::Eq(x, y)
+        | ExprNode::Lt(x, y)
+        | ExprNode::Slt(x, y) => {
+            let rx = prev_cremap[x as int] as int;
+            let ry = prev_cremap[y as int] as int;
+            lemma_eval_node_write_above(prev_c, compact_nodes, prev_clen, prev_crm, rx, s, row);
+            lemma_eval_node_write_above(prev_c, compact_nodes, prev_clen, prev_crm, ry, s, row);
+        },
+        ExprNode::Shl(x, _)
+        | ExprNode::Shr(x, _)
+        | ExprNode::Sar(x, _) => {
+            let rx = prev_cremap[x as int] as int;
+            lemma_eval_node_write_above(prev_c, compact_nodes, prev_clen, prev_crm, rx, s, row);
+        },
+        ExprNode::Select(c, t, f) => {
+            let rc = prev_cremap[c as int] as int;
+            let rt = prev_cremap[t as int] as int;
+            let rf = prev_cremap[f as int] as int;
+            lemma_eval_node_write_above(prev_c, compact_nodes, prev_clen, prev_crm, rc, s, row);
+            lemma_eval_node_write_above(prev_c, compact_nodes, prev_clen, prev_crm, rt, s, row);
+            lemma_eval_node_write_above(prev_c, compact_nodes, prev_clen, prev_crm, rf, s, row);
+        },
     }
 }
 
@@ -1731,251 +2751,7 @@ pub fn optimize_block(b: &BlockIr) -> (opt: BlockIr)
                     == eval_node(b.nodes@, j, s, row),
         decreases b.node_count - i,
     {
-        proof {
-            assert(node_wf_at(b.nodes@[i as int], i as int, b.read_mask));
-        }
-        let ghost prev_out = out_nodes@;
-        let ghost prev_len = out_len as int;
-        let ghost prev_remap = remap@;
-
-        let mut reused: Option<u8> = None;
-        let mut new_node: ExprNode = b.nodes[i];
-
-        match b.nodes[i] {
-            ExprNode::Const(v) => { new_node = ExprNode::Const(v); },
-            ExprNode::ReadCol(c) => { new_node = ExprNode::ReadCol(c); },
-            ExprNode::Add(a, c) => {
-                let ra = remap[a as usize];
-                let rc = remap[c as usize];
-                match (out_nodes[ra as usize], out_nodes[rc as usize]) {
-                    (ExprNode::Const(va), ExprNode::Const(vc)) => {
-                        new_node = ExprNode::Const(wrapping_add_u64(va, vc));
-                    },
-                    (_, ExprNode::Const(0u64)) => { reused = Some(ra); },
-                    (ExprNode::Const(0u64), _) => { reused = Some(rc); },
-                    _ => { new_node = ExprNode::Add(ra, rc); },
-                }
-            },
-            ExprNode::Sub(a, c) => {
-                let ra = remap[a as usize];
-                let rc = remap[c as usize];
-                if ra == rc {
-                    new_node = ExprNode::Const(0u64);
-                } else {
-                    match (out_nodes[ra as usize], out_nodes[rc as usize]) {
-                        (ExprNode::Const(va), ExprNode::Const(vc)) => {
-                            new_node = ExprNode::Const(wrapping_sub_u64(va, vc));
-                        },
-                        (_, ExprNode::Const(0u64)) => { reused = Some(ra); },
-                        _ => { new_node = ExprNode::Sub(ra, rc); },
-                    }
-                }
-            },
-            ExprNode::Mul(a, c) => {
-                let ra = remap[a as usize];
-                let rc = remap[c as usize];
-                match (out_nodes[ra as usize], out_nodes[rc as usize]) {
-                    (ExprNode::Const(va), ExprNode::Const(vc)) => {
-                        new_node = ExprNode::Const(wrapping_mul_u64(va, vc));
-                    },
-                    (_, ExprNode::Const(0u64)) | (ExprNode::Const(0u64), _) => {
-                        new_node = ExprNode::Const(0u64);
-                    },
-                    (_, ExprNode::Const(1u64)) => { reused = Some(ra); },
-                    (ExprNode::Const(1u64), _) => { reused = Some(rc); },
-                    _ => { new_node = ExprNode::Mul(ra, rc); },
-                }
-            },
-            ExprNode::Xor(a, c) => {
-                let ra = remap[a as usize];
-                let rc = remap[c as usize];
-                if ra == rc {
-                    new_node = ExprNode::Const(0u64);
-                } else {
-                    match (out_nodes[ra as usize], out_nodes[rc as usize]) {
-                        (ExprNode::Const(va), ExprNode::Const(vc)) => {
-                            new_node = ExprNode::Const(va ^ vc);
-                        },
-                        (_, ExprNode::Const(0u64)) => { reused = Some(ra); },
-                        (ExprNode::Const(0u64), _) => { reused = Some(rc); },
-                        _ => { new_node = ExprNode::Xor(ra, rc); },
-                    }
-                }
-            },
-            ExprNode::And(a, c) => {
-                let ra = remap[a as usize];
-                let rc = remap[c as usize];
-                if ra == rc {
-                    reused = Some(ra);
-                } else {
-                    match (out_nodes[ra as usize], out_nodes[rc as usize]) {
-                        (ExprNode::Const(va), ExprNode::Const(vc)) => {
-                            new_node = ExprNode::Const(va & vc);
-                        },
-                        (_, ExprNode::Const(0u64)) | (ExprNode::Const(0u64), _) => {
-                            new_node = ExprNode::Const(0u64);
-                        },
-                        (_, ExprNode::Const(u64::MAX)) => { reused = Some(ra); },
-                        (ExprNode::Const(u64::MAX), _) => { reused = Some(rc); },
-                        _ => { new_node = ExprNode::And(ra, rc); },
-                    }
-                }
-            },
-            ExprNode::Or(a, c) => {
-                let ra = remap[a as usize];
-                let rc = remap[c as usize];
-                if ra == rc {
-                    reused = Some(ra);
-                } else {
-                    match (out_nodes[ra as usize], out_nodes[rc as usize]) {
-                        (ExprNode::Const(va), ExprNode::Const(vc)) => {
-                            new_node = ExprNode::Const(va | vc);
-                        },
-                        (_, ExprNode::Const(u64::MAX)) | (ExprNode::Const(u64::MAX), _) => {
-                            new_node = ExprNode::Const(u64::MAX);
-                        },
-                        (_, ExprNode::Const(0u64)) => { reused = Some(ra); },
-                        (ExprNode::Const(0u64), _) => { reused = Some(rc); },
-                        _ => { new_node = ExprNode::Or(ra, rc); },
-                    }
-                }
-            },
-        }
-
-        match reused {
-            Some(idx_u8) => {
-                remap[i] = idx_u8;
-                proof {
-                    assert forall|s: Seq<Seq<u64>>, nrows: int, row: int|
-                        table_wf(s, nrows) && 0 <= row < nrows implies
-                        eval_node(out_nodes@, idx_u8 as int, s, row) == eval_node(b.nodes@, i as int, s, row)
-                    by {
-                        match b.nodes@[i as int] {
-                            ExprNode::Add(a, c) => {
-                                assert(eval_node(prev_out, prev_remap[a as int] as int, s, row) == eval_node(b.nodes@, a as int, s, row));
-                                assert(eval_node(prev_out, prev_remap[c as int] as int, s, row) == eval_node(b.nodes@, c as int, s, row));
-                                lemma_ring_add_zero(eval_node(b.nodes@, a as int, s, row));
-                                lemma_ring_add_zero(eval_node(b.nodes@, c as int, s, row));
-                            },
-                            ExprNode::Sub(a, c) => {
-                                assert(eval_node(prev_out, prev_remap[a as int] as int, s, row) == eval_node(b.nodes@, a as int, s, row));
-                                assert(eval_node(prev_out, prev_remap[c as int] as int, s, row) == eval_node(b.nodes@, c as int, s, row));
-                                lemma_ring_sub_zero(eval_node(b.nodes@, a as int, s, row));
-                            },
-                            ExprNode::Mul(a, c) => {
-                                assert(eval_node(prev_out, prev_remap[a as int] as int, s, row) == eval_node(b.nodes@, a as int, s, row));
-                                assert(eval_node(prev_out, prev_remap[c as int] as int, s, row) == eval_node(b.nodes@, c as int, s, row));
-                                lemma_ring_mul_one(eval_node(b.nodes@, a as int, s, row));
-                                lemma_ring_mul_one(eval_node(b.nodes@, c as int, s, row));
-                            },
-                            ExprNode::Xor(a, c) => {
-                                assert(eval_node(prev_out, prev_remap[a as int] as int, s, row) == eval_node(b.nodes@, a as int, s, row));
-                                assert(eval_node(prev_out, prev_remap[c as int] as int, s, row) == eval_node(b.nodes@, c as int, s, row));
-                                lemma_bool_xor_zero(eval_node(b.nodes@, a as int, s, row));
-                                lemma_bool_xor_zero(eval_node(b.nodes@, c as int, s, row));
-                            },
-                            ExprNode::And(a, c) => {
-                                assert(eval_node(prev_out, prev_remap[a as int] as int, s, row) == eval_node(b.nodes@, a as int, s, row));
-                                assert(eval_node(prev_out, prev_remap[c as int] as int, s, row) == eval_node(b.nodes@, c as int, s, row));
-                                lemma_bool_and_self(eval_node(b.nodes@, a as int, s, row));
-                                lemma_bool_and_all_ones(eval_node(b.nodes@, a as int, s, row));
-                                lemma_bool_and_all_ones(eval_node(b.nodes@, c as int, s, row));
-                            },
-                            ExprNode::Or(a, c) => {
-                                assert(eval_node(prev_out, prev_remap[a as int] as int, s, row) == eval_node(b.nodes@, a as int, s, row));
-                                assert(eval_node(prev_out, prev_remap[c as int] as int, s, row) == eval_node(b.nodes@, c as int, s, row));
-                                lemma_bool_or_self(eval_node(b.nodes@, a as int, s, row));
-                                lemma_bool_or_zero(eval_node(b.nodes@, a as int, s, row));
-                                lemma_bool_or_zero(eval_node(b.nodes@, c as int, s, row));
-                            },
-                            _ => {},
-                        }
-                    };
-                }
-            },
-            None => {
-                out_nodes[out_len] = new_node;
-                remap[i] = out_len as u8;
-                out_len = out_len + 1;
-                proof {
-                    lemma_prefix_cost_write_above(prev_out, out_nodes@, prev_len);
-                    assert(nodes_prefix_cost(out_nodes@, out_len as int)
-                        == nodes_prefix_cost(prev_out, prev_len) + node_op_cost(new_node));
-                    assert(node_op_cost(new_node) <= node_op_cost(b.nodes@[i as int]));
-                    assert forall|j: int, s: Seq<Seq<u64>>, nrows: int, row: int|
-                        0 <= j < i && table_wf(s, nrows) && 0 <= row < nrows implies
-                        eval_node(out_nodes@, remap@[j] as int, s, row) == eval_node(b.nodes@, j, s, row)
-                    by {
-                        assert(remap@[j] == prev_remap[j]);
-                        lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, prev_remap[j] as int, s, row);
-                    };
-                    assert forall|s: Seq<Seq<u64>>, nrows: int, row: int|
-                        table_wf(s, nrows) && 0 <= row < nrows implies
-                        eval_node(out_nodes@, prev_len, s, row) == eval_node(b.nodes@, i as int, s, row)
-                    by {
-                        match b.nodes@[i as int] {
-                            ExprNode::Const(_) | ExprNode::ReadCol(_) => {},
-                            ExprNode::Add(a, c) => {
-                                let ra = prev_remap[a as int] as int;
-                                let rc = prev_remap[c as int] as int;
-                                assert(eval_node(prev_out, ra, s, row) == eval_node(b.nodes@, a as int, s, row));
-                                assert(eval_node(prev_out, rc, s, row) == eval_node(b.nodes@, c as int, s, row));
-                                lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, ra, s, row);
-                                lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rc, s, row);
-                            },
-                            ExprNode::Sub(a, c) => {
-                                let ra = prev_remap[a as int] as int;
-                                let rc = prev_remap[c as int] as int;
-                                assert(eval_node(prev_out, ra, s, row) == eval_node(b.nodes@, a as int, s, row));
-                                assert(eval_node(prev_out, rc, s, row) == eval_node(b.nodes@, c as int, s, row));
-                                lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, ra, s, row);
-                                lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rc, s, row);
-                                lemma_ring_sub_self(eval_node(b.nodes@, a as int, s, row));
-                            },
-                            ExprNode::Mul(a, c) => {
-                                let ra = prev_remap[a as int] as int;
-                                let rc = prev_remap[c as int] as int;
-                                assert(eval_node(prev_out, ra, s, row) == eval_node(b.nodes@, a as int, s, row));
-                                assert(eval_node(prev_out, rc, s, row) == eval_node(b.nodes@, c as int, s, row));
-                                lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, ra, s, row);
-                                lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rc, s, row);
-                                lemma_ring_mul_zero(eval_node(b.nodes@, a as int, s, row));
-                                lemma_ring_mul_zero(eval_node(b.nodes@, c as int, s, row));
-                            },
-                            ExprNode::Xor(a, c) => {
-                                let ra = prev_remap[a as int] as int;
-                                let rc = prev_remap[c as int] as int;
-                                assert(eval_node(prev_out, ra, s, row) == eval_node(b.nodes@, a as int, s, row));
-                                assert(eval_node(prev_out, rc, s, row) == eval_node(b.nodes@, c as int, s, row));
-                                lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, ra, s, row);
-                                lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rc, s, row);
-                                lemma_bool_xor_self(eval_node(b.nodes@, a as int, s, row));
-                            },
-                            ExprNode::And(a, c) => {
-                                let ra = prev_remap[a as int] as int;
-                                let rc = prev_remap[c as int] as int;
-                                assert(eval_node(prev_out, ra, s, row) == eval_node(b.nodes@, a as int, s, row));
-                                assert(eval_node(prev_out, rc, s, row) == eval_node(b.nodes@, c as int, s, row));
-                                lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, ra, s, row);
-                                lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rc, s, row);
-                                lemma_bool_and_zero(eval_node(b.nodes@, a as int, s, row));
-                                lemma_bool_and_zero(eval_node(b.nodes@, c as int, s, row));
-                            },
-                            ExprNode::Or(a, c) => {
-                                let ra = prev_remap[a as int] as int;
-                                let rc = prev_remap[c as int] as int;
-                                assert(eval_node(prev_out, ra, s, row) == eval_node(b.nodes@, a as int, s, row));
-                                assert(eval_node(prev_out, rc, s, row) == eval_node(b.nodes@, c as int, s, row));
-                                lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, ra, s, row);
-                                lemma_eval_node_write_above(prev_out, out_nodes@, prev_len, b.read_mask, rc, s, row);
-                                lemma_bool_or_all_ones(eval_node(b.nodes@, a as int, s, row));
-                                lemma_bool_or_all_ones(eval_node(b.nodes@, c as int, s, row));
-                            },
-                        }
-                    };
-                }
-            },
-        }
+        opt_fold_step(b, i, &mut out_nodes, &mut out_len, &mut remap);
         i = i + 1;
     }
 
@@ -2007,7 +2783,14 @@ pub fn optimize_block(b: &BlockIr) -> (opt: BlockIr)
                 | ExprNode::Mul(x, y)
                 | ExprNode::Xor(x, y)
                 | ExprNode::And(x, y)
-                | ExprNode::Or(x, y) => live@[x as int] && live@[y as int],
+                | ExprNode::Or(x, y)
+                | ExprNode::Eq(x, y)
+                | ExprNode::Lt(x, y)
+                | ExprNode::Slt(x, y) => live@[x as int] && live@[y as int],
+                ExprNode::Shl(x, _)
+                | ExprNode::Shr(x, _)
+                | ExprNode::Sar(x, _) => live@[x as int],
+                ExprNode::Select(c, t, f) => live@[c as int] && live@[t as int] && live@[f as int],
             },
         decreases back,
     {
@@ -2021,7 +2804,10 @@ pub fn optimize_block(b: &BlockIr) -> (opt: BlockIr)
                 | ExprNode::Mul(x, y)
                 | ExprNode::Xor(x, y)
                 | ExprNode::And(x, y)
-                | ExprNode::Or(x, y) => {
+                | ExprNode::Or(x, y)
+                | ExprNode::Eq(x, y)
+                | ExprNode::Lt(x, y)
+                | ExprNode::Slt(x, y) => {
                     live[x as usize] = true;
                     live[y as usize] = true;
                     proof {
@@ -2032,6 +2818,34 @@ pub fn optimize_block(b: &BlockIr) -> (opt: BlockIr)
                         assert(node_reaches(out_nodes@, back as int, y as int));
                         lemma_node_reaches_trans(out_nodes@, root_idx as int, back as int, x as int);
                         lemma_node_reaches_trans(out_nodes@, root_idx as int, back as int, y as int);
+                    }
+                },
+                ExprNode::Shl(x, _)
+                | ExprNode::Shr(x, _)
+                | ExprNode::Sar(x, _) => {
+                    live[x as usize] = true;
+                    proof {
+                        assert(node_reaches(out_nodes@, root_idx as int, back as int));
+                        assert(node_reaches(out_nodes@, x as int, x as int));
+                        assert(node_reaches(out_nodes@, back as int, x as int));
+                        lemma_node_reaches_trans(out_nodes@, root_idx as int, back as int, x as int);
+                    }
+                },
+                ExprNode::Select(c, t, f) => {
+                    live[c as usize] = true;
+                    live[t as usize] = true;
+                    live[f as usize] = true;
+                    proof {
+                        assert(node_reaches(out_nodes@, root_idx as int, back as int));
+                        assert(node_reaches(out_nodes@, c as int, c as int));
+                        assert(node_reaches(out_nodes@, t as int, t as int));
+                        assert(node_reaches(out_nodes@, f as int, f as int));
+                        assert(node_reaches(out_nodes@, back as int, c as int));
+                        assert(node_reaches(out_nodes@, back as int, t as int));
+                        assert(node_reaches(out_nodes@, back as int, f as int));
+                        lemma_node_reaches_trans(out_nodes@, root_idx as int, back as int, c as int);
+                        lemma_node_reaches_trans(out_nodes@, root_idx as int, back as int, t as int);
+                        lemma_node_reaches_trans(out_nodes@, root_idx as int, back as int, f as int);
                     }
                 },
             }
@@ -2090,7 +2904,14 @@ pub fn optimize_block(b: &BlockIr) -> (opt: BlockIr)
                 | ExprNode::Mul(x, y)
                 | ExprNode::Xor(x, y)
                 | ExprNode::And(x, y)
-                | ExprNode::Or(x, y) => live@[x as int] && live@[y as int],
+                | ExprNode::Or(x, y)
+                | ExprNode::Eq(x, y)
+                | ExprNode::Lt(x, y)
+                | ExprNode::Slt(x, y) => live@[x as int] && live@[y as int],
+                ExprNode::Shl(x, _)
+                | ExprNode::Shr(x, _)
+                | ExprNode::Sar(x, _) => live@[x as int],
+                ExprNode::Select(c, t, f) => live@[c as int] && live@[t as int] && live@[f as int],
             },
             forall|p: int| 0 <= p < compact_len ==> node_wf_at(compact_nodes@[p], p, compact_read_mask),
             forall|p: int| 0 <= p < k && live@[p] ==> (compact_remap@[p] as int) < compact_len,
@@ -2123,6 +2944,17 @@ pub fn optimize_block(b: &BlockIr) -> (opt: BlockIr)
                 ExprNode::Xor(x, y) => ExprNode::Xor(compact_remap[x as usize], compact_remap[y as usize]),
                 ExprNode::And(x, y) => ExprNode::And(compact_remap[x as usize], compact_remap[y as usize]),
                 ExprNode::Or(x, y) => ExprNode::Or(compact_remap[x as usize], compact_remap[y as usize]),
+                ExprNode::Shl(x, imm) => ExprNode::Shl(compact_remap[x as usize], imm),
+                ExprNode::Shr(x, imm) => ExprNode::Shr(compact_remap[x as usize], imm),
+                ExprNode::Sar(x, imm) => ExprNode::Sar(compact_remap[x as usize], imm),
+                ExprNode::Eq(x, y) => ExprNode::Eq(compact_remap[x as usize], compact_remap[y as usize]),
+                ExprNode::Lt(x, y) => ExprNode::Lt(compact_remap[x as usize], compact_remap[y as usize]),
+                ExprNode::Slt(x, y) => ExprNode::Slt(compact_remap[x as usize], compact_remap[y as usize]),
+                ExprNode::Select(c, t, f) => ExprNode::Select(
+                    compact_remap[c as usize],
+                    compact_remap[t as usize],
+                    compact_remap[f as usize],
+                ),
             };
             compact_nodes[compact_len] = emitted;
             compact_remap[k] = compact_len as u8;
@@ -2173,22 +3005,11 @@ pub fn optimize_block(b: &BlockIr) -> (opt: BlockIr)
                     eval_node(compact_nodes@, prev_clen, s, row)
                     == eval_node(out_nodes@, k as int, s, row)
                 by {
-                    match out_nodes@[k as int] {
-                        ExprNode::Const(_) | ExprNode::ReadCol(_) => {},
-                        ExprNode::Add(x, y)
-                        | ExprNode::Sub(x, y)
-                        | ExprNode::Mul(x, y)
-                        | ExprNode::Xor(x, y)
-                        | ExprNode::And(x, y)
-                        | ExprNode::Or(x, y) => {
-                            let rx = prev_cremap[x as int] as int;
-                            let ry = prev_cremap[y as int] as int;
-                            assert(eval_node(prev_c, rx, s, row) == eval_node(out_nodes@, x as int, s, row));
-                            assert(eval_node(prev_c, ry, s, row) == eval_node(out_nodes@, y as int, s, row));
-                            lemma_eval_node_write_above(prev_c, compact_nodes@, prev_clen, prev_crm, rx, s, row);
-                            lemma_eval_node_write_above(prev_c, compact_nodes@, prev_clen, prev_crm, ry, s, row);
-                        },
-                    }
+                    lemma_compact_eval_cur(
+                        out_nodes@, prev_c, compact_nodes@, prev_cremap, live@,
+                        prev_clen, prev_crm, compact_read_mask, k as int, b.read_mask,
+                        s, nrows, row,
+                    );
                 };
             }
         }
@@ -2390,6 +3211,170 @@ pub open spec fn fusion_legal(a: BlockIr, b: BlockIr, ctx: SystemContext) -> boo
 ///          (including `b.write_col`, regardless of `ctx`!).
 ///       2. System-derived observational equivalence on `derived_observer_view(ctx)`.
 ///       3. `contract_refines(fused, *a, *b)`.
+proof fn lemma_fuse_eval_cur(
+    a: BlockIr,
+    b: BlockIr,
+    prev_nodes: Seq<ExprNode>,
+    nodes: Seq<ExprNode>,
+    prev_remap: Seq<u8>,
+    prev_len: int,
+    fused_read_mask: u8,
+    j: int,
+    other: ExprNode,
+    emitted: ExprNode,
+    s: Seq<Seq<u64>>,
+    nrows: int,
+    row: int,
+)
+    requires
+        a.wf(),
+        b.wf(),
+        0 <= j < b.node_count_spec(),
+        0 <= prev_len < MAX_NODES,
+        prev_nodes.len() == MAX_NODES,
+        nodes.len() == MAX_NODES,
+        prev_remap.len() == MAX_NODES,
+        table_wf(s, nrows),
+        0 <= row < nrows,
+        other == b.nodes_spec()[j],
+        node_wf_at(other, j, b.read_mask_spec()),
+        nodes[prev_len] == emitted,
+        forall|k: int| 0 <= k < prev_len ==> nodes[k] == prev_nodes[k],
+        forall|k: int| 0 <= k < prev_len ==> node_wf_at(prev_nodes[k], k, fused_read_mask),
+        forall|k: int| 0 <= k < j ==> (prev_remap[k] as int) < prev_len,
+        forall|k: int| 0 <= k < j ==>
+            eval_node(prev_nodes, prev_remap[k] as int, s, row)
+            == eval_node(b.nodes_spec(), k, eval_block(a, s, nrows), row),
+        match other {
+            ExprNode::Const(v) => emitted == ExprNode::Const(v),
+            ExprNode::ReadCol(c) => c != a.write_col_spec() && emitted == ExprNode::ReadCol(c),
+            ExprNode::Add(x, y) => emitted == ExprNode::Add(prev_remap[x as int], prev_remap[y as int]),
+            ExprNode::Sub(x, y) => emitted == ExprNode::Sub(prev_remap[x as int], prev_remap[y as int]),
+            ExprNode::Mul(x, y) => emitted == ExprNode::Mul(prev_remap[x as int], prev_remap[y as int]),
+            ExprNode::Xor(x, y) => emitted == ExprNode::Xor(prev_remap[x as int], prev_remap[y as int]),
+            ExprNode::And(x, y) => emitted == ExprNode::And(prev_remap[x as int], prev_remap[y as int]),
+            ExprNode::Or(x, y) => emitted == ExprNode::Or(prev_remap[x as int], prev_remap[y as int]),
+            ExprNode::Shl(x, imm) => emitted == ExprNode::Shl(prev_remap[x as int], imm),
+            ExprNode::Shr(x, imm) => emitted == ExprNode::Shr(prev_remap[x as int], imm),
+            ExprNode::Sar(x, imm) => emitted == ExprNode::Sar(prev_remap[x as int], imm),
+            ExprNode::Eq(x, y) => emitted == ExprNode::Eq(prev_remap[x as int], prev_remap[y as int]),
+            ExprNode::Lt(x, y) => emitted == ExprNode::Lt(prev_remap[x as int], prev_remap[y as int]),
+            ExprNode::Slt(x, y) => emitted == ExprNode::Slt(prev_remap[x as int], prev_remap[y as int]),
+            ExprNode::Select(c, t, f) => emitted == ExprNode::Select(prev_remap[c as int], prev_remap[t as int], prev_remap[f as int]),
+        },
+    ensures
+        eval_node(nodes, prev_len, s, row) == eval_node(b.nodes_spec(), j, eval_block(a, s, nrows), row),
+{
+    let mid = eval_block(a, s, nrows);
+    lemma_confinement_and_frame(a, s, nrows);
+    match other {
+        ExprNode::Const(_) => {},
+        ExprNode::ReadCol(c) => {
+            assert(c != a.write_col_spec());
+            assert(mid[c as int][row] == s[c as int][row]);
+        },
+        ExprNode::Add(x, y)
+        | ExprNode::Sub(x, y)
+        | ExprNode::Mul(x, y)
+        | ExprNode::Xor(x, y)
+        | ExprNode::And(x, y)
+        | ExprNode::Or(x, y)
+        | ExprNode::Eq(x, y)
+        | ExprNode::Lt(x, y)
+        | ExprNode::Slt(x, y) => {
+            let rx = prev_remap[x as int] as int;
+            let ry = prev_remap[y as int] as int;
+            assert(eval_node(prev_nodes, rx, s, row) == eval_node(b.nodes_spec(), x as int, mid, row));
+            assert(eval_node(prev_nodes, ry, s, row) == eval_node(b.nodes_spec(), y as int, mid, row));
+            lemma_eval_node_write_above(prev_nodes, nodes, prev_len, fused_read_mask, rx, s, row);
+            lemma_eval_node_write_above(prev_nodes, nodes, prev_len, fused_read_mask, ry, s, row);
+        },
+        ExprNode::Shl(x, _)
+        | ExprNode::Shr(x, _)
+        | ExprNode::Sar(x, _) => {
+            let rx = prev_remap[x as int] as int;
+            assert(eval_node(prev_nodes, rx, s, row) == eval_node(b.nodes_spec(), x as int, mid, row));
+            lemma_eval_node_write_above(prev_nodes, nodes, prev_len, fused_read_mask, rx, s, row);
+        },
+        ExprNode::Select(c, t, f) => {
+            let rc = prev_remap[c as int] as int;
+            let rt = prev_remap[t as int] as int;
+            let rf = prev_remap[f as int] as int;
+            assert(eval_node(prev_nodes, rc, s, row) == eval_node(b.nodes_spec(), c as int, mid, row));
+            assert(eval_node(prev_nodes, rt, s, row) == eval_node(b.nodes_spec(), t as int, mid, row));
+            assert(eval_node(prev_nodes, rf, s, row) == eval_node(b.nodes_spec(), f as int, mid, row));
+            lemma_eval_node_write_above(prev_nodes, nodes, prev_len, fused_read_mask, rc, s, row);
+            lemma_eval_node_write_above(prev_nodes, nodes, prev_len, fused_read_mask, rt, s, row);
+            lemma_eval_node_write_above(prev_nodes, nodes, prev_len, fused_read_mask, rf, s, row);
+        },
+    }
+}
+
+pub open spec fn spec_remap_node(node: ExprNode, remap: Seq<u8>) -> ExprNode {
+    match node {
+        ExprNode::Const(v) => ExprNode::Const(v),
+        ExprNode::ReadCol(c) => ExprNode::ReadCol(c),
+        ExprNode::Add(x, y) => ExprNode::Add(remap[x as int], remap[y as int]),
+        ExprNode::Sub(x, y) => ExprNode::Sub(remap[x as int], remap[y as int]),
+        ExprNode::Mul(x, y) => ExprNode::Mul(remap[x as int], remap[y as int]),
+        ExprNode::Xor(x, y) => ExprNode::Xor(remap[x as int], remap[y as int]),
+        ExprNode::And(x, y) => ExprNode::And(remap[x as int], remap[y as int]),
+        ExprNode::Or(x, y) => ExprNode::Or(remap[x as int], remap[y as int]),
+        ExprNode::Shl(x, imm) => ExprNode::Shl(remap[x as int], imm),
+        ExprNode::Shr(x, imm) => ExprNode::Shr(remap[x as int], imm),
+        ExprNode::Sar(x, imm) => ExprNode::Sar(remap[x as int], imm),
+        ExprNode::Eq(x, y) => ExprNode::Eq(remap[x as int], remap[y as int]),
+        ExprNode::Lt(x, y) => ExprNode::Lt(remap[x as int], remap[y as int]),
+        ExprNode::Slt(x, y) => ExprNode::Slt(remap[x as int], remap[y as int]),
+        ExprNode::Select(c, t, f) => ExprNode::Select(remap[c as int], remap[t as int], remap[f as int]),
+    }
+}
+
+fn remap_node_exec(
+    node: ExprNode,
+    remap: &[u8; MAX_NODES],
+    j: usize,
+    b_read_mask: u8,
+    fused_read_mask: u8,
+    mid_col: u8,
+    out_len: usize,
+) -> (emitted: ExprNode)
+    requires
+        j < MAX_NODES,
+        out_len < MAX_NODES,
+        node_wf_at(node, j as int, b_read_mask),
+        match node { ExprNode::ReadCol(c) => c != mid_col, _ => true },
+        forall|k: int| 0 <= k < j as int ==> (remap@[k] as int) < out_len as int,
+        forall|c: int| 0 <= c < MAX_COLS && col_in_mask(b_read_mask, c) && c != (mid_col as int)
+            ==> col_in_mask(fused_read_mask, c),
+    ensures
+        emitted == spec_remap_node(node, remap@),
+        node_wf_at(emitted, out_len as int, fused_read_mask),
+        node_op_cost(emitted) == node_op_cost(node),
+{
+    match node {
+        ExprNode::Const(v) => ExprNode::Const(v),
+        ExprNode::ReadCol(c) => ExprNode::ReadCol(c),
+        ExprNode::Add(x, y) => ExprNode::Add(remap[x as usize], remap[y as usize]),
+        ExprNode::Sub(x, y) => ExprNode::Sub(remap[x as usize], remap[y as usize]),
+        ExprNode::Mul(x, y) => ExprNode::Mul(remap[x as usize], remap[y as usize]),
+        ExprNode::Xor(x, y) => ExprNode::Xor(remap[x as usize], remap[y as usize]),
+        ExprNode::And(x, y) => ExprNode::And(remap[x as usize], remap[y as usize]),
+        ExprNode::Or(x, y) => ExprNode::Or(remap[x as usize], remap[y as usize]),
+        ExprNode::Shl(x, imm) => ExprNode::Shl(remap[x as usize], imm),
+        ExprNode::Shr(x, imm) => ExprNode::Shr(remap[x as usize], imm),
+        ExprNode::Sar(x, imm) => ExprNode::Sar(remap[x as usize], imm),
+        ExprNode::Eq(x, y) => ExprNode::Eq(remap[x as usize], remap[y as usize]),
+        ExprNode::Lt(x, y) => ExprNode::Lt(remap[x as usize], remap[y as usize]),
+        ExprNode::Slt(x, y) => ExprNode::Slt(remap[x as usize], remap[y as usize]),
+        ExprNode::Select(c, t, f) => ExprNode::Select(
+            remap[c as usize],
+            remap[t as usize],
+            remap[f as usize],
+        ),
+    }
+}
+
 pub fn fuse_blocks(
     a: &BlockIr,
     b: &BlockIr,
@@ -2578,27 +3563,19 @@ pub fn fuse_blocks(
             }
         } else {
             let other = b.nodes[j];
-            let emitted = match other {
-                ExprNode::Const(v) => ExprNode::Const(v),
-                ExprNode::ReadCol(c) => ExprNode::ReadCol(c),
-                ExprNode::Add(x, y) => ExprNode::Add(b_remap[x as usize], b_remap[y as usize]),
-                ExprNode::Sub(x, y) => ExprNode::Sub(b_remap[x as usize], b_remap[y as usize]),
-                ExprNode::Mul(x, y) => ExprNode::Mul(b_remap[x as usize], b_remap[y as usize]),
-                ExprNode::Xor(x, y) => ExprNode::Xor(b_remap[x as usize], b_remap[y as usize]),
-                ExprNode::And(x, y) => ExprNode::And(b_remap[x as usize], b_remap[y as usize]),
-                ExprNode::Or(x, y) => ExprNode::Or(b_remap[x as usize], b_remap[y as usize]),
-            };
+            proof {
+                assert forall|c: int| 0 <= c < MAX_COLS && col_in_mask(b.read_mask, c) && c != (mid_col as int)
+                    implies col_in_mask(fused_read_mask, c)
+                by {
+                    lemma_clear_bit_membership(b.read_mask, mid_col, c);
+                    lemma_or_mask_membership(a.read_mask, b.read_mask & !mid_bit, c);
+                };
+            }
+            let emitted = remap_node_exec(other, &b_remap, j, b.read_mask, fused_read_mask, mid_col, out_len);
             nodes[out_len] = emitted;
             b_remap[j] = out_len as u8;
             out_len = out_len + 1;
             proof {
-                match emitted {
-                    ExprNode::ReadCol(c) => {
-                        lemma_clear_bit_membership(b.read_mask, mid_col, c as int);
-                        lemma_or_mask_membership(a.read_mask, b.read_mask & !mid_bit, c as int);
-                    },
-                    _ => {},
-                }
                 lemma_prefix_cost_write_above(prev_nodes, nodes@, prev_len);
                 assert(node_op_cost(emitted) == node_op_cost(b.nodes@[j as int]));
                 assert forall|k: int, s: Seq<Seq<u64>>, nrows: int, row: int|
@@ -2614,28 +3591,10 @@ pub fn fuse_blocks(
                     eval_node(nodes@, prev_len, s, row)
                     == eval_node(b.nodes@, j as int, eval_block(*a, s, nrows), row)
                 by {
-                    let mid = eval_block(*a, s, nrows);
-                    lemma_confinement_and_frame(*a, s, nrows);
-                    match other {
-                        ExprNode::Const(_) => {},
-                        ExprNode::ReadCol(c) => {
-                            assert(c != a.write_col);
-                            assert(mid[c as int][row] == s[c as int][row]);
-                        },
-                        ExprNode::Add(x, y)
-                        | ExprNode::Sub(x, y)
-                        | ExprNode::Mul(x, y)
-                        | ExprNode::Xor(x, y)
-                        | ExprNode::And(x, y)
-                        | ExprNode::Or(x, y) => {
-                            let rx = prev_remap[x as int] as int;
-                            let ry = prev_remap[y as int] as int;
-                            assert(eval_node(prev_nodes, rx, s, row) == eval_node(b.nodes@, x as int, mid, row));
-                            assert(eval_node(prev_nodes, ry, s, row) == eval_node(b.nodes@, y as int, mid, row));
-                            lemma_eval_node_write_above(prev_nodes, nodes@, prev_len, fused_read_mask, rx, s, row);
-                            lemma_eval_node_write_above(prev_nodes, nodes@, prev_len, fused_read_mask, ry, s, row);
-                        },
-                    }
+                    lemma_fuse_eval_cur(
+                        *a, *b, prev_nodes, nodes@, prev_remap, prev_len,
+                        fused_read_mask, j as int, other, emitted, s, nrows, row,
+                    );
                 };
             }
         }
@@ -3361,6 +4320,13 @@ pub fn expr_node_eq(x: ExprNode, y: ExprNode) -> (eq: bool)
         (ExprNode::Xor(a1, b1), ExprNode::Xor(a2, b2)) => a1 == a2 && b1 == b2,
         (ExprNode::And(a1, b1), ExprNode::And(a2, b2)) => a1 == a2 && b1 == b2,
         (ExprNode::Or(a1, b1), ExprNode::Or(a2, b2)) => a1 == a2 && b1 == b2,
+        (ExprNode::Shl(a1, i1), ExprNode::Shl(a2, i2)) => a1 == a2 && i1 == i2,
+        (ExprNode::Shr(a1, i1), ExprNode::Shr(a2, i2)) => a1 == a2 && i1 == i2,
+        (ExprNode::Sar(a1, i1), ExprNode::Sar(a2, i2)) => a1 == a2 && i1 == i2,
+        (ExprNode::Eq(a1, b1), ExprNode::Eq(a2, b2)) => a1 == a2 && b1 == b2,
+        (ExprNode::Lt(a1, b1), ExprNode::Lt(a2, b2)) => a1 == a2 && b1 == b2,
+        (ExprNode::Slt(a1, b1), ExprNode::Slt(a2, b2)) => a1 == a2 && b1 == b2,
+        (ExprNode::Select(c1, t1, f1), ExprNode::Select(c2, t2, f2)) => c1 == c2 && t1 == t2 && f1 == f2,
         _ => false,
     }
 }

@@ -220,6 +220,7 @@ fn fmt_ir_reject(e: IrReject) -> &'static str {
         IrReject::UnauthorizedFootprint => "UnauthorizedFootprint",
         IrReject::InvalidNodeRef => "InvalidNodeRef",
         IrReject::UnauthorizedReadCol => "UnauthorizedReadCol",
+        IrReject::InvalidShiftImm => "InvalidShiftImm",
     }
 }
 
@@ -246,6 +247,13 @@ fn fmt_node(n: ExprNode) -> String {
         ExprNode::Xor(a, b) => format!("Xor(%{a}, %{b})"),
         ExprNode::And(a, b) => format!("And(%{a}, %{b})"),
         ExprNode::Or(a, b) => format!("Or(%{a}, %{b})"),
+        ExprNode::Shl(a, imm) => format!("Shl(%{a}, {imm})"),
+        ExprNode::Shr(a, imm) => format!("Shr(%{a}, {imm})"),
+        ExprNode::Sar(a, imm) => format!("Sar(%{a}, {imm})"),
+        ExprNode::Eq(a, b) => format!("Eq(%{a}, %{b})"),
+        ExprNode::Lt(a, b) => format!("Lt(%{a}, %{b})"),
+        ExprNode::Slt(a, b) => format!("Slt(%{a}, %{b})"),
+        ExprNode::Select(c, t, f) => format!("Select(%{c}, %{t}, %{f})"),
     }
 }
 
@@ -928,6 +936,167 @@ fn cmd_verify() -> Result<(), String> {
         "  [PASS] Stage B1 RegAlloc verified: 5/5 hostile RegPlans rejected, 3 anti-dep Sub plans + 6-live spill DAG (spills={}) bit-exact on silicon, stack->reg ({}).",
         spill_plan.num_spills,
         regalloc_summary.join(", ")
+    );
+
+    // -------------------------------------------------------------------------
+    // 7. Stage B2 Deterministic Fixed-Point Core: Adversarial Validator + Silicon
+    // -------------------------------------------------------------------------
+    println!("[7/7] Verifying Stage B2 Deterministic Fixed-Point Core (Validator + Edge-Case Silicon + Black Hole Orbit)...");
+
+    // (A) Adversarial validator rejection cases for new B2 instruction encodings
+    let hostile_b2: [(&str, &[u8]); 6] = [
+        ("rol_rax_1 (C1 /0 rotate forbidden)", &[0x48, 0xC1, 0xC0, 0x01, 0x0F, 0x0B]),
+        ("shl32_eax_1 (non-REX.W C1)", &[0xC1, 0xE0, 0x01, 0x0F, 0x0B]),
+        ("shl_mem (C1 mod!=11 memory operand)", &[0x48, 0xC1, 0x20, 0x01, 0x0F, 0x0B]),
+        ("sete_mem (0F 94 mod!=11 memory operand)", &[0x40, 0x0F, 0x94, 0x00, 0x0F, 0x0B]),
+        ("sete_bad_reg (0F 94 reg!=0)", &[0x40, 0x0F, 0x94, 0xC8, 0x0F, 0x0B]),
+        ("cmov32_eax_edx (non-REX.W cmov)", &[0x0F, 0x44, 0xC2, 0x0F, 0x0B]),
+    ];
+    for (label, raw) in &hostile_b2 {
+        match validate_block(raw, MAX_BLOCK_INSNS) {
+            Err(ValidateErr::DisallowedInsn) => {}
+            _ => {
+                return Err(format!(
+                    "Stage B2 hostile stream `{label}` expected DisallowedInsn, got unexpected result"
+                ));
+            }
+        }
+    }
+
+    // (B) Gate 8 BlockIr::new must reject shift imm >= 64
+    for (label, bad_node) in [
+        ("Shl(_, 64)", ExprNode::Shl(0, 64)),
+        ("Shr(_, 64)", ExprNode::Shr(0, 64)),
+        ("Sar(_, 255)", ExprNode::Sar(0, 255)),
+    ] {
+        match make_block(&[ExprNode::ReadCol(0), bad_node], 0b0000_0001, 1, 1, 0b0000_0011) {
+            Err(IrReject::InvalidShiftImm) => {}
+            _ => {
+                return Err(format!(
+                    "Gate 8 BlockIr::new `{label}` expected InvalidShiftImm, got unexpected result"
+                ));
+            }
+        }
+    }
+
+    // (C) Live x86-64 silicon edge-case differential test for all 7 B2 ops
+    //     (includes i64::MIN, i64::MAX, -1, 0, 1, u64::MAX, imm=0, imm=63,
+    //      spilled Cmp & Select, and aliasing dst==c / dst==t / dst==f)
+    let b2_edge_block = make_block(
+        &[
+            ExprNode::ReadCol(0),          // %0 = a
+            ExprNode::ReadCol(1),          // %1 = b
+            ExprNode::ReadCol(2),          // %2 = c
+            ExprNode::ReadCol(3),          // %3 = d
+            ExprNode::Sar(0, 63),          // %4 = sign mask of a
+            ExprNode::Shl(1, 0),           // %5 = b << 0
+            ExprNode::Shr(0, 16),          // %6 = a >> 16
+            ExprNode::Sar(0, 16),          // %7 = a >>> 16
+            ExprNode::Eq(0, 1),            // %8 = (a == b)
+            ExprNode::Lt(0, 1),            // %9 = (a <_u b)
+            ExprNode::Slt(0, 1),           // %10 = (a <_s b)
+            ExprNode::Select(8, 2, 3),     // %11 = select(a==b, c, d)
+            ExprNode::Select(9, 4, 5),     // %12 = select(a<_u b, %4, %5)
+            ExprNode::Select(10, 6, 7),    // %13 = select(a<_s b, %6, %7)
+            ExprNode::Xor(11, 12),         // %14
+            ExprNode::Add(14, 13),         // %15
+        ],
+        0b0000_1111,
+        4,
+        1,
+        0b0001_1111,
+    )
+    .map_err(|e| format!("b2_edge_block failed: {}", fmt_ir_reject(e)))?;
+
+    // Test both register-allocated and all-spill fallback plans on hostile edge rows!
+    let b2_fb = fallback_plan(&b2_edge_block);
+    let eb_b2_reg = emit_block_x86(&b2_edge_block);
+    let eb_b2_fb = emit_block_x86_with_plan(&b2_edge_block, &b2_fb)
+        .ok_or_else(|| "b2_edge_block fallback emit failed".to_string())?;
+    let eb_b2_opt = emit_block_x86(&optimize_block(&b2_edge_block));
+
+    let edge_vals: [u64; 8] = [
+        0,
+        1,
+        2,
+        0x7FFF_FFFF_FFFF_FFFF, // i64::MAX
+        0x8000_0000_0000_0000, // i64::MIN
+        0x8000_0000_0000_0001, // i64::MIN + 1
+        0xFFFF_FFFF_FFFF_FFFE, // -2
+        0xFFFF_FFFF_FFFF_FFFF, // -1 / u64::MAX
+    ];
+    let mut edge_table = GuardedTable::new_seeded(0xB2B2_0001);
+    for row in 0..MAX_ROWS {
+        edge_table.cols[0][row] = edge_vals[row % 8];
+        edge_table.cols[1][row] = edge_vals[(row / 8) % 8];
+        edge_table.cols[2][row] = 0x1111_0000_0000_0000u64.wrapping_add(row as u64);
+        edge_table.cols[3][row] = 0x2222_0000_0000_0000u64.wrapping_sub(row as u64);
+    }
+    let mut expected_edge = edge_table.to_verified_table(MAX_ROWS);
+    let _ = interp_block(&b2_edge_block, &mut expected_edge);
+    for (tag, eb) in [
+        ("b2_edge_regalloc", &eb_b2_reg),
+        ("b2_edge_fallback_spill", &eb_b2_fb),
+        ("b2_edge_opt", &eb_b2_opt),
+    ] {
+        let exec = ExecBlock::from_emitted(eb)?;
+        let mut t = GuardedTable {
+            pre_guard: edge_table.pre_guard,
+            cols: edge_table.cols,
+            post_guard: edge_table.post_guard,
+        };
+        exec.call(&mut t.cols, MAX_ROWS);
+        t.check_guards()?;
+        for c in 0..MAX_COLS {
+            for r in 0..MAX_ROWS {
+                let exp = expected_edge.get(c, r).unwrap();
+                if t.cols[c][r] != exp {
+                    return Err(format!(
+                        "{tag} mismatch at col={c} row={r}: silicon={:#x} interp={:#x}",
+                        t.cols[c][r], exp
+                    ));
+                }
+            }
+        }
+    }
+
+    // Also test Select aliasing: dst == t_loc, dst == f_loc, dst == c_loc explicitly
+    let sel_alias_blk = make_block(
+        &[
+            ExprNode::ReadCol(0),
+            ExprNode::ReadCol(1),
+            ExprNode::ReadCol(2),
+            ExprNode::Select(0, 1, 2),
+        ],
+        0b0000_0111,
+        3,
+        1,
+        0b0000_1111,
+    )
+    .map_err(|e| format!("sel_alias_blk failed: {}", fmt_ir_reject(e)))?;
+    for (tag, dst_reg) in [
+        ("sel_alias_dst_eq_c", RegId::Rax),
+        ("sel_alias_dst_eq_t", RegId::Rdx),
+        ("sel_alias_dst_eq_f", RegId::R11),
+    ] {
+        let mut p = RegPlan {
+            loc: [AllocLoc::Reg(RegId::Rax); MAX_NODES],
+            num_spills: 0,
+        };
+        p.loc[0] = AllocLoc::Reg(RegId::Rax);
+        p.loc[1] = AllocLoc::Reg(RegId::Rdx);
+        p.loc[2] = AllocLoc::Reg(RegId::R11);
+        p.loc[3] = AllocLoc::Reg(dst_reg);
+        let eb = emit_block_x86_with_plan(&sel_alias_blk, &p)
+            .ok_or_else(|| format!("{tag} plan rejected unexpectedly"))?;
+        let _ = diff_check_emitted(tag, &sel_alias_blk, &eb, 64, 0x5E1E_C700)?;
+    }
+
+    println!(
+        "  [PASS] Stage B2 Deterministic Fixed-Point Core verified: 6/6 hostile B2 encodings rejected, 3/3 shift>=64 Gate 8 rejects, all 7 ops (regalloc {}B / opt {}B / spill {}B) + 3 Select-alias plans bit-exact across 64 signed/unsigned edge rows on silicon.",
+        eb_b2_reg.as_bytes().len(),
+        eb_b2_opt.as_bytes().len(),
+        eb_b2_fb.as_bytes().len(),
     );
     Ok(())
 }

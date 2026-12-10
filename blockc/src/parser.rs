@@ -372,11 +372,49 @@ impl Parser {
                     span: tok.span,
                 }
             }
+            TokenKind::KwSelect => {
+                self.advance();
+                self.expect(&TokenKind::LParen, "`(` after `select`")?;
+                let mut args = Vec::with_capacity(3);
+                args.push(self.parse_expr(0, depth + 1)?);
+                self.expect(&TokenKind::Comma, "`,`")?;
+                args.push(self.parse_expr(0, depth + 1)?);
+                self.expect(&TokenKind::Comma, "`,`")?;
+                args.push(self.parse_expr(0, depth + 1)?);
+                let rparen = self.expect(&TokenKind::RParen, "`)`")?;
+                Expr {
+                    kind: ExprKind::Call {
+                        name: "select".to_string(),
+                        args,
+                    },
+                    span: tok.span.merge(rparen.span),
+                }
+            }
             TokenKind::Ident(name) => {
                 self.advance();
-                Expr {
-                    kind: ExprKind::Ident(name),
-                    span: tok.span,
+                if self.peek().kind == TokenKind::LParen {
+                    self.advance();
+                    let mut args = Vec::new();
+                    if self.peek().kind != TokenKind::RParen {
+                        loop {
+                            args.push(self.parse_expr(0, depth + 1)?);
+                            if self.peek().kind == TokenKind::Comma {
+                                self.advance();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let rparen = self.expect(&TokenKind::RParen, "`)`")?;
+                    Expr {
+                        kind: ExprKind::Call { name, args },
+                        span: tok.span.merge(rparen.span),
+                    }
+                } else {
+                    Expr {
+                        kind: ExprKind::Ident(name),
+                        span: tok.span,
+                    }
                 }
             }
             TokenKind::Minus => {
@@ -468,9 +506,18 @@ impl Parser {
 ///   `|` (20/21) < `^` (30/31) < `&` (40/41) < `+`/`-` (50/51) < `*` (60/61) < unary `-`/`~` (70).
 fn infix_binding_power(kind: &TokenKind) -> Option<(BinOp, u8, u8)> {
     match kind {
+        TokenKind::EqEq => Some((BinOp::Eq, 10, 11)),
+        TokenKind::BangEq => Some((BinOp::Ne, 10, 11)),
+        TokenKind::Lt => Some((BinOp::Lt, 10, 11)),
+        TokenKind::Le => Some((BinOp::Le, 10, 11)),
+        TokenKind::Gt => Some((BinOp::Gt, 10, 11)),
+        TokenKind::Ge => Some((BinOp::Ge, 10, 11)),
         TokenKind::Pipe => Some((BinOp::Or, 20, 21)),
         TokenKind::Caret => Some((BinOp::Xor, 30, 31)),
         TokenKind::Amp => Some((BinOp::And, 40, 41)),
+        TokenKind::Shl => Some((BinOp::Shl, 45, 46)),
+        TokenKind::Shr => Some((BinOp::Shr, 45, 46)),
+        TokenKind::Sar => Some((BinOp::Sar, 45, 46)),
         TokenKind::Plus => Some((BinOp::Add, 50, 51)),
         TokenKind::Minus => Some((BinOp::Sub, 50, 51)),
         TokenKind::Star => Some((BinOp::Mul, 60, 61)),

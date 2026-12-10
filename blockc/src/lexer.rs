@@ -25,6 +25,7 @@ pub enum TokenKind {
     KwCap,
     KwBudget,
     KwU64,
+    KwSelect,
 
     // Reserved v1/v2 Keywords (rejected as identifiers in v0)
     ReservedKw(&'static str),
@@ -42,8 +43,16 @@ pub enum TokenKind {
     Pipe,      // |
     Tilde,     // ~
     Eq,        // =
-    Arrow,     // ->
+    EqEq,      // ==
+    BangEq,    // !=
+    Lt,        // <
     Le,        // <=
+    Gt,        // >
+    Ge,        // >=
+    Shl,       // <<
+    Shr,       // >>
+    Sar,       // >>>
+    Arrow,     // ->
     LParen,    // (
     RParen,    // )
     LBrace,    // {
@@ -74,6 +83,7 @@ impl TokenKind {
             TokenKind::KwCap => "`cap`".into(),
             TokenKind::KwBudget => "`budget`".into(),
             TokenKind::KwU64 => "`u64`".into(),
+            TokenKind::KwSelect => "`select`".into(),
             TokenKind::ReservedKw(k) => format!("reserved keyword `{k}`"),
             TokenKind::Ident(s) => format!("identifier `{s}`"),
             TokenKind::IntLit(v) => format!("integer literal `{v}`"),
@@ -85,8 +95,16 @@ impl TokenKind {
             TokenKind::Pipe => "`|`".into(),
             TokenKind::Tilde => "`~`".into(),
             TokenKind::Eq => "`=`".into(),
-            TokenKind::Arrow => "`->`".into(),
+            TokenKind::EqEq => "`==`".into(),
+            TokenKind::BangEq => "`!=`".into(),
+            TokenKind::Lt => "`<`".into(),
             TokenKind::Le => "`<=`".into(),
+            TokenKind::Gt => "`>`".into(),
+            TokenKind::Ge => "`>=`".into(),
+            TokenKind::Shl => "`<<`".into(),
+            TokenKind::Shr => "`>>`".into(),
+            TokenKind::Sar => "`>>>`".into(),
+            TokenKind::Arrow => "`->`".into(),
             TokenKind::LParen => "`(`".into(),
             TokenKind::RParen => "`)`".into(),
             TokenKind::LBrace => "`{`".into(),
@@ -130,6 +148,10 @@ impl<'a> Lexer<'a> {
     #[inline]
     fn peek_next(&self) -> Option<u8> {
         self.bytes.get(self.cursor + 1).copied()
+    }
+
+    fn peek_third(&self) -> Option<u8> {
+        self.bytes.get(self.cursor + 2).copied()
     }
 
     #[inline]
@@ -217,8 +239,15 @@ impl<'a> Lexer<'a> {
             return self.lex_int(start);
         }
 
-        // Operators & punctuation (maximal munch: 2-char tokens checked first)
+        // Operators & punctuation (maximal munch: 3-char, then 2-char tokens checked first)
         let next = self.peek_next();
+        if b == b'>' && next == Some(b'>') && self.peek_third() == Some(b'>') {
+            self.cursor += 3;
+            return Ok(Token {
+                kind: TokenKind::Sar,
+                span: Span::from_usize(start, self.cursor),
+            });
+        }
         match (b, next) {
             (b'-', Some(b'>')) => {
                 self.cursor += 2;
@@ -231,6 +260,41 @@ impl<'a> Lexer<'a> {
                 self.cursor += 2;
                 return Ok(Token {
                     kind: TokenKind::Le,
+                    span: Span::from_usize(start, self.cursor),
+                });
+            }
+            (b'>', Some(b'=')) => {
+                self.cursor += 2;
+                return Ok(Token {
+                    kind: TokenKind::Ge,
+                    span: Span::from_usize(start, self.cursor),
+                });
+            }
+            (b'=', Some(b'=')) => {
+                self.cursor += 2;
+                return Ok(Token {
+                    kind: TokenKind::EqEq,
+                    span: Span::from_usize(start, self.cursor),
+                });
+            }
+            (b'!', Some(b'=')) => {
+                self.cursor += 2;
+                return Ok(Token {
+                    kind: TokenKind::BangEq,
+                    span: Span::from_usize(start, self.cursor),
+                });
+            }
+            (b'<', Some(b'<')) => {
+                self.cursor += 2;
+                return Ok(Token {
+                    kind: TokenKind::Shl,
+                    span: Span::from_usize(start, self.cursor),
+                });
+            }
+            (b'>', Some(b'>')) => {
+                self.cursor += 2;
+                return Ok(Token {
+                    kind: TokenKind::Shr,
                     span: Span::from_usize(start, self.cursor),
                 });
             }
@@ -249,27 +313,6 @@ impl<'a> Lexer<'a> {
                     span: Span::from_usize(start, self.cursor),
                 });
             }
-            (b'=', Some(b'=')) => {
-                self.cursor += 2;
-                return Ok(Token {
-                    kind: TokenKind::ReservedOp("=="),
-                    span: Span::from_usize(start, self.cursor),
-                });
-            }
-            (b'!', Some(b'=')) => {
-                self.cursor += 2;
-                return Ok(Token {
-                    kind: TokenKind::ReservedOp("!="),
-                    span: Span::from_usize(start, self.cursor),
-                });
-            }
-            (b'>', Some(b'=')) => {
-                self.cursor += 2;
-                return Ok(Token {
-                    kind: TokenKind::ReservedOp(">="),
-                    span: Span::from_usize(start, self.cursor),
-                });
-            }
             (b'&', Some(b'&')) => {
                 self.cursor += 2;
                 return Ok(Token {
@@ -281,20 +324,6 @@ impl<'a> Lexer<'a> {
                 self.cursor += 2;
                 return Ok(Token {
                     kind: TokenKind::ReservedOp("||"),
-                    span: Span::from_usize(start, self.cursor),
-                });
-            }
-            (b'<', Some(b'<')) => {
-                self.cursor += 2;
-                return Ok(Token {
-                    kind: TokenKind::ReservedOp("<<"),
-                    span: Span::from_usize(start, self.cursor),
-                });
-            }
-            (b'>', Some(b'>')) => {
-                self.cursor += 2;
-                return Ok(Token {
-                    kind: TokenKind::ReservedOp(">>"),
                     span: Span::from_usize(start, self.cursor),
                 });
             }
@@ -320,8 +349,8 @@ impl<'a> Lexer<'a> {
             b':' => TokenKind::Colon,
             b';' => TokenKind::Semi,
             b'@' => TokenKind::At,
-            b'<' => TokenKind::ReservedOp("<"),
-            b'>' => TokenKind::ReservedOp(">"),
+            b'<' => TokenKind::Lt,
+            b'>' => TokenKind::Gt,
             b'!' => TokenKind::ReservedOp("!"),
             b'.' => TokenKind::ReservedOp("."),
             b'[' => TokenKind::ReservedOp("["),
@@ -613,7 +642,7 @@ fn match_keyword_or_ident(text: &str) -> TokenKind {
         "wrapping" => TokenKind::ReservedKw("wrapping"),
         "saturating" => TokenKind::ReservedKw("saturating"),
         "checked" => TokenKind::ReservedKw("checked"),
-        "select" => TokenKind::ReservedKw("select"),
+        "select" => TokenKind::KwSelect,
         "if" => TokenKind::ReservedKw("if"),
         "else" => TokenKind::ReservedKw("else"),
         "match" => TokenKind::ReservedKw("match"),

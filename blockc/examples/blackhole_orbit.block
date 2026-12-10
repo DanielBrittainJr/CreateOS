@@ -1,0 +1,58 @@
+// CreateOS Stage B2 Deterministic Q16.16 Fixed-Point Black Hole Symplectic Orbit
+// Zero floating-point! 100% deterministic two\'s-complement Q16.16 integer physics
+// (1.0 == 65536), bit-identical across every CPU and formally proved in Verus.
+//
+// Columns 0..3: current (x, y, vx, vy) in Q16.16 fixed-point
+// Columns 4..7: next    (nx, ny, nvx, nvy) in Q16.16 fixed-point (ping-pong output)
+
+schema blackhole {
+    x:   u64 @ 0,
+    y:   u64 @ 1,
+    vx:  u64 @ 2,
+    vy:  u64 @ 3,
+    nx:  u64 @ 4 export,
+    ny:  u64 @ 5 export,
+    nvx: u64 @ 6 export,
+    nvy: u64 @ 7 export,
+}
+
+// Radial tiered gravity + event-horizon capture (r^2 < 0.5 -> captured, velocity = 0)
+block step_vx(in x, y, vx) -> (out nvx) domain 1 cap { x, y, vx, nvx } budget <= 32 {
+    let r2 = q16_mul(x, x) + q16_mul(y, y);
+    let near = slt(r2, 98304);
+    let mid = slt(r2, 294912);
+    let k_outer = select(mid, 4096, 1024);
+    let k = select(near, 8192, k_outer);
+    let captured = slt(r2, 32768);
+    let z = 0;
+    let ax = q16_mul(z - x, k);
+    select(captured, z, vx + ax)
+}
+
+block step_vy(in x, y, vy) -> (out nvy) domain 1 cap { x, y, vy, nvy } budget <= 32 {
+    let r2 = q16_mul(x, x) + q16_mul(y, y);
+    let near = slt(r2, 98304);
+    let mid = slt(r2, 294912);
+    let k_outer = select(mid, 4096, 1024);
+    let k = select(near, 8192, k_outer);
+    let captured = slt(r2, 32768);
+    let z = 0;
+    let ay = q16_mul(z - y, k);
+    select(captured, z, vy + ay)
+}
+
+// Symplectic Euler position integration: x_next = x + dt * vx_next (dt = 1/4 = >>> 2)
+block step_x(in x, nvx) -> (out nx) domain 1 cap { x, nvx, nx } budget <= 32 {
+    x + (nvx >>> 2)
+}
+
+block step_y(in y, nvy) -> (out ny) domain 1 cap { y, nvy, ny } budget <= 32 {
+    y + (nvy >>> 2)
+}
+
+beat orbit_step {
+    step_vx;
+    step_vy;
+    step_x;
+    step_y;
+}

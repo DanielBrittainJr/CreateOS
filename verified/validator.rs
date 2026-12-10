@@ -341,10 +341,31 @@ pub open spec fn spec_decode_scalar_alu(
             None
         }
     } else if has_rex && op == 0x0Fu8 {
-        if op_pos + 2 < bytes.len() && bytes[op_pos + 1] == 0xAFu8 {
-            match spec_decode_modrm_tail(bytes, op_pos + 2) {
-                Some(t) => Some((prefix_len + 2 + t, false, false, None)),
-                None => None,
+        if op_pos + 2 < bytes.len() {
+            let op2 = bytes[op_pos + 1];
+            if op2 == 0xAFu8 || (b0 >= 0x48u8 && b0 <= 0x4Fu8 && (op2 == 0x44u8 || op2 == 0x45u8)) {
+                match spec_decode_modrm_tail(bytes, op_pos + 2) {
+                    Some(t) => Some((prefix_len + 2 + t, false, false, None)),
+                    None => None,
+                }
+            } else if (op2 == 0x92u8 || op2 == 0x94u8 || op2 == 0x9Cu8)
+                && (bytes[op_pos + 2] & 0xF8u8) == 0xC0u8
+            {
+                Some((prefix_len + 3, false, false, None))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if b0 >= 0x48u8 && b0 <= 0x4Fu8 && op == 0xC1u8 {
+        if op_pos + 2 < bytes.len() {
+            let modrm = bytes[op_pos + 1];
+            let ext = (modrm >> 3u8) & 7u8;
+            if (modrm & 0xC0u8) == 0xC0u8 && (ext == 4u8 || ext == 5u8 || ext == 7u8) {
+                Some((prefix_len + 3, false, false, None))
+            } else {
+                None
             }
         } else {
             None
@@ -1190,12 +1211,31 @@ fn decode_scalar_alu_insn(
             return None;
         }
         let op2 = byte_at(code, op_pos.wrapping_add(1))?;
-        if op2 != 0xAF {
+        let mp2 = op_pos.wrapping_add(2);
+        if op2 == 0xAF || (b0 >= 0x48 && b0 <= 0x4F && (op2 == 0x44 || op2 == 0x45)) {
+            let t = decode_modrm_tail(code, mp2)?;
+            return Some((prefix_len.wrapping_add(2).wrapping_add(t), false, false, None));
+        }
+        if op2 == 0x92 || op2 == 0x94 || op2 == 0x9C {
+            let modrm = byte_at(code, mp2)?;
+            if (modrm & 0xF8) != 0xC0 {
+                return None;
+            }
+            return Some((prefix_len.wrapping_add(3), false, false, None));
+        }
+        return None;
+    }
+
+    if b0 >= 0x48 && b0 <= 0x4F && op == 0xC1 {
+        if op_pos.wrapping_add(2) >= code.len() {
             return None;
         }
-        let mp2 = op_pos.wrapping_add(2);
-        let t = decode_modrm_tail(code, mp2)?;
-        return Some((prefix_len.wrapping_add(2).wrapping_add(t), false, false, None));
+        let modrm = byte_at(code, mp)?;
+        let ext = (modrm >> 3) & 7;
+        if (modrm & 0xC0) != 0xC0 || (ext != 4 && ext != 5 && ext != 7) {
+            return None;
+        }
+        return Some((prefix_len.wrapping_add(3), false, false, None));
     }
 
     if op == 0x01

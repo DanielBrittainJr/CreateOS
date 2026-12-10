@@ -102,6 +102,8 @@ pub fn run_all_lang_tests() -> Result<(), String> {
     println!("  [PASS] Bit-exact EmittedBlock digest & byte parity with live build_workload1() & build_workload2().");
     test_three_way_differential_oracle()?;
     println!("  [PASS] 3-way silicon differential oracle (eval_ast == interp_block == x86-64 ExecBlock) across 24 programs.");
+    test_stage_b2_fixed_point_and_blackhole()?;
+    println!("  [PASS] Stage B2 Fixed-Point Core & Q16.16 Black Hole Symplectic Orbit 3-way verified on silicon.");
     Ok(())
 }
 
@@ -204,13 +206,17 @@ fn test_lexer_literals_and_errors() -> Result<(), String> {
         }
     }
 
-    // 7. Maximal-munch hazard tokens: `--`, `++`, `==`, `<<`
-    let mtoks = tokenize("a -- b ++ c == d << e").map_err(|d| format!("{d}"))?;
+    // 7. Maximal-munch hazard tokens (`--`, `++`, `&&`, `||`) + Stage B2 multi-char tokens (`==`, `<<`, `>>`, `>>>`)
+    let mtoks = tokenize("a -- b ++ c && d || e == f << g >> h >>> i").map_err(|d| format!("{d}"))?;
     let expected_ops = [
         TokenKind::ReservedOp("--"),
         TokenKind::ReservedOp("++"),
-        TokenKind::ReservedOp("=="),
-        TokenKind::ReservedOp("<<"),
+        TokenKind::ReservedOp("&&"),
+        TokenKind::ReservedOp("||"),
+        TokenKind::EqEq,
+        TokenKind::Shl,
+        TokenKind::Shr,
+        TokenKind::Sar,
     ];
     for op in &expected_ops {
         if !mtoks.iter().any(|t| &t.kind == op) {
@@ -235,16 +241,22 @@ fn test_parser_precedence_and_guards() -> Result<(), String> {
     assert_eq_str("~-x", &first_block_sexp("~-x")?, "(~ (- x))")?;
 
     // 2. Maximal-munch hazard rejection in parser (NEVER silently parse `a -- b` as `a - (-b)`!)
-    for bad_expr in ["a -- b", "a ++ b", "a == b", "a << b", "a >> b", "a != b"] {
+    for bad_expr in ["a -- b", "a ++ b", "a && b", "a || b", "a / b", "a % b"] {
         let src = format!(
             "schema s {{ a: u64, b: u64, c: u64 }} block k(in a, b) -> (out c) {{ {bad_expr} }}"
         );
         expect_err_code(&format!("hazard `{bad_expr}`"), parse(&src), "E0105")?;
     }
 
-    // 3. Reserved v1 keyword cannot be used as identifier
-    let kw_src = "schema s { select: u64, out_c: u64 } block k(in select) -> (out out_c) { select }";
-    expect_err_code("reserved keyword `select`", parse(kw_src), "E0106")?;
+    // 2b. Stage B2 operator precedence: comparison < | < ^ < & < shifts < +/- < * < unary
+    assert_eq_str("a + b << 2", &first_block_sexp("a + b << 2")?, "(<< (+ a b) 2)")?;
+    assert_eq_str("a & b >>> 4", &first_block_sexp("a & b >>> 4")?, "(& a (>>> b 4))")?;
+    assert_eq_str("a + 1 == b << 2", &first_block_sexp("a + 1 == b << 2")?, "(== (+ a 1) (<< b 2))")?;
+    assert_eq_str("select(a < b, c, d)", &first_block_sexp("select(a < b, c, d)")?, "(select (< a b) c d)")?;
+
+    // 3. Reserved v1/v2 keyword cannot be used as identifier
+    let kw_src = "schema s { while: u64, out_c: u64 } block k(in while) -> (out out_c) { while }";
+    expect_err_code("reserved keyword `while`", parse(kw_src), "E0106")?;
 
     // 4. Depth bomb: depth 32 passes, depth 33 rejects with E0104 (zero stack overflow!)
     let ok32 = format!("{}x{}", "(".repeat(32), ")".repeat(32));
@@ -642,5 +654,119 @@ fn test_three_way_differential_oracle() -> Result<(), String> {
         check_three_way(&format!("rand_{i}"), &src, rng.next())?;
     }
 
+    Ok(())
+}
+
+fn test_stage_b2_fixed_point_and_blackhole() -> Result<(), String> {
+    // 1. Reject non-constant or >= 64 shift amounts cleanly in frontend
+    let bad_shift_oob = "schema s { a: u64, out_c: u64 } block k(in a) -> (out out_c) { a << 64 }";
+    let ast_oob = parse(bad_shift_oob).map_err(|d| format!("{d}"))?;
+    expect_err_code("shift >= 64", resolve_program(&ast_oob, CheckOptions::default()), "E0216")?;
+
+    let bad_shift_var = "schema s { a: u64, b: u64, out_c: u64 } block k(in a, b) -> (out out_c) { a >>> b }";
+    let ast_var = parse(bad_shift_var).map_err(|d| format!("{d}"))?;
+    expect_err_code("variable shift", resolve_program(&ast_var, CheckOptions::default()), "E0216")?;
+
+    // 2. 3-way differential verification (eval_ast == interp_block == x86-64 silicon) of ALL Stage B2 operators & builtins
+    let b2_all_src = r#"
+schema b2 {
+    a: u64 @ 0,
+    b: u64 @ 1,
+    c: u64 @ 2,
+    out1: u64 @ 3 export,
+    out2: u64 @ 4 export,
+    out3: u64 @ 5 export,
+    out4: u64 @ 6 export,
+}
+
+block shifts_and_cmps_u(in a, b, c) -> (out out1) domain 1 cap { a, b, c, out1 } budget <= 32 {
+    let s1 = (a << 3) ^ (b >> 5) ^ (c >>> 16);
+    let cmp1 = (a == b) + ((a != c) << 1) + ((a < b) << 2) + ((a > b) << 3);
+    select(cmp1, s1 + cmp1, s1 ^ cmp1)
+}
+
+block signed_cmps_and_select(in a, b, c) -> (out out4) domain 1 cap { a, b, c, out4 } budget <= 32 {
+    let cmp2 = slt(a, b) + (sgt(a, b) << 1) + (sle(a, b) << 2) + (sge(a, b) << 3);
+    select(slt(a, c), cmp2 + a, cmp2 ^ b)
+}
+
+block fixed_point_helpers(in a, b, c) -> (out out2) domain 1 cap { a, b, c, out2 } budget <= 32 {
+    let q = q16_mul(a, b);
+    let clamped = sclamp(q, -65536, 65536);
+    let m = min(abs(a), max(b, c));
+    smin(clamped, smax(m, c))
+}
+
+block unsigned_clamp(in a, b, c) -> (out out3) domain 1 cap { a, b, c, out3 } budget <= 32 {
+    clamp(a, b, c) ^ ((a <= b) + ((a >= b) << 1))
+}
+
+beat b2_all {
+    shifts_and_cmps_u;
+    signed_cmps_and_select;
+    fixed_point_helpers;
+    unsigned_clamp;
+}
+"#;
+    check_three_way("stage_b2_all_ops_and_builtins", b2_all_src, 0xB200_1234)?;
+
+    // 3. Deterministic Q16.16 Fixed-Point Black Hole Symplectic Orbital Step (3-way verified!)
+    let bh_src = include_str!("../examples/blackhole_orbit.block");
+    check_three_way("blackhole_orbit_q16", bh_src, 0xB1AC_401E)?;
+
+    // 4. Multi-step live orbital simulation check on x86-64 silicon:
+    //    Star 0 starts in circular-ish orbit at (x=2.0, y=0.0, vx=0.0, vy=0.5) -> curves inward around BH!
+    //    Star 1 starts inside event horizon (x=0.25, y=0.25) -> captured (vx=0, vy=0)!
+    let bh_ast = parse(bh_src).map_err(|d| format!("blackhole parse: {d}"))?;
+    let bh_res = resolve_program(&bh_ast, CheckOptions::default()).map_err(|d| format!("blackhole resolve: {d}"))?;
+    let bh_low = lower_program(&bh_res, LowerOptions::default()).map_err(|d| format!("blackhole lower: {d}"))?;
+    let execs: Vec<ExecBlock> = bh_low
+        .blocks
+        .iter()
+        .map(|lb| ExecBlock::from_emitted(&emit_block_x86(&optimize_block(&lb.ir))))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut table = [[0u64; MAX_ROWS]; MAX_COLS];
+    // Star 0: orbiting outside event horizon (x = +2.0, y = 0.0, vx = 0.0, vy = +0.5)
+    table[0][0] = 2 * 65536;
+    table[1][0] = 0;
+    table[2][0] = 0;
+    table[3][0] = 32768;
+    // Star 1: inside event horizon (x = 0.25, y = 0.25 -> r2 = 0.125 < 0.5)
+    table[0][1] = 16384;
+    table[1][1] = 16384;
+    table[2][1] = 65536;
+    table[3][1] = 65536;
+
+    // Run 8 symplectic orbital steps on real x86-64 silicon (ping-pong output -> input)
+    for _step in 0..8 {
+        for ex in &execs {
+            ex.call(&mut table, 2);
+        }
+        // Copy (nx, ny, nvx, nvy) [cols 4..8] back to (x, y, vx, vy) [cols 0..4]
+        for r in 0..2 {
+            table[0][r] = table[4][r];
+            table[1][r] = table[5][r];
+            table[2][r] = table[6][r];
+            table[3][r] = table[7][r];
+        }
+    }
+    let s0_x = table[0][0] as i64;
+    let s0_y = table[1][0] as i64;
+    let s0_vx = table[2][0] as i64;
+    let s0_vy = table[3][0] as i64;
+    // Star 0 started at (+2.0, 0) moving +Y; gravity pulls -X so after 8 steps: vx < 0, y > 0, x < 2.0
+    if !(s0_vx < 0 && s0_y > 0 && s0_x < 2 * 65536 && s0_vy != 0) {
+        return Err(format!(
+            "blackhole star 0 failed orbital curvature check: x={s0_x} y={s0_y} vx={s0_vx} vy={s0_vy}"
+        ));
+    }
+    // Star 1 started inside event horizon -> must have been captured (vx == 0, vy == 0)
+    if table[2][1] != 0 || table[3][1] != 0 {
+        return Err(format!(
+            "blackhole star 1 failed event-horizon capture check: vx={} vy={}",
+            table[2][1] as i64, table[3][1] as i64
+        ));
+    }
     Ok(())
 }

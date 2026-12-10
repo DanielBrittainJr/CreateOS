@@ -1,0 +1,646 @@
+//! Exhaustive Phase 1 Block Language v0 verification & 3-way differential test suite.
+//!
+//! Covers every exit criterion in `createos_block_language_v0_spec.md` §7.2:
+//! 1. Lexer & parser unit tests (boundary literals, leading zeros, unterminated `/*` span,
+//!    maximal-munch hazard tokens, precedence/associativity s-exp assertions, depth bomb, EOF).
+//! 2. Semantic, capability & multi-beat soundness rejection tests (undeclared read,
+//!    ReadWriteOverlap, UnauthorizedFootprint, DuplicateBinding, self-ref `let`, budget overflow,
+//!    multi-beat carry auto-pre & `--strict-pre`, fusion read/write overlap guard).
+//! 3. 3-way differential execution oracle on live x86-64 silicon:
+//!      `eval_ast(src) == block_ir::interp_block(lower(src)) == ExecBlock::call(emit_block_x86(lower(src)))`
+//! 4. Bit-exact `EmittedBlock` digest & byte parity with live `build_workload1()` & `build_workload2()`.
+
+use std::collections::HashMap;
+
+use block_emit::{compile_fused_adjacent_x86, emit_block_x86};
+use block_ir::{
+    fuse_adjacent_in_beat, interp_block, optimize_block, BlockIr, MAX_COLS, MAX_ROWS,
+};
+
+use crate::ast::{BlockDecl, ProgramAst, TopItem};
+use crate::lexer::{tokenize, TokenKind};
+use crate::lower::{can_fuse_adjacent, lower_program, LowerOptions};
+use crate::parser::parse;
+use crate::resolve::{resolve_program, CheckOptions};
+use crate::{build_workload1, build_workload2, GuardedTable, ExecBlock};
+
+pub const WORKLOAD1_BLOCK_SRC: &str = r#"// Live CreateOS Workload 1 (Algebraic + Boolean redundancies + adjacent fusion)
+schema table_w1 {
+    col0: u64 @ 0,
+    col1: u64 @ 1,          // intermediate — NOT exported, NOT pre -> fusible!
+    col2: u64 @ 2 export,   // externally observed output
+    col3: u64 @ 3,
+}
+
+block w1_a(in col0) -> (out col1)
+    domain 1
+    cap { col0, col1, col2, col3 }
+    budget <= 9
+{
+    (((col0 + 3) + 7) * 1) ^ 0
+}
+
+block w1_b(in col1, col3) -> (out col2)
+    domain 1
+    cap { col0, col1, col2, col3 }
+    budget <= 9
+{
+    let scaled = col1 * 3;
+    let c3     = col3;
+    let masked = c3 & 0xFFFF_FFFF_FFFF_FFFF;
+    let sum    = scaled + masked;
+    let zero   = c3 ^ c3;
+    sum ^ zero
+}
+
+beat workload1 {
+    w1_a;
+    w1_b;
+}
+"#;
+
+pub const WORKLOAD2_BLOCK_SRC: &str = r#"// Live CreateOS Workload 2 (Already-minimal blocks — pure fusion isolation)
+schema table_w2 {
+    col0: u64 @ 0,
+    col1: u64 @ 1,
+    col2: u64 @ 2 export,
+    col3: u64 @ 3,
+    col4: u64 @ 4,
+}
+
+block w2_a(in col0) -> (out col1)
+    domain 1
+    cap { col0, col1, col2, col3, col4 }
+    budget <= 5
+{
+    (col0 * 5) + 17
+}
+
+block w2_b(in col1, col3, col4) -> (out col2)
+    domain 1
+    cap { col0, col1, col2, col3, col4 }
+    budget <= 5
+{
+    (col1 ^ col3) + col4
+}
+
+beat workload2 {
+    w2_a;
+    w2_b;
+}
+"#;
+
+pub fn run_all_lang_tests() -> Result<(), String> {
+    println!("=== [blockc test-lang] Phase 1 Block Language v0 Verification Suite ===");
+    test_lexer_literals_and_errors()?;
+    println!("  [PASS] Lexer literals, boundary u64, leading-zero, comment span, maximal-munch guards.");
+    test_parser_precedence_and_guards()?;
+    println!("  [PASS] Parser LL(1)/Pratt precedence, associativity, depth-33 bomb, trailing-token EOF.");
+    test_semantic_and_multibeat_soundness()?;
+    println!("  [PASS] Resolver scope, MAXEFF, capability containment, multi-beat carry, fusion overlap guard.");
+    test_workload_bit_exact_parity()?;
+    println!("  [PASS] Bit-exact EmittedBlock digest & byte parity with live build_workload1() & build_workload2().");
+    test_three_way_differential_oracle()?;
+    println!("  [PASS] 3-way silicon differential oracle (eval_ast == interp_block == x86-64 ExecBlock) across 24 programs.");
+    Ok(())
+}
+
+fn assert_eq_str(label: &str, got: &str, expected: &str) -> Result<(), String> {
+    if got != expected {
+        return Err(format!("{label}: got `{got}`, expected `{expected}`"));
+    }
+    Ok(())
+}
+
+fn expect_err_code<T>(label: &str, res: Result<T, crate::span::Diagnostic>, expected_code: &str) -> Result<(), String> {
+    match res {
+        Ok(_) => Err(format!("{label}: expected error {expected_code}, but succeeded")),
+        Err(d) => {
+            if d.code != expected_code {
+                Err(format!(
+                    "{label}: expected error code {expected_code}, got {} ({})",
+                    d.code, d.message
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+fn first_block_sexp(expr_src: &str) -> Result<String, String> {
+    let src = format!(
+        "schema s {{ a: u64, b: u64, c: u64, d: u64, x: u64, out_c: u64 }}\n\
+         block t(in a, b, c, d, x) -> (out out_c) {{ {expr_src} }}"
+    );
+    let ast = parse(&src).map_err(|d| format!("parse `{expr_src}` failed: {d}"))?;
+    for item in &ast.items {
+        if let TopItem::Block(b) = item {
+            return Ok(b.ret_expr.to_sexp());
+        }
+    }
+    Err("missing block in test AST".into())
+}
+
+fn test_lexer_literals_and_errors() -> Result<(), String> {
+    // 1. Exact boundary integer literals
+    let toks = tokenize("0 18446744073709551615 0xFFFF_FFFF_FFFF_FFFF 0b1010_0101 1_000")
+        .map_err(|d| format!("boundary literals failed: {d}"))?;
+    let kinds: Vec<&TokenKind> = toks.iter().map(|t| &t.kind).collect();
+    if kinds
+        != vec![
+            &TokenKind::IntLit(0),
+            &TokenKind::IntLit(u64::MAX),
+            &TokenKind::IntLit(u64::MAX),
+            &TokenKind::IntLit(0b1010_0101),
+            &TokenKind::IntLit(1_000),
+            &TokenKind::Eof,
+        ]
+    {
+        return Err(format!("unexpected boundary literal tokens: {kinds:?}"));
+    }
+
+    // 2. Overflow literals must reject with E0006
+    expect_err_code("u64 dec overflow", tokenize("18446744073709551616"), "E0006")?;
+    expect_err_code("u64 hex overflow", tokenize("0x1_0000_0000_0000_0000"), "E0006")?;
+    expect_err_code(
+        "u64 bin overflow",
+        tokenize("0b10000000000000000000000000000000000000000000000000000000000000000"),
+        "E0006",
+    )?;
+
+    // 3. Leading zero (C octal hazard) must reject with E0005
+    expect_err_code("leading zero 007", tokenize("007"), "E0005")?;
+    expect_err_code("leading zero 00", tokenize("00"), "E0005")?;
+
+    // 4. Case-sensitive prefix & underscore rules
+    expect_err_code("uppercase 0X", tokenize("0XFF"), "E0004")?;
+    expect_err_code("trailing underscore", tokenize("123_"), "E0004")?;
+    expect_err_code("double underscore", tokenize("1__2"), "E0004")?;
+
+    // 5. Unary `-1` MUST lex as [Minus, IntLit(1)]
+    let neg = tokenize("-1").map_err(|d| format!("{d}"))?;
+    if neg.len() != 3 || neg[0].kind != TokenKind::Minus || neg[1].kind != TokenKind::IntLit(1) {
+        return Err(format!("unary `-1` tokenized wrong: {neg:?}"));
+    }
+
+    // 6. Unterminated block comment must report opening `/*` span
+    let csrc = "schema s { a: u64 } /* never closed";
+    match tokenize(csrc) {
+        Ok(_) => return Err("unterminated `/*` should fail".into()),
+        Err(d) => {
+            if d.code != "E0002" {
+                return Err(format!("unterminated comment wrong code: {d}"));
+            }
+            let open_pos = csrc.find("/*").unwrap() as u32;
+            if d.span.start != open_pos || d.span.end != open_pos + 2 {
+                return Err(format!(
+                    "unterminated comment span mismatch: got {:?}, expected {}..{}",
+                    d.span,
+                    open_pos,
+                    open_pos + 2
+                ));
+            }
+        }
+    }
+
+    // 7. Maximal-munch hazard tokens: `--`, `++`, `==`, `<<`
+    let mtoks = tokenize("a -- b ++ c == d << e").map_err(|d| format!("{d}"))?;
+    let expected_ops = [
+        TokenKind::ReservedOp("--"),
+        TokenKind::ReservedOp("++"),
+        TokenKind::ReservedOp("=="),
+        TokenKind::ReservedOp("<<"),
+    ];
+    for op in &expected_ops {
+        if !mtoks.iter().any(|t| &t.kind == op) {
+            return Err(format!("missing maximal-munch token {op:?} in {mtoks:?}"));
+        }
+    }
+
+    Ok(())
+}
+
+fn test_parser_precedence_and_guards() -> Result<(), String> {
+    // 1. Exact precedence & associativity dumps from spec §7.2
+    assert_eq_str("a - b - c", &first_block_sexp("a - b - c")?, "(- (- a b) c)")?;
+    assert_eq_str("a + b * c", &first_block_sexp("a + b * c")?, "(+ a (* b c))")?;
+    assert_eq_str(
+        "a ^ b & c + d",
+        &first_block_sexp("a ^ b & c + d")?,
+        "(^ a (& b (+ c d)))",
+    )?;
+    assert_eq_str("a | b ^ c & d", &first_block_sexp("a | b ^ c & d")?, "(| a (^ b (& c d)))")?;
+    assert_eq_str("-~x", &first_block_sexp("-~x")?, "(- (~ x))")?;
+    assert_eq_str("~-x", &first_block_sexp("~-x")?, "(~ (- x))")?;
+
+    // 2. Maximal-munch hazard rejection in parser (NEVER silently parse `a -- b` as `a - (-b)`!)
+    for bad_expr in ["a -- b", "a ++ b", "a == b", "a << b", "a >> b", "a != b"] {
+        let src = format!(
+            "schema s {{ a: u64, b: u64, c: u64 }} block k(in a, b) -> (out c) {{ {bad_expr} }}"
+        );
+        expect_err_code(&format!("hazard `{bad_expr}`"), parse(&src), "E0105")?;
+    }
+
+    // 3. Reserved v1 keyword cannot be used as identifier
+    let kw_src = "schema s { select: u64, out_c: u64 } block k(in select) -> (out out_c) { select }";
+    expect_err_code("reserved keyword `select`", parse(kw_src), "E0106")?;
+
+    // 4. Depth bomb: depth 32 passes, depth 33 rejects with E0104 (zero stack overflow!)
+    let ok32 = format!("{}x{}", "(".repeat(32), ")".repeat(32));
+    assert_eq_str("depth 32", &first_block_sexp(&ok32)?, "x")?;
+
+    let bomb33 = format!("{}x{}", "(".repeat(33), ")".repeat(33));
+    let bomb_src = format!(
+        "schema s {{ x: u64, out_c: u64 }} block k(in x) -> (out out_c) {{ {bomb33} }}"
+    );
+    expect_err_code("depth 33 bomb", parse(&bomb_src), "E0104")?;
+
+    // 5. Trailing token after valid program must fail with E0101
+    let trail_src = "schema s { a: u64, b: u64 } block k(in a) -> (out b) { a + 1 } garbage";
+    expect_err_code("trailing token", parse(trail_src), "E0101")?;
+
+    Ok(())
+}
+
+fn compile_checked(
+    src: &str,
+    check_opts: CheckOptions,
+    lower_opts: LowerOptions,
+) -> Result<(ProgramAst, crate::resolve::ResolvedProgram, crate::lower::LoweredProgram), crate::span::Diagnostic>
+{
+    let ast = parse(src)?;
+    let resolved = resolve_program(&ast, check_opts)?;
+    let lowered = lower_program(&resolved, lower_opts)?;
+    Ok((ast, resolved, lowered))
+}
+
+fn test_semantic_and_multibeat_soundness() -> Result<(), String> {
+    let def_c = CheckOptions::default();
+    let def_l = LowerOptions::default();
+
+    // 1. Undeclared column read -> E0215
+    let s1 = "schema s { a: u64, b: u64, c: u64 }\n\
+              block k(in a) -> (out c) { a + b }";
+    expect_err_code("undeclared read", compile_checked(s1, def_c, def_l), "E0215")?;
+
+    // 2. Undeclared column read inside an UNUSED `let` must STILL be rejected!
+    let s1b = "schema s { a: u64, b: u64, c: u64 }\n\
+               block k(in a) -> (out c) { let sneaky = b + 1; a + 2 }";
+    expect_err_code("undeclared read in unused let", compile_checked(s1b, def_c, def_l), "E0215")?;
+
+    // 3. ReadWriteOverlap -> E0211
+    let s2 = "schema s { a: u64, b: u64 }\n\
+              block k(in a) -> (out a) { a + 1 }";
+    expect_err_code("ReadWriteOverlap", compile_checked(s2, def_c, def_l), "E0211")?;
+
+    // 4. UnauthorizedFootprint -> E0212
+    let s3 = "schema s { a: u64, b: u64 }\n\
+              block k(in a) -> (out b) cap { a } { a + 1 }";
+    expect_err_code("UnauthorizedFootprint", compile_checked(s3, def_c, def_l), "E0212")?;
+
+    // 5. Duplicate `let` binding -> E0214
+    let s4 = "schema s { a: u64, b: u64 }\n\
+              block k(in a) -> (out b) { let x = a + 1; let x = a + 2; x }";
+    expect_err_code("DuplicateBinding", compile_checked(s4, def_c, def_l), "E0214")?;
+
+    // 6. Self-referential `let x = x + 1;` -> E0213 (RHS resolved in OLD env!)
+    let s5 = "schema s { a: u64, b: u64 }\n\
+              block k(in a) -> (out b) { let x = x + 1; x }";
+    expect_err_code("self-ref let", compile_checked(s5, def_c, def_l), "E0213")?;
+
+    // 7. Budget exceeded -> E0301
+    let s6 = "schema s { a: u64, b: u64 }\n\
+              block k(in a) -> (out b) budget <= 2 { a + 1 }";
+    expect_err_code("BudgetExceeded", compile_checked(s6, def_c, def_l), "E0301")?;
+
+    // 8. Optional `@ slot`, `domain`, and `cap` defaults work seamlessly (shareable syntax!)
+    let s_opt = "schema s { x: u64, y: u64 export }\n\
+                 block inc(in x) -> (out y) { x + 1 }";
+    let (_, _, lp_opt) = compile_checked(s_opt, def_c, def_l).map_err(|d| format!("{d}"))?;
+    let ir_opt = lp_opt.blocks[0].ir;
+    if ir_opt.read_mask() != 0b01
+        || ir_opt.write_col() != 1
+        || ir_opt.domain_id() != 0
+        || ir_opt.cap_mask() != 0b11
+    {
+        return Err("optional slot/domain/cap defaults lowered incorrectly".into());
+    }
+
+    // 9. Multi-beat carry test (spec §5.1 step 5):
+    //    Step 1 reads col1 -> writes col2; Step 2 reads col0 -> writes col1 (without `pre` on col1).
+    //    col1 is read BEFORE written in the beat and updated for Beat t+1!
+    //    Must auto-mark col1 in `effective_pre_mask` AND reject under `--strict-pre`.
+    let s_carry = "schema s { col0: u64 @ 0, col1: u64 @ 1, col2: u64 @ 2 export }\n\
+                   block step1(in col1) -> (out col2) { col1 + 1 }\n\
+                   block step2(in col0) -> (out col1) { col0 * 2 }\n\
+                   beat b { step1; step2; }";
+    let (_, res_carry, _) = compile_checked(s_carry, def_c, def_l).map_err(|d| format!("{d}"))?;
+    if (res_carry.beats[0].carry_mask & (1u8 << 1)) == 0
+        || (res_carry.beats[0].effective_pre_mask & (1u8 << 1)) == 0
+    {
+        return Err("multi-beat carry did not auto-mark col1 in effective_pre_mask!".into());
+    }
+    expect_err_code(
+        "missing pre under --strict-pre",
+        compile_checked(
+            s_carry,
+            CheckOptions {
+                strict_ports: false,
+                strict_pre: true,
+            },
+            def_l,
+        ),
+        "E0219",
+    )?;
+
+    // 10. Fusion read/write overlap guard (spec §5.1 step 5):
+    //     A: col0 -> col1; B: col1 -> col0. Fusing would create illegal col0 -> col0!
+    //     `can_fuse_adjacent` MUST return false.
+    let s_ov = "schema s { col0: u64 @ 0, col1: u64 @ 1 }\n\
+                block a(in col0) -> (out col1) cap { col0, col1 } { col0 + 5 }\n\
+                block b(in col1) -> (out col0) cap { col0, col1 } { col1 * 3 }\n\
+                beat pingpong { a; b; }";
+    let (_, _, lp_ov) = compile_checked(s_ov, def_c, def_l).map_err(|d| format!("{d}"))?;
+    let ov_blocks = [lp_ov.blocks[0].ir, lp_ov.blocks[1].ir];
+    let (elig, _) = can_fuse_adjacent(
+        &ov_blocks,
+        0,
+        lp_ov.beats[0].exported_mask,
+        lp_ov.beats[0].effective_pre_mask,
+    );
+    if elig {
+        return Err("fusion overlap guard failed: col0->col1 + col1->col0 must NOT fuse!".into());
+    }
+
+    Ok(())
+}
+
+fn assert_blocks_and_emit_identical(label: &str, got: &BlockIr, exp: &BlockIr) -> Result<(), String> {
+    if got.node_count() != exp.node_count()
+        || got.read_mask() != exp.read_mask()
+        || got.write_col() != exp.write_col()
+        || got.domain_id() != exp.domain_id()
+        || got.cap_mask() != exp.cap_mask()
+    {
+        return Err(format!(
+            "{label}: BlockIr metadata mismatch (got nodes={} r={:#x} w={} d={} c={:#x} vs exp nodes={} r={:#x} w={} d={} c={:#x})",
+            got.node_count(), got.read_mask(), got.write_col(), got.domain_id(), got.cap_mask(),
+            exp.node_count(), exp.read_mask(), exp.write_col(), exp.domain_id(), exp.cap_mask(),
+        ));
+    }
+    for i in 0..got.node_count() {
+        if got.node_at(i) != exp.node_at(i) {
+            let gs = got.node_at(i).map(crate::fmt_node).unwrap_or_else(|| "None".into());
+            let es = exp.node_at(i).map(crate::fmt_node).unwrap_or_else(|| "None".into());
+            return Err(format!(
+                "{label}: ExprNode mismatch at %{i}: got {gs}, exp {es}"
+            ));
+        }
+    }
+    let eb_got = emit_block_x86(got);
+    let eb_exp = emit_block_x86(exp);
+    if eb_got.digest() != eb_exp.digest() || eb_got.as_bytes() != eb_exp.as_bytes() {
+        return Err(format!(
+            "{label}: EmittedBlock digest/bytes mismatch: got {:#018x} ({}B) vs exp {:#018x} ({}B)",
+            eb_got.digest(),
+            eb_got.len(),
+            eb_exp.digest(),
+            eb_exp.len(),
+        ));
+    }
+    Ok(())
+}
+
+fn test_workload_bit_exact_parity() -> Result<(), String> {
+    let check_opts = CheckOptions {
+        strict_ports: true,
+        strict_pre: true,
+    };
+    let lower_opts = LowerOptions::default();
+
+    // Workload 1 parity
+    let (_, _, lp1) = compile_checked(WORKLOAD1_BLOCK_SRC, check_opts, lower_opts)
+        .map_err(|d| format!("workload1.block failed: {d}"))?;
+    let (ref_w1a, ref_w1b) = build_workload1();
+    assert_blocks_and_emit_identical("workload1.w1_a", &lp1.blocks[0].ir, &ref_w1a)?;
+    assert_blocks_and_emit_identical("workload1.w1_b", &lp1.blocks[1].ir, &ref_w1b)?;
+    assert_blocks_and_emit_identical(
+        "workload1.opt(w1_a)",
+        &optimize_block(&lp1.blocks[0].ir),
+        &optimize_block(&ref_w1a),
+    )?;
+    assert_blocks_and_emit_identical(
+        "workload1.opt(w1_b)",
+        &optimize_block(&lp1.blocks[1].ir),
+        &optimize_block(&ref_w1b),
+    )?;
+    let parsed_w1_fused = fuse_adjacent_in_beat(
+        &[lp1.blocks[0].ir, lp1.blocks[1].ir],
+        0,
+        lp1.beats[0].exported_mask,
+        lp1.beats[0].effective_pre_mask,
+    )
+    .map_err(|_| "workload1.block fusion failed".to_string())?;
+    let ref_w1_fused = fuse_adjacent_in_beat(&[ref_w1a, ref_w1b], 0, 1u8 << 2, 0)
+        .map_err(|_| "ref workload1 fusion failed".to_string())?;
+    assert_blocks_and_emit_identical("workload1.fused_raw", &parsed_w1_fused, &ref_w1_fused)?;
+
+    let (_, eb_p1) = compile_fused_adjacent_x86(
+        &[lp1.blocks[0].ir, lp1.blocks[1].ir],
+        0,
+        lp1.beats[0].exported_mask,
+        lp1.beats[0].effective_pre_mask,
+    )
+    .map_err(|_| "workload1.block compile_fused_adjacent_x86 failed".to_string())?;
+    let (_, eb_r1) = compile_fused_adjacent_x86(&[ref_w1a, ref_w1b], 0, 1u8 << 2, 0)
+        .map_err(|_| "ref workload1 compile_fused_adjacent_x86 failed".to_string())?;
+    if eb_p1.digest() != eb_r1.digest() || eb_p1.as_bytes() != eb_r1.as_bytes() {
+        return Err("workload1 fused+opt EmittedBlock mismatch!".into());
+    }
+
+    // Workload 2 parity
+    let (_, _, lp2) = compile_checked(WORKLOAD2_BLOCK_SRC, check_opts, lower_opts)
+        .map_err(|d| format!("workload2.block failed: {d}"))?;
+    let (ref_w2a, ref_w2b) = build_workload2();
+    assert_blocks_and_emit_identical("workload2.w2_a", &lp2.blocks[0].ir, &ref_w2a)?;
+    assert_blocks_and_emit_identical("workload2.w2_b", &lp2.blocks[1].ir, &ref_w2b)?;
+    let (_, eb_p2) = compile_fused_adjacent_x86(
+        &[lp2.blocks[0].ir, lp2.blocks[1].ir],
+        0,
+        lp2.beats[0].exported_mask,
+        lp2.beats[0].effective_pre_mask,
+    )
+    .map_err(|_| "workload2.block compile_fused_adjacent_x86 failed".to_string())?;
+    let (_, eb_r2) = compile_fused_adjacent_x86(&[ref_w2a, ref_w2b], 0, 1u8 << 2, 0)
+        .map_err(|_| "ref workload2 compile_fused_adjacent_x86 failed".to_string())?;
+    if eb_p2.digest() != eb_r2.digest() || eb_p2.as_bytes() != eb_r2.as_bytes() {
+        return Err("workload2 fused+opt EmittedBlock mismatch!".into());
+    }
+
+    Ok(())
+}
+
+/// 3-Way Differential Execution Oracle (BACAIC / Reynolds Interpreter III):
+///   `eval_ast(src) == block_ir::interp_block(lower(src)) == ExecBlock::call(emit_block_x86(lower(src)))`
+fn check_three_way(label: &str, src: &str, seed: u64) -> Result<(), String> {
+    let (ast, resolved, lowered) = compile_checked(src, CheckOptions::default(), LowerOptions::default())
+        .map_err(|d| format!("[{label}] compile failed: {d}"))?;
+
+    let mut block_asts: Vec<&BlockDecl> = Vec::new();
+    for item in &ast.items {
+        if let TopItem::Block(b) = item {
+            block_asts.push(b);
+        }
+    }
+
+    for (bi, lb) in lowered.blocks.iter().enumerate() {
+        let ast_b = block_asts[bi];
+        for (variant, ir) in [("raw", lb.ir), ("opt", optimize_block(&lb.ir))] {
+            let eb = emit_block_x86(&ir);
+            let exec = ExecBlock::from_emitted(&eb)?;
+
+            for nrows in [0usize, 1, 7, 64] {
+                let mut hw = GuardedTable::new_seeded(seed ^ ((bi as u64) << 8) ^ (nrows as u64));
+                // Force critical wrapping edge values into the first 4 rows
+                if nrows >= 4 {
+                    let edges = [0u64, 1u64, u64::MAX, 1u64 << 63];
+                    for c in 0..MAX_COLS {
+                        for r in 0..4 {
+                            hw.cols[c][r] = edges[(c + r) % edges.len()];
+                        }
+                    }
+                }
+                let orig = hw.cols;
+                let mut ref_ts = hw.to_verified_table(nrows);
+
+                // Oracle 2: Verus-verified BlockIr interpreter
+                let _ = interp_block(&ir, &mut ref_ts);
+
+                // Oracle 3: Real emitted x86-64 machine code on live CPU
+                exec.call(&mut hw.cols, nrows);
+                hw.check_guards()?;
+
+                let wcol = ir.write_col() as usize;
+                for r in 0..MAX_ROWS {
+                    // Oracle 1: Direct AST evaluator
+                    let ast_expected = if r < nrows {
+                        let mut col_map = HashMap::new();
+                        for (cname, &cid) in &resolved.schema.name_to_col {
+                            col_map.insert(cname.clone(), orig[cid as usize][r]);
+                        }
+                        ast_b.eval_row(&col_map)?
+                    } else {
+                        orig[wcol][r]
+                    };
+
+                    let ir_got = ref_ts.get(wcol, r).unwrap();
+                    let hw_got = hw.cols[wcol][r];
+                    if ast_expected != ir_got || ir_got != hw_got {
+                        return Err(format!(
+                            "[{label}/{variant} nrows={nrows} row={r}] 3-WAY MISMATCH: ast={ast_expected:#018x} ir={ir_got:#018x} hw={hw_got:#018x}"
+                        ));
+                    }
+
+                    // Frame preservation check for every non-written column
+                    for c in 0..MAX_COLS {
+                        if c != wcol && (hw.cols[c][r] != orig[c][r] || ref_ts.get(c, r).unwrap() != orig[c][r]) {
+                            return Err(format!("[{label}/{variant}] frame violation at col={c} row={r}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic xorshift64 PRNG for reproducible random `.block` AST generation.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+fn gen_random_block_program(rng: &mut Rng, idx: usize) -> String {
+    let ops = ["+", "-", "*", "^", "&", "|"];
+    let mut vars = vec!["c0".to_string(), "c1".to_string(), "c2".to_string(), "c3".to_string()];
+    let mut body = String::new();
+
+    // Generate 3..=5 DAG-shared `let` statements (including unary `-` and `~` and hex constants)
+    let n_lets = 3 + (rng.next() as usize % 3);
+    for l in 0..n_lets {
+        let a = &vars[rng.next() as usize % vars.len()];
+        let b = &vars[rng.next() as usize % vars.len()];
+        let op = ops[rng.next() as usize % ops.len()];
+        let rhs = match rng.next() % 5 {
+            0 => format!("-{a}"),
+            1 => format!("~{a}"),
+            2 => format!("({a} {op} 0x{:X})", rng.next() & 0xFFFF_FFFF),
+            _ => format!("({a} {op} {b})"),
+        };
+        let lname = format!("t{l}");
+        body.push_str(&format!("    let {lname} = {rhs};\n"));
+        vars.push(lname);
+    }
+
+    let x = &vars[vars.len() - 1];
+    let y = &vars[rng.next() as usize % vars.len()];
+    let op = ops[rng.next() as usize % ops.len()];
+    body.push_str(&format!("    ({x} {op} {y})\n"));
+
+    format!(
+        "schema rand_s{idx} {{\n\
+         \x20 c0: u64, c1: u64, c2: u64, c3: u64, out_col: u64 export\n\
+         }}\n\
+         block rand_b{idx}(in c0, c1, c2, c3) -> (out out_col) {{\n\
+         {body}}}\n"
+    )
+}
+
+fn test_three_way_differential_oracle() -> Result<(), String> {
+    // Hand-crafted corner cases first (unary `-`, `~`, DAG sharing, constant-only, unused `let`)
+    let crafted = [
+        (
+            "unary_neg_not",
+            "schema s { a: u64, b: u64, out_c: u64 }\n\
+             block k(in a, b) -> (out out_c) { (-a) + (~b) ^ (-(~a)) }",
+        ),
+        (
+            "const_only",
+            "schema s { out_c: u64 export }\n\
+             block k() -> (out out_c) { 0xFEED_FACE_DEAD_BEEF }",
+        ),
+        (
+            "dag_let_chain_and_unused_let",
+            "schema s { a: u64, b: u64, out_c: u64 }\n\
+             block k(in a, b) -> (out out_c) {\n\
+               let dead = a * b + 99;\n\
+               let s1 = a + b;\n\
+               let s2 = s1 * s1;\n\
+               (s2 - s1) ^ (~s2)\n\
+             }",
+        ),
+        ("workload1_src", WORKLOAD1_BLOCK_SRC),
+        ("workload2_src", WORKLOAD2_BLOCK_SRC),
+    ];
+
+    for (i, (name, src)) in crafted.iter().enumerate() {
+        check_three_way(name, src, 0xCAFE_0001u64 + i as u64)?;
+    }
+
+    // 19 deterministic randomized DAG programs -> 24 total 3-way verified programs
+    let mut rng = Rng(0xC0DE_B10C_5EED_0001);
+    for i in 0..19 {
+        let src = gen_random_block_program(&mut rng, i);
+        check_three_way(&format!("rand_{i}"), &src, rng.next())?;
+    }
+
+    Ok(())
+}

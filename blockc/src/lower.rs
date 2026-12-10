@@ -1,0 +1,486 @@
+//! Layer 4 Lowering (`ResolvedProgram` -> Verus-verified `BlockIr` & `EmittedBlock`)
+//! plus live-interval inspection, beat fusion eligibility, and auto-derived Permission Cards.
+//!
+//! Zero unverified algebraic rewrites happen here: every optimization and fusion
+//! is delegated strictly to Verus-verified `block_ir::optimize_block`,
+//! `block_ir::fuse_adjacent_in_beat`, and `block_emit::compile_fused_adjacent_x86`.
+
+use block_emit::{compile_fused_adjacent_x86, emit_block_x86, EmittedBlock};
+use block_ir::{
+    derive_system_context, fuse_adjacent_in_beat, optimize_block, BlockIr, ExprNode, FusionReject,
+    IrReject, SystemContext, MAX_COLS, MAX_NODES,
+};
+
+use crate::ast::{BinOp, UnaryOp};
+use crate::resolve::{ResolvedBeat, ResolvedBlock, ResolvedExpr, ResolvedProgram, ResolvedSchema};
+use crate::span::Diagnostic;
+
+#[derive(Copy, Clone, Debug)]
+pub struct LowerOptions {
+    /// Reuse an already-emitted `ReadCol(c)` node within the same block.
+    /// Default `false` matches raw `build_workload1/2()` node-for-node (`let` still DAG-shares!).
+    pub dedup_reads: bool,
+    /// Prune unreachable `let` bindings before lowering (100% sound by Law 1 totality).
+    pub prune_unused_lets: bool,
+}
+
+impl Default for LowerOptions {
+    fn default() -> Self {
+        Self {
+            dedup_reads: false,
+            prune_unused_lets: true,
+        }
+    }
+}
+
+pub struct LoweredBlock {
+    pub name: String,
+    pub budget: usize,
+    pub ir: BlockIr,
+}
+
+pub struct LoweredProgram {
+    pub schema: ResolvedSchema,
+    pub blocks: Vec<LoweredBlock>,
+    pub beats: Vec<ResolvedBeat>,
+    pub warnings: Vec<Diagnostic>,
+}
+
+pub fn lower_program(
+    prog: &ResolvedProgram,
+    opts: LowerOptions,
+) -> Result<LoweredProgram, Diagnostic> {
+    let mut lowered_blocks = Vec::with_capacity(prog.blocks.len());
+    for b in &prog.blocks {
+        let ir = lower_block(b, opts)?;
+        lowered_blocks.push(LoweredBlock {
+            name: b.name.clone(),
+            budget: b.budget,
+            ir,
+        });
+    }
+
+    Ok(LoweredProgram {
+        schema: prog.schema.clone(),
+        blocks: lowered_blocks,
+        beats: prog.beats.clone(),
+        warnings: prog.warnings.clone(),
+    })
+}
+
+pub fn lower_block(b: &ResolvedBlock, opts: LowerOptions) -> Result<BlockIr, Diagnostic> {
+    let live_lets = compute_live_lets(b, opts.prune_unused_lets);
+
+    let mut nodes: Vec<ExprNode> = Vec::with_capacity(MAX_NODES);
+    let mut local_node: Vec<Option<u8>> = vec![None; b.lets.len()];
+    let mut col_cache: [Option<u8>; MAX_COLS] = [None; MAX_COLS];
+
+    for (id, l) in b.lets.iter().enumerate() {
+        if !live_lets[id] {
+            continue;
+        }
+        let idx = lower_expr(&l.rhs, &mut nodes, &local_node, &mut col_cache, opts, b)?;
+        local_node[id] = Some(idx);
+    }
+
+    let root_idx = lower_expr(&b.ret_expr, &mut nodes, &local_node, &mut col_cache, opts, b)?;
+
+    // In BlockIr, the block output is always `nodes[node_count - 1]`.
+    // When `prune_unused_lets == false`, an unused trailing `let` could leave `root_idx` earlier;
+    // preserve exact semantics by forwarding `root_idx + 0` as the final node.
+    if (root_idx as usize) + 1 != nodes.len() {
+        let z = emit_node(&mut nodes, ExprNode::Const(0), b)?;
+        let _ = emit_node(&mut nodes, ExprNode::Add(root_idx, z), b)?;
+    }
+
+    if nodes.is_empty() {
+        return Err(Diagnostic::error(
+            "E0302",
+            format!("block `{}` lowered to 0 IR nodes", b.name),
+            b.span,
+        ));
+    }
+    if nodes.len() > b.budget {
+        return Err(Diagnostic::error(
+            "E0301",
+            format!(
+                "BudgetExceeded: block `{}` lowered to {} IR nodes, exceeding declared `budget <= {}`",
+                b.name,
+                nodes.len(),
+                b.budget
+            ),
+            b.span,
+        ));
+    }
+
+    let mut arr = [ExprNode::Const(0); MAX_NODES];
+    for (i, &n) in nodes.iter().enumerate() {
+        arr[i] = n;
+    }
+
+    BlockIr::new(
+        arr,
+        nodes.len(),
+        b.declared_read_mask,
+        b.write_col,
+        b.domain_id,
+        b.cap_mask,
+    )
+    .map_err(|e| {
+        Diagnostic::error(
+            "E0303",
+            format!(
+                "verified Gate 8 BlockIr::new rejected block `{}`: {}",
+                b.name,
+                fmt_ir_reject_local(e)
+            ),
+            b.span,
+        )
+    })
+}
+
+fn emit_node(
+    nodes: &mut Vec<ExprNode>,
+    node: ExprNode,
+    b: &ResolvedBlock,
+) -> Result<u8, Diagnostic> {
+    if nodes.len() >= MAX_NODES {
+        return Err(Diagnostic::error(
+            "E0302",
+            format!(
+                "NodeCapacityExceeded: block `{}` exceeds MAX_NODES ({MAX_NODES})",
+                b.name
+            ),
+            b.span,
+        ));
+    }
+    let idx = nodes.len() as u8;
+    nodes.push(node);
+    Ok(idx)
+}
+
+fn lower_expr(
+    expr: &ResolvedExpr,
+    nodes: &mut Vec<ExprNode>,
+    local_node: &[Option<u8>],
+    col_cache: &mut [Option<u8>; MAX_COLS],
+    opts: LowerOptions,
+    b: &ResolvedBlock,
+) -> Result<u8, Diagnostic> {
+    match expr {
+        ResolvedExpr::IntLit(v) => emit_node(nodes, ExprNode::Const(*v), b),
+        ResolvedExpr::ColRef(c) => {
+            if opts.dedup_reads {
+                if let Some(cached) = col_cache[*c as usize] {
+                    return Ok(cached);
+                }
+            }
+            let idx = emit_node(nodes, ExprNode::ReadCol(*c), b)?;
+            if opts.dedup_reads {
+                col_cache[*c as usize] = Some(idx);
+            }
+            Ok(idx)
+        }
+        ResolvedExpr::LocalRef(id) => Ok(local_node[*id].expect("referenced local must be lowered")),
+        ResolvedExpr::Unary { op, expr: inner } => match op {
+            UnaryOp::Neg => {
+                // -e => 0 - e
+                let z = emit_node(nodes, ExprNode::Const(0), b)?;
+                let a = lower_expr(inner, nodes, local_node, col_cache, opts, b)?;
+                emit_node(nodes, ExprNode::Sub(z, a), b)
+            }
+            UnaryOp::BitNot => {
+                // ~e => e ^ u64::MAX
+                let a = lower_expr(inner, nodes, local_node, col_cache, opts, b)?;
+                let m = emit_node(nodes, ExprNode::Const(u64::MAX), b)?;
+                emit_node(nodes, ExprNode::Xor(a, m), b)
+            }
+        },
+        ResolvedExpr::Binary { op, lhs, rhs } => {
+            let a = lower_expr(lhs, nodes, local_node, col_cache, opts, b)?;
+            let r = lower_expr(rhs, nodes, local_node, col_cache, opts, b)?;
+            let node = match op {
+                BinOp::Add => ExprNode::Add(a, r),
+                BinOp::Sub => ExprNode::Sub(a, r),
+                BinOp::Mul => ExprNode::Mul(a, r),
+                BinOp::Xor => ExprNode::Xor(a, r),
+                BinOp::And => ExprNode::And(a, r),
+                BinOp::Or => ExprNode::Or(a, r),
+            };
+            emit_node(nodes, node, b)
+        }
+    }
+}
+
+fn compute_live_lets(b: &ResolvedBlock, prune: bool) -> Vec<bool> {
+    if !prune {
+        return vec![true; b.lets.len()];
+    }
+    let mut live = vec![false; b.lets.len()];
+    mark_used_locals(&b.ret_expr, &mut live);
+    // Reverse walk propagates liveness transitively through acyclic `let` dependencies
+    for i in (0..b.lets.len()).rev() {
+        if live[i] {
+            mark_used_locals(&b.lets[i].rhs, &mut live);
+        }
+    }
+    live
+}
+
+fn mark_used_locals(expr: &ResolvedExpr, live: &mut [bool]) {
+    match expr {
+        ResolvedExpr::IntLit(_) | ResolvedExpr::ColRef(_) => {}
+        ResolvedExpr::LocalRef(id) => live[*id] = true,
+        ResolvedExpr::Unary { expr: inner, .. } => mark_used_locals(inner, live),
+        ResolvedExpr::Binary { lhs, rhs, .. } => {
+            mark_used_locals(lhs, live);
+            mark_used_locals(rhs, live);
+        }
+    }
+}
+
+/// Compute exact live intervals `[def, last_use]` for each node in `b`, with synthetic root
+/// `last_use[node_count - 1] = node_count` (Stage B1 regalloc preparation & `blockc dump`).
+pub fn compute_live_intervals(b: &BlockIr) -> Vec<(usize, usize)> {
+    let n = b.node_count();
+    let mut last_use: Vec<usize> = (0..n).collect();
+    if n > 0 {
+        last_use[n - 1] = n; // synthetic output store use
+    }
+    for i in 0..n {
+        if let Some(node) = b.node_at(i) {
+            match node {
+                ExprNode::Const(_) | ExprNode::ReadCol(_) => {}
+                ExprNode::Add(a, c)
+                | ExprNode::Sub(a, c)
+                | ExprNode::Mul(a, c)
+                | ExprNode::Xor(a, c)
+                | ExprNode::And(a, c)
+                | ExprNode::Or(a, c) => {
+                    let ai = a as usize;
+                    let ci = c as usize;
+                    if ai < n && i > last_use[ai] {
+                        last_use[ai] = i;
+                    }
+                    if ci < n && i > last_use[ci] {
+                        last_use[ci] = i;
+                    }
+                }
+            }
+        }
+    }
+    (0..n).map(|i| (i, last_use[i])).collect()
+}
+
+/// Check the explicit 3-part adjacent fusion guard from spec §5.1 step 5 before invoking
+/// Verus-verified `fuse_adjacent_in_beat`:
+///   1. `A.write_col != B.write_col`,
+///   2. `A.write_col` is NOT in `derived_observer_view(ctx)`,
+///   3. `(A.read_mask & (1 << B.write_col)) == 0` (prevents `col0->col1` + `col1->col0` self-overlap).
+pub fn can_fuse_adjacent(
+    beat_blocks: &[BlockIr],
+    idx: usize,
+    exported_mask: u8,
+    effective_pre_mask: u8,
+) -> (bool, SystemContext) {
+    if idx + 1 >= beat_blocks.len() {
+        return (
+            false,
+            SystemContext {
+                exported_mask,
+                pre_mask: effective_pre_mask,
+                other_readers_mask: 0,
+            },
+        );
+    }
+    let ctx = derive_system_context(beat_blocks, idx, idx + 1, exported_mask, effective_pre_mask);
+    let a = &beat_blocks[idx];
+    let b = &beat_blocks[idx + 1];
+    let obs = ctx.exported_mask | ctx.pre_mask | ctx.other_readers_mask;
+    let a_wbit = 1u8 << a.write_col();
+    let b_wbit = 1u8 << b.write_col();
+    let ok = a.domain_id() == b.domain_id()
+        && a.cap_mask() == b.cap_mask()
+        && a.write_col() != b.write_col()
+        && (a_wbit & obs) == 0
+        && (a.read_mask() & b_wbit) == 0
+        && (b.read_mask() & a_wbit) != 0;
+    (ok, ctx)
+}
+
+pub struct CompiledBeatStep {
+    pub label: String,
+    pub ir: BlockIr,
+    pub emitted: EmittedBlock,
+    pub was_fused: bool,
+}
+
+/// Compile a beat with greedy verified adjacent fusion (`compile_fused_adjacent_x86`)
+/// and per-block verified optimization (`optimize_block` + `emit_block_x86`).
+pub fn compile_beat(
+    prog: &LoweredProgram,
+    beat: &ResolvedBeat,
+    enable_opt: bool,
+    enable_fuse: bool,
+) -> Result<Vec<CompiledBeatStep>, String> {
+    let raw_blocks: Vec<BlockIr> = beat
+        .step_block_indices
+        .iter()
+        .map(|&idx| prog.blocks[idx].ir)
+        .collect();
+    let names: Vec<&str> = beat
+        .step_block_indices
+        .iter()
+        .map(|&idx| prog.blocks[idx].name.as_str())
+        .collect();
+
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < raw_blocks.len() {
+        if enable_fuse && i + 1 < raw_blocks.len() {
+            let (eligible, _) = can_fuse_adjacent(
+                &raw_blocks,
+                i,
+                beat.exported_mask,
+                beat.effective_pre_mask,
+            );
+            if eligible {
+                if enable_opt {
+                    if let Ok((fused_ir, eb)) = compile_fused_adjacent_x86(
+                        &raw_blocks,
+                        i,
+                        beat.exported_mask,
+                        beat.effective_pre_mask,
+                    ) {
+                        out.push(CompiledBeatStep {
+                            label: format!("fused_opt({} + {})", names[i], names[i + 1]),
+                            ir: fused_ir,
+                            emitted: eb,
+                            was_fused: true,
+                        });
+                        i += 2;
+                        continue;
+                    }
+                } else if let Ok(fused_ir) = fuse_adjacent_in_beat(
+                    &raw_blocks,
+                    i,
+                    beat.exported_mask,
+                    beat.effective_pre_mask,
+                ) {
+                    let eb = emit_block_x86(&fused_ir);
+                    out.push(CompiledBeatStep {
+                        label: format!("fused_raw({} + {})", names[i], names[i + 1]),
+                        ir: fused_ir,
+                        emitted: eb,
+                        was_fused: true,
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+
+        let ir = if enable_opt {
+            optimize_block(&raw_blocks[i])
+        } else {
+            raw_blocks[i]
+        };
+        let eb = emit_block_x86(&ir);
+        out.push(CompiledBeatStep {
+            label: if enable_opt {
+                format!("opt({})", names[i])
+            } else {
+                names[i].to_string()
+            },
+            ir,
+            emitted: eb,
+            was_fused: false,
+        });
+        i += 1;
+    }
+
+    Ok(out)
+}
+
+/// Format a human-readable column list from an 8-bit mask using schema names.
+pub fn format_col_mask(schema: &ResolvedSchema, mask: u8) -> String {
+    let mut parts = Vec::new();
+    for c in 0..MAX_COLS {
+        if ((mask >> (c as u8)) & 1) != 0 {
+            match &schema.col_names[c] {
+                Some(name) => parts.push(format!("{name}(@{c})")),
+                None => parts.push(format!("col{c}")),
+            }
+        }
+    }
+    if parts.is_empty() {
+        "none".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Print an unforgeable Permission Card derived strictly from verified `BlockIr` masks.
+pub fn print_permission_card(prog: &LoweredProgram) {
+    let mut total_reads = 0u8;
+    let mut total_writes = 0u8;
+    let mut total_caps = 0u8;
+    let mut max_row_ops = 0usize;
+    let mut sum_row_ops = 0usize;
+
+    for b in &prog.blocks {
+        total_reads |= b.ir.read_mask();
+        total_writes |= 1u8 << b.ir.write_col();
+        total_caps |= b.ir.cap_mask();
+        max_row_ops = max_row_ops.max(b.ir.node_count());
+        sum_row_ops += b.ir.node_count();
+    }
+
+    println!("=== Verified Permission Card (schema `{}`) ===", prog.schema.name);
+    println!("  Network / Syscalls / Heap : NONE (pure total v0 compute)");
+    println!("  Reads                     : {}", format_col_mask(&prog.schema, total_reads));
+    println!("  Writes                    : {}", format_col_mask(&prog.schema, total_writes));
+    println!("  Exported (Observable)     : {}", format_col_mask(&prog.schema, prog.schema.exported_mask));
+    println!("  Declared Carry (`pre`)    : {}", format_col_mask(&prog.schema, prog.schema.pre_mask));
+    println!("  Capability Footprint      : {} ({total_caps:#04x})", format_col_mask(&prog.schema, total_caps));
+    println!(
+        "  Blocks / Work Bound       : {} block(s), max {max_row_ops} ops/row, sum {sum_row_ops} ops/row (<= {MAX_NODES}/block)",
+        prog.blocks.len()
+    );
+    for bt in &prog.beats {
+        println!(
+            "  Beat `{}`                 : {} step(s), rbw={}, written={}, auto-carry={}, effective_pre={}",
+            bt.name,
+            bt.step_block_indices.len(),
+            format_col_mask(&prog.schema, bt.rbw_mask),
+            format_col_mask(&prog.schema, bt.written_mask),
+            format_col_mask(&prog.schema, bt.carry_mask),
+            format_col_mask(&prog.schema, bt.effective_pre_mask),
+        );
+    }
+}
+
+pub fn fmt_ir_reject_local(r: IrReject) -> &'static str {
+    match r {
+        IrReject::EmptyOrOverflowNodes => "EmptyOrOverflowNodes",
+        IrReject::InvalidWriteCol => "InvalidWriteCol",
+        IrReject::ReadWriteOverlap => "ReadWriteOverlap",
+        IrReject::UnauthorizedFootprint => "UnauthorizedFootprint",
+        IrReject::InvalidNodeRef => "InvalidNodeRef",
+        IrReject::UnauthorizedReadCol => "UnauthorizedReadCol",
+    }
+}
+
+#[allow(dead_code)]
+pub fn fmt_fusion_reject_local(r: FusionReject) -> &'static str {
+    match r {
+        FusionReject::DomainMismatch => "DomainMismatch",
+        FusionReject::CapMismatch => "CapMismatch",
+        FusionReject::WriteColCollision => "WriteColCollision",
+        FusionReject::NotDataDependent => "NotDataDependent",
+        FusionReject::IntermediateObserved => "IntermediateObserved",
+        FusionReject::SelfCycleReadWrite => "SelfCycleReadWrite",
+        FusionReject::NodeCapacityExceeded => "NodeCapacityExceeded",
+        FusionReject::InvalidBeatIndex => "InvalidBeatIndex",
+    }
+}

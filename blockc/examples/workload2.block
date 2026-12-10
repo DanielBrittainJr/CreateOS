@@ -1,0 +1,29 @@
+// Live CreateOS Workload 2 (Already-minimal blocks — pure fusion isolation)
+schema table_w2 {
+    col0: u64 @ 0,
+    col1: u64 @ 1,
+    col2: u64 @ 2 export,
+    col3: u64 @ 3,
+    col4: u64 @ 4,
+}
+
+block w2_a(in col0) -> (out col1)
+    domain 1
+    cap { col0, col1, col2, col3, col4 }
+    budget <= 5
+{
+    (col0 * 5) + 17
+}
+
+block w2_b(in col1, col3, col4) -> (out col2)
+    domain 1
+    cap { col0, col1, col2, col3, col4 }
+    budget <= 5
+{
+    (col1 ^ col3) + col4
+}
+
+beat workload2 {
+    w2_a;
+    w2_b;
+}

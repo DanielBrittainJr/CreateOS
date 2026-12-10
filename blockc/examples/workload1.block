@@ -1,0 +1,33 @@
+// Live CreateOS Workload 1 (Algebraic + Boolean redundancies + adjacent fusion)
+schema table_w1 {
+    col0: u64 @ 0,
+    col1: u64 @ 1,          // intermediate — NOT exported, NOT pre -> fusible!
+    col2: u64 @ 2 export,   // externally observed output
+    col3: u64 @ 3,
+}
+
+block w1_a(in col0) -> (out col1)
+    domain 1
+    cap { col0, col1, col2, col3 }
+    budget <= 9
+{
+    (((col0 + 3) + 7) * 1) ^ 0
+}
+
+block w1_b(in col1, col3) -> (out col2)
+    domain 1
+    cap { col0, col1, col2, col3 }
+    budget <= 9
+{
+    let scaled = col1 * 3;
+    let c3     = col3;
+    let masked = c3 & 0xFFFF_FFFF_FFFF_FFFF;
+    let sum    = scaled + masked;
+    let zero   = c3 ^ c3;
+    sum ^ zero
+}
+
+beat workload1 {
+    w1_a;
+    w1_b;
+}

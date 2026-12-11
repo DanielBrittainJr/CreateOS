@@ -13,7 +13,8 @@
 //!     total Load/Store/Swap, structured If, and fuel-bounded Repeat
 //!   - Static CerCo + Parallel `(Work W, Span D)` cost certificate (`span <= work`, `steps <= work`)
 //!   - Exact Region Footprint Non-Interference (unwritten regions are proved bit-for-bit untouched)
-//!   - Proved in-place O(n log n) heapsort sortedness for `SortBy`
+//!   - Proved stable in-place O(n log n) heapsort for `SortBy` (key/payload/tag length-checked,
+//!     permutation, co-permuted payload, original-index tie-break stability, and uniqueness)
 
 #![no_std]
 
@@ -1005,7 +1006,7 @@ pub enum OpV1 {
     Gather { dst: u8, table: u8, idx: u8 },
     Scatter { dst: u8, idx: u8, val: u8 },
     Compact { dst: u8, dst_len_reg: u8, src: u8, mask: u8 },
-    SortBy { key: u8, payload: u8, has_payload: bool },
+    SortBy { key: u8, payload: u8, has_payload: bool, tag: u8 },
 
     // Structured control flow (strictly nested in flat `&[OpV1]`, ZERO backward jumps)
     If { cond_reg: u8, then_len: u16, else_len: u16 },
@@ -1076,8 +1077,12 @@ pub open spec fn spec_op_reads_mask(op: OpV1) -> u16 {
         OpV1::Gather { table, idx, .. } => spec_region_bit(table) | spec_region_bit(idx),
         OpV1::Scatter { idx, val, .. } => spec_region_bit(idx) | spec_region_bit(val),
         OpV1::Compact { src, mask, .. } => spec_region_bit(src) | spec_region_bit(mask),
-        OpV1::SortBy { key, payload, has_payload } =>
-            if has_payload { spec_region_bit(key) | spec_region_bit(payload) } else { spec_region_bit(key) },
+        OpV1::SortBy { key, payload, has_payload, tag } =>
+            if has_payload {
+                spec_region_bit(key) | spec_region_bit(payload) | spec_region_bit(tag)
+            } else {
+                spec_region_bit(key) | spec_region_bit(tag)
+            },
     }
 }
 
@@ -1102,8 +1107,12 @@ pub open spec fn spec_op_writes_mask(op: OpV1) -> u16 {
         OpV1::Gather { dst, .. } => spec_region_bit(dst),
         OpV1::Scatter { dst, .. } => spec_region_bit(dst),
         OpV1::Compact { dst, .. } => spec_region_bit(dst),
-        OpV1::SortBy { key, payload, has_payload } =>
-            if has_payload { spec_region_bit(key) | spec_region_bit(payload) } else { spec_region_bit(key) },
+        OpV1::SortBy { key, payload, has_payload, tag } =>
+            if has_payload {
+                spec_region_bit(key) | spec_region_bit(payload) | spec_region_bit(tag)
+            } else {
+                spec_region_bit(key) | spec_region_bit(tag)
+            },
     }
 }
 
@@ -1130,8 +1139,12 @@ pub fn op_reads_mask(op: OpV1) -> (out: u16)
         OpV1::Gather { table, idx, .. } => region_bit(table) | region_bit(idx),
         OpV1::Scatter { idx, val, .. } => region_bit(idx) | region_bit(val),
         OpV1::Compact { src, mask, .. } => region_bit(src) | region_bit(mask),
-        OpV1::SortBy { key, payload, has_payload } =>
-            if has_payload { region_bit(key) | region_bit(payload) } else { region_bit(key) },
+        OpV1::SortBy { key, payload, has_payload, tag } =>
+            if has_payload {
+                region_bit(key) | region_bit(payload) | region_bit(tag)
+            } else {
+                region_bit(key) | region_bit(tag)
+            },
     }
 }
 
@@ -1158,8 +1171,12 @@ pub fn op_writes_mask(op: OpV1) -> (out: u16)
         OpV1::Gather { dst, .. } => region_bit(dst),
         OpV1::Scatter { dst, .. } => region_bit(dst),
         OpV1::Compact { dst, .. } => region_bit(dst),
-        OpV1::SortBy { key, payload, has_payload } =>
-            if has_payload { region_bit(key) | region_bit(payload) } else { region_bit(key) },
+        OpV1::SortBy { key, payload, has_payload, tag } =>
+            if has_payload {
+                region_bit(key) | region_bit(payload) | region_bit(tag)
+            } else {
+                region_bit(key) | region_bit(tag)
+            },
     }
 }
 
@@ -1402,6 +1419,59 @@ proof fn lemma_write_only_in_two_regions_preserves_unmasked(
     };
 }
 
+proof fn lemma_write_only_in_three_regions_preserves_unmasked(
+    regions: Seq<RegionDesc>,
+    old_mem: Seq<i64>,
+    new_mem: Seq<i64>,
+    w1: u8,
+    w2: u8,
+    w3: u8,
+)
+    requires
+        spec_regions_wf(regions, old_mem.len() as int),
+        new_mem.len() == old_mem.len(),
+        (w1 as int) < MAX_REGIONS,
+        (w2 as int) < MAX_REGIONS,
+        (w3 as int) < MAX_REGIONS,
+        forall|idx: int| 0 <= idx < old_mem.len()
+            && !(regions[w1 as int].offset as int <= idx && idx < regions[w1 as int].offset as int + regions[w1 as int].len as int)
+            && !(regions[w2 as int].offset as int <= idx && idx < regions[w2 as int].offset as int + regions[w2 as int].len as int)
+            && !(regions[w3 as int].offset as int <= idx && idx < regions[w3 as int].offset as int + regions[w3 as int].len as int)
+            ==> new_mem[idx] == old_mem[idx],
+    ensures
+        spec_unmasked_preserved(
+            regions,
+            old_mem,
+            new_mem,
+            spec_region_bit(w1) | spec_region_bit(w2) | spec_region_bit(w3),
+        ),
+{
+    let m = spec_region_bit(w1) | spec_region_bit(w2) | spec_region_bit(w3);
+    assert forall|r: int, k: int|
+        0 <= r < MAX_REGIONS
+        && (m & spec_region_bit(r as u8)) == 0u16
+        && 0 <= k < regions[r].len as int
+        implies #[trigger] spec_region_elem(regions, new_mem, r, k) == spec_region_elem(regions, old_mem, r, k)
+    by {
+        if r == w1 as int {
+            assert(((((1u16 << (w1 as u16)) | (1u16 << (w2 as u16))) | (1u16 << (w3 as u16))) & (1u16 << (w1 as u16))) != 0u16)
+                by (bit_vector) requires w1 < 16u8, w2 < 16u8, w3 < 16u8;
+        }
+        if r == w2 as int {
+            assert(((((1u16 << (w1 as u16)) | (1u16 << (w2 as u16))) | (1u16 << (w3 as u16))) & (1u16 << (w2 as u16))) != 0u16)
+                by (bit_vector) requires w1 < 16u8, w2 < 16u8, w3 < 16u8;
+        }
+        if r == w3 as int {
+            assert(((((1u16 << (w1 as u16)) | (1u16 << (w2 as u16))) | (1u16 << (w3 as u16))) & (1u16 << (w3 as u16))) != 0u16)
+                by (bit_vector) requires w1 < 16u8, w2 < 16u8, w3 < 16u8;
+        }
+        assert(r != w1 as int && r != w2 as int && r != w3 as int);
+        assert(spec_regions_disjoint_pair(regions[w1 as int], regions[r]));
+        assert(spec_regions_disjoint_pair(regions[w2 as int], regions[r]));
+        assert(spec_regions_disjoint_pair(regions[w3 as int], regions[r]));
+    };
+}
+
 // ============================================================================
 // Section 4: CerCo + Parallel `(Work W, Span D)` Certificate & Validator
 // ============================================================================
@@ -1504,11 +1574,32 @@ pub open spec fn spec_op_wf_indices(op: OpV1) -> bool {
             (dst as int) < MAX_REGIONS && (dst_len_reg as int) < MAX_REGS
             && (src as int) < MAX_REGIONS && (mask as int) < MAX_REGIONS
             && dst != src && dst != mask,
-        OpV1::SortBy { key, payload, has_payload } =>
-            (key as int) < MAX_REGIONS && (payload as int) < MAX_REGIONS && (!has_payload || key != payload),
+        OpV1::SortBy { key, payload, has_payload, tag } =>
+            (key as int) < MAX_REGIONS
+            && (payload as int) < MAX_REGIONS
+            && (tag as int) < MAX_REGIONS
+            && tag != key
+            && (!has_payload || (key != payload && tag != payload)),
         OpV1::If { cond_reg, .. } => (cond_reg as int) < MAX_REGS,
         OpV1::Repeat { fuel, cond_reg, .. } => fuel <= MAX_FUEL && (cond_reg as int) < MAX_REGS,
     }
+}
+
+pub open spec fn spec_op_wf_regions(op: OpV1, regions: Seq<RegionDesc>) -> bool {
+    match op {
+        OpV1::SortBy { key, payload, has_payload, tag } =>
+            regions.len() == MAX_REGIONS
+            && (key as int) < MAX_REGIONS
+            && (payload as int) < MAX_REGIONS
+            && (tag as int) < MAX_REGIONS
+            && regions[tag as int].len == regions[key as int].len
+            && (!has_payload || regions[payload as int].len == regions[key as int].len),
+        _ => true,
+    }
+}
+
+pub open spec fn spec_slice_wf_regions(prog: Seq<OpV1>, regions: Seq<RegionDesc>, start: int, end: int) -> bool {
+    forall|i: int| start <= i < end ==> #[trigger] spec_op_wf_regions(prog[i], regions)
 }
 
 pub open spec fn spec_slice_wf(prog: Seq<OpV1>, start: int, end: int) -> bool
@@ -1748,11 +1839,58 @@ fn check_op_wf_indices(op: OpV1) -> (ok: bool)
             (dst as usize) < MAX_REGIONS && (dst_len_reg as usize) < MAX_REGS
             && (src as usize) < MAX_REGIONS && (mask as usize) < MAX_REGIONS
             && dst != src && dst != mask,
-        OpV1::SortBy { key, payload, has_payload } =>
-            (key as usize) < MAX_REGIONS && (payload as usize) < MAX_REGIONS && (!has_payload || key != payload),
+        OpV1::SortBy { key, payload, has_payload, tag } =>
+            (key as usize) < MAX_REGIONS
+            && (payload as usize) < MAX_REGIONS
+            && (tag as usize) < MAX_REGIONS
+            && tag != key
+            && (!has_payload || (key != payload && tag != payload)),
         OpV1::If { cond_reg, .. } => (cond_reg as usize) < MAX_REGS,
         OpV1::Repeat { fuel, cond_reg, .. } => fuel <= MAX_FUEL && (cond_reg as usize) < MAX_REGS,
     }
+}
+
+fn check_op_wf_regions(op: OpV1, regions: &[RegionDesc; MAX_REGIONS]) -> (ok: bool)
+    ensures ok == spec_op_wf_regions(op, regions@),
+{
+    match op {
+        OpV1::SortBy { key, payload, has_payload, tag } =>
+            (key as usize) < MAX_REGIONS
+            && (payload as usize) < MAX_REGIONS
+            && (tag as usize) < MAX_REGIONS
+            && regions[tag as usize].len == regions[key as usize].len
+            && (!has_payload || regions[payload as usize].len == regions[key as usize].len),
+        _ => true,
+    }
+}
+
+fn check_slice_wf_regions(
+    prog: &[OpV1],
+    regions: &[RegionDesc; MAX_REGIONS],
+    start: usize,
+    end: usize,
+) -> (ok: bool)
+    requires
+        start <= end <= prog.len(),
+    ensures
+        ok == spec_slice_wf_regions(prog@, regions@, start as int, end as int),
+{
+    let mut i: usize = start;
+    while i < end
+        invariant
+            start <= i <= end <= prog.len(),
+            forall|k: int| start as int <= k < i as int ==> #[trigger] spec_op_wf_regions(prog@[k], regions@),
+        decreases end - i,
+    {
+        if !check_op_wf_regions(prog[i], regions) {
+            proof {
+                assert(!spec_op_wf_regions(prog@[i as int], regions@));
+            }
+            return false;
+        }
+        i = i + 1;
+    }
+    true
 }
 
 fn check_slice_wf(prog: &[OpV1], start: usize, end: usize) -> (ok: bool)
@@ -2002,6 +2140,7 @@ pub fn certify_prog_v1(
                 &&& prog.len() <= MAX_PROG_OPS
                 &&& spec_regions_wf(regions@, mem_len as int)
                 &&& spec_slice_wf(prog@, 0, prog.len() as int)
+                &&& spec_slice_wf_regions(prog@, regions@, 0, prog.len() as int)
                 &&& c.reads_mask == spec_slice_reads(prog@, 0, prog.len() as int)
                 &&& c.writes_mask == spec_slice_writes(prog@, 0, prog.len() as int)
                 &&& c.work_bound as nat == spec_slice_work(prog@, regions@, 0, prog.len() as int)
@@ -2020,30 +2159,18 @@ pub fn certify_prog_v1(
     if !check_slice_wf(prog, 0, prog.len()) {
         return None;
     }
+    if !check_slice_wf_regions(prog, regions, 0, prog.len()) {
+        return None;
+    }
     certify_slice(prog, regions, 0, prog.len())
 }
 
 // ============================================================================
-// Section 5: Proved In-Place O(n log n) Heapsort for `SortBy`
+// Section 5: Proved Stable In-Place O(n log n) Heapsort for `SortBy`
 // ============================================================================
-
-pub open spec fn spec_heap_node_ok(mem: Seq<i64>, off: int, heap_len: int, i: int) -> bool {
-    let l = 2 * i + 1;
-    let r = 2 * i + 2;
-    &&& (l < heap_len ==> mem[off + i] >= mem[off + l])
-    &&& (r < heap_len ==> mem[off + i] >= mem[off + r])
-}
-
-pub open spec fn spec_is_max_heap(mem: Seq<i64>, off: int, start: int, heap_len: int) -> bool {
-    forall|i: int| start <= i < heap_len ==> #[trigger] spec_heap_node_ok(mem, off, heap_len, i)
-}
 
 pub open spec fn spec_at(mem: Seq<i64>, off: int, i: int) -> i64 {
     mem[off + i]
-}
-
-pub open spec fn spec_val_in_range(mem: Seq<i64>, off: int, len: int, v: i64) -> bool {
-    exists|src: int| 0 <= src < len && #[trigger] spec_at(mem, off, src) == v
 }
 
 pub open spec fn spec_sorted_range(mem: Seq<i64>, off: int, lo: int, hi: int) -> bool {
@@ -2051,62 +2178,482 @@ pub open spec fn spec_sorted_range(mem: Seq<i64>, off: int, lo: int, hi: int) ->
         #[trigger] spec_at(mem, off, a) <= #[trigger] spec_at(mem, off, b)
 }
 
-pub open spec fn spec_prefix_le_suffix(mem: Seq<i64>, off: int, split: int, len: int) -> bool {
-    forall|a: int, b: int| 0 <= a < split && split <= b < len ==>
-        #[trigger] spec_at(mem, off, a) <= #[trigger] spec_at(mem, off, b)
+/// Strict ascending pair order on `(key, tag)` — original index breaks key ties.
+pub open spec fn spec_kt_lt(mem: Seq<i64>, k_off: int, t_off: int, a: int, b: int) -> bool {
+    spec_at(mem, k_off, a) < spec_at(mem, k_off, b)
+    || (spec_at(mem, k_off, a) == spec_at(mem, k_off, b)
+        && spec_at(mem, t_off, a) < spec_at(mem, t_off, b))
 }
 
-proof fn lemma_max_heap_root_ge_all(mem: Seq<i64>, off: int, heap_len: int, j: int)
+/// Non-strict ascending pair order on `(key, tag)`.
+pub open spec fn spec_kt_le(mem: Seq<i64>, k_off: int, t_off: int, a: int, b: int) -> bool {
+    spec_at(mem, k_off, a) < spec_at(mem, k_off, b)
+    || (spec_at(mem, k_off, a) == spec_at(mem, k_off, b)
+        && spec_at(mem, t_off, a) <= spec_at(mem, t_off, b))
+}
+
+pub open spec fn spec_heap_node_ok_kt(mem: Seq<i64>, k_off: int, t_off: int, heap_len: int, i: int) -> bool {
+    let l = 2 * i + 1;
+    let r = 2 * i + 2;
+    &&& (l < heap_len ==> spec_kt_le(mem, k_off, t_off, l, i))
+    &&& (r < heap_len ==> spec_kt_le(mem, k_off, t_off, r, i))
+}
+
+pub open spec fn spec_is_max_heap_kt(mem: Seq<i64>, k_off: int, t_off: int, start: int, heap_len: int) -> bool {
+    forall|i: int| start <= i < heap_len ==> #[trigger] spec_heap_node_ok_kt(mem, k_off, t_off, heap_len, i)
+}
+
+pub open spec fn spec_sorted_range_kt(mem: Seq<i64>, k_off: int, t_off: int, lo: int, hi: int) -> bool {
+    forall|a: int, b: int| lo <= a < b < hi ==>
+        #[trigger] spec_kt_le(mem, k_off, t_off, a, b)
+}
+
+pub open spec fn spec_strict_sorted_kt(mem: Seq<i64>, k_off: int, t_off: int, n: int) -> bool {
+    forall|a: int, b: int| 0 <= a < b < n ==>
+        #[trigger] spec_kt_lt(mem, k_off, t_off, a, b)
+}
+
+pub open spec fn spec_prefix_le_suffix_kt(mem: Seq<i64>, k_off: int, t_off: int, split: int, len: int) -> bool {
+    forall|a: int, b: int| 0 <= a < split && split <= b < len ==>
+        #[trigger] spec_kt_le(mem, k_off, t_off, a, b)
+}
+
+pub open spec fn spec_is_perm(p: Seq<int>, n: int) -> bool {
+    &&& p.len() == n
+    &&& forall|i: int| 0 <= i < n ==> 0 <= #[trigger] p[i] < n
+    &&& forall|i: int, j: int| 0 <= i < j < n ==> p[i] != p[j]
+}
+
+pub open spec fn spec_permuted_by(
+    old_m: Seq<i64>,
+    new_m: Seq<i64>,
+    off: int,
+    n: int,
+    p: Seq<int>,
+) -> bool {
+    forall|i: int| 0 <= i < n ==> #[trigger] spec_at(new_m, off, i) == spec_at(old_m, off, p[i])
+}
+
+pub open spec fn spec_perm_id(n: int) -> Seq<int> {
+    Seq::new(n as nat, |i: int| i)
+}
+
+pub open spec fn spec_perm_swap(p: Seq<int>, a: int, b: int) -> Seq<int> {
+    p.update(a, p[b]).update(b, p[a])
+}
+
+pub open spec fn spec_perm_compose(p1: Seq<int>, p2: Seq<int>) -> Seq<int> {
+    Seq::new(p2.len(), |i: int| p1[p2[i]])
+}
+
+proof fn lemma_perm_id(m: Seq<i64>, off: int, n: int)
     requires
         0 <= off,
-        off + heap_len <= mem.len(),
-        0 <= j < heap_len,
-        spec_is_max_heap(mem, off, 0, heap_len),
+        0 <= n,
+        off + n <= m.len(),
     ensures
-        mem[off + 0] >= mem[off + j],
+        spec_is_perm(spec_perm_id(n), n),
+        spec_permuted_by(m, m, off, n, spec_perm_id(n)),
+{
+}
+
+proof fn lemma_swap_keeps_perm(
+    orig: Seq<i64>,
+    pre: Seq<i64>,
+    post: Seq<i64>,
+    off: int,
+    n: int,
+    p: Seq<int>,
+    a: int,
+    b: int,
+)
+    requires
+        spec_is_perm(p, n),
+        spec_permuted_by(orig, pre, off, n, p),
+        0 <= a < n,
+        0 <= b < n,
+        spec_at(post, off, a) == spec_at(pre, off, b),
+        spec_at(post, off, b) == spec_at(pre, off, a),
+        forall|i: int| 0 <= i < n && i != a && i != b ==>
+            #[trigger] spec_at(post, off, i) == spec_at(pre, off, i),
+    ensures
+        spec_is_perm(spec_perm_swap(p, a, b), n),
+        spec_permuted_by(orig, post, off, n, spec_perm_swap(p, a, b)),
+{
+    let ps = spec_perm_swap(p, a, b);
+    assert(ps.len() == n);
+    assert forall|i: int| 0 <= i < n implies 0 <= #[trigger] ps[i] < n by {
+        if i == a {
+            assert(ps[i] == p[b]);
+        } else if i == b {
+            assert(ps[i] == p[a]);
+        } else {
+            assert(ps[i] == p[i]);
+        }
+    };
+    assert forall|i: int, j: int| 0 <= i < j < n implies ps[i] != ps[j] by {
+        let oi: int = if i == a { b } else if i == b { a } else { i };
+        let oj: int = if j == a { b } else if j == b { a } else { j };
+        assert(ps[i] == p[oi]);
+        assert(ps[j] == p[oj]);
+        assert(oi != oj);
+        if oi < oj {
+            assert(p[oi] != p[oj]);
+        } else {
+            assert(p[oj] != p[oi]);
+        }
+    };
+    assert forall|i: int| 0 <= i < n implies #[trigger] spec_at(post, off, i) == spec_at(orig, off, ps[i]) by {
+        if i == a {
+            assert(ps[i] == p[b]);
+            assert(spec_at(post, off, a) == spec_at(pre, off, b));
+            assert(spec_at(pre, off, b) == spec_at(orig, off, p[b]));
+        } else if i == b {
+            assert(ps[i] == p[a]);
+            assert(spec_at(post, off, b) == spec_at(pre, off, a));
+            assert(spec_at(pre, off, a) == spec_at(orig, off, p[a]));
+        } else {
+            assert(ps[i] == p[i]);
+            assert(spec_at(post, off, i) == spec_at(pre, off, i));
+            assert(spec_at(pre, off, i) == spec_at(orig, off, p[i]));
+        }
+    };
+}
+
+proof fn lemma_perm_compose(
+    m0: Seq<i64>,
+    m1: Seq<i64>,
+    m2: Seq<i64>,
+    off: int,
+    n: int,
+    p1: Seq<int>,
+    p2: Seq<int>,
+)
+    requires
+        spec_is_perm(p1, n),
+        spec_is_perm(p2, n),
+        spec_permuted_by(m0, m1, off, n, p1),
+        spec_permuted_by(m1, m2, off, n, p2),
+    ensures
+        spec_is_perm(spec_perm_compose(p1, p2), n),
+        spec_permuted_by(m0, m2, off, n, spec_perm_compose(p1, p2)),
+{
+    let pc = spec_perm_compose(p1, p2);
+    assert(pc.len() == n);
+    assert forall|i: int| 0 <= i < n implies 0 <= #[trigger] pc[i] < n by {
+        let mid = p2[i];
+        assert(0 <= mid < n);
+        assert(pc[i] == p1[mid]);
+    };
+    assert forall|i: int, j: int| 0 <= i < j < n implies pc[i] != pc[j] by {
+        let mi = p2[i];
+        let mj = p2[j];
+        assert(mi != mj);
+        assert(pc[i] == p1[mi] && pc[j] == p1[mj]);
+        if mi < mj {
+            assert(p1[mi] != p1[mj]);
+        } else {
+            assert(p1[mj] != p1[mi]);
+        }
+    };
+    assert forall|i: int| 0 <= i < n implies #[trigger] spec_at(m2, off, i) == spec_at(m0, off, pc[i]) by {
+        let mid = p2[i];
+        assert(spec_at(m2, off, i) == spec_at(m1, off, mid));
+        assert(spec_at(m1, off, mid) == spec_at(m0, off, p1[mid]));
+        assert(pc[i] == p1[mid]);
+    };
+}
+
+/// Finite pigeonhole surjectivity: every injective map `[0..n) -> [0..n)` is surjective.
+pub proof fn lemma_perm_surjective(p: Seq<int>, n: int, target: int)
+    requires
+        spec_is_perm(p, n),
+        0 <= target < n,
+    ensures
+        exists|i: int| 0 <= i < n && #[trigger] p[i] == target,
+    decreases n,
+{
+    if n == 0 {
+        return;
+    }
+    if p[n - 1] == target {
+        assert(0 <= n - 1 < n && p[n - 1] == target);
+        return;
+    }
+    if p[n - 1] == n - 1 {
+        let q = p.subrange(0, n - 1);
+        assert(spec_is_perm(q, n - 1)) by {
+            assert forall|i: int| 0 <= i < n - 1 implies 0 <= #[trigger] q[i] < n - 1 by {
+                assert(q[i] == p[i]);
+                assert(p[i] != p[n - 1]);
+            };
+            assert forall|i: int, j: int| 0 <= i < j < n - 1 implies q[i] != q[j] by {
+                assert(q[i] == p[i] && q[j] == p[j]);
+            };
+        };
+        lemma_perm_surjective(q, n - 1, target);
+        let idx = choose|i: int| 0 <= i < n - 1 && q[i] == target;
+        assert(0 <= idx < n && p[idx] == target);
+        return;
+    }
+    // Now p[n - 1] < n - 1 and p[n - 1] != target.
+    if exists|k: int| 0 <= k < n - 1 && p[k] == n - 1 {
+        let k = choose|k: int| 0 <= k < n - 1 && p[k] == n - 1;
+        if target == n - 1 {
+            assert(0 <= k < n && p[k] == target);
+            return;
+        }
+        let q = p.update(k, p[n - 1]).subrange(0, n - 1);
+        assert(spec_is_perm(q, n - 1)) by {
+            assert forall|i: int| 0 <= i < n - 1 implies 0 <= #[trigger] q[i] < n - 1 by {
+                if i == k {
+                    assert(q[i] == p[n - 1]);
+                } else {
+                    assert(q[i] == p[i]);
+                    if i < k {
+                        assert(p[i] != p[k]);
+                    } else {
+                        assert(p[k] != p[i]);
+                    }
+                }
+            };
+            assert forall|i: int, j: int| 0 <= i < j < n - 1 implies q[i] != q[j] by {
+                let oi: int = if i == k { n - 1 } else { i };
+                let oj: int = if j == k { n - 1 } else { j };
+                assert(q[i] == p[oi] && q[j] == p[oj]);
+                assert(oi != oj);
+                if oi < oj {
+                    assert(p[oi] != p[oj]);
+                } else {
+                    assert(p[oj] != p[oi]);
+                }
+            };
+        };
+        lemma_perm_surjective(q, n - 1, target);
+        let idx = choose|i: int| 0 <= i < n - 1 && q[i] == target;
+        assert(idx != k);
+        assert(0 <= idx < n && p[idx] == target);
+    } else {
+        // No element in [0..n-1) equals n - 1, so p[0..n-1) maps [0..n-1) -> [0..n-1).
+        let q = p.subrange(0, n - 1);
+        assert(spec_is_perm(q, n - 1)) by {
+            assert forall|i: int| 0 <= i < n - 1 implies 0 <= #[trigger] q[i] < n - 1 by {
+                assert(q[i] == p[i]);
+                assert(p[i] != n - 1);
+            };
+            assert forall|i: int, j: int| 0 <= i < j < n - 1 implies q[i] != q[j] by {
+                assert(q[i] == p[i] && q[j] == p[j]);
+            };
+        };
+        lemma_perm_surjective(q, n - 1, p[n - 1]);
+        let idx = choose|i: int| 0 <= i < n - 1 && q[i] == p[n - 1];
+        assert(p[idx] == p[n - 1]);
+        assert(false);
+    }
+}
+
+proof fn lemma_stable_sort_unique_prefix(
+    orig: Seq<i64>,
+    m1: Seq<i64>,
+    m2: Seq<i64>,
+    k_off: int,
+    t_off: int,
+    n: int,
+    p1: Seq<int>,
+    p2: Seq<int>,
+    k: int,
+)
+    requires
+        0 <= k <= n,
+        spec_is_perm(p1, n),
+        spec_is_perm(p2, n),
+        spec_permuted_by(orig, m1, k_off, n, p1),
+        spec_permuted_by(orig, m2, k_off, n, p2),
+        forall|i: int| 0 <= i < n ==> #[trigger] spec_at(m1, t_off, i) == p1[i],
+        forall|i: int| 0 <= i < n ==> #[trigger] spec_at(m2, t_off, i) == p2[i],
+        spec_strict_sorted_kt(m1, k_off, t_off, n),
+        spec_strict_sorted_kt(m2, k_off, t_off, n),
+    ensures
+        forall|i: int| 0 <= i < k ==> p1[i] == p2[i],
+    decreases k,
+{
+    if k == 0 {
+        return;
+    }
+    lemma_stable_sort_unique_prefix(orig, m1, m2, k_off, t_off, n, p1, p2, k - 1);
+    let idx = k - 1;
+    if p1[idx] != p2[idx] {
+        // Locate p1[idx] inside p2
+        lemma_perm_surjective(p2, n, p1[idx]);
+        let j2 = choose|j: int| 0 <= j < n && p2[j] == p1[idx];
+        assert(j2 > idx) by {
+            if j2 < idx {
+                assert(p1[j2] == p2[j2]);
+                assert(p1[j2] != p1[idx]);
+            }
+        };
+        assert(spec_kt_lt(m2, k_off, t_off, idx, j2));
+        assert(spec_at(m2, k_off, idx) == spec_at(orig, k_off, p2[idx]));
+        assert(spec_at(m2, k_off, j2) == spec_at(orig, k_off, p1[idx]));
+        assert(spec_at(m2, t_off, idx) == p2[idx]);
+        assert(spec_at(m2, t_off, j2) == p1[idx]);
+
+        // Locate p2[idx] inside p1
+        lemma_perm_surjective(p1, n, p2[idx]);
+        let j1 = choose|j: int| 0 <= j < n && p1[j] == p2[idx];
+        assert(j1 > idx) by {
+            if j1 < idx {
+                assert(p1[j1] == p2[j1]);
+                assert(p2[j1] != p2[idx]);
+            }
+        };
+        assert(spec_kt_lt(m1, k_off, t_off, idx, j1));
+        assert(spec_at(m1, k_off, idx) == spec_at(orig, k_off, p1[idx]));
+        assert(spec_at(m1, k_off, j1) == spec_at(orig, k_off, p2[idx]));
+        assert(spec_at(m1, t_off, idx) == p1[idx]);
+        assert(spec_at(m1, t_off, j1) == p2[idx]);
+        assert(false);
+    }
+}
+
+/// SEM-2 Determinism & Uniqueness Theorem for stable `SortBy`:
+/// Any two outputs meeting permutation + tag-index + strict `(key, orig_idx)` order
+/// must produce the EXACT same permutation, keys, tags, and payloads.
+pub proof fn lemma_stable_sort_unique(
+    orig: Seq<i64>,
+    m1: Seq<i64>,
+    m2: Seq<i64>,
+    k_off: int,
+    p_off: int,
+    t_off: int,
+    n: int,
+    has_payload: bool,
+    p1: Seq<int>,
+    p2: Seq<int>,
+)
+    requires
+        0 <= n,
+        spec_is_perm(p1, n),
+        spec_is_perm(p2, n),
+        spec_permuted_by(orig, m1, k_off, n, p1),
+        spec_permuted_by(orig, m2, k_off, n, p2),
+        has_payload ==> spec_permuted_by(orig, m1, p_off, n, p1),
+        has_payload ==> spec_permuted_by(orig, m2, p_off, n, p2),
+        forall|i: int| 0 <= i < n ==> #[trigger] spec_at(m1, t_off, i) == p1[i],
+        forall|i: int| 0 <= i < n ==> #[trigger] spec_at(m2, t_off, i) == p2[i],
+        spec_strict_sorted_kt(m1, k_off, t_off, n),
+        spec_strict_sorted_kt(m2, k_off, t_off, n),
+    ensures
+        p1 =~= p2,
+        forall|i: int| 0 <= i < n ==> #[trigger] spec_at(m1, k_off, i) == spec_at(m2, k_off, i),
+        forall|i: int| 0 <= i < n ==> #[trigger] spec_at(m1, t_off, i) == spec_at(m2, t_off, i),
+        has_payload ==> forall|i: int| 0 <= i < n ==> #[trigger] spec_at(m1, p_off, i) == spec_at(m2, p_off, i),
+{
+    lemma_stable_sort_unique_prefix(orig, m1, m2, k_off, t_off, n, p1, p2, n);
+    assert(p1 =~= p2);
+    assert forall|i: int| 0 <= i < n implies #[trigger] spec_at(m1, k_off, i) == spec_at(m2, k_off, i) by {
+        assert(spec_at(m1, k_off, i) == spec_at(orig, k_off, p1[i]));
+        assert(spec_at(m2, k_off, i) == spec_at(orig, k_off, p2[i]));
+    };
+    assert forall|i: int| 0 <= i < n implies #[trigger] spec_at(m1, t_off, i) == spec_at(m2, t_off, i) by {
+        assert(spec_at(m1, t_off, i) == p1[i]);
+        assert(spec_at(m2, t_off, i) == p2[i]);
+    };
+    if has_payload {
+        assert forall|i: int| 0 <= i < n implies #[trigger] spec_at(m1, p_off, i) == spec_at(m2, p_off, i) by {
+            assert(spec_at(m1, p_off, i) == spec_at(orig, p_off, p1[i]));
+            assert(spec_at(m2, p_off, i) == spec_at(orig, p_off, p2[i]));
+        };
+    }
+}
+
+proof fn lemma_max_heap_root_ge_all_kt(mem: Seq<i64>, k_off: int, t_off: int, heap_len: int, j: int)
+    requires
+        0 <= k_off,
+        0 <= t_off,
+        k_off + heap_len <= mem.len(),
+        t_off + heap_len <= mem.len(),
+        0 <= j < heap_len,
+        spec_is_max_heap_kt(mem, k_off, t_off, 0, heap_len),
+    ensures
+        spec_kt_le(mem, k_off, t_off, j, 0),
     decreases j,
 {
     if j > 0 {
         let p = (j - 1) / 2;
-        lemma_max_heap_root_ge_all(mem, off, heap_len, p);
-        assert(spec_heap_node_ok(mem, off, heap_len, p));
+        lemma_max_heap_root_ge_all_kt(mem, k_off, t_off, heap_len, p);
+        assert(spec_heap_node_ok_kt(mem, k_off, t_off, heap_len, p));
         assert(2 * p + 1 == j || 2 * p + 2 == j);
     }
 }
 
-/// Swap index `a` and `b` in `key` (and in `payload` if `has_payload && a,b < p_len`).
-fn swap_kp(
+/// Compare pair `(key[a], tag[a]) > (key[b], tag[b])`.
+fn kt_gt_exec(mem: &[i64], k_off: usize, t_off: usize, a: usize, b: usize) -> (gt: bool)
+    requires
+        k_off + a < mem.len(),
+        k_off + b < mem.len(),
+        t_off + a < mem.len(),
+        t_off + b < mem.len(),
+    ensures
+        gt == spec_kt_lt(mem@, k_off as int, t_off as int, b as int, a as int),
+{
+    let ka = mem[k_off + a];
+    let kb = mem[k_off + b];
+    ka > kb || (ka == kb && mem[t_off + a] > mem[t_off + b])
+}
+
+/// Swap index `a` and `b` across `key`, `tag`, and (if `has_payload`) `payload`.
+/// All active regions have identical length `k_len` and are pairwise disjoint.
+fn swap_kpt(
     mem: &mut [i64],
     k_off: usize,
     k_len: usize,
     p_off: usize,
-    p_len: usize,
+    t_off: usize,
     has_payload: bool,
     a: usize,
     b: usize,
 )
     requires
         k_off + k_len <= old(mem).len(),
-        p_off + p_len <= old(mem).len(),
-        !has_payload || k_len == 0 || p_len == 0 || (k_off + k_len <= p_off) || (p_off + p_len <= k_off),
+        t_off + k_len <= old(mem).len(),
+        !has_payload || p_off + k_len <= old(mem).len(),
+        k_len == 0 || (k_off + k_len <= t_off) || (t_off + k_len <= k_off),
+        !has_payload || k_len == 0 || (k_off + k_len <= p_off) || (p_off + k_len <= k_off),
+        !has_payload || k_len == 0 || (t_off + k_len <= p_off) || (p_off + k_len <= t_off),
         a < k_len,
         b < k_len,
     ensures
         final(mem).len() == old(mem).len(),
-        final(mem)[k_off + a] == old(mem)[k_off + b],
-        final(mem)[k_off + b] == old(mem)[k_off + a],
+        spec_at(final(mem)@, k_off as int, a as int) == spec_at(old(mem)@, k_off as int, b as int),
+        spec_at(final(mem)@, k_off as int, b as int) == spec_at(old(mem)@, k_off as int, a as int),
         forall|i: int| 0 <= i < k_len as int && i != a as int && i != b as int ==>
             #[trigger] spec_at(final(mem)@, k_off as int, i) == spec_at(old(mem)@, k_off as int, i),
+        spec_at(final(mem)@, t_off as int, a as int) == spec_at(old(mem)@, t_off as int, b as int),
+        spec_at(final(mem)@, t_off as int, b as int) == spec_at(old(mem)@, t_off as int, a as int),
+        forall|i: int| 0 <= i < k_len as int && i != a as int && i != b as int ==>
+            #[trigger] spec_at(final(mem)@, t_off as int, i) == spec_at(old(mem)@, t_off as int, i),
+        has_payload ==> spec_at(final(mem)@, p_off as int, a as int) == spec_at(old(mem)@, p_off as int, b as int),
+        has_payload ==> spec_at(final(mem)@, p_off as int, b as int) == spec_at(old(mem)@, p_off as int, a as int),
+        has_payload ==> forall|i: int| 0 <= i < k_len as int && i != a as int && i != b as int ==>
+            #[trigger] spec_at(final(mem)@, p_off as int, i) == spec_at(old(mem)@, p_off as int, i),
         forall|idx: int| 0 <= idx < old(mem).len()
             && !(k_off as int <= idx && idx < k_off as int + k_len as int)
-            && !((has_payload) && (p_off as int <= idx && idx < p_off as int + p_len as int))
+            && !(t_off as int <= idx && idx < t_off as int + k_len as int)
+            && !((has_payload) && (p_off as int <= idx && idx < p_off as int + k_len as int))
             ==> final(mem)[idx] == old(mem)[idx],
 {
     let ka = mem[k_off + a];
     let kb = mem[k_off + b];
     mem[k_off + a] = kb;
     mem[k_off + b] = ka;
-    if has_payload && a < p_len && b < p_len {
+
+    let ta = mem[t_off + a];
+    let tb = mem[t_off + b];
+    mem[t_off + a] = tb;
+    mem[t_off + b] = ta;
+
+    if has_payload {
         let pa = mem[p_off + a];
         let pb = mem[p_off + b];
         mem[p_off + a] = pb;
@@ -2114,57 +2661,173 @@ fn swap_kp(
     }
 }
 
-/// Sift down element at `root` within max-heap `mem[k_off .. k_off + heap_len]`.
-/// Proves exact max-heap restoration, memory isolation, AND step count <= `ceil_log2(k_len) + 1`.
-fn sift_down_kp(
+proof fn lemma_sift_swap_restores_heap_kt(
+    pre: Seq<i64>,
+    post: Seq<i64>,
+    k_off: int,
+    t_off: int,
+    k_len: int,
+    root: int,
+    heap_len: int,
+    cur: int,
+    largest: int,
+)
+    requires
+        0 <= k_off,
+        0 <= t_off,
+        0 <= root <= cur < heap_len <= k_len,
+        k_off + k_len <= pre.len(),
+        t_off + k_len <= pre.len(),
+        post.len() == pre.len(),
+        largest == 2 * cur + 1 || largest == 2 * cur + 2,
+        largest < heap_len,
+        forall|i: int| root <= i < heap_len && i != cur ==>
+            #[trigger] spec_heap_node_ok_kt(pre, k_off, t_off, heap_len, i),
+        cur > root ==> {
+            let p = (cur - 1) / 2;
+            let l = 2 * cur + 1;
+            let r = 2 * cur + 2;
+            &&& p >= root
+            &&& (l < heap_len ==> spec_kt_le(pre, k_off, t_off, l, p))
+            &&& (r < heap_len ==> spec_kt_le(pre, k_off, t_off, r, p))
+        },
+        spec_kt_le(pre, k_off, t_off, cur, largest),
+        2 * cur + 1 < heap_len ==> spec_kt_le(pre, k_off, t_off, 2 * cur + 1, largest),
+        2 * cur + 2 < heap_len ==> spec_kt_le(pre, k_off, t_off, 2 * cur + 2, largest),
+        spec_at(post, k_off, cur) == spec_at(pre, k_off, largest),
+        spec_at(post, k_off, largest) == spec_at(pre, k_off, cur),
+        forall|i: int| 0 <= i < k_len && i != cur && i != largest ==>
+            #[trigger] spec_at(post, k_off, i) == spec_at(pre, k_off, i),
+        spec_at(post, t_off, cur) == spec_at(pre, t_off, largest),
+        spec_at(post, t_off, largest) == spec_at(pre, t_off, cur),
+        forall|i: int| 0 <= i < k_len && i != cur && i != largest ==>
+            #[trigger] spec_at(post, t_off, i) == spec_at(pre, t_off, i),
+    ensures
+        forall|i: int| root <= i < heap_len && i != largest ==>
+            #[trigger] spec_heap_node_ok_kt(post, k_off, t_off, heap_len, i),
+        ({
+            let gl = 2 * largest + 1;
+            let gr = 2 * largest + 2;
+            &&& (largest - 1) / 2 == cur
+            &&& (gl < heap_len ==> spec_kt_le(post, k_off, t_off, gl, cur))
+            &&& (gr < heap_len ==> spec_kt_le(post, k_off, t_off, gr, cur))
+        }),
+{
+    assert forall|i: int| root <= i < heap_len && i != largest implies
+        #[trigger] spec_heap_node_ok_kt(post, k_off, t_off, heap_len, i)
+    by {
+        let l = 2 * i + 1;
+        let r = 2 * i + 2;
+        if i == cur {
+            if l == largest {
+                if r < heap_len {
+                    assert(spec_at(post, k_off, r) == spec_at(pre, k_off, r));
+                    assert(spec_at(post, t_off, r) == spec_at(pre, t_off, r));
+                }
+            } else {
+                assert(r == largest);
+                assert(spec_at(post, k_off, l) == spec_at(pre, k_off, l));
+                assert(spec_at(post, t_off, l) == spec_at(pre, t_off, l));
+            }
+        } else if cur > root && i == (cur - 1) / 2 {
+            assert(spec_heap_node_ok_kt(pre, k_off, t_off, heap_len, i));
+            assert(spec_at(post, k_off, i) == spec_at(pre, k_off, i));
+            assert(spec_at(post, t_off, i) == spec_at(pre, t_off, i));
+            assert(l != largest && r != largest);
+            if l < heap_len && l != cur {
+                assert(spec_at(post, k_off, l) == spec_at(pre, k_off, l));
+                assert(spec_at(post, t_off, l) == spec_at(pre, t_off, l));
+            }
+            if r < heap_len && r != cur {
+                assert(spec_at(post, k_off, r) == spec_at(pre, k_off, r));
+                assert(spec_at(post, t_off, r) == spec_at(pre, t_off, r));
+            }
+        } else {
+            assert(spec_heap_node_ok_kt(pre, k_off, t_off, heap_len, i));
+            assert(l != cur && r != cur && l != largest && r != largest);
+            assert(spec_at(post, k_off, i) == spec_at(pre, k_off, i));
+            assert(spec_at(post, t_off, i) == spec_at(pre, t_off, i));
+            if l < heap_len {
+                assert(spec_at(post, k_off, l) == spec_at(pre, k_off, l));
+                assert(spec_at(post, t_off, l) == spec_at(pre, t_off, l));
+            }
+            if r < heap_len {
+                assert(spec_at(post, k_off, r) == spec_at(pre, k_off, r));
+                assert(spec_at(post, t_off, r) == spec_at(pre, t_off, r));
+            }
+        }
+    };
+    assert((largest - 1) / 2 == cur);
+    assert(spec_heap_node_ok_kt(pre, k_off, t_off, heap_len, largest));
+    let gl = 2 * largest + 1;
+    let gr = 2 * largest + 2;
+    if gl < heap_len {
+        assert(spec_at(post, k_off, gl) == spec_at(pre, k_off, gl));
+        assert(spec_at(post, t_off, gl) == spec_at(pre, t_off, gl));
+    }
+    if gr < heap_len {
+        assert(spec_at(post, k_off, gr) == spec_at(pre, k_off, gr));
+        assert(spec_at(post, t_off, gr) == spec_at(pre, t_off, gr));
+    }
+}
+
+/// Sift down element at `root` within `(key, tag)` max-heap `[0..heap_len)`.
+/// Proves exact max-heap restoration, simultaneous permutation `q` on `key`, `tag`, and
+/// optional `payload`, untouched suffix `[heap_len..k_len)`, memory isolation outside
+/// `key`/`tag`/`payload`, and step count `<= ceil_log2(k_len) + 1`.
+fn sift_down_kpt(
     mem: &mut [i64],
     k_off: usize,
     k_len: usize,
     p_off: usize,
-    p_len: usize,
+    t_off: usize,
     has_payload: bool,
     root: usize,
     heap_len: usize,
     max_sift: u64,
-) -> (steps: u64)
+) -> (out: (u64, Ghost<Seq<int>>))
     requires
         k_len <= MAX_REGION_LEN,
         k_off + k_len <= old(mem).len(),
-        p_off + p_len <= old(mem).len(),
-        !has_payload || k_len == 0 || p_len == 0 || (k_off + k_len <= p_off) || (p_off + p_len <= k_off),
+        t_off + k_len <= old(mem).len(),
+        !has_payload || p_off + k_len <= old(mem).len(),
+        k_len == 0 || (k_off + k_len <= t_off) || (t_off + k_len <= k_off),
+        !has_payload || k_len == 0 || (k_off + k_len <= p_off) || (p_off + k_len <= k_off),
+        !has_payload || k_len == 0 || (t_off + k_len <= p_off) || (p_off + k_len <= t_off),
         root < heap_len,
         heap_len <= k_len,
-        spec_is_max_heap(old(mem)@, k_off as int, root as int + 1, heap_len as int),
+        spec_is_max_heap_kt(old(mem)@, k_off as int, t_off as int, root as int + 1, heap_len as int),
         max_sift as nat == spec_ceil_log2(k_len as nat) + 1nat,
     ensures
         final(mem).len() == old(mem).len(),
-        spec_is_max_heap(final(mem)@, k_off as int, root as int, heap_len as int),
-        // Elements in [heap_len .. k_len] untouched
-        forall|i: int| heap_len as int <= i < k_len as int ==>
-            #[trigger] spec_at(final(mem)@, k_off as int, i) == spec_at(old(mem)@, k_off as int, i),
-        // Every element in [0 .. heap_len] came from some old element in [0 .. heap_len]
-        forall|j: int| 0 <= j < heap_len as int ==>
-            spec_val_in_range(old(mem)@, k_off as int, heap_len as int, #[trigger] spec_at(final(mem)@, k_off as int, j)),
-        // Elements outside key (and payload if has_payload) untouched
+        spec_is_max_heap_kt(final(mem)@, k_off as int, t_off as int, root as int, heap_len as int),
+        spec_is_perm(out.1@, k_len as int),
+        forall|j: int| 0 <= j < heap_len as int ==> 0 <= #[trigger] out.1@[j] < heap_len as int,
+        forall|j: int| heap_len as int <= j < k_len as int ==> #[trigger] out.1@[j] == j,
+        spec_permuted_by(old(mem)@, final(mem)@, k_off as int, k_len as int, out.1@),
+        spec_permuted_by(old(mem)@, final(mem)@, t_off as int, k_len as int, out.1@),
+        has_payload ==> spec_permuted_by(old(mem)@, final(mem)@, p_off as int, k_len as int, out.1@),
         forall|idx: int| 0 <= idx < old(mem).len()
             && !(k_off as int <= idx && idx < k_off as int + k_len as int)
-            && !((has_payload) && (p_off as int <= idx && idx < p_off as int + p_len as int))
+            && !(t_off as int <= idx && idx < t_off as int + k_len as int)
+            && !((has_payload) && (p_off as int <= idx && idx < p_off as int + k_len as int))
             ==> final(mem)[idx] == old(mem)[idx],
-        steps <= max_sift,
+        out.0 <= max_sift,
 {
     let ghost orig_mem = mem@;
     let mut cur: usize = root;
     let mut steps: u64 = 0u64;
     let mut span_rem: u64 = k_len as u64;
+    let ghost mut q: Seq<int> = spec_perm_id(k_len as int);
     proof {
+        lemma_perm_id(orig_mem, k_off as int, k_len as int);
+        lemma_perm_id(orig_mem, t_off as int, k_len as int);
+        if has_payload {
+            lemma_perm_id(orig_mem, p_off as int, k_len as int);
+        }
         assert(steps + spec_ceil_log2(span_rem as nat) + 1nat == max_sift as nat);
         assert((heap_len as int) <= (cur as int + 1) * (span_rem as int)) by (nonlinear_arith)
             requires heap_len <= k_len, span_rem == k_len as u64, cur >= 0;
-        assert forall|j: int| 0 <= j < heap_len as int implies
-            spec_val_in_range(orig_mem, k_off as int, heap_len as int, #[trigger] spec_at(mem@, k_off as int, j))
-        by {
-            assert(spec_at(orig_mem, k_off as int, j) == spec_at(mem@, k_off as int, j));
-        };
     }
     loop
         invariant
@@ -2173,27 +2836,31 @@ fn sift_down_kp(
             root <= cur < heap_len,
             heap_len <= k_len <= MAX_REGION_LEN,
             k_off + k_len <= mem.len(),
-            p_off + p_len <= mem.len(),
-            !has_payload || k_len == 0 || p_len == 0 || (k_off + k_len <= p_off) || (p_off + p_len <= k_off),
-            // Heap property holds at every i >= root EXCEPT possibly at cur
+            t_off + k_len <= mem.len(),
+            !has_payload || p_off + k_len <= mem.len(),
+            k_len == 0 || (k_off + k_len <= t_off) || (t_off + k_len <= k_off),
+            !has_payload || k_len == 0 || (k_off + k_len <= p_off) || (p_off + k_len <= k_off),
+            !has_payload || k_len == 0 || (t_off + k_len <= p_off) || (p_off + k_len <= t_off),
             forall|i: int| root as int <= i < heap_len as int && i != cur as int ==>
-                #[trigger] spec_heap_node_ok(mem@, k_off as int, heap_len as int, i),
-            // If cur > root, its parent is >= both of cur's children (needed when swapping cur with child)
+                #[trigger] spec_heap_node_ok_kt(mem@, k_off as int, t_off as int, heap_len as int, i),
             cur > root ==> {
                 let p = (cur as int - 1) / 2;
                 let l = 2 * (cur as int) + 1;
                 let r = 2 * (cur as int) + 2;
                 &&& p >= root as int
-                &&& (l < heap_len as int ==> mem[k_off as int + p] >= mem[k_off as int + l])
-                &&& (r < heap_len as int ==> mem[k_off as int + p] >= mem[k_off as int + r])
+                &&& (l < heap_len as int ==> spec_kt_le(mem@, k_off as int, t_off as int, l, p))
+                &&& (r < heap_len as int ==> spec_kt_le(mem@, k_off as int, t_off as int, r, p))
             },
-            forall|i: int| heap_len as int <= i < k_len as int ==>
-                #[trigger] spec_at(mem@, k_off as int, i) == spec_at(orig_mem, k_off as int, i),
-            forall|j: int| 0 <= j < heap_len as int ==>
-                spec_val_in_range(orig_mem, k_off as int, heap_len as int, #[trigger] spec_at(mem@, k_off as int, j)),
+            spec_is_perm(q, k_len as int),
+            forall|j: int| 0 <= j < heap_len as int ==> 0 <= #[trigger] q[j] < heap_len as int,
+            forall|j: int| heap_len as int <= j < k_len as int ==> #[trigger] q[j] == j,
+            spec_permuted_by(orig_mem, mem@, k_off as int, k_len as int, q),
+            spec_permuted_by(orig_mem, mem@, t_off as int, k_len as int, q),
+            has_payload ==> spec_permuted_by(orig_mem, mem@, p_off as int, k_len as int, q),
             forall|idx: int| 0 <= idx < orig_mem.len()
                 && !(k_off as int <= idx && idx < k_off as int + k_len as int)
-                && !((has_payload) && (p_off as int <= idx && idx < p_off as int + p_len as int))
+                && !(t_off as int <= idx && idx < t_off as int + k_len as int)
+                && !((has_payload) && (p_off as int <= idx && idx < p_off as int + k_len as int))
                 ==> mem[idx] == orig_mem[idx],
             span_rem >= 1,
             (heap_len as int) <= (cur as int + 1) * (span_rem as int),
@@ -2203,100 +2870,57 @@ fn sift_down_kp(
         let left = 2 * cur + 1;
         if left >= heap_len {
             proof {
-                assert(spec_heap_node_ok(mem@, k_off as int, heap_len as int, cur as int));
+                assert(spec_heap_node_ok_kt(mem@, k_off as int, t_off as int, heap_len as int, cur as int));
             }
-            return steps + 1u64;
+            return (steps + 1u64, Ghost(q));
         }
         let mut largest = cur;
-        if mem[k_off + left] > mem[k_off + largest] {
+        if kt_gt_exec(mem, k_off, t_off, left, largest) {
             largest = left;
         }
         let right = left + 1;
-        if right < heap_len && mem[k_off + right] > mem[k_off + largest] {
+        if right < heap_len && kt_gt_exec(mem, k_off, t_off, right, largest) {
             largest = right;
         }
         if largest == cur {
             proof {
-                assert(spec_heap_node_ok(mem@, k_off as int, heap_len as int, cur as int));
+                assert(spec_heap_node_ok_kt(mem@, k_off as int, t_off as int, heap_len as int, cur as int));
             }
-            return steps + 1u64;
+            return (steps + 1u64, Ghost(q));
         }
         let ghost pre = mem@;
-        // Swap cur and largest
-        swap_kp(mem, k_off, k_len, p_off, p_len, has_payload, cur, largest);
+        let ghost old_q = q;
+        swap_kpt(mem, k_off, k_len, p_off, t_off, has_payload, cur, largest);
         let next_span: u64 = (span_rem / 2u64) + (span_rem % 2u64);
         proof {
-            // 1. Heap node property holds at every i in [root..heap_len) except i == largest
-            assert forall|i: int| root as int <= i < heap_len as int && i != largest as int implies
-                #[trigger] spec_heap_node_ok(mem@, k_off as int, heap_len as int, i)
-            by {
-                let l = 2 * i + 1;
-                let r = 2 * i + 2;
-                if i == cur as int {
-                    assert(mem[k_off as int + cur as int] == pre[k_off as int + largest as int]);
-                    if l == largest as int {
-                        assert(mem[k_off as int + l] == pre[k_off as int + cur as int]);
-                        if r < heap_len as int {
-                            assert(spec_at(mem@, k_off as int, r) == spec_at(pre, k_off as int, r));
-                        }
-                    } else {
-                        assert(r == largest as int);
-                        assert(spec_at(mem@, k_off as int, l) == spec_at(pre, k_off as int, l));
-                        assert(mem[k_off as int + r] == pre[k_off as int + cur as int]);
-                    }
-                } else if cur > root && i == (cur as int - 1) / 2 {
-                    assert(spec_heap_node_ok(pre, k_off as int, heap_len as int, i));
-                    assert(spec_at(mem@, k_off as int, i) == spec_at(pre, k_off as int, i));
-                    assert(l != largest as int && r != largest as int);
-                    assert(spec_at(mem@, k_off as int, i) == spec_at(pre, k_off as int, i));
-                    if l < heap_len as int {
-                        if l == cur as int {
-                            assert(mem[k_off as int + l] == pre[k_off as int + largest as int]);
-                        } else {
-                            assert(spec_at(mem@, k_off as int, l) == spec_at(pre, k_off as int, l));
-                        }
-                    }
-                    if r < heap_len as int {
-                        if r == cur as int {
-                            assert(mem[k_off as int + r] == pre[k_off as int + largest as int]);
-                        } else {
-                            assert(spec_at(mem@, k_off as int, r) == spec_at(pre, k_off as int, r));
-                        }
-                    }
+            // 1. Update permutation witness q across key, tag, and optional payload
+            q = spec_perm_swap(old_q, cur as int, largest as int);
+            lemma_swap_keeps_perm(orig_mem, pre, mem@, k_off as int, k_len as int, old_q, cur as int, largest as int);
+            lemma_swap_keeps_perm(orig_mem, pre, mem@, t_off as int, k_len as int, old_q, cur as int, largest as int);
+            if has_payload {
+                lemma_swap_keeps_perm(orig_mem, pre, mem@, p_off as int, k_len as int, old_q, cur as int, largest as int);
+            }
+            assert forall|j: int| 0 <= j < heap_len as int implies 0 <= #[trigger] q[j] < heap_len as int by {
+                if j == cur as int {
+                    assert(q[j] == old_q[largest as int]);
+                } else if j == largest as int {
+                    assert(q[j] == old_q[cur as int]);
                 } else {
-                    assert(spec_heap_node_ok(pre, k_off as int, heap_len as int, i));
-                    assert(l != cur as int && r != cur as int);
-                    assert(l != largest as int && r != largest as int);
-                    assert(spec_at(mem@, k_off as int, i) == spec_at(pre, k_off as int, i));
-                    if l < heap_len as int {
-                        assert(spec_at(mem@, k_off as int, l) == spec_at(pre, k_off as int, l));
-                    }
-                    if r < heap_len as int {
-                        assert(spec_at(mem@, k_off as int, r) == spec_at(pre, k_off as int, r));
-                    }
+                    assert(q[j] == old_q[j]);
                 }
             };
-            // 2. Parent invariant for new cur = largest (parent is cur)
-            assert((largest as int - 1) / 2 == cur as int);
-            assert(spec_heap_node_ok(pre, k_off as int, heap_len as int, largest as int));
-            let gl = 2 * (largest as int) + 1;
-            let gr = 2 * (largest as int) + 2;
-            assert(mem[k_off as int + cur as int] == pre[k_off as int + largest as int]);
-            if gl < heap_len as int {
-                assert(spec_at(mem@, k_off as int, gl) == spec_at(pre, k_off as int, gl));
-            }
-            if gr < heap_len as int {
-                assert(spec_at(mem@, k_off as int, gr) == spec_at(pre, k_off as int, gr));
-            }
-            // 3. Elements in [0..heap_len) remain a subset of orig_mem[0..heap_len)
-            assert forall|j: int| 0 <= j < heap_len as int implies
-                spec_val_in_range(orig_mem, k_off as int, heap_len as int, #[trigger] spec_at(mem@, k_off as int, j))
-            by {
-                let prev_j: int = if j == cur as int { largest as int } else if j == largest as int { cur as int } else { j };
-                assert(spec_at(mem@, k_off as int, j) == spec_at(pre, k_off as int, prev_j));
-                assert(spec_val_in_range(orig_mem, k_off as int, heap_len as int, spec_at(pre, k_off as int, prev_j)));
+            assert forall|j: int| heap_len as int <= j < k_len as int implies #[trigger] q[j] == j by {
+                assert(j != cur as int && j != largest as int);
+                assert(q[j] == old_q[j]);
             };
-            // 4. Span halving bound
+
+            // 2. Restore heap invariant & parent invariant via extracted helper lemma
+            lemma_sift_swap_restores_heap_kt(
+                pre, mem@, k_off as int, t_off as int, k_len as int,
+                root as int, heap_len as int, cur as int, largest as int,
+            );
+
+            // 3. Span halving bound
             assert(span_rem > 1u64) by (nonlinear_arith)
                 requires
                     (heap_len as int) <= (cur as int + 1) * (span_rem as int),
@@ -2319,65 +2943,163 @@ fn sift_down_kp(
     }
 }
 
-/// Proved in-place O(n log n) heapsort on `key` (and co-permuting `payload` if `has_payload`).
-/// Proves: sortedness of `key[0..len]`, memory isolation outside `key`/`payload`,
-/// and exact step count `<= 1 + 3 * len * (ceil_log2(len) + 1)`.
-fn sort_region_pair(
+/// Proved stable in-place O(n log n) heapsort on `key` using `tag` for original-index
+/// tie-breaking (and co-permuting `payload` if `has_payload`).
+/// Proves:
+///   - `perm` is a permutation of `0..k_len`
+///   - `key` (and `payload` when `has_payload`) are permuted by the exact same `perm`
+///   - `tag[i] == perm[i]` (exact original index of every output element)
+///   - Strict ascending `(key, orig_idx)` stability (`spec_strict_sorted_kt`) and key sortedness
+///   - Exact memory isolation outside `key`/`tag`/`payload`
+///   - Exact step count `<= 1 + 3 * k_len * (ceil_log2(k_len) + 1)`.
+fn sort_region_stable(
     mem: &mut [i64],
     k_off: usize,
     k_len: usize,
     p_off: usize,
-    p_len: usize,
+    t_off: usize,
     has_payload: bool,
-) -> (steps: u64)
+) -> (out: (u64, Ghost<Seq<int>>))
     requires
         k_len <= MAX_REGION_LEN,
         k_off + k_len <= old(mem).len(),
-        p_off + p_len <= old(mem).len(),
-        !has_payload || k_len == 0 || p_len == 0 || (k_off + k_len <= p_off) || (p_off + p_len <= k_off),
+        t_off + k_len <= old(mem).len(),
+        !has_payload || p_off + k_len <= old(mem).len(),
+        k_len == 0 || (k_off + k_len <= t_off) || (t_off + k_len <= k_off),
+        !has_payload || k_len == 0 || (k_off + k_len <= p_off) || (p_off + k_len <= k_off),
+        !has_payload || k_len == 0 || (t_off + k_len <= p_off) || (p_off + k_len <= t_off),
     ensures
         final(mem).len() == old(mem).len(),
+        spec_is_perm(out.1@, k_len as int),
+        spec_permuted_by(old(mem)@, final(mem)@, k_off as int, k_len as int, out.1@),
+        has_payload ==> spec_permuted_by(old(mem)@, final(mem)@, p_off as int, k_len as int, out.1@),
+        forall|i: int| 0 <= i < k_len as int ==> #[trigger] spec_at(final(mem)@, t_off as int, i) == out.1@[i],
         spec_sorted_range(final(mem)@, k_off as int, 0, k_len as int),
+        spec_strict_sorted_kt(final(mem)@, k_off as int, t_off as int, k_len as int),
         forall|idx: int| 0 <= idx < old(mem).len()
             && !(k_off as int <= idx && idx < k_off as int + k_len as int)
-            && !((has_payload) && (p_off as int <= idx && idx < p_off as int + p_len as int))
+            && !(t_off as int <= idx && idx < t_off as int + k_len as int)
+            && !((has_payload) && (p_off as int <= idx && idx < p_off as int + k_len as int))
             ==> final(mem)[idx] == old(mem)[idx],
-        steps as nat <= 1nat + 3nat * (k_len as nat) * (spec_ceil_log2(k_len as nat) + 1nat),
+        out.0 as nat <= 1nat + 3nat * (k_len as nat) * (spec_ceil_log2(k_len as nat) + 1nat),
 {
-    if k_len <= 1 {
-        return 1u64;
-    }
     let ghost orig_mem = mem@;
+    if k_len == 0 {
+        return (1u64, Ghost(spec_perm_id(0)));
+    }
+    if k_len == 1 {
+        mem[t_off] = 0i64;
+        proof {
+            assert(spec_ceil_log2(1nat) == 0nat);
+        }
+        return (2u64, Ghost(spec_perm_id(1)));
+    }
+
     let max_sift: u64 = ceil_log2_u64(k_len as u64) + 1u64;
     let mut total_steps: u64 = 1u64;
 
-    // Phase 1: Build max-heap bottom-up
+    // Phase 0: Initialize tag[0..k_len] = 0..k_len (fits i64 since k_len <= MAX_REGION_LEN)
+    let mut ti: usize = 0;
+    while ti < k_len
+        invariant
+            orig_mem == old(mem)@,
+            mem.len() == old(mem).len(),
+            0 <= ti <= k_len <= MAX_REGION_LEN,
+            k_off + k_len <= mem.len(),
+            t_off + k_len <= mem.len(),
+            !has_payload || p_off + k_len <= mem.len(),
+            (k_off + k_len <= t_off) || (t_off + k_len <= k_off),
+            !has_payload || (k_off + k_len <= p_off) || (p_off + k_len <= k_off),
+            !has_payload || (t_off + k_len <= p_off) || (p_off + k_len <= t_off),
+            forall|j: int| 0 <= j < ti as int ==> #[trigger] spec_at(mem@, t_off as int, j) == j,
+            forall|idx: int| 0 <= idx < orig_mem.len()
+                && !(t_off as int <= idx && idx < t_off as int + k_len as int)
+                ==> mem[idx] == orig_mem[idx],
+            total_steps as nat == 1nat + ti as nat,
+        decreases k_len - ti,
+    {
+        let ghost pre_t = mem@;
+        mem[t_off + ti] = ti as i64;
+        proof {
+            assert forall|j: int| 0 <= j < (ti + 1) as int implies #[trigger] spec_at(mem@, t_off as int, j) == j by {
+                if j == ti as int {
+                    assert(spec_at(mem@, t_off as int, j) == (ti as i64) as int);
+                } else {
+                    assert(spec_at(mem@, t_off as int, j) == spec_at(pre_t, t_off as int, j));
+                }
+            };
+        }
+        total_steps = total_steps + 1u64;
+        ti = ti + 1;
+    }
+
+    let ghost m_tagged = mem@;
+    let ghost mut perm: Seq<int> = spec_perm_id(k_len as int);
+    proof {
+        assert(spec_permuted_by(orig_mem, m_tagged, k_off as int, k_len as int, perm)) by {
+            assert forall|j: int| 0 <= j < k_len as int implies #[trigger] spec_at(m_tagged, k_off as int, j) == spec_at(orig_mem, k_off as int, perm[j]) by {
+                let idx = k_off as int + j;
+                assert(!(t_off as int <= idx && idx < t_off as int + k_len as int));
+            };
+        };
+        if has_payload {
+            assert(spec_permuted_by(orig_mem, m_tagged, p_off as int, k_len as int, perm)) by {
+                assert forall|j: int| 0 <= j < k_len as int implies #[trigger] spec_at(m_tagged, p_off as int, j) == spec_at(orig_mem, p_off as int, perm[j]) by {
+                    let idx = p_off as int + j;
+                    assert(!(t_off as int <= idx && idx < t_off as int + k_len as int));
+                };
+            };
+        }
+        lemma_perm_id(m_tagged, t_off as int, k_len as int);
+        assert(spec_ceil_log2(k_len as nat) >= 1nat);
+    }
+
+    // Phase 1: Build (key, tag) max-heap bottom-up
     let mut i: usize = k_len;
     while i > 0
         invariant
             orig_mem == old(mem)@,
+            m_tagged.len() == orig_mem.len(),
             mem.len() == old(mem).len(),
-            0 <= i <= k_len <= MAX_REGION_LEN,
+            2 <= k_len <= MAX_REGION_LEN,
+            0 <= i <= k_len,
             k_off + k_len <= mem.len(),
-            p_off + p_len <= mem.len(),
-            !has_payload || k_len == 0 || p_len == 0 || (k_off + k_len <= p_off) || (p_off + p_len <= k_off),
-            spec_is_max_heap(mem@, k_off as int, i as int, k_len as int),
-            max_sift <= 65u64,
+            t_off + k_len <= mem.len(),
+            !has_payload || p_off + k_len <= mem.len(),
+            (k_off + k_len <= t_off) || (t_off + k_len <= k_off),
+            !has_payload || (k_off + k_len <= p_off) || (p_off + k_len <= k_off),
+            !has_payload || (t_off + k_len <= p_off) || (p_off + k_len <= t_off),
+            forall|j: int| 0 <= j < k_len as int ==> #[trigger] spec_at(m_tagged, t_off as int, j) == j,
+            spec_is_max_heap_kt(mem@, k_off as int, t_off as int, i as int, k_len as int),
+            spec_is_perm(perm, k_len as int),
+            spec_permuted_by(orig_mem, mem@, k_off as int, k_len as int, perm),
+            spec_permuted_by(m_tagged, mem@, t_off as int, k_len as int, perm),
+            has_payload ==> spec_permuted_by(orig_mem, mem@, p_off as int, k_len as int, perm),
+            2u64 <= max_sift <= 65u64,
             max_sift as nat == spec_ceil_log2(k_len as nat) + 1nat,
-            total_steps as nat <= 1nat + ((k_len - i) as nat) * (max_sift as nat),
+            total_steps as nat <= 1nat + (k_len as nat) + ((k_len - i) as nat) * (max_sift as nat),
             forall|idx: int| 0 <= idx < orig_mem.len()
                 && !(k_off as int <= idx && idx < k_off as int + k_len as int)
-                && !((has_payload) && (p_off as int <= idx && idx < p_off as int + p_len as int))
+                && !(t_off as int <= idx && idx < t_off as int + k_len as int)
+                && !((has_payload) && (p_off as int <= idx && idx < p_off as int + k_len as int))
                 ==> mem[idx] == orig_mem[idx],
         decreases i,
     {
         i = i - 1;
-        let s = sift_down_kp(mem, k_off, k_len, p_off, p_len, has_payload, i, k_len, max_sift);
+        let ghost pre_sift = mem@;
+        let ghost old_perm = perm;
+        let (s, q) = sift_down_kpt(mem, k_off, k_len, p_off, t_off, has_payload, i, k_len, max_sift);
         proof {
+            perm = spec_perm_compose(old_perm, q@);
+            lemma_perm_compose(orig_mem, pre_sift, mem@, k_off as int, k_len as int, old_perm, q@);
+            lemma_perm_compose(m_tagged, pre_sift, mem@, t_off as int, k_len as int, old_perm, q@);
+            if has_payload {
+                lemma_perm_compose(orig_mem, pre_sift, mem@, p_off as int, k_len as int, old_perm, q@);
+            }
             assert(((k_len - i) as nat) * (max_sift as nat)
                 == ((k_len - (i + 1)) as nat) * (max_sift as nat) + (max_sift as nat)) by (nonlinear_arith)
                 requires i < k_len;
-            assert(1nat + ((k_len - i) as nat) * (max_sift as nat) <= u64::MAX as nat) by (nonlinear_arith)
+            assert(1nat + (k_len as nat) + ((k_len - i) as nat) * (max_sift as nat) <= u64::MAX as nat) by (nonlinear_arith)
                 requires i < k_len, k_len <= MAX_REGION_LEN, max_sift <= 65u64;
         }
         total_steps = total_steps + s;
@@ -2388,100 +3110,150 @@ fn sort_region_pair(
     while end > 1
         invariant
             orig_mem == old(mem)@,
+            m_tagged.len() == orig_mem.len(),
             mem.len() == old(mem).len(),
-            1 <= end <= k_len <= MAX_REGION_LEN,
+            2 <= k_len <= MAX_REGION_LEN,
+            1 <= end <= k_len,
             k_off + k_len <= mem.len(),
-            p_off + p_len <= mem.len(),
-            !has_payload || k_len == 0 || p_len == 0 || (k_off + k_len <= p_off) || (p_off + p_len <= k_off),
-            spec_is_max_heap(mem@, k_off as int, 0, end as int),
-            spec_sorted_range(mem@, k_off as int, end as int, k_len as int),
-            spec_prefix_le_suffix(mem@, k_off as int, end as int, k_len as int),
-            max_sift <= 65u64,
+            t_off + k_len <= mem.len(),
+            !has_payload || p_off + k_len <= mem.len(),
+            (k_off + k_len <= t_off) || (t_off + k_len <= k_off),
+            !has_payload || (k_off + k_len <= p_off) || (p_off + k_len <= k_off),
+            !has_payload || (t_off + k_len <= p_off) || (p_off + k_len <= t_off),
+            forall|j: int| 0 <= j < k_len as int ==> #[trigger] spec_at(m_tagged, t_off as int, j) == j,
+            spec_is_max_heap_kt(mem@, k_off as int, t_off as int, 0, end as int),
+            spec_sorted_range_kt(mem@, k_off as int, t_off as int, end as int, k_len as int),
+            spec_prefix_le_suffix_kt(mem@, k_off as int, t_off as int, end as int, k_len as int),
+            spec_is_perm(perm, k_len as int),
+            spec_permuted_by(orig_mem, mem@, k_off as int, k_len as int, perm),
+            spec_permuted_by(m_tagged, mem@, t_off as int, k_len as int, perm),
+            has_payload ==> spec_permuted_by(orig_mem, mem@, p_off as int, k_len as int, perm),
+            2u64 <= max_sift <= 65u64,
             max_sift as nat == spec_ceil_log2(k_len as nat) + 1nat,
-            total_steps as nat <= 1nat + (k_len as nat) * (max_sift as nat)
+            total_steps as nat <= 1nat + (k_len as nat) + (k_len as nat) * (max_sift as nat)
                 + ((k_len - end) as nat) * (max_sift as nat + 1nat),
             forall|idx: int| 0 <= idx < orig_mem.len()
                 && !(k_off as int <= idx && idx < k_off as int + k_len as int)
-                && !((has_payload) && (p_off as int <= idx && idx < p_off as int + p_len as int))
+                && !(t_off as int <= idx && idx < t_off as int + k_len as int)
+                && !((has_payload) && (p_off as int <= idx && idx < p_off as int + k_len as int))
                 ==> mem[idx] == orig_mem[idx],
         decreases end,
     {
         let ghost pre_swap = mem@;
+        let ghost perm_pre = perm;
         let new_end = end - 1;
         proof {
-            assert forall|j: int| 0 <= j < end as int implies #[trigger] spec_at(pre_swap, k_off as int, j) <= spec_at(pre_swap, k_off as int, 0) by {
-                lemma_max_heap_root_ge_all(pre_swap, k_off as int, end as int, j);
+            assert forall|j: int| 0 <= j < end as int implies
+                #[trigger] spec_kt_le(pre_swap, k_off as int, t_off as int, j, 0)
+            by {
+                lemma_max_heap_root_ge_all_kt(pre_swap, k_off as int, t_off as int, end as int, j);
             };
         }
-        swap_kp(mem, k_off, k_len, p_off, p_len, has_payload, 0, new_end);
+        swap_kpt(mem, k_off, k_len, p_off, t_off, has_payload, 0, new_end);
         let ghost post_swap = mem@;
+        let ghost perm_mid = spec_perm_swap(perm_pre, 0, new_end as int);
         proof {
-            // Swapping 0 and new_end leaves every node i in [1..new_end) and its children in [1..new_end) unchanged
+            lemma_swap_keeps_perm(orig_mem, pre_swap, post_swap, k_off as int, k_len as int, perm_pre, 0, new_end as int);
+            lemma_swap_keeps_perm(m_tagged, pre_swap, post_swap, t_off as int, k_len as int, perm_pre, 0, new_end as int);
+            if has_payload {
+                lemma_swap_keeps_perm(orig_mem, pre_swap, post_swap, p_off as int, k_len as int, perm_pre, 0, new_end as int);
+            }
             assert forall|j: int| 1 <= j < new_end as int implies
-                #[trigger] spec_heap_node_ok(post_swap, k_off as int, new_end as int, j)
+                #[trigger] spec_heap_node_ok_kt(post_swap, k_off as int, t_off as int, new_end as int, j)
             by {
-                assert(spec_heap_node_ok(pre_swap, k_off as int, end as int, j));
+                assert(spec_heap_node_ok_kt(pre_swap, k_off as int, t_off as int, end as int, j));
                 let l = 2 * j + 1;
                 let r = 2 * j + 2;
                 assert(spec_at(post_swap, k_off as int, j) == spec_at(pre_swap, k_off as int, j));
+                assert(spec_at(post_swap, t_off as int, j) == spec_at(pre_swap, t_off as int, j));
                 if l < new_end as int {
                     assert(spec_at(post_swap, k_off as int, l) == spec_at(pre_swap, k_off as int, l));
+                    assert(spec_at(post_swap, t_off as int, l) == spec_at(pre_swap, t_off as int, l));
                 }
                 if r < new_end as int {
                     assert(spec_at(post_swap, k_off as int, r) == spec_at(pre_swap, k_off as int, r));
+                    assert(spec_at(post_swap, t_off as int, r) == spec_at(pre_swap, t_off as int, r));
                 }
             };
         }
-        let s = sift_down_kp(mem, k_off, k_len, p_off, p_len, has_payload, 0, new_end, max_sift);
+        let (s, q) = sift_down_kpt(mem, k_off, k_len, p_off, t_off, has_payload, 0, new_end, max_sift);
         proof {
-            // Every element in [0..new_end] after sift is <= post_swap[k_off + new_end] (= pre_swap[k_off + 0])
-            let pivot = post_swap[k_off as int + new_end as int];
-            assert(pivot == pre_swap[k_off as int + 0]);
+            perm = spec_perm_compose(perm_mid, q@);
+            lemma_perm_compose(orig_mem, post_swap, mem@, k_off as int, k_len as int, perm_mid, q@);
+            lemma_perm_compose(m_tagged, post_swap, mem@, t_off as int, k_len as int, perm_mid, q@);
+            if has_payload {
+                lemma_perm_compose(orig_mem, post_swap, mem@, p_off as int, k_len as int, perm_mid, q@);
+            }
+
+            // Pivot at new_end equals old root 0
+            assert(q@[new_end as int] == new_end as int);
             assert(spec_at(mem@, k_off as int, new_end as int) == spec_at(post_swap, k_off as int, new_end as int));
-            assert(mem[k_off as int + new_end as int] == pivot);
-            assert forall|j: int| 0 <= j < new_end as int implies #[trigger] spec_at(post_swap, k_off as int, j) <= pivot by {
+            assert(spec_at(mem@, t_off as int, new_end as int) == spec_at(post_swap, t_off as int, new_end as int));
+            assert(spec_at(post_swap, k_off as int, new_end as int) == spec_at(pre_swap, k_off as int, 0));
+            assert(spec_at(post_swap, t_off as int, new_end as int) == spec_at(pre_swap, t_off as int, 0));
+
+            // Every element in [0..new_end) in post_swap is <= pivot at new_end
+            assert forall|j: int| 0 <= j < new_end as int implies
+                #[trigger] spec_kt_le(post_swap, k_off as int, t_off as int, j, new_end as int)
+            by {
                 if j == 0 {
-                    assert(post_swap[k_off as int + 0] == pre_swap[k_off as int + new_end as int]);
-                    assert(spec_at(pre_swap, k_off as int, new_end as int) <= spec_at(pre_swap, k_off as int, 0));
+                    assert(spec_at(post_swap, k_off as int, 0) == spec_at(pre_swap, k_off as int, new_end as int));
+                    assert(spec_at(post_swap, t_off as int, 0) == spec_at(pre_swap, t_off as int, new_end as int));
+                    assert(spec_kt_le(pre_swap, k_off as int, t_off as int, new_end as int, 0));
                 } else {
                     assert(spec_at(post_swap, k_off as int, j) == spec_at(pre_swap, k_off as int, j));
-                    assert(spec_at(pre_swap, k_off as int, j) <= spec_at(pre_swap, k_off as int, 0));
+                    assert(spec_at(post_swap, t_off as int, j) == spec_at(pre_swap, t_off as int, j));
+                    assert(spec_kt_le(pre_swap, k_off as int, t_off as int, j, 0));
                 }
             };
-            assert forall|j: int| 0 <= j < new_end as int implies #[trigger] spec_at(mem@, k_off as int, j) <= pivot by {
-                assert(spec_val_in_range(post_swap, k_off as int, new_end as int, spec_at(mem@, k_off as int, j)));
-                let src = choose|src: int| 0 <= src < new_end as int
-                    && spec_at(post_swap, k_off as int, src) == spec_at(mem@, k_off as int, j);
-                assert(spec_at(post_swap, k_off as int, src) <= pivot);
+
+            // Every element in [0..new_end) after sift came from q@[j] in [0..new_end) of post_swap, so <= pivot!
+            assert forall|j: int| 0 <= j < new_end as int implies
+                #[trigger] spec_kt_le(mem@, k_off as int, t_off as int, j, new_end as int)
+            by {
+                let src = q@[j];
+                assert(0 <= src < new_end as int);
+                assert(spec_at(mem@, k_off as int, j) == spec_at(post_swap, k_off as int, src));
+                assert(spec_at(mem@, t_off as int, j) == spec_at(post_swap, t_off as int, src));
+                assert(spec_kt_le(post_swap, k_off as int, t_off as int, src, new_end as int));
             };
+
             // Sortedness of [new_end .. k_len]
             assert forall|a: int, b: int| new_end as int <= a < b < k_len as int
-                implies #[trigger] spec_at(mem@, k_off as int, a) <= #[trigger] spec_at(mem@, k_off as int, b)
+                implies #[trigger] spec_kt_le(mem@, k_off as int, t_off as int, a, b)
             by {
+                assert(q@[a] == a && q@[b] == b);
                 assert(spec_at(mem@, k_off as int, a) == spec_at(post_swap, k_off as int, a));
+                assert(spec_at(mem@, t_off as int, a) == spec_at(post_swap, t_off as int, a));
                 assert(spec_at(mem@, k_off as int, b) == spec_at(post_swap, k_off as int, b));
+                assert(spec_at(mem@, t_off as int, b) == spec_at(post_swap, t_off as int, b));
                 if a == new_end as int {
                     assert(spec_at(post_swap, k_off as int, b) == spec_at(pre_swap, k_off as int, b));
-                    assert(spec_at(pre_swap, k_off as int, 0) <= spec_at(pre_swap, k_off as int, b));
+                    assert(spec_at(post_swap, t_off as int, b) == spec_at(pre_swap, t_off as int, b));
+                    assert(spec_kt_le(pre_swap, k_off as int, t_off as int, 0, b));
                 } else {
                     assert(spec_at(post_swap, k_off as int, a) == spec_at(pre_swap, k_off as int, a));
+                    assert(spec_at(post_swap, t_off as int, a) == spec_at(pre_swap, t_off as int, a));
                     assert(spec_at(post_swap, k_off as int, b) == spec_at(pre_swap, k_off as int, b));
-                    assert(spec_at(pre_swap, k_off as int, a) <= spec_at(pre_swap, k_off as int, b));
+                    assert(spec_at(post_swap, t_off as int, b) == spec_at(pre_swap, t_off as int, b));
+                    assert(spec_kt_le(pre_swap, k_off as int, t_off as int, a, b));
                 }
             };
-            // Prefix [0..new_end] <= suffix [new_end..k_len]
+
+            // Prefix [0..new_end) <= suffix [new_end..k_len)
             assert forall|a: int, b: int| 0 <= a < new_end as int && new_end as int <= b < k_len as int
-                implies #[trigger] spec_at(mem@, k_off as int, a) <= #[trigger] spec_at(mem@, k_off as int, b)
+                implies #[trigger] spec_kt_le(mem@, k_off as int, t_off as int, a, b)
             by {
-                assert(spec_at(mem@, k_off as int, a) <= pivot);
+                assert(spec_kt_le(mem@, k_off as int, t_off as int, a, new_end as int));
                 if b > new_end as int {
-                    assert(spec_at(mem@, k_off as int, new_end as int) <= spec_at(mem@, k_off as int, b));
+                    assert(spec_kt_le(mem@, k_off as int, t_off as int, new_end as int, b));
                 }
             };
+
             assert(((k_len - new_end) as nat) * (max_sift as nat + 1nat)
                 == ((k_len - end) as nat) * (max_sift as nat + 1nat) + (max_sift as nat + 1nat)) by (nonlinear_arith)
                 requires new_end + 1 == end, end <= k_len;
-            assert(1nat + (k_len as nat) * (max_sift as nat)
+            assert(1nat + (k_len as nat) + (k_len as nat) * (max_sift as nat)
                 + ((k_len - new_end) as nat) * (max_sift as nat + 1nat) <= u64::MAX as nat) by (nonlinear_arith)
                 requires new_end < k_len, k_len <= MAX_REGION_LEN, max_sift <= 65u64;
         }
@@ -2490,25 +3262,51 @@ fn sort_region_pair(
     }
 
     proof {
-        assert(spec_sorted_range(mem@, k_off as int, 0, k_len as int)) by {
+        // Tag region holds exact original indices `perm`
+        assert forall|j: int| 0 <= j < k_len as int implies #[trigger] spec_at(mem@, t_off as int, j) == perm[j] by {
+            let p = perm[j];
+            assert(0 <= p < k_len as int);
+            assert(spec_at(mem@, t_off as int, j) == spec_at(m_tagged, t_off as int, p));
+            assert(spec_at(m_tagged, t_off as int, p) == p);
+        };
+        // Full range [0..k_len) is sorted in (key, tag) order, hence strictly sorted (distinct tags)
+        assert(spec_sorted_range_kt(mem@, k_off as int, t_off as int, 0, k_len as int)) by {
             assert forall|a: int, b: int| 0 <= a < b < k_len as int
-                implies #[trigger] spec_at(mem@, k_off as int, a) <= #[trigger] spec_at(mem@, k_off as int, b)
+                implies #[trigger] spec_kt_le(mem@, k_off as int, t_off as int, a, b)
             by {
                 if a == 0 {
                     assert(0 <= 0 < end as int && end as int <= b < k_len as int);
                 }
             };
         };
+        assert(spec_strict_sorted_kt(mem@, k_off as int, t_off as int, k_len as int)) by {
+            assert forall|a: int, b: int| 0 <= a < b < k_len as int
+                implies #[trigger] spec_kt_lt(mem@, k_off as int, t_off as int, a, b)
+            by {
+                assert(spec_kt_le(mem@, k_off as int, t_off as int, a, b));
+                assert(spec_at(mem@, t_off as int, a) == perm[a]);
+                assert(spec_at(mem@, t_off as int, b) == perm[b]);
+                assert(perm[a] != perm[b]);
+            };
+        };
+        assert(spec_sorted_range(mem@, k_off as int, 0, k_len as int)) by {
+            assert forall|a: int, b: int| 0 <= a < b < k_len as int
+                implies #[trigger] spec_at(mem@, k_off as int, a) <= #[trigger] spec_at(mem@, k_off as int, b)
+            by {
+                assert(spec_kt_lt(mem@, k_off as int, t_off as int, a, b));
+            };
+        };
+        // Step count bound: 1 + n + n*m + n*(m+1) = 1 + n*(2m + 2) <= 1 + 3*n*m (since m >= 2)
         assert(((k_len - end) as nat) * (max_sift as nat + 1nat) <= (k_len as nat) * (max_sift as nat + 1nat)) by (nonlinear_arith)
             requires 1 <= end <= k_len;
         assert(total_steps as nat <= 1nat + 3nat * (k_len as nat) * (max_sift as nat)) by (nonlinear_arith)
             requires
                 k_len >= 2,
-                max_sift >= 1,
-                total_steps as nat <= 1nat + (k_len as nat) * (max_sift as nat)
+                max_sift >= 2,
+                total_steps as nat <= 1nat + (k_len as nat) + (k_len as nat) * (max_sift as nat)
                     + (k_len as nat) * (max_sift as nat + 1nat);
     }
-    total_steps
+    (total_steps, Ghost(perm))
 }
 
 // ============================================================================
@@ -2531,6 +3329,7 @@ fn exec_single_op(
     requires
         spec_regions_wf(regions@, old(mem).len() as int),
         spec_op_wf_indices(op),
+        spec_op_wf_regions(op, regions@),
         !matches!(op, OpV1::If { .. } | OpV1::Repeat { .. }),
     ensures
         final(mem).len() == old(mem).len(),
@@ -2844,21 +3643,27 @@ fn exec_single_op(
             }
             1u64 + sr.len as u64
         }
-        OpV1::SortBy { key, payload, has_payload } => {
+        OpV1::SortBy { key, payload, has_payload, tag } => {
             let kr = regions[key as usize];
             let pr = regions[payload as usize];
+            let tr = regions[tag as usize];
             proof {
+                assert(tag != key);
+                assert(spec_regions_disjoint_pair(kr, tr));
+                assert(tr.len == kr.len);
                 if has_payload {
-                    assert(key != payload);
+                    assert(key != payload && tag != payload);
                     assert(spec_regions_disjoint_pair(kr, pr));
+                    assert(spec_regions_disjoint_pair(tr, pr));
+                    assert(pr.len == kr.len);
                 }
             }
-            let s = sort_region_pair(mem, kr.offset, kr.len, pr.offset, pr.len, has_payload);
+            let (s, _perm) = sort_region_stable(mem, kr.offset, kr.len, pr.offset, tr.offset, has_payload);
             proof {
                 if has_payload {
-                    lemma_write_only_in_two_regions_preserves_unmasked(regions@, orig_mem, mem@, key, payload);
+                    lemma_write_only_in_three_regions_preserves_unmasked(regions@, orig_mem, mem@, key, payload, tag);
                 } else {
-                    lemma_write_only_in_region_preserves_unmasked(regions@, orig_mem, mem@, key);
+                    lemma_write_only_in_two_regions_preserves_unmasked(regions@, orig_mem, mem@, key, tag);
                 }
             }
             s
@@ -2883,6 +3688,7 @@ fn exec_slice(
         start <= end <= prog.len(),
         spec_regions_wf(regions@, old(mem).len() as int),
         spec_slice_wf(prog@, start as int, end as int),
+        spec_slice_wf_regions(prog@, regions@, start as int, end as int),
         spec_slice_work(prog@, regions@, start as int, end as int) <= work_limit as nat,
     ensures
         final(mem).len() == old(mem).len(),
@@ -2949,6 +3755,8 @@ fn exec_slice(
                     spec_regions_wf(regions@, mem.len() as int),
                     spec_slice_wf(prog@, b_start as int, b_end as int),
                     spec_slice_wf(prog@, b_end as int, end as int),
+                    spec_slice_wf_regions(prog@, regions@, b_start as int, b_end as int),
+                    spec_slice_wf_regions(prog@, regions@, b_end as int, end as int),
                     wb == spec_slice_work(prog@, regions@, b_start as int, b_end as int),
                     w_body == spec_slice_writes(prog@, b_start as int, b_end as int),
                     spec_unmasked_preserved(regions@, m0, mem@, w_body),

@@ -518,6 +518,8 @@ pub enum RedOp {
     Add,
     Mul,
     Xor,
+    And,
+    Or,
     MinS,
     MaxS,
 }
@@ -564,6 +566,8 @@ pub open spec fn spec_red_identity(op: RedOp) -> i64 {
         RedOp::Add => 0i64,
         RedOp::Mul => 1i64,
         RedOp::Xor => 0i64,
+        RedOp::And => -1i64,
+        RedOp::Or => 0i64,
         RedOp::MinS => i64::MAX,
         RedOp::MaxS => i64::MIN,
     }
@@ -574,6 +578,8 @@ pub open spec fn spec_eval_red(op: RedOp, a: i64, b: i64) -> i64 {
         RedOp::Add => spec_add_i64(a, b),
         RedOp::Mul => spec_mul_i64(a, b),
         RedOp::Xor => a ^ b,
+        RedOp::And => a & b,
+        RedOp::Or => a | b,
         RedOp::MinS => if a < b { a } else { b },
         RedOp::MaxS => if a > b { a } else { b },
     }
@@ -630,6 +636,8 @@ pub fn red_identity(op: RedOp) -> (out: i64)
         RedOp::Add => 0i64,
         RedOp::Mul => 1i64,
         RedOp::Xor => 0i64,
+        RedOp::And => -1i64,
+        RedOp::Or => 0i64,
         RedOp::MinS => i64::MAX,
         RedOp::MaxS => i64::MIN,
     }
@@ -643,6 +651,8 @@ pub fn eval_red(op: RedOp, a: i64, b: i64) -> (out: i64)
         RedOp::Add => a.wrapping_add(b),
         RedOp::Mul => a.wrapping_mul(b),
         RedOp::Xor => a ^ b,
+        RedOp::And => a & b,
+        RedOp::Or => a | b,
         RedOp::MinS => if a < b { a } else { b },
         RedOp::MaxS => if a > b { a } else { b },
     }
@@ -744,6 +754,266 @@ pub proof fn lemma_and_dist_xor(x: i64, y: i64, z: i64)
     ensures (x & (y ^ z)) == ((x & y) ^ (x & z)),
 {
     assert((x & (y ^ z)) == ((x & y) ^ (x & z))) by (bit_vector);
+}
+
+// --- Commutative Monoid Library for `RedOp` & Formal `Reduce`/`Scan` Fold Theory ---
+
+pub proof fn lemma_xor_comm(a: i64, b: i64)
+    ensures (a ^ b) == (b ^ a),
+{
+    assert((a ^ b) == (b ^ a)) by (bit_vector);
+}
+
+pub proof fn lemma_xor_assoc(a: i64, b: i64, c: i64)
+    ensures ((a ^ b) ^ c) == (a ^ (b ^ c)),
+{
+    assert(((a ^ b) ^ c) == (a ^ (b ^ c))) by (bit_vector);
+}
+
+pub proof fn lemma_and_comm(a: i64, b: i64)
+    ensures (a & b) == (b & a),
+{
+    assert((a & b) == (b & a)) by (bit_vector);
+}
+
+pub proof fn lemma_and_assoc(a: i64, b: i64, c: i64)
+    ensures ((a & b) & c) == (a & (b & c)),
+{
+    assert(((a & b) & c) == (a & (b & c))) by (bit_vector);
+}
+
+pub proof fn lemma_and_neg_one(x: i64)
+    ensures (x & -1i64) == x,
+{
+    assert((x & -1i64) == x) by (bit_vector);
+}
+
+pub proof fn lemma_or_comm(a: i64, b: i64)
+    ensures (a | b) == (b | a),
+{
+    assert((a | b) == (b | a)) by (bit_vector);
+}
+
+pub proof fn lemma_or_assoc(a: i64, b: i64, c: i64)
+    ensures ((a | b) | c) == (a | (b | c)),
+{
+    assert(((a | b) | c) == (a | (b | c))) by (bit_vector);
+}
+
+/// Exact congruence of 64-bit signed wrapping multiplication modulo `2^64` (zero bit-blasting).
+proof fn lemma_wrapping_mul_congruent_mod_2p64(a: i64, b: i64) -> (k: int)
+    ensures
+        (spec_mul_i64(a, b) as int) == (a as int) * (b as int) - k * 0x1_0000_0000_0000_0000int,
+{
+    let m: int = 0x1_0000_0000_0000_0000int;
+    let half: int = 0x8000_0000_0000_0000int;
+    let p: int = (a as int) * (b as int);
+    let r: int = p % m;
+    let q: int = p / m;
+    assert(p == q * m + r && 0 <= r < m) by (nonlinear_arith)
+        requires p == (a as int) * (b as int), m == 0x1_0000_0000_0000_0000int, q == p / m, r == p % m;
+    let prod = a.wrapping_mul(b);
+    assert(prod as int == if r < half { r } else { r - m });
+    if r < half {
+        assert((prod as int) == p - q * m);
+        q
+    } else {
+        let k = q + 1;
+        assert((prod as int) == p - k * m) by (nonlinear_arith)
+            requires prod as int == r - m, p == q * m + r, k == q + 1;
+        k
+    }
+}
+
+/// 64-bit wrapping multiplication associativity via exact integer arithmetic modulo `2^64`.
+pub proof fn lemma_mul_assoc(a: i64, b: i64, c: i64)
+    ensures spec_mul_i64(spec_mul_i64(a, b), c) == spec_mul_i64(a, spec_mul_i64(b, c)),
+{
+    let m: int = 0x1_0000_0000_0000_0000int;
+    let ab = spec_mul_i64(a, b);
+    let bc = spec_mul_i64(b, c);
+    let lhs = spec_mul_i64(ab, c);
+    let rhs = spec_mul_i64(a, bc);
+
+    let k1 = lemma_wrapping_mul_congruent_mod_2p64(a, b);
+    let k2 = lemma_wrapping_mul_congruent_mod_2p64(ab, c);
+    let k3 = lemma_wrapping_mul_congruent_mod_2p64(b, c);
+    let k4 = lemma_wrapping_mul_congruent_mod_2p64(a, bc);
+
+    let kd: int = (a as int) * k3 + k4 - (k1 * (c as int) + k2);
+    assert((lhs as int) - (rhs as int) == kd * m) by (nonlinear_arith)
+        requires
+            (ab as int) == (a as int) * (b as int) - k1 * m,
+            (lhs as int) == (ab as int) * (c as int) - k2 * m,
+            (bc as int) == (b as int) * (c as int) - k3 * m,
+            (rhs as int) == (a as int) * (bc as int) - k4 * m,
+            kd == (a as int) * k3 + k4 - (k1 * (c as int) + k2);
+    assert(kd == 0) by (nonlinear_arith)
+        requires
+            (lhs as int) - (rhs as int) == kd * m,
+            m == 0x1_0000_0000_0000_0000int,
+            -0x8000_0000_0000_0000int <= (lhs as int) < 0x8000_0000_0000_0000int,
+            -0x8000_0000_0000_0000int <= (rhs as int) < 0x8000_0000_0000_0000int;
+    assert(lhs == rhs);
+}
+
+/// Associativity for every `RedOp` monoid (`Add`, `Mul`, `Xor`, `And`, `Or`, `MinS`, `MaxS`).
+pub proof fn lemma_red_assoc(op: RedOp, a: i64, b: i64, c: i64)
+    ensures
+        spec_eval_red(op, spec_eval_red(op, a, b), c)
+            == spec_eval_red(op, a, spec_eval_red(op, b, c)),
+{
+    match op {
+        RedOp::Add => lemma_add_assoc(a, b, c),
+        RedOp::Mul => lemma_mul_assoc(a, b, c),
+        RedOp::Xor => lemma_xor_assoc(a, b, c),
+        RedOp::And => lemma_and_assoc(a, b, c),
+        RedOp::Or => lemma_or_assoc(a, b, c),
+        RedOp::MinS => {}
+        RedOp::MaxS => {}
+    }
+}
+
+/// Commutativity for every `RedOp` monoid.
+pub proof fn lemma_red_comm(op: RedOp, a: i64, b: i64)
+    ensures
+        spec_eval_red(op, a, b) == spec_eval_red(op, b, a),
+{
+    match op {
+        RedOp::Add => lemma_add_comm(a, b),
+        RedOp::Mul => lemma_mul_comm(a, b),
+        RedOp::Xor => lemma_xor_comm(a, b),
+        RedOp::And => lemma_and_comm(a, b),
+        RedOp::Or => lemma_or_comm(a, b),
+        RedOp::MinS => {}
+        RedOp::MaxS => {}
+    }
+}
+
+/// Left and right identity for every `RedOp` monoid.
+pub proof fn lemma_red_identity(op: RedOp, a: i64)
+    ensures
+        spec_eval_red(op, spec_red_identity(op), a) == a,
+        spec_eval_red(op, a, spec_red_identity(op)) == a,
+{
+    match op {
+        RedOp::Add => {
+            lemma_add_zero(a);
+            lemma_add_comm(0i64, a);
+        }
+        RedOp::Mul => {
+            lemma_mul_one(a);
+            lemma_mul_comm(1i64, a);
+        }
+        RedOp::Xor => {
+            lemma_xor_zero(a);
+            lemma_xor_comm(0i64, a);
+        }
+        RedOp::And => {
+            lemma_and_neg_one(a);
+            lemma_and_comm(-1i64, a);
+        }
+        RedOp::Or => {
+            lemma_or_zero(a);
+            lemma_or_comm(0i64, a);
+        }
+        RedOp::MinS => {}
+        RedOp::MaxS => {}
+    }
+}
+
+/// Canonical left fold of a sequence under a `RedOp` monoid.
+pub open spec fn spec_fold(op: RedOp, s: Seq<i64>) -> i64
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        spec_red_identity(op)
+    } else {
+        spec_eval_red(op, spec_fold(op, s.drop_last()), s.last())
+    }
+}
+
+pub proof fn lemma_fold_push(op: RedOp, s: Seq<i64>, x: i64)
+    ensures
+        spec_fold(op, s.push(x)) == spec_eval_red(op, spec_fold(op, s), x),
+{
+    let sp = s.push(x);
+    assert(sp.len() == s.len() + 1);
+    assert(sp.drop_last() =~= s);
+    assert(sp.last() == x);
+}
+
+/// Fundamental monoid split theorem (formal soundness license for O(log n)-span
+/// tree reductions and Blelloch parallel prefix scans).
+pub proof fn lemma_fold_split(op: RedOp, s: Seq<i64>, k: int)
+    requires
+        0 <= k <= s.len(),
+    ensures
+        spec_fold(op, s) == spec_eval_red(op, spec_fold(op, s.take(k)), spec_fold(op, s.skip(k))),
+    decreases s.len() - k,
+{
+    if k == s.len() {
+        assert(s.take(k) =~= s);
+        assert(s.skip(k).len() == 0);
+        lemma_red_identity(op, spec_fold(op, s));
+    } else {
+        let init = s.drop_last();
+        let last = s.last();
+        assert(init.take(k) =~= s.take(k));
+        assert(s.skip(k).drop_last() =~= init.skip(k));
+        assert(s.skip(k).last() == last);
+        lemma_fold_split(op, init, k);
+        lemma_red_assoc(op, spec_fold(op, s.take(k)), spec_fold(op, init.skip(k)), last);
+    }
+}
+
+/// Cons lemma: prepending an element `x` to `s` folds as `op(x, spec_fold(op, s))`.
+pub proof fn lemma_fold_cons(op: RedOp, x: i64, s: Seq<i64>)
+    ensures
+        spec_fold(op, seq![x] + s) == spec_eval_red(op, x, spec_fold(op, s)),
+{
+    let one = seq![x];
+    let xs = one + s;
+    assert(xs.take(1) =~= one);
+    assert(xs.skip(1) =~= s);
+    lemma_fold_split(op, xs, 1);
+    assert(one =~= Seq::<i64>::empty().push(x));
+    lemma_fold_push(op, Seq::empty(), x);
+    lemma_red_identity(op, x);
+}
+
+/// Padded input sequence for `Scan`: reads `src[i]` when in bounds, else `spec_red_identity(op)`.
+pub open spec fn spec_scan_input(src_seq: Seq<i64>, dst_len: int, op: RedOp) -> Seq<i64> {
+    Seq::new(
+        dst_len as nat,
+        |i: int| if i < src_seq.len() { src_seq[i] } else { spec_red_identity(op) },
+    )
+}
+
+/// Exact element-wise mathematical meaning of `Scan` at output index `i` across all 4 modes
+/// (`inclusive` x `reverse`).
+pub open spec fn spec_scan_elem_result(
+    src_seq: Seq<i64>,
+    dst_len: int,
+    op: RedOp,
+    inclusive: bool,
+    reverse: bool,
+    i: int,
+) -> i64 {
+    let padded = spec_scan_input(src_seq, dst_len, op);
+    if !reverse {
+        if inclusive {
+            spec_fold(op, padded.subrange(0, i + 1))
+        } else {
+            spec_fold(op, padded.subrange(0, i))
+        }
+    } else {
+        if inclusive {
+            spec_fold(op, padded.subrange(i, dst_len))
+        } else {
+            spec_fold(op, padded.subrange(i + 1, dst_len))
+        }
+    }
 }
 
 // --- Honest Non-Zero RelCost Model & Monotonic Scalar Peephole Optimizer ---
@@ -1267,6 +1537,10 @@ pub fn check_regions_wf(regions: &[RegionDesc; MAX_REGIONS], mem_len: usize) -> 
 /// Memory preservation predicate: every region `r` whose bit is NOT in `mask` is untouched.
 pub open spec fn spec_region_elem(regions: Seq<RegionDesc>, mem: Seq<i64>, r: int, k: int) -> i64 {
     mem[regions[r].offset as int + k]
+}
+
+pub open spec fn spec_region_seq(regions: Seq<RegionDesc>, mem: Seq<i64>, r: int) -> Seq<i64> {
+    mem.subrange(regions[r].offset as int, regions[r].offset as int + regions[r].len as int)
 }
 
 pub open spec fn spec_unmasked_preserved(
@@ -3320,6 +3594,206 @@ pub struct ExecResult {
     pub cert: ProgCert,
 }
 
+/// Verified helper for `OpV1::Reduce`: proves exact equality with `spec_fold`.
+fn exec_reduce_region(
+    mem: &[i64],
+    s_off: usize,
+    s_len: usize,
+    rop: RedOp,
+) -> (out: (i64, u64))
+    requires
+        s_len <= MAX_REGION_LEN,
+        s_off + s_len <= mem.len(),
+    ensures
+        out.0 == spec_fold(rop, mem@.subrange(s_off as int, s_off as int + s_len as int)),
+        out.1 == 1u64 + s_len as u64,
+{
+    let ghost src_seq = mem@.subrange(s_off as int, s_off as int + s_len as int);
+    let mut acc = red_identity(rop);
+    let mut i: usize = 0;
+    proof {
+        assert(src_seq.subrange(0, 0).len() == 0);
+    }
+    while i < s_len
+        invariant
+            0 <= i <= s_len <= MAX_REGION_LEN,
+            s_off + s_len <= mem.len(),
+            src_seq == mem@.subrange(s_off as int, s_off as int + s_len as int),
+            acc == spec_fold(rop, src_seq.subrange(0, i as int)),
+        decreases s_len - i,
+    {
+        let x = mem[s_off + i];
+        acc = eval_red(rop, acc, x);
+        proof {
+            let next_sub = src_seq.subrange(0, i as int + 1);
+            assert(next_sub =~= src_seq.subrange(0, i as int).push(x));
+            lemma_fold_push(rop, src_seq.subrange(0, i as int), x);
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(src_seq.subrange(0, s_len as int) =~= src_seq);
+    }
+    (acc, 1u64 + s_len as u64)
+}
+
+/// Verified helper for `OpV1::Scan` (supports both disjoint `dst != src` and in-place `dst == src`):
+/// proves exact element-wise equality with `spec_scan_elem_result` across all 4 `(inclusive, reverse)` modes.
+fn exec_scan_region(
+    mem: &mut [i64],
+    d_off: usize,
+    d_len: usize,
+    s_off: usize,
+    s_len: usize,
+    rop: RedOp,
+    inclusive: bool,
+    reverse: bool,
+) -> (steps: u64)
+    requires
+        d_len <= MAX_REGION_LEN,
+        s_len <= MAX_REGION_LEN,
+        d_off + d_len <= old(mem).len(),
+        s_off + s_len <= old(mem).len(),
+        (d_off == s_off && d_len == s_len)
+            || d_len == 0
+            || s_len == 0
+            || (d_off + d_len <= s_off)
+            || (s_off + s_len <= d_off),
+    ensures
+        final(mem).len() == old(mem).len(),
+        forall|k: int| 0 <= k < d_len as int ==>
+            #[trigger] spec_at(final(mem)@, d_off as int, k)
+                == spec_scan_elem_result(
+                    old(mem)@.subrange(s_off as int, s_off as int + s_len as int),
+                    d_len as int,
+                    rop,
+                    inclusive,
+                    reverse,
+                    k,
+                ),
+        forall|idx: int| 0 <= idx < old(mem).len()
+            && !(d_off as int <= idx && idx < d_off as int + d_len as int)
+            ==> final(mem)[idx] == old(mem)[idx],
+        steps == 1u64 + d_len as u64,
+{
+    let ghost orig_mem = mem@;
+    let ghost src_seq = orig_mem.subrange(s_off as int, s_off as int + s_len as int);
+    let ghost padded = spec_scan_input(src_seq, d_len as int, rop);
+    let mut acc = red_identity(rop);
+    let mut step: usize = 0;
+    proof {
+        if !reverse {
+            assert(padded.subrange(0, 0).len() == 0);
+        } else {
+            assert(padded.subrange(d_len as int, d_len as int).len() == 0);
+        }
+    }
+    while step < d_len
+        invariant
+            orig_mem == old(mem)@,
+            src_seq == orig_mem.subrange(s_off as int, s_off as int + s_len as int),
+            padded == spec_scan_input(src_seq, d_len as int, rop),
+            mem.len() == orig_mem.len(),
+            0 <= step <= d_len <= MAX_REGION_LEN,
+            s_len <= MAX_REGION_LEN,
+            d_off + d_len <= mem.len(),
+            s_off + s_len <= mem.len(),
+            (d_off == s_off && d_len == s_len)
+                || d_len == 0
+                || s_len == 0
+                || (d_off + d_len <= s_off)
+                || (s_off + s_len <= d_off),
+            !reverse ==> acc == spec_fold(rop, padded.subrange(0, step as int)),
+            reverse ==> acc == spec_fold(rop, padded.subrange((d_len - step) as int, d_len as int)),
+            !reverse ==> forall|k: int| 0 <= k < step as int ==>
+                #[trigger] spec_at(mem@, d_off as int, k)
+                    == spec_scan_elem_result(src_seq, d_len as int, rop, inclusive, false, k),
+            reverse ==> forall|k: int| (d_len - step) as int <= k < d_len as int ==>
+                #[trigger] spec_at(mem@, d_off as int, k)
+                    == spec_scan_elem_result(src_seq, d_len as int, rop, inclusive, true, k),
+            !reverse ==> forall|k: int| step as int <= k < d_len as int ==>
+                #[trigger] spec_at(mem@, d_off as int, k) == spec_at(orig_mem, d_off as int, k),
+            reverse ==> forall|k: int| 0 <= k < (d_len - step) as int ==>
+                #[trigger] spec_at(mem@, d_off as int, k) == spec_at(orig_mem, d_off as int, k),
+            forall|idx: int| 0 <= idx < orig_mem.len()
+                && !(d_off as int <= idx && idx < d_off as int + d_len as int)
+                ==> mem[idx] == orig_mem[idx],
+        decreases d_len - step,
+    {
+        let i = if reverse { d_len - 1 - step } else { step };
+        let x = if i < s_len { mem[s_off + i] } else { red_identity(rop) };
+        let ghost pre_step_mem = mem@;
+        let ghost old_acc = acc;
+        proof {
+            if i < s_len {
+                if d_off == s_off && d_len == s_len {
+                    assert(spec_at(mem@, d_off as int, i as int) == spec_at(orig_mem, d_off as int, i as int));
+                } else {
+                    let sidx = s_off as int + i as int;
+                    assert(!(d_off as int <= sidx && sidx < d_off as int + d_len as int));
+                }
+                assert(x == src_seq[i as int]);
+            }
+            assert(x == padded[i as int]);
+        }
+        let next_acc = eval_red(rop, acc, x);
+        if inclusive {
+            acc = next_acc;
+            mem[d_off + i] = acc;
+        } else {
+            mem[d_off + i] = acc;
+            acc = next_acc;
+        }
+        proof {
+            if !reverse {
+                let next_sub = padded.subrange(0, step as int + 1);
+                assert(next_sub =~= padded.subrange(0, step as int).push(x));
+                lemma_fold_push(rop, padded.subrange(0, step as int), x);
+                assert(next_acc == spec_fold(rop, next_sub));
+                assert forall|k: int| 0 <= k < step as int + 1 implies
+                    #[trigger] spec_at(mem@, d_off as int, k)
+                        == spec_scan_elem_result(src_seq, d_len as int, rop, inclusive, false, k)
+                by {
+                    if k == step as int {
+                        assert(spec_at(mem@, d_off as int, k) == if inclusive { next_acc } else { old_acc });
+                    } else {
+                        assert(spec_at(mem@, d_off as int, k) == spec_at(pre_step_mem, d_off as int, k));
+                    }
+                };
+                assert forall|k: int| step as int + 1 <= k < d_len as int implies
+                    #[trigger] spec_at(mem@, d_off as int, k) == spec_at(orig_mem, d_off as int, k)
+                by {
+                    assert(spec_at(mem@, d_off as int, k) == spec_at(pre_step_mem, d_off as int, k));
+                };
+            } else {
+                let tail_sub = padded.subrange((d_len - step) as int, d_len as int);
+                let next_sub = padded.subrange(i as int, d_len as int);
+                assert(next_sub =~= seq![x] + tail_sub);
+                lemma_fold_cons(rop, x, tail_sub);
+                lemma_red_comm(rop, old_acc, x);
+                assert(next_acc == spec_fold(rop, next_sub));
+                assert forall|k: int| i as int <= k < d_len as int implies
+                    #[trigger] spec_at(mem@, d_off as int, k)
+                        == spec_scan_elem_result(src_seq, d_len as int, rop, inclusive, true, k)
+                by {
+                    if k == i as int {
+                        assert(spec_at(mem@, d_off as int, k) == if inclusive { next_acc } else { old_acc });
+                    } else {
+                        assert(spec_at(mem@, d_off as int, k) == spec_at(pre_step_mem, d_off as int, k));
+                    }
+                };
+                assert forall|k: int| 0 <= k < i as int implies
+                    #[trigger] spec_at(mem@, d_off as int, k) == spec_at(orig_mem, d_off as int, k)
+                by {
+                    assert(spec_at(mem@, d_off as int, k) == spec_at(pre_step_mem, d_off as int, k));
+                };
+            }
+        }
+        step = step + 1;
+    }
+    1u64 + d_len as u64
+}
+
 fn exec_single_op(
     op: OpV1,
     regions: &[RegionDesc; MAX_REGIONS],
@@ -3488,55 +3962,26 @@ fn exec_single_op(
         }
         OpV1::Reduce { dst_reg, src, op: rop } => {
             let sr = regions[src as usize];
-            let mut acc = red_identity(rop);
-            let mut i: usize = 0;
-            while i < sr.len
-                invariant
-                    0 <= i <= sr.len,
-                    sr == regions@[src as int],
-                    sr.offset + sr.len <= mem.len(),
-                    mem@ == orig_mem,
-                decreases sr.len - i,
-            {
-                acc = eval_red(rop, acc, mem[sr.offset + i]);
-                i = i + 1;
-            }
+            let (acc, steps) = exec_reduce_region(mem, sr.offset, sr.len, rop);
             regs[dst_reg as usize] = acc;
-            1u64 + sr.len as u64
+            proof {
+                assert(regs@[dst_reg as int] == spec_fold(rop, spec_region_seq(regions@, orig_mem, src as int)));
+            }
+            steps
         }
         OpV1::Scan { dst, src, op: rop, inclusive, reverse } => {
             let dr = regions[dst as usize];
             let sr = regions[src as usize];
-            let mut acc = red_identity(rop);
-            let mut step: usize = 0;
-            while step < dr.len
-                invariant
-                    mem.len() == orig_mem.len(),
-                    0 <= step <= dr.len,
-                    dr == regions@[dst as int],
-                    sr == regions@[src as int],
-                    dr.offset + dr.len <= mem.len(),
-                    sr.offset + sr.len <= mem.len(),
-                    forall|idx: int| 0 <= idx < orig_mem.len()
-                        && !(dr.offset as int <= idx && idx < dr.offset as int + dr.len as int)
-                        ==> mem[idx] == orig_mem[idx],
-                decreases dr.len - step,
-            {
-                let i = if reverse { dr.len - 1 - step } else { step };
-                let x = if i < sr.len { mem[sr.offset + i] } else { red_identity(rop) };
-                if inclusive {
-                    acc = eval_red(rop, acc, x);
-                    mem[dr.offset + i] = acc;
-                } else {
-                    mem[dr.offset + i] = acc;
-                    acc = eval_red(rop, acc, x);
+            proof {
+                if dst != src {
+                    assert(spec_regions_disjoint_pair(dr, sr));
                 }
-                step = step + 1;
             }
+            let steps = exec_scan_region(mem, dr.offset, dr.len, sr.offset, sr.len, rop, inclusive, reverse);
             proof {
                 lemma_write_only_in_region_preserves_unmasked(regions@, orig_mem, mem@, dst);
             }
-            1u64 + dr.len as u64
+            steps
         }
         OpV1::Gather { dst, table, idx } => {
             let dr = regions[dst as usize];

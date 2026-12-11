@@ -611,7 +611,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         ("sched", root.join("verified").join("sched.rs"), 35usize, &["sha256", "validator"]),
         ("sys_gov", root.join("verified").join("sys_gov.rs"), 10usize, &["cap_pt", "sha256", "validator", "sched"]),
         ("block_ir", root.join("verified").join("block_ir.rs"), 213usize, &[]),
-        ("block_ir_v1", root.join("verified").join("block_ir_v1.rs"), 185usize, &[]),
+        ("block_ir_v1", root.join("verified").join("block_ir_v1.rs"), 214usize, &[]),
         ("block_emit", root.join("verified").join("block_emit.rs"), 334usize, &["block_ir", "validator"]),
         ("system_isolation", root.join("verified").join("system_isolation.rs"), 70usize, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
     ];
@@ -1552,7 +1552,7 @@ fn run_seed_check(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), S
 
     let (rs_path, deps, min_v): (PathBuf, &[&str], usize) = match crate_name {
         "block_ir" => (root.join("verified").join("block_ir.rs"), &[], 213),
-        "block_ir_v1" => (root.join("verified").join("block_ir_v1.rs"), &[], 185),
+        "block_ir_v1" => (root.join("verified").join("block_ir_v1.rs"), &[], 214),
         "validator" => (root.join("verified").join("validator.rs"), &["sha256"], 88),
         "block_emit" => (
             root.join("verified").join("block_emit.rs"),

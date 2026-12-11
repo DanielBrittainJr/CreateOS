@@ -33,6 +33,7 @@ impl Default for LowerOptions {
     }
 }
 
+#[derive(Clone)]
 pub struct LoweredBlock {
     pub name: String,
     pub budget: usize,
@@ -43,7 +44,15 @@ pub struct LoweredProgram {
     pub schema: ResolvedSchema,
     pub blocks: Vec<LoweredBlock>,
     pub beats: Vec<ResolvedBeat>,
+    /// Lowered concrete steps per beat (matches `beats[i]`; includes v1 shadow remapping & verified commits).
+    pub beat_steps: Vec<Vec<LoweredBlock>>,
     pub warnings: Vec<Diagnostic>,
+}
+
+impl LoweredProgram {
+    pub fn steps_for_beat(&self, beat_idx: usize) -> &[LoweredBlock] {
+        &self.beat_steps[beat_idx]
+    }
 }
 
 pub fn lower_program(
@@ -60,10 +69,34 @@ pub fn lower_program(
         });
     }
 
+    let mut beat_steps = Vec::with_capacity(prog.beats.len());
+    for bt in &prog.beats {
+        if let Some(ref v1_steps) = bt.v1_steps {
+            let mut steps = Vec::with_capacity(v1_steps.len());
+            for sb in v1_steps {
+                let ir = lower_block(sb, opts)?;
+                steps.push(LoweredBlock {
+                    name: sb.name.clone(),
+                    budget: sb.budget,
+                    ir,
+                });
+            }
+            beat_steps.push(steps);
+        } else {
+            let steps: Vec<LoweredBlock> = bt
+                .step_block_indices
+                .iter()
+                .map(|&idx| lowered_blocks[idx].clone())
+                .collect();
+            beat_steps.push(steps);
+        }
+    }
+
     Ok(LoweredProgram {
         schema: prog.schema.clone(),
         blocks: lowered_blocks,
         beats: prog.beats.clone(),
+        beat_steps,
         warnings: prog.warnings.clone(),
     })
 }
@@ -184,7 +217,7 @@ fn lower_expr(
 ) -> Result<u8, Diagnostic> {
     match expr {
         ResolvedExpr::IntLit(v) => emit_node(nodes, ExprNode::Const(*v), b),
-        ResolvedExpr::ColRef(c) => {
+        ResolvedExpr::ColRef(c) | ResolvedExpr::CurrColRef(c) | ResolvedExpr::PrevColRef(c) => {
             if opts.dedup_reads {
                 if let Some(cached) = col_cache[*c as usize] {
                     return Ok(cached);
@@ -366,7 +399,7 @@ fn compute_live_lets(b: &ResolvedBlock, prune: bool) -> Vec<bool> {
 
 fn mark_used_locals(expr: &ResolvedExpr, live: &mut [bool]) {
     match expr {
-        ResolvedExpr::IntLit(_) | ResolvedExpr::ColRef(_) => {}
+        ResolvedExpr::IntLit(_) | ResolvedExpr::ColRef(_) | ResolvedExpr::CurrColRef(_) | ResolvedExpr::PrevColRef(_) => {}
         ResolvedExpr::LocalRef(id) => live[*id] = true,
         ResolvedExpr::Unary { expr: inner, .. } => mark_used_locals(inner, live),
         ResolvedExpr::Binary { lhs, rhs, .. } => {
@@ -484,16 +517,14 @@ pub fn compile_beat(
     enable_opt: bool,
     enable_fuse: bool,
 ) -> Result<Vec<CompiledBeatStep>, String> {
-    let raw_blocks: Vec<BlockIr> = beat
-        .step_block_indices
+    let beat_idx = prog
+        .beats
         .iter()
-        .map(|&idx| prog.blocks[idx].ir)
-        .collect();
-    let names: Vec<&str> = beat
-        .step_block_indices
-        .iter()
-        .map(|&idx| prog.blocks[idx].name.as_str())
-        .collect();
+        .position(|b| b.name == beat.name)
+        .unwrap_or(0);
+    let lowered_steps = prog.steps_for_beat(beat_idx);
+    let raw_blocks: Vec<BlockIr> = lowered_steps.iter().map(|s| s.ir).collect();
+    let names: Vec<&str> = lowered_steps.iter().map(|s| s.name.as_str()).collect();
 
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -600,12 +631,24 @@ pub fn print_permission_card(prog: &LoweredProgram) {
         sum_row_ops += b.ir.node_count();
     }
 
-    println!("=== Verified Permission Card (schema `{}`) ===", prog.schema.name);
+    let kind_label = if prog.schema.is_table { "table" } else { "schema" };
+    println!("=== Verified Permission Card ({kind_label} `{}`) ===", prog.schema.name);
     println!("  Network / Syscalls / Heap : NONE (pure total v0 compute)");
     println!("  Reads                     : {}", format_col_mask(&prog.schema, total_reads));
     println!("  Writes                    : {}", format_col_mask(&prog.schema, total_writes));
     println!("  Exported (Observable)     : {}", format_col_mask(&prog.schema, prog.schema.exported_mask));
     println!("  Declared Carry (`pre`)    : {}", format_col_mask(&prog.schema, prog.schema.pre_mask));
+    let shadow_list: Vec<String> = (0..MAX_COLS)
+        .filter_map(|s| {
+            prog.schema.shadow_of[s].map(|lc| {
+                let lname = prog.schema.col_names[lc as usize].as_deref().unwrap_or("col");
+                format!("{lname}(@{lc}) -> __next_{lname}(@{s})")
+            })
+        })
+        .collect();
+    if !shadow_list.is_empty() {
+        println!("  Auto Double-Buffer Slots  : {}", shadow_list.join(", "));
+    }
     println!("  Capability Footprint      : {} ({total_caps:#04x})", format_col_mask(&prog.schema, total_caps));
     println!(
         "  Blocks / Work Bound       : {} block(s), max {max_row_ops} ops/row, sum {sum_row_ops} ops/row (<= {MAX_NODES}/block)",

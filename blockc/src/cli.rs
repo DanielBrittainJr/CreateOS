@@ -316,7 +316,12 @@ pub fn cmd_run(args: &[String]) -> Result<(), String> {
             }
         };
 
-        let raw_steps: Vec<_> = bt.step_block_indices.iter().map(|&i| lowered.blocks[i].ir).collect();
+        let bt_idx = lowered
+            .beats
+            .iter()
+            .position(|b| b.name == bt.name)
+            .unwrap_or(0);
+        let raw_steps: Vec<_> = lowered.steps_for_beat(bt_idx).iter().map(|s| s.ir).collect();
         let compiled = compile_beat(&lowered, bt, flags.enable_opt, flags.enable_fuse)?;
         let mut execs = Vec::new();
         for st in &compiled {
@@ -364,6 +369,9 @@ pub fn cmd_run(args: &[String]) -> Result<(), String> {
     );
     let show_rows = flags.rows.min(4);
     for c in 0..MAX_COLS {
+        if lowered.schema.is_shadow_slot(c) {
+            continue;
+        }
         if let Some(name) = &lowered.schema.col_names[c] {
             let bit = 1u8 << (c as u8);
             if (eliminated_mask & bit) != 0 {
@@ -375,11 +383,119 @@ pub fn cmd_run(args: &[String]) -> Result<(), String> {
             } else {
                 ""
             };
+            let is_signed = lowered.schema.col_types[c].is_signed();
             let vals: Vec<String> = (0..show_rows)
-                .map(|r| format!("{:#018x}", hw.cols[c][r]))
+                .map(|r| {
+                    let v = hw.cols[c][r];
+                    if is_signed {
+                        format!("{} ({v:#018x})", v as i64)
+                    } else {
+                        format!("{v:#018x}")
+                    }
+                })
                 .collect();
             println!("  col{c} ({name}{tag}): [{}]", vals.join(", "));
         }
     }
+    Ok(())
+}
+
+
+/// Glass-Floor 4-Layer Inspector: shows Surface Code/AST -> Math/Verified Block IR ->
+/// Verified x86-64 Machine Bytes -> Live Silicon Column State in one unified view.
+pub fn cmd_glass(args: &[String]) -> Result<(), String> {
+    let flags = parse_cli_flags("glass", args)?;
+    let (src, ast, lowered) = load_and_lower(&flags)?;
+
+    println!("========================================================================");
+    println!("  CREATEOS GLASS-FLOOR INSPECTOR — `{}`", flags.path);
+    println!("========================================================================");
+
+    println!("
+[LAYER 1 / 4] Surface Block Language Source");
+    println!("------------------------------------------------------------------------");
+    for (ln, line) in src.lines().enumerate() {
+        println!("  {:>3} | {line}", ln + 1);
+    }
+
+    println!("
+[LAYER 2 / 4] Math / Verified Block IR & Permission Proof");
+    println!("------------------------------------------------------------------------");
+    print_permission_card(&lowered);
+    let steps_to_show: Vec<&crate::lower::LoweredBlock> = if !lowered.beats.is_empty() {
+        let bt_idx = match &flags.beat {
+            Some(name) => lowered
+                .beats
+                .iter()
+                .position(|b| b.name == *name)
+                .unwrap_or(0),
+            None => 0,
+        };
+        lowered.steps_for_beat(bt_idx).iter().collect()
+    } else {
+        lowered.blocks.iter().collect()
+    };
+
+    for lb in &steps_to_show {
+        let ir = &lb.ir;
+        let intervals = compute_live_intervals(ir);
+        println!(
+            "
+  step `{}`: nodes={}/{} reads={} -> write={} cap={:#04x}",
+            lb.name,
+            ir.node_count(),
+            lb.budget,
+            format_col_mask(&lowered.schema, ir.read_mask()),
+            format_col_mask(&lowered.schema, 1u8 << ir.write_col()),
+            ir.cap_mask(),
+        );
+        for i in 0..ir.node_count() {
+            if let Some(n) = ir.node_at(i) {
+                let (def, last_use) = intervals[i];
+                println!("    %{i:02} = {:<24} live=[{def}, {last_use}]", fmt_node(n));
+            }
+        }
+    }
+
+    println!("
+[LAYER 3 / 4] Verified x86-64 Machine Code (Validator-Proved Bytes)");
+    println!("------------------------------------------------------------------------");
+    if lowered.beats.is_empty() {
+        for lb in &lowered.blocks {
+            let ir = if flags.enable_opt { optimize_block(&lb.ir) } else { lb.ir };
+            let eb = emit_block_x86(&ir);
+            println!(
+                "  [{}] {}B, {} insns, digest={:#018x}",
+                lb.name,
+                eb.len(),
+                eb.insn_count(),
+                eb.digest()
+            );
+            println!("    bytes: {}", format_hex(eb.as_bytes()));
+        }
+    } else {
+        let bt = match &flags.beat {
+            Some(name) => lowered.beats.iter().find(|b| b.name == *name).unwrap_or(&lowered.beats[0]),
+            None => &lowered.beats[0],
+        };
+        let compiled = compile_beat(&lowered, bt, flags.enable_opt, flags.enable_fuse)?;
+        for (si, st) in compiled.iter().enumerate() {
+            println!(
+                "  step {si} [{}] fused={} -> {}B, {} insns, digest={:#018x}",
+                st.label,
+                st.was_fused,
+                st.emitted.len(),
+                st.emitted.insn_count(),
+                st.emitted.digest()
+            );
+            println!("    bytes: {}", format_hex(st.emitted.as_bytes()));
+        }
+    }
+
+    println!("
+[LAYER 4 / 4] Live x86-64 Silicon Execution & Memory Columns");
+    println!("------------------------------------------------------------------------");
+    let _ = ast;
+    cmd_run(args)?;
     Ok(())
 }

@@ -1,0 +1,40 @@
+// CreateOS Block Language v1 — Idiomatic Gravity & Ground Clamp Example
+//
+// Zero loops, zero manual double-buffering, zero CMake.
+// Runs identically for 1 ball or 1,000,000 balls on native x86-64 silicon.
+
+const GRAVITY  = 10
+const GROUND_Y = 0
+const MAX_FALL = -40
+
+table balls {
+    x:  i64 export
+    y:  i64 export
+    vy: i64 export
+}
+
+block apply_gravity for each ball in balls {
+    update ball.vy
+
+    let falling = ball.vy - GRAVITY
+    if falling < MAX_FALL {
+        ball.vy = MAX_FALL
+    } else {
+        ball.vy = falling
+    }
+}
+
+block move_and_land for each ball in balls {
+    read   ball.vy
+    update ball.y
+
+    ball.y = ball.y + ball.vy
+    if ball.y < GROUND_Y {
+        ball.y = GROUND_Y
+    }
+}
+
+beat main {
+    run apply_gravity
+    run move_and_land
+}

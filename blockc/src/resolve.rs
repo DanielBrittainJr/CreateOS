@@ -1,14 +1,16 @@
-//! Layer 3: Name resolution, static effect inference (`MAXEFF`), capability checks,
-//! and multi-beat cross-beat carry soundness analysis.
+//! Layer 3 Semantic Resolution, constant folding, signed/unsigned type inference,
+//! capability containment, single-name `update`/`prev` shadow-slot allocation,
+//! beat-order verification (`E0225`), and multi-beat carry soundness analysis.
 //!
-//! Pure and deterministic — never evaluates user expressions.
+//! Pure and deterministic — never evaluates user runtime expressions.
 
 use std::collections::{HashMap, HashSet};
 
 use block_ir::{MAX_COLS, MAX_NODES};
 
 use crate::ast::{
-    BeatDecl, BinOp, BlockDecl, Expr, ExprKind, ProgramAst, SchemaDecl, TopItem, UnaryOp,
+    BeatDecl, BinOp, BlockDecl, ColType, ConstDecl, Expr, ExprKind, ProgramAst, SchemaDecl,
+    TopItem, UnaryOp,
 };
 use crate::span::{Diagnostic, Span};
 
@@ -23,10 +25,22 @@ pub struct CheckOptions {
 #[derive(Clone, Debug)]
 pub struct ResolvedSchema {
     pub name: String,
+    pub is_table: bool,
     pub col_names: [Option<String>; MAX_COLS],
+    pub col_types: [ColType; MAX_COLS],
     pub name_to_col: HashMap<String, u8>,
+    /// For each physical slot `s`, `Some(logical_col)` if `s` is an auto-allocated `update` shadow buffer.
+    pub shadow_of: [Option<u8>; MAX_COLS],
+    /// For each logical column `c`, `Some(shadow_slot)` if `c` is updated in-place via `update`.
+    pub logical_to_shadow: [Option<u8>; MAX_COLS],
     pub exported_mask: u8,
     pub pre_mask: u8,
+}
+
+impl ResolvedSchema {
+    pub fn is_shadow_slot(&self, slot: usize) -> bool {
+        slot < MAX_COLS && self.shadow_of[slot].is_some()
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -53,10 +67,44 @@ pub enum BuiltinKind {
     Q16Mul,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ExprTy {
+    Untyped,
+    U64,
+    I64,
+}
+
+impl ExprTy {
+    fn from_col(c: ColType) -> Self {
+        match c {
+            ColType::U64 => ExprTy::U64,
+            ColType::I64 => ExprTy::I64,
+        }
+    }
+
+    fn is_signed(self) -> bool {
+        matches!(self, ExprTy::I64)
+    }
+
+    fn merge(self, other: Self) -> Self {
+        if self.is_signed() || other.is_signed() {
+            ExprTy::I64
+        } else if matches!(self, ExprTy::U64) || matches!(other, ExprTy::U64) {
+            ExprTy::U64
+        } else {
+            ExprTy::Untyped
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum ResolvedExpr {
     IntLit(u64),
     ColRef(u8),
+    /// v1 current-beat column read (remapped to shadow slot if updated earlier in beat).
+    CurrColRef(u8),
+    /// v1 previous-beat column read (always remapped to logical slot).
+    PrevColRef(u8),
     LocalRef(usize),
     Unary {
         op: UnaryOp,
@@ -97,16 +145,26 @@ pub struct ResolvedBlock {
     pub write_col: u8,
     pub domain_id: u8,
     pub cap_mask: u8,
+    pub has_explicit_cap: bool,
     pub budget: usize,
     pub lets: Vec<ResolvedLet>,
     pub ret_expr: ResolvedExpr,
     pub span: Span,
+    // v1 metadata for beat-level scheduling & single-name `update`/`prev` lowering
+    pub is_v1: bool,
+    pub v1_is_update: bool,
+    pub v1_logical_write_col: u8,
+    pub v1_read_curr_mask: u8,
+    #[allow(dead_code)]
+    pub v1_read_prev_mask: u8,
 }
 
 #[derive(Clone, Debug)]
 pub struct ResolvedBeat {
     pub name: String,
     pub step_block_indices: Vec<usize>,
+    /// Concrete per-step resolved blocks (including verified `__commit_*` steps) for beats using v1 blocks.
+    pub v1_steps: Option<Vec<ResolvedBlock>>,
     pub rbw_mask: u8,
     pub written_mask: u8,
     pub carry_mask: u8,
@@ -124,42 +182,65 @@ pub struct ResolvedProgram {
 
 #[derive(Copy, Clone, Debug)]
 enum Binding {
-    Col(u8),
-    Local(usize),
+    Col(u8, ColType),
+    Local(usize, ExprTy),
+    Const(u64, ExprTy),
 }
 
 pub fn resolve_program(
     ast: &ProgramAst,
     opts: CheckOptions,
 ) -> Result<ResolvedProgram, Diagnostic> {
+    let mut const_decls: Vec<&ConstDecl> = Vec::new();
     let mut schemas: Vec<&SchemaDecl> = Vec::new();
     let mut block_decls: Vec<&BlockDecl> = Vec::new();
     let mut beat_decls: Vec<&BeatDecl> = Vec::new();
 
     for item in &ast.items {
         match item {
+            TopItem::Const(c) => const_decls.push(c),
             TopItem::Schema(s) => schemas.push(s),
             TopItem::Block(b) => block_decls.push(b),
             TopItem::Beat(bt) => beat_decls.push(bt),
         }
     }
 
+    let consts = resolve_consts(&const_decls)?;
+
     if schemas.is_empty() {
         return Err(Diagnostic::error(
             "E0201",
-            "program must declare exactly one `schema` block in v0",
+            "program must declare exactly one `table` or `schema` block",
             Span::new(0, 0),
         ));
     }
     if schemas.len() > 1 {
         return Err(Diagnostic::error(
             "E0201",
-            "multiple `schema` declarations are not allowed in a single v0 `.block` unit",
+            "multiple `table`/`schema` declarations are not allowed in a single `.block` unit",
             schemas[1].span,
         ));
     }
 
-    let schema = resolve_schema(schemas[0])?;
+    let mut schema = resolve_schema(schemas[0])?;
+
+    // Check const names do not collide with schema columns
+    for c in &const_decls {
+        if schema.name_to_col.contains_key(&c.name) {
+            return Err(Diagnostic::error(
+                "E0227",
+                format!(
+                    "constant `{}` collides with column `{}` in `{}`",
+                    c.name, c.name, schema.name
+                ),
+                c.name_span,
+            ));
+        }
+    }
+
+    // Allocate shadow physical slots for any logical columns updated via v1 `update`
+    allocate_v1_shadow_slots(&mut schema, &block_decls)?;
+
     let mut warnings = Vec::new();
 
     let mut blocks = Vec::with_capacity(block_decls.len());
@@ -172,7 +253,7 @@ pub fn resolve_program(
                 b.name_span,
             ));
         }
-        let rb = resolve_block(b, &schema, opts, &mut warnings)?;
+        let rb = resolve_block(b, &schema, &consts, opts, &mut warnings)?;
         block_index.insert(b.name.clone(), blocks.len());
         blocks.push(rb);
     }
@@ -191,6 +272,13 @@ pub fn resolve_program(
         beats.push(rbt);
     }
 
+    // Finalize standalone block expressions (CurrColRef/PrevColRef -> concrete ColRef)
+    for b in &mut blocks {
+        if b.is_v1 {
+            finalize_standalone_v1_block(b);
+        }
+    }
+
     Ok(ResolvedProgram {
         schema,
         blocks,
@@ -199,12 +287,108 @@ pub fn resolve_program(
     })
 }
 
+fn resolve_consts(decls: &[&ConstDecl]) -> Result<HashMap<String, (u64, ExprTy)>, Diagnostic> {
+    let mut consts: HashMap<String, (u64, ExprTy)> = HashMap::new();
+    for c in decls {
+        if consts.contains_key(&c.name) {
+            return Err(Diagnostic::error(
+                "E0227",
+                format!("duplicate constant `{}`", c.name),
+                c.name_span,
+            ));
+        }
+        let val = eval_const_expr(&c.expr, &consts)?;
+        consts.insert(c.name.clone(), val);
+    }
+    Ok(consts)
+}
+
+fn eval_const_expr(
+    expr: &Expr,
+    consts: &HashMap<String, (u64, ExprTy)>,
+) -> Result<(u64, ExprTy), Diagnostic> {
+    match &expr.kind {
+        ExprKind::IntLit(v) => Ok((*v, ExprTy::Untyped)),
+        ExprKind::Ident(name) => consts.get(name).copied().ok_or_else(|| {
+            Diagnostic::error(
+                "E0227",
+                format!("unknown constant `{name}` in `const` initializer"),
+                expr.span,
+            )
+        }),
+        ExprKind::Unary { op, expr: inner } => {
+            let (v, ty) = eval_const_expr(inner, consts)?;
+            match op {
+                UnaryOp::Neg => Ok((0u64.wrapping_sub(v), ExprTy::I64)),
+                UnaryOp::BitNot => Ok((v ^ u64::MAX, ty)),
+            }
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let (a, ta) = eval_const_expr(lhs, consts)?;
+            let (b, tb) = eval_const_expr(rhs, consts)?;
+            let tm = ta.merge(tb);
+            let res = match op {
+                BinOp::Add => (a.wrapping_add(b), tm),
+                BinOp::Sub => (a.wrapping_sub(b), tm),
+                BinOp::Mul => (a.wrapping_mul(b), tm),
+                BinOp::Xor => (a ^ b, tm),
+                BinOp::And => (a & b, tm),
+                BinOp::Or => (a | b, tm),
+                BinOp::Shl => {
+                    if b >= 64 {
+                        return Err(Diagnostic::error(
+                            "E0216",
+                            format!("InvalidShiftImm: const shift amount `{b}` must be in 0..64"),
+                            rhs.span,
+                        ));
+                    }
+                    (a.wrapping_shl(b as u32), ta)
+                }
+                BinOp::Shr => {
+                    if b >= 64 {
+                        return Err(Diagnostic::error(
+                            "E0216",
+                            format!("InvalidShiftImm: const shift amount `{b}` must be in 0..64"),
+                            rhs.span,
+                        ));
+                    }
+                    (a.wrapping_shr(b as u32), ExprTy::U64)
+                }
+                BinOp::Sar => {
+                    if b >= 64 {
+                        return Err(Diagnostic::error(
+                            "E0216",
+                            format!("InvalidShiftImm: const shift amount `{b}` must be in 0..64"),
+                            rhs.span,
+                        ));
+                    }
+                    (((a as i64) >> (b as u32)) as u64, ExprTy::I64)
+                }
+                _ => {
+                    return Err(Diagnostic::error(
+                        "E0227",
+                        "unsupported operator in `const` initializer",
+                        expr.span,
+                    ));
+                }
+            };
+            Ok(res)
+        }
+        _ => Err(Diagnostic::error(
+            "E0227",
+            "`const` initializer must be a compile-time constant expression",
+            expr.span,
+        )),
+    }
+}
+
 fn resolve_schema(decl: &SchemaDecl) -> Result<ResolvedSchema, Diagnostic> {
     if decl.fields.len() > MAX_COLS {
         return Err(Diagnostic::error(
             "E0202",
             format!(
-                "schema `{}` declares {} columns, exceeding MAX_COLS ({MAX_COLS})",
+                "{} `{}` declares {} columns, exceeding MAX_COLS ({MAX_COLS})",
+                if decl.is_table { "table" } else { "schema" },
                 decl.name,
                 decl.fields.len()
             ),
@@ -213,24 +397,23 @@ fn resolve_schema(decl: &SchemaDecl) -> Result<ResolvedSchema, Diagnostic> {
     }
 
     let mut col_names: [Option<String>; MAX_COLS] = Default::default();
+    let mut col_types = [ColType::U64; MAX_COLS];
     let mut name_to_col: HashMap<String, u8> = HashMap::new();
     let mut used_slots = [false; MAX_COLS];
     let mut exported_mask = 0u8;
     let mut pre_mask = 0u8;
 
-    // Pass 0: validate column name uniqueness across ALL fields (both explicit and implicit slots)
     let mut seen_names: HashSet<&str> = HashSet::with_capacity(decl.fields.len());
     for f in &decl.fields {
         if !seen_names.insert(f.name.as_str()) {
             return Err(Diagnostic::error(
                 "E0203",
-                format!("duplicate column `{}` in schema `{}`", f.name, decl.name),
+                format!("duplicate column `{}` in `{}`", f.name, decl.name),
                 f.name_span,
             ));
         }
     }
 
-    // Pass 1: reserve explicit `@ slot` indices first
     for f in &decl.fields {
         if let Some((slot_val, slot_span)) = f.slot {
             if slot_val >= MAX_COLS as u64 {
@@ -247,12 +430,13 @@ fn resolve_schema(decl: &SchemaDecl) -> Result<ResolvedSchema, Diagnostic> {
             if used_slots[idx] {
                 return Err(Diagnostic::error(
                     "E0205",
-                    format!("duplicate slot index `@{idx}` in schema `{}`", decl.name),
+                    format!("duplicate slot index `@{idx}` in `{}`", decl.name),
                     slot_span,
                 ));
             }
             used_slots[idx] = true;
             col_names[idx] = Some(f.name.clone());
+            col_types[idx] = f.col_type;
             name_to_col.insert(f.name.clone(), idx as u8);
             if f.is_export {
                 exported_mask |= 1u8 << (idx as u8);
@@ -263,7 +447,6 @@ fn resolve_schema(decl: &SchemaDecl) -> Result<ResolvedSchema, Diagnostic> {
         }
     }
 
-    // Pass 2: assign sequential lowest-available slots to fields without explicit `@ slot`
     for f in &decl.fields {
         if f.slot.is_none() {
             let idx = (0..MAX_COLS)
@@ -271,6 +454,7 @@ fn resolve_schema(decl: &SchemaDecl) -> Result<ResolvedSchema, Diagnostic> {
                 .expect("fields.len() <= MAX_COLS guarantees a free slot");
             used_slots[idx] = true;
             col_names[idx] = Some(f.name.clone());
+            col_types[idx] = f.col_type;
             name_to_col.insert(f.name.clone(), idx as u8);
             if f.is_export {
                 exported_mask |= 1u8 << (idx as u8);
@@ -283,19 +467,80 @@ fn resolve_schema(decl: &SchemaDecl) -> Result<ResolvedSchema, Diagnostic> {
 
     Ok(ResolvedSchema {
         name: decl.name.clone(),
+        is_table: decl.is_table,
         col_names,
+        col_types,
         name_to_col,
+        shadow_of: [None; MAX_COLS],
+        logical_to_shadow: [None; MAX_COLS],
         exported_mask,
         pre_mask,
     })
 }
 
+fn allocate_v1_shadow_slots(
+    schema: &mut ResolvedSchema,
+    blocks: &[&BlockDecl],
+) -> Result<(), Diagnostic> {
+    let mut updated_cols: Vec<(u8, Span)> = Vec::new();
+    let mut seen = 0u8;
+
+    for b in blocks {
+        if let Some(v1) = &b.v1 {
+            if v1.is_update {
+                if let Some(&cid) = schema.name_to_col.get(&b.out_port.0) {
+                    let bit = 1u8 << cid;
+                    if (seen & bit) == 0 {
+                        seen |= bit;
+                        updated_cols.push((cid, b.out_port.1));
+                    }
+                }
+            }
+        }
+    }
+
+    // Deterministic ascending logical-slot order for shadow assignment
+    updated_cols.sort_by_key(|&(cid, _)| cid);
+
+    for (cid, sp) in updated_cols {
+        let free = (0..MAX_COLS).find(|&s| schema.col_names[s].is_none());
+        let Some(shadow_idx) = free else {
+            let cname = schema.col_names[cid as usize]
+                .as_deref()
+                .unwrap_or("col");
+            return Err(Diagnostic::error(
+                "E0226",
+                format!(
+                    "PhysicalSlotOverflow: double-buffering `update {cname}` in `{}` requires more than MAX_COLS ({MAX_COLS}) physical slots",
+                    schema.name
+                ),
+                sp,
+            ));
+        };
+        let cname = schema.col_names[cid as usize]
+            .clone()
+            .unwrap_or_else(|| format!("col{cid}"));
+        schema.col_names[shadow_idx] = Some(format!("__next_{cname}"));
+        schema.col_types[shadow_idx] = schema.col_types[cid as usize];
+        schema.shadow_of[shadow_idx] = Some(cid);
+        schema.logical_to_shadow[cid as usize] = Some(shadow_idx as u8);
+        schema.pre_mask |= 1u8 << cid;
+    }
+
+    Ok(())
+}
+
 fn resolve_block(
     decl: &BlockDecl,
     schema: &ResolvedSchema,
+    consts: &HashMap<String, (u64, ExprTy)>,
     opts: CheckOptions,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<ResolvedBlock, Diagnostic> {
+    if decl.v1.is_some() {
+        return resolve_v1_block(decl, schema, consts, opts, warnings);
+    }
+
     let mut declared_read_mask = 0u8;
     for (col_name, sp) in &decl.in_ports {
         let Some(&col_id) = schema.name_to_col.get(col_name) else {
@@ -328,7 +573,6 @@ fn resolve_block(
     };
     let write_bit = 1u8 << write_col;
 
-    // Disjointness invariant: write_col cannot overlap declared read_mask
     if (declared_read_mask & write_bit) != 0 {
         return Err(Diagnostic::error(
             "E0211",
@@ -340,6 +584,308 @@ fn resolve_block(
         ));
     }
 
+    let (domain_id, budget, cap_mask, has_explicit_cap) =
+        resolve_block_clauses(decl, schema, declared_read_mask, write_bit)?;
+
+    let mut env: HashMap<String, Binding> = HashMap::new();
+    for (cname, &cid) in &schema.name_to_col {
+        env.insert(cname.clone(), Binding::Col(cid, schema.col_types[cid as usize]));
+    }
+    for (k, &(v, ty)) in consts {
+        env.insert(k.clone(), Binding::Const(v, ty));
+    }
+
+    let mut used_read_mask = 0u8;
+    let mut resolved_lets = Vec::with_capacity(decl.lets.len());
+    for stmt in &decl.lets {
+        let (rhs, rhs_ty) = resolve_expr_v0(
+            &stmt.rhs,
+            &env,
+            declared_read_mask,
+            &decl.name,
+            &mut used_read_mask,
+        )?;
+        if env.contains_key(&stmt.name) {
+            return Err(Diagnostic::error(
+                "E0214",
+                format!(
+                    "DuplicateBinding: `{}` is already defined in block `{}` or its schema",
+                    stmt.name, decl.name
+                ),
+                stmt.name_span,
+            ));
+        }
+        let local_id = resolved_lets.len();
+        env.insert(stmt.name.clone(), Binding::Local(local_id, rhs_ty));
+        resolved_lets.push(ResolvedLet {
+            name: stmt.name.clone(),
+            rhs,
+        });
+    }
+
+    let (ret_expr, _) = resolve_expr_v0(
+        &decl.ret_expr,
+        &env,
+        declared_read_mask,
+        &decl.name,
+        &mut used_read_mask,
+    )?;
+
+    let live_read_mask = compute_live_read_mask(&resolved_lets, &ret_expr);
+
+    if live_read_mask != declared_read_mask {
+        let unused = declared_read_mask & !live_read_mask;
+        let msg = format!(
+            "block `{}` declares unused input port(s) (mask {unused:#04x})",
+            decl.name
+        );
+        if opts.strict_ports {
+            return Err(Diagnostic::error("E0220", msg, decl.name_span));
+        }
+        warnings.push(Diagnostic::warning("W0201", msg, decl.name_span));
+    }
+
+    Ok(ResolvedBlock {
+        name: decl.name.clone(),
+        declared_read_mask,
+        used_read_mask,
+        live_read_mask,
+        write_col,
+        domain_id,
+        cap_mask,
+        has_explicit_cap,
+        budget,
+        lets: resolved_lets,
+        ret_expr,
+        span: decl.span,
+        is_v1: false,
+        v1_is_update: false,
+        v1_logical_write_col: write_col,
+        v1_read_curr_mask: 0,
+        v1_read_prev_mask: 0,
+    })
+}
+
+fn resolve_v1_block(
+    decl: &BlockDecl,
+    schema: &ResolvedSchema,
+    consts: &HashMap<String, (u64, ExprTy)>,
+    opts: CheckOptions,
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<ResolvedBlock, Diagnostic> {
+    let v1 = decl.v1.as_ref().expect("v1 metadata");
+
+    if v1.table_name != schema.name {
+        return Err(Diagnostic::error(
+            "E0224",
+            format!(
+                "block `{}` iterates over unknown table `{}` (declared table is `{}`)",
+                decl.name, v1.table_name, schema.name
+            ),
+            v1.table_span,
+        ));
+    }
+
+    let Some(&logical_write_col) = schema.name_to_col.get(&decl.out_port.0) else {
+        return Err(Diagnostic::error(
+            "E0207",
+            format!(
+                "unknown target column `{}` in table `{}`",
+                decl.out_port.0, schema.name
+            ),
+            decl.out_port.1,
+        ));
+    };
+
+    let mut read_curr_mask = 0u8;
+    let mut read_prev_mask = 0u8;
+
+    for (cname, sp) in &v1.read_curr {
+        let Some(&cid) = schema.name_to_col.get(cname) else {
+            return Err(Diagnostic::error(
+                "E0207",
+                format!("unknown column `{cname}` in table `{}`", schema.name),
+                *sp,
+            ));
+        };
+        let bit = 1u8 << cid;
+        if ((read_curr_mask | read_prev_mask) & bit) != 0 {
+            return Err(Diagnostic::error(
+                "E0208",
+                format!("duplicate `read` declaration for `{}.{cname}` on block `{}`", v1.row_name, decl.name),
+                *sp,
+            ));
+        }
+        if cid == logical_write_col {
+            if v1.is_update {
+                return Err(Diagnostic::error(
+                    "E0208",
+                    format!(
+                        "`update {}.{cname}` already includes reading the previous value; remove duplicate `read`",
+                        v1.row_name
+                    ),
+                    *sp,
+                ));
+            }
+            return Err(Diagnostic::error(
+                "E0211",
+                format!(
+                    "ReadWriteOverlap: block `{}` cannot both `read` and `write` `{}.{cname}`; use `update {}.{cname}` instead",
+                    decl.name, v1.row_name, v1.row_name
+                ),
+                *sp,
+            ));
+        }
+        read_curr_mask |= bit;
+    }
+
+    for (cname, sp) in &v1.read_prev {
+        let Some(&cid) = schema.name_to_col.get(cname) else {
+            return Err(Diagnostic::error(
+                "E0207",
+                format!("unknown column `{cname}` in table `{}`", schema.name),
+                *sp,
+            ));
+        };
+        let bit = 1u8 << cid;
+        if ((read_curr_mask | read_prev_mask) & bit) != 0 {
+            return Err(Diagnostic::error(
+                "E0208",
+                format!("duplicate `read prev` declaration for `{}.{cname}` on block `{}`", v1.row_name, decl.name),
+                *sp,
+            ));
+        }
+        if cid == logical_write_col {
+            if v1.is_update {
+                return Err(Diagnostic::error(
+                    "E0208",
+                    format!(
+                        "`update {}.{cname}` already reads `prev({}.{cname})`; remove duplicate `read prev`",
+                        v1.row_name, v1.row_name
+                    ),
+                    *sp,
+                ));
+            }
+            return Err(Diagnostic::error(
+                "E0211",
+                format!(
+                    "ReadWriteOverlap: block `{}` cannot both `read prev` and `write` `{}.{cname}`; use `update {}.{cname}` instead",
+                    decl.name, v1.row_name, v1.row_name
+                ),
+                *sp,
+            ));
+        }
+        read_prev_mask |= bit;
+    }
+
+    if v1.is_update {
+        read_prev_mask |= 1u8 << logical_write_col;
+    }
+
+    let physical_write_col = if v1.is_update {
+        schema.logical_to_shadow[logical_write_col as usize]
+            .expect("update column must have allocated shadow slot")
+    } else {
+        logical_write_col
+    };
+
+    let logical_declared_reads = read_curr_mask | read_prev_mask;
+    let write_bit = 1u8 << physical_write_col;
+
+    // Resolve optional domain / budget / cap clauses
+    let (domain_id, budget, cap_mask, has_explicit_cap) =
+        resolve_block_clauses(decl, schema, logical_declared_reads, write_bit)?;
+
+    // Lexical environment for v1 blocks: constants + locals (columns MUST use `<row>.<col>`!)
+    let mut env: HashMap<String, Binding> = HashMap::new();
+    for (k, &(v, ty)) in consts {
+        env.insert(k.clone(), Binding::Const(v, ty));
+    }
+
+    let mut used_logical_reads = 0u8;
+    let mut resolved_lets = Vec::with_capacity(decl.lets.len());
+    for stmt in &decl.lets {
+        let (rhs, rhs_ty) = resolve_expr_v1(
+            &stmt.rhs,
+            &env,
+            schema,
+            &v1.row_name,
+            read_curr_mask,
+            read_prev_mask,
+            &decl.name,
+            &mut used_logical_reads,
+        )?;
+        if env.contains_key(&stmt.name) {
+            return Err(Diagnostic::error(
+                "E0214",
+                format!(
+                    "DuplicateBinding: `{}` is already defined in block `{}`",
+                    stmt.name, decl.name
+                ),
+                stmt.name_span,
+            ));
+        }
+        let local_id = resolved_lets.len();
+        env.insert(stmt.name.clone(), Binding::Local(local_id, rhs_ty));
+        resolved_lets.push(ResolvedLet {
+            name: stmt.name.clone(),
+            rhs,
+        });
+    }
+
+    let (ret_expr, _) = resolve_expr_v1(
+        &decl.ret_expr,
+        &env,
+        schema,
+        &v1.row_name,
+        read_curr_mask,
+        read_prev_mask,
+        &decl.name,
+        &mut used_logical_reads,
+    )?;
+
+    let live_logical_reads = compute_live_read_mask(&resolved_lets, &ret_expr);
+    // An `update` column is allowed to overwrite without reading its old value (no false unused warning on `update`)
+    let explicit_reads = read_curr_mask | (read_prev_mask & !(if v1.is_update { 1u8 << logical_write_col } else { 0 }));
+    if (explicit_reads & !live_logical_reads) != 0 {
+        let unused = explicit_reads & !live_logical_reads;
+        let msg = format!(
+            "block `{}` declares unused `read` column(s) (mask {unused:#04x})",
+            decl.name
+        );
+        if opts.strict_ports {
+            return Err(Diagnostic::error("E0220", msg, decl.name_span));
+        }
+        warnings.push(Diagnostic::warning("W0201", msg, decl.name_span));
+    }
+
+    Ok(ResolvedBlock {
+        name: decl.name.clone(),
+        declared_read_mask: logical_declared_reads,
+        used_read_mask: used_logical_reads,
+        live_read_mask: live_logical_reads,
+        write_col: physical_write_col,
+        domain_id,
+        cap_mask,
+        has_explicit_cap,
+        budget,
+        lets: resolved_lets,
+        ret_expr,
+        span: decl.span,
+        is_v1: true,
+        v1_is_update: v1.is_update,
+        v1_logical_write_col: logical_write_col,
+        v1_read_curr_mask: read_curr_mask,
+        v1_read_prev_mask: read_prev_mask,
+    })
+}
+
+fn resolve_block_clauses(
+    decl: &BlockDecl,
+    schema: &ResolvedSchema,
+    declared_read_mask: u8,
+    write_bit: u8,
+) -> Result<(u8, usize, u8, bool), Diagnostic> {
     let domain_id = match decl.domain {
         Some((d, sp)) => {
             if d > u8::MAX as u64 {
@@ -368,14 +914,14 @@ fn resolve_block(
         None => MAX_NODES,
     };
 
-    let cap_mask = match &decl.cap {
+    let (cap_mask, has_explicit_cap) = match &decl.cap {
         Some((caps, cap_span)) => {
             let mut m = 0u8;
             for (cname, sp) in caps {
                 let Some(&cid) = schema.name_to_col.get(cname) else {
                     return Err(Diagnostic::error(
                         "E0207",
-                        format!("unknown capability column `{cname}` in schema `{}`", schema.name),
+                        format!("unknown capability column `{cname}` in `{}`", schema.name),
                         *sp,
                     ));
                 };
@@ -388,6 +934,9 @@ fn resolve_block(
                     ));
                 }
                 m |= bit;
+                if let Some(shadow) = schema.logical_to_shadow[cid as usize] {
+                    m |= 1u8 << shadow;
+                }
             }
             let footprint = declared_read_mask | write_bit;
             if (footprint & !m) != 0 {
@@ -400,98 +949,25 @@ fn resolve_block(
                     *cap_span,
                 ));
             }
-            m
+            (m, true)
         }
-        None => declared_read_mask | write_bit,
+        None => (declared_read_mask | write_bit, false),
     };
 
-    // Lexical scope: seed with schema columns; each `let` RHS resolves in the OLD env before binding.
-    let mut env: HashMap<String, Binding> = HashMap::new();
-    for (cname, &cid) in &schema.name_to_col {
-        env.insert(cname.clone(), Binding::Col(cid));
-    }
-
-    let mut used_read_mask = 0u8;
-    let mut resolved_lets = Vec::with_capacity(decl.lets.len());
-    for stmt in &decl.lets {
-        // Resolve RHS in OLD env BEFORE inserting `stmt.name` (prevents `let x = x + 1;` self-read!)
-        let rhs = resolve_expr(
-            &stmt.rhs,
-            &env,
-            declared_read_mask,
-            &decl.name,
-            &mut used_read_mask,
-        )?;
-        if env.contains_key(&stmt.name) {
-            return Err(Diagnostic::error(
-                "E0214",
-                format!(
-                    "DuplicateBinding: `{}` is already defined in block `{}` or its schema",
-                    stmt.name, decl.name
-                ),
-                stmt.name_span,
-            ));
-        }
-        let local_id = resolved_lets.len();
-        env.insert(stmt.name.clone(), Binding::Local(local_id));
-        resolved_lets.push(ResolvedLet {
-            name: stmt.name.clone(),
-            rhs,
-        });
-    }
-
-    let ret_expr = resolve_expr(
-        &decl.ret_expr,
-        &env,
-        declared_read_mask,
-        &decl.name,
-        &mut used_read_mask,
-    )?;
-
-    // Derive live dependencies reachable from `ret_expr` (reverse liveness over acyclic `let`s).
-    // All `let`s (including dead ones) were already resolved & validated above so invalid dead code
-    // still fails with E0215/E0213/E0216, while `--strict-ports` and beat analysis see true live reads.
-    let live_read_mask = compute_live_read_mask(&resolved_lets, &ret_expr);
-
-    // Check unused declared input ports against live dependencies
-    if live_read_mask != declared_read_mask {
-        let unused = declared_read_mask & !live_read_mask;
-        let msg = format!(
-            "block `{}` declares unused input port(s) (mask {unused:#04x})",
-            decl.name
-        );
-        if opts.strict_ports {
-            return Err(Diagnostic::error("E0220", msg, decl.name_span));
-        }
-        warnings.push(Diagnostic::warning("W0201", msg, decl.name_span));
-    }
-
-    Ok(ResolvedBlock {
-        name: decl.name.clone(),
-        declared_read_mask,
-        used_read_mask,
-        live_read_mask,
-        write_col,
-        domain_id,
-        cap_mask,
-        budget,
-        lets: resolved_lets,
-        ret_expr,
-        span: decl.span,
-    })
+    Ok((domain_id, budget, cap_mask, has_explicit_cap))
 }
 
-fn resolve_expr(
+fn resolve_expr_v0(
     expr: &Expr,
     env: &HashMap<String, Binding>,
     declared_read_mask: u8,
     block_name: &str,
     used_read_mask: &mut u8,
-) -> Result<ResolvedExpr, Diagnostic> {
+) -> Result<(ResolvedExpr, ExprTy), Diagnostic> {
     match &expr.kind {
-        ExprKind::IntLit(v) => Ok(ResolvedExpr::IntLit(*v)),
+        ExprKind::IntLit(v) => Ok((ResolvedExpr::IntLit(*v), ExprTy::Untyped)),
         ExprKind::Ident(name) => match env.get(name) {
-            Some(Binding::Col(cid)) => {
+            Some(Binding::Col(cid, cty)) => {
                 let bit = 1u8 << *cid;
                 if (declared_read_mask & bit) == 0 {
                     return Err(Diagnostic::error(
@@ -503,131 +979,507 @@ fn resolve_expr(
                     ));
                 }
                 *used_read_mask |= bit;
-                Ok(ResolvedExpr::ColRef(*cid))
+                Ok((ResolvedExpr::ColRef(*cid), ExprTy::from_col(*cty)))
             }
-            Some(Binding::Local(id)) => Ok(ResolvedExpr::LocalRef(*id)),
+            Some(Binding::Local(id, ty)) => Ok((ResolvedExpr::LocalRef(*id), *ty)),
+            Some(Binding::Const(v, ty)) => Ok((ResolvedExpr::IntLit(*v), *ty)),
             None => Err(Diagnostic::error(
                 "E0213",
                 format!("unknown identifier `{name}` in block `{block_name}`"),
                 expr.span,
             )),
         },
+        ExprKind::Field { row, col } => Err(Diagnostic::error(
+            "E0213",
+            format!("field syntax `{row}.{col}` requires a `for each {row} in <table>` block"),
+            expr.span,
+        )),
+        ExprKind::Prev { row, col } => Err(Diagnostic::error(
+            "E0213",
+            format!("`prev({row}.{col})` requires a `for each {row} in <table>` block"),
+            expr.span,
+        )),
         ExprKind::Unary { op, expr: inner } => {
-            let r = resolve_expr(inner, env, declared_read_mask, block_name, used_read_mask)?;
-            Ok(ResolvedExpr::Unary {
-                op: *op,
-                expr: Box::new(r),
-            })
+            let (r, ty) = resolve_expr_v0(inner, env, declared_read_mask, block_name, used_read_mask)?;
+            let out_ty = match op {
+                UnaryOp::Neg => ExprTy::I64,
+                UnaryOp::BitNot => ty,
+            };
+            Ok((
+                ResolvedExpr::Unary {
+                    op: *op,
+                    expr: Box::new(r),
+                },
+                out_ty,
+            ))
         }
         ExprKind::Binary { op, lhs, rhs } => {
-            match op {
-                BinOp::Shl | BinOp::Shr | BinOp::Sar => {
-                    let l = resolve_expr(lhs, env, declared_read_mask, block_name, used_read_mask)?;
-                    let imm = match rhs.kind {
-                        ExprKind::IntLit(v) if v < 64 => v as u8,
-                        ExprKind::IntLit(v) => {
-                            return Err(Diagnostic::error(
-                                "E0216",
-                                format!("InvalidShiftImm: shift amount `{v}` must be an integer constant in 0..64"),
-                                rhs.span,
-                            ));
-                        }
-                        _ => {
-                            return Err(Diagnostic::error(
-                                "E0216",
-                                "InvalidShiftImm: shift right-hand side must be a constant integer literal in 0..64",
-                                rhs.span,
-                            ));
-                        }
-                    };
-                    let sk = match op {
-                        BinOp::Shl => ShiftKind::Shl,
-                        BinOp::Shr => ShiftKind::Shr,
-                        _ => ShiftKind::Sar,
-                    };
-                    Ok(ResolvedExpr::ShiftImm {
-                        op: sk,
-                        expr: Box::new(l),
-                        imm,
-                    })
-                }
-                _ => {
-                    let l = resolve_expr(lhs, env, declared_read_mask, block_name, used_read_mask)?;
-                    let r = resolve_expr(rhs, env, declared_read_mask, block_name, used_read_mask)?;
-                    Ok(ResolvedExpr::Binary {
-                        op: *op,
-                        lhs: Box::new(l),
-                        rhs: Box::new(r),
-                    })
-                }
-            }
+            resolve_binary(
+                *op,
+                lhs,
+                rhs,
+                |e, u| resolve_expr_v0(e, env, declared_read_mask, block_name, u),
+                used_read_mask,
+            )
+        }
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let (c, _) = resolve_expr_v0(cond, env, declared_read_mask, block_name, used_read_mask)?;
+            let (t, tt) =
+                resolve_expr_v0(then_expr, env, declared_read_mask, block_name, used_read_mask)?;
+            let (e, et) =
+                resolve_expr_v0(else_expr, env, declared_read_mask, block_name, used_read_mask)?;
+            Ok((
+                ResolvedExpr::Builtin {
+                    kind: BuiltinKind::Select,
+                    args: vec![c, t, e],
+                },
+                tt.merge(et),
+            ))
         }
         ExprKind::Call { name, args } => {
-            if matches!(name.as_str(), "shl" | "shr" | "sar") {
-                if args.len() != 2 {
-                    return Err(Diagnostic::error(
-                        "E0222",
-                        format!("builtin `{name}` expects 2 arguments, got {}", args.len()),
+            resolve_call(
+                name,
+                args,
+                expr.span,
+                block_name,
+                |e, u| resolve_expr_v0(e, env, declared_read_mask, block_name, u),
+                used_read_mask,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_expr_v1(
+    expr: &Expr,
+    env: &HashMap<String, Binding>,
+    schema: &ResolvedSchema,
+    row_name: &str,
+    read_curr_mask: u8,
+    read_prev_mask: u8,
+    block_name: &str,
+    used_read_mask: &mut u8,
+) -> Result<(ResolvedExpr, ExprTy), Diagnostic> {
+    match &expr.kind {
+        ExprKind::IntLit(v) => Ok((ResolvedExpr::IntLit(*v), ExprTy::Untyped)),
+        ExprKind::Ident(name) => match env.get(name) {
+            Some(Binding::Local(id, ty)) => Ok((ResolvedExpr::LocalRef(*id), *ty)),
+            Some(Binding::Const(v, ty)) => Ok((ResolvedExpr::IntLit(*v), *ty)),
+            _ => {
+                if schema.name_to_col.contains_key(name) {
+                    Err(Diagnostic::error(
+                        "E0213",
+                        format!(
+                            "column `{name}` must be referenced as `{row_name}.{name}` in block `{block_name}`"
+                        ),
                         expr.span,
-                    ));
+                    ))
+                } else {
+                    Err(Diagnostic::error(
+                        "E0213",
+                        format!("unknown identifier `{name}` in block `{block_name}`"),
+                        expr.span,
+                    ))
                 }
-                let l = resolve_expr(&args[0], env, declared_read_mask, block_name, used_read_mask)?;
-                let imm = match args[1].kind {
-                    ExprKind::IntLit(v) if v < 64 => v as u8,
-                    _ => {
-                        return Err(Diagnostic::error(
-                            "E0216",
-                            format!("InvalidShiftImm: `{name}` shift amount must be a constant integer literal in 0..64"),
-                            args[1].span,
-                        ));
-                    }
-                };
-                let sk = match name.as_str() {
-                    "shl" => ShiftKind::Shl,
-                    "shr" => ShiftKind::Shr,
-                    _ => ShiftKind::Sar,
-                };
-                return Ok(ResolvedExpr::ShiftImm {
-                    op: sk,
-                    expr: Box::new(l),
-                    imm,
-                });
             }
-            let (kind, expected_arity) = match name.as_str() {
-                "select" => (BuiltinKind::Select, 3),
-                "slt" => (BuiltinKind::Slt, 2),
-                "sgt" => (BuiltinKind::Sgt, 2),
-                "sle" => (BuiltinKind::Sle, 2),
-                "sge" => (BuiltinKind::Sge, 2),
-                "min" => (BuiltinKind::Min, 2),
-                "max" => (BuiltinKind::Max, 2),
-                "smin" => (BuiltinKind::Smin, 2),
-                "smax" => (BuiltinKind::Smax, 2),
-                "abs" => (BuiltinKind::Abs, 1),
-                "clamp" => (BuiltinKind::Clamp, 3),
-                "sclamp" => (BuiltinKind::Sclamp, 3),
-                "q16_mul" => (BuiltinKind::Q16Mul, 2),
-                _ => {
-                    return Err(Diagnostic::error(
-                        "E0221",
-                        format!("unknown builtin `{name}` in block `{block_name}`"),
-                        expr.span,
-                    ));
-                }
-            };
-            if args.len() != expected_arity {
+        },
+        ExprKind::Field { row, col } => {
+            if row != row_name {
                 return Err(Diagnostic::error(
-                    "E0222",
-                    format!("builtin `{name}` expects {expected_arity} argument(s), got {}", args.len()),
+                    "E0224",
+                    format!(
+                        "unknown row binding `{row}` in block `{block_name}` (expected `{row_name}`)"
+                    ),
                     expr.span,
                 ));
             }
-            let mut rargs = Vec::with_capacity(args.len());
-            for a in args {
-                rargs.push(resolve_expr(a, env, declared_read_mask, block_name, used_read_mask)?);
+            let Some(&cid) = schema.name_to_col.get(col) else {
+                return Err(Diagnostic::error(
+                    "E0207",
+                    format!("unknown column `{col}` in table `{}`", schema.name),
+                    expr.span,
+                ));
+            };
+            let bit = 1u8 << cid;
+            let ty = ExprTy::from_col(schema.col_types[cid as usize]);
+            if (read_curr_mask & bit) != 0 {
+                *used_read_mask |= bit;
+                Ok((ResolvedExpr::CurrColRef(cid), ty))
+            } else if (read_prev_mask & bit) != 0 {
+                *used_read_mask |= bit;
+                Ok((ResolvedExpr::PrevColRef(cid), ty))
+            } else {
+                Err(Diagnostic::error(
+                    "E0215",
+                    format!(
+                        "UndeclaredColumnRead: `{row_name}.{col}` is read in block `{block_name}` but not declared via `read` or `update`"
+                    ),
+                    expr.span,
+                ))
             }
-            Ok(ResolvedExpr::Builtin { kind, args: rargs })
         }
+        ExprKind::Prev { row, col } => {
+            if row != row_name {
+                return Err(Diagnostic::error(
+                    "E0224",
+                    format!(
+                        "unknown row binding `{row}` in block `{block_name}` (expected `{row_name}`)"
+                    ),
+                    expr.span,
+                ));
+            }
+            let Some(&cid) = schema.name_to_col.get(col) else {
+                return Err(Diagnostic::error(
+                    "E0207",
+                    format!("unknown column `{col}` in table `{}`", schema.name),
+                    expr.span,
+                ));
+            };
+            let bit = 1u8 << cid;
+            if (read_prev_mask & bit) == 0 {
+                return Err(Diagnostic::error(
+                    "E0215",
+                    format!(
+                        "UndeclaredColumnRead: `prev({row_name}.{col})` is read in block `{block_name}` but not declared via `read prev({row_name}.{col})` or `update {row_name}.{col}`"
+                    ),
+                    expr.span,
+                ));
+            }
+            *used_read_mask |= bit;
+            Ok((
+                ResolvedExpr::PrevColRef(cid),
+                ExprTy::from_col(schema.col_types[cid as usize]),
+            ))
+        }
+        ExprKind::Unary { op, expr: inner } => {
+            let (r, ty) = resolve_expr_v1(
+                inner,
+                env,
+                schema,
+                row_name,
+                read_curr_mask,
+                read_prev_mask,
+                block_name,
+                used_read_mask,
+            )?;
+            let out_ty = match op {
+                UnaryOp::Neg => ExprTy::I64,
+                UnaryOp::BitNot => ty,
+            };
+            Ok((
+                ResolvedExpr::Unary {
+                    op: *op,
+                    expr: Box::new(r),
+                },
+                out_ty,
+            ))
+        }
+        ExprKind::Binary { op, lhs, rhs } => resolve_binary(
+            *op,
+            lhs,
+            rhs,
+            |e, u| {
+                resolve_expr_v1(
+                    e,
+                    env,
+                    schema,
+                    row_name,
+                    read_curr_mask,
+                    read_prev_mask,
+                    block_name,
+                    u,
+                )
+            },
+            used_read_mask,
+        ),
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let (c, _) = resolve_expr_v1(
+                cond,
+                env,
+                schema,
+                row_name,
+                read_curr_mask,
+                read_prev_mask,
+                block_name,
+                used_read_mask,
+            )?;
+            let (t, tt) = resolve_expr_v1(
+                then_expr,
+                env,
+                schema,
+                row_name,
+                read_curr_mask,
+                read_prev_mask,
+                block_name,
+                used_read_mask,
+            )?;
+            let (e, et) = resolve_expr_v1(
+                else_expr,
+                env,
+                schema,
+                row_name,
+                read_curr_mask,
+                read_prev_mask,
+                block_name,
+                used_read_mask,
+            )?;
+            Ok((
+                ResolvedExpr::Builtin {
+                    kind: BuiltinKind::Select,
+                    args: vec![c, t, e],
+                },
+                tt.merge(et),
+            ))
+        }
+        ExprKind::Call { name, args } => resolve_call(
+            name,
+            args,
+            expr.span,
+            block_name,
+            |e, u| {
+                resolve_expr_v1(
+                    e,
+                    env,
+                    schema,
+                    row_name,
+                    read_curr_mask,
+                    read_prev_mask,
+                    block_name,
+                    u,
+                )
+            },
+            used_read_mask,
+        ),
+    }
+}
+
+fn resolve_binary<F>(
+    op: BinOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    mut rec: F,
+    used_read_mask: &mut u8,
+) -> Result<(ResolvedExpr, ExprTy), Diagnostic>
+where
+    F: FnMut(&Expr, &mut u8) -> Result<(ResolvedExpr, ExprTy), Diagnostic>,
+{
+    match op {
+        BinOp::Shl | BinOp::Shr | BinOp::Sar => {
+            let (l, lt) = rec(lhs, used_read_mask)?;
+            let (r_val, _) = rec(rhs, used_read_mask)?;
+            let imm = match r_val {
+                ResolvedExpr::IntLit(v) if v < 64 => v as u8,
+                ResolvedExpr::IntLit(v) => {
+                    return Err(Diagnostic::error(
+                        "E0216",
+                        format!("InvalidShiftImm: shift amount `{v}` must be an integer constant in 0..64"),
+                        rhs.span,
+                    ));
+                }
+                _ => {
+                    return Err(Diagnostic::error(
+                        "E0216",
+                        "InvalidShiftImm: shift right-hand side must be a constant integer literal in 0..64",
+                        rhs.span,
+                    ));
+                }
+            };
+            let (sk, out_ty) = match op {
+                BinOp::Shl => (ShiftKind::Shl, lt),
+                BinOp::Shr => (ShiftKind::Shr, ExprTy::U64),
+                _ => (ShiftKind::Sar, ExprTy::I64),
+            };
+            Ok((
+                ResolvedExpr::ShiftImm {
+                    op: sk,
+                    expr: Box::new(l),
+                    imm,
+                },
+                out_ty,
+            ))
+        }
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            let (l, lt) = rec(lhs, used_read_mask)?;
+            let (r, rt) = rec(rhs, used_read_mask)?;
+            if lt.is_signed() || rt.is_signed() {
+                let kind = match op {
+                    BinOp::Lt => BuiltinKind::Slt,
+                    BinOp::Le => BuiltinKind::Sle,
+                    BinOp::Gt => BuiltinKind::Sgt,
+                    _ => BuiltinKind::Sge,
+                };
+                Ok((
+                    ResolvedExpr::Builtin {
+                        kind,
+                        args: vec![l, r],
+                    },
+                    ExprTy::U64,
+                ))
+            } else {
+                Ok((
+                    ResolvedExpr::Binary {
+                        op,
+                        lhs: Box::new(l),
+                        rhs: Box::new(r),
+                    },
+                    ExprTy::U64,
+                ))
+            }
+        }
+        _ => {
+            let (l, lt) = rec(lhs, used_read_mask)?;
+            let (r, rt) = rec(rhs, used_read_mask)?;
+            let out_ty = match op {
+                BinOp::Eq | BinOp::Ne => ExprTy::U64,
+                _ => lt.merge(rt),
+            };
+            Ok((
+                ResolvedExpr::Binary {
+                    op,
+                    lhs: Box::new(l),
+                    rhs: Box::new(r),
+                },
+                out_ty,
+            ))
+        }
+    }
+}
+
+fn resolve_call<F>(
+    name: &str,
+    args: &[Expr],
+    span: Span,
+    block_name: &str,
+    mut rec: F,
+    used_read_mask: &mut u8,
+) -> Result<(ResolvedExpr, ExprTy), Diagnostic>
+where
+    F: FnMut(&Expr, &mut u8) -> Result<(ResolvedExpr, ExprTy), Diagnostic>,
+{
+    if matches!(name, "shl" | "shr" | "sar") {
+        if args.len() != 2 {
+            return Err(Diagnostic::error(
+                "E0222",
+                format!("builtin `{name}` expects 2 arguments, got {}", args.len()),
+                span,
+            ));
+        }
+        let (l, lt) = rec(&args[0], used_read_mask)?;
+        let (r_val, _) = rec(&args[1], used_read_mask)?;
+        let imm = match r_val {
+            ResolvedExpr::IntLit(v) if v < 64 => v as u8,
+            _ => {
+                return Err(Diagnostic::error(
+                    "E0216",
+                    format!("InvalidShiftImm: `{name}` shift amount must be a constant integer literal in 0..64"),
+                    args[1].span,
+                ));
+            }
+        };
+        let (sk, out_ty) = match name {
+            "shl" => (ShiftKind::Shl, lt),
+            "shr" => (ShiftKind::Shr, ExprTy::U64),
+            _ => (ShiftKind::Sar, ExprTy::I64),
+        };
+        return Ok((
+            ResolvedExpr::ShiftImm {
+                op: sk,
+                expr: Box::new(l),
+                imm,
+            },
+            out_ty,
+        ));
+    }
+
+    let (kind, expected_arity, fixed_ty) = match name {
+        "select" => (BuiltinKind::Select, 3, None),
+        "slt" => (BuiltinKind::Slt, 2, Some(ExprTy::U64)),
+        "sgt" => (BuiltinKind::Sgt, 2, Some(ExprTy::U64)),
+        "sle" => (BuiltinKind::Sle, 2, Some(ExprTy::U64)),
+        "sge" => (BuiltinKind::Sge, 2, Some(ExprTy::U64)),
+        "min" => (BuiltinKind::Min, 2, Some(ExprTy::U64)),
+        "max" => (BuiltinKind::Max, 2, Some(ExprTy::U64)),
+        "smin" => (BuiltinKind::Smin, 2, Some(ExprTy::I64)),
+        "smax" => (BuiltinKind::Smax, 2, Some(ExprTy::I64)),
+        "abs" => (BuiltinKind::Abs, 1, Some(ExprTy::I64)),
+        "clamp" => (BuiltinKind::Clamp, 3, Some(ExprTy::U64)),
+        "sclamp" => (BuiltinKind::Sclamp, 3, Some(ExprTy::I64)),
+        "q16_mul" => (BuiltinKind::Q16Mul, 2, Some(ExprTy::I64)),
+        _ => {
+            return Err(Diagnostic::error(
+                "E0221",
+                format!("unknown builtin `{name}` in block `{block_name}`"),
+                span,
+            ));
+        }
+    };
+    if args.len() != expected_arity {
+        return Err(Diagnostic::error(
+            "E0222",
+            format!("builtin `{name}` expects {expected_arity} argument(s), got {}", args.len()),
+            span,
+        ));
+    }
+    let mut rargs = Vec::with_capacity(args.len());
+    let mut merged = ExprTy::Untyped;
+    for a in args {
+        let (ra, ty) = rec(a, used_read_mask)?;
+        merged = merged.merge(ty);
+        rargs.push(ra);
+    }
+    let out_ty = fixed_ty.unwrap_or(merged);
+    Ok((ResolvedExpr::Builtin { kind, args: rargs }, out_ty))
+}
+
+fn remap_expr_slots(expr: &ResolvedExpr, curr_map: &[u8; MAX_COLS]) -> ResolvedExpr {
+    match expr {
+        ResolvedExpr::IntLit(v) => ResolvedExpr::IntLit(*v),
+        ResolvedExpr::ColRef(c) => ResolvedExpr::ColRef(*c),
+        ResolvedExpr::CurrColRef(c) => ResolvedExpr::ColRef(curr_map[*c as usize]),
+        ResolvedExpr::PrevColRef(c) => ResolvedExpr::ColRef(*c),
+        ResolvedExpr::LocalRef(id) => ResolvedExpr::LocalRef(*id),
+        ResolvedExpr::Unary { op, expr: inner } => ResolvedExpr::Unary {
+            op: *op,
+            expr: Box::new(remap_expr_slots(inner, curr_map)),
+        },
+        ResolvedExpr::Binary { op, lhs, rhs } => ResolvedExpr::Binary {
+            op: *op,
+            lhs: Box::new(remap_expr_slots(lhs, curr_map)),
+            rhs: Box::new(remap_expr_slots(rhs, curr_map)),
+        },
+        ResolvedExpr::ShiftImm { op, expr: inner, imm } => ResolvedExpr::ShiftImm {
+            op: *op,
+            expr: Box::new(remap_expr_slots(inner, curr_map)),
+            imm: *imm,
+        },
+        ResolvedExpr::Builtin { kind, args } => ResolvedExpr::Builtin {
+            kind: *kind,
+            args: args.iter().map(|a| remap_expr_slots(a, curr_map)).collect(),
+        },
+    }
+}
+
+fn finalize_standalone_v1_block(b: &mut ResolvedBlock) {
+    let mut id_map = [0u8; MAX_COLS];
+    for i in 0..MAX_COLS {
+        id_map[i] = i as u8;
+    }
+    for l in &mut b.lets {
+        l.rhs = remap_expr_slots(&l.rhs, &id_map);
+    }
+    b.ret_expr = remap_expr_slots(&b.ret_expr, &id_map);
+    b.live_read_mask = compute_live_read_mask(&b.lets, &b.ret_expr);
+    b.declared_read_mask = b.live_read_mask | b.declared_read_mask;
+    if !b.has_explicit_cap {
+        b.cap_mask = b.declared_read_mask | (1u8 << b.write_col);
     }
 }
 
@@ -640,8 +1492,7 @@ fn resolve_beat(
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<ResolvedBeat, Diagnostic> {
     let mut step_block_indices = Vec::with_capacity(decl.steps.len());
-    let mut rbw_mask = 0u8;
-    let mut written_mask = 0u8;
+    let mut any_v1 = false;
 
     for (bname, sp) in &decl.steps {
         let Some(&idx) = block_index.get(bname) else {
@@ -651,32 +1502,201 @@ fn resolve_beat(
                 *sp,
             ));
         };
-        let b = &blocks[idx];
-        rbw_mask |= b.live_read_mask & !written_mask;
-        written_mask |= 1u8 << b.write_col;
+        if blocks[idx].is_v1 {
+            any_v1 = true;
+        }
         step_block_indices.push(idx);
     }
 
-    // Any column read before being written AND later written in the same beat carries state
-    // from Beat t-1 to Beat t+1. Always preserve it in `effective_pre_mask`!
-    let carry_mask = rbw_mask & written_mask;
-    let missing_pre = carry_mask & !schema.pre_mask;
-    if missing_pre != 0 {
-        let msg = format!(
-            "beat `{}` carries column(s) {missing_pre:#04x} across beats without `pre` in schema `{}`",
-            decl.name, schema.name
-        );
-        if opts.strict_pre {
-            return Err(Diagnostic::error("E0219", msg, decl.name_span));
+    if !any_v1 {
+        let mut rbw_mask = 0u8;
+        let mut written_mask = 0u8;
+        for &idx in &step_block_indices {
+            let b = &blocks[idx];
+            rbw_mask |= b.live_read_mask & !written_mask;
+            written_mask |= 1u8 << b.write_col;
         }
-        warnings.push(Diagnostic::warning("W0202", msg, decl.name_span));
+        let carry_mask = rbw_mask & written_mask;
+        let missing_pre = carry_mask & !schema.pre_mask;
+        if missing_pre != 0 {
+            let msg = format!(
+                "beat `{}` carries column(s) {missing_pre:#04x} across beats without `pre` in schema `{}`",
+                decl.name, schema.name
+            );
+            if opts.strict_pre {
+                return Err(Diagnostic::error("E0219", msg, decl.name_span));
+            }
+            warnings.push(Diagnostic::warning("W0202", msg, decl.name_span));
+        }
+        let effective_pre_mask = schema.pre_mask | carry_mask;
+        return Ok(ResolvedBeat {
+            name: decl.name.clone(),
+            step_block_indices,
+            v1_steps: None,
+            rbw_mask,
+            written_mask,
+            carry_mask,
+            effective_pre_mask,
+            exported_mask: schema.exported_mask,
+        });
     }
 
+    // v1 beat scheduling:
+    // 1. Collect all logical columns written/updated anywhere in this beat & reject duplicate writes.
+    let mut written_anywhere = 0u8;
+    for (step_pos, &idx) in step_block_indices.iter().enumerate() {
+        let b = &blocks[idx];
+        let wbit = 1u8 << b.v1_logical_write_col;
+        if (written_anywhere & wbit) != 0 {
+            let cname = schema.col_names[b.v1_logical_write_col as usize]
+                .as_deref()
+                .unwrap_or("col");
+            return Err(Diagnostic::error(
+                "E0228",
+                format!(
+                    "DuplicateColumnWrite: column `{}.{cname}` is written more than once in beat `{}` (by `{}`)",
+                    schema.name, decl.name, b.name
+                ),
+                decl.steps[step_pos].1,
+            ));
+        }
+        written_anywhere |= wbit;
+    }
+
+    // 2. Walk beat in order: enforce E0225 ordering, remap `read` -> shadow slot once updated,
+    //    keep `read prev(...)` & `update` reads on logical slot, write `update` to shadow slot.
+    let mut updated_so_far = 0u8;
+    let mut written_so_far = 0u8;
+    let mut producer_domain = [0u8; MAX_COLS];
+    let mut curr_slot_map = [0u8; MAX_COLS];
+    for c in 0..MAX_COLS {
+        curr_slot_map[c] = c as u8;
+    }
+
+    let mut concrete_steps: Vec<ResolvedBlock> = Vec::with_capacity(step_block_indices.len() + MAX_COLS);
+    let mut rbw_mask = 0u8;
+    let mut written_mask = 0u8;
+
+    for (step_pos, &idx) in step_block_indices.iter().enumerate() {
+        let orig = &blocks[idx];
+        let step_span = decl.steps[step_pos].1;
+
+        if orig.is_v1 {
+            // Check ordering: any same-beat `read` of a column that gets written LATER in this beat fails E0225!
+            for c in 0..MAX_COLS {
+                let bit = 1u8 << (c as u8);
+                if (orig.v1_read_curr_mask & bit) != 0
+                    && (written_anywhere & bit) != 0
+                    && (written_so_far & bit) == 0
+                {
+                    let cname = schema.col_names[c].as_deref().unwrap_or("col");
+                    return Err(Diagnostic::error(
+                        "E0225",
+                        format!(
+                            "OrderViolation: block `{}` reads `{}.{cname}` before it is updated in beat `{}`; move its producer earlier or use `read prev(...)`",
+                            orig.name, schema.name, decl.name
+                        ),
+                        step_span,
+                    ));
+                }
+            }
+        }
+
+        let remapped_lets: Vec<ResolvedLet> = orig
+            .lets
+            .iter()
+            .map(|l| ResolvedLet {
+                name: l.name.clone(),
+                rhs: remap_expr_slots(&l.rhs, &curr_slot_map),
+            })
+            .collect();
+        let remapped_ret = remap_expr_slots(&orig.ret_expr, &curr_slot_map);
+        let phys_live_reads = compute_live_read_mask(&remapped_lets, &remapped_ret);
+
+        let mut phys_decl_reads = phys_live_reads;
+        if orig.is_v1 {
+            for c in 0..MAX_COLS {
+                let bit = 1u8 << (c as u8);
+                if (orig.v1_read_curr_mask & bit) != 0 {
+                    phys_decl_reads |= 1u8 << curr_slot_map[c];
+                }
+                if (orig.v1_read_prev_mask & bit) != 0 {
+                    phys_decl_reads |= bit;
+                }
+            }
+        } else {
+            phys_decl_reads = orig.declared_read_mask;
+        }
+
+        let phys_cap = if orig.has_explicit_cap {
+            orig.cap_mask
+        } else {
+            phys_decl_reads | (1u8 << orig.write_col)
+        };
+
+        let mut step_block = orig.clone();
+        step_block.lets = remapped_lets;
+        step_block.ret_expr = remapped_ret;
+        step_block.live_read_mask = phys_live_reads;
+        step_block.declared_read_mask = phys_decl_reads;
+        step_block.used_read_mask = phys_live_reads;
+        step_block.cap_mask = phys_cap;
+
+        rbw_mask |= step_block.live_read_mask & !written_mask;
+        written_mask |= 1u8 << step_block.write_col;
+        concrete_steps.push(step_block);
+
+        let lcol = orig.v1_logical_write_col as usize;
+        let lbit = 1u8 << (lcol as u8);
+        written_so_far |= lbit;
+        if orig.is_v1 && orig.v1_is_update {
+            let shadow = schema.logical_to_shadow[lcol]
+                .expect("update column must have shadow slot");
+            curr_slot_map[lcol] = shadow;
+            updated_so_far |= lbit;
+            producer_domain[lcol] = orig.domain_id;
+        }
+    }
+
+    // 3. Append verified 1-node `__commit_<col>` steps (shadow -> logical) at beat end
+    for c in 0..MAX_COLS {
+        let lbit = 1u8 << (c as u8);
+        if (updated_so_far & lbit) != 0 {
+            let shadow = schema.logical_to_shadow[c].expect("shadow slot");
+            let cname = schema.col_names[c].as_deref().unwrap_or("col");
+            let sbit = 1u8 << shadow;
+            let commit_block = ResolvedBlock {
+                name: format!("__commit_{cname}"),
+                declared_read_mask: sbit,
+                used_read_mask: sbit,
+                live_read_mask: sbit,
+                write_col: c as u8,
+                domain_id: producer_domain[c],
+                cap_mask: sbit | lbit,
+                has_explicit_cap: false,
+                budget: 1,
+                lets: Vec::new(),
+                ret_expr: ResolvedExpr::ColRef(shadow),
+                span: decl.span,
+                is_v1: true,
+                v1_is_update: false,
+                v1_logical_write_col: c as u8,
+                v1_read_curr_mask: 0,
+                v1_read_prev_mask: 0,
+            };
+            rbw_mask |= sbit & !written_mask;
+            written_mask |= lbit;
+            concrete_steps.push(commit_block);
+        }
+    }
+
+    let carry_mask = rbw_mask & written_mask;
     let effective_pre_mask = schema.pre_mask | carry_mask;
 
     Ok(ResolvedBeat {
         name: decl.name.clone(),
         step_block_indices,
+        v1_steps: Some(concrete_steps),
         rbw_mask,
         written_mask,
         carry_mask,
@@ -688,7 +1708,9 @@ fn resolve_beat(
 fn mark_live_locals_and_reads(expr: &ResolvedExpr, live: &mut [bool], read_mask: &mut u8) {
     match expr {
         ResolvedExpr::IntLit(_) => {}
-        ResolvedExpr::ColRef(c) => *read_mask |= 1u8 << *c,
+        ResolvedExpr::ColRef(c) | ResolvedExpr::CurrColRef(c) | ResolvedExpr::PrevColRef(c) => {
+            *read_mask |= 1u8 << *c;
+        }
         ResolvedExpr::LocalRef(id) => live[*id] = true,
         ResolvedExpr::Unary { expr: inner, .. } | ResolvedExpr::ShiftImm { expr: inner, .. } => {
             mark_live_locals_and_reads(inner, live, read_mask);

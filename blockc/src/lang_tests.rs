@@ -106,6 +106,8 @@ pub fn run_all_lang_tests() -> Result<(), String> {
     println!("  [PASS] Stage B2 Fixed-Point Core & Q16.16 Black Hole Symplectic Orbit 3-way verified on silicon.");
     test_step1_g1_hardening_and_physics()?;
     println!("  [PASS] Step 1 (G1+) A04/A05/A06, 3-mask liveness, unique diagnostics, unary folding & physics envelope verified.");
+    test_step2_v1_surface_update_and_examples()?;
+    println!("  [PASS] Step 2 Block Language v1 (`table`, `const`, `for each`, `read`/`update`/`prev`, `if/else`, E0225, 4-col blackhole) 3-way verified on silicon.");
     Ok(())
 }
 
@@ -1037,6 +1039,267 @@ beat b_two { p1; }
             ));
         }
     }
+
+    Ok(())
+}
+
+
+fn test_step2_v1_surface_update_and_examples() -> Result<(), String> {
+    let def_c = CheckOptions::default();
+    let def_l = LowerOptions::default();
+
+    // 1. Live example #1: `bouncing_ball.block` (const, table, i64, update, read, if/else stmt, 1-arm if clamp)
+    let ball_src = include_str!("../examples/bouncing_ball.block");
+    let (ball_ast, _, ball_low) =
+        compile_checked(ball_src, def_c, def_l).map_err(|d| format!("bouncing_ball compile: {d}"))?;
+    let main_bt = ball_low
+        .beats
+        .iter()
+        .find(|b| b.name == "main")
+        .ok_or("missing beat `main` in bouncing_ball.block")?;
+    let ball_compiled = compile_beat(&ball_low, main_bt, true, true)?;
+    let ball_execs: Vec<ExecBlock> = ball_compiled
+        .iter()
+        .map(|st| ExecBlock::from_emitted(&st.emitted))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ball_raw_irs: Vec<BlockIr> = ball_low.steps_for_beat(0).iter().map(|s| s.ir).collect();
+
+    // Row 0: (x=10, y=100, vy=0) -> falls cleanly and caps at vy=-40, then lands at y=0
+    // Row 1: (x=-5, y=15, vy=-25) -> hits ground on beat 1 (vy=-35, y=0)
+    // Row 2: (x=0, y=500, vy=-35) -> caps at vy=-40 on beat 1
+    let init_balls: [(i64, i64, i64); 3] = [(10, 100, 0), (-5, 15, -25), (0, 500, -35)];
+    let mut hw = GuardedTable::new_seeded(0);
+    for (r, &(x, y, vy)) in init_balls.iter().enumerate() {
+        hw.cols[0][r] = x as u64;
+        hw.cols[1][r] = y as u64;
+        hw.cols[2][r] = vy as u64;
+    }
+    let mut ref_ts = hw.to_verified_table(3);
+
+    let mut ast_rows: Vec<HashMap<String, u64>> = init_balls
+        .iter()
+        .map(|&(x, y, vy)| {
+            let mut m = HashMap::new();
+            m.insert("x".into(), x as u64);
+            m.insert("y".into(), y as u64);
+            m.insert("vy".into(), vy as u64);
+            m
+        })
+        .collect();
+
+    for step in 1..=10 {
+        for ir in &ball_raw_irs {
+            let _ = interp_block(ir, &mut ref_ts);
+        }
+        for ex in &ball_execs {
+            ex.call(&mut hw.cols, 3);
+            hw.check_guards()?;
+        }
+        for r in 0..3 {
+            ast_rows[r] = ball_ast.eval_beat_row("main", &ast_rows[r], 1)?;
+            for (c, cname) in [(0usize, "x"), (1, "y"), (2, "vy")] {
+                let got_hw = hw.cols[c][r];
+                let got_ref = ref_ts.get(c, r).unwrap();
+                let got_ast = ast_rows[r][cname];
+                if got_hw != got_ref || got_hw != got_ast {
+                    return Err(format!(
+                        "bouncing_ball 3-way mismatch step={step} row={r} col={cname}: hw={} ref={} ast={}",
+                        got_hw as i64, got_ref as i64, got_ast as i64
+                    ));
+                }
+            }
+        }
+    }
+    // Sanity check physics after 10 beats:
+    // Row 0 started at y=100, vy=0 -> vy caps at -40, lands at y=0
+    if hw.cols[1][0] as i64 != 0 || hw.cols[2][0] as i64 != -40 {
+        return Err(format!(
+            "bouncing_ball row 0 unexpected state after 10 beats: y={} vy={}",
+            hw.cols[1][0] as i64, hw.cols[2][0] as i64
+        ));
+    }
+    // Row 2 started at y=500, vy=-35 -> beat 1: vy=-40, y=460; beats 2..10: 9*(-40)=-360 -> y=100, vy=-40
+    if hw.cols[1][2] as i64 != 100 || hw.cols[2][2] as i64 != -40 {
+        return Err(format!(
+            "bouncing_ball row 2 unexpected state after 10 beats: y={} vy={}",
+            hw.cols[1][2] as i64, hw.cols[2][2] as i64
+        ));
+    }
+
+    // 2. Live example #2: 4-column single-name `blackhole_v1.block` must match 64-step i128 reference
+    //    AND AST eval bit-for-bit on live x86-64 silicon with ZERO manual ping-pong copying!
+    let bh1_src = include_str!("../examples/blackhole_v1.block");
+    let (bh1_ast, _, bh1_low) =
+        compile_checked(bh1_src, def_c, def_l).map_err(|d| format!("blackhole_v1 compile: {d}"))?;
+    let bh1_bt = bh1_low
+        .beats
+        .iter()
+        .find(|b| b.name == "orbit_step")
+        .ok_or("missing orbit_step in blackhole_v1.block")?;
+    let bh1_compiled = compile_beat(&bh1_low, bh1_bt, true, true)?;
+    let bh1_execs: Vec<ExecBlock> = bh1_compiled
+        .iter()
+        .map(|st| ExecBlock::from_emitted(&st.emitted))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut bh_state: [(i64, i64, i64, i64); 4] = [
+        (2 * 65536, 32768, -16384, 32768),
+        (-2 * 65536, -32768, 16384, -32768),
+        (16384, -16384, 65536, -65536),
+        (10 * 65536, 0, 0, 16384),
+    ];
+    let mut bh_hw = GuardedTable::new_seeded(0);
+    let mut bh_ast_rows: Vec<HashMap<String, u64>> = Vec::new();
+    for (r, &(x, y, vx, vy)) in bh_state.iter().enumerate() {
+        bh_hw.cols[0][r] = x as u64;
+        bh_hw.cols[1][r] = y as u64;
+        bh_hw.cols[2][r] = vx as u64;
+        bh_hw.cols[3][r] = vy as u64;
+        let mut m = HashMap::new();
+        m.insert("x".into(), x as u64);
+        m.insert("y".into(), y as u64);
+        m.insert("vx".into(), vx as u64);
+        m.insert("vy".into(), vy as u64);
+        bh_ast_rows.push(m);
+    }
+
+    for step in 0..64 {
+        for ex in &bh1_execs {
+            ex.call(&mut bh_hw.cols, 4);
+            bh_hw.check_guards()?;
+        }
+        for r in 0..4 {
+            let (rx, ry, rvx, rvy) =
+                bh_ref_step_i128(bh_state[r].0, bh_state[r].1, bh_state[r].2, bh_state[r].3)?;
+            bh_ast_rows[r] = bh1_ast.eval_beat_row("orbit_step", &bh_ast_rows[r], 1)?;
+            let gx = bh_hw.cols[0][r] as i64;
+            let gy = bh_hw.cols[1][r] as i64;
+            let gvx = bh_hw.cols[2][r] as i64;
+            let gvy = bh_hw.cols[3][r] as i64;
+            if (gx, gy, gvx, gvy) != (rx, ry, rvx, rvy) {
+                return Err(format!(
+                    "blackhole_v1 silicon vs i128 mismatch step={step} row={r}: got ({gx},{gy},{gvx},{gvy}) exp ({rx},{ry},{rvx},{rvy})"
+                ));
+            }
+            if (
+                bh_ast_rows[r]["x"] as i64,
+                bh_ast_rows[r]["y"] as i64,
+                bh_ast_rows[r]["vx"] as i64,
+                bh_ast_rows[r]["vy"] as i64,
+            ) != (rx, ry, rvx, rvy)
+            {
+                return Err(format!("blackhole_v1 AST oracle mismatch step={step} row={r}"));
+            }
+            bh_state[r] = (gx, gy, gvx, gvy);
+        }
+    }
+
+    // 3. E0225 OrderViolation: swapping `run move_and_land` before `run apply_gravity` MUST fail at compile time!
+    let swapped_bad = r#"
+const GRAVITY = 10
+table balls { y: i64 export, vy: i64 export }
+block apply_gravity for each ball in balls {
+    update ball.vy
+    ball.vy = ball.vy - GRAVITY
+}
+block move_and_land for each ball in balls {
+    read   ball.vy
+    update ball.y
+    ball.y = ball.y + ball.vy
+}
+beat main {
+    run move_and_land
+    run apply_gravity
+}
+"#;
+    let ast_bad = parse(swapped_bad).map_err(|d| format!("swapped parse: {d}"))?;
+    expect_err_code("E0225 swapped read-before-update", resolve_program(&ast_bad, def_c), "E0225")?;
+
+    // 4. Explicit `read prev(ball.vy)` makes swapped order legal AND lags position by 1 beat (verified on silicon!)
+    let swapped_prev = r#"
+const GRAVITY = 10
+table balls { y: i64 export, vy: i64 export }
+block apply_gravity for each ball in balls {
+    update ball.vy
+    ball.vy = ball.vy - GRAVITY
+}
+block move_lagged for each ball in balls {
+    read   prev(ball.vy)
+    update ball.y
+    ball.y = ball.y + prev(ball.vy)
+}
+beat main {
+    run move_lagged
+    run apply_gravity
+}
+"#;
+    let (prev_ast, _, prev_low) =
+        compile_checked(swapped_prev, def_c, def_l).map_err(|d| format!("swapped_prev: {d}"))?;
+    let prev_steps = compile_beat(&prev_low, &prev_low.beats[0], true, true)?;
+    let prev_execs: Vec<ExecBlock> = prev_steps
+        .iter()
+        .map(|s| ExecBlock::from_emitted(&s.emitted))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut phw = GuardedTable::new_seeded(0);
+    phw.cols[0][0] = 50u64; // y = 50
+    phw.cols[1][0] = 0u64;  // vy = 0
+    for ex in &prev_execs {
+        ex.call(&mut phw.cols, 1);
+        phw.check_guards()?;
+    }
+    let mut pm = HashMap::new();
+    pm.insert("y".into(), 50u64);
+    pm.insert("vy".into(), 0u64);
+    let past = prev_ast.eval_beat_row("main", &pm, 1)?;
+    if phw.cols[0][0] as i64 != 50 || phw.cols[1][0] as i64 != -10 || past["y"] != 50 || past["vy"] as i64 != -10 {
+        return Err(format!(
+            "read prev(ball.vy) mismatch: hw=({}, {}) ast=({}, {})",
+            phw.cols[0][0] as i64,
+            phw.cols[1][0] as i64,
+            past["y"] as i64,
+            past["vy"] as i64
+        ));
+    }
+
+    // 5. Negative checks: E0215 undeclared read, E0226 >8 physical slots, E0228 duplicate write in beat
+    let undecl_src = r#"
+table balls { x: i64, y: i64 }
+block bad for each ball in balls {
+    update ball.y
+    ball.y = ball.y + ball.x
+}
+"#;
+    expect_err_code(
+        "E0215 v1 undeclared read",
+        resolve_program(&parse(undecl_src).map_err(|d| format!("{d}"))?, def_c),
+        "E0215",
+    )?;
+
+    let overflow_src = r#"
+table big { a: i64, b: i64, c: i64, d: i64, e: i64 }
+block u1 for each r in big { update r.a; r.a = r.a + 1 }
+block u2 for each r in big { update r.b; r.b = r.b + 1 }
+block u3 for each r in big { update r.c; r.c = r.c + 1 }
+block u4 for each r in big { update r.d; r.d = r.d + 1 }
+block u5 for each r in big { update r.e; r.e = r.e + 1 }
+"#;
+    expect_err_code(
+        "E0226 >8 physical shadow slots",
+        resolve_program(&parse(overflow_src).map_err(|d| format!("{d}"))?, def_c),
+        "E0226",
+    )?;
+
+    let dup_write_src = r#"
+table balls { vy: i64 }
+block g1 for each b in balls { update b.vy; b.vy = b.vy - 1 }
+block g2 for each b in balls { update b.vy; b.vy = b.vy - 2 }
+beat main { run g1; run g2 }
+"#;
+    expect_err_code(
+        "E0228 duplicate column write in beat",
+        resolve_program(&parse(dup_write_src).map_err(|d| format!("{d}"))?, def_c),
+        "E0228",
+    )?;
 
     Ok(())
 }

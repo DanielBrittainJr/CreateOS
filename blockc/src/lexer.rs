@@ -25,9 +25,23 @@ pub enum TokenKind {
     KwCap,
     KwBudget,
     KwU64,
+    KwI64,
     KwSelect,
 
-    // Reserved v1/v2 Keywords (rejected as identifiers in v0)
+    // v1 Active Surface Keywords
+    KwTable,
+    KwConst,
+    KwFor,
+    KwEach,
+    KwRead,
+    KwWrite,
+    KwUpdate,
+    KwPrev,
+    KwRun,
+    KwIf,
+    KwElse,
+
+    // Reserved v1/v2 Keywords (rejected as identifiers in v0/v1)
     ReservedKw(&'static str),
 
     // Identifiers & Literals
@@ -61,6 +75,7 @@ pub enum TokenKind {
     Colon,     // :
     Semi,      // ;
     At,        // @
+    Dot,       // .
 
     // Reserved v1/v2 Operators & Punctuation (maximal-munch conflict guards)
     ReservedOp(&'static str),
@@ -83,7 +98,19 @@ impl TokenKind {
             TokenKind::KwCap => "`cap`".into(),
             TokenKind::KwBudget => "`budget`".into(),
             TokenKind::KwU64 => "`u64`".into(),
+            TokenKind::KwI64 => "`i64`".into(),
             TokenKind::KwSelect => "`select`".into(),
+            TokenKind::KwTable => "`table`".into(),
+            TokenKind::KwConst => "`const`".into(),
+            TokenKind::KwFor => "`for`".into(),
+            TokenKind::KwEach => "`each`".into(),
+            TokenKind::KwRead => "`read`".into(),
+            TokenKind::KwWrite => "`write`".into(),
+            TokenKind::KwUpdate => "`update`".into(),
+            TokenKind::KwPrev => "`prev`".into(),
+            TokenKind::KwRun => "`run`".into(),
+            TokenKind::KwIf => "`if`".into(),
+            TokenKind::KwElse => "`else`".into(),
             TokenKind::ReservedKw(k) => format!("reserved keyword `{k}`"),
             TokenKind::Ident(s) => format!("identifier `{s}`"),
             TokenKind::IntLit(v) => format!("integer literal `{v}`"),
@@ -113,6 +140,7 @@ impl TokenKind {
             TokenKind::Colon => "`:`".into(),
             TokenKind::Semi => "`;`".into(),
             TokenKind::At => "`@`".into(),
+            TokenKind::Dot => "`.`".into(),
             TokenKind::ReservedOp(op) => format!("unsupported v1 operator/token `{op}`"),
             TokenKind::Eof => "end of file".into(),
         }
@@ -405,7 +433,7 @@ impl<'a> Lexer<'a> {
             b'<' => TokenKind::Lt,
             b'>' => TokenKind::Gt,
             b'!' => TokenKind::ReservedOp("!"),
-            b'.' => TokenKind::ReservedOp("."),
+            b'.' => TokenKind::Dot,
             b'[' => TokenKind::ReservedOp("["),
             b']' => TokenKind::ReservedOp("]"),
             b'/' => TokenKind::ReservedOp("/"),
@@ -675,19 +703,32 @@ fn match_keyword_or_ident(text: &str) -> TokenKind {
         "cap" => TokenKind::KwCap,
         "budget" => TokenKind::KwBudget,
         "u64" => TokenKind::KwU64,
+        "i64" => TokenKind::KwI64,
+        "select" => TokenKind::KwSelect,
+
+        // v1 Active Surface Keywords
+        "table" => TokenKind::KwTable,
+        "const" => TokenKind::KwConst,
+        "for" => TokenKind::KwFor,
+        "each" => TokenKind::KwEach,
+        "read" => TokenKind::KwRead,
+        "write" => TokenKind::KwWrite,
+        "update" => TokenKind::KwUpdate,
+        "prev" => TokenKind::KwPrev,
+        "run" => TokenKind::KwRun,
+        "if" => TokenKind::KwIf,
+        "else" => TokenKind::KwElse,
 
         // Reserved v1/v2 Keywords
         "fn" => TokenKind::ReservedKw("fn"),
         "region" => TokenKind::ReservedKw("region"),
         "type" => TokenKind::ReservedKw("type"),
-        "const" => TokenKind::ReservedKw("const"),
         "ro" => TokenKind::ReservedKw("ro"),
         "wo" => TokenKind::ReservedKw("wo"),
         "inout" => TokenKind::ReservedKw("inout"),
         "own" => TokenKind::ReservedKw("own"),
         "requires" => TokenKind::ReservedKw("requires"),
         "ensures" => TokenKind::ReservedKw("ensures"),
-        "i64" => TokenKind::ReservedKw("i64"),
         "u32" => TokenKind::ReservedKw("u32"),
         "i32" => TokenKind::ReservedKw("i32"),
         "u8" => TokenKind::ReservedKw("u8"),
@@ -695,11 +736,7 @@ fn match_keyword_or_ident(text: &str) -> TokenKind {
         "wrapping" => TokenKind::ReservedKw("wrapping"),
         "saturating" => TokenKind::ReservedKw("saturating"),
         "checked" => TokenKind::ReservedKw("checked"),
-        "select" => TokenKind::KwSelect,
-        "if" => TokenKind::ReservedKw("if"),
-        "else" => TokenKind::ReservedKw("else"),
         "match" => TokenKind::ReservedKw("match"),
-        "for" => TokenKind::ReservedKw("for"),
         "repeat" => TokenKind::ReservedKw("repeat"),
         "while" => TokenKind::ReservedKw("while"),
         "reduce" => TokenKind::ReservedKw("reduce"),

@@ -1,0 +1,86 @@
+// CreateOS Block Language v1 — Q16.16 Deterministic Black Hole Symplectic Orbit
+//
+// Same exact bit-for-bit physics as `blackhole_orbit.block` (1.0 == 65536),
+// written in 4-column single-name v1 syntax! The compiler automatically
+// double-buffers `update` columns and proves zero data races on silicon.
+
+const HORIZON_R2 = 32768   // 0.5 in Q16.16 -> event-horizon capture
+const NEAR_R2    = 98304   // 1.5 in Q16.16 -> inner gravity tier
+const MID_R2     = 294912  // 4.5 in Q16.16 -> middle gravity tier
+
+const K_NEAR     = 8192    // strong pull
+const K_MID      = 4096    // medium pull
+const K_FAR      = 1024    // gentle pull
+
+table blackhole {
+    x:  i64 @ 0 export
+    y:  i64 @ 1 export
+    vx: i64 @ 2 export
+    vy: i64 @ 3 export
+}
+
+block step_vx for each body in blackhole domain 1 budget <= 32 {
+    read   prev(body.x)
+    read   prev(body.y)
+    update body.vx
+
+    let r2 = q16_mul(body.x, body.x) + q16_mul(body.y, body.y)
+    let k = if r2 < NEAR_R2 {
+        K_NEAR
+    } else if r2 < MID_R2 {
+        K_MID
+    } else {
+        K_FAR
+    }
+    let ax = q16_mul(0 - body.x, k)
+    if r2 < HORIZON_R2 {
+        body.vx = 0
+    } else {
+        body.vx = body.vx + ax
+    }
+}
+
+block step_vy for each body in blackhole domain 1 budget <= 32 {
+    read   prev(body.x)
+    read   prev(body.y)
+    update body.vy
+
+    let r2 = q16_mul(body.x, body.x) + q16_mul(body.y, body.y)
+    let k = if r2 < NEAR_R2 {
+        K_NEAR
+    } else if r2 < MID_R2 {
+        K_MID
+    } else {
+        K_FAR
+    }
+    let ay = q16_mul(0 - body.y, k)
+    if r2 < HORIZON_R2 {
+        body.vy = 0
+    } else {
+        body.vy = body.vy + ay
+    }
+}
+
+// Symplectic Euler position integration using THIS beat's newly updated velocity!
+block step_x for each body in blackhole domain 1 budget <= 32 {
+    read   body.vx
+    update body.x
+
+    let adj = if body.vx < 0 { 3 } else { 0 }
+    body.x = body.x + ((body.vx + adj) >>> 2)
+}
+
+block step_y for each body in blackhole domain 1 budget <= 32 {
+    read   body.vy
+    update body.y
+
+    let adj = if body.vy < 0 { 3 } else { 0 }
+    body.y = body.y + ((body.vy + adj) >>> 2)
+}
+
+beat orbit_step {
+    run step_vx
+    run step_vy
+    run step_x
+    run step_y
+}

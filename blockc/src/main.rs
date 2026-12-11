@@ -1638,6 +1638,7 @@ fn main() {
         "dump" => cli::cmd_dump(rest),
         "compile" => cli::cmd_compile(rest),
         "run" => cli::cmd_run(rest),
+        "glass" => cli::cmd_glass(rest),
         "inspect" => cmd_inspect(),
         "bench" => cmd_bench(),
         "all" => cmd_verify()
@@ -1654,7 +1655,7 @@ fn main() {
                 cmd_bench()
             }),
         other => Err(format!(
-            "unknown blockc subcommand `{other}` (expected: verify | test-lang | check | dump | compile | run | inspect | bench | all)"
+            "unknown blockc subcommand `{other}` (expected: verify | test-lang | check | dump | compile | run | glass | inspect | bench | all)"
         )),
     };
 

@@ -381,7 +381,7 @@ fn build_kernel_variant(
         .cloned()
         .collect();
     for (cname, rpath) in rlibs {
-        if cname == "slots" || cname == "block_ir" || cname == "block_emit" || cname == "system_isolation" {
+        if cname == "slots" || cname == "block_ir" || cname == "block_ir_v1" || cname == "block_emit" || cname == "system_isolation" {
             continue; // HAL links compact Layer-0 crates including sha256 + sys_gov (never heavy SysState!)
         }
         hal_args.push("--extern".into());
@@ -600,7 +600,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), 8usize),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), 20usize),
     ];
-    let os_verified_crates: [(&str, PathBuf, usize, &[&str]); 12] = [
+    let os_verified_crates: [(&str, PathBuf, usize, &[&str]); 13] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), 155usize, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), 62usize, &[]),
         ("slots", root.join("verified").join("slots.rs"), 7usize, &[]),
@@ -611,6 +611,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         ("sched", root.join("verified").join("sched.rs"), 35usize, &["sha256", "validator"]),
         ("sys_gov", root.join("verified").join("sys_gov.rs"), 10usize, &["cap_pt", "sha256", "validator", "sched"]),
         ("block_ir", root.join("verified").join("block_ir.rs"), 213usize, &[]),
+        ("block_ir_v1", root.join("verified").join("block_ir_v1.rs"), 169usize, &[]),
         ("block_emit", root.join("verified").join("block_emit.rs"), 321usize, &["block_ir", "validator"]),
         ("system_isolation", root.join("verified").join("system_isolation.rs"), 70usize, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
     ];
@@ -931,6 +932,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
                 "extern crate sha256;\n",
                 "extern crate sched;\n",
                 "extern crate sys_gov;\n",
+                "extern crate block_ir_v1;\n",
                 "extern crate system_isolation;\n",
                 "use vstd::prelude::*;\n",
                 "verus! {\n",
@@ -940,6 +942,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
                 "    let _ = sha256::MAX_SHA256_MSG_LEN;\n",
                 "    let _ = sched::MAX_SCHED_DOMAINS;\n",
                 "    let _ = sys_gov::MAX_GOV_DOMAINS;\n",
+                "    let _ = block_ir_v1::MAX_REGIONS;\n",
                 "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
                 "    assert(false);\n",
                 "}\n",
@@ -980,7 +983,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             ));
         }
         println!(
-            "  [Gate 2b] Real cross-crate anti-vacuity canary (all 12 OS .vir crates imported) rejected by Z3 ({} errors, {}ms).",
+            "  [Gate 2b] Real cross-crate anti-vacuity canary (all 13 OS .vir crates imported) rejected by Z3 ({} errors, {}ms).",
             rc.error_count, rc.elapsed_ms
         );
     }
@@ -1549,6 +1552,7 @@ fn run_seed_check(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), S
 
     let (rs_path, deps, min_v): (PathBuf, &[&str], usize) = match crate_name {
         "block_ir" => (root.join("verified").join("block_ir.rs"), &[], 213),
+        "block_ir_v1" => (root.join("verified").join("block_ir_v1.rs"), &[], 169),
         "validator" => (root.join("verified").join("validator.rs"), &["sha256"], 88),
         "block_emit" => (
             root.join("verified").join("block_emit.rs"),
@@ -1562,7 +1566,7 @@ fn run_seed_check(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), S
         ),
         other => {
             return Err(format!(
-                "seed-check unsupported crate `{other}` (supported: block_ir, validator, block_emit, system_isolation)"
+                "seed-check unsupported crate `{other}` (supported: block_ir, block_ir_v1, validator, block_emit, system_isolation)"
             ))
         }
     };

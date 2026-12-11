@@ -7,12 +7,15 @@
 //!   - ZERO `unsafe`, ZERO `assume`, ZERO `external_body`, ZERO `admit`, ZERO floats, ZERO `std`
 //!   - 100% Gate 8 total `pub` exec API (ZERO `requires` on any `pub fn`)
 //!   - Total zero-UB scalar semantics (wrapping i64/u64, total div/rem, shifts, popcnt, bitrev32)
-//!   - Pre-proved universal algebraic identities + RelCost monotonic simplifier (honest non-zero cost)
+//!   - 7 proved commutative monoids (`RedOp`) with fold-split theorem for parallel tree reduce/scan
+//!   - Pre-proved universal algebraic identities + RelCost monotonic simplifier linked to `spec_step_op`
 //!   - Multi-region arbitrary-length memory model (no 8-col / 64-row / 32-op ceiling)
 //!   - Closed total operator set: Fill, Map, Reduce, Scan, Gather, Scatter, Compact, SortBy,
-//!     total Load/Store/Swap, structured If, and fuel-bounded Repeat
+//!     total Load/Store/Swap, structured If, and fuel-bounded Repeat with explicit `fuel_exhausted`
+//!   - Independent constructive mathematical semantics (`spec_step_op`, `spec_run_slice`, `spec_run_prog`)
+//!     and whole-program refinement theorem for `exec_prog_v1` with explicit rejection (`RejectV1`)
 //!   - Static CerCo + Parallel `(Work W, Span D)` cost certificate (`span <= work`, `steps <= work`)
-//!   - Exact Region Footprint Non-Interference (unwritten regions are proved bit-for-bit untouched)
+//!   - Exact Whole-Arena Frame + Region Read/Write Non-Interference (`lemma_run_prog_reads_only`)
 //!   - Proved stable in-place O(n log n) heapsort for `SortBy` (key/payload/tag length-checked,
 //!     permutation, co-permuted payload, original-index tie-break stability, and uniqueness)
 
@@ -1046,16 +1049,29 @@ pub open spec fn spec_op_scalar_cost(op: OpV1) -> nat {
 }
 
 /// Peephole-simplify a single scalar `OpV1` using pre-proved identities,
-/// proving BOTH semantic equivalence AND honest RelCost non-increase (`cost(out) <= cost(op)`).
+/// proving semantic equivalence across ALL 20 `OpV1` variants (whole-state `spec_step_op`),
+/// valid-index preservation (`spec_op_wf_indices`), and honest RelCost non-increase (`cost(out) <= cost(op)`).
 pub fn simplify_scalar_op(op: OpV1) -> (out: OpV1)
     ensures
         spec_op_scalar_cost(out) <= spec_op_scalar_cost(op),
         spec_op_reads_mask(out) == spec_op_reads_mask(op),
         spec_op_writes_mask(out) == spec_op_writes_mask(op),
+        spec_op_wf_indices(op) ==> spec_op_wf_indices(out),
+        !matches!(
+            op,
+            OpV1::SetConst { .. }
+                | OpV1::SetUn { .. }
+                | OpV1::SetBin { .. }
+                | OpV1::SetBinImm { .. }
+                | OpV1::SetSelect { .. }
+        ) ==> out == op,
         forall|regs: Seq<i64>| regs.len() == MAX_REGS ==>
             spec_eval_scalar_op(out, regs) == spec_eval_scalar_op(op, regs),
+        forall|regions: Seq<RegionDesc>, st: V1State|
+            st.regs.len() == MAX_REGS ==>
+                #[trigger] spec_step_op(out, regions, st) == spec_step_op(op, regions, st),
 {
-    match op {
+    let out = match op {
         OpV1::SetBinImm { dst, op: bop, a, imm } => {
             match bop {
                 BinOpV1::Add if imm == 0i64 => {
@@ -1238,7 +1254,16 @@ pub fn simplify_scalar_op(op: OpV1) -> (out: OpV1)
             OpV1::SetUn { dst, op: UnOpV1::Copy, src: t }
         }
         _ => op,
+    };
+    proof {
+        assert forall|regions: Seq<RegionDesc>, st: V1State|
+            st.regs.len() == MAX_REGS implies
+                #[trigger] spec_step_op(out, regions, st) == spec_step_op(op, regions, st)
+        by {
+            lemma_simplify_scalar_op_step_equiv(op, out, regions, st);
+        };
     }
+    out
 }
 
 // ============================================================================
@@ -1334,19 +1359,19 @@ pub open spec fn spec_op_reads_mask(op: OpV1) -> u16 {
         | OpV1::SetBinImm { .. }
         | OpV1::SetSelect { .. }
         | OpV1::SetRegionLen { .. }
-        | OpV1::Store { .. }
         | OpV1::Fill { .. }
         | OpV1::If { .. }
         | OpV1::Repeat { .. } => 0u16,
         OpV1::Load { region, .. } => spec_region_bit(region),
+        OpV1::Store { region, .. } => spec_region_bit(region),
         OpV1::Swap { region, .. } => spec_region_bit(region),
         OpV1::MapUn { src, .. } => spec_region_bit(src),
         OpV1::MapBin { a, b, .. } => spec_region_bit(a) | spec_region_bit(b),
         OpV1::Reduce { src, .. } => spec_region_bit(src),
         OpV1::Scan { src, .. } => spec_region_bit(src),
         OpV1::Gather { table, idx, .. } => spec_region_bit(table) | spec_region_bit(idx),
-        OpV1::Scatter { idx, val, .. } => spec_region_bit(idx) | spec_region_bit(val),
-        OpV1::Compact { src, mask, .. } => spec_region_bit(src) | spec_region_bit(mask),
+        OpV1::Scatter { dst, idx, val } => spec_region_bit(dst) | spec_region_bit(idx) | spec_region_bit(val),
+        OpV1::Compact { dst, src, mask, .. } => spec_region_bit(dst) | spec_region_bit(src) | spec_region_bit(mask),
         OpV1::SortBy { key, payload, has_payload, tag } =>
             if has_payload {
                 spec_region_bit(key) | spec_region_bit(payload) | spec_region_bit(tag)
@@ -1396,19 +1421,19 @@ pub fn op_reads_mask(op: OpV1) -> (out: u16)
         | OpV1::SetBinImm { .. }
         | OpV1::SetSelect { .. }
         | OpV1::SetRegionLen { .. }
-        | OpV1::Store { .. }
         | OpV1::Fill { .. }
         | OpV1::If { .. }
         | OpV1::Repeat { .. } => 0u16,
         OpV1::Load { region, .. } => region_bit(region),
+        OpV1::Store { region, .. } => region_bit(region),
         OpV1::Swap { region, .. } => region_bit(region),
         OpV1::MapUn { src, .. } => region_bit(src),
         OpV1::MapBin { a, b, .. } => region_bit(a) | region_bit(b),
         OpV1::Reduce { src, .. } => region_bit(src),
         OpV1::Scan { src, .. } => region_bit(src),
         OpV1::Gather { table, idx, .. } => region_bit(table) | region_bit(idx),
-        OpV1::Scatter { idx, val, .. } => region_bit(idx) | region_bit(val),
-        OpV1::Compact { src, mask, .. } => region_bit(src) | region_bit(mask),
+        OpV1::Scatter { dst, idx, val } => region_bit(dst) | region_bit(idx) | region_bit(val),
+        OpV1::Compact { dst, src, mask, .. } => region_bit(dst) | region_bit(src) | region_bit(mask),
         OpV1::SortBy { key, payload, has_payload, tag } =>
             if has_payload {
                 region_bit(key) | region_bit(payload) | region_bit(tag)
@@ -1568,6 +1593,77 @@ proof fn lemma_region_bit_disjoint(r1: u8, r2: u8)
 {
     assert(((1u16 << (r1 as u16)) & (1u16 << (r2 as u16))) == 0u16) by (bit_vector)
         requires r1 < 16u8, r2 < 16u8, r1 != r2;
+}
+
+proof fn lemma_region_bit_self(r: u8)
+    requires
+        (r as int) < MAX_REGIONS,
+    ensures
+        (spec_region_bit(r) & spec_region_bit(r)) != 0u16,
+{
+    assert(((1u16 << (r as u16)) & (1u16 << (r as u16))) != 0u16) by (bit_vector)
+        requires r < 16u8;
+}
+
+proof fn lemma_region_bit_in_or2(a: u8, b: u8)
+    requires
+        (a as int) < MAX_REGIONS,
+        (b as int) < MAX_REGIONS,
+    ensures
+        ((spec_region_bit(a) | spec_region_bit(b)) & spec_region_bit(a)) != 0u16,
+        ((spec_region_bit(a) | spec_region_bit(b)) & spec_region_bit(b)) != 0u16,
+{
+    assert((((1u16 << (a as u16)) | (1u16 << (b as u16))) & (1u16 << (a as u16))) != 0u16
+        && (((1u16 << (a as u16)) | (1u16 << (b as u16))) & (1u16 << (b as u16))) != 0u16) by (bit_vector)
+        requires a < 16u8, b < 16u8;
+}
+
+proof fn lemma_region_bit_in_or3(a: u8, b: u8, c: u8)
+    requires
+        (a as int) < MAX_REGIONS,
+        (b as int) < MAX_REGIONS,
+        (c as int) < MAX_REGIONS,
+    ensures
+        (((spec_region_bit(a) | spec_region_bit(b)) | spec_region_bit(c)) & spec_region_bit(a)) != 0u16,
+        (((spec_region_bit(a) | spec_region_bit(b)) | spec_region_bit(c)) & spec_region_bit(b)) != 0u16,
+        (((spec_region_bit(a) | spec_region_bit(b)) | spec_region_bit(c)) & spec_region_bit(c)) != 0u16,
+{
+    assert(((((1u16 << (a as u16)) | (1u16 << (b as u16))) | (1u16 << (c as u16))) & (1u16 << (a as u16))) != 0u16
+        && ((((1u16 << (a as u16)) | (1u16 << (b as u16))) | (1u16 << (c as u16))) & (1u16 << (b as u16))) != 0u16
+        && ((((1u16 << (a as u16)) | (1u16 << (b as u16))) | (1u16 << (c as u16))) & (1u16 << (c as u16))) != 0u16)
+        by (bit_vector)
+        requires a < 16u8, b < 16u8, c < 16u8;
+}
+
+proof fn lemma_region_bit_not_in_or2(a: u8, b: u8, r: u8)
+    requires
+        (a as int) < MAX_REGIONS,
+        (b as int) < MAX_REGIONS,
+        (r as int) < MAX_REGIONS,
+        r != a,
+        r != b,
+    ensures
+        ((spec_region_bit(a) | spec_region_bit(b)) & spec_region_bit(r)) == 0u16,
+{
+    assert((((1u16 << (a as u16)) | (1u16 << (b as u16))) & (1u16 << (r as u16))) == 0u16) by (bit_vector)
+        requires a < 16u8, b < 16u8, r < 16u8, r != a, r != b;
+}
+
+proof fn lemma_region_bit_not_in_or3(a: u8, b: u8, c: u8, r: u8)
+    requires
+        (a as int) < MAX_REGIONS,
+        (b as int) < MAX_REGIONS,
+        (c as int) < MAX_REGIONS,
+        (r as int) < MAX_REGIONS,
+        r != a,
+        r != b,
+        r != c,
+    ensures
+        (((spec_region_bit(a) | spec_region_bit(b)) | spec_region_bit(c)) & spec_region_bit(r)) == 0u16,
+{
+    assert(((((1u16 << (a as u16)) | (1u16 << (b as u16))) | (1u16 << (c as u16))) & (1u16 << (r as u16))) == 0u16)
+        by (bit_vector)
+        requires a < 16u8, b < 16u8, c < 16u8, r < 16u8, r != a, r != b, r != c;
 }
 
 proof fn lemma_mask_sub_zero(m_small: u16, m_big: u16, bit: u16)
@@ -1746,9 +1842,239 @@ proof fn lemma_write_only_in_three_regions_preserves_unmasked(
     };
 }
 
+/// True iff arena cell `idx` belongs to some declared region whose bit is set in `mask`.
+pub open spec fn spec_idx_in_masked_region(regions: Seq<RegionDesc>, mask: u16, idx: int) -> bool {
+    exists|r: int|
+        0 <= r < MAX_REGIONS
+        && (mask & spec_region_bit(r as u8)) != 0u16
+        && regions[r].offset as int <= idx
+        && idx < regions[r].offset as int + regions[r].len as int
+}
+
+/// Whole-arena frame predicate: EVERY arena cell outside all regions in `mask`
+/// (including both unmasked declared regions AND unmapped arena cells outside every region)
+/// is bit-for-bit untouched.
+pub open spec fn spec_arena_frame(
+    regions: Seq<RegionDesc>,
+    old_mem: Seq<i64>,
+    new_mem: Seq<i64>,
+    mask: u16,
+) -> bool {
+    &&& new_mem.len() == old_mem.len()
+    &&& forall|idx: int| 0 <= idx < old_mem.len()
+        && !spec_idx_in_masked_region(regions, mask, idx)
+        ==> new_mem[idx] == old_mem[idx]
+}
+
+pub proof fn lemma_arena_frame_implies_unmasked_preserved(
+    regions: Seq<RegionDesc>,
+    old_mem: Seq<i64>,
+    new_mem: Seq<i64>,
+    mask: u16,
+)
+    requires
+        spec_regions_wf(regions, old_mem.len() as int),
+        spec_arena_frame(regions, old_mem, new_mem, mask),
+    ensures
+        spec_unmasked_preserved(regions, old_mem, new_mem, mask),
+{
+    assert forall|r: int, k: int|
+        0 <= r < MAX_REGIONS
+        && (mask & spec_region_bit(r as u8)) == 0u16
+        && 0 <= k < regions[r].len as int
+        implies #[trigger] spec_region_elem(regions, new_mem, r, k)
+            == spec_region_elem(regions, old_mem, r, k)
+    by {
+        let idx = regions[r].offset as int + k;
+        assert(!spec_idx_in_masked_region(regions, mask, idx)) by {
+            if spec_idx_in_masked_region(regions, mask, idx) {
+                let r2 = choose|r2: int|
+                    0 <= r2 < MAX_REGIONS
+                    && (mask & spec_region_bit(r2 as u8)) != 0u16
+                    && regions[r2].offset as int <= idx
+                    && idx < regions[r2].offset as int + regions[r2].len as int;
+                assert(r2 != r);
+                assert(spec_regions_disjoint_pair(regions[r], regions[r2]));
+                assert(false);
+            }
+        };
+    };
+}
+
+proof fn lemma_arena_frame_trans(
+    regions: Seq<RegionDesc>,
+    m0: Seq<i64>,
+    m1: Seq<i64>,
+    m2: Seq<i64>,
+    mask1: u16,
+    mask2: u16,
+    mask_all: u16,
+)
+    requires
+        spec_arena_frame(regions, m0, m1, mask1),
+        spec_arena_frame(regions, m1, m2, mask2),
+        (mask1 & (!mask_all)) == 0u16,
+        (mask2 & (!mask_all)) == 0u16,
+    ensures
+        spec_arena_frame(regions, m0, m2, mask_all),
+{
+    assert forall|idx: int| 0 <= idx < m0.len() && !spec_idx_in_masked_region(regions, mask_all, idx)
+        implies m2[idx] == m0[idx]
+    by {
+        assert(!spec_idx_in_masked_region(regions, mask1, idx)) by {
+            if spec_idx_in_masked_region(regions, mask1, idx) {
+                let r = choose|r: int|
+                    0 <= r < MAX_REGIONS
+                    && (mask1 & spec_region_bit(r as u8)) != 0u16
+                    && regions[r].offset as int <= idx
+                    && idx < regions[r].offset as int + regions[r].len as int;
+                let bit = spec_region_bit(r as u8);
+                assert((mask_all & bit) != 0u16) by (bit_vector)
+                    requires (mask1 & (!mask_all)) == 0u16, (mask1 & bit) != 0u16;
+                assert(spec_idx_in_masked_region(regions, mask_all, idx));
+            }
+        };
+        assert(!spec_idx_in_masked_region(regions, mask2, idx)) by {
+            if spec_idx_in_masked_region(regions, mask2, idx) {
+                let r = choose|r: int|
+                    0 <= r < MAX_REGIONS
+                    && (mask2 & spec_region_bit(r as u8)) != 0u16
+                    && regions[r].offset as int <= idx
+                    && idx < regions[r].offset as int + regions[r].len as int;
+                let bit = spec_region_bit(r as u8);
+                assert((mask_all & bit) != 0u16) by (bit_vector)
+                    requires (mask2 & (!mask_all)) == 0u16, (mask2 & bit) != 0u16;
+                assert(spec_idx_in_masked_region(regions, mask_all, idx));
+            }
+        };
+        assert(m1[idx] == m0[idx]);
+        assert(m2[idx] == m1[idx]);
+    };
+}
+
+proof fn lemma_write_only_in_region_arena_frame(
+    regions: Seq<RegionDesc>,
+    old_mem: Seq<i64>,
+    new_mem: Seq<i64>,
+    wr: u8,
+)
+    requires
+        regions.len() == MAX_REGIONS,
+        new_mem.len() == old_mem.len(),
+        (wr as int) < MAX_REGIONS,
+        forall|idx: int| 0 <= idx < old_mem.len()
+            && !(regions[wr as int].offset as int <= idx && idx < regions[wr as int].offset as int + regions[wr as int].len as int)
+            ==> new_mem[idx] == old_mem[idx],
+    ensures
+        spec_arena_frame(regions, old_mem, new_mem, spec_region_bit(wr)),
+{
+    let mask = spec_region_bit(wr);
+    lemma_region_bit_self(wr);
+    assert forall|idx: int| 0 <= idx < old_mem.len() && !spec_idx_in_masked_region(regions, mask, idx)
+        implies new_mem[idx] == old_mem[idx]
+    by {
+        if regions[wr as int].offset as int <= idx && idx < regions[wr as int].offset as int + regions[wr as int].len as int {
+            let r = wr as int;
+            assert(0 <= r < MAX_REGIONS && (mask & spec_region_bit(r as u8)) != 0u16);
+            assert(spec_idx_in_masked_region(regions, mask, idx));
+        }
+    };
+}
+
+proof fn lemma_write_only_in_two_regions_arena_frame(
+    regions: Seq<RegionDesc>,
+    old_mem: Seq<i64>,
+    new_mem: Seq<i64>,
+    w1: u8,
+    w2: u8,
+)
+    requires
+        regions.len() == MAX_REGIONS,
+        new_mem.len() == old_mem.len(),
+        (w1 as int) < MAX_REGIONS,
+        (w2 as int) < MAX_REGIONS,
+        forall|idx: int| 0 <= idx < old_mem.len()
+            && !(regions[w1 as int].offset as int <= idx && idx < regions[w1 as int].offset as int + regions[w1 as int].len as int)
+            && !(regions[w2 as int].offset as int <= idx && idx < regions[w2 as int].offset as int + regions[w2 as int].len as int)
+            ==> new_mem[idx] == old_mem[idx],
+    ensures
+        spec_arena_frame(regions, old_mem, new_mem, spec_region_bit(w1) | spec_region_bit(w2)),
+{
+    let mask = spec_region_bit(w1) | spec_region_bit(w2);
+    lemma_region_bit_in_or2(w1, w2);
+    assert forall|idx: int| 0 <= idx < old_mem.len() && !spec_idx_in_masked_region(regions, mask, idx)
+        implies new_mem[idx] == old_mem[idx]
+    by {
+        if regions[w1 as int].offset as int <= idx && idx < regions[w1 as int].offset as int + regions[w1 as int].len as int {
+            let r = w1 as int;
+            assert(0 <= r < MAX_REGIONS && (mask & spec_region_bit(r as u8)) != 0u16);
+            assert(spec_idx_in_masked_region(regions, mask, idx));
+        }
+        if regions[w2 as int].offset as int <= idx && idx < regions[w2 as int].offset as int + regions[w2 as int].len as int {
+            let r = w2 as int;
+            assert(0 <= r < MAX_REGIONS && (mask & spec_region_bit(r as u8)) != 0u16);
+            assert(spec_idx_in_masked_region(regions, mask, idx));
+        }
+    };
+}
+
+proof fn lemma_write_only_in_three_regions_arena_frame(
+    regions: Seq<RegionDesc>,
+    old_mem: Seq<i64>,
+    new_mem: Seq<i64>,
+    w1: u8,
+    w2: u8,
+    w3: u8,
+)
+    requires
+        regions.len() == MAX_REGIONS,
+        new_mem.len() == old_mem.len(),
+        (w1 as int) < MAX_REGIONS,
+        (w2 as int) < MAX_REGIONS,
+        (w3 as int) < MAX_REGIONS,
+        forall|idx: int| 0 <= idx < old_mem.len()
+            && !(regions[w1 as int].offset as int <= idx && idx < regions[w1 as int].offset as int + regions[w1 as int].len as int)
+            && !(regions[w2 as int].offset as int <= idx && idx < regions[w2 as int].offset as int + regions[w2 as int].len as int)
+            && !(regions[w3 as int].offset as int <= idx && idx < regions[w3 as int].offset as int + regions[w3 as int].len as int)
+            ==> new_mem[idx] == old_mem[idx],
+    ensures
+        spec_arena_frame(regions, old_mem, new_mem, spec_region_bit(w1) | spec_region_bit(w2) | spec_region_bit(w3)),
+{
+    let mask = spec_region_bit(w1) | spec_region_bit(w2) | spec_region_bit(w3);
+    lemma_region_bit_in_or3(w1, w2, w3);
+    assert forall|idx: int| 0 <= idx < old_mem.len() && !spec_idx_in_masked_region(regions, mask, idx)
+        implies new_mem[idx] == old_mem[idx]
+    by {
+        if regions[w1 as int].offset as int <= idx && idx < regions[w1 as int].offset as int + regions[w1 as int].len as int {
+            let r = w1 as int;
+            assert(0 <= r < MAX_REGIONS && (mask & spec_region_bit(r as u8)) != 0u16);
+            assert(spec_idx_in_masked_region(regions, mask, idx));
+        }
+        if regions[w2 as int].offset as int <= idx && idx < regions[w2 as int].offset as int + regions[w2 as int].len as int {
+            let r = w2 as int;
+            assert(0 <= r < MAX_REGIONS && (mask & spec_region_bit(r as u8)) != 0u16);
+            assert(spec_idx_in_masked_region(regions, mask, idx));
+        }
+        if regions[w3 as int].offset as int <= idx && idx < regions[w3 as int].offset as int + regions[w3 as int].len as int {
+            let r = w3 as int;
+            assert(0 <= r < MAX_REGIONS && (mask & spec_region_bit(r as u8)) != 0u16);
+            assert(spec_idx_in_masked_region(regions, mask, idx));
+        }
+    };
+}
+
 // ============================================================================
 // Section 4: CerCo + Parallel `(Work W, Span D)` Certificate & Validator
 // ============================================================================
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum RejectV1 {
+    TooManyOps,
+    BadRegions,
+    BadOp,
+    BadRegionShape,
+    BoundOverflow,
+}
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct ProgCert {
@@ -2284,6 +2610,84 @@ fn op_single_span_exec(op: OpV1, regions: &[RegionDesc; MAX_REGIONS]) -> (s: u64
     }
 }
 
+/// Exact decidable `u64` certificate-fit predicate matching `certify_slice`'s checked arithmetic.
+pub open spec fn spec_slice_work_fits_u64(
+    prog: Seq<OpV1>,
+    regions: Seq<RegionDesc>,
+    start: int,
+    end: int,
+) -> bool
+    decreases end - start,
+{
+    if start < 0 || end < start || end > prog.len() {
+        false
+    } else if start == end {
+        true
+    } else {
+        let op = prog[start];
+        match op {
+            OpV1::If { then_len, else_len, .. } => {
+                let t_start = start + 1;
+                let t_end = t_start + then_len as int;
+                let e_end = t_end + else_len as int;
+                if e_end <= end {
+                    let wt = spec_slice_work(prog, regions, t_start, t_end);
+                    let we = spec_slice_work(prog, regions, t_end, e_end);
+                    let br = if wt >= we { wt } else { we };
+                    let wr = spec_slice_work(prog, regions, e_end, end);
+                    &&& spec_slice_work_fits_u64(prog, regions, t_start, t_end)
+                    &&& spec_slice_work_fits_u64(prog, regions, t_end, e_end)
+                    &&& spec_slice_work_fits_u64(prog, regions, e_end, end)
+                    &&& 1nat + br + wr <= u64::MAX as nat
+                } else {
+                    false
+                }
+            }
+            OpV1::Repeat { fuel, body_len, .. } => {
+                let b_start = start + 1;
+                let b_end = b_start + body_len as int;
+                if b_end <= end {
+                    let wb = spec_slice_work(prog, regions, b_start, b_end);
+                    let wr = spec_slice_work(prog, regions, b_end, end);
+                    &&& spec_slice_work_fits_u64(prog, regions, b_start, b_end)
+                    &&& spec_slice_work_fits_u64(prog, regions, b_end, end)
+                    &&& 1nat + wb <= u64::MAX as nat
+                    &&& 1nat + (fuel as nat) * (1nat + wb) + wr <= u64::MAX as nat
+                } else {
+                    false
+                }
+            }
+            _ => {
+                let ow = spec_op_single_work(op, regions);
+                let wr = spec_slice_work(prog, regions, start + 1, end);
+                &&& spec_slice_work_fits_u64(prog, regions, start + 1, end)
+                &&& ow + wr <= u64::MAX as nat
+            }
+        }
+    }
+}
+
+/// Exact deterministic admission / rejection specification for `certify_prog_v1_checked` and `exec_prog_v1`.
+pub open spec fn spec_cert_reject(
+    prog: Seq<OpV1>,
+    regions: Seq<RegionDesc>,
+    mem_len: int,
+) -> Option<RejectV1> {
+    if prog.len() > MAX_PROG_OPS {
+        Some(RejectV1::TooManyOps)
+    } else if !spec_regions_wf(regions, mem_len) {
+        Some(RejectV1::BadRegions)
+    } else if !spec_slice_wf(prog, 0, prog.len() as int) {
+        Some(RejectV1::BadOp)
+    } else if !spec_slice_wf_regions(prog, regions, 0, prog.len() as int) {
+        Some(RejectV1::BadRegionShape)
+    } else if !spec_slice_work_fits_u64(prog, regions, 0, prog.len() as int) {
+        Some(RejectV1::BoundOverflow)
+    } else {
+        None
+    }
+}
+
 fn certify_slice(
     prog: &[OpV1],
     regions: &[RegionDesc; MAX_REGIONS],
@@ -2295,6 +2699,7 @@ fn certify_slice(
         spec_slice_wf(prog@, start as int, end as int),
         forall|r: int| 0 <= r < MAX_REGIONS ==> regions@[r].len <= MAX_REGION_LEN,
     ensures
+        res.is_some() <==> spec_slice_work_fits_u64(prog@, regions@, start as int, end as int),
         match res {
             Some(c) => {
                 &&& c.reads_mask == spec_slice_reads(prog@, start as int, end as int)
@@ -2303,7 +2708,7 @@ fn certify_slice(
                 &&& c.span_bound as nat == spec_slice_span(prog@, regions@, start as int, end as int)
                 &&& c.span_bound <= c.work_bound
             }
-            None => true,
+            None => !spec_slice_work_fits_u64(prog@, regions@, start as int, end as int),
         },
     decreases end - start,
 {
@@ -2361,6 +2766,10 @@ fn certify_slice(
             let loop_w = (fuel as u64).checked_mul(iter_w)?;
             let w1 = 1u64.checked_add(loop_w)?;
             let work = w1.checked_add(cr.work_bound)?;
+            proof {
+                assert((fuel as nat) * (1nat + cb.span_bound as nat) <= (fuel as nat) * (1nat + cb.work_bound as nat))
+                    by (nonlinear_arith) requires cb.span_bound <= cb.work_bound;
+            }
             let iter_s = 1u64.checked_add(cb.span_bound)?;
             let loop_s = (fuel as u64).checked_mul(iter_s)?;
             let s1 = 1u64.checked_add(loop_s)?;
@@ -2402,41 +2811,76 @@ fn certify_slice(
     }
 }
 
-/// Gate-8 total validator + CerCo `(Work W, Span D)` certifier.
-pub fn certify_prog_v1(
+/// Gate-8 total validator + CerCo `(Work W, Span D)` certifier with explicit `RejectV1` reasons.
+pub fn certify_prog_v1_checked(
     prog: &[OpV1],
     regions: &[RegionDesc; MAX_REGIONS],
     mem_len: usize,
-) -> (res: Option<ProgCert>)
+) -> (res: Result<ProgCert, RejectV1>)
     ensures
+        res.is_ok() <==> spec_cert_reject(prog@, regions@, mem_len as int).is_none(),
         match res {
-            Some(c) => {
+            Ok(c) => {
                 &&& prog.len() <= MAX_PROG_OPS
                 &&& spec_regions_wf(regions@, mem_len as int)
                 &&& spec_slice_wf(prog@, 0, prog.len() as int)
                 &&& spec_slice_wf_regions(prog@, regions@, 0, prog.len() as int)
+                &&& spec_slice_work_fits_u64(prog@, regions@, 0, prog.len() as int)
                 &&& c.reads_mask == spec_slice_reads(prog@, 0, prog.len() as int)
                 &&& c.writes_mask == spec_slice_writes(prog@, 0, prog.len() as int)
                 &&& c.work_bound as nat == spec_slice_work(prog@, regions@, 0, prog.len() as int)
                 &&& c.span_bound as nat == spec_slice_span(prog@, regions@, 0, prog.len() as int)
                 &&& c.span_bound <= c.work_bound
             }
-            None => true,
+            Err(rej) => spec_cert_reject(prog@, regions@, mem_len as int) == Some(rej),
         },
 {
     if prog.len() > MAX_PROG_OPS {
-        return None;
+        return Err(RejectV1::TooManyOps);
     }
     if !check_regions_wf(regions, mem_len) {
-        return None;
+        return Err(RejectV1::BadRegions);
     }
     if !check_slice_wf(prog, 0, prog.len()) {
-        return None;
+        return Err(RejectV1::BadOp);
     }
     if !check_slice_wf_regions(prog, regions, 0, prog.len()) {
-        return None;
+        return Err(RejectV1::BadRegionShape);
     }
-    certify_slice(prog, regions, 0, prog.len())
+    match certify_slice(prog, regions, 0, prog.len()) {
+        Some(c) => Ok(c),
+        None => Err(RejectV1::BoundOverflow),
+    }
+}
+
+/// Gate-8 total validator + CerCo `(Work W, Span D)` certifier (`Option` view with exact `<==>`).
+pub fn certify_prog_v1(
+    prog: &[OpV1],
+    regions: &[RegionDesc; MAX_REGIONS],
+    mem_len: usize,
+) -> (res: Option<ProgCert>)
+    ensures
+        res.is_some() <==> spec_cert_reject(prog@, regions@, mem_len as int).is_none(),
+        match res {
+            Some(c) => {
+                &&& prog.len() <= MAX_PROG_OPS
+                &&& spec_regions_wf(regions@, mem_len as int)
+                &&& spec_slice_wf(prog@, 0, prog.len() as int)
+                &&& spec_slice_wf_regions(prog@, regions@, 0, prog.len() as int)
+                &&& spec_slice_work_fits_u64(prog@, regions@, 0, prog.len() as int)
+                &&& c.reads_mask == spec_slice_reads(prog@, 0, prog.len() as int)
+                &&& c.writes_mask == spec_slice_writes(prog@, 0, prog.len() as int)
+                &&& c.work_bound as nat == spec_slice_work(prog@, regions@, 0, prog.len() as int)
+                &&& c.span_bound as nat == spec_slice_span(prog@, regions@, 0, prog.len() as int)
+                &&& c.span_bound <= c.work_bound
+            }
+            None => spec_cert_reject(prog@, regions@, mem_len as int).is_some(),
+        },
+{
+    match certify_prog_v1_checked(prog, regions, mem_len) {
+        Ok(c) => Some(c),
+        Err(_) => None,
+    }
 }
 
 // ============================================================================
@@ -2492,12 +2936,14 @@ pub open spec fn spec_prefix_le_suffix_kt(mem: Seq<i64>, k_off: int, t_off: int,
         #[trigger] spec_kt_le(mem, k_off, t_off, a, b)
 }
 
+#[verifier::opaque]
 pub open spec fn spec_is_perm(p: Seq<int>, n: int) -> bool {
     &&& p.len() == n
     &&& forall|i: int| 0 <= i < n ==> 0 <= #[trigger] p[i] < n
     &&& forall|i: int, j: int| 0 <= i < j < n ==> p[i] != p[j]
 }
 
+#[verifier::opaque]
 pub open spec fn spec_permuted_by(
     old_m: Seq<i64>,
     new_m: Seq<i64>,
@@ -2529,6 +2975,8 @@ proof fn lemma_perm_id(m: Seq<i64>, off: int, n: int)
         spec_is_perm(spec_perm_id(n), n),
         spec_permuted_by(m, m, off, n, spec_perm_id(n)),
 {
+    reveal(spec_is_perm);
+    reveal(spec_permuted_by);
 }
 
 proof fn lemma_swap_keeps_perm(
@@ -2554,6 +3002,8 @@ proof fn lemma_swap_keeps_perm(
         spec_is_perm(spec_perm_swap(p, a, b), n),
         spec_permuted_by(orig, post, off, n, spec_perm_swap(p, a, b)),
 {
+    reveal(spec_is_perm);
+    reveal(spec_permuted_by);
     let ps = spec_perm_swap(p, a, b);
     assert(ps.len() == n);
     assert forall|i: int| 0 <= i < n implies 0 <= #[trigger] ps[i] < n by {
@@ -2612,6 +3062,8 @@ proof fn lemma_perm_compose(
         spec_is_perm(spec_perm_compose(p1, p2), n),
         spec_permuted_by(m0, m2, off, n, spec_perm_compose(p1, p2)),
 {
+    reveal(spec_is_perm);
+    reveal(spec_permuted_by);
     let pc = spec_perm_compose(p1, p2);
     assert(pc.len() == n);
     assert forall|i: int| 0 <= i < n implies 0 <= #[trigger] pc[i] < n by {
@@ -2647,6 +3099,7 @@ pub proof fn lemma_perm_surjective(p: Seq<int>, n: int, target: int)
         exists|i: int| 0 <= i < n && #[trigger] p[i] == target,
     decreases n,
 {
+    reveal(spec_is_perm);
     if n == 0 {
         return;
     }
@@ -2751,6 +3204,8 @@ proof fn lemma_stable_sort_unique_prefix(
         forall|i: int| 0 <= i < k ==> p1[i] == p2[i],
     decreases k,
 {
+    reveal(spec_is_perm);
+    reveal(spec_permuted_by);
     if k == 0 {
         return;
     }
@@ -2823,6 +3278,8 @@ pub proof fn lemma_stable_sort_unique(
         forall|i: int| 0 <= i < n ==> #[trigger] spec_at(m1, t_off, i) == spec_at(m2, t_off, i),
         has_payload ==> forall|i: int| 0 <= i < n ==> #[trigger] spec_at(m1, p_off, i) == spec_at(m2, p_off, i),
 {
+    reveal(spec_is_perm);
+    reveal(spec_permuted_by);
     lemma_stable_sort_unique_prefix(orig, m1, m2, k_off, t_off, n, p1, p2, n);
     assert(p1 =~= p2);
     assert forall|i: int| 0 <= i < n implies #[trigger] spec_at(m1, k_off, i) == spec_at(m2, k_off, i) by {
@@ -2915,7 +3372,7 @@ fn swap_kpt(
             && !(k_off as int <= idx && idx < k_off as int + k_len as int)
             && !(t_off as int <= idx && idx < t_off as int + k_len as int)
             && !((has_payload) && (p_off as int <= idx && idx < p_off as int + k_len as int))
-            ==> final(mem)[idx] == old(mem)[idx],
+            ==> #[trigger] final(mem)[idx] == old(mem)[idx],
 {
     let ka = mem[k_off + a];
     let kb = mem[k_off + b];
@@ -3045,6 +3502,96 @@ proof fn lemma_sift_swap_restores_heap_kt(
     }
 }
 
+proof fn lemma_sift_perm_and_frame_step(
+    orig_mem: Seq<i64>,
+    pre: Seq<i64>,
+    post: Seq<i64>,
+    k_off: int,
+    k_len: int,
+    p_off: int,
+    t_off: int,
+    has_payload: bool,
+    heap_len: int,
+    old_q: Seq<int>,
+    cur: int,
+    largest: int,
+) -> (new_q: Seq<int>)
+    requires
+        0 <= cur < heap_len <= k_len <= MAX_REGION_LEN as int,
+        0 <= largest < heap_len,
+        pre.len() == orig_mem.len(),
+        post.len() == orig_mem.len(),
+        0 <= k_off && k_off + k_len <= orig_mem.len(),
+        0 <= t_off && t_off + k_len <= orig_mem.len(),
+        !has_payload || (0 <= p_off && p_off + k_len <= orig_mem.len()),
+        old_q.len() == k_len,
+        spec_is_perm(old_q, k_len),
+        forall|j: int| 0 <= j < heap_len ==> 0 <= #[trigger] old_q[j] < heap_len,
+        forall|j: int| heap_len <= j < k_len ==> #[trigger] old_q[j] == j,
+        spec_permuted_by(orig_mem, pre, k_off, k_len, old_q),
+        spec_permuted_by(orig_mem, pre, t_off, k_len, old_q),
+        has_payload ==> spec_permuted_by(orig_mem, pre, p_off, k_len, old_q),
+        spec_at(post, k_off, cur) == spec_at(pre, k_off, largest),
+        spec_at(post, k_off, largest) == spec_at(pre, k_off, cur),
+        forall|i: int| 0 <= i < k_len && i != cur && i != largest ==>
+            #[trigger] spec_at(post, k_off, i) == spec_at(pre, k_off, i),
+        spec_at(post, t_off, cur) == spec_at(pre, t_off, largest),
+        spec_at(post, t_off, largest) == spec_at(pre, t_off, cur),
+        forall|i: int| 0 <= i < k_len && i != cur && i != largest ==>
+            #[trigger] spec_at(post, t_off, i) == spec_at(pre, t_off, i),
+        has_payload ==> (
+            spec_at(post, p_off, cur) == spec_at(pre, p_off, largest)
+            && spec_at(post, p_off, largest) == spec_at(pre, p_off, cur)
+            && (forall|i: int| 0 <= i < k_len && i != cur && i != largest ==>
+                #[trigger] spec_at(post, p_off, i) == spec_at(pre, p_off, i))
+        ),
+        forall|idx: int| 0 <= idx < orig_mem.len()
+            && !(k_off <= idx && idx < k_off + k_len)
+            && !(t_off <= idx && idx < t_off + k_len)
+            && !(has_payload && p_off <= idx && idx < p_off + k_len)
+            ==> #[trigger] pre[idx] == orig_mem[idx],
+        forall|idx: int| 0 <= idx < orig_mem.len()
+            && !(k_off <= idx && idx < k_off + k_len)
+            && !(t_off <= idx && idx < t_off + k_len)
+            && !(has_payload && p_off <= idx && idx < p_off + k_len)
+            ==> #[trigger] post[idx] == pre[idx],
+    ensures
+        new_q == spec_perm_swap(old_q, cur, largest),
+        new_q.len() == k_len,
+        spec_is_perm(new_q, k_len),
+        forall|j: int| 0 <= j < heap_len ==> 0 <= #[trigger] new_q[j] < heap_len,
+        forall|j: int| heap_len <= j < k_len ==> #[trigger] new_q[j] == j,
+        spec_permuted_by(orig_mem, post, k_off, k_len, new_q),
+        spec_permuted_by(orig_mem, post, t_off, k_len, new_q),
+        has_payload ==> spec_permuted_by(orig_mem, post, p_off, k_len, new_q),
+        forall|idx: int| 0 <= idx < orig_mem.len()
+            && !(k_off <= idx && idx < k_off + k_len)
+            && !(t_off <= idx && idx < t_off + k_len)
+            && !(has_payload && p_off <= idx && idx < p_off + k_len)
+            ==> #[trigger] post[idx] == orig_mem[idx],
+{
+    let q = spec_perm_swap(old_q, cur, largest);
+    lemma_swap_keeps_perm(orig_mem, pre, post, k_off, k_len, old_q, cur, largest);
+    lemma_swap_keeps_perm(orig_mem, pre, post, t_off, k_len, old_q, cur, largest);
+    if has_payload {
+        lemma_swap_keeps_perm(orig_mem, pre, post, p_off, k_len, old_q, cur, largest);
+    }
+    assert forall|j: int| 0 <= j < heap_len implies 0 <= #[trigger] q[j] < heap_len by {
+        if j == cur {
+            assert(q[j] == old_q[largest]);
+        } else if j == largest {
+            assert(q[j] == old_q[cur]);
+        } else {
+            assert(q[j] == old_q[j]);
+        }
+    };
+    assert forall|j: int| heap_len <= j < k_len implies #[trigger] q[j] == j by {
+        assert(j != cur && j != largest);
+        assert(q[j] == old_q[j]);
+    };
+    q
+}
+
 /// Sift down element at `root` within `(key, tag)` max-heap `[0..heap_len)`.
 /// Proves exact max-heap restoration, simultaneous permutation `q` on `key`, `tag`, and
 /// optional `payload`, untouched suffix `[heap_len..k_len)`, memory isolation outside
@@ -3075,6 +3622,7 @@ fn sift_down_kpt(
     ensures
         final(mem).len() == old(mem).len(),
         spec_is_max_heap_kt(final(mem)@, k_off as int, t_off as int, root as int, heap_len as int),
+        out.1@.len() == k_len as int,
         spec_is_perm(out.1@, k_len as int),
         forall|j: int| 0 <= j < heap_len as int ==> 0 <= #[trigger] out.1@[j] < heap_len as int,
         forall|j: int| heap_len as int <= j < k_len as int ==> #[trigger] out.1@[j] == j,
@@ -3085,7 +3633,7 @@ fn sift_down_kpt(
             && !(k_off as int <= idx && idx < k_off as int + k_len as int)
             && !(t_off as int <= idx && idx < t_off as int + k_len as int)
             && !((has_payload) && (p_off as int <= idx && idx < p_off as int + k_len as int))
-            ==> final(mem)[idx] == old(mem)[idx],
+            ==> #[trigger] final(mem)[idx] == old(mem)[idx],
         out.0 <= max_sift,
 {
     let ghost orig_mem = mem@;
@@ -3125,6 +3673,7 @@ fn sift_down_kpt(
                 &&& (l < heap_len as int ==> spec_kt_le(mem@, k_off as int, t_off as int, l, p))
                 &&& (r < heap_len as int ==> spec_kt_le(mem@, k_off as int, t_off as int, r, p))
             },
+            q.len() == k_len as int,
             spec_is_perm(q, k_len as int),
             forall|j: int| 0 <= j < heap_len as int ==> 0 <= #[trigger] q[j] < heap_len as int,
             forall|j: int| heap_len as int <= j < k_len as int ==> #[trigger] q[j] == j,
@@ -3135,7 +3684,7 @@ fn sift_down_kpt(
                 && !(k_off as int <= idx && idx < k_off as int + k_len as int)
                 && !(t_off as int <= idx && idx < t_off as int + k_len as int)
                 && !((has_payload) && (p_off as int <= idx && idx < p_off as int + k_len as int))
-                ==> mem[idx] == orig_mem[idx],
+                ==> #[trigger] mem[idx] == orig_mem[idx],
             span_rem >= 1,
             (heap_len as int) <= (cur as int + 1) * (span_rem as int),
             steps + spec_ceil_log2(span_rem as nat) + 1nat <= max_sift as nat,
@@ -3167,26 +3716,12 @@ fn sift_down_kpt(
         swap_kpt(mem, k_off, k_len, p_off, t_off, has_payload, cur, largest);
         let next_span: u64 = (span_rem / 2u64) + (span_rem % 2u64);
         proof {
-            // 1. Update permutation witness q across key, tag, and optional payload
-            q = spec_perm_swap(old_q, cur as int, largest as int);
-            lemma_swap_keeps_perm(orig_mem, pre, mem@, k_off as int, k_len as int, old_q, cur as int, largest as int);
-            lemma_swap_keeps_perm(orig_mem, pre, mem@, t_off as int, k_len as int, old_q, cur as int, largest as int);
-            if has_payload {
-                lemma_swap_keeps_perm(orig_mem, pre, mem@, p_off as int, k_len as int, old_q, cur as int, largest as int);
-            }
-            assert forall|j: int| 0 <= j < heap_len as int implies 0 <= #[trigger] q[j] < heap_len as int by {
-                if j == cur as int {
-                    assert(q[j] == old_q[largest as int]);
-                } else if j == largest as int {
-                    assert(q[j] == old_q[cur as int]);
-                } else {
-                    assert(q[j] == old_q[j]);
-                }
-            };
-            assert forall|j: int| heap_len as int <= j < k_len as int implies #[trigger] q[j] == j by {
-                assert(j != cur as int && j != largest as int);
-                assert(q[j] == old_q[j]);
-            };
+            // 1. Update permutation witness q & frame via extracted helper lemma
+            q = lemma_sift_perm_and_frame_step(
+                orig_mem, pre, mem@,
+                k_off as int, k_len as int, p_off as int, t_off as int,
+                has_payload, heap_len as int, old_q, cur as int, largest as int,
+            );
 
             // 2. Restore heap invariant & parent invariant via extracted helper lemma
             lemma_sift_swap_restores_heap_kt(
@@ -3215,6 +3750,202 @@ fn sift_down_kpt(
         steps = steps + 1u64;
         span_rem = next_span;
     }
+}
+
+proof fn lemma_heapsort_extract_order(
+    pre_swap: Seq<i64>,
+    post_swap: Seq<i64>,
+    post_sift: Seq<i64>,
+    k_off: int,
+    t_off: int,
+    k_len: int,
+    new_end: int,
+    q: Seq<int>,
+)
+    requires
+        1 <= new_end < k_len,
+        spec_at(post_swap, k_off, 0) == spec_at(pre_swap, k_off, new_end),
+        spec_at(post_swap, k_off, new_end) == spec_at(pre_swap, k_off, 0),
+        forall|i: int| 0 <= i < k_len && i != 0 && i != new_end ==>
+            #[trigger] spec_at(post_swap, k_off, i) == spec_at(pre_swap, k_off, i),
+        spec_at(post_swap, t_off, 0) == spec_at(pre_swap, t_off, new_end),
+        spec_at(post_swap, t_off, new_end) == spec_at(pre_swap, t_off, 0),
+        forall|i: int| 0 <= i < k_len && i != 0 && i != new_end ==>
+            #[trigger] spec_at(post_swap, t_off, i) == spec_at(pre_swap, t_off, i),
+        forall|j: int| 0 <= j < new_end + 1 ==> #[trigger] spec_kt_le(pre_swap, k_off, t_off, j, 0),
+        spec_sorted_range_kt(pre_swap, k_off, t_off, new_end + 1, k_len),
+        forall|a: int, b: int| 0 <= a < new_end + 1 && new_end + 1 <= b < k_len ==>
+            #[trigger] spec_kt_le(pre_swap, k_off, t_off, a, b),
+        q.len() == k_len,
+        forall|j: int| 0 <= j < new_end ==> 0 <= #[trigger] q[j] < new_end,
+        forall|j: int| new_end <= j < k_len ==> #[trigger] q[j] == j,
+        spec_permuted_by(post_swap, post_sift, k_off, k_len, q),
+        spec_permuted_by(post_swap, post_sift, t_off, k_len, q),
+    ensures
+        spec_sorted_range_kt(post_sift, k_off, t_off, new_end, k_len),
+        forall|a: int, b: int| 0 <= a < new_end && new_end <= b < k_len ==>
+            #[trigger] spec_kt_le(post_sift, k_off, t_off, a, b),
+{
+    reveal(spec_permuted_by);
+    assert(q[new_end] == new_end);
+    assert(spec_at(post_sift, k_off, new_end) == spec_at(post_swap, k_off, new_end));
+    assert(spec_at(post_sift, t_off, new_end) == spec_at(post_swap, t_off, new_end));
+    assert(spec_at(post_swap, k_off, new_end) == spec_at(pre_swap, k_off, 0));
+    assert(spec_at(post_swap, t_off, new_end) == spec_at(pre_swap, t_off, 0));
+
+    assert forall|j: int| 0 <= j < new_end implies
+        #[trigger] spec_kt_le(post_swap, k_off, t_off, j, new_end)
+    by {
+        if j == 0 {
+            assert(spec_at(post_swap, k_off, 0) == spec_at(pre_swap, k_off, new_end));
+            assert(spec_at(post_swap, t_off, 0) == spec_at(pre_swap, t_off, new_end));
+            assert(spec_kt_le(pre_swap, k_off, t_off, new_end, 0));
+        } else {
+            assert(spec_at(post_swap, k_off, j) == spec_at(pre_swap, k_off, j));
+            assert(spec_at(post_swap, t_off, j) == spec_at(pre_swap, t_off, j));
+            assert(spec_kt_le(pre_swap, k_off, t_off, j, 0));
+        }
+    };
+
+    assert forall|j: int| 0 <= j < new_end implies
+        #[trigger] spec_kt_le(post_sift, k_off, t_off, j, new_end)
+    by {
+        let src = q[j];
+        assert(0 <= src < new_end);
+        assert(spec_at(post_sift, k_off, j) == spec_at(post_swap, k_off, src));
+        assert(spec_at(post_sift, t_off, j) == spec_at(post_swap, t_off, src));
+        assert(spec_kt_le(post_swap, k_off, t_off, src, new_end));
+    };
+
+    assert forall|a: int, b: int| new_end <= a < b < k_len
+        implies #[trigger] spec_kt_le(post_sift, k_off, t_off, a, b)
+    by {
+        assert(q[a] == a && q[b] == b);
+        assert(spec_at(post_sift, k_off, a) == spec_at(post_swap, k_off, a));
+        assert(spec_at(post_sift, t_off, a) == spec_at(post_swap, t_off, a));
+        assert(spec_at(post_sift, k_off, b) == spec_at(post_swap, k_off, b));
+        assert(spec_at(post_sift, t_off, b) == spec_at(post_swap, t_off, b));
+        if a == new_end {
+            assert(spec_at(post_swap, k_off, b) == spec_at(pre_swap, k_off, b));
+            assert(spec_at(post_swap, t_off, b) == spec_at(pre_swap, t_off, b));
+            assert(spec_kt_le(pre_swap, k_off, t_off, 0, b));
+        } else {
+            assert(spec_at(post_swap, k_off, a) == spec_at(pre_swap, k_off, a));
+            assert(spec_at(post_swap, t_off, a) == spec_at(pre_swap, t_off, a));
+            assert(spec_at(post_swap, k_off, b) == spec_at(pre_swap, k_off, b));
+            assert(spec_at(post_swap, t_off, b) == spec_at(pre_swap, t_off, b));
+            assert(spec_kt_le(pre_swap, k_off, t_off, a, b));
+        }
+    };
+
+    assert forall|a: int, b: int| 0 <= a < new_end && new_end <= b < k_len
+        implies #[trigger] spec_kt_le(post_sift, k_off, t_off, a, b)
+    by {
+        assert(spec_kt_le(post_sift, k_off, t_off, a, new_end));
+        if b > new_end {
+            assert(spec_kt_le(post_sift, k_off, t_off, new_end, b));
+        }
+    };
+}
+
+proof fn lemma_heapsort_init_perm(
+    orig_mem: Seq<i64>,
+    m_tagged: Seq<i64>,
+    k_off: int,
+    k_len: int,
+    p_off: int,
+    t_off: int,
+    has_payload: bool,
+)
+    requires
+        0 <= k_len,
+        0 <= k_off && k_off + k_len <= orig_mem.len(),
+        0 <= t_off && t_off + k_len <= orig_mem.len(),
+        !has_payload || (0 <= p_off && p_off + k_len <= orig_mem.len()),
+        k_len == 0 || (k_off + k_len <= t_off) || (t_off + k_len <= k_off),
+        !has_payload || k_len == 0 || (t_off + k_len <= p_off) || (p_off + k_len <= t_off),
+        m_tagged.len() == orig_mem.len(),
+        forall|idx: int| 0 <= idx < orig_mem.len()
+            && !(t_off <= idx && idx < t_off + k_len)
+            ==> m_tagged[idx] == orig_mem[idx],
+    ensures
+        spec_is_perm(spec_perm_id(k_len), k_len),
+        spec_permuted_by(orig_mem, m_tagged, k_off, k_len, spec_perm_id(k_len)),
+        spec_permuted_by(m_tagged, m_tagged, t_off, k_len, spec_perm_id(k_len)),
+        has_payload ==> spec_permuted_by(orig_mem, m_tagged, p_off, k_len, spec_perm_id(k_len)),
+{
+    let perm = spec_perm_id(k_len);
+    reveal(spec_is_perm);
+    reveal(spec_permuted_by);
+    assert forall|j: int| 0 <= j < k_len implies #[trigger] spec_at(m_tagged, k_off, j) == spec_at(orig_mem, k_off, perm[j]) by {
+        let idx = k_off + j;
+        assert(!(t_off <= idx && idx < t_off + k_len));
+    };
+    if has_payload {
+        assert forall|j: int| 0 <= j < k_len implies #[trigger] spec_at(m_tagged, p_off, j) == spec_at(orig_mem, p_off, perm[j]) by {
+            let idx = p_off + j;
+            assert(!(t_off <= idx && idx < t_off + k_len));
+        };
+    }
+}
+
+proof fn lemma_heapsort_finalize(
+    m_tagged: Seq<i64>,
+    final_mem: Seq<i64>,
+    k_off: int,
+    t_off: int,
+    k_len: int,
+    end: int,
+    perm: Seq<int>,
+)
+    requires
+        2 <= k_len,
+        end == 1,
+        spec_is_perm(perm, k_len),
+        spec_permuted_by(m_tagged, final_mem, t_off, k_len, perm),
+        forall|j: int| 0 <= j < k_len ==> #[trigger] spec_at(m_tagged, t_off, j) == j,
+        spec_sorted_range_kt(final_mem, k_off, t_off, end, k_len),
+        forall|a: int, b: int| 0 <= a < end && end <= b < k_len ==>
+            #[trigger] spec_kt_le(final_mem, k_off, t_off, a, b),
+    ensures
+        forall|j: int| 0 <= j < k_len ==> #[trigger] spec_at(final_mem, t_off, j) == perm[j],
+        spec_strict_sorted_kt(final_mem, k_off, t_off, k_len),
+        spec_sorted_range(final_mem, k_off, 0, k_len),
+{
+    reveal(spec_is_perm);
+    reveal(spec_permuted_by);
+    assert forall|j: int| 0 <= j < k_len implies #[trigger] spec_at(final_mem, t_off, j) == perm[j] by {
+        let p = perm[j];
+        assert(0 <= p < k_len);
+        assert(spec_at(final_mem, t_off, j) == spec_at(m_tagged, t_off, p));
+        assert(spec_at(m_tagged, t_off, p) == p);
+    };
+    assert(spec_sorted_range_kt(final_mem, k_off, t_off, 0, k_len)) by {
+        assert forall|a: int, b: int| 0 <= a < b < k_len
+            implies #[trigger] spec_kt_le(final_mem, k_off, t_off, a, b)
+        by {
+            if a == 0 {
+                assert(0 <= 0 < end && end <= b < k_len);
+            }
+        };
+    };
+    assert(spec_strict_sorted_kt(final_mem, k_off, t_off, k_len)) by {
+        assert forall|a: int, b: int| 0 <= a < b < k_len
+            implies #[trigger] spec_kt_lt(final_mem, k_off, t_off, a, b)
+        by {
+            assert(spec_kt_le(final_mem, k_off, t_off, a, b));
+            assert(spec_at(final_mem, t_off, a) == perm[a]);
+            assert(spec_at(final_mem, t_off, b) == perm[b]);
+            assert(perm[a] != perm[b]);
+        };
+    };
+    assert(spec_sorted_range(final_mem, k_off, 0, k_len)) by {
+        assert forall|a: int, b: int| 0 <= a < b < k_len
+            implies #[trigger] spec_at(final_mem, k_off, a) <= #[trigger] spec_at(final_mem, k_off, b)
+        by {
+            assert(spec_kt_lt(final_mem, k_off, t_off, a, b));
+        };
+    };
 }
 
 /// Proved stable in-place O(n log n) heapsort on `key` using `tag` for original-index
@@ -3259,11 +3990,15 @@ fn sort_region_stable(
 {
     let ghost orig_mem = mem@;
     if k_len == 0 {
+        proof {
+            lemma_heapsort_init_perm(orig_mem, mem@, k_off as int, 0, p_off as int, t_off as int, has_payload);
+        }
         return (1u64, Ghost(spec_perm_id(0)));
     }
     if k_len == 1 {
         mem[t_off] = 0i64;
         proof {
+            lemma_heapsort_init_perm(orig_mem, mem@, k_off as int, 1, p_off as int, t_off as int, has_payload);
             assert(spec_ceil_log2(1nat) == 0nat);
         }
         return (2u64, Ghost(spec_perm_id(1)));
@@ -3310,21 +4045,7 @@ fn sort_region_stable(
     let ghost m_tagged = mem@;
     let ghost mut perm: Seq<int> = spec_perm_id(k_len as int);
     proof {
-        assert(spec_permuted_by(orig_mem, m_tagged, k_off as int, k_len as int, perm)) by {
-            assert forall|j: int| 0 <= j < k_len as int implies #[trigger] spec_at(m_tagged, k_off as int, j) == spec_at(orig_mem, k_off as int, perm[j]) by {
-                let idx = k_off as int + j;
-                assert(!(t_off as int <= idx && idx < t_off as int + k_len as int));
-            };
-        };
-        if has_payload {
-            assert(spec_permuted_by(orig_mem, m_tagged, p_off as int, k_len as int, perm)) by {
-                assert forall|j: int| 0 <= j < k_len as int implies #[trigger] spec_at(m_tagged, p_off as int, j) == spec_at(orig_mem, p_off as int, perm[j]) by {
-                    let idx = p_off as int + j;
-                    assert(!(t_off as int <= idx && idx < t_off as int + k_len as int));
-                };
-            };
-        }
-        lemma_perm_id(m_tagged, t_off as int, k_len as int);
+        lemma_heapsort_init_perm(orig_mem, m_tagged, k_off as int, k_len as int, p_off as int, t_off as int, has_payload);
         assert(spec_ceil_log2(k_len as nat) >= 1nat);
     }
 
@@ -3458,71 +4179,10 @@ fn sort_region_stable(
             if has_payload {
                 lemma_perm_compose(orig_mem, post_swap, mem@, p_off as int, k_len as int, perm_mid, q@);
             }
-
-            // Pivot at new_end equals old root 0
-            assert(q@[new_end as int] == new_end as int);
-            assert(spec_at(mem@, k_off as int, new_end as int) == spec_at(post_swap, k_off as int, new_end as int));
-            assert(spec_at(mem@, t_off as int, new_end as int) == spec_at(post_swap, t_off as int, new_end as int));
-            assert(spec_at(post_swap, k_off as int, new_end as int) == spec_at(pre_swap, k_off as int, 0));
-            assert(spec_at(post_swap, t_off as int, new_end as int) == spec_at(pre_swap, t_off as int, 0));
-
-            // Every element in [0..new_end) in post_swap is <= pivot at new_end
-            assert forall|j: int| 0 <= j < new_end as int implies
-                #[trigger] spec_kt_le(post_swap, k_off as int, t_off as int, j, new_end as int)
-            by {
-                if j == 0 {
-                    assert(spec_at(post_swap, k_off as int, 0) == spec_at(pre_swap, k_off as int, new_end as int));
-                    assert(spec_at(post_swap, t_off as int, 0) == spec_at(pre_swap, t_off as int, new_end as int));
-                    assert(spec_kt_le(pre_swap, k_off as int, t_off as int, new_end as int, 0));
-                } else {
-                    assert(spec_at(post_swap, k_off as int, j) == spec_at(pre_swap, k_off as int, j));
-                    assert(spec_at(post_swap, t_off as int, j) == spec_at(pre_swap, t_off as int, j));
-                    assert(spec_kt_le(pre_swap, k_off as int, t_off as int, j, 0));
-                }
-            };
-
-            // Every element in [0..new_end) after sift came from q@[j] in [0..new_end) of post_swap, so <= pivot!
-            assert forall|j: int| 0 <= j < new_end as int implies
-                #[trigger] spec_kt_le(mem@, k_off as int, t_off as int, j, new_end as int)
-            by {
-                let src = q@[j];
-                assert(0 <= src < new_end as int);
-                assert(spec_at(mem@, k_off as int, j) == spec_at(post_swap, k_off as int, src));
-                assert(spec_at(mem@, t_off as int, j) == spec_at(post_swap, t_off as int, src));
-                assert(spec_kt_le(post_swap, k_off as int, t_off as int, src, new_end as int));
-            };
-
-            // Sortedness of [new_end .. k_len]
-            assert forall|a: int, b: int| new_end as int <= a < b < k_len as int
-                implies #[trigger] spec_kt_le(mem@, k_off as int, t_off as int, a, b)
-            by {
-                assert(q@[a] == a && q@[b] == b);
-                assert(spec_at(mem@, k_off as int, a) == spec_at(post_swap, k_off as int, a));
-                assert(spec_at(mem@, t_off as int, a) == spec_at(post_swap, t_off as int, a));
-                assert(spec_at(mem@, k_off as int, b) == spec_at(post_swap, k_off as int, b));
-                assert(spec_at(mem@, t_off as int, b) == spec_at(post_swap, t_off as int, b));
-                if a == new_end as int {
-                    assert(spec_at(post_swap, k_off as int, b) == spec_at(pre_swap, k_off as int, b));
-                    assert(spec_at(post_swap, t_off as int, b) == spec_at(pre_swap, t_off as int, b));
-                    assert(spec_kt_le(pre_swap, k_off as int, t_off as int, 0, b));
-                } else {
-                    assert(spec_at(post_swap, k_off as int, a) == spec_at(pre_swap, k_off as int, a));
-                    assert(spec_at(post_swap, t_off as int, a) == spec_at(pre_swap, t_off as int, a));
-                    assert(spec_at(post_swap, k_off as int, b) == spec_at(pre_swap, k_off as int, b));
-                    assert(spec_at(post_swap, t_off as int, b) == spec_at(pre_swap, t_off as int, b));
-                    assert(spec_kt_le(pre_swap, k_off as int, t_off as int, a, b));
-                }
-            };
-
-            // Prefix [0..new_end) <= suffix [new_end..k_len)
-            assert forall|a: int, b: int| 0 <= a < new_end as int && new_end as int <= b < k_len as int
-                implies #[trigger] spec_kt_le(mem@, k_off as int, t_off as int, a, b)
-            by {
-                assert(spec_kt_le(mem@, k_off as int, t_off as int, a, new_end as int));
-                if b > new_end as int {
-                    assert(spec_kt_le(mem@, k_off as int, t_off as int, new_end as int, b));
-                }
-            };
+            lemma_heapsort_extract_order(
+                pre_swap, post_swap, mem@,
+                k_off as int, t_off as int, k_len as int, new_end as int, q@,
+            );
 
             assert(((k_len - new_end) as nat) * (max_sift as nat + 1nat)
                 == ((k_len - end) as nat) * (max_sift as nat + 1nat) + (max_sift as nat + 1nat)) by (nonlinear_arith)
@@ -3536,40 +4196,7 @@ fn sort_region_stable(
     }
 
     proof {
-        // Tag region holds exact original indices `perm`
-        assert forall|j: int| 0 <= j < k_len as int implies #[trigger] spec_at(mem@, t_off as int, j) == perm[j] by {
-            let p = perm[j];
-            assert(0 <= p < k_len as int);
-            assert(spec_at(mem@, t_off as int, j) == spec_at(m_tagged, t_off as int, p));
-            assert(spec_at(m_tagged, t_off as int, p) == p);
-        };
-        // Full range [0..k_len) is sorted in (key, tag) order, hence strictly sorted (distinct tags)
-        assert(spec_sorted_range_kt(mem@, k_off as int, t_off as int, 0, k_len as int)) by {
-            assert forall|a: int, b: int| 0 <= a < b < k_len as int
-                implies #[trigger] spec_kt_le(mem@, k_off as int, t_off as int, a, b)
-            by {
-                if a == 0 {
-                    assert(0 <= 0 < end as int && end as int <= b < k_len as int);
-                }
-            };
-        };
-        assert(spec_strict_sorted_kt(mem@, k_off as int, t_off as int, k_len as int)) by {
-            assert forall|a: int, b: int| 0 <= a < b < k_len as int
-                implies #[trigger] spec_kt_lt(mem@, k_off as int, t_off as int, a, b)
-            by {
-                assert(spec_kt_le(mem@, k_off as int, t_off as int, a, b));
-                assert(spec_at(mem@, t_off as int, a) == perm[a]);
-                assert(spec_at(mem@, t_off as int, b) == perm[b]);
-                assert(perm[a] != perm[b]);
-            };
-        };
-        assert(spec_sorted_range(mem@, k_off as int, 0, k_len as int)) by {
-            assert forall|a: int, b: int| 0 <= a < b < k_len as int
-                implies #[trigger] spec_at(mem@, k_off as int, a) <= #[trigger] spec_at(mem@, k_off as int, b)
-            by {
-                assert(spec_kt_lt(mem@, k_off as int, t_off as int, a, b));
-            };
-        };
+        lemma_heapsort_finalize(m_tagged, mem@, k_off as int, t_off as int, k_len as int, end as int, perm);
         // Step count bound: 1 + n + n*m + n*(m+1) = 1 + n*(2m + 2) <= 1 + 3*n*m (since m >= 2)
         assert(((k_len - end) as nat) * (max_sift as nat + 1nat) <= (k_len as nat) * (max_sift as nat + 1nat)) by (nonlinear_arith)
             requires 1 <= end <= k_len;
@@ -3584,14 +4211,2197 @@ fn sort_region_stable(
 }
 
 // ============================================================================
+// Section 5b: Independent Constructive Mathematical Semantics (`spec_step_op`,
+//             `spec_run_slice`, `spec_run_prog`) & Compositional Theorems
+// ============================================================================
+
+/// Strict ascending order on original indices `(orig[k_off + idx_a], idx_a) < (orig[k_off + idx_b], idx_b)`.
+pub open spec fn spec_kt_orig_lt(orig: Seq<i64>, k_off: int, idx_a: int, idx_b: int) -> bool {
+    spec_at(orig, k_off, idx_a) < spec_at(orig, k_off, idx_b)
+    || (spec_at(orig, k_off, idx_a) == spec_at(orig, k_off, idx_b) && idx_a < idx_b)
+}
+
+/// Constructive insertion of original index `x` into a strictly `(key, orig_idx)`-sorted sequence of indices.
+pub open spec fn spec_insert_sorted_perm(orig: Seq<i64>, k_off: int, sorted: Seq<int>, x: int) -> Seq<int>
+    decreases sorted.len(),
+{
+    if sorted.len() == 0 {
+        seq![x]
+    } else if spec_kt_orig_lt(orig, k_off, x, sorted[0]) {
+        seq![x] + sorted
+    } else {
+        seq![sorted[0]] + spec_insert_sorted_perm(orig, k_off, sorted.skip(1), x)
+    }
+}
+
+/// Constructive canonical stable-sort permutation for `orig[k_off .. k_off + n]` (independent of heapsort!).
+pub open spec fn spec_stable_sort_perm(orig: Seq<i64>, k_off: int, n: int) -> Seq<int>
+    decreases n,
+{
+    if n <= 0 {
+        Seq::empty()
+    } else {
+        spec_insert_sorted_perm(orig, k_off, spec_stable_sort_perm(orig, k_off, n - 1), n - 1)
+    }
+}
+
+proof fn lemma_insert_sorted_perm_props(orig: Seq<i64>, k_off: int, sorted: Seq<int>, x: int, bound: int)
+    requires
+        0 <= x < bound,
+        forall|i: int| 0 <= i < sorted.len() ==> 0 <= #[trigger] sorted[i] < bound && sorted[i] != x,
+        forall|i: int, j: int| 0 <= i < j < sorted.len() ==> sorted[i] != sorted[j],
+        forall|a: int, b: int| 0 <= a < b < sorted.len() ==> #[trigger] spec_kt_orig_lt(orig, k_off, sorted[a], sorted[b]),
+    ensures ({
+        let res = spec_insert_sorted_perm(orig, k_off, sorted, x);
+        &&& res.len() == sorted.len() + 1
+        &&& forall|i: int| 0 <= i < res.len() ==> 0 <= #[trigger] res[i] < bound
+        &&& forall|i: int| 0 <= i < res.len() ==>
+                (res[i] == x || exists|k: int| 0 <= k < sorted.len() && #[trigger] sorted[k] == res[i])
+        &&& forall|i: int, j: int| 0 <= i < j < res.len() ==> res[i] != res[j]
+        &&& forall|a: int, b: int| 0 <= a < b < res.len() ==> #[trigger] spec_kt_orig_lt(orig, k_off, res[a], res[b])
+    }),
+    decreases sorted.len(),
+{
+    let res = spec_insert_sorted_perm(orig, k_off, sorted, x);
+    if sorted.len() == 0 {
+        return;
+    }
+    if spec_kt_orig_lt(orig, k_off, x, sorted[0]) {
+        assert forall|i: int| 0 <= i < res.len() implies
+            (res[i] == x || exists|k: int| 0 <= k < sorted.len() && #[trigger] sorted[k] == res[i])
+        by {
+            if i > 0 {
+                assert(sorted[i - 1] == res[i]);
+            }
+        };
+        assert forall|a: int, b: int| 0 <= a < b < res.len() implies #[trigger] spec_kt_orig_lt(orig, k_off, res[a], res[b]) by {
+            if a == 0 {
+                assert(res[0] == x);
+                if b == 1 {
+                    assert(res[1] == sorted[0]);
+                } else {
+                    assert(res[b] == sorted[b - 1]);
+                    assert(spec_kt_orig_lt(orig, k_off, sorted[0], sorted[b - 1]));
+                }
+            } else {
+                assert(res[a] == sorted[a - 1] && res[b] == sorted[b - 1]);
+                assert(spec_kt_orig_lt(orig, k_off, sorted[a - 1], sorted[b - 1]));
+            }
+        };
+    } else {
+        let tail = sorted.skip(1);
+        assert(forall|i: int| 0 <= i < tail.len() ==> 0 <= #[trigger] tail[i] < bound && tail[i] != x) by {
+            assert forall|i: int| 0 <= i < tail.len() implies 0 <= #[trigger] tail[i] < bound && tail[i] != x by {
+                assert(tail[i] == sorted[i + 1]);
+            };
+        };
+        assert(forall|i: int, j: int| 0 <= i < j < tail.len() ==> tail[i] != tail[j]) by {
+            assert forall|i: int, j: int| 0 <= i < j < tail.len() implies tail[i] != tail[j] by {
+                assert(tail[i] == sorted[i + 1] && tail[j] == sorted[j + 1]);
+            };
+        };
+        assert(forall|a: int, b: int| 0 <= a < b < tail.len() ==> #[trigger] spec_kt_orig_lt(orig, k_off, tail[a], tail[b])) by {
+            assert forall|a: int, b: int| 0 <= a < b < tail.len() implies #[trigger] spec_kt_orig_lt(orig, k_off, tail[a], tail[b]) by {
+                assert(tail[a] == sorted[a + 1] && tail[b] == sorted[b + 1]);
+                assert(spec_kt_orig_lt(orig, k_off, sorted[a + 1], sorted[b + 1]));
+            };
+        };
+        lemma_insert_sorted_perm_props(orig, k_off, tail, x, bound);
+        let sub = spec_insert_sorted_perm(orig, k_off, tail, x);
+        assert(spec_kt_orig_lt(orig, k_off, sorted[0], x)) by {
+            assert(sorted[0] != x);
+        };
+        assert forall|i: int| 0 <= i < res.len() implies
+            (res[i] == x || exists|k: int| 0 <= k < sorted.len() && #[trigger] sorted[k] == res[i])
+        by {
+            if i == 0 {
+                assert(sorted[0] == res[0]);
+            } else {
+                assert(res[i] == sub[i - 1]);
+                if sub[i - 1] != x {
+                    let k = choose|k: int| 0 <= k < tail.len() && tail[k] == sub[i - 1];
+                    assert(sorted[k + 1] == res[i]);
+                }
+            }
+        };
+        assert forall|i: int, j: int| 0 <= i < j < res.len() implies res[i] != res[j] by {
+            if i == 0 {
+                assert(res[0] == sorted[0] && res[j] == sub[j - 1]);
+                if sub[j - 1] != x {
+                    let k = choose|k: int| 0 <= k < tail.len() && tail[k] == sub[j - 1];
+                    assert(tail[k] == sorted[k + 1]);
+                    assert(sorted[0] != sorted[k + 1]);
+                }
+            } else {
+                assert(res[i] == sub[i - 1] && res[j] == sub[j - 1]);
+            }
+        };
+        assert forall|a: int, b: int| 0 <= a < b < res.len() implies #[trigger] spec_kt_orig_lt(orig, k_off, res[a], res[b]) by {
+            if a == 0 {
+                assert(res[0] == sorted[0] && res[b] == sub[b - 1]);
+                if sub[b - 1] != x {
+                    let k = choose|k: int| 0 <= k < tail.len() && tail[k] == sub[b - 1];
+                    assert(tail[k] == sorted[k + 1]);
+                    assert(spec_kt_orig_lt(orig, k_off, sorted[0], sorted[k + 1]));
+                }
+            } else {
+                assert(res[a] == sub[a - 1] && res[b] == sub[b - 1]);
+                assert(spec_kt_orig_lt(orig, k_off, sub[a - 1], sub[b - 1]));
+            }
+        };
+    }
+}
+
+pub proof fn lemma_stable_sort_perm_valid(orig: Seq<i64>, k_off: int, n: int)
+    requires
+        0 <= n,
+    ensures ({
+        let p = spec_stable_sort_perm(orig, k_off, n);
+        &&& spec_is_perm(p, n)
+        &&& forall|a: int, b: int| 0 <= a < b < n ==> #[trigger] spec_kt_orig_lt(orig, k_off, p[a], p[b])
+    }),
+    decreases n,
+{
+    reveal(spec_is_perm);
+    if n == 0 {
+        return;
+    }
+    lemma_stable_sort_perm_valid(orig, k_off, n - 1);
+    let prev = spec_stable_sort_perm(orig, k_off, n - 1);
+    lemma_insert_sorted_perm_props(orig, k_off, prev, n - 1, n);
+}
+
+proof fn lemma_insert_sorted_perm_congruence(m1: Seq<i64>, m2: Seq<i64>, k_off: int, n: int, sorted: Seq<int>, x: int)
+    requires
+        0 <= x < n,
+        forall|i: int| 0 <= i < sorted.len() ==> 0 <= #[trigger] sorted[i] < n,
+        forall|i: int| 0 <= i < n ==> #[trigger] spec_at(m1, k_off, i) == spec_at(m2, k_off, i),
+    ensures
+        spec_insert_sorted_perm(m1, k_off, sorted, x) =~= spec_insert_sorted_perm(m2, k_off, sorted, x),
+    decreases sorted.len(),
+{
+    if sorted.len() == 0 {
+        return;
+    }
+    assert(spec_at(m1, k_off, x) == spec_at(m2, k_off, x));
+    assert(spec_at(m1, k_off, sorted[0]) == spec_at(m2, k_off, sorted[0]));
+    if !spec_kt_orig_lt(m1, k_off, x, sorted[0]) {
+        let tail = sorted.skip(1);
+        assert forall|i: int| 0 <= i < tail.len() implies 0 <= #[trigger] tail[i] < n by {
+            assert(tail[i] == sorted[i + 1]);
+        };
+        lemma_insert_sorted_perm_congruence(m1, m2, k_off, n, tail, x);
+    }
+}
+
+proof fn lemma_stable_sort_perm_congruence(m1: Seq<i64>, m2: Seq<i64>, k_off: int, n: int)
+    requires
+        0 <= n,
+        forall|i: int| 0 <= i < n ==> #[trigger] spec_at(m1, k_off, i) == spec_at(m2, k_off, i),
+    ensures
+        spec_stable_sort_perm(m1, k_off, n) =~= spec_stable_sort_perm(m2, k_off, n),
+    decreases n,
+{
+    reveal(spec_is_perm);
+    if n == 0 {
+        return;
+    }
+    lemma_stable_sort_perm_congruence(m1, m2, k_off, n - 1);
+    lemma_stable_sort_perm_valid(m1, k_off, n - 1);
+    let prev = spec_stable_sort_perm(m1, k_off, n - 1);
+    assert forall|i: int| 0 <= i < prev.len() implies 0 <= #[trigger] prev[i] < n by {
+        assert(0 <= prev[i] < n - 1);
+    };
+    lemma_insert_sorted_perm_congruence(m1, m2, k_off, n, prev, n - 1);
+}
+
+/// Complete mathematical state of an IR v1 execution (arena memory, scalar registers, sticky fuel flag).
+pub ghost struct V1State {
+    pub mem: Seq<i64>,
+    pub regs: Seq<i64>,
+    pub fuel_exhausted: bool,
+}
+
+/// Recursive last-write-wins specification of `Scatter` over the first `n` indices.
+pub open spec fn spec_scatter_mem(
+    orig_mem: Seq<i64>,
+    dr: RegionDesc,
+    ir: RegionDesc,
+    vr: RegionDesc,
+    n: int,
+) -> Seq<i64>
+    decreases n,
+{
+    if n <= 0 {
+        orig_mem
+    } else {
+        let prev = spec_scatter_mem(orig_mem, dr, ir, vr, n - 1);
+        let i = n - 1;
+        let k = orig_mem[ir.offset as int + i];
+        let v = if i < vr.len as int { orig_mem[vr.offset as int + i] } else { 0i64 };
+        if 0 <= k && k < dr.len as int {
+            prev.update(dr.offset as int + k, v)
+        } else {
+            prev
+        }
+    }
+}
+
+proof fn lemma_scatter_mem_frame(
+    orig_mem: Seq<i64>,
+    dr: RegionDesc,
+    ir: RegionDesc,
+    vr: RegionDesc,
+    n: int,
+)
+    requires
+        0 <= n,
+        dr.offset as int + dr.len as int <= orig_mem.len(),
+    ensures ({
+        let out = spec_scatter_mem(orig_mem, dr, ir, vr, n);
+        &&& out.len() == orig_mem.len()
+        &&& forall|idx: int| 0 <= idx < orig_mem.len()
+            && !(dr.offset as int <= idx && idx < dr.offset as int + dr.len as int)
+            ==> out[idx] == orig_mem[idx]
+    }),
+    decreases n,
+{
+    if n > 0 {
+        lemma_scatter_mem_frame(orig_mem, dr, ir, vr, n - 1);
+    }
+}
+
+/// Declarative stream filter specification for `Compact`: keeps `src[i]` where `i < mask.len() && mask[i] != 0`.
+pub open spec fn spec_compact_filtered(src_seq: Seq<i64>, mask_seq: Seq<i64>) -> Seq<i64>
+    decreases src_seq.len(),
+{
+    if src_seq.len() == 0 {
+        Seq::empty()
+    } else {
+        let i = src_seq.len() - 1;
+        let prev = spec_compact_filtered(src_seq.drop_last(), mask_seq);
+        let keep = i < mask_seq.len() && mask_seq[i] != 0i64;
+        if keep {
+            prev.push(src_seq.last())
+        } else {
+            prev
+        }
+    }
+}
+
+proof fn lemma_compact_filtered_push(src_seq: Seq<i64>, mask_seq: Seq<i64>, x: i64)
+    ensures ({
+        let i = src_seq.len() as int;
+        let keep = i < mask_seq.len() && mask_seq[i] != 0i64;
+        spec_compact_filtered(src_seq.push(x), mask_seq)
+            == if keep { spec_compact_filtered(src_seq, mask_seq).push(x) }
+               else { spec_compact_filtered(src_seq, mask_seq) }
+    }),
+{
+    let sp = src_seq.push(x);
+    assert(sp.drop_last() =~= src_seq);
+    assert(sp.last() == x);
+}
+
+/// Constructive memory output of stable `SortBy` using `spec_stable_sort_perm`.
+pub open spec fn spec_sortby_mem(
+    orig_mem: Seq<i64>,
+    kr: RegionDesc,
+    pr: RegionDesc,
+    tr: RegionDesc,
+    has_payload: bool,
+) -> Seq<i64> {
+    let n = kr.len as int;
+    let p = spec_stable_sort_perm(orig_mem, kr.offset as int, n);
+    Seq::new(
+        orig_mem.len(),
+        |idx: int|
+            if kr.offset as int <= idx && idx < kr.offset as int + n {
+                spec_at(orig_mem, kr.offset as int, p[idx - kr.offset as int])
+            } else if tr.offset as int <= idx && idx < tr.offset as int + n {
+                p[idx - tr.offset as int] as i64
+            } else if has_payload && pr.offset as int <= idx && idx < pr.offset as int + n {
+                spec_at(orig_mem, pr.offset as int, p[idx - pr.offset as int])
+            } else {
+                orig_mem[idx]
+            },
+    )
+}
+
+/// Independent constructive mathematical semantics for every non-control `OpV1` opcode (all 18 primitives).
+/// All bulk/in-place operators (`MapUn`, `MapBin`, `Scan`, `SortBy`, etc.) reference the pre-operation `st.mem`.
+pub open spec fn spec_step_op(op: OpV1, regions: Seq<RegionDesc>, st: V1State) -> V1State {
+    match op {
+        OpV1::SetConst { dst, val } =>
+            V1State { mem: st.mem, regs: st.regs.update(dst as int, val), fuel_exhausted: st.fuel_exhausted },
+        OpV1::SetUn { dst, op: uop, src } =>
+            V1State {
+                mem: st.mem,
+                regs: st.regs.update(dst as int, spec_eval_un(uop, spec_reg_get(st.regs, src))),
+                fuel_exhausted: st.fuel_exhausted,
+            },
+        OpV1::SetBin { dst, op: bop, a, b } =>
+            V1State {
+                mem: st.mem,
+                regs: st.regs.update(dst as int, spec_eval_bin(bop, spec_reg_get(st.regs, a), spec_reg_get(st.regs, b))),
+                fuel_exhausted: st.fuel_exhausted,
+            },
+        OpV1::SetBinImm { dst, op: bop, a, imm } =>
+            V1State {
+                mem: st.mem,
+                regs: st.regs.update(dst as int, spec_eval_bin(bop, spec_reg_get(st.regs, a), imm)),
+                fuel_exhausted: st.fuel_exhausted,
+            },
+        OpV1::SetSelect { dst, cond, t, f } =>
+            V1State {
+                mem: st.mem,
+                regs: st.regs.update(
+                    dst as int,
+                    if spec_reg_get(st.regs, cond) != 0i64 { spec_reg_get(st.regs, t) } else { spec_reg_get(st.regs, f) },
+                ),
+                fuel_exhausted: st.fuel_exhausted,
+            },
+        OpV1::SetRegionLen { dst, region } =>
+            V1State {
+                mem: st.mem,
+                regs: st.regs.update(dst as int, regions[region as int].len as i64),
+                fuel_exhausted: st.fuel_exhausted,
+            },
+        OpV1::Load { dst, region, idx_reg } => {
+            let rd = regions[region as int];
+            let idx_i = spec_reg_get(st.regs, idx_reg);
+            let v = if 0 <= idx_i as int && (idx_i as int) < rd.len as int {
+                st.mem[rd.offset as int + idx_i as int]
+            } else {
+                0i64
+            };
+            V1State { mem: st.mem, regs: st.regs.update(dst as int, v), fuel_exhausted: st.fuel_exhausted }
+        }
+        OpV1::Store { region, idx_reg, val_reg } => {
+            let rd = regions[region as int];
+            let idx_i = spec_reg_get(st.regs, idx_reg);
+            let val = spec_reg_get(st.regs, val_reg);
+            let new_mem = if 0 <= idx_i as int && (idx_i as int) < rd.len as int {
+                st.mem.update(rd.offset as int + idx_i as int, val)
+            } else {
+                st.mem
+            };
+            V1State { mem: new_mem, regs: st.regs, fuel_exhausted: st.fuel_exhausted }
+        }
+        OpV1::Swap { region, idx_a_reg, idx_b_reg } => {
+            let rd = regions[region as int];
+            let ia = spec_reg_get(st.regs, idx_a_reg);
+            let ib = spec_reg_get(st.regs, idx_b_reg);
+            let new_mem = if 0 <= ia as int && 0 <= ib as int
+                && (ia as int) < rd.len as int && (ib as int) < rd.len as int
+            {
+                let va = st.mem[rd.offset as int + ia as int];
+                let vb = st.mem[rd.offset as int + ib as int];
+                st.mem.update(rd.offset as int + ia as int, vb).update(rd.offset as int + ib as int, va)
+            } else {
+                st.mem
+            };
+            V1State { mem: new_mem, regs: st.regs, fuel_exhausted: st.fuel_exhausted }
+        }
+        OpV1::Fill { dst, val_reg } => {
+            let rd = regions[dst as int];
+            let val = spec_reg_get(st.regs, val_reg);
+            let new_mem = Seq::new(
+                st.mem.len(),
+                |idx: int|
+                    if rd.offset as int <= idx && idx < rd.offset as int + rd.len as int {
+                        val
+                    } else {
+                        st.mem[idx]
+                    },
+            );
+            V1State { mem: new_mem, regs: st.regs, fuel_exhausted: st.fuel_exhausted }
+        }
+        OpV1::MapUn { dst, src, op: uop } => {
+            let dr = regions[dst as int];
+            let sr = regions[src as int];
+            let new_mem = Seq::new(
+                st.mem.len(),
+                |idx: int|
+                    if dr.offset as int <= idx && idx < dr.offset as int + dr.len as int {
+                        let k = idx - dr.offset as int;
+                        let v = if k < sr.len as int { st.mem[sr.offset as int + k] } else { 0i64 };
+                        spec_eval_un(uop, v)
+                    } else {
+                        st.mem[idx]
+                    },
+            );
+            V1State { mem: new_mem, regs: st.regs, fuel_exhausted: st.fuel_exhausted }
+        }
+        OpV1::MapBin { dst, a, b, op: bop } => {
+            let dr = regions[dst as int];
+            let ar = regions[a as int];
+            let br = regions[b as int];
+            let new_mem = Seq::new(
+                st.mem.len(),
+                |idx: int|
+                    if dr.offset as int <= idx && idx < dr.offset as int + dr.len as int {
+                        let k = idx - dr.offset as int;
+                        let va = if k < ar.len as int { st.mem[ar.offset as int + k] } else { 0i64 };
+                        let vb = if k < br.len as int { st.mem[br.offset as int + k] } else { 0i64 };
+                        spec_eval_bin(bop, va, vb)
+                    } else {
+                        st.mem[idx]
+                    },
+            );
+            V1State { mem: new_mem, regs: st.regs, fuel_exhausted: st.fuel_exhausted }
+        }
+        OpV1::Reduce { dst_reg, src, op: rop } => {
+            let v = spec_fold(rop, spec_region_seq(regions, st.mem, src as int));
+            V1State { mem: st.mem, regs: st.regs.update(dst_reg as int, v), fuel_exhausted: st.fuel_exhausted }
+        }
+        OpV1::Scan { dst, src, op: rop, inclusive, reverse } => {
+            let dr = regions[dst as int];
+            let src_seq = spec_region_seq(regions, st.mem, src as int);
+            let new_mem = Seq::new(
+                st.mem.len(),
+                |idx: int|
+                    if dr.offset as int <= idx && idx < dr.offset as int + dr.len as int {
+                        spec_scan_elem_result(src_seq, dr.len as int, rop, inclusive, reverse, idx - dr.offset as int)
+                    } else {
+                        st.mem[idx]
+                    },
+            );
+            V1State { mem: new_mem, regs: st.regs, fuel_exhausted: st.fuel_exhausted }
+        }
+        OpV1::Gather { dst, table, idx } => {
+            let dr = regions[dst as int];
+            let tr = regions[table as int];
+            let ir = regions[idx as int];
+            let new_mem = Seq::new(
+                st.mem.len(),
+                |p: int|
+                    if dr.offset as int <= p && p < dr.offset as int + dr.len as int {
+                        let k = p - dr.offset as int;
+                        if k < ir.len as int {
+                            let ti = st.mem[ir.offset as int + k];
+                            if 0 <= ti as int && (ti as int) < tr.len as int {
+                                st.mem[tr.offset as int + ti as int]
+                            } else {
+                                0i64
+                            }
+                        } else {
+                            0i64
+                        }
+                    } else {
+                        st.mem[p]
+                    },
+            );
+            V1State { mem: new_mem, regs: st.regs, fuel_exhausted: st.fuel_exhausted }
+        }
+        OpV1::Scatter { dst, idx, val } => {
+            let dr = regions[dst as int];
+            let ir = regions[idx as int];
+            let vr = regions[val as int];
+            let new_mem = spec_scatter_mem(st.mem, dr, ir, vr, ir.len as int);
+            V1State { mem: new_mem, regs: st.regs, fuel_exhausted: st.fuel_exhausted }
+        }
+        OpV1::Compact { dst, dst_len_reg, src, mask } => {
+            let dr = regions[dst as int];
+            let filtered = spec_compact_filtered(
+                spec_region_seq(regions, st.mem, src as int),
+                spec_region_seq(regions, st.mem, mask as int),
+            );
+            let out_n: int = if filtered.len() <= dr.len as int { filtered.len() as int } else { dr.len as int };
+            let new_mem = Seq::new(
+                st.mem.len(),
+                |idx: int|
+                    if dr.offset as int <= idx && idx < dr.offset as int + out_n {
+                        filtered[idx - dr.offset as int]
+                    } else {
+                        st.mem[idx]
+                    },
+            );
+            V1State {
+                mem: new_mem,
+                regs: st.regs.update(dst_len_reg as int, out_n as i64),
+                fuel_exhausted: st.fuel_exhausted,
+            }
+        }
+        OpV1::SortBy { key, payload, has_payload, tag } => {
+            let kr = regions[key as int];
+            let pr = regions[payload as int];
+            let tr = regions[tag as int];
+            let new_mem = spec_sortby_mem(st.mem, kr, pr, tr, has_payload);
+            V1State { mem: new_mem, regs: st.regs, fuel_exhausted: st.fuel_exhausted }
+        }
+        OpV1::If { .. } | OpV1::Repeat { .. } => st,
+    }
+}
+
+/// Fuel-bounded mathematical semantics of `Repeat` with explicit sticky `fuel_exhausted` flag.
+pub open spec fn spec_run_repeat(
+    prog: Seq<OpV1>,
+    regions: Seq<RegionDesc>,
+    st: V1State,
+    b_start: int,
+    b_end: int,
+    cond_reg: u8,
+    fuel: nat,
+) -> V1State
+    decreases b_end - b_start, fuel + 1nat,
+{
+    if spec_reg_get(st.regs, cond_reg) == 0i64 {
+        st
+    } else if fuel == 0nat {
+        V1State { mem: st.mem, regs: st.regs, fuel_exhausted: true }
+    } else {
+        let st1 = spec_run_slice(prog, regions, st, b_start, b_end);
+        spec_run_repeat(prog, regions, st1, b_start, b_end, cond_reg, (fuel - 1nat) as nat)
+    }
+}
+
+/// Whole-slice constructive mathematical semantics covering all 20 `OpV1` opcodes (including nested `If` and `Repeat`).
+pub open spec fn spec_run_slice(
+    prog: Seq<OpV1>,
+    regions: Seq<RegionDesc>,
+    st: V1State,
+    start: int,
+    end: int,
+) -> V1State
+    decreases end - start, 0nat,
+{
+    if start < 0 || start >= end || end > prog.len() {
+        st
+    } else {
+        let op = prog[start];
+        match op {
+            OpV1::If { cond_reg, then_len, else_len } => {
+                let t_start = start + 1;
+                let t_end = t_start + then_len as int;
+                let e_end = t_end + else_len as int;
+                if e_end <= end {
+                    let st1 = if spec_reg_get(st.regs, cond_reg) != 0i64 {
+                        spec_run_slice(prog, regions, st, t_start, t_end)
+                    } else {
+                        spec_run_slice(prog, regions, st, t_end, e_end)
+                    };
+                    spec_run_slice(prog, regions, st1, e_end, end)
+                } else {
+                    st
+                }
+            }
+            OpV1::Repeat { fuel, cond_reg, body_len } => {
+                let b_start = start + 1;
+                let b_end = b_start + body_len as int;
+                if b_end <= end {
+                    let st1 = spec_run_repeat(prog, regions, st, b_start, b_end, cond_reg, fuel as nat);
+                    spec_run_slice(prog, regions, st1, b_end, end)
+                } else {
+                    st
+                }
+            }
+            _ => {
+                let st1 = spec_step_op(op, regions, st);
+                spec_run_slice(prog, regions, st1, start + 1, end)
+            }
+        }
+    }
+}
+
+/// Whole-program mathematical semantics of IR v1.
+pub open spec fn spec_run_prog(
+    prog: Seq<OpV1>,
+    regions: Seq<RegionDesc>,
+    st: V1State,
+) -> V1State {
+    spec_run_slice(prog, regions, st, 0, prog.len() as int)
+}
+
+/// Sequential well-formedness composition at any structured statement boundary `b`.
+pub proof fn lemma_slice_wf_concat(prog: Seq<OpV1>, a: int, b: int, c: int)
+    requires
+        0 <= a <= b <= c <= prog.len(),
+        spec_slice_wf(prog, a, b),
+        spec_slice_wf(prog, b, c),
+    ensures
+        spec_slice_wf(prog, a, c),
+    decreases b - a,
+{
+    if a == b {
+        return;
+    }
+    let op = prog[a];
+    match op {
+        OpV1::If { then_len, else_len, .. } => {
+            let e_end = a + 1 + then_len as int + else_len as int;
+            lemma_slice_wf_concat(prog, e_end, b, c);
+        }
+        OpV1::Repeat { body_len, .. } => {
+            let b_end = a + 1 + body_len as int;
+            lemma_slice_wf_concat(prog, b_end, b, c);
+        }
+        _ => {
+            lemma_slice_wf_concat(prog, a + 1, b, c);
+        }
+    }
+}
+
+/// Sequential composition theorem: running `[a..c)` equals running `[a..b)` followed by `[b..c)`
+/// at any structured statement boundary `b`.
+pub proof fn lemma_run_slice_seq_compose(
+    prog: Seq<OpV1>,
+    regions: Seq<RegionDesc>,
+    st: V1State,
+    a: int,
+    b: int,
+    c: int,
+)
+    requires
+        0 <= a <= b <= c <= prog.len(),
+        spec_slice_wf(prog, a, b),
+        spec_slice_wf(prog, b, c),
+    ensures
+        spec_run_slice(prog, regions, st, a, c)
+            == spec_run_slice(prog, regions, spec_run_slice(prog, regions, st, a, b), b, c),
+    decreases b - a,
+{
+    if a == b {
+        return;
+    }
+    let op = prog[a];
+    match op {
+        OpV1::If { cond_reg, then_len, else_len } => {
+            let t_start = a + 1;
+            let t_end = t_start + then_len as int;
+            let e_end = t_end + else_len as int;
+            let st1 = if spec_reg_get(st.regs, cond_reg) != 0i64 {
+                spec_run_slice(prog, regions, st, t_start, t_end)
+            } else {
+                spec_run_slice(prog, regions, st, t_end, e_end)
+            };
+            lemma_run_slice_seq_compose(prog, regions, st1, e_end, b, c);
+        }
+        OpV1::Repeat { fuel, cond_reg, body_len } => {
+            let b_start = a + 1;
+            let b_end = b_start + body_len as int;
+            let st1 = spec_run_repeat(prog, regions, st, b_start, b_end, cond_reg, fuel as nat);
+            lemma_run_slice_seq_compose(prog, regions, st1, b_end, b, c);
+        }
+        _ => {
+            let st1 = spec_step_op(op, regions, st);
+            lemma_run_slice_seq_compose(prog, regions, st1, a + 1, b, c);
+        }
+    }
+}
+
+/// Determinism theorem (SEM-2): identical certified inputs always yield identical whole-program outputs.
+pub proof fn lemma_run_prog_deterministic(
+    prog: Seq<OpV1>,
+    regions: Seq<RegionDesc>,
+    st1: V1State,
+    st2: V1State,
+)
+    requires
+        st1.mem =~= st2.mem,
+        st1.regs =~= st2.regs,
+        st1.fuel_exhausted == st2.fuel_exhausted,
+    ensures
+        spec_run_prog(prog, regions, st1) == spec_run_prog(prog, regions, st2),
+{
+    assert(st1 == st2);
+}
+
+/// Peephole link: `simplify_scalar_op` preserves full whole-state `spec_step_op` semantics.
+pub proof fn lemma_simplify_scalar_op_step_equiv(
+    op: OpV1,
+    out: OpV1,
+    regions: Seq<RegionDesc>,
+    st: V1State,
+)
+    requires
+        st.regs.len() == MAX_REGS,
+        forall|regs: Seq<i64>| regs.len() == MAX_REGS ==>
+            spec_eval_scalar_op(out, regs) == spec_eval_scalar_op(op, regs),
+        spec_eval_scalar_op(op, st.regs).is_some() || out == op,
+    ensures
+        spec_step_op(out, regions, st) == spec_step_op(op, regions, st),
+{
+    if out == op {
+        return;
+    }
+    assert(spec_eval_scalar_op(out, st.regs) == spec_eval_scalar_op(op, st.regs));
+    match op {
+        OpV1::SetConst { .. }
+        | OpV1::SetUn { .. }
+        | OpV1::SetBin { .. }
+        | OpV1::SetBinImm { .. }
+        | OpV1::SetSelect { .. } => {
+            match out {
+                OpV1::SetConst { .. }
+                | OpV1::SetUn { .. }
+                | OpV1::SetBin { .. }
+                | OpV1::SetBinImm { .. }
+                | OpV1::SetSelect { .. } => {}
+                _ => { assert(false); }
+            }
+        }
+        _ => { assert(false); }
+    }
+}
+
+/// Memory agreement predicate on every region whose bit is set in `mask`.
+pub open spec fn spec_mem_agree_on_mask(
+    regions: Seq<RegionDesc>,
+    m1: Seq<i64>,
+    m2: Seq<i64>,
+    mask: u16,
+) -> bool {
+    &&& m1.len() == m2.len()
+    &&& forall|r: int, k: int|
+        0 <= r < MAX_REGIONS
+        && (mask & spec_region_bit(r as u8)) != 0u16
+        && 0 <= k < regions[r].len as int
+        ==> #[trigger] spec_region_elem(regions, m1, r, k)
+            == spec_region_elem(regions, m2, r, k)
+}
+
+proof fn lemma_mem_agree_weaken(
+    regions: Seq<RegionDesc>,
+    m1: Seq<i64>,
+    m2: Seq<i64>,
+    m_small: u16,
+    m_big: u16,
+)
+    requires
+        spec_mem_agree_on_mask(regions, m1, m2, m_big),
+        (m_small & (!m_big)) == 0u16,
+    ensures
+        spec_mem_agree_on_mask(regions, m1, m2, m_small),
+{
+    assert forall|r: int, k: int|
+        0 <= r < MAX_REGIONS
+        && (m_small & spec_region_bit(r as u8)) != 0u16
+        && 0 <= k < regions[r].len as int
+        implies #[trigger] spec_region_elem(regions, m1, r, k)
+            == spec_region_elem(regions, m2, r, k)
+    by {
+        let bit = spec_region_bit(r as u8);
+        assert((m_big & bit) != 0u16) by (bit_vector)
+            requires (m_small & (!m_big)) == 0u16, (m_small & bit) != 0u16;
+    };
+}
+
+proof fn lemma_step_op_preserves_wf_and_frame(
+    op: OpV1,
+    regions: Seq<RegionDesc>,
+    st: V1State,
+)
+    requires
+        spec_regions_wf(regions, st.mem.len() as int),
+        st.regs.len() == MAX_REGS,
+        spec_op_wf_indices(op),
+        spec_op_wf_regions(op, regions),
+        !matches!(op, OpV1::If { .. } | OpV1::Repeat { .. }),
+    ensures ({
+        let st1 = spec_step_op(op, regions, st);
+        &&& st1.mem.len() == st.mem.len()
+        &&& st1.regs.len() == MAX_REGS
+        &&& spec_arena_frame(regions, st.mem, st1.mem, spec_op_writes_mask(op))
+        &&& spec_unmasked_preserved(regions, st.mem, st1.mem, spec_op_writes_mask(op))
+    }),
+{
+    let st1 = spec_step_op(op, regions, st);
+    match op {
+        OpV1::SetConst { .. }
+        | OpV1::SetUn { .. }
+        | OpV1::SetBin { .. }
+        | OpV1::SetBinImm { .. }
+        | OpV1::SetSelect { .. }
+        | OpV1::SetRegionLen { .. }
+        | OpV1::Load { .. }
+        | OpV1::Reduce { .. } => {}
+        OpV1::Store { region, .. }
+        | OpV1::Swap { region, .. } => {
+            lemma_write_only_in_region_arena_frame(regions, st.mem, st1.mem, region);
+        }
+        OpV1::Fill { dst, .. }
+        | OpV1::MapUn { dst, .. }
+        | OpV1::MapBin { dst, .. }
+        | OpV1::Scan { dst, .. }
+        | OpV1::Gather { dst, .. }
+        | OpV1::Compact { dst, .. } => {
+            lemma_write_only_in_region_arena_frame(regions, st.mem, st1.mem, dst);
+        }
+        OpV1::Scatter { dst, idx, val } => {
+            lemma_scatter_mem_frame(st.mem, regions[dst as int], regions[idx as int], regions[val as int], regions[idx as int].len as int);
+            lemma_write_only_in_region_arena_frame(regions, st.mem, st1.mem, dst);
+        }
+        OpV1::SortBy { key, payload, has_payload, tag } => {
+            if has_payload {
+                lemma_write_only_in_three_regions_arena_frame(regions, st.mem, st1.mem, key, payload, tag);
+            } else {
+                lemma_write_only_in_two_regions_arena_frame(regions, st.mem, st1.mem, key, tag);
+            }
+        }
+        OpV1::If { .. } | OpV1::Repeat { .. } => {}
+    }
+    lemma_arena_frame_implies_unmasked_preserved(regions, st.mem, st1.mem, spec_op_writes_mask(op));
+}
+
+proof fn lemma_scatter_mem_reads_only(
+    regions: Seq<RegionDesc>,
+    m1: Seq<i64>,
+    m2: Seq<i64>,
+    dst: u8,
+    idx: u8,
+    val: u8,
+    n: int,
+)
+    requires
+        spec_regions_wf(regions, m1.len() as int),
+        m1.len() == m2.len(),
+        (dst as int) < MAX_REGIONS,
+        (idx as int) < MAX_REGIONS,
+        (val as int) < MAX_REGIONS,
+        0 <= n <= regions[idx as int].len as int,
+        spec_mem_agree_on_mask(regions, m1, m2, spec_region_bit(dst) | spec_region_bit(idx) | spec_region_bit(val)),
+    ensures ({
+        let o1 = spec_scatter_mem(m1, regions[dst as int], regions[idx as int], regions[val as int], n);
+        let o2 = spec_scatter_mem(m2, regions[dst as int], regions[idx as int], regions[val as int], n);
+        &&& o1.len() == m1.len()
+        &&& o2.len() == m2.len()
+        &&& forall|k: int| 0 <= k < regions[dst as int].len as int ==>
+                #[trigger] spec_region_elem(regions, o1, dst as int, k)
+                    == spec_region_elem(regions, o2, dst as int, k)
+    }),
+    decreases n,
+{
+    lemma_region_bit_in_or3(dst, idx, val);
+    let dr = regions[dst as int];
+    let ir = regions[idx as int];
+    let vr = regions[val as int];
+    if n == 0 {
+        return;
+    }
+    lemma_scatter_mem_reads_only(regions, m1, m2, dst, idx, val, n - 1);
+    let prev1 = spec_scatter_mem(m1, dr, ir, vr, n - 1);
+    let prev2 = spec_scatter_mem(m2, dr, ir, vr, n - 1);
+    let o1 = spec_scatter_mem(m1, dr, ir, vr, n);
+    let o2 = spec_scatter_mem(m2, dr, ir, vr, n);
+    let i = n - 1;
+    assert(spec_region_elem(regions, m1, idx as int, i) == spec_region_elem(regions, m2, idx as int, i));
+    let ki = m1[ir.offset as int + i];
+    assert(ki == m2[ir.offset as int + i]);
+    if i < vr.len as int {
+        assert(spec_region_elem(regions, m1, val as int, i) == spec_region_elem(regions, m2, val as int, i));
+    }
+    assert forall|k: int| 0 <= k < dr.len as int implies
+        #[trigger] spec_region_elem(regions, o1, dst as int, k)
+            == spec_region_elem(regions, o2, dst as int, k)
+    by {
+        assert(spec_region_elem(regions, prev1, dst as int, k)
+            == spec_region_elem(regions, prev2, dst as int, k));
+        if 0 <= ki as int && (ki as int) < dr.len as int && k == ki as int {
+            assert(o1[dr.offset as int + k] == o2[dr.offset as int + k]);
+        } else {
+            assert(o1[dr.offset as int + k] == prev1[dr.offset as int + k]);
+            assert(o2[dr.offset as int + k] == prev2[dr.offset as int + k]);
+        }
+    };
+}
+
+proof fn lemma_step_op_reads_only_scalar_mem(
+    op: OpV1,
+    regions: Seq<RegionDesc>,
+    s1: V1State,
+    s2: V1State,
+)
+    requires
+        spec_regions_wf(regions, s1.mem.len() as int),
+        s1.mem.len() == s2.mem.len(),
+        s1.regs.len() == MAX_REGS,
+        s2.regs == s1.regs,
+        s2.fuel_exhausted == s1.fuel_exhausted,
+        spec_op_wf_indices(op),
+        spec_op_wf_regions(op, regions),
+        matches!(
+            op,
+            OpV1::SetConst { .. }
+                | OpV1::SetUn { .. }
+                | OpV1::SetBin { .. }
+                | OpV1::SetBinImm { .. }
+                | OpV1::SetSelect { .. }
+                | OpV1::SetRegionLen { .. }
+                | OpV1::Load { .. }
+                | OpV1::Store { .. }
+                | OpV1::Swap { .. }
+                | OpV1::Fill { .. }
+        ),
+        spec_mem_agree_on_mask(regions, s1.mem, s2.mem, spec_op_reads_mask(op)),
+    ensures ({
+        let o1 = spec_step_op(op, regions, s1);
+        let o2 = spec_step_op(op, regions, s2);
+        &&& o1.regs == o2.regs
+        &&& o1.fuel_exhausted == o2.fuel_exhausted
+        &&& spec_mem_agree_on_mask(regions, o1.mem, o2.mem, spec_op_writes_mask(op))
+    }),
+{
+    let o1 = spec_step_op(op, regions, s1);
+    let o2 = spec_step_op(op, regions, s2);
+    match op {
+        OpV1::SetConst { .. }
+        | OpV1::SetUn { .. }
+        | OpV1::SetBin { .. }
+        | OpV1::SetBinImm { .. }
+        | OpV1::SetSelect { .. }
+        | OpV1::SetRegionLen { .. } => {
+            assert forall|r: int, k: int|
+                0 <= r < MAX_REGIONS && (0u16 & spec_region_bit(r as u8)) != 0u16 && 0 <= k < regions[r].len as int
+                implies #[trigger] spec_region_elem(regions, o1.mem, r, k)
+                    == spec_region_elem(regions, o2.mem, r, k)
+            by {
+                let b = spec_region_bit(r as u8);
+                assert((0u16 & b) == 0u16) by (bit_vector);
+            };
+        }
+        OpV1::Load { region, idx_reg, .. } => {
+            lemma_region_bit_self(region);
+            let idx_i = spec_reg_get(s1.regs, idx_reg);
+            if 0 <= idx_i as int && (idx_i as int) < regions[region as int].len as int {
+                assert(spec_region_elem(regions, s1.mem, region as int, idx_i as int)
+                    == spec_region_elem(regions, s2.mem, region as int, idx_i as int));
+            }
+            assert forall|r: int, k: int|
+                0 <= r < MAX_REGIONS && (0u16 & spec_region_bit(r as u8)) != 0u16 && 0 <= k < regions[r].len as int
+                implies #[trigger] spec_region_elem(regions, o1.mem, r, k)
+                    == spec_region_elem(regions, o2.mem, r, k)
+            by {
+                let b = spec_region_bit(r as u8);
+                assert((0u16 & b) == 0u16) by (bit_vector);
+            };
+        }
+        OpV1::Store { region, .. } => {
+            lemma_region_bit_self(region);
+            assert forall|r: int, k: int|
+                0 <= r < MAX_REGIONS
+                && (spec_region_bit(region) & spec_region_bit(r as u8)) != 0u16
+                && 0 <= k < regions[r].len as int
+                implies #[trigger] spec_region_elem(regions, o1.mem, r, k)
+                    == spec_region_elem(regions, o2.mem, r, k)
+            by {
+                if r != region as int { lemma_region_bit_disjoint(region, r as u8); }
+                assert(spec_region_elem(regions, s1.mem, region as int, k)
+                    == spec_region_elem(regions, s2.mem, region as int, k));
+            };
+        }
+        OpV1::Swap { region, idx_a_reg, idx_b_reg } => {
+            lemma_region_bit_self(region);
+            let rd = regions[region as int];
+            let ia = spec_reg_get(s1.regs, idx_a_reg);
+            let ib = spec_reg_get(s1.regs, idx_b_reg);
+            if 0 <= ia as int && (ia as int) < rd.len as int {
+                assert(spec_region_elem(regions, s1.mem, region as int, ia as int)
+                    == spec_region_elem(regions, s2.mem, region as int, ia as int));
+            }
+            if 0 <= ib as int && (ib as int) < rd.len as int {
+                assert(spec_region_elem(regions, s1.mem, region as int, ib as int)
+                    == spec_region_elem(regions, s2.mem, region as int, ib as int));
+            }
+            assert forall|r: int, k: int|
+                0 <= r < MAX_REGIONS
+                && (spec_region_bit(region) & spec_region_bit(r as u8)) != 0u16
+                && 0 <= k < regions[r].len as int
+                implies #[trigger] spec_region_elem(regions, o1.mem, r, k)
+                    == spec_region_elem(regions, o2.mem, r, k)
+            by {
+                if r != region as int { lemma_region_bit_disjoint(region, r as u8); }
+                assert(spec_region_elem(regions, s1.mem, region as int, k)
+                    == spec_region_elem(regions, s2.mem, region as int, k));
+            };
+        }
+        OpV1::Fill { dst, .. } => {
+            assert forall|r: int, k: int|
+                0 <= r < MAX_REGIONS
+                && (spec_region_bit(dst) & spec_region_bit(r as u8)) != 0u16
+                && 0 <= k < regions[r].len as int
+                implies #[trigger] spec_region_elem(regions, o1.mem, r, k)
+                    == spec_region_elem(regions, o2.mem, r, k)
+            by {
+                if r != dst as int { lemma_region_bit_disjoint(dst, r as u8); }
+            };
+        }
+        _ => {}
+    }
+}
+
+proof fn lemma_step_op_reads_only_map_red_scan(
+    op: OpV1,
+    regions: Seq<RegionDesc>,
+    s1: V1State,
+    s2: V1State,
+)
+    requires
+        spec_regions_wf(regions, s1.mem.len() as int),
+        s1.mem.len() == s2.mem.len(),
+        s1.regs.len() == MAX_REGS,
+        s2.regs == s1.regs,
+        s2.fuel_exhausted == s1.fuel_exhausted,
+        spec_op_wf_indices(op),
+        spec_op_wf_regions(op, regions),
+        matches!(op, OpV1::MapUn { .. } | OpV1::MapBin { .. } | OpV1::Reduce { .. } | OpV1::Scan { .. }),
+        spec_mem_agree_on_mask(regions, s1.mem, s2.mem, spec_op_reads_mask(op)),
+    ensures ({
+        let o1 = spec_step_op(op, regions, s1);
+        let o2 = spec_step_op(op, regions, s2);
+        &&& o1.regs == o2.regs
+        &&& o1.fuel_exhausted == o2.fuel_exhausted
+        &&& spec_mem_agree_on_mask(regions, o1.mem, o2.mem, spec_op_writes_mask(op))
+    }),
+{
+    let o1 = spec_step_op(op, regions, s1);
+    let o2 = spec_step_op(op, regions, s2);
+    match op {
+        OpV1::MapUn { dst, src, .. } => {
+            lemma_region_bit_self(src);
+            assert forall|r: int, k: int|
+                0 <= r < MAX_REGIONS
+                && (spec_region_bit(dst) & spec_region_bit(r as u8)) != 0u16
+                && 0 <= k < regions[r].len as int
+                implies #[trigger] spec_region_elem(regions, o1.mem, r, k)
+                    == spec_region_elem(regions, o2.mem, r, k)
+            by {
+                if r != dst as int { lemma_region_bit_disjoint(dst, r as u8); }
+                if k < regions[src as int].len as int {
+                    assert(spec_region_elem(regions, s1.mem, src as int, k)
+                        == spec_region_elem(regions, s2.mem, src as int, k));
+                }
+            };
+        }
+        OpV1::MapBin { dst, a, b, .. } => {
+            lemma_region_bit_in_or2(a, b);
+            assert forall|r: int, k: int|
+                0 <= r < MAX_REGIONS
+                && (spec_region_bit(dst) & spec_region_bit(r as u8)) != 0u16
+                && 0 <= k < regions[r].len as int
+                implies #[trigger] spec_region_elem(regions, o1.mem, r, k)
+                    == spec_region_elem(regions, o2.mem, r, k)
+            by {
+                if r != dst as int { lemma_region_bit_disjoint(dst, r as u8); }
+                if k < regions[a as int].len as int {
+                    assert(spec_region_elem(regions, s1.mem, a as int, k)
+                        == spec_region_elem(regions, s2.mem, a as int, k));
+                }
+                if k < regions[b as int].len as int {
+                    assert(spec_region_elem(regions, s1.mem, b as int, k)
+                        == spec_region_elem(regions, s2.mem, b as int, k));
+                }
+            };
+        }
+        OpV1::Reduce { src, .. } => {
+            lemma_region_bit_self(src);
+            assert(spec_region_seq(regions, s1.mem, src as int) =~= spec_region_seq(regions, s2.mem, src as int)) by {
+                assert forall|k: int| 0 <= k < regions[src as int].len as int implies
+                    spec_region_seq(regions, s1.mem, src as int)[k] == spec_region_seq(regions, s2.mem, src as int)[k]
+                by {
+                    assert(spec_region_elem(regions, s1.mem, src as int, k)
+                        == spec_region_elem(regions, s2.mem, src as int, k));
+                };
+            };
+            assert forall|r: int, k: int|
+                0 <= r < MAX_REGIONS && (0u16 & spec_region_bit(r as u8)) != 0u16 && 0 <= k < regions[r].len as int
+                implies #[trigger] spec_region_elem(regions, o1.mem, r, k)
+                    == spec_region_elem(regions, o2.mem, r, k)
+            by {
+                let b = spec_region_bit(r as u8);
+                assert((0u16 & b) == 0u16) by (bit_vector);
+            };
+        }
+        OpV1::Scan { dst, src, .. } => {
+            lemma_region_bit_self(src);
+            assert(spec_region_seq(regions, s1.mem, src as int) =~= spec_region_seq(regions, s2.mem, src as int)) by {
+                assert forall|k: int| 0 <= k < regions[src as int].len as int implies
+                    spec_region_seq(regions, s1.mem, src as int)[k] == spec_region_seq(regions, s2.mem, src as int)[k]
+                by {
+                    assert(spec_region_elem(regions, s1.mem, src as int, k)
+                        == spec_region_elem(regions, s2.mem, src as int, k));
+                };
+            };
+            assert forall|r: int, k: int|
+                0 <= r < MAX_REGIONS
+                && (spec_region_bit(dst) & spec_region_bit(r as u8)) != 0u16
+                && 0 <= k < regions[r].len as int
+                implies #[trigger] spec_region_elem(regions, o1.mem, r, k)
+                    == spec_region_elem(regions, o2.mem, r, k)
+            by {
+                if r != dst as int { lemma_region_bit_disjoint(dst, r as u8); }
+            };
+        }
+        _ => {}
+    }
+}
+
+proof fn lemma_step_op_reads_only_complex(
+    op: OpV1,
+    regions: Seq<RegionDesc>,
+    s1: V1State,
+    s2: V1State,
+)
+    requires
+        spec_regions_wf(regions, s1.mem.len() as int),
+        s1.mem.len() == s2.mem.len(),
+        s1.regs.len() == MAX_REGS,
+        s2.regs == s1.regs,
+        s2.fuel_exhausted == s1.fuel_exhausted,
+        spec_op_wf_indices(op),
+        spec_op_wf_regions(op, regions),
+        matches!(op, OpV1::Gather { .. } | OpV1::Scatter { .. } | OpV1::Compact { .. } | OpV1::SortBy { .. }),
+        spec_mem_agree_on_mask(regions, s1.mem, s2.mem, spec_op_reads_mask(op)),
+    ensures ({
+        let o1 = spec_step_op(op, regions, s1);
+        let o2 = spec_step_op(op, regions, s2);
+        &&& o1.regs == o2.regs
+        &&& o1.fuel_exhausted == o2.fuel_exhausted
+        &&& spec_mem_agree_on_mask(regions, o1.mem, o2.mem, spec_op_writes_mask(op))
+    }),
+{
+    let o1 = spec_step_op(op, regions, s1);
+    let o2 = spec_step_op(op, regions, s2);
+    match op {
+        OpV1::Gather { dst, table, idx } => {
+            lemma_region_bit_in_or2(table, idx);
+            assert forall|r: int, k: int|
+                0 <= r < MAX_REGIONS
+                && (spec_region_bit(dst) & spec_region_bit(r as u8)) != 0u16
+                && 0 <= k < regions[r].len as int
+                implies #[trigger] spec_region_elem(regions, o1.mem, r, k)
+                    == spec_region_elem(regions, o2.mem, r, k)
+            by {
+                if r != dst as int { lemma_region_bit_disjoint(dst, r as u8); }
+                if k < regions[idx as int].len as int {
+                    assert(spec_region_elem(regions, s1.mem, idx as int, k)
+                        == spec_region_elem(regions, s2.mem, idx as int, k));
+                    let ti = s1.mem[regions[idx as int].offset as int + k];
+                    if 0 <= ti as int && (ti as int) < regions[table as int].len as int {
+                        assert(spec_region_elem(regions, s1.mem, table as int, ti as int)
+                            == spec_region_elem(regions, s2.mem, table as int, ti as int));
+                    }
+                }
+            };
+        }
+        OpV1::Scatter { dst, idx, val } => {
+            lemma_scatter_mem_reads_only(regions, s1.mem, s2.mem, dst, idx, val, regions[idx as int].len as int);
+            assert forall|r: int, k: int|
+                0 <= r < MAX_REGIONS
+                && (spec_region_bit(dst) & spec_region_bit(r as u8)) != 0u16
+                && 0 <= k < regions[r].len as int
+                implies #[trigger] spec_region_elem(regions, o1.mem, r, k)
+                    == spec_region_elem(regions, o2.mem, r, k)
+            by {
+                if r != dst as int { lemma_region_bit_disjoint(dst, r as u8); }
+            };
+        }
+        OpV1::Compact { dst, src, mask, .. } => {
+            lemma_region_bit_in_or3(dst, src, mask);
+            assert(spec_region_seq(regions, s1.mem, src as int) =~= spec_region_seq(regions, s2.mem, src as int)) by {
+                assert forall|k: int| 0 <= k < regions[src as int].len as int implies
+                    spec_region_seq(regions, s1.mem, src as int)[k] == spec_region_seq(regions, s2.mem, src as int)[k]
+                by {
+                    assert(spec_region_elem(regions, s1.mem, src as int, k)
+                        == spec_region_elem(regions, s2.mem, src as int, k));
+                };
+            };
+            assert(spec_region_seq(regions, s1.mem, mask as int) =~= spec_region_seq(regions, s2.mem, mask as int)) by {
+                assert forall|k: int| 0 <= k < regions[mask as int].len as int implies
+                    spec_region_seq(regions, s1.mem, mask as int)[k] == spec_region_seq(regions, s2.mem, mask as int)[k]
+                by {
+                    assert(spec_region_elem(regions, s1.mem, mask as int, k)
+                        == spec_region_elem(regions, s2.mem, mask as int, k));
+                };
+            };
+            assert forall|r: int, k: int|
+                0 <= r < MAX_REGIONS
+                && (spec_region_bit(dst) & spec_region_bit(r as u8)) != 0u16
+                && 0 <= k < regions[r].len as int
+                implies #[trigger] spec_region_elem(regions, o1.mem, r, k)
+                    == spec_region_elem(regions, o2.mem, r, k)
+            by {
+                if r != dst as int { lemma_region_bit_disjoint(dst, r as u8); }
+                assert(spec_region_elem(regions, s1.mem, dst as int, k)
+                    == spec_region_elem(regions, s2.mem, dst as int, k));
+            };
+        }
+        OpV1::SortBy { key, payload, has_payload, tag } => {
+            let kr = regions[key as int];
+            let pr = regions[payload as int];
+            let tr = regions[tag as int];
+            let n = kr.len as int;
+            assert(spec_regions_disjoint_pair(kr, tr));
+            if has_payload {
+                lemma_region_bit_in_or3(key, payload, tag);
+                assert(spec_regions_disjoint_pair(kr, pr));
+                assert(spec_regions_disjoint_pair(tr, pr));
+            } else {
+                lemma_region_bit_in_or2(key, tag);
+            }
+            assert forall|i: int| 0 <= i < n implies
+                #[trigger] spec_at(s1.mem, kr.offset as int, i) == spec_at(s2.mem, kr.offset as int, i)
+            by {
+                assert(spec_region_elem(regions, s1.mem, key as int, i)
+                    == spec_region_elem(regions, s2.mem, key as int, i));
+            };
+            lemma_stable_sort_perm_congruence(s1.mem, s2.mem, kr.offset as int, n);
+            lemma_stable_sort_perm_valid(s1.mem, kr.offset as int, n);
+            reveal(spec_is_perm);
+            let p = spec_stable_sort_perm(s1.mem, kr.offset as int, n);
+            let wmask = spec_op_writes_mask(op);
+            assert forall|r: int, k: int|
+                0 <= r < MAX_REGIONS
+                && (wmask & spec_region_bit(r as u8)) != 0u16
+                && 0 <= k < regions[r].len as int
+                implies #[trigger] spec_region_elem(regions, o1.mem, r, k)
+                    == spec_region_elem(regions, o2.mem, r, k)
+            by {
+                if has_payload {
+                    if r != key as int && r != payload as int && r != tag as int {
+                        lemma_region_bit_not_in_or3(key, payload, tag, r as u8);
+                    }
+                } else {
+                    if r != key as int && r != tag as int {
+                        lemma_region_bit_not_in_or2(key, tag, r as u8);
+                    }
+                }
+                if r == key as int {
+                    assert(0 <= p[k] < n);
+                    assert(spec_at(s1.mem, kr.offset as int, p[k]) == spec_at(s2.mem, kr.offset as int, p[k]));
+                } else if r == payload as int && has_payload {
+                    assert(0 <= p[k] < n);
+                    assert(spec_region_elem(regions, s1.mem, payload as int, p[k])
+                        == spec_region_elem(regions, s2.mem, payload as int, p[k]));
+                }
+            };
+        }
+        _ => {}
+    }
+}
+
+/// Single-op read-mask non-interference: if `s1` and `s2` agree on `regs`, `fuel_exhausted`, and all
+/// regions in `keep_mask | reads(op)`, then post-states agree on `regs`, `fuel_exhausted`, and all
+/// regions in `keep_mask | writes(op)`.
+proof fn lemma_step_op_reads_only(
+    op: OpV1,
+    regions: Seq<RegionDesc>,
+    s1: V1State,
+    s2: V1State,
+    keep_mask: u16,
+)
+    requires
+        spec_regions_wf(regions, s1.mem.len() as int),
+        s1.mem.len() == s2.mem.len(),
+        s1.regs.len() == MAX_REGS,
+        s2.regs == s1.regs,
+        s2.fuel_exhausted == s1.fuel_exhausted,
+        spec_op_wf_indices(op),
+        spec_op_wf_regions(op, regions),
+        !matches!(op, OpV1::If { .. } | OpV1::Repeat { .. }),
+        spec_mem_agree_on_mask(regions, s1.mem, s2.mem, keep_mask | spec_op_reads_mask(op)),
+    ensures ({
+        let o1 = spec_step_op(op, regions, s1);
+        let o2 = spec_step_op(op, regions, s2);
+        &&& o1.regs == o2.regs
+        &&& o1.fuel_exhausted == o2.fuel_exhausted
+        &&& spec_mem_agree_on_mask(regions, o1.mem, o2.mem, keep_mask | spec_op_writes_mask(op))
+    }),
+{
+    let o1 = spec_step_op(op, regions, s1);
+    let o2 = spec_step_op(op, regions, s2);
+    let rmask = spec_op_reads_mask(op);
+    let wmask = spec_op_writes_mask(op);
+    let in_mask = keep_mask | rmask;
+    lemma_step_op_preserves_wf_and_frame(op, regions, s1);
+    lemma_step_op_preserves_wf_and_frame(op, regions, s2);
+
+    assert((rmask & (!in_mask)) == 0u16) by (bit_vector) requires in_mask == (keep_mask | rmask);
+    assert((keep_mask & (!in_mask)) == 0u16) by (bit_vector) requires in_mask == (keep_mask | rmask);
+    lemma_mem_agree_weaken(regions, s1.mem, s2.mem, rmask, in_mask);
+    lemma_mem_agree_weaken(regions, s1.mem, s2.mem, keep_mask, in_mask);
+
+    match op {
+        OpV1::SetConst { .. }
+        | OpV1::SetUn { .. }
+        | OpV1::SetBin { .. }
+        | OpV1::SetBinImm { .. }
+        | OpV1::SetSelect { .. }
+        | OpV1::SetRegionLen { .. }
+        | OpV1::Load { .. }
+        | OpV1::Store { .. }
+        | OpV1::Swap { .. }
+        | OpV1::Fill { .. } => lemma_step_op_reads_only_scalar_mem(op, regions, s1, s2),
+        OpV1::MapUn { .. }
+        | OpV1::MapBin { .. }
+        | OpV1::Reduce { .. }
+        | OpV1::Scan { .. } => lemma_step_op_reads_only_map_red_scan(op, regions, s1, s2),
+        OpV1::Gather { .. }
+        | OpV1::Scatter { .. }
+        | OpV1::Compact { .. }
+        | OpV1::SortBy { .. } => lemma_step_op_reads_only_complex(op, regions, s1, s2),
+        OpV1::If { .. } | OpV1::Repeat { .. } => {}
+    }
+
+    assert forall|r: int, k: int|
+        0 <= r < MAX_REGIONS
+        && ((keep_mask | wmask) & spec_region_bit(r as u8)) != 0u16
+        && 0 <= k < regions[r].len as int
+        implies #[trigger] spec_region_elem(regions, o1.mem, r, k)
+            == spec_region_elem(regions, o2.mem, r, k)
+    by {
+        let bit = spec_region_bit(r as u8);
+        if (wmask & bit) == 0u16 {
+            assert((keep_mask & bit) != 0u16) by (bit_vector)
+                requires ((keep_mask | wmask) & bit) != 0u16, (wmask & bit) == 0u16;
+            assert(spec_region_elem(regions, o1.mem, r, k) == spec_region_elem(regions, s1.mem, r, k));
+            assert(spec_region_elem(regions, o2.mem, r, k) == spec_region_elem(regions, s2.mem, r, k));
+            assert(spec_region_elem(regions, s1.mem, r, k) == spec_region_elem(regions, s2.mem, r, k));
+        }
+    };
+}
+
+proof fn lemma_run_slice_reads_only_keep(
+    prog: Seq<OpV1>,
+    regions: Seq<RegionDesc>,
+    s1: V1State,
+    s2: V1State,
+    start: int,
+    end: int,
+    keep_mask: u16,
+)
+    requires
+        0 <= start <= end <= prog.len(),
+        spec_regions_wf(regions, s1.mem.len() as int),
+        s1.mem.len() == s2.mem.len(),
+        s1.regs.len() == MAX_REGS,
+        s2.regs == s1.regs,
+        s2.fuel_exhausted == s1.fuel_exhausted,
+        spec_slice_wf(prog, start, end),
+        spec_slice_wf_regions(prog, regions, start, end),
+        spec_mem_agree_on_mask(regions, s1.mem, s2.mem, keep_mask | spec_slice_reads(prog, start, end)),
+    ensures ({
+        let o1 = spec_run_slice(prog, regions, s1, start, end);
+        let o2 = spec_run_slice(prog, regions, s2, start, end);
+        &&& o1.mem.len() == s1.mem.len()
+        &&& o2.mem.len() == s2.mem.len()
+        &&& o1.regs.len() == MAX_REGS
+        &&& o1.regs == o2.regs
+        &&& o1.fuel_exhausted == o2.fuel_exhausted
+        &&& spec_mem_agree_on_mask(regions, o1.mem, o2.mem, keep_mask)
+    }),
+    decreases end - start, 0nat,
+{
+    if start == end {
+        let r_e = spec_slice_reads(prog, start, end);
+        lemma_mask_or_contains_left(keep_mask, r_e);
+        lemma_mem_agree_weaken(regions, s1.mem, s2.mem, keep_mask, keep_mask | r_e);
+        return;
+    }
+    let op = prog[start];
+    let r_all = spec_slice_reads(prog, start, end);
+    match op {
+        OpV1::If { cond_reg, then_len, else_len } => {
+            let t_start = start + 1;
+            let t_end = t_start + then_len as int;
+            let e_end = t_end + else_len as int;
+            let r_t = spec_slice_reads(prog, t_start, t_end);
+            let r_e = spec_slice_reads(prog, t_end, e_end);
+            let r_r = spec_slice_reads(prog, e_end, end);
+            lemma_slice_reads_split(prog, t_start, t_end, end);
+            lemma_slice_reads_split(prog, t_end, e_end, end);
+            assert(r_all == (0u16 | (r_t | (r_e | r_r))));
+            let next_keep = keep_mask | r_r;
+            if spec_reg_get(s1.regs, cond_reg) != 0i64 {
+                assert(((next_keep | r_t) & (!(keep_mask | r_all))) == 0u16) by (bit_vector)
+                    requires r_all == (0u16 | (r_t | (r_e | r_r))), next_keep == (keep_mask | r_r);
+                lemma_mem_agree_weaken(regions, s1.mem, s2.mem, next_keep | r_t, keep_mask | r_all);
+                lemma_run_slice_reads_only_keep(prog, regions, s1, s2, t_start, t_end, next_keep);
+                let m1 = spec_run_slice(prog, regions, s1, t_start, t_end);
+                let m2 = spec_run_slice(prog, regions, s2, t_start, t_end);
+                lemma_run_slice_reads_only_keep(prog, regions, m1, m2, e_end, end, keep_mask);
+            } else {
+                assert(((next_keep | r_e) & (!(keep_mask | r_all))) == 0u16) by (bit_vector)
+                    requires r_all == (0u16 | (r_t | (r_e | r_r))), next_keep == (keep_mask | r_r);
+                lemma_mem_agree_weaken(regions, s1.mem, s2.mem, next_keep | r_e, keep_mask | r_all);
+                lemma_run_slice_reads_only_keep(prog, regions, s1, s2, t_end, e_end, next_keep);
+                let m1 = spec_run_slice(prog, regions, s1, t_end, e_end);
+                let m2 = spec_run_slice(prog, regions, s2, t_end, e_end);
+                lemma_run_slice_reads_only_keep(prog, regions, m1, m2, e_end, end, keep_mask);
+            }
+        }
+        OpV1::Repeat { fuel, cond_reg, body_len } => {
+            let b_start = start + 1;
+            let b_end = b_start + body_len as int;
+            let r_b = spec_slice_reads(prog, b_start, b_end);
+            let r_r = spec_slice_reads(prog, b_end, end);
+            lemma_slice_reads_split(prog, b_start, b_end, end);
+            assert(r_all == (0u16 | (r_b | r_r)));
+            let next_keep = keep_mask | r_r;
+            assert(((next_keep | r_b) & (!(keep_mask | r_all))) == 0u16) by (bit_vector)
+                requires r_all == (0u16 | (r_b | r_r)), next_keep == (keep_mask | r_r);
+            lemma_mem_agree_weaken(regions, s1.mem, s2.mem, next_keep | r_b, keep_mask | r_all);
+            lemma_run_repeat_reads_only_keep(prog, regions, s1, s2, b_start, b_end, cond_reg, fuel as nat, next_keep);
+            let m1 = spec_run_repeat(prog, regions, s1, b_start, b_end, cond_reg, fuel as nat);
+            let m2 = spec_run_repeat(prog, regions, s2, b_start, b_end, cond_reg, fuel as nat);
+            lemma_run_slice_reads_only_keep(prog, regions, m1, m2, b_end, end, keep_mask);
+        }
+        _ => {
+            let r1 = spec_op_reads_mask(op);
+            let r2 = spec_slice_reads(prog, start + 1, end);
+            assert(r_all == (r1 | r2));
+            let next_keep = keep_mask | r2;
+            assert(((next_keep | r1) & (!(keep_mask | r_all))) == 0u16) by (bit_vector)
+                requires r_all == (r1 | r2), next_keep == (keep_mask | r2);
+            lemma_mem_agree_weaken(regions, s1.mem, s2.mem, next_keep | r1, keep_mask | r_all);
+            lemma_step_op_preserves_wf_and_frame(op, regions, s1);
+            lemma_step_op_preserves_wf_and_frame(op, regions, s2);
+            lemma_step_op_reads_only(op, regions, s1, s2, next_keep);
+            let m1 = spec_step_op(op, regions, s1);
+            let m2 = spec_step_op(op, regions, s2);
+            let w_op = spec_op_writes_mask(op);
+            lemma_mask_or_contains_left(next_keep, w_op);
+            lemma_mem_agree_weaken(regions, m1.mem, m2.mem, next_keep, next_keep | w_op);
+            lemma_run_slice_reads_only_keep(prog, regions, m1, m2, start + 1, end, keep_mask);
+        }
+    }
+}
+
+proof fn lemma_run_repeat_reads_only_keep(
+    prog: Seq<OpV1>,
+    regions: Seq<RegionDesc>,
+    s1: V1State,
+    s2: V1State,
+    b_start: int,
+    b_end: int,
+    cond_reg: u8,
+    fuel: nat,
+    keep_mask: u16,
+)
+    requires
+        0 <= b_start <= b_end <= prog.len(),
+        spec_regions_wf(regions, s1.mem.len() as int),
+        s1.mem.len() == s2.mem.len(),
+        s1.regs.len() == MAX_REGS,
+        s2.regs == s1.regs,
+        s2.fuel_exhausted == s1.fuel_exhausted,
+        spec_slice_wf(prog, b_start, b_end),
+        spec_slice_wf_regions(prog, regions, b_start, b_end),
+        spec_mem_agree_on_mask(regions, s1.mem, s2.mem, keep_mask | spec_slice_reads(prog, b_start, b_end)),
+    ensures ({
+        let o1 = spec_run_repeat(prog, regions, s1, b_start, b_end, cond_reg, fuel);
+        let o2 = spec_run_repeat(prog, regions, s2, b_start, b_end, cond_reg, fuel);
+        &&& o1.mem.len() == s1.mem.len()
+        &&& o2.mem.len() == s2.mem.len()
+        &&& o1.regs.len() == MAX_REGS
+        &&& o1.regs == o2.regs
+        &&& o1.fuel_exhausted == o2.fuel_exhausted
+        &&& spec_mem_agree_on_mask(regions, o1.mem, o2.mem, keep_mask)
+    }),
+    decreases b_end - b_start, fuel + 1nat,
+{
+    let r_b = spec_slice_reads(prog, b_start, b_end);
+    if spec_reg_get(s1.regs, cond_reg) == 0i64 || fuel == 0nat {
+        assert((keep_mask & (!(keep_mask | r_b))) == 0u16) by (bit_vector);
+        lemma_mem_agree_weaken(regions, s1.mem, s2.mem, keep_mask, keep_mask | r_b);
+    } else {
+        let next_keep = keep_mask | r_b;
+        assert(((next_keep | r_b) == (keep_mask | r_b))) by (bit_vector) requires next_keep == (keep_mask | r_b);
+        lemma_run_slice_reads_only_keep(prog, regions, s1, s2, b_start, b_end, next_keep);
+        let m1 = spec_run_slice(prog, regions, s1, b_start, b_end);
+        let m2 = spec_run_slice(prog, regions, s2, b_start, b_end);
+        lemma_run_repeat_reads_only_keep(prog, regions, m1, m2, b_start, b_end, cond_reg, (fuel - 1nat) as nat, keep_mask);
+    }
+}
+
+/// Whole-slice read-mask non-interference (SEM-4 read side):
+/// If `s1` and `s2` agree on registers, `fuel_exhausted`, and all regions in `reads(slice)`,
+/// then outputs agree on registers, `fuel_exhausted`, and all regions in `reads(slice)`
+/// (and on any regions in `obs_mask` agreed upon at entry).
+pub proof fn lemma_run_slice_reads_only(
+    prog: Seq<OpV1>,
+    regions: Seq<RegionDesc>,
+    s1: V1State,
+    s2: V1State,
+    start: int,
+    end: int,
+    obs_mask: u16,
+)
+    requires
+        0 <= start <= end <= prog.len(),
+        spec_regions_wf(regions, s1.mem.len() as int),
+        s1.mem.len() == s2.mem.len(),
+        s1.regs.len() == MAX_REGS,
+        s2.regs == s1.regs,
+        s2.fuel_exhausted == s1.fuel_exhausted,
+        spec_slice_wf(prog, start, end),
+        spec_slice_wf_regions(prog, regions, start, end),
+        spec_mem_agree_on_mask(regions, s1.mem, s2.mem, obs_mask | spec_slice_reads(prog, start, end)),
+    ensures ({
+        let o1 = spec_run_slice(prog, regions, s1, start, end);
+        let o2 = spec_run_slice(prog, regions, s2, start, end);
+        &&& o1.regs == o2.regs
+        &&& o1.fuel_exhausted == o2.fuel_exhausted
+        &&& spec_mem_agree_on_mask(regions, o1.mem, o2.mem, obs_mask)
+    }),
+{
+    lemma_run_slice_reads_only_keep(prog, regions, s1, s2, start, end, obs_mask);
+}
+
+/// Whole-program read-mask non-interference (SEM-4 read side):
+/// Unread regions outside `obs_mask | reads(prog)` cannot affect registers, `fuel_exhausted`,
+/// or any region in `obs_mask`.
+pub proof fn lemma_run_prog_reads_only(
+    prog: Seq<OpV1>,
+    regions: Seq<RegionDesc>,
+    s1: V1State,
+    s2: V1State,
+    obs_mask: u16,
+)
+    requires
+        spec_regions_wf(regions, s1.mem.len() as int),
+        s1.mem.len() == s2.mem.len(),
+        s1.regs.len() == MAX_REGS,
+        s2.regs == s1.regs,
+        s2.fuel_exhausted == s1.fuel_exhausted,
+        spec_slice_wf(prog, 0, prog.len() as int),
+        spec_slice_wf_regions(prog, regions, 0, prog.len() as int),
+        spec_mem_agree_on_mask(regions, s1.mem, s2.mem, obs_mask | spec_slice_reads(prog, 0, prog.len() as int)),
+    ensures ({
+        let o1 = spec_run_prog(prog, regions, s1);
+        let o2 = spec_run_prog(prog, regions, s2);
+        &&& o1.regs == o2.regs
+        &&& o1.fuel_exhausted == o2.fuel_exhausted
+        &&& spec_mem_agree_on_mask(regions, o1.mem, o2.mem, obs_mask)
+    }),
+{
+    lemma_run_slice_reads_only(prog, regions, s1, s2, 0, prog.len() as int, obs_mask);
+}
+
+// ============================================================================
 // Section 6: Proved Deterministic Reference Interpreter (`exec_prog_v1`)
 // ============================================================================
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct ExecResult {
     pub ok: bool,
+    pub reject: Option<RejectV1>,
+    pub fuel_exhausted: bool,
     pub steps: u64,
     pub cert: ProgCert,
+}
+
+/// Verified helper for `OpV1::Fill`.
+fn exec_fill_region(
+    mem: &mut [i64],
+    d_off: usize,
+    d_len: usize,
+    val: i64,
+) -> (steps: u64)
+    requires
+        d_len <= MAX_REGION_LEN,
+        d_off + d_len <= old(mem).len(),
+    ensures
+        final(mem)@ =~= Seq::new(
+            old(mem)@.len(),
+            |idx: int|
+                if d_off as int <= idx && idx < d_off as int + d_len as int {
+                    val
+                } else {
+                    old(mem)@[idx]
+                },
+        ),
+        steps == 1u64 + d_len as u64,
+{
+    let ghost orig_mem = mem@;
+    let mut i: usize = 0;
+    while i < d_len
+        invariant
+            orig_mem == old(mem)@,
+            mem.len() == orig_mem.len(),
+            0 <= i <= d_len <= MAX_REGION_LEN,
+            d_off + d_len <= mem.len(),
+            forall|k: int| 0 <= k < i as int ==> #[trigger] spec_at(mem@, d_off as int, k) == val,
+            forall|idx: int| 0 <= idx < orig_mem.len()
+                && !(d_off as int <= idx && idx < d_off as int + i as int)
+                ==> mem[idx] == orig_mem[idx],
+        decreases d_len - i,
+    {
+        let ghost prev_mem = mem@;
+        mem[d_off + i] = val;
+        proof {
+            assert forall|k: int| 0 <= k <= i as int implies #[trigger] spec_at(mem@, d_off as int, k) == val by {
+                if k < i as int {
+                    assert(spec_at(prev_mem, d_off as int, k) == val);
+                }
+            };
+        }
+        i = i + 1;
+    }
+    proof {
+        assert forall|idx: int| 0 <= idx < orig_mem.len() implies
+            mem@[idx] == (if d_off as int <= idx && idx < d_off as int + d_len as int { val } else { orig_mem[idx] })
+        by {
+            if d_off as int <= idx && idx < d_off as int + d_len as int {
+                assert(spec_at(mem@, d_off as int, idx - d_off as int) == val);
+            }
+        };
+    }
+    1u64 + d_len as u64
+}
+
+/// Verified helper for `OpV1::MapUn` (handles BOTH disjoint `dst != src` AND in-place `dst == src`
+/// while proving every element reads pre-operation `old(mem)@`).
+fn exec_map_un_region(
+    mem: &mut [i64],
+    d_off: usize,
+    d_len: usize,
+    s_off: usize,
+    s_len: usize,
+    uop: UnOpV1,
+) -> (steps: u64)
+    requires
+        d_len <= MAX_REGION_LEN,
+        s_len <= MAX_REGION_LEN,
+        d_off + d_len <= old(mem).len(),
+        s_off + s_len <= old(mem).len(),
+        (d_off == s_off && d_len == s_len)
+            || d_len == 0
+            || s_len == 0
+            || (d_off + d_len <= s_off)
+            || (s_off + s_len <= d_off),
+    ensures
+        final(mem)@ =~= Seq::new(
+            old(mem)@.len(),
+            |idx: int|
+                if d_off as int <= idx && idx < d_off as int + d_len as int {
+                    let k = idx - d_off as int;
+                    let v = if k < s_len as int { old(mem)@[s_off as int + k] } else { 0i64 };
+                    spec_eval_un(uop, v)
+                } else {
+                    old(mem)@[idx]
+                },
+        ),
+        steps == 1u64 + d_len as u64,
+{
+    let ghost orig_mem = mem@;
+    let mut i: usize = 0;
+    while i < d_len
+        invariant
+            orig_mem == old(mem)@,
+            mem.len() == orig_mem.len(),
+            0 <= i <= d_len <= MAX_REGION_LEN,
+            s_len <= MAX_REGION_LEN,
+            d_off + d_len <= mem.len(),
+            s_off + s_len <= mem.len(),
+            (d_off == s_off && d_len == s_len)
+                || d_len == 0
+                || s_len == 0
+                || (d_off + d_len <= s_off)
+                || (s_off + s_len <= d_off),
+            forall|k: int| 0 <= k < i as int ==> #[trigger] spec_at(mem@, d_off as int, k)
+                == spec_eval_un(uop, if k < s_len as int { orig_mem[s_off as int + k] } else { 0i64 }),
+            forall|idx: int| 0 <= idx < orig_mem.len()
+                && !(d_off as int <= idx && idx < d_off as int + i as int)
+                ==> mem[idx] == orig_mem[idx],
+        decreases d_len - i,
+    {
+        let v = if i < s_len { mem[s_off + i] } else { 0i64 };
+        proof {
+            if i < s_len {
+                let sidx = s_off as int + i as int;
+                assert(!(d_off as int <= sidx && sidx < d_off as int + i as int));
+                assert(v == orig_mem[sidx]);
+            }
+        }
+        let ghost prev_mem = mem@;
+        mem[d_off + i] = eval_un(uop, v);
+        proof {
+            assert forall|k: int| 0 <= k <= i as int implies #[trigger] spec_at(mem@, d_off as int, k)
+                == spec_eval_un(uop, if k < s_len as int { orig_mem[s_off as int + k] } else { 0i64 })
+            by {
+                if k < i as int {
+                    assert(spec_at(prev_mem, d_off as int, k)
+                        == spec_eval_un(uop, if k < s_len as int { orig_mem[s_off as int + k] } else { 0i64 }));
+                }
+            };
+        }
+        i = i + 1;
+    }
+    proof {
+        assert forall|idx: int| 0 <= idx < orig_mem.len() implies
+            mem@[idx] == (if d_off as int <= idx && idx < d_off as int + d_len as int {
+                let k = idx - d_off as int;
+                spec_eval_un(uop, if k < s_len as int { orig_mem[s_off as int + k] } else { 0i64 })
+            } else {
+                orig_mem[idx]
+            })
+        by {
+            if d_off as int <= idx && idx < d_off as int + d_len as int {
+                let k = idx - d_off as int;
+                assert(spec_at(mem@, d_off as int, k)
+                    == spec_eval_un(uop, if k < s_len as int { orig_mem[s_off as int + k] } else { 0i64 }));
+            }
+        };
+    }
+    1u64 + d_len as u64
+}
+
+/// Verified helper for `OpV1::MapBin` (handles disjoint AND in-place `dst == a`, `dst == b`, `dst == a == b`
+/// while proving every element reads pre-operation `old(mem)@`).
+fn exec_map_bin_region(
+    mem: &mut [i64],
+    d_off: usize,
+    d_len: usize,
+    a_off: usize,
+    a_len: usize,
+    b_off: usize,
+    b_len: usize,
+    bop: BinOpV1,
+) -> (steps: u64)
+    requires
+        d_len <= MAX_REGION_LEN,
+        a_len <= MAX_REGION_LEN,
+        b_len <= MAX_REGION_LEN,
+        d_off + d_len <= old(mem).len(),
+        a_off + a_len <= old(mem).len(),
+        b_off + b_len <= old(mem).len(),
+        (d_off == a_off && d_len == a_len)
+            || d_len == 0
+            || a_len == 0
+            || (d_off + d_len <= a_off)
+            || (a_off + a_len <= d_off),
+        (d_off == b_off && d_len == b_len)
+            || d_len == 0
+            || b_len == 0
+            || (d_off + d_len <= b_off)
+            || (b_off + b_len <= d_off),
+    ensures
+        final(mem)@ =~= Seq::new(
+            old(mem)@.len(),
+            |idx: int|
+                if d_off as int <= idx && idx < d_off as int + d_len as int {
+                    let k = idx - d_off as int;
+                    let va = if k < a_len as int { old(mem)@[a_off as int + k] } else { 0i64 };
+                    let vb = if k < b_len as int { old(mem)@[b_off as int + k] } else { 0i64 };
+                    spec_eval_bin(bop, va, vb)
+                } else {
+                    old(mem)@[idx]
+                },
+        ),
+        steps == 1u64 + d_len as u64,
+{
+    let ghost orig_mem = mem@;
+    let mut i: usize = 0;
+    while i < d_len
+        invariant
+            orig_mem == old(mem)@,
+            mem.len() == orig_mem.len(),
+            0 <= i <= d_len <= MAX_REGION_LEN,
+            a_len <= MAX_REGION_LEN,
+            b_len <= MAX_REGION_LEN,
+            d_off + d_len <= mem.len(),
+            a_off + a_len <= mem.len(),
+            b_off + b_len <= mem.len(),
+            (d_off == a_off && d_len == a_len)
+                || d_len == 0
+                || a_len == 0
+                || (d_off + d_len <= a_off)
+                || (a_off + a_len <= d_off),
+            (d_off == b_off && d_len == b_len)
+                || d_len == 0
+                || b_len == 0
+                || (d_off + d_len <= b_off)
+                || (b_off + b_len <= d_off),
+            forall|k: int| 0 <= k < i as int ==> #[trigger] spec_at(mem@, d_off as int, k)
+                == spec_eval_bin(
+                    bop,
+                    if k < a_len as int { orig_mem[a_off as int + k] } else { 0i64 },
+                    if k < b_len as int { orig_mem[b_off as int + k] } else { 0i64 },
+                ),
+            forall|idx: int| 0 <= idx < orig_mem.len()
+                && !(d_off as int <= idx && idx < d_off as int + i as int)
+                ==> mem[idx] == orig_mem[idx],
+        decreases d_len - i,
+    {
+        let va = if i < a_len { mem[a_off + i] } else { 0i64 };
+        let vb = if i < b_len { mem[b_off + i] } else { 0i64 };
+        proof {
+            if i < a_len {
+                let aidx = a_off as int + i as int;
+                assert(!(d_off as int <= aidx && aidx < d_off as int + i as int));
+                assert(va == orig_mem[aidx]);
+            }
+            if i < b_len {
+                let bidx = b_off as int + i as int;
+                assert(!(d_off as int <= bidx && bidx < d_off as int + i as int));
+                assert(vb == orig_mem[bidx]);
+            }
+        }
+        let ghost prev_mem = mem@;
+        mem[d_off + i] = eval_bin(bop, va, vb);
+        proof {
+            assert forall|k: int| 0 <= k <= i as int implies #[trigger] spec_at(mem@, d_off as int, k)
+                == spec_eval_bin(
+                    bop,
+                    if k < a_len as int { orig_mem[a_off as int + k] } else { 0i64 },
+                    if k < b_len as int { orig_mem[b_off as int + k] } else { 0i64 },
+                )
+            by {
+                if k < i as int {
+                    assert(spec_at(prev_mem, d_off as int, k)
+                        == spec_eval_bin(
+                            bop,
+                            if k < a_len as int { orig_mem[a_off as int + k] } else { 0i64 },
+                            if k < b_len as int { orig_mem[b_off as int + k] } else { 0i64 },
+                        ));
+                }
+            };
+        }
+        i = i + 1;
+    }
+    proof {
+        assert forall|idx: int| 0 <= idx < orig_mem.len() implies
+            mem@[idx] == (if d_off as int <= idx && idx < d_off as int + d_len as int {
+                let k = idx - d_off as int;
+                spec_eval_bin(
+                    bop,
+                    if k < a_len as int { orig_mem[a_off as int + k] } else { 0i64 },
+                    if k < b_len as int { orig_mem[b_off as int + k] } else { 0i64 },
+                )
+            } else {
+                orig_mem[idx]
+            })
+        by {
+            if d_off as int <= idx && idx < d_off as int + d_len as int {
+                let k = idx - d_off as int;
+                assert(spec_at(mem@, d_off as int, k)
+                    == spec_eval_bin(
+                        bop,
+                        if k < a_len as int { orig_mem[a_off as int + k] } else { 0i64 },
+                        if k < b_len as int { orig_mem[b_off as int + k] } else { 0i64 },
+                    ));
+            }
+        };
+    }
+    1u64 + d_len as u64
+}
+
+/// Verified helper for `OpV1::Gather`.
+fn exec_gather_region(
+    mem: &mut [i64],
+    d_off: usize,
+    d_len: usize,
+    t_off: usize,
+    t_len: usize,
+    i_off: usize,
+    i_len: usize,
+) -> (steps: u64)
+    requires
+        d_len <= MAX_REGION_LEN,
+        t_len <= MAX_REGION_LEN,
+        i_len <= MAX_REGION_LEN,
+        d_off + d_len <= old(mem).len(),
+        t_off + t_len <= old(mem).len(),
+        i_off + i_len <= old(mem).len(),
+        d_len == 0 || t_len == 0 || (d_off + d_len <= t_off) || (t_off + t_len <= d_off),
+        d_len == 0 || i_len == 0 || (d_off + d_len <= i_off) || (i_off + i_len <= d_off),
+    ensures
+        final(mem)@ =~= Seq::new(
+            old(mem)@.len(),
+            |p: int|
+                if d_off as int <= p && p < d_off as int + d_len as int {
+                    let k = p - d_off as int;
+                    if k < i_len as int {
+                        let ti = old(mem)@[i_off as int + k];
+                        if 0 <= ti as int && (ti as int) < t_len as int {
+                            old(mem)@[t_off as int + ti as int]
+                        } else {
+                            0i64
+                        }
+                    } else {
+                        0i64
+                    }
+                } else {
+                    old(mem)@[p]
+                },
+        ),
+        steps == 1u64 + d_len as u64,
+{
+    let ghost orig_mem = mem@;
+    let mut i: usize = 0;
+    while i < d_len
+        invariant
+            orig_mem == old(mem)@,
+            mem.len() == orig_mem.len(),
+            0 <= i <= d_len <= MAX_REGION_LEN,
+            t_len <= MAX_REGION_LEN,
+            i_len <= MAX_REGION_LEN,
+            d_off + d_len <= mem.len(),
+            t_off + t_len <= mem.len(),
+            i_off + i_len <= mem.len(),
+            d_len == 0 || t_len == 0 || (d_off + d_len <= t_off) || (t_off + t_len <= d_off),
+            d_len == 0 || i_len == 0 || (d_off + d_len <= i_off) || (i_off + i_len <= d_off),
+            forall|k: int| 0 <= k < i as int ==> #[trigger] spec_at(mem@, d_off as int, k) == (
+                if k < i_len as int {
+                    let ti = orig_mem[i_off as int + k];
+                    if 0 <= ti as int && (ti as int) < t_len as int {
+                        orig_mem[t_off as int + ti as int]
+                    } else {
+                        0i64
+                    }
+                } else {
+                    0i64
+                }
+            ),
+            forall|idx2: int| 0 <= idx2 < orig_mem.len()
+                && !(d_off as int <= idx2 && idx2 < d_off as int + i as int)
+                ==> mem[idx2] == orig_mem[idx2],
+        decreases d_len - i,
+    {
+        let v = if i < i_len {
+            let k = mem[i_off + i];
+            proof {
+                let iidx = i_off as int + i as int;
+                assert(!(d_off as int <= iidx && iidx < d_off as int + d_len as int));
+                assert(k == orig_mem[iidx]);
+            }
+            if k >= 0i64 && k < (t_len as i64) {
+                proof {
+                    let tidx = t_off as int + k as int;
+                    assert(!(d_off as int <= tidx && tidx < d_off as int + d_len as int));
+                }
+                mem[t_off + (k as usize)]
+            } else {
+                0i64
+            }
+        } else {
+            0i64
+        };
+        let ghost prev_mem = mem@;
+        mem[d_off + i] = v;
+        proof {
+            assert forall|k: int| 0 <= k <= i as int implies #[trigger] spec_at(mem@, d_off as int, k) == (
+                if k < i_len as int {
+                    let ti = orig_mem[i_off as int + k];
+                    if 0 <= ti as int && (ti as int) < t_len as int {
+                        orig_mem[t_off as int + ti as int]
+                    } else {
+                        0i64
+                    }
+                } else {
+                    0i64
+                }
+            ) by {
+                if k < i as int {
+                    assert(spec_at(prev_mem, d_off as int, k) == spec_at(mem@, d_off as int, k));
+                }
+            };
+        }
+        i = i + 1;
+    }
+    proof {
+        assert forall|p: int| 0 <= p < orig_mem.len() implies mem@[p] == (
+            if d_off as int <= p && p < d_off as int + d_len as int {
+                let k = p - d_off as int;
+                if k < i_len as int {
+                    let ti = orig_mem[i_off as int + k];
+                    if 0 <= ti as int && (ti as int) < t_len as int {
+                        orig_mem[t_off as int + ti as int]
+                    } else {
+                        0i64
+                    }
+                } else {
+                    0i64
+                }
+            } else {
+                orig_mem[p]
+            }
+        ) by {
+            if d_off as int <= p && p < d_off as int + d_len as int {
+                let k = p - d_off as int;
+                assert(spec_at(mem@, d_off as int, k) == mem@[p]);
+            }
+        };
+    }
+    1u64 + d_len as u64
+}
+
+/// Verified helper for `OpV1::Scatter`.
+fn exec_scatter_region(
+    mem: &mut [i64],
+    dr: RegionDesc,
+    ir: RegionDesc,
+    vr: RegionDesc,
+) -> (steps: u64)
+    requires
+        dr.len <= MAX_REGION_LEN,
+        ir.len <= MAX_REGION_LEN,
+        vr.len <= MAX_REGION_LEN,
+        dr.offset + dr.len <= old(mem).len(),
+        ir.offset + ir.len <= old(mem).len(),
+        vr.offset + vr.len <= old(mem).len(),
+        spec_regions_disjoint_pair(dr, ir),
+        spec_regions_disjoint_pair(dr, vr),
+    ensures
+        final(mem)@ =~= spec_scatter_mem(old(mem)@, dr, ir, vr, ir.len as int),
+        steps == 1u64 + ir.len as u64,
+{
+    let ghost orig_mem = mem@;
+    let mut i: usize = 0;
+    while i < ir.len
+        invariant
+            orig_mem == old(mem)@,
+            mem.len() == orig_mem.len(),
+            0 <= i <= ir.len <= MAX_REGION_LEN,
+            dr.len <= MAX_REGION_LEN,
+            vr.len <= MAX_REGION_LEN,
+            dr.offset + dr.len <= mem.len(),
+            ir.offset + ir.len <= mem.len(),
+            vr.offset + vr.len <= mem.len(),
+            spec_regions_disjoint_pair(dr, ir),
+            spec_regions_disjoint_pair(dr, vr),
+            mem@ =~= spec_scatter_mem(orig_mem, dr, ir, vr, i as int),
+        decreases ir.len - i,
+    {
+        proof {
+            lemma_scatter_mem_frame(orig_mem, dr, ir, vr, i as int);
+        }
+        let k = mem[ir.offset + i];
+        let v = if i < vr.len { mem[vr.offset + i] } else { 0i64 };
+        proof {
+            let iidx = ir.offset as int + i as int;
+            assert(!(dr.offset as int <= iidx && iidx < dr.offset as int + dr.len as int));
+            assert(k == orig_mem[iidx]);
+            if i < vr.len {
+                let vidx = vr.offset as int + i as int;
+                assert(!(dr.offset as int <= vidx && vidx < dr.offset as int + dr.len as int));
+                assert(v == orig_mem[vidx]);
+            }
+        }
+        if k >= 0i64 && k < (dr.len as i64) {
+            mem[dr.offset + (k as usize)] = v;
+        }
+        i = i + 1;
+    }
+    1u64 + ir.len as u64
+}
+
+/// Verified helper for `OpV1::Compact` (proves exact match with declarative `spec_compact_filtered`).
+fn exec_compact_region(
+    mem: &mut [i64],
+    dr: RegionDesc,
+    sr: RegionDesc,
+    mr: RegionDesc,
+) -> (out: (usize, u64))
+    requires
+        dr.len <= MAX_REGION_LEN,
+        sr.len <= MAX_REGION_LEN,
+        mr.len <= MAX_REGION_LEN,
+        dr.offset + dr.len <= old(mem).len(),
+        sr.offset + sr.len <= old(mem).len(),
+        mr.offset + mr.len <= old(mem).len(),
+        spec_regions_disjoint_pair(dr, sr),
+        spec_regions_disjoint_pair(dr, mr),
+    ensures ({
+        let src_seq = old(mem)@.subrange(sr.offset as int, sr.offset as int + sr.len as int);
+        let mask_seq = old(mem)@.subrange(mr.offset as int, mr.offset as int + mr.len as int);
+        let filtered = spec_compact_filtered(src_seq, mask_seq);
+        let out_n: int = if filtered.len() <= dr.len as int { filtered.len() as int } else { dr.len as int };
+        &&& out.0 as int == out_n
+        &&& out.1 == 1u64 + sr.len as u64
+        &&& final(mem)@ =~= Seq::new(
+                old(mem)@.len(),
+                |idx: int|
+                    if dr.offset as int <= idx && idx < dr.offset as int + out_n {
+                        filtered[idx - dr.offset as int]
+                    } else {
+                        old(mem)@[idx]
+                    },
+            )
+    }),
+{
+    let ghost orig_mem = mem@;
+    let ghost src_seq = orig_mem.subrange(sr.offset as int, sr.offset as int + sr.len as int);
+    let ghost mask_seq = orig_mem.subrange(mr.offset as int, mr.offset as int + mr.len as int);
+    let mut out_n: usize = 0;
+    let mut i: usize = 0;
+    proof {
+        assert(src_seq.subrange(0, 0).len() == 0);
+    }
+    while i < sr.len
+        invariant
+            orig_mem == old(mem)@,
+            src_seq == orig_mem.subrange(sr.offset as int, sr.offset as int + sr.len as int),
+            mask_seq == orig_mem.subrange(mr.offset as int, mr.offset as int + mr.len as int),
+            mem.len() == orig_mem.len(),
+            0 <= i <= sr.len <= MAX_REGION_LEN,
+            dr.len <= MAX_REGION_LEN,
+            mr.len <= MAX_REGION_LEN,
+            dr.offset + dr.len <= mem.len(),
+            sr.offset + sr.len <= mem.len(),
+            mr.offset + mr.len <= mem.len(),
+            spec_regions_disjoint_pair(dr, sr),
+            spec_regions_disjoint_pair(dr, mr),
+            ({
+                let f = spec_compact_filtered(src_seq.subrange(0, i as int), mask_seq);
+                &&& out_n as int == (if f.len() <= dr.len as int { f.len() as int } else { dr.len as int })
+                &&& forall|k: int| 0 <= k < out_n as int ==> #[trigger] spec_at(mem@, dr.offset as int, k) == f[k]
+                &&& forall|idx: int| 0 <= idx < orig_mem.len()
+                    && !(dr.offset as int <= idx && idx < dr.offset as int + out_n as int)
+                    ==> mem[idx] == orig_mem[idx]
+            }),
+        decreases sr.len - i,
+    {
+        let keep = if i < mr.len { mem[mr.offset + i] != 0i64 } else { false };
+        let val = mem[sr.offset + i];
+        proof {
+            if i < mr.len {
+                let midx = mr.offset as int + i as int;
+                assert(!(dr.offset as int <= midx && midx < dr.offset as int + dr.len as int));
+                assert(mem[midx] == mask_seq[i as int]);
+            }
+            let sidx = sr.offset as int + i as int;
+            assert(!(dr.offset as int <= sidx && sidx < dr.offset as int + dr.len as int));
+            assert(val == src_seq[i as int]);
+            assert(src_seq.subrange(0, i as int + 1) =~= src_seq.subrange(0, i as int).push(val));
+            lemma_compact_filtered_push(src_seq.subrange(0, i as int), mask_seq, val);
+        }
+        if keep && out_n < dr.len {
+            let ghost prev_mem = mem@;
+            let ghost prev_out = out_n as int;
+            mem[dr.offset + out_n] = val;
+            out_n = out_n + 1;
+            proof {
+                let f1 = spec_compact_filtered(src_seq.subrange(0, i as int + 1), mask_seq);
+                assert forall|k: int| 0 <= k < out_n as int implies
+                    #[trigger] spec_at(mem@, dr.offset as int, k) == f1[k]
+                by {
+                    if k < prev_out {
+                        assert(spec_at(prev_mem, dr.offset as int, k)
+                            == spec_compact_filtered(src_seq.subrange(0, i as int), mask_seq)[k]);
+                    }
+                };
+            }
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(src_seq.subrange(0, sr.len as int) =~= src_seq);
+        let filtered = spec_compact_filtered(src_seq, mask_seq);
+        assert forall|idx: int| 0 <= idx < orig_mem.len() implies mem@[idx] == (
+            if dr.offset as int <= idx && idx < dr.offset as int + out_n as int {
+                filtered[idx - dr.offset as int]
+            } else {
+                orig_mem[idx]
+            }
+        ) by {
+            if dr.offset as int <= idx && idx < dr.offset as int + out_n as int {
+                assert(spec_at(mem@, dr.offset as int, idx - dr.offset as int) == filtered[idx - dr.offset as int]);
+            }
+        };
+    }
+    (out_n, 1u64 + sr.len as u64)
 }
 
 /// Verified helper for `OpV1::Reduce`: proves exact equality with `spec_fold`.
@@ -3794,23 +6604,38 @@ fn exec_scan_region(
     1u64 + d_len as u64
 }
 
-fn exec_single_op(
+fn exec_single_op_scalar_mem(
     op: OpV1,
     regions: &[RegionDesc; MAX_REGIONS],
     mem: &mut [i64],
     regs: &mut [i64; MAX_REGS],
+    fuel_ex: bool,
 ) -> (steps: u64)
     requires
         spec_regions_wf(regions@, old(mem).len() as int),
         spec_op_wf_indices(op),
         spec_op_wf_regions(op, regions@),
-        !matches!(op, OpV1::If { .. } | OpV1::Repeat { .. }),
-    ensures
-        final(mem).len() == old(mem).len(),
-        spec_unmasked_preserved(regions@, old(mem)@, final(mem)@, spec_op_writes_mask(op)),
-        steps as nat <= spec_op_single_work(op, regions@),
+        matches!(
+            op,
+            OpV1::SetConst { .. }
+                | OpV1::SetUn { .. }
+                | OpV1::SetBin { .. }
+                | OpV1::SetBinImm { .. }
+                | OpV1::SetSelect { .. }
+                | OpV1::SetRegionLen { .. }
+                | OpV1::Load { .. }
+                | OpV1::Store { .. }
+                | OpV1::Swap { .. }
+        ),
+    ensures ({
+        let st0 = V1State { mem: old(mem)@, regs: old(regs)@, fuel_exhausted: fuel_ex };
+        let fin = spec_step_op(op, regions@, st0);
+        &&& final(mem)@ =~= fin.mem
+        &&& final(regs)@ =~= fin.regs
+        &&& fin.fuel_exhausted == fuel_ex
+        &&& steps as nat <= spec_op_single_work(op, regions@)
+    }),
 {
-    let ghost orig_mem = mem@;
     match op {
         OpV1::SetConst { dst, val } => {
             regs[dst as usize] = val;
@@ -3846,7 +6671,7 @@ fn exec_single_op(
         OpV1::Load { dst, region, idx_reg } => {
             let rd = regions[region as usize];
             let idx_i = regs[idx_reg as usize];
-            let v = if idx_i >= 0i64 && (idx_i as usize) < rd.len {
+            let v = if idx_i >= 0i64 && idx_i < (rd.len as i64) {
                 mem[rd.offset + (idx_i as usize)]
             } else {
                 0i64
@@ -3858,11 +6683,8 @@ fn exec_single_op(
             let rd = regions[region as usize];
             let idx_i = regs[idx_reg as usize];
             let val = regs[val_reg as usize];
-            if idx_i >= 0i64 && (idx_i as usize) < rd.len {
+            if idx_i >= 0i64 && idx_i < (rd.len as i64) {
                 mem[rd.offset + (idx_i as usize)] = val;
-            }
-            proof {
-                lemma_write_only_in_region_preserves_unmasked(regions@, orig_mem, mem@, region);
             }
             1u64
         }
@@ -3870,103 +6692,84 @@ fn exec_single_op(
             let rd = regions[region as usize];
             let ia = regs[idx_a_reg as usize];
             let ib = regs[idx_b_reg as usize];
-            if ia >= 0i64 && ib >= 0i64 && (ia as usize) < rd.len && (ib as usize) < rd.len {
+            if ia >= 0i64 && ib >= 0i64 && ia < (rd.len as i64) && ib < (rd.len as i64) {
                 let va = mem[rd.offset + (ia as usize)];
                 let vb = mem[rd.offset + (ib as usize)];
                 mem[rd.offset + (ia as usize)] = vb;
                 mem[rd.offset + (ib as usize)] = va;
             }
-            proof {
-                lemma_write_only_in_region_preserves_unmasked(regions@, orig_mem, mem@, region);
-            }
             1u64
         }
+        _ => {
+            proof { assert(false); }
+            0u64
+        }
+    }
+}
+
+fn exec_single_op_array_basic(
+    op: OpV1,
+    regions: &[RegionDesc; MAX_REGIONS],
+    mem: &mut [i64],
+    regs: &mut [i64; MAX_REGS],
+    fuel_ex: bool,
+) -> (steps: u64)
+    requires
+        spec_regions_wf(regions@, old(mem).len() as int),
+        spec_op_wf_indices(op),
+        spec_op_wf_regions(op, regions@),
+        matches!(
+            op,
+            OpV1::Fill { .. }
+                | OpV1::MapUn { .. }
+                | OpV1::MapBin { .. }
+                | OpV1::Reduce { .. }
+                | OpV1::Scan { .. }
+        ),
+    ensures ({
+        let st0 = V1State { mem: old(mem)@, regs: old(regs)@, fuel_exhausted: fuel_ex };
+        let fin = spec_step_op(op, regions@, st0);
+        &&& final(mem)@ =~= fin.mem
+        &&& final(regs)@ =~= fin.regs
+        &&& fin.fuel_exhausted == fuel_ex
+        &&& steps as nat <= spec_op_single_work(op, regions@)
+    }),
+{
+    let ghost orig_mem = mem@;
+    match op {
         OpV1::Fill { dst, val_reg } => {
             let rd = regions[dst as usize];
             let val = regs[val_reg as usize];
-            let mut i: usize = 0;
-            while i < rd.len
-                invariant
-                    mem.len() == orig_mem.len(),
-                    0 <= i <= rd.len,
-                    rd == regions@[dst as int],
-                    rd.offset + rd.len <= mem.len(),
-                    forall|idx: int| 0 <= idx < orig_mem.len()
-                        && !(rd.offset as int <= idx && idx < rd.offset as int + rd.len as int)
-                        ==> mem[idx] == orig_mem[idx],
-                decreases rd.len - i,
-            {
-                mem[rd.offset + i] = val;
-                i = i + 1;
-            }
-            proof {
-                lemma_write_only_in_region_preserves_unmasked(regions@, orig_mem, mem@, dst);
-            }
-            1u64 + rd.len as u64
+            exec_fill_region(mem, rd.offset, rd.len, val)
         }
         OpV1::MapUn { dst, src, op: uop } => {
             let dr = regions[dst as usize];
             let sr = regions[src as usize];
-            let mut i: usize = 0;
-            while i < dr.len
-                invariant
-                    mem.len() == orig_mem.len(),
-                    0 <= i <= dr.len,
-                    dr == regions@[dst as int],
-                    sr == regions@[src as int],
-                    dr.offset + dr.len <= mem.len(),
-                    sr.offset + sr.len <= mem.len(),
-                    forall|idx: int| 0 <= idx < orig_mem.len()
-                        && !(dr.offset as int <= idx && idx < dr.offset as int + dr.len as int)
-                        ==> mem[idx] == orig_mem[idx],
-                decreases dr.len - i,
-            {
-                let v = if i < sr.len { mem[sr.offset + i] } else { 0i64 };
-                mem[dr.offset + i] = eval_un(uop, v);
-                i = i + 1;
-            }
             proof {
-                lemma_write_only_in_region_preserves_unmasked(regions@, orig_mem, mem@, dst);
+                if dst != src {
+                    assert(spec_regions_disjoint_pair(dr, sr));
+                }
             }
-            1u64 + dr.len as u64
+            exec_map_un_region(mem, dr.offset, dr.len, sr.offset, sr.len, uop)
         }
         OpV1::MapBin { dst, a, b, op: bop } => {
             let dr = regions[dst as usize];
             let ar = regions[a as usize];
             let br = regions[b as usize];
-            let mut i: usize = 0;
-            while i < dr.len
-                invariant
-                    mem.len() == orig_mem.len(),
-                    0 <= i <= dr.len,
-                    dr == regions@[dst as int],
-                    ar == regions@[a as int],
-                    br == regions@[b as int],
-                    dr.offset + dr.len <= mem.len(),
-                    ar.offset + ar.len <= mem.len(),
-                    br.offset + br.len <= mem.len(),
-                    forall|idx: int| 0 <= idx < orig_mem.len()
-                        && !(dr.offset as int <= idx && idx < dr.offset as int + dr.len as int)
-                        ==> mem[idx] == orig_mem[idx],
-                decreases dr.len - i,
-            {
-                let va = if i < ar.len { mem[ar.offset + i] } else { 0i64 };
-                let vb = if i < br.len { mem[br.offset + i] } else { 0i64 };
-                mem[dr.offset + i] = eval_bin(bop, va, vb);
-                i = i + 1;
-            }
             proof {
-                lemma_write_only_in_region_preserves_unmasked(regions@, orig_mem, mem@, dst);
+                if dst != a {
+                    assert(spec_regions_disjoint_pair(dr, ar));
+                }
+                if dst != b {
+                    assert(spec_regions_disjoint_pair(dr, br));
+                }
             }
-            1u64 + dr.len as u64
+            exec_map_bin_region(mem, dr.offset, dr.len, ar.offset, ar.len, br.offset, br.len, bop)
         }
         OpV1::Reduce { dst_reg, src, op: rop } => {
             let sr = regions[src as usize];
             let (acc, steps) = exec_reduce_region(mem, sr.offset, sr.len, rop);
             regs[dst_reg as usize] = acc;
-            proof {
-                assert(regs@[dst_reg as int] == spec_fold(rop, spec_region_seq(regions@, orig_mem, src as int)));
-            }
             steps
         }
         OpV1::Scan { dst, src, op: rop, inclusive, reverse } => {
@@ -3979,114 +6782,187 @@ fn exec_single_op(
             }
             let steps = exec_scan_region(mem, dr.offset, dr.len, sr.offset, sr.len, rop, inclusive, reverse);
             proof {
-                lemma_write_only_in_region_preserves_unmasked(regions@, orig_mem, mem@, dst);
+                let src_seq = orig_mem.subrange(sr.offset as int, sr.offset as int + sr.len as int);
+                assert forall|idx: int| 0 <= idx < orig_mem.len() implies mem@[idx] == (
+                    if dr.offset as int <= idx && idx < dr.offset as int + dr.len as int {
+                        spec_scan_elem_result(src_seq, dr.len as int, rop, inclusive, reverse, idx - dr.offset as int)
+                    } else {
+                        orig_mem[idx]
+                    }
+                ) by {
+                    if dr.offset as int <= idx && idx < dr.offset as int + dr.len as int {
+                        assert(spec_at(mem@, dr.offset as int, idx - dr.offset as int)
+                            == spec_scan_elem_result(src_seq, dr.len as int, rop, inclusive, reverse, idx - dr.offset as int));
+                    }
+                };
             }
             steps
         }
+        _ => {
+            proof { assert(false); }
+            0u64
+        }
+    }
+}
+
+proof fn lemma_sortby_exec_matches_spec(
+    orig_mem: Seq<i64>,
+    final_mem: Seq<i64>,
+    kr: RegionDesc,
+    pr: RegionDesc,
+    tr: RegionDesc,
+    has_payload: bool,
+    perm_exec: Seq<int>,
+)
+    requires
+        kr.len <= MAX_REGION_LEN,
+        kr.offset as int + kr.len as int <= orig_mem.len(),
+        tr.offset as int + kr.len as int <= orig_mem.len(),
+        tr.len == kr.len,
+        spec_regions_disjoint_pair(kr, tr),
+        has_payload ==> (
+            pr.len == kr.len
+            && pr.offset as int + kr.len as int <= orig_mem.len()
+            && spec_regions_disjoint_pair(kr, pr)
+            && spec_regions_disjoint_pair(tr, pr)
+        ),
+        final_mem.len() == orig_mem.len(),
+        spec_is_perm(perm_exec, kr.len as int),
+        spec_permuted_by(orig_mem, final_mem, kr.offset as int, kr.len as int, perm_exec),
+        forall|i: int| 0 <= i < kr.len as int ==> #[trigger] spec_at(final_mem, tr.offset as int, i) == perm_exec[i],
+        has_payload ==> spec_permuted_by(orig_mem, final_mem, pr.offset as int, kr.len as int, perm_exec),
+        spec_strict_sorted_kt(final_mem, kr.offset as int, tr.offset as int, kr.len as int),
+        forall|idx: int| 0 <= idx < orig_mem.len()
+            && !(kr.offset as int <= idx && idx < kr.offset as int + kr.len as int)
+            && !(tr.offset as int <= idx && idx < tr.offset as int + kr.len as int)
+            && !(has_payload && pr.offset as int <= idx && idx < pr.offset as int + kr.len as int)
+            ==> final_mem[idx] == orig_mem[idx],
+    ensures
+        final_mem =~= spec_sortby_mem(orig_mem, kr, pr, tr, has_payload),
+{
+    let n = kr.len as int;
+    let p_spec = spec_stable_sort_perm(orig_mem, kr.offset as int, n);
+    let m_spec = spec_sortby_mem(orig_mem, kr, pr, tr, has_payload);
+    lemma_stable_sort_perm_valid(orig_mem, kr.offset as int, n);
+    reveal(spec_is_perm);
+    reveal(spec_permuted_by);
+    assert(spec_permuted_by(orig_mem, m_spec, kr.offset as int, n, p_spec)) by {
+        assert forall|i: int| 0 <= i < n implies
+            #[trigger] spec_at(m_spec, kr.offset as int, i) == spec_at(orig_mem, kr.offset as int, p_spec[i])
+        by {};
+    };
+    assert(forall|i: int| 0 <= i < n ==> #[trigger] spec_at(m_spec, tr.offset as int, i) == p_spec[i]) by {
+        assert forall|i: int| 0 <= i < n implies #[trigger] spec_at(m_spec, tr.offset as int, i) == p_spec[i] by {
+            let idx = tr.offset as int + i;
+            assert(!(kr.offset as int <= idx && idx < kr.offset as int + n));
+            assert(0 <= p_spec[i] < n <= MAX_REGION_LEN as int);
+            assert((p_spec[i] as i64) as int == p_spec[i]);
+        };
+    };
+    if has_payload {
+        assert(spec_permuted_by(orig_mem, m_spec, pr.offset as int, n, p_spec)) by {
+            assert forall|i: int| 0 <= i < n implies
+                #[trigger] spec_at(m_spec, pr.offset as int, i) == spec_at(orig_mem, pr.offset as int, p_spec[i])
+            by {
+                let idx = pr.offset as int + i;
+                assert(!(kr.offset as int <= idx && idx < kr.offset as int + n));
+                assert(!(tr.offset as int <= idx && idx < tr.offset as int + n));
+            };
+        };
+    }
+    assert(spec_strict_sorted_kt(m_spec, kr.offset as int, tr.offset as int, n)) by {
+        assert forall|a: int, b: int| 0 <= a < b < n implies
+            #[trigger] spec_kt_lt(m_spec, kr.offset as int, tr.offset as int, a, b)
+        by {
+            assert(spec_kt_orig_lt(orig_mem, kr.offset as int, p_spec[a], p_spec[b]));
+            assert(spec_at(m_spec, kr.offset as int, a) == spec_at(orig_mem, kr.offset as int, p_spec[a]));
+            assert(spec_at(m_spec, kr.offset as int, b) == spec_at(orig_mem, kr.offset as int, p_spec[b]));
+            assert(spec_at(m_spec, tr.offset as int, a) == p_spec[a]);
+            assert(spec_at(m_spec, tr.offset as int, b) == p_spec[b]);
+        };
+    };
+    lemma_stable_sort_unique(
+        orig_mem, final_mem, m_spec,
+        kr.offset as int, pr.offset as int, tr.offset as int,
+        n, has_payload, perm_exec, p_spec,
+    );
+    assert forall|idx: int| 0 <= idx < orig_mem.len() implies final_mem[idx] == m_spec[idx] by {
+        if kr.offset as int <= idx && idx < kr.offset as int + n {
+            let k = idx - kr.offset as int;
+            assert(spec_at(final_mem, kr.offset as int, k) == spec_at(m_spec, kr.offset as int, k));
+        } else if tr.offset as int <= idx && idx < tr.offset as int + n {
+            let k = idx - tr.offset as int;
+            assert(spec_at(final_mem, tr.offset as int, k) == spec_at(m_spec, tr.offset as int, k));
+        } else if has_payload && pr.offset as int <= idx && idx < pr.offset as int + n {
+            let k = idx - pr.offset as int;
+            assert(spec_at(final_mem, pr.offset as int, k) == spec_at(m_spec, pr.offset as int, k));
+        } else {
+            assert(final_mem[idx] == orig_mem[idx]);
+            assert(m_spec[idx] == orig_mem[idx]);
+        }
+    };
+}
+
+fn exec_single_op_array_complex(
+    op: OpV1,
+    regions: &[RegionDesc; MAX_REGIONS],
+    mem: &mut [i64],
+    regs: &mut [i64; MAX_REGS],
+    fuel_ex: bool,
+) -> (steps: u64)
+    requires
+        spec_regions_wf(regions@, old(mem).len() as int),
+        spec_op_wf_indices(op),
+        spec_op_wf_regions(op, regions@),
+        matches!(
+            op,
+            OpV1::Gather { .. } | OpV1::Scatter { .. } | OpV1::Compact { .. } | OpV1::SortBy { .. }
+        ),
+    ensures ({
+        let st0 = V1State { mem: old(mem)@, regs: old(regs)@, fuel_exhausted: fuel_ex };
+        let fin = spec_step_op(op, regions@, st0);
+        &&& final(mem)@ =~= fin.mem
+        &&& final(regs)@ =~= fin.regs
+        &&& fin.fuel_exhausted == fuel_ex
+        &&& steps as nat <= spec_op_single_work(op, regions@)
+    }),
+{
+    let ghost orig_mem = mem@;
+    match op {
         OpV1::Gather { dst, table, idx } => {
             let dr = regions[dst as usize];
             let tr = regions[table as usize];
             let ir = regions[idx as usize];
-            let mut i: usize = 0;
-            while i < dr.len
-                invariant
-                    mem.len() == orig_mem.len(),
-                    0 <= i <= dr.len,
-                    dr == regions@[dst as int],
-                    tr == regions@[table as int],
-                    ir == regions@[idx as int],
-                    dr.offset + dr.len <= mem.len(),
-                    tr.offset + tr.len <= mem.len(),
-                    ir.offset + ir.len <= mem.len(),
-                    forall|idx2: int| 0 <= idx2 < orig_mem.len()
-                        && !(dr.offset as int <= idx2 && idx2 < dr.offset as int + dr.len as int)
-                        ==> mem[idx2] == orig_mem[idx2],
-                decreases dr.len - i,
-            {
-                let v = if i < ir.len {
-                    let k = mem[ir.offset + i];
-                    if k >= 0i64 && (k as usize) < tr.len {
-                        mem[tr.offset + (k as usize)]
-                    } else {
-                        0i64
-                    }
-                } else {
-                    0i64
-                };
-                mem[dr.offset + i] = v;
-                i = i + 1;
-            }
             proof {
-                lemma_write_only_in_region_preserves_unmasked(regions@, orig_mem, mem@, dst);
+                assert(dst != table && dst != idx);
+                assert(spec_regions_disjoint_pair(dr, tr));
+                assert(spec_regions_disjoint_pair(dr, ir));
             }
-            1u64 + dr.len as u64
+            exec_gather_region(mem, dr.offset, dr.len, tr.offset, tr.len, ir.offset, ir.len)
         }
         OpV1::Scatter { dst, idx, val } => {
             let dr = regions[dst as usize];
             let ir = regions[idx as usize];
             let vr = regions[val as usize];
-            let mut i: usize = 0;
-            while i < ir.len
-                invariant
-                    mem.len() == orig_mem.len(),
-                    0 <= i <= ir.len,
-                    dr == regions@[dst as int],
-                    ir == regions@[idx as int],
-                    vr == regions@[val as int],
-                    dr.offset + dr.len <= mem.len(),
-                    ir.offset + ir.len <= mem.len(),
-                    vr.offset + vr.len <= mem.len(),
-                    forall|idx2: int| 0 <= idx2 < orig_mem.len()
-                        && !(dr.offset as int <= idx2 && idx2 < dr.offset as int + dr.len as int)
-                        ==> mem[idx2] == orig_mem[idx2],
-                decreases ir.len - i,
-            {
-                let k = mem[ir.offset + i];
-                let v = if i < vr.len { mem[vr.offset + i] } else { 0i64 };
-                if k >= 0i64 && (k as usize) < dr.len {
-                    mem[dr.offset + (k as usize)] = v;
-                }
-                i = i + 1;
-            }
             proof {
-                lemma_write_only_in_region_preserves_unmasked(regions@, orig_mem, mem@, dst);
+                assert(dst != idx && dst != val);
+                assert(spec_regions_disjoint_pair(dr, ir));
+                assert(spec_regions_disjoint_pair(dr, vr));
             }
-            1u64 + ir.len as u64
+            exec_scatter_region(mem, dr, ir, vr)
         }
         OpV1::Compact { dst, dst_len_reg, src, mask } => {
             let dr = regions[dst as usize];
             let sr = regions[src as usize];
             let mr = regions[mask as usize];
-            let mut out_n: usize = 0;
-            let mut i: usize = 0;
-            while i < sr.len
-                invariant
-                    mem.len() == orig_mem.len(),
-                    0 <= i <= sr.len,
-                    0 <= out_n <= dr.len,
-                    dr == regions@[dst as int],
-                    sr == regions@[src as int],
-                    mr == regions@[mask as int],
-                    dr.offset + dr.len <= mem.len(),
-                    sr.offset + sr.len <= mem.len(),
-                    mr.offset + mr.len <= mem.len(),
-                    forall|idx2: int| 0 <= idx2 < orig_mem.len()
-                        && !(dr.offset as int <= idx2 && idx2 < dr.offset as int + dr.len as int)
-                        ==> mem[idx2] == orig_mem[idx2],
-                decreases sr.len - i,
-            {
-                let keep = if i < mr.len { mem[mr.offset + i] != 0i64 } else { false };
-                if keep && out_n < dr.len {
-                    mem[dr.offset + out_n] = mem[sr.offset + i];
-                    out_n = out_n + 1;
-                }
-                i = i + 1;
-            }
-            regs[dst_len_reg as usize] = out_n as i64;
             proof {
-                lemma_write_only_in_region_preserves_unmasked(regions@, orig_mem, mem@, dst);
+                assert(dst != src && dst != mask);
+                assert(spec_regions_disjoint_pair(dr, sr));
+                assert(spec_regions_disjoint_pair(dr, mr));
             }
-            1u64 + sr.len as u64
+            let (out_n, steps) = exec_compact_region(mem, dr, sr, mr);
+            regs[dst_len_reg as usize] = out_n as i64;
+            steps
         }
         OpV1::SortBy { key, payload, has_payload, tag } => {
             let kr = regions[key as usize];
@@ -4103,21 +6979,72 @@ fn exec_single_op(
                     assert(pr.len == kr.len);
                 }
             }
-            let (s, _perm) = sort_region_stable(mem, kr.offset, kr.len, pr.offset, tr.offset, has_payload);
+            let (s, perm_exec) = sort_region_stable(mem, kr.offset, kr.len, pr.offset, tr.offset, has_payload);
             proof {
-                if has_payload {
-                    lemma_write_only_in_three_regions_preserves_unmasked(regions@, orig_mem, mem@, key, payload, tag);
-                } else {
-                    lemma_write_only_in_two_regions_preserves_unmasked(regions@, orig_mem, mem@, key, tag);
-                }
+                lemma_sortby_exec_matches_spec(orig_mem, mem@, kr, pr, tr, has_payload, perm_exec@);
             }
             s
         }
-        OpV1::If { .. } | OpV1::Repeat { .. } => {
+        _ => {
             proof { assert(false); }
             0u64
         }
     }
+}
+
+fn exec_single_op(
+    op: OpV1,
+    regions: &[RegionDesc; MAX_REGIONS],
+    mem: &mut [i64],
+    regs: &mut [i64; MAX_REGS],
+    fuel_ex: bool,
+) -> (steps: u64)
+    requires
+        spec_regions_wf(regions@, old(mem).len() as int),
+        spec_op_wf_indices(op),
+        spec_op_wf_regions(op, regions@),
+        !matches!(op, OpV1::If { .. } | OpV1::Repeat { .. }),
+    ensures ({
+        let st0 = V1State { mem: old(mem)@, regs: old(regs)@, fuel_exhausted: fuel_ex };
+        let fin = spec_step_op(op, regions@, st0);
+        &&& final(mem)@ =~= fin.mem
+        &&& final(regs)@ =~= fin.regs
+        &&& fin.fuel_exhausted == fuel_ex
+        &&& final(mem).len() == old(mem).len()
+        &&& spec_arena_frame(regions@, old(mem)@, final(mem)@, spec_op_writes_mask(op))
+        &&& spec_unmasked_preserved(regions@, old(mem)@, final(mem)@, spec_op_writes_mask(op))
+        &&& steps as nat <= spec_op_single_work(op, regions@)
+    }),
+{
+    let ghost st0 = V1State { mem: mem@, regs: regs@, fuel_exhausted: fuel_ex };
+    let steps = match op {
+        OpV1::SetConst { .. }
+        | OpV1::SetUn { .. }
+        | OpV1::SetBin { .. }
+        | OpV1::SetBinImm { .. }
+        | OpV1::SetSelect { .. }
+        | OpV1::SetRegionLen { .. }
+        | OpV1::Load { .. }
+        | OpV1::Store { .. }
+        | OpV1::Swap { .. } => exec_single_op_scalar_mem(op, regions, mem, regs, fuel_ex),
+        OpV1::Fill { .. }
+        | OpV1::MapUn { .. }
+        | OpV1::MapBin { .. }
+        | OpV1::Reduce { .. }
+        | OpV1::Scan { .. } => exec_single_op_array_basic(op, regions, mem, regs, fuel_ex),
+        OpV1::Gather { .. }
+        | OpV1::Scatter { .. }
+        | OpV1::Compact { .. }
+        | OpV1::SortBy { .. } => exec_single_op_array_complex(op, regions, mem, regs, fuel_ex),
+        OpV1::If { .. } | OpV1::Repeat { .. } => {
+            proof { assert(false); }
+            0u64
+        }
+    };
+    proof {
+        lemma_step_op_preserves_wf_and_frame(op, regions@, st0);
+    }
+    steps
 }
 
 fn exec_slice(
@@ -4128,28 +7055,42 @@ fn exec_slice(
     start: usize,
     end: usize,
     work_limit: u64,
-) -> (steps: u64)
+    fuel_ex: bool,
+) -> (out: (u64, bool))
     requires
         start <= end <= prog.len(),
         spec_regions_wf(regions@, old(mem).len() as int),
         spec_slice_wf(prog@, start as int, end as int),
         spec_slice_wf_regions(prog@, regions@, start as int, end as int),
         spec_slice_work(prog@, regions@, start as int, end as int) <= work_limit as nat,
-    ensures
-        final(mem).len() == old(mem).len(),
-        spec_unmasked_preserved(
-            regions@,
-            old(mem)@,
-            final(mem)@,
-            spec_slice_writes(prog@, start as int, end as int),
-        ),
-        steps as nat <= spec_slice_work(prog@, regions@, start as int, end as int),
+    ensures ({
+        let st0 = V1State { mem: old(mem)@, regs: old(regs)@, fuel_exhausted: fuel_ex };
+        let fin = spec_run_slice(prog@, regions@, st0, start as int, end as int);
+        &&& final(mem)@ =~= fin.mem
+        &&& final(regs)@ =~= fin.regs
+        &&& out.1 == fin.fuel_exhausted
+        &&& final(mem).len() == old(mem).len()
+        &&& spec_arena_frame(
+                regions@,
+                old(mem)@,
+                final(mem)@,
+                spec_slice_writes(prog@, start as int, end as int),
+            )
+        &&& spec_unmasked_preserved(
+                regions@,
+                old(mem)@,
+                final(mem)@,
+                spec_slice_writes(prog@, start as int, end as int),
+            )
+        &&& out.0 as nat <= spec_slice_work(prog@, regions@, start as int, end as int)
+    }),
     decreases end - start,
 {
     if start == end {
-        return 0u64;
+        return (0u64, fuel_ex);
     }
     let ghost m0 = mem@;
+    let ghost r0 = regs@;
     let op = prog[start];
     match op {
         OpV1::If { cond_reg, then_len, else_len } => {
@@ -4157,13 +7098,13 @@ fn exec_slice(
             let t_end = t_start + then_len as usize;
             let e_end = t_end + else_len as usize;
             let cond = regs[cond_reg as usize];
-            let s_br = if cond != 0i64 {
-                exec_slice(prog, regions, mem, regs, t_start, t_end, work_limit)
+            let (s_br, ex1) = if cond != 0i64 {
+                exec_slice(prog, regions, mem, regs, t_start, t_end, work_limit, fuel_ex)
             } else {
-                exec_slice(prog, regions, mem, regs, t_end, e_end, work_limit)
+                exec_slice(prog, regions, mem, regs, t_end, e_end, work_limit, fuel_ex)
             };
             let ghost m1 = mem@;
-            let s_rest = exec_slice(prog, regions, mem, regs, e_end, end, work_limit);
+            let (s_rest, ex2) = exec_slice(prog, regions, mem, regs, e_end, end, work_limit, ex1);
             proof {
                 let w_all = spec_slice_writes(prog@, start as int, end as int);
                 let w_t = spec_slice_writes(prog@, t_start as int, t_end as int);
@@ -4176,20 +7117,31 @@ fn exec_slice(
                 assert((w_e & (!w_all)) == 0u16) by (bit_vector) requires w_all == (0u16 | (w_t | (w_e | w_r)));
                 assert((w_r & (!w_all)) == 0u16) by (bit_vector) requires w_all == (0u16 | (w_t | (w_e | w_r)));
                 if cond != 0i64 {
-                    lemma_unmasked_trans(regions@, m0, m1, mem@, w_t, w_r, w_all);
+                    lemma_arena_frame_trans(regions@, m0, m1, mem@, w_t, w_r, w_all);
                 } else {
-                    lemma_unmasked_trans(regions@, m0, m1, mem@, w_e, w_r, w_all);
+                    lemma_arena_frame_trans(regions@, m0, m1, mem@, w_e, w_r, w_all);
                 }
+                lemma_arena_frame_implies_unmasked_preserved(regions@, m0, mem@, w_all);
             }
-            1u64 + s_br + s_rest
+            (1u64 + s_br + s_rest, ex2)
         }
         OpV1::Repeat { fuel, cond_reg, body_len } => {
             let b_start = start + 1;
             let b_end = b_start + body_len as usize;
             let mut iter: u32 = 0u32;
             let mut loop_steps: u64 = 1u64;
+            let mut ex: bool = fuel_ex;
             let ghost wb = spec_slice_work(prog@, regions@, b_start as int, b_end as int);
             let ghost w_body = spec_slice_writes(prog@, b_start as int, b_end as int);
+            let ghost target_loop_fin = spec_run_repeat(
+                prog@,
+                regions@,
+                V1State { mem: m0, regs: r0, fuel_exhausted: fuel_ex },
+                b_start as int,
+                b_end as int,
+                cond_reg,
+                fuel as nat,
+            );
             while iter < fuel && regs[cond_reg as usize] != 0i64
                 invariant
                     mem.len() == m0.len(),
@@ -4204,7 +7156,16 @@ fn exec_slice(
                     spec_slice_wf_regions(prog@, regions@, b_end as int, end as int),
                     wb == spec_slice_work(prog@, regions@, b_start as int, b_end as int),
                     w_body == spec_slice_writes(prog@, b_start as int, b_end as int),
-                    spec_unmasked_preserved(regions@, m0, mem@, w_body),
+                    spec_arena_frame(regions@, m0, mem@, w_body),
+                    spec_run_repeat(
+                        prog@,
+                        regions@,
+                        V1State { mem: mem@, regs: regs@, fuel_exhausted: ex },
+                        b_start as int,
+                        b_end as int,
+                        cond_reg,
+                        (fuel - iter) as nat,
+                    ) == target_loop_fin,
                     loop_steps as nat <= 1nat + (iter as nat) * (1nat + wb),
                     1nat + (fuel as nat) * (1nat + wb) + spec_slice_work(prog@, regions@, b_end as int, end as int)
                         <= work_limit as nat,
@@ -4212,16 +7173,29 @@ fn exec_slice(
                 decreases fuel - iter,
             {
                 let ghost m_pre = mem@;
+                let ghost st_pre = V1State { mem: mem@, regs: regs@, fuel_exhausted: ex };
                 proof {
                     assert(wb <= work_limit as nat) by (nonlinear_arith)
                         requires
                             iter < fuel,
                             1nat + (fuel as nat) * (1nat + wb) <= work_limit as nat;
+                    assert(spec_reg_get(st_pre.regs, cond_reg) != 0i64);
+                    let st_mid = spec_run_slice(prog@, regions@, st_pre, b_start as int, b_end as int);
+                    assert(spec_run_repeat(
+                        prog@, regions@, st_mid,
+                        b_start as int, b_end as int, cond_reg,
+                        (fuel - iter - 1) as nat,
+                    ) == target_loop_fin);
                 }
-                let s_b = exec_slice(prog, regions, mem, regs, b_start, b_end, work_limit);
+                let (s_b, ex_next) = exec_slice(prog, regions, mem, regs, b_start, b_end, work_limit, ex);
+                ex = ex_next;
                 proof {
+                    let st_post = V1State { mem: mem@, regs: regs@, fuel_exhausted: ex };
+                    let st_mid = spec_run_slice(prog@, regions@, st_pre, b_start as int, b_end as int);
+                    assert(st_post.mem =~= st_mid.mem && st_post.regs =~= st_mid.regs && st_post.fuel_exhausted == st_mid.fuel_exhausted);
+                    assert(st_post == st_mid);
                     assert((w_body & (!w_body)) == 0u16) by (bit_vector);
-                    lemma_unmasked_trans(regions@, m0, m_pre, mem@, w_body, w_body, w_body);
+                    lemma_arena_frame_trans(regions@, m0, m_pre, mem@, w_body, w_body, w_body);
                     assert(((iter + 1) as nat) * (1nat + wb) == (iter as nat) * (1nat + wb) + (1nat + wb))
                         by (nonlinear_arith);
                     assert((iter + 1) as nat * (1nat + wb) <= (fuel as nat) * (1nat + wb)) by (nonlinear_arith)
@@ -4230,8 +7204,15 @@ fn exec_slice(
                 loop_steps = loop_steps + 1u64 + s_b;
                 iter = iter + 1u32;
             }
+            if regs[cond_reg as usize] != 0i64 {
+                ex = true;
+            }
             let ghost m1 = mem@;
-            let s_rest = exec_slice(prog, regions, mem, regs, b_end, end, work_limit);
+            proof {
+                let st_after_loop = V1State { mem: mem@, regs: regs@, fuel_exhausted: ex };
+                assert(st_after_loop == target_loop_fin);
+            }
+            let (s_rest, ex_fin) = exec_slice(prog, regions, mem, regs, b_end, end, work_limit, ex);
             proof {
                 let w_all = spec_slice_writes(prog@, start as int, end as int);
                 let w_r = spec_slice_writes(prog@, b_end as int, end as int);
@@ -4239,33 +7220,38 @@ fn exec_slice(
                 assert(w_all == (0u16 | (w_body | w_r)));
                 assert((w_body & (!w_all)) == 0u16) by (bit_vector) requires w_all == (0u16 | (w_body | w_r));
                 assert((w_r & (!w_all)) == 0u16) by (bit_vector) requires w_all == (0u16 | (w_body | w_r));
-                lemma_unmasked_trans(regions@, m0, m1, mem@, w_body, w_r, w_all);
+                lemma_arena_frame_trans(regions@, m0, m1, mem@, w_body, w_r, w_all);
+                lemma_arena_frame_implies_unmasked_preserved(regions@, m0, mem@, w_all);
                 assert((iter as nat) * (1nat + wb) <= (fuel as nat) * (1nat + wb)) by (nonlinear_arith)
                     requires iter <= fuel;
             }
-            loop_steps + s_rest
+            (loop_steps + s_rest, ex_fin)
         }
         _ => {
-            let s1 = exec_single_op(op, regions, mem, regs);
+            let s1 = exec_single_op(op, regions, mem, regs, fuel_ex);
             let ghost m1 = mem@;
-            let s2 = exec_slice(prog, regions, mem, regs, start + 1, end, work_limit);
+            let (s2, ex2) = exec_slice(prog, regions, mem, regs, start + 1, end, work_limit, fuel_ex);
             proof {
                 let w1 = spec_op_writes_mask(op);
                 let w2 = spec_slice_writes(prog@, start as int + 1, end as int);
                 let w_all = w1 | w2;
                 lemma_mask_or_contains_left(w1, w2);
-                lemma_unmasked_trans(regions@, m0, m1, mem@, w1, w2, w_all);
+                lemma_arena_frame_trans(regions@, m0, m1, mem@, w1, w2, w_all);
+                lemma_arena_frame_implies_unmasked_preserved(regions@, m0, mem@, w_all);
             }
-            s1 + s2
+            (s1 + s2, ex2)
         }
     }
 }
 
 /// Gate-8 100% total entry point: validates & certifies `prog`, executes deterministically on
 /// `(regions, mem, regs)`, and proves:
-///   1. Zero panics / zero UB / total termination
-///   2. Exact Region Footprint Non-Interference on all regions outside `cert.writes_mask`
-///   3. Exact CerCo Work/Span bound (`steps <= cert.work_bound` and `cert.span_bound <= cert.work_bound`)
+///   1. Exact admission/rejection (`res.ok <==> spec_cert_reject(...).is_none()`, `res.reject == spec_cert_reject(...)`)
+///   2. Whole-program semantic refinement (`final(mem, regs, fuel_exhausted) == spec_run_prog(prog, regions, st0)`)
+///   3. Zero panics / zero UB / total termination (all loops bounded by certified `work_bound`)
+///   4. Exact Whole-Arena Frame (`spec_arena_frame`) and Declared-Region Frame (`spec_unmasked_preserved`)
+///   5. Exact CerCo Work/Span bound (`steps <= cert.work_bound` and `cert.span_bound <= cert.work_bound`)
+///   6. Zero state mutation on rejection (`!res.ok ==> final(mem)@ == old(mem)@ && final(regs)@ == old(regs)@`)
 pub fn exec_prog_v1(
     prog: &[OpV1],
     regions: &[RegionDesc; MAX_REGIONS],
@@ -4274,19 +7260,39 @@ pub fn exec_prog_v1(
 ) -> (res: ExecResult)
     ensures
         final(mem).len() == old(mem).len(),
-        res.ok ==> {
+        res.ok <==> spec_cert_reject(prog@, regions@, old(mem).len() as int).is_none(),
+        res.reject == spec_cert_reject(prog@, regions@, old(mem).len() as int),
+        res.ok ==> ({
+            let st0 = V1State { mem: old(mem)@, regs: old(regs)@, fuel_exhausted: false };
+            let fin = spec_run_prog(prog@, regions@, st0);
+            &&& final(mem)@ =~= fin.mem
+            &&& final(regs)@ =~= fin.regs
+            &&& res.fuel_exhausted == fin.fuel_exhausted
             &&& res.cert.span_bound <= res.cert.work_bound
             &&& res.steps <= res.cert.work_bound
+            &&& res.cert.work_bound as nat == spec_slice_work(prog@, regions@, 0, prog.len() as int)
+            &&& res.cert.span_bound as nat == spec_slice_span(prog@, regions@, 0, prog.len() as int)
             &&& res.cert.writes_mask == spec_slice_writes(prog@, 0, prog.len() as int)
             &&& res.cert.reads_mask == spec_slice_reads(prog@, 0, prog.len() as int)
+            &&& spec_arena_frame(regions@, old(mem)@, final(mem)@, res.cert.writes_mask)
             &&& spec_unmasked_preserved(regions@, old(mem)@, final(mem)@, res.cert.writes_mask)
+        }),
+        !res.ok ==> {
+            &&& final(mem)@ == old(mem)@
+            &&& final(regs)@ == old(regs)@
+            &&& !res.fuel_exhausted
+            &&& res.steps == 0u64
+            &&& res.cert.reads_mask == 0u16
+            &&& res.cert.writes_mask == 0u16
+            &&& res.cert.work_bound == 0u64
+            &&& res.cert.span_bound == 0u64
         },
-        !res.ok ==> final(mem)@ == old(mem)@,
 {
-    let cert_opt = certify_prog_v1(prog, regions, mem.len());
-    match cert_opt {
-        None => ExecResult {
+    match certify_prog_v1_checked(prog, regions, mem.len()) {
+        Err(rej) => ExecResult {
             ok: false,
+            reject: Some(rej),
+            fuel_exhausted: false,
             steps: 0u64,
             cert: ProgCert {
                 reads_mask: 0u16,
@@ -4295,10 +7301,12 @@ pub fn exec_prog_v1(
                 span_bound: 0u64,
             },
         },
-        Some(cert) => {
-            let steps = exec_slice(prog, regions, mem, regs, 0, prog.len(), cert.work_bound);
+        Ok(cert) => {
+            let (steps, fuel_exhausted) = exec_slice(prog, regions, mem, regs, 0, prog.len(), cert.work_bound, false);
             ExecResult {
                 ok: true,
+                reject: None,
+                fuel_exhausted,
                 steps,
                 cert,
             }

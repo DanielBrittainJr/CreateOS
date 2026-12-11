@@ -611,7 +611,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         ("sched", root.join("verified").join("sched.rs"), 35usize, &["sha256", "validator"]),
         ("sys_gov", root.join("verified").join("sys_gov.rs"), 10usize, &["cap_pt", "sha256", "validator", "sched"]),
         ("block_ir", root.join("verified").join("block_ir.rs"), 213usize, &[]),
-        ("block_ir_v1", root.join("verified").join("block_ir_v1.rs"), 214usize, &[]),
+        ("block_ir_v1", root.join("verified").join("block_ir_v1.rs"), 289usize, &[]),
         ("block_emit", root.join("verified").join("block_emit.rs"), 334usize, &["block_ir", "validator"]),
         ("system_isolation", root.join("verified").join("system_isolation.rs"), 70usize, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
     ];
@@ -1402,7 +1402,7 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
     }
 
     let empty_allow: BTreeSet<&str> = BTreeSet::new();
-    for name in ["sha256.rs", "block_ir.rs", "validator.rs", "block_emit.rs"] {
+    for name in ["sha256.rs", "block_ir.rs", "block_ir_v1.rs", "validator.rs", "block_emit.rs"] {
         let p = root.join("verified").join(name);
         let (v, asm_n) = scan_trust_file(&p, true, true, &empty_allow)?;
         if !v.is_empty() || asm_n > 0 {
@@ -1421,12 +1421,13 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
     fs::create_dir_all(&host_ver_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&blockc_out_dir).map_err(|e| e.to_string())?;
 
-    println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (block_ir, validator, block_emit) ===");
-    let specs: [(&str, usize, &[&str]); 4] = [
+    println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (block_ir, block_ir_v1, validator, block_emit) ===");
+    let specs: [(&str, usize, &[&str]); 5] = [
         ("sha256", 30usize, &[]),
         ("block_ir", 213usize, &[]),
+        ("block_ir_v1", 289usize, &[]),
         ("validator", 88usize, &["sha256"]),
-        ("block_emit", 321usize, &["block_ir", "validator"]),
+        ("block_emit", 334usize, &["block_ir", "validator"]),
     ];
     for (cname, min_v, deps) in specs {
         let src_path = root.join("verified").join(format!("{cname}.rs"));
@@ -1490,6 +1491,8 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
         ])
         .arg(format!("block_ir={}", host_ver_dir.join("libblock_ir.rlib").display()))
         .arg("--extern")
+        .arg(format!("block_ir_v1={}", host_ver_dir.join("libblock_ir_v1.rlib").display()))
+        .arg("--extern")
         .arg(format!("validator={}", host_ver_dir.join("libvalidator.rlib").display()))
         .arg("--extern")
         .arg(format!("block_emit={}", host_ver_dir.join("libblock_emit.rlib").display()))
@@ -1552,7 +1555,7 @@ fn run_seed_check(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), S
 
     let (rs_path, deps, min_v): (PathBuf, &[&str], usize) = match crate_name {
         "block_ir" => (root.join("verified").join("block_ir.rs"), &[], 213),
-        "block_ir_v1" => (root.join("verified").join("block_ir_v1.rs"), &[], 214),
+        "block_ir_v1" => (root.join("verified").join("block_ir_v1.rs"), &[], 289),
         "validator" => (root.join("verified").join("validator.rs"), &["sha256"], 88),
         "block_emit" => (
             root.join("verified").join("block_emit.rs"),

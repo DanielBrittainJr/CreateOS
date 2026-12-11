@@ -1,0 +1,1485 @@
+//! Reproducible IR v1 (`verified/block_ir_v1.rs`) runtime & differential verification suite.
+//!
+//! Integrated directly into `cargo xtask blockc verify` (`blockc verify` / `blockc test-v1`).
+//! Covers:
+//!   1. Step 2 stable `SortBy` verification (n=0/1/2 ties, i64::MIN/MAX, 1024-elem heavy-tie
+//!      differential parity vs Rust std stable sort, `has_payload=false`, 6 negative rejections,
+//!      merge-intervals tie preservation).
+//!   2. Step 3 `RedOp` commutative monoids (all 7 ops x 12^3 edge triples, `Reduce` empty/full
+//!      + arbitrary split-tree parity, `Scan` across all 7 ops x 4 modes x out-of-place/in-place/short-src).
+//!   3. Step 4 independent whole-program mathematical reference oracle (`ref_run_prog`):
+//!      - Covers ALL 20 `OpV1` opcodes, all 7 `UnOpV1`s, all 20 `BinOpV1`s, all 7 `RedOp`s
+//!      - Verifies in-place semantics (`MapUn`, `MapBin`, `Scan`) read pre-operation memory
+//!      - Verifies nested `If`, nested `Repeat`, exact & sticky `fuel_exhausted` semantics
+//!      - Verifies sequential composition, whole-arena frame (including unmapped sentinel cells),
+//!        and read-mask non-interference
+//!      - Verifies all 5 explicit `RejectV1` variants with zero memory/register mutation
+//!      - Verifies `simplify_scalar_op` peephole equivalence
+
+use block_ir_v1::{
+    certify_prog_v1, certify_prog_v1_checked, eval_red, exec_prog_v1, red_identity,
+    simplify_scalar_op, BinOpV1, OpV1, RedOp, RegionDesc, RejectV1, UnOpV1, MAX_FUEL,
+    MAX_PROG_OPS, MAX_REGIONS, MAX_REGION_LEN, MAX_REGS,
+};
+
+fn fmt_reject(r: RejectV1) -> &'static str {
+    match r {
+        RejectV1::TooManyOps => "TooManyOps",
+        RejectV1::BadRegions => "BadRegions",
+        RejectV1::BadOp => "BadOp",
+        RejectV1::BadRegionShape => "BadRegionShape",
+        RejectV1::BoundOverflow => "BoundOverflow",
+    }
+}
+
+struct Arena {
+    regions: [RegionDesc; MAX_REGIONS],
+    mem: Vec<i64>,
+}
+
+impl Arena {
+    fn new() -> Self {
+        Self {
+            regions: [RegionDesc { offset: 0, len: 0 }; MAX_REGIONS],
+            mem: Vec::new(),
+        }
+    }
+
+    fn push_sentinel_gap(&mut self, len: usize, seed: i64) {
+        let base = self.mem.len() as i64;
+        for i in 0..len {
+            self.mem.push(seed.wrapping_add(base).wrapping_add(i as i64));
+        }
+    }
+
+    fn add_region(&mut self, id: usize, data: &[i64]) {
+        let off = self.mem.len();
+        self.mem.extend_from_slice(data);
+        self.regions[id] = RegionDesc {
+            offset: off,
+            len: data.len(),
+        };
+    }
+
+    fn add_filled(&mut self, id: usize, len: usize, val: i64) {
+        let off = self.mem.len();
+        self.mem.resize(off + len, val);
+        self.regions[id] = RegionDesc { offset: off, len };
+    }
+
+    fn slice(&self, id: usize) -> &[i64] {
+        let r = self.regions[id];
+        &self.mem[r.offset..r.offset + r.len]
+    }
+}
+
+// ============================================================================
+// Independent Pure-Rust Mathematical Reference Oracle (NO exec_prog_v1 sharing)
+// ============================================================================
+
+#[derive(Clone, PartialEq, Eq)]
+struct RefState {
+    mem: Vec<i64>,
+    regs: [i64; MAX_REGS],
+    fuel_exhausted: bool,
+}
+
+fn ref_eval_un(op: UnOpV1, x: i64) -> i64 {
+    match op {
+        UnOpV1::Copy => x,
+        UnOpV1::Neg => x.wrapping_neg(),
+        UnOpV1::BitNot => !x,
+        UnOpV1::LogNot => if x == 0 { 1 } else { 0 },
+        UnOpV1::Abs => if x >= 0 { x } else { x.wrapping_neg() },
+        UnOpV1::Popcnt => (x as u64).count_ones() as i64,
+        UnOpV1::BitRev32 => ((x as u32).reverse_bits() as u64) as i64,
+    }
+}
+
+fn ref_eval_bin(op: BinOpV1, a: i64, b: i64) -> i64 {
+    match op {
+        BinOpV1::Add => a.wrapping_add(b),
+        BinOpV1::Sub => a.wrapping_sub(b),
+        BinOpV1::Mul => a.wrapping_mul(b),
+        BinOpV1::DivS => {
+            if b == 0 {
+                0
+            } else if a == i64::MIN && b == -1 {
+                i64::MIN
+            } else {
+                a / b
+            }
+        }
+        BinOpV1::RemS => {
+            if b == 0 || (a == i64::MIN && b == -1) {
+                0
+            } else {
+                a % b
+            }
+        }
+        BinOpV1::DivU => {
+            let ub = b as u64;
+            if ub == 0 {
+                0
+            } else {
+                ((a as u64) / ub) as i64
+            }
+        }
+        BinOpV1::RemU => {
+            let ub = b as u64;
+            if ub == 0 {
+                0
+            } else {
+                ((a as u64) % ub) as i64
+            }
+        }
+        BinOpV1::And => a & b,
+        BinOpV1::Or => a | b,
+        BinOpV1::Xor => a ^ b,
+        BinOpV1::Shl => ((a as u64) << ((b as u64) & 63)) as i64,
+        BinOpV1::ShrU => ((a as u64) >> ((b as u64) & 63)) as i64,
+        BinOpV1::ShrS => a >> ((b as u64) & 63),
+        BinOpV1::Eq => if a == b { 1 } else { 0 },
+        BinOpV1::Ne => if a != b { 1 } else { 0 },
+        BinOpV1::LtS => if a < b { 1 } else { 0 },
+        BinOpV1::LeS => if a <= b { 1 } else { 0 },
+        BinOpV1::LtU => if (a as u64) < (b as u64) { 1 } else { 0 },
+        BinOpV1::MinS => if a <= b { a } else { b },
+        BinOpV1::MaxS => if a >= b { a } else { b },
+    }
+}
+
+fn ref_red_id(op: RedOp) -> i64 {
+    match op {
+        RedOp::Add => 0,
+        RedOp::Mul => 1,
+        RedOp::Xor => 0,
+        RedOp::And => -1,
+        RedOp::Or => 0,
+        RedOp::MinS => i64::MAX,
+        RedOp::MaxS => i64::MIN,
+    }
+}
+
+fn ref_eval_red(op: RedOp, a: i64, b: i64) -> i64 {
+    match op {
+        RedOp::Add => a.wrapping_add(b),
+        RedOp::Mul => a.wrapping_mul(b),
+        RedOp::Xor => a ^ b,
+        RedOp::And => a & b,
+        RedOp::Or => a | b,
+        RedOp::MinS => a.min(b),
+        RedOp::MaxS => a.max(b),
+    }
+}
+
+fn ref_fold(op: RedOp, s: &[i64]) -> i64 {
+    s.iter().copied().fold(ref_red_id(op), |acc, x| ref_eval_red(op, acc, x))
+}
+
+fn ref_step_op(op: OpV1, regions: &[RegionDesc; MAX_REGIONS], st: &RefState) -> RefState {
+    let mut out = st.clone();
+    match op {
+        OpV1::SetConst { dst, val } => {
+            out.regs[dst as usize] = val;
+        }
+        OpV1::SetUn { dst, op: uop, src } => {
+            out.regs[dst as usize] = ref_eval_un(uop, st.regs[src as usize]);
+        }
+        OpV1::SetBin { dst, op: bop, a, b } => {
+            out.regs[dst as usize] = ref_eval_bin(bop, st.regs[a as usize], st.regs[b as usize]);
+        }
+        OpV1::SetBinImm { dst, op: bop, a, imm } => {
+            out.regs[dst as usize] = ref_eval_bin(bop, st.regs[a as usize], imm);
+        }
+        OpV1::SetSelect { dst, cond, t, f } => {
+            out.regs[dst as usize] = if st.regs[cond as usize] != 0 {
+                st.regs[t as usize]
+            } else {
+                st.regs[f as usize]
+            };
+        }
+        OpV1::SetRegionLen { dst, region } => {
+            out.regs[dst as usize] = regions[region as usize].len as i64;
+        }
+        OpV1::Load { dst, region, idx_reg } => {
+            let rd = regions[region as usize];
+            let idx = st.regs[idx_reg as usize];
+            out.regs[dst as usize] = if idx >= 0 && idx < (rd.len as i64) {
+                st.mem[rd.offset + (idx as usize)]
+            } else {
+                0
+            };
+        }
+        OpV1::Store { region, idx_reg, val_reg } => {
+            let rd = regions[region as usize];
+            let idx = st.regs[idx_reg as usize];
+            if idx >= 0 && idx < (rd.len as i64) {
+                out.mem[rd.offset + (idx as usize)] = st.regs[val_reg as usize];
+            }
+        }
+        OpV1::Swap { region, idx_a_reg, idx_b_reg } => {
+            let rd = regions[region as usize];
+            let ia = st.regs[idx_a_reg as usize];
+            let ib = st.regs[idx_b_reg as usize];
+            if ia >= 0 && ib >= 0 && ia < (rd.len as i64) && ib < (rd.len as i64) {
+                out.mem[rd.offset + (ia as usize)] = st.mem[rd.offset + (ib as usize)];
+                out.mem[rd.offset + (ib as usize)] = st.mem[rd.offset + (ia as usize)];
+            }
+        }
+        OpV1::Fill { dst, val_reg } => {
+            let dr = regions[dst as usize];
+            let val = st.regs[val_reg as usize];
+            for k in 0..dr.len {
+                out.mem[dr.offset + k] = val;
+            }
+        }
+        OpV1::MapUn { dst, src, op: uop } => {
+            let dr = regions[dst as usize];
+            let sr = regions[src as usize];
+            for k in 0..dr.len {
+                let v = if k < sr.len { st.mem[sr.offset + k] } else { 0 };
+                out.mem[dr.offset + k] = ref_eval_un(uop, v);
+            }
+        }
+        OpV1::MapBin { dst, a, b, op: bop } => {
+            let dr = regions[dst as usize];
+            let ar = regions[a as usize];
+            let br = regions[b as usize];
+            for k in 0..dr.len {
+                let va = if k < ar.len { st.mem[ar.offset + k] } else { 0 };
+                let vb = if k < br.len { st.mem[br.offset + k] } else { 0 };
+                out.mem[dr.offset + k] = ref_eval_bin(bop, va, vb);
+            }
+        }
+        OpV1::Reduce { dst_reg, src, op: rop } => {
+            let sr = regions[src as usize];
+            out.regs[dst_reg as usize] = ref_fold(rop, &st.mem[sr.offset..sr.offset + sr.len]);
+        }
+        OpV1::Scan { dst, src, op: rop, inclusive, reverse } => {
+            let dr = regions[dst as usize];
+            let sr = regions[src as usize];
+            let padded: Vec<i64> = (0..dr.len)
+                .map(|k| if k < sr.len { st.mem[sr.offset + k] } else { ref_red_id(rop) })
+                .collect();
+            for k in 0..dr.len {
+                let val = if !reverse {
+                    if inclusive { ref_fold(rop, &padded[..=k]) } else { ref_fold(rop, &padded[..k]) }
+                } else if inclusive {
+                    ref_fold(rop, &padded[k..])
+                } else {
+                    ref_fold(rop, &padded[k + 1..])
+                };
+                out.mem[dr.offset + k] = val;
+            }
+        }
+        OpV1::Gather { dst, table, idx } => {
+            let dr = regions[dst as usize];
+            let tr = regions[table as usize];
+            let ir = regions[idx as usize];
+            for k in 0..dr.len {
+                let v = if k < ir.len {
+                    let ti = st.mem[ir.offset + k];
+                    if ti >= 0 && ti < (tr.len as i64) {
+                        st.mem[tr.offset + (ti as usize)]
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                out.mem[dr.offset + k] = v;
+            }
+        }
+        OpV1::Scatter { dst, idx, val } => {
+            let dr = regions[dst as usize];
+            let ir = regions[idx as usize];
+            let vr = regions[val as usize];
+            for i in 0..ir.len {
+                let k = st.mem[ir.offset + i];
+                let v = if i < vr.len { st.mem[vr.offset + i] } else { 0 };
+                if k >= 0 && k < (dr.len as i64) {
+                    out.mem[dr.offset + (k as usize)] = v;
+                }
+            }
+        }
+        OpV1::Compact { dst, dst_len_reg, src, mask } => {
+            let dr = regions[dst as usize];
+            let sr = regions[src as usize];
+            let mr = regions[mask as usize];
+            let filtered: Vec<i64> = (0..sr.len)
+                .filter(|&i| i < mr.len && st.mem[mr.offset + i] != 0)
+                .map(|i| st.mem[sr.offset + i])
+                .collect();
+            let out_n = filtered.len().min(dr.len);
+            for k in 0..out_n {
+                out.mem[dr.offset + k] = filtered[k];
+            }
+            out.regs[dst_len_reg as usize] = out_n as i64;
+        }
+        OpV1::SortBy { key, payload, has_payload, tag } => {
+            let kr = regions[key as usize];
+            let pr = regions[payload as usize];
+            let tr = regions[tag as usize];
+            let n = kr.len;
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by_key(|&i| st.mem[kr.offset + i]); // Rust std stable sort
+            for (dst_i, &orig_i) in order.iter().enumerate() {
+                out.mem[kr.offset + dst_i] = st.mem[kr.offset + orig_i];
+                out.mem[tr.offset + dst_i] = orig_i as i64;
+                if has_payload {
+                    out.mem[pr.offset + dst_i] = st.mem[pr.offset + orig_i];
+                }
+            }
+        }
+        OpV1::If { .. } | OpV1::Repeat { .. } => unreachable!(),
+    }
+    out
+}
+
+fn ref_run_repeat(
+    prog: &[OpV1],
+    regions: &[RegionDesc; MAX_REGIONS],
+    mut st: RefState,
+    b_start: usize,
+    b_end: usize,
+    cond_reg: u8,
+    fuel: u32,
+) -> RefState {
+    let mut rem = fuel;
+    while rem > 0 && st.regs[cond_reg as usize] != 0 {
+        st = ref_run_slice(prog, regions, st, b_start, b_end);
+        rem -= 1;
+    }
+    if st.regs[cond_reg as usize] != 0 {
+        st.fuel_exhausted = true;
+    }
+    st
+}
+
+fn ref_run_slice(
+    prog: &[OpV1],
+    regions: &[RegionDesc; MAX_REGIONS],
+    st: RefState,
+    start: usize,
+    end: usize,
+) -> RefState {
+    if start == end {
+        return st;
+    }
+    match prog[start] {
+        OpV1::If { cond_reg, then_len, else_len } => {
+            let t_start = start + 1;
+            let t_end = t_start + then_len as usize;
+            let e_end = t_end + else_len as usize;
+            let mid = if st.regs[cond_reg as usize] != 0 {
+                ref_run_slice(prog, regions, st, t_start, t_end)
+            } else {
+                ref_run_slice(prog, regions, st, t_end, e_end)
+            };
+            ref_run_slice(prog, regions, mid, e_end, end)
+        }
+        OpV1::Repeat { fuel, cond_reg, body_len } => {
+            let b_start = start + 1;
+            let b_end = b_start + body_len as usize;
+            let mid = ref_run_repeat(prog, regions, st, b_start, b_end, cond_reg, fuel);
+            ref_run_slice(prog, regions, mid, b_end, end)
+        }
+        op => {
+            let mid = ref_step_op(op, regions, &st);
+            ref_run_slice(prog, regions, mid, start + 1, end)
+        }
+    }
+}
+
+fn ref_run_prog(
+    prog: &[OpV1],
+    regions: &[RegionDesc; MAX_REGIONS],
+    mem: &[i64],
+    regs: &[i64; MAX_REGS],
+) -> RefState {
+    ref_run_slice(
+        prog,
+        regions,
+        RefState {
+            mem: mem.to_vec(),
+            regs: *regs,
+            fuel_exhausted: false,
+        },
+        0,
+        prog.len(),
+    )
+}
+
+fn assert_matches_ref(
+    label: &str,
+    prog: &[OpV1],
+    arena: &mut Arena,
+    regs: &mut [i64; MAX_REGS],
+) -> Result<(u64, u64, bool, u16, u16), String> {
+    // Certify BEFORE running the reference oracle so malformed programs are never fed to ref_run_prog
+    let cert_checked = certify_prog_v1_checked(prog, &arena.regions, arena.mem.len())
+        .map_err(|r| format!("[{label}] certify_prog_v1_checked unexpectedly failed: {}", fmt_reject(r)))?;
+    let cert_opt = certify_prog_v1(prog, &arena.regions, arena.mem.len())
+        .ok_or_else(|| format!("[{label}] certify_prog_v1 unexpectedly returned None"))?;
+    if cert_checked.reads_mask != cert_opt.reads_mask
+        || cert_checked.writes_mask != cert_opt.writes_mask
+        || cert_checked.work_bound != cert_opt.work_bound
+        || cert_checked.span_bound != cert_opt.span_bound
+    {
+        return Err(format!("[{label}] certify_prog_v1_checked != certify_prog_v1"));
+    }
+
+    let expected = ref_run_prog(prog, &arena.regions, &arena.mem, regs);
+    let res = exec_prog_v1(prog, &arena.regions, &mut arena.mem, regs);
+    if !res.ok || res.reject.is_some() {
+        return Err(format!("[{label}] exec_prog_v1 failed unexpectedly"));
+    }
+    if res.cert.reads_mask != cert_checked.reads_mask
+        || res.cert.writes_mask != cert_checked.writes_mask
+        || res.cert.work_bound != cert_checked.work_bound
+        || res.cert.span_bound != cert_checked.span_bound
+    {
+        return Err(format!("[{label}] exec_prog_v1 cert != certify_prog_v1_checked"));
+    }
+    if res.steps > res.cert.work_bound {
+        return Err(format!(
+            "[{label}] steps {} > work_bound {}",
+            res.steps, res.cert.work_bound
+        ));
+    }
+    if res.cert.span_bound > res.cert.work_bound {
+        return Err(format!(
+            "[{label}] span_bound {} > work_bound {}",
+            res.cert.span_bound, res.cert.work_bound
+        ));
+    }
+    if arena.mem != expected.mem {
+        return Err(format!(
+            "[{label}] memory mismatch vs independent reference oracle"
+        ));
+    }
+    if *regs != expected.regs {
+        return Err(format!(
+            "[{label}] regs mismatch vs independent reference oracle"
+        ));
+    }
+    if res.fuel_exhausted != expected.fuel_exhausted {
+        return Err(format!(
+            "[{label}] fuel_exhausted mismatch: exec={} ref={}",
+            res.fuel_exhausted, expected.fuel_exhausted
+        ));
+    }
+    Ok((
+        res.steps,
+        res.cert.work_bound,
+        res.fuel_exhausted,
+        res.cert.reads_mask,
+        res.cert.writes_mask,
+    ))
+}
+
+fn assert_rejected(
+    label: &str,
+    prog: &[OpV1],
+    regions: &[RegionDesc; MAX_REGIONS],
+    mem: &mut [i64],
+    regs: &mut [i64; MAX_REGS],
+    expected: RejectV1,
+) -> Result<(), String> {
+    let mem_snap = mem.to_vec();
+    let regs_snap = *regs;
+    match certify_prog_v1_checked(prog, regions, mem.len()) {
+        Err(got) if got == expected => {}
+        Err(got) => {
+            return Err(format!(
+                "[{label}] certify_prog_v1_checked rejected with {}, expected {}",
+                fmt_reject(got),
+                fmt_reject(expected)
+            ));
+        }
+        Ok(_) => {
+            return Err(format!(
+                "[{label}] certify_prog_v1_checked accepted, expected {}",
+                fmt_reject(expected)
+            ));
+        }
+    }
+    if certify_prog_v1(prog, regions, mem.len()).is_some() {
+        return Err(format!("[{label}] certify_prog_v1 returned Some on invalid program"));
+    }
+    let res = exec_prog_v1(prog, regions, mem, regs);
+    if res.ok
+        || res.reject != Some(expected)
+        || res.fuel_exhausted
+        || res.steps != 0
+        || res.cert.reads_mask != 0
+        || res.cert.writes_mask != 0
+        || res.cert.work_bound != 0
+        || res.cert.span_bound != 0
+    {
+        return Err(format!(
+            "[{label}] exec_prog_v1 bad rejection result (ok={} fuel_ex={} steps={} cert_r={} cert_w={} cert_work={} cert_span={})",
+            res.ok, res.fuel_exhausted, res.steps,
+            res.cert.reads_mask, res.cert.writes_mask, res.cert.work_bound, res.cert.span_bound
+        ));
+    }
+    if mem != mem_snap.as_slice() {
+        return Err(format!("[{label}] rejected exec_prog_v1 mutated memory!"));
+    }
+    if *regs != regs_snap {
+        return Err(format!("[{label}] rejected exec_prog_v1 mutated registers!"));
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Suite 1: Step 2 Stable SortBy
+// ============================================================================
+
+fn test_step2_sortby() -> Result<(), String> {
+    let prog = [OpV1::SortBy {
+        key: 0,
+        payload: 1,
+        has_payload: true,
+        tag: 2,
+    }];
+    let mut regs = [0i64; MAX_REGS];
+
+    // n=0, n=1, n=2 equal keys
+    for (label, keys, payload) in [
+        ("sortby-n0", &[][..], &[][..]),
+        ("sortby-n1", &[42][..], &[777][..]),
+        ("sortby-n2-tie", &[1, 1][..], &[100, 200][..]),
+    ] {
+        let mut a = Arena::new();
+        a.push_sentinel_gap(3, 0x1111_0000);
+        a.add_region(0, keys);
+        a.push_sentinel_gap(2, 0x2222_0000);
+        a.add_region(1, payload);
+        a.add_filled(2, keys.len(), -999);
+        a.add_region(3, &[555, 666]);
+        assert_matches_ref(label, &prog, &mut a, &mut regs)?;
+    }
+
+    // Multi-tie + i64::MIN/MAX + 1024-elem heavy-tie
+    {
+        let mut a = Arena::new();
+        a.add_region(0, &[i64::MAX, i64::MIN, 0, i64::MIN, i64::MAX, -1, 0]);
+        a.add_region(1, &[1, 2, 3, 4, 5, 6, 7]);
+        a.add_filled(2, 7, -1);
+        assert_matches_ref("sortby-minmax", &prog, &mut a, &mut regs)?;
+
+        let n = 1024usize;
+        let mut state: u64 = 0xCAFE_BABE_1234_5678;
+        let mut k1024 = Vec::with_capacity(n);
+        let mut p1024 = Vec::with_capacity(n);
+        for i in 0..n {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            k1024.push(((state >> 32) % 17) as i64 - 8);
+            p1024.push((i as i64) * 13 + 7);
+        }
+        let mut a1024 = Arena::new();
+        a1024.add_region(0, &k1024);
+        a1024.add_region(1, &p1024);
+        a1024.add_filled(2, n, -1);
+        assert_matches_ref("sortby-1024-ties", &prog, &mut a1024, &mut regs)?;
+    }
+
+    // has_payload == false preserves unrelated payload region + allows payload == key
+    {
+        let prog_np = [OpV1::SortBy {
+            key: 0,
+            payload: 1,
+            has_payload: false,
+            tag: 2,
+        }];
+        let mut a = Arena::new();
+        a.add_region(0, &[5, 2, 5, 1]);
+        a.add_region(1, &[99, 88]);
+        a.add_filled(2, 4, -5);
+        let (_, _, _, rmask, wmask) = assert_matches_ref("sortby-no-payload", &prog_np, &mut a, &mut regs)?;
+        let expected_mask = (1u16 << 0) | (1u16 << 2);
+        if rmask != expected_mask || wmask != expected_mask || a.slice(1) != [99, 88] {
+            return Err("sortby-no-payload mask or frame violation".into());
+        }
+
+        // Also allow inactive payload == key AND inactive payload == tag
+        for (lbl, pl) in [("sortby-no-payload-alias-key", 0u8), ("sortby-no-payload-alias-tag", 2u8)] {
+            let prog_alias_unused = [OpV1::SortBy {
+                key: 0,
+                payload: pl,
+                has_payload: false,
+                tag: 2,
+            }];
+            let mut au = Arena::new();
+            au.add_region(0, &[3, 1, 3]);
+            au.add_filled(2, 3, -1);
+            let (_, _, _, rm, wm) = assert_matches_ref(lbl, &prog_alias_unused, &mut au, &mut regs)?;
+            if rm != expected_mask || wm != expected_mask {
+                return Err(format!("{lbl} unexpected masks"));
+            }
+        }
+    }
+
+    // Merge-intervals tie preservation
+    {
+        let prog_iv = [OpV1::SortBy {
+            key: 0,
+            payload: 1,
+            has_payload: true,
+            tag: 4,
+        }];
+        let mut a = Arena::new();
+        a.add_region(0, &[8, 1, 1, 15, 1, 2]);
+        a.add_region(1, &[10, 5, 2, 18, 8, 6]);
+        a.add_filled(4, 6, 0);
+        assert_matches_ref("sortby-intervals", &prog_iv, &mut a, &mut regs)?;
+        if a.slice(1) != [5, 2, 8, 6, 10, 18] {
+            return Err("sortby-intervals broke equal-start order".into());
+        }
+    }
+
+    // All 6 negative SortBy rejections (exact RejectV1 + zero mutation)
+    {
+        let mut a = Arena::new();
+        a.add_region(0, &[3, 1, 2]);
+        a.add_region(1, &[10, 20]);
+        a.add_filled(2, 3, 0);
+        let mut r = [77i64; MAX_REGS];
+        assert_rejected("sortby-short-payload", &prog, &a.regions, &mut a.mem, &mut r, RejectV1::BadRegionShape)?;
+
+        let mut a2 = Arena::new();
+        a2.add_region(0, &[3, 1, 2]);
+        a2.add_region(1, &[10, 20, 30, 40]);
+        a2.add_filled(2, 3, 0);
+        assert_rejected("sortby-long-payload", &prog, &a2.regions, &mut a2.mem, &mut r, RejectV1::BadRegionShape)?;
+
+        let mut a3 = Arena::new();
+        a3.add_region(0, &[3, 1, 2]);
+        a3.add_region(1, &[10, 20, 30]);
+        a3.add_filled(2, 2, 0);
+        assert_rejected("sortby-short-tag", &prog, &a3.regions, &mut a3.mem, &mut r, RejectV1::BadRegionShape)?;
+
+        let mut a4 = Arena::new();
+        a4.add_region(0, &[3, 1, 2]);
+        a4.add_region(1, &[10, 20, 30]);
+        a4.add_filled(2, 3, 0);
+        assert_rejected(
+            "sortby-alias-tag-key",
+            &[OpV1::SortBy { key: 0, payload: 1, has_payload: true, tag: 0 }],
+            &a4.regions, &mut a4.mem, &mut r, RejectV1::BadOp,
+        )?;
+        assert_rejected(
+            "sortby-alias-tag-payload",
+            &[OpV1::SortBy { key: 0, payload: 1, has_payload: true, tag: 1 }],
+            &a4.regions, &mut a4.mem, &mut r, RejectV1::BadOp,
+        )?;
+        assert_rejected(
+            "sortby-alias-key-payload",
+            &[OpV1::SortBy { key: 0, payload: 0, has_payload: true, tag: 2 }],
+            &a4.regions, &mut a4.mem, &mut r, RejectV1::BadOp,
+        )?;
+    }
+
+    println!("  [PASS] v1-1. Step 2 stable SortBy (ties, i64::MIN/MAX, 1024-elem, has_payload=false, 6 rejections).");
+    Ok(())
+}
+
+// ============================================================================
+// Suite 2: Step 3 RedOp Monoids & Reduce / Scan
+// ============================================================================
+
+fn test_step3_monoids() -> Result<(), String> {
+    let ops = [
+        RedOp::Add,
+        RedOp::Mul,
+        RedOp::Xor,
+        RedOp::And,
+        RedOp::Or,
+        RedOp::MinS,
+        RedOp::MaxS,
+    ];
+    let edge_vals = [
+        0i64,
+        1,
+        -1,
+        2,
+        -2,
+        7,
+        -13,
+        0x5555_5555_5555_5555i64,
+        -0x5555_5555_5555_5555i64,
+        i64::MIN,
+        i64::MAX,
+        0x1234_5678_9ABC_DEF1i64,
+    ];
+
+    for &op in &ops {
+        let id = red_identity(op);
+        if id != ref_red_id(op) {
+            return Err("red_identity mismatch vs ref".into());
+        }
+        for &a in &edge_vals {
+            if eval_red(op, id, a) != a || eval_red(op, a, id) != a {
+                return Err("RedOp identity law failed".into());
+            }
+            for &b in &edge_vals {
+                if eval_red(op, a, b) != eval_red(op, b, a) {
+                    return Err("RedOp commutativity failed".into());
+                }
+                for &c in &edge_vals {
+                    if eval_red(op, eval_red(op, a, b), c) != eval_red(op, a, eval_red(op, b, c)) {
+                        return Err("RedOp associativity failed".into());
+                    }
+                }
+            }
+        }
+    }
+
+    let sample = [3i64, -7, 0x1_0000_0003, 5, -1, 17, 0x7FFF_FFFF_FFFF_FF00, 9];
+    let mut regs = [123i64; MAX_REGS];
+    for &op in &ops {
+        // Reduce empty & full + split-tree parity
+        let prog_r = [OpV1::Reduce { dst_reg: 0, src: 0, op }];
+        let mut a0 = Arena::new();
+        a0.add_region(0, &[]);
+        assert_matches_ref("reduce-empty", &prog_r, &mut a0, &mut regs)?;
+
+        let mut af = Arena::new();
+        af.add_region(0, &sample);
+        assert_matches_ref("reduce-full", &prog_r, &mut af, &mut regs)?;
+        let full = regs[0];
+        for k in 0..=sample.len() {
+            if eval_red(op, ref_fold(op, &sample[..k]), ref_fold(op, &sample[k..])) != full {
+                return Err("Reduce split-tree parity failed".into());
+            }
+        }
+
+        // Scan x 4 modes x (out-of-place, in-place, short-source)
+        for &inclusive in &[false, true] {
+            for &reverse in &[false, true] {
+                let prog_oop = [OpV1::Scan { dst: 1, src: 0, op, inclusive, reverse }];
+                let mut ao = Arena::new();
+                ao.add_region(0, &sample);
+                ao.add_filled(1, sample.len(), -55);
+                assert_matches_ref("scan-oop", &prog_oop, &mut ao, &mut regs)?;
+
+                let prog_ip = [OpV1::Scan { dst: 0, src: 0, op, inclusive, reverse }];
+                let mut aip = Arena::new();
+                aip.add_region(0, &sample);
+                assert_matches_ref("scan-inplace", &prog_ip, &mut aip, &mut regs)?;
+
+                let mut ash = Arena::new();
+                ash.add_region(0, &sample[..3]);
+                ash.add_filled(1, 6, 99);
+                assert_matches_ref("scan-short-src", &prog_oop, &mut ash, &mut regs)?;
+            }
+        }
+    }
+
+    println!("  [PASS] v1-2. Step 3 RedOp monoids (7 ops x 12^3 triples, Reduce split-tree, Scan 4 modes x oop/in-place/short).");
+    Ok(())
+}
+
+// ============================================================================
+// Suite 3: Step 4 Independent Whole-Program Comparison Across All 20 OpV1s
+// ============================================================================
+
+fn test_step4_all_opcodes_and_inplace() -> Result<(), String> {
+    // 3a. Exhaustive scalar UnOpV1 (7) + BinOpV1 (20) + SetSelect + SetRegionLen + Load/Store/Swap
+    {
+        let mut a = Arena::new();
+        a.push_sentinel_gap(4, 0x5A5A_0000);
+        a.add_region(0, &[10, 20, 30, 40]);
+        a.push_sentinel_gap(3, 0x5B5B_0000);
+        a.add_region(1, &[i64::MIN, -1, 0, 1, 42, i64::MAX]);
+        a.push_sentinel_gap(4, 0x5C5C_0000);
+
+        // Exhaustively observe EVERY UnOpV1 (7) and EVERY BinOpV1 (20) for BOTH SetBin and SetBinImm
+        // across signed/unsigned edge inputs (no overwrite before observation!).
+        let un_ops = [
+            UnOpV1::Copy,
+            UnOpV1::Neg,
+            UnOpV1::BitNot,
+            UnOpV1::LogNot,
+            UnOpV1::Abs,
+            UnOpV1::Popcnt,
+            UnOpV1::BitRev32,
+        ];
+        let bin_ops = [
+            BinOpV1::Add,
+            BinOpV1::Sub,
+            BinOpV1::Mul,
+            BinOpV1::DivS,
+            BinOpV1::RemS,
+            BinOpV1::DivU,
+            BinOpV1::RemU,
+            BinOpV1::And,
+            BinOpV1::Or,
+            BinOpV1::Xor,
+            BinOpV1::Shl,
+            BinOpV1::ShrU,
+            BinOpV1::ShrS,
+            BinOpV1::Eq,
+            BinOpV1::Ne,
+            BinOpV1::LtS,
+            BinOpV1::LeS,
+            BinOpV1::LtU,
+            BinOpV1::MinS,
+            BinOpV1::MaxS,
+        ];
+        let scalar_pairs = [
+            (i64::MIN, -1i64),
+            (i64::MIN, 0i64),
+            (i64::MAX, 1i64),
+            (-17i64, 65i64),
+            (0x0123_4567_89AB_CDEFu64 as i64, 5i64),
+            (0i64, 0i64),
+        ];
+        for &(lhs, rhs) in &scalar_pairs {
+            // Observe all 7 UnOpV1s directly into regs[2..9]
+            let mut p_un = vec![
+                OpV1::SetConst { dst: 0, val: lhs },
+                OpV1::SetConst { dst: 1, val: rhs },
+            ];
+            for (i, &uop) in un_ops.iter().enumerate() {
+                p_un.push(OpV1::SetUn { dst: (2 + i) as u8, op: uop, src: 0 });
+            }
+            let mut au = Arena::new();
+            let mut ru = [0i64; MAX_REGS];
+            let (_, _, _, rm, wm) = assert_matches_ref("obs-all-unops", &p_un, &mut au, &mut ru)?;
+            if rm != 0 || wm != 0 {
+                return Err("pure scalar UnOp program must have 0/0 masks".into());
+            }
+
+            // Observe all 20 BinOpV1s via SetBin directly into regs[2..22]
+            let mut p_bin = vec![
+                OpV1::SetConst { dst: 0, val: lhs },
+                OpV1::SetConst { dst: 1, val: rhs },
+            ];
+            for (i, &bop) in bin_ops.iter().enumerate() {
+                p_bin.push(OpV1::SetBin { dst: (2 + i) as u8, op: bop, a: 0, b: 1 });
+            }
+            let mut ab = Arena::new();
+            let mut rb = [0i64; MAX_REGS];
+            assert_matches_ref("obs-all-setbin", &p_bin, &mut ab, &mut rb)?;
+
+            // Observe all 20 BinOpV1s via SetBinImm directly into regs[2..22]
+            let mut p_imm = vec![OpV1::SetConst { dst: 0, val: lhs }];
+            for (i, &bop) in bin_ops.iter().enumerate() {
+                p_imm.push(OpV1::SetBinImm { dst: (2 + i) as u8, op: bop, a: 0, imm: rhs });
+            }
+            let mut ai = Arena::new();
+            let mut ri = [0i64; MAX_REGS];
+            assert_matches_ref("obs-all-setbinimm", &p_imm, &mut ai, &mut ri)?;
+        }
+
+        // Single-element mem ops (SetRegionLen, SetSelect, Load, Store, Swap) + hand-checked masks
+        let prog = [
+            OpV1::SetConst { dst: 0, val: i64::MIN },
+            OpV1::SetConst { dst: 1, val: -1 },
+            OpV1::SetConst { dst: 2, val: 0 },
+            OpV1::SetConst { dst: 3, val: 7 },
+            OpV1::SetConst { dst: 4, val: 0x0123_4567_89AB_CDEFu64 as i64 },
+            OpV1::SetRegionLen { dst: 5, region: 1 },
+            OpV1::SetSelect { dst: 6, cond: 2, t: 3, f: 4 },
+            OpV1::SetSelect { dst: 7, cond: 3, t: 3, f: 4 },
+            OpV1::SetConst { dst: 20, val: 2 },
+            OpV1::Load { dst: 21, region: 0, idx_reg: 20 },
+            OpV1::Load { dst: 22, region: 0, idx_reg: 1 },  // idx = -1 -> 0
+            OpV1::Load { dst: 23, region: 0, idx_reg: 3 },  // idx = 7 (OOB) -> 0
+            OpV1::SetConst { dst: 24, val: 999 },
+            OpV1::Store { region: 0, idx_reg: 20, val_reg: 24 },
+            OpV1::Store { region: 0, idx_reg: 3, val_reg: 24 }, // OOB no-op
+            OpV1::SetConst { dst: 25, val: 0 },
+            OpV1::SetConst { dst: 26, val: 3 },
+            OpV1::Swap { region: 0, idx_a_reg: 25, idx_b_reg: 26 },
+            OpV1::Swap { region: 0, idx_a_reg: 25, idx_b_reg: 25 }, // self swap
+            OpV1::Swap { region: 0, idx_a_reg: 25, idx_b_reg: 3 },  // OOB no-op
+        ];
+
+        let mut regs = [0x1111i64; MAX_REGS];
+        let (_, _, _, rm, wm) = assert_matches_ref("all-scalar-and-single-mem", &prog, &mut a, &mut regs)?;
+        if rm != (1u16 << 0) || wm != (1u16 << 0) {
+            return Err("Load/Store/Swap/SetRegionLen masks mismatch".into());
+        }
+    }
+
+    // 3b. Observed standalone Fill (pure overwrite: reads_mask==0, independent of old dst)
+    //     + MapUn (disjoint + in-place + short-src) + MapBin (disjoint + dst==a + dst==b + dst==a==b + short-src)
+    {
+        let fill_prog = [
+            OpV1::SetConst { dst: 0, val: 42 },
+            OpV1::Fill { dst: 2, val_reg: 0 },
+        ];
+        let mut af1 = Arena::new();
+        af1.add_filled(2, 5, -1);
+        let mut af2 = Arena::new();
+        af2.add_region(2, &[999, -888, 777, -666, 555]);
+        let mut rf1 = [0i64; MAX_REGS];
+        let mut rf2 = [0i64; MAX_REGS];
+        let (_, _, _, rm1, wm1) = assert_matches_ref("standalone-fill-1", &fill_prog, &mut af1, &mut rf1)?;
+        let (_, _, _, rm2, wm2) = assert_matches_ref("standalone-fill-2", &fill_prog, &mut af2, &mut rf2)?;
+        if rm1 != 0 || wm1 != (1u16 << 2) || rm2 != 0 || wm2 != (1u16 << 2) || af1.slice(2) != [42; 5] || af2.slice(2) != [42; 5] {
+            return Err("standalone Fill mask or pure-overwrite observation failed".into());
+        }
+
+        let mut a = Arena::new();
+        a.push_sentinel_gap(2, 0x3333_0000);
+        a.add_region(0, &[10, -20, 30, -40, 50]);
+        a.add_region(1, &[3, 7, 11]); // intentionally shorter!
+        a.add_filled(2, 5, -1);
+        a.add_filled(3, 5, -2);
+        a.push_sentinel_gap(2, 0x4444_0000);
+
+        let prog = [
+            OpV1::MapUn { dst: 3, src: 1, op: UnOpV1::Neg },         // short-src disjoint
+            OpV1::MapUn { dst: 0, src: 0, op: UnOpV1::Abs },         // in-place dst==src
+            OpV1::MapBin { dst: 2, a: 0, b: 1, op: BinOpV1::Sub },   // disjoint + short b
+            OpV1::MapBin { dst: 0, a: 0, b: 2, op: BinOpV1::Sub },   // in-place dst==a
+            OpV1::MapBin { dst: 2, a: 3, b: 2, op: BinOpV1::Sub },   // in-place dst==b
+            OpV1::MapBin { dst: 3, a: 3, b: 3, op: BinOpV1::Mul },   // in-place dst==a==b
+        ];
+        let mut regs = [0i64; MAX_REGS];
+        assert_matches_ref("mapun-mapbin-inplace", &prog, &mut a, &mut regs)?;
+    }
+
+    // 3c. Gather, Scatter (duplicate-index last-write-wins + OOB + short-val), Compact (truncated + suffix untouched), SortBy
+    {
+        let mut a = Arena::new();
+        a.push_sentinel_gap(3, 0x7777_0000);
+        a.add_region(0, &[100, 200, 300, 400]);                  // table
+        a.add_region(1, &[2, -1, 0, 99, 2, 1]);                  // idx (contains OOB & dup 2)
+        a.add_region(2, &[11, 22, 33, 44]);                      // short val for scatter
+        a.add_filled(3, 7, -77);                                 // gather dst (longer than idx)
+        a.add_region(4, &[1, 2, 3, 4, 5]);                       // scatter dst
+        a.add_region(5, &[10, 20, 30, 40, 50, 60]);              // compact src
+        a.add_region(6, &[1, 0, 5, 0, 1]);                       // compact mask (shorter than src -> 3 kept: 10, 30, 50)
+        a.add_region(7, &[901, 902, 903, 904]);                  // compact dst (cap 4 -> 3 kept, suffix 904 untouched!)
+        a.add_region(8, &[9, 9]);                                // small compact dst (cap 2 -> truncates 3 -> 2!)
+        a.add_region(9, &[5, 2, 5, 1, 2]);                       // sort keys
+        a.add_region(10, &[50, 20, 51, 10, 21]);                 // sort payload
+        a.add_filled(11, 5, -1);                                 // sort tag
+        a.push_sentinel_gap(3, 0x8888_0000);
+
+        let prog = [
+            OpV1::Gather { dst: 3, table: 0, idx: 1 },
+            OpV1::Scatter { dst: 4, idx: 1, val: 2 },
+            OpV1::Compact { dst: 7, dst_len_reg: 0, src: 5, mask: 6 },
+            OpV1::Compact { dst: 8, dst_len_reg: 1, src: 5, mask: 6 },
+            OpV1::SortBy { key: 9, payload: 10, has_payload: true, tag: 11 },
+        ];
+        let mut regs = [0i64; MAX_REGS];
+        let (_, _, _, rm, wm) = assert_matches_ref("gather-scatter-compact-sortby", &prog, &mut a, &mut regs)?;
+        let exp_r = (1u16 << 0) | (1u16 << 1) | (1u16 << 2) | (1u16 << 4)
+            | (1u16 << 5) | (1u16 << 6) | (1u16 << 7) | (1u16 << 8)
+            | (1u16 << 9) | (1u16 << 10) | (1u16 << 11);
+        let exp_w = (1u16 << 3) | (1u16 << 4) | (1u16 << 7) | (1u16 << 8)
+            | (1u16 << 9) | (1u16 << 10) | (1u16 << 11);
+        if rm != exp_r || wm != exp_w {
+            return Err(format!("gather-scatter-compact-sortby masks mismatch: got ({rm:#x},{wm:#x}) exp ({exp_r:#x},{exp_w:#x})"));
+        }
+        if regs[0] != 3 || regs[1] != 2 || a.slice(7) != [10, 30, 50, 904] || a.slice(8) != [10, 30] {
+            return Err("Compact count or untouched suffix assertion failed".into());
+        }
+        // Scatter duplicate index 2: i=0 writes 11, i=4 writes 0 (short val zero-pad!) -> last write wins = 0
+        if a.slice(4)[2] != 0 || a.slice(4)[0] != 33 {
+            return Err("Scatter duplicate-index last-write-wins assertion failed".into());
+        }
+
+        // Accepted source/source aliases (Gather table==idx, Scatter idx==val, Compact src==mask)
+        let mut asrc = Arena::new();
+        asrc.add_region(0, &[1, 0, 2, 0]);       // shared src/table/idx/mask
+        asrc.add_filled(1, 4, -1);               // gather dst
+        asrc.add_region(2, &[90, 91, 92]);       // scatter dst
+        asrc.add_filled(3, 4, -9);               // compact dst
+        let prog_src_alias = [
+            OpV1::Gather { dst: 1, table: 0, idx: 0 },
+            OpV1::Scatter { dst: 2, idx: 0, val: 0 },
+            OpV1::Compact { dst: 3, dst_len_reg: 2, src: 0, mask: 0 },
+        ];
+        let mut rsrc = [0i64; MAX_REGS];
+        assert_matches_ref("accepted-source-source-aliases", &prog_src_alias, &mut asrc, &mut rsrc)?;
+        if rsrc[2] != 2 || asrc.slice(3) != [1, 2, -9, -9] {
+            return Err("Compact src==mask alias output mismatch".into());
+        }
+
+        // Accepted exact upper boundaries: MAX_PROG_OPS (512 ops) & MAX_FUEL (1_000_000 with cond=0)
+        let max_ops_prog = vec![OpV1::SetConst { dst: 0, val: 7 }; MAX_PROG_OPS];
+        let mut amax = Arena::new();
+        let mut rmax = [0i64; MAX_REGS];
+        assert_matches_ref("accepted-max-prog-ops", &max_ops_prog, &mut amax, &mut rmax)?;
+
+        let max_fuel_prog = [
+            OpV1::SetConst { dst: 0, val: 0 },
+            OpV1::Repeat { fuel: MAX_FUEL, cond_reg: 0, body_len: 1 },
+            OpV1::SetConst { dst: 1, val: 99 },
+        ];
+        let mut afuel = Arena::new();
+        let mut rfuel = [0i64; MAX_REGS];
+        let (_, _, f_mf, _, _) = assert_matches_ref("accepted-max-fuel-cond0", &max_fuel_prog, &mut afuel, &mut rfuel)?;
+        if f_mf || rfuel[1] != 0 {
+            return Err("MAX_FUEL with cond=0 must succeed without running body or exhausting fuel".into());
+        }
+    }
+
+    println!("  [PASS] v1-3. Step 4 whole-program oracle bit-exact across all 20 OpV1s (including in-place & edge cases).");
+    Ok(())
+}
+
+fn test_step4_control_flow_fuel_composition_and_noninterference() -> Result<(), String> {
+    // 4a. Nested If + Repeat + all 4 fuel_exhausted regimes (fuel=0 cond=0, fuel=0 cond!=0, exact completion, exhaustion + sticky)
+    {
+        // Program: count down r0 from initial value, summing r0 into r1, adding 100 on even via If
+        // body_len = 9:
+        //   0: r2 = r0 & 1
+        //   1: If r2 (then=1, else=1)
+        //   2:   r1 = r1 + r0
+        //   3:   r1 = r1 + 100
+        //   4: r0 = r0 - 1
+        // Wait — check exact counts:
+        let body = [
+            OpV1::SetBinImm { dst: 2, op: BinOpV1::And, a: 0, imm: 1 },
+            OpV1::If { cond_reg: 2, then_len: 1, else_len: 1 },
+            OpV1::SetBin { dst: 1, op: BinOpV1::Add, a: 1, b: 0 },
+            OpV1::SetBinImm { dst: 1, op: BinOpV1::Add, a: 1, imm: 100 },
+            OpV1::SetBinImm { dst: 0, op: BinOpV1::Sub, a: 0, imm: 1 },
+        ];
+        let make_loop = |fuel: u32, init_r0: i64| -> Vec<OpV1> {
+            let mut p = vec![
+                OpV1::SetConst { dst: 0, val: init_r0 },
+                OpV1::SetConst { dst: 1, val: 0 },
+                OpV1::Repeat { fuel, cond_reg: 0, body_len: body.len() as u16 },
+            ];
+            p.extend_from_slice(&body);
+            p
+        };
+
+        let mut regs = [0i64; MAX_REGS];
+        // Case 1: fuel=0, cond=0 -> fuel_exhausted == false
+        let mut a1 = Arena::new();
+        let (_, _, f1, _, _) = assert_matches_ref("repeat-fuel0-cond0", &make_loop(0, 0), &mut a1, &mut regs)?;
+        if f1 {
+            return Err("fuel=0 with cond=0 must NOT exhaust fuel".into());
+        }
+
+        // Case 2: fuel=0, cond=3 -> fuel_exhausted == true
+        let mut a2 = Arena::new();
+        let (_, _, f2, _, _) = assert_matches_ref("repeat-fuel0-cond3", &make_loop(0, 3), &mut a2, &mut regs)?;
+        if !f2 {
+            return Err("fuel=0 with cond!=0 MUST exhaust fuel".into());
+        }
+
+        // Case 3: fuel=5, init_r0=5 -> finishes on exact 5th iteration -> fuel_exhausted == false
+        let mut a3 = Arena::new();
+        let (_, _, f3, _, _) = assert_matches_ref("repeat-exact-5", &make_loop(5, 5), &mut a3, &mut regs)?;
+        if f3 || regs[0] != 0 {
+            return Err("exact-fuel completion must have fuel_exhausted == false".into());
+        }
+
+        // Case 4: fuel=4, init_r0=5 -> exhausts fuel, followed by a clean Repeat(fuel=2, init=1) -> stays sticky true!
+        let mut p4 = make_loop(4, 5);
+        p4.extend_from_slice(&[
+            OpV1::SetConst { dst: 3, val: 1 },
+            OpV1::Repeat { fuel: 2, cond_reg: 3, body_len: 1 },
+            OpV1::SetBinImm { dst: 3, op: BinOpV1::Sub, a: 3, imm: 1 },
+        ]);
+        let mut a4 = Arena::new();
+        let (_, _, f4, _, _) = assert_matches_ref("repeat-exhaust-sticky", &p4, &mut a4, &mut regs)?;
+        if !f4 || regs[0] != 1 || regs[3] != 0 {
+            return Err("fuel_exhausted must be sticky true after exhaustion".into());
+        }
+
+        // Case 5: Empty program + empty If/Repeat bodies + live If-inside-If (all 4 branch combos)
+        {
+            let mut ae = Arena::new();
+            let mut re = [55i64; MAX_REGS];
+            let (s0, w0, fe, rm, wm) = assert_matches_ref("empty-prog", &[], &mut ae, &mut re)?;
+            if s0 != 0 || w0 != 0 || fe || rm != 0 || wm != 0 {
+                return Err("empty program certificate/steps mismatch".into());
+            }
+
+            let empty_cf = [
+                OpV1::If { cond_reg: 0, then_len: 0, else_len: 0 },
+                OpV1::Repeat { fuel: 3, cond_reg: 1, body_len: 0 },
+            ];
+            let mut aec = Arena::new();
+            let mut rec = [0i64; MAX_REGS];
+            rec[1] = 1; // cond!=0 with empty body -> runs 3 empty iterations and exhausts fuel!
+            let (_, _, fec, _, _) = assert_matches_ref("empty-cf-exhaust", &empty_cf, &mut aec, &mut rec)?;
+            if !fec {
+                return Err("empty Repeat body with cond!=0 must exhaust fuel".into());
+            }
+
+            // Live If-inside-If covering all 4 (r0, r1) truth combinations
+            let nested_if = [
+                OpV1::If { cond_reg: 0, then_len: 3, else_len: 3 },
+                // then: If r1 { r2 = 11 } else { r2 = 10 }
+                OpV1::If { cond_reg: 1, then_len: 1, else_len: 1 },
+                OpV1::SetConst { dst: 2, val: 11 },
+                OpV1::SetConst { dst: 2, val: 10 },
+                // else: If r1 { r2 = 1 } else { r2 = 0 }
+                OpV1::If { cond_reg: 1, then_len: 1, else_len: 1 },
+                OpV1::SetConst { dst: 2, val: 1 },
+                OpV1::SetConst { dst: 2, val: 0 },
+            ];
+            for &(c0, c1, exp_r2) in &[(1, 1, 11), (1, 0, 10), (0, 1, 1), (0, 0, 0)] {
+                let mut an = Arena::new();
+                let mut rn = [0i64; MAX_REGS];
+                rn[0] = c0;
+                rn[1] = c1;
+                assert_matches_ref("nested-if-if", &nested_if, &mut an, &mut rn)?;
+                if rn[2] != exp_r2 {
+                    return Err("nested If-inside-If wrong branch result".into());
+                }
+            }
+        }
+
+        // Case 6: Accepted nested Repeat-inside-Repeat (inner exhausts fuel, outer completes cleanly on exact fuel!)
+        {
+            // Outer runs 2 times (r0: 2 -> 1 -> 0, fuel=2 -> outer finishes cleanly);
+            // Inner runs with r1=3 and fuel=2 (exhausts on every outer iter, adding 2 to r2 each time -> r2=4, fuel_exhausted=true!)
+            let nested_rep = [
+                OpV1::SetConst { dst: 0, val: 2 },
+                OpV1::SetConst { dst: 2, val: 0 },
+                OpV1::Repeat { fuel: 2, cond_reg: 0, body_len: 5 },
+                OpV1::SetConst { dst: 1, val: 3 },
+                OpV1::Repeat { fuel: 2, cond_reg: 1, body_len: 2 },
+                OpV1::SetBinImm { dst: 2, op: BinOpV1::Add, a: 2, imm: 1 },
+                OpV1::SetBinImm { dst: 1, op: BinOpV1::Sub, a: 1, imm: 1 },
+                OpV1::SetBinImm { dst: 0, op: BinOpV1::Sub, a: 0, imm: 1 },
+            ];
+            let mut anr = Arena::new();
+            let mut rnr = [0i64; MAX_REGS];
+            let (_, _, fnr, _, _) = assert_matches_ref("nested-repeat-inner-exhaust", &nested_rep, &mut anr, &mut rnr)?;
+            if !fnr || rnr[0] != 0 || rnr[1] != 1 || rnr[2] != 4 {
+                return Err("nested Repeat inner exhaustion failed to propagate cleanly".into());
+            }
+        }
+    }
+
+    // 4b. Sequential composition + whole-arena frame + read-mask non-interference
+    {
+        let prog_a = [
+            OpV1::MapUn { dst: 1, src: 0, op: UnOpV1::Neg },
+            OpV1::Reduce { dst_reg: 0, src: 1, op: RedOp::Add },
+        ];
+        let prog_b = [
+            OpV1::Fill { dst: 2, val_reg: 0 },
+            OpV1::MapBin { dst: 2, a: 2, b: 0, op: BinOpV1::Xor },
+        ];
+        let mut prog_ab = Vec::new();
+        prog_ab.extend_from_slice(&prog_a);
+        prog_ab.extend_from_slice(&prog_b);
+
+        let build_arena = |unread_val: i64, gap_seed: i64| -> Arena {
+            let mut a = Arena::new();
+            a.push_sentinel_gap(3, gap_seed);
+            a.add_region(0, &[10, -25, 40, -5]);
+            a.push_sentinel_gap(2, gap_seed + 100);
+            a.add_filled(1, 4, 0);
+            a.push_sentinel_gap(2, gap_seed + 200);
+            a.add_filled(2, 4, 0);
+            a.push_sentinel_gap(2, gap_seed + 300);
+            a.add_region(3, &[unread_val, unread_val + 1, unread_val + 2]); // neither read nor written!
+            a.push_sentinel_gap(3, gap_seed + 400);
+            a
+        };
+
+        // Sequential composition check: exec(A); exec(B) == exec(A ++ B)
+        let mut a_seq = build_arena(111, 0xAA00);
+        let mut r_seq = [0i64; MAX_REGS];
+        assert_matches_ref("seq-A", &prog_a, &mut a_seq, &mut r_seq)?;
+        assert_matches_ref("seq-B", &prog_b, &mut a_seq, &mut r_seq)?;
+
+        let mut a_cat = build_arena(111, 0xAA00);
+        let mut r_cat = [0i64; MAX_REGS];
+        let (_, _, _, rmask, wmask) = assert_matches_ref("seq-AB", &prog_ab, &mut a_cat, &mut r_cat)?;
+        if a_seq.mem != a_cat.mem || r_seq != r_cat {
+            return Err("Sequential composition exec(A);exec(B) != exec(A++B)".into());
+        }
+
+        // Check exact expected syntactic masks for prog_ab:
+        // reads = {0} (MapUn) | {1} (Reduce) | {2, 0} (MapBin a=2,b=0) = {0,1,2}; writes = {1,2}
+        let exp_ab_r = (1u16 << 0) | (1u16 << 1) | (1u16 << 2);
+        let exp_ab_w = (1u16 << 1) | (1u16 << 2);
+        if rmask != exp_ab_r || wmask != exp_ab_w {
+            return Err(format!("seq-AB masks mismatch: got ({rmask:#x},{wmask:#x}) exp ({exp_ab_r:#x},{exp_ab_w:#x})"));
+        }
+
+        // Read-mask non-interference: mutate unread region 3 + all unmapped gaps -> identical regs & observed regions
+        let mut a_mut = build_arena(-999_999, 0xBB00);
+        let mut r_mut = [0i64; MAX_REGS];
+        let (_, _, _, rmask2, wmask2) = assert_matches_ref("noninterf-mut", &prog_ab, &mut a_mut, &mut r_mut)?;
+        if rmask != rmask2 || wmask != wmask2 || r_cat != r_mut {
+            return Err("Read-mask non-interference violated on regs/masks".into());
+        }
+        for r in [0usize, 1, 2] {
+            if a_cat.slice(r) != a_mut.slice(r) {
+                return Err(format!("Read-mask non-interference violated on region {r}"));
+            }
+        }
+        // Unmapped gaps & unread region 3 preserved in a_mut
+        if a_mut.slice(3) != [-999_999, -999_998, -999_997] {
+            return Err("Unread/unwritten region 3 was modified".into());
+        }
+        if a_mut.mem[0] != 0xBB00 || a_mut.mem[a_mut.mem.len() - 1] != 0xBB00 + 400 + (a_mut.mem.len() as i64 - 1) {
+            return Err("Whole-arena unmapped sentinel cells were modified".into());
+        }
+
+        // Structured sequential composition across If/Repeat boundary
+        let s_a = [
+            OpV1::If { cond_reg: 0, then_len: 1, else_len: 1 },
+            OpV1::SetConst { dst: 1, val: 3 },
+            OpV1::SetConst { dst: 1, val: 2 },
+        ];
+        let s_b = [
+            OpV1::Repeat { fuel: 5, cond_reg: 1, body_len: 2 },
+            OpV1::SetBinImm { dst: 2, op: BinOpV1::Add, a: 2, imm: 10 },
+            OpV1::SetBinImm { dst: 1, op: BinOpV1::Sub, a: 1, imm: 1 },
+        ];
+        let mut s_ab = Vec::new();
+        s_ab.extend_from_slice(&s_a);
+        s_ab.extend_from_slice(&s_b);
+        let mut as1 = Arena::new();
+        let mut rs1 = [0i64; MAX_REGS];
+        rs1[0] = 1;
+        let (_, _, f_a, _, _) = assert_matches_ref("struct-seq-A", &s_a, &mut as1, &mut rs1)?;
+        let (_, _, f_b, _, _) = assert_matches_ref("struct-seq-B", &s_b, &mut as1, &mut rs1)?;
+        let mut as2 = Arena::new();
+        let mut rs2 = [0i64; MAX_REGS];
+        rs2[0] = 1;
+        let (_, _, f_ab, _, _) = assert_matches_ref("struct-seq-AB", &s_ab, &mut as2, &mut rs2)?;
+        if rs1 != rs2 || (f_a || f_b) != f_ab || rs2[2] != 30 {
+            return Err("Structured sequential composition across If/Repeat boundary failed".into());
+        }
+    }
+
+    println!("  [PASS] v1-4. Control flow, fuel_exhausted (exact + sticky), seq composition, arena frame & non-interference.");
+    Ok(())
+}
+
+fn test_step4_rejections_and_peephole() -> Result<(), String> {
+    let mut regs = [0x1234i64; MAX_REGS];
+
+    // 5a. TooManyOps (> MAX_PROG_OPS = 512)
+    {
+        let prog = vec![OpV1::SetConst { dst: 0, val: 1 }; MAX_PROG_OPS + 1];
+        let mut a = Arena::new();
+        assert_rejected("reject-too-many-ops", &prog, &a.regions, &mut a.mem, &mut regs, RejectV1::TooManyOps)?;
+    }
+
+    // 5b. BadRegions (overlapping, OOB, len > MAX_REGION_LEN)
+    {
+        let prog = [OpV1::SetConst { dst: 0, val: 1 }];
+        let mut regions = [RegionDesc { offset: 0, len: 0 }; MAX_REGIONS];
+        let mut mem = vec![10i64; 16];
+        regions[0] = RegionDesc { offset: 0, len: 6 };
+        regions[1] = RegionDesc { offset: 5, len: 4 }; // overlaps [5..6)
+        assert_rejected("reject-bad-regions-overlap", &prog, &regions, &mut mem, &mut regs, RejectV1::BadRegions)?;
+
+        regions[1] = RegionDesc { offset: 12, len: 6 }; // 12 + 6 = 18 > 16
+        assert_rejected("reject-bad-regions-oob", &prog, &regions, &mut mem, &mut regs, RejectV1::BadRegions)?;
+
+        regions[0] = RegionDesc { offset: 0, len: MAX_REGION_LEN + 1 };
+        regions[1] = RegionDesc { offset: 0, len: 0 };
+        assert_rejected("reject-bad-regions-oversize", &prog, &regions, &mut mem, &mut regs, RejectV1::BadRegions)?;
+    }
+
+    // 5c. BadOp (bad reg, bad region, bad If span, fuel > MAX_FUEL, Gather/Scatter/Compact aliasing)
+    {
+        let mut a = Arena::new();
+        a.add_region(0, &[1, 2, 3]);
+        a.add_region(1, &[4, 5, 6]);
+        assert_rejected(
+            "reject-bad-op-reg",
+            &[OpV1::SetConst { dst: MAX_REGS as u8, val: 0 }],
+            &a.regions, &mut a.mem, &mut regs, RejectV1::BadOp,
+        )?;
+        assert_rejected(
+            "reject-bad-op-region",
+            &[OpV1::Fill { dst: MAX_REGIONS as u8, val_reg: 0 }],
+            &a.regions, &mut a.mem, &mut regs, RejectV1::BadOp,
+        )?;
+        assert_rejected(
+            "reject-bad-op-if-trunc",
+            &[OpV1::If { cond_reg: 0, then_len: 2, else_len: 0 }, OpV1::SetConst { dst: 0, val: 1 }],
+            &a.regions, &mut a.mem, &mut regs, RejectV1::BadOp,
+        )?;
+        assert_rejected(
+            "reject-bad-op-fuel",
+            &[OpV1::Repeat { fuel: MAX_FUEL + 1, cond_reg: 0, body_len: 0 }],
+            &a.regions, &mut a.mem, &mut regs, RejectV1::BadOp,
+        )?;
+        assert_rejected(
+            "reject-bad-op-repeat-trunc",
+            &[OpV1::Repeat { fuel: 1, cond_reg: 0, body_len: 2 }, OpV1::SetConst { dst: 0, val: 1 }],
+            &a.regions, &mut a.mem, &mut regs, RejectV1::BadOp,
+        )?;
+        // Both forbidden aliases for Gather, Scatter, Compact
+        assert_rejected(
+            "reject-bad-op-gather-alias-table",
+            &[OpV1::Gather { dst: 0, table: 0, idx: 1 }],
+            &a.regions, &mut a.mem, &mut regs, RejectV1::BadOp,
+        )?;
+        assert_rejected(
+            "reject-bad-op-gather-alias-idx",
+            &[OpV1::Gather { dst: 0, table: 1, idx: 0 }],
+            &a.regions, &mut a.mem, &mut regs, RejectV1::BadOp,
+        )?;
+        assert_rejected(
+            "reject-bad-op-scatter-alias-idx",
+            &[OpV1::Scatter { dst: 0, idx: 0, val: 1 }],
+            &a.regions, &mut a.mem, &mut regs, RejectV1::BadOp,
+        )?;
+        assert_rejected(
+            "reject-bad-op-scatter-alias-val",
+            &[OpV1::Scatter { dst: 0, idx: 1, val: 0 }],
+            &a.regions, &mut a.mem, &mut regs, RejectV1::BadOp,
+        )?;
+        assert_rejected(
+            "reject-bad-op-compact-alias-src",
+            &[OpV1::Compact { dst: 0, dst_len_reg: 0, src: 0, mask: 1 }],
+            &a.regions, &mut a.mem, &mut regs, RejectV1::BadOp,
+        )?;
+        assert_rejected(
+            "reject-bad-op-compact-alias-mask",
+            &[OpV1::Compact { dst: 0, dst_len_reg: 0, src: 1, mask: 0 }],
+            &a.regions, &mut a.mem, &mut regs, RejectV1::BadOp,
+        )?;
+        // Bad op AFTER a valid mutating prefix must leave memory & regs completely untouched!
+        assert_rejected(
+            "reject-bad-op-after-mutating-prefix",
+            &[
+                OpV1::SetConst { dst: 0, val: 999 },
+                OpV1::Fill { dst: 0, val_reg: 0 },
+                OpV1::SetConst { dst: MAX_REGS as u8, val: 1 },
+            ],
+            &a.regions, &mut a.mem, &mut regs, RejectV1::BadOp,
+        )?;
+        // Long tag rejection (`BadRegionShape`)
+        let mut a_lt = Arena::new();
+        a_lt.add_region(0, &[3, 1, 2]);
+        a_lt.add_region(1, &[10, 20, 30]);
+        a_lt.add_filled(2, 4, 0);
+        assert_rejected(
+            "reject-sortby-long-tag",
+            &[OpV1::SortBy { key: 0, payload: 1, has_payload: true, tag: 2 }],
+            &a_lt.regions, &mut a_lt.mem, &mut regs, RejectV1::BadRegionShape,
+        )?;
+    }
+
+    // 5d. BoundOverflow (4 nested Repeat + zero-fuel recursive fit policy) + rejection priority order
+    {
+        let overflow_prog = [
+            OpV1::Repeat { fuel: MAX_FUEL, cond_reg: 0, body_len: 4 },
+            OpV1::Repeat { fuel: MAX_FUEL, cond_reg: 0, body_len: 3 },
+            OpV1::Repeat { fuel: MAX_FUEL, cond_reg: 0, body_len: 2 },
+            OpV1::Repeat { fuel: MAX_FUEL, cond_reg: 0, body_len: 1 },
+            OpV1::SetConst { dst: 1, val: 7 },
+        ];
+        let mut a = Arena::new();
+        assert_rejected("reject-bound-overflow", &overflow_prog, &a.regions, &mut a.mem, &mut regs, RejectV1::BoundOverflow)?;
+
+        // Recursive fit policy: even fuel=0 wrapping an overflowing body must reject with BoundOverflow
+        let mut zero_fuel_ovf = vec![OpV1::Repeat { fuel: 0, cond_reg: 0, body_len: overflow_prog.len() as u16 }];
+        zero_fuel_ovf.extend_from_slice(&overflow_prog);
+        assert_rejected("reject-zero-fuel-recursive-overflow", &zero_fuel_ovf, &a.regions, &mut a.mem, &mut regs, RejectV1::BoundOverflow)?;
+
+        // Rejection priority order: TooManyOps > BadRegions > BadOp > BadRegionShape > BoundOverflow
+        let mut bad_regions = [RegionDesc { offset: 0, len: 0 }; MAX_REGIONS];
+        bad_regions[0] = RegionDesc { offset: 0, len: 5 };
+        bad_regions[1] = RegionDesc { offset: 4, len: 5 }; // overlap
+        let mut m10 = vec![0i64; 10];
+        let too_many_bad = vec![OpV1::SetConst { dst: MAX_REGS as u8, val: 0 }; MAX_PROG_OPS + 1];
+        assert_rejected("priority-toomany-over-badregions", &too_many_bad, &bad_regions, &mut m10, &mut regs, RejectV1::TooManyOps)?;
+        assert_rejected(
+            "priority-badregions-over-badop",
+            &[OpV1::SetConst { dst: MAX_REGS as u8, val: 0 }],
+            &bad_regions, &mut m10, &mut regs, RejectV1::BadRegions,
+        )?;
+        let mut a_pri = Arena::new();
+        a_pri.add_region(0, &[1, 2, 3]);
+        a_pri.add_region(1, &[10, 20]); // shape mismatch for SortBy
+        a_pri.add_filled(2, 3, 0);
+        assert_rejected(
+            "priority-badop-over-badshape",
+            &[
+                OpV1::SetConst { dst: MAX_REGS as u8, val: 0 },
+                OpV1::SortBy { key: 0, payload: 1, has_payload: true, tag: 2 },
+            ],
+            &a_pri.regions, &mut a_pri.mem, &mut regs, RejectV1::BadOp,
+        )?;
+        let mut shape_and_ovf = vec![OpV1::SortBy { key: 0, payload: 1, has_payload: true, tag: 2 }];
+        shape_and_ovf.extend_from_slice(&overflow_prog);
+        assert_rejected("priority-badshape-over-overflow", &shape_and_ovf, &a_pri.regions, &mut a_pri.mem, &mut regs, RejectV1::BadRegionShape)?;
+    }
+
+    // 5e. Peephole `simplify_scalar_op` equivalence check via `exec_prog_v1` + identity on non-scalar ops
+    {
+        for non_scalar in [
+            OpV1::SetRegionLen { dst: 0, region: 0 },
+            OpV1::Fill { dst: 0, val_reg: 1 },
+            OpV1::SortBy { key: 0, payload: 1, has_payload: true, tag: 2 },
+            OpV1::If { cond_reg: 0, then_len: 0, else_len: 0 },
+            OpV1::Repeat { fuel: 1, cond_reg: 0, body_len: 0 },
+        ] {
+            if simplify_scalar_op(non_scalar) != non_scalar {
+                return Err("simplify_scalar_op must be identity on non-scalar ops".into());
+            }
+        }
+        let candidates = [
+            OpV1::SetBinImm { dst: 2, op: BinOpV1::Add, a: 0, imm: 0 },
+            OpV1::SetBinImm { dst: 2, op: BinOpV1::Sub, a: 0, imm: 0 },
+            OpV1::SetBinImm { dst: 2, op: BinOpV1::Mul, a: 0, imm: 0 },
+            OpV1::SetBinImm { dst: 2, op: BinOpV1::Mul, a: 0, imm: 1 },
+            OpV1::SetBinImm { dst: 2, op: BinOpV1::And, a: 0, imm: 0 },
+            OpV1::SetBinImm { dst: 2, op: BinOpV1::And, a: 0, imm: -1 },
+            OpV1::SetBinImm { dst: 2, op: BinOpV1::Or, a: 0, imm: 0 },
+            OpV1::SetBinImm { dst: 2, op: BinOpV1::Xor, a: 0, imm: 0 },
+            OpV1::SetBin { dst: 2, op: BinOpV1::Sub, a: 0, b: 0 },
+            OpV1::SetBin { dst: 2, op: BinOpV1::Xor, a: 0, b: 0 },
+            OpV1::SetBin { dst: 2, op: BinOpV1::And, a: 0, b: 0 },
+            OpV1::SetBin { dst: 2, op: BinOpV1::Or, a: 0, b: 0 },
+            OpV1::SetBin { dst: 2, op: BinOpV1::MinS, a: 0, b: 0 },
+            OpV1::SetBin { dst: 2, op: BinOpV1::MaxS, a: 0, b: 0 },
+            OpV1::SetSelect { dst: 2, cond: 1, t: 0, f: 0 },
+        ];
+        let a = Arena::new();
+        for &op in &candidates {
+            let simp = simplify_scalar_op(op);
+            for &x in &[0i64, 1, -1, 42, -99, i64::MIN, i64::MAX] {
+                let mut r1 = [0i64; MAX_REGS];
+                let mut r2 = [0i64; MAX_REGS];
+                r1[0] = x;
+                r2[0] = x;
+                r1[1] = x ^ 1;
+                r2[1] = x ^ 1;
+                let mut m1 = Vec::new();
+                let mut m2 = Vec::new();
+                let res1 = exec_prog_v1(&[op], &a.regions, &mut m1, &mut r1);
+                let res2 = exec_prog_v1(&[simp], &a.regions, &mut m2, &mut r2);
+                if !res1.ok || !res2.ok || r1 != r2 {
+                    return Err("simplify_scalar_op broke execution equivalence".into());
+                }
+            }
+        }
+    }
+
+    println!("  [PASS] v1-5. All 5 explicit RejectV1 variants (zero mutation) + simplify_scalar_op equivalence verified.");
+    Ok(())
+}
+
+pub fn run_all_v1_tests() -> Result<(), String> {
+    println!("=== [blockc test-v1] Verified IR v1 Runtime & Whole-Program Differential Oracle ===");
+    test_step2_sortby()?;
+    test_step3_monoids()?;
+    test_step4_all_opcodes_and_inplace()?;
+    test_step4_control_flow_fuel_composition_and_noninterference()?;
+    test_step4_rejections_and_peephole()?;
+    println!("=== [blockc test-v1] ALL 5 IR V1 TEST SUITES PASSED ===");
+    Ok(())
+}

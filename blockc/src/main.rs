@@ -10,6 +10,7 @@
 
 extern crate block_emit;
 extern crate block_ir;
+extern crate block_ir_v1;
 extern crate validator;
 
 mod ast;
@@ -20,6 +21,7 @@ mod lower;
 mod parser;
 mod resolve;
 mod span;
+mod v1_tests;
 
 use block_emit::{
     compile_fused_adjacent_x86, emit_block_x86, emit_block_x86_with_plan, fallback_plan,
@@ -1637,11 +1639,17 @@ fn main() {
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
 
     let res = match sub {
-        "verify" => cmd_verify().and_then(|_| {
-            println!();
-            lang_tests::run_all_lang_tests()
-        }),
+        "verify" => cmd_verify()
+            .and_then(|_| {
+                println!();
+                lang_tests::run_all_lang_tests()
+            })
+            .and_then(|_| {
+                println!();
+                v1_tests::run_all_v1_tests()
+            }),
         "test-lang" => lang_tests::run_all_lang_tests(),
+        "test-v1" => v1_tests::run_all_v1_tests(),
         "check" => cli::cmd_check(rest),
         "dump" => cli::cmd_dump(rest),
         "compile" => cli::cmd_compile(rest),
@@ -1657,6 +1665,10 @@ fn main() {
             })
             .and_then(|_| {
                 println!();
+                v1_tests::run_all_v1_tests()
+            })
+            .and_then(|_| {
+                println!();
                 cmd_inspect()
             })
             .and_then(|_| {
@@ -1664,7 +1676,7 @@ fn main() {
                 cmd_bench()
             }),
         other => Err(format!(
-            "unknown blockc subcommand `{other}` (expected: verify | test-lang | check | dump | compile | run | glass | trace | inspect | bench | all)"
+            "unknown blockc subcommand `{other}` (expected: verify | test-lang | test-v1 | check | dump | compile | run | glass | trace | inspect | bench | all)"
         )),
     };
 

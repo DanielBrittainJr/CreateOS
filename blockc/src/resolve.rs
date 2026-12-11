@@ -72,6 +72,7 @@ enum ExprTy {
     Untyped,
     U64,
     I64,
+    Q16,
 }
 
 impl ExprTy {
@@ -79,15 +80,22 @@ impl ExprTy {
         match c {
             ColType::U64 => ExprTy::U64,
             ColType::I64 => ExprTy::I64,
+            ColType::Q16 => ExprTy::Q16,
         }
     }
 
     fn is_signed(self) -> bool {
-        matches!(self, ExprTy::I64)
+        matches!(self, ExprTy::I64 | ExprTy::Q16)
+    }
+
+    fn is_q16(self) -> bool {
+        matches!(self, ExprTy::Q16)
     }
 
     fn merge(self, other: Self) -> Self {
-        if self.is_signed() || other.is_signed() {
+        if self.is_q16() || other.is_q16() {
+            ExprTy::Q16
+        } else if self.is_signed() || other.is_signed() {
             ExprTy::I64
         } else if matches!(self, ExprTy::U64) || matches!(other, ExprTy::U64) {
             ExprTy::U64
@@ -95,6 +103,39 @@ impl ExprTy {
             ExprTy::Untyped
         }
     }
+}
+
+fn is_zero_literal(e: &ResolvedExpr) -> bool {
+    matches!(e, ResolvedExpr::IntLit(0))
+}
+
+fn check_q16_pair_compat(
+    op_label: &str,
+    l: &ResolvedExpr,
+    lt: ExprTy,
+    r: &ResolvedExpr,
+    rt: ExprTy,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    if lt.is_q16() && !rt.is_q16() && !is_zero_literal(r) {
+        return Err(Diagnostic::error(
+            "E0229",
+            format!(
+                "FixedPointTypeMismatch: cannot mix `q16` fixed-point with integer in `{op_label}`; write a decimal literal like `10.0` (or `0`)"
+            ),
+            span,
+        ));
+    }
+    if rt.is_q16() && !lt.is_q16() && !is_zero_literal(l) {
+        return Err(Diagnostic::error(
+            "E0229",
+            format!(
+                "FixedPointTypeMismatch: cannot mix integer with `q16` fixed-point in `{op_label}`; write a decimal literal like `10.0` (or `0`)"
+            ),
+            span,
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -309,6 +350,7 @@ fn eval_const_expr(
 ) -> Result<(u64, ExprTy), Diagnostic> {
     match &expr.kind {
         ExprKind::IntLit(v) => Ok((*v, ExprTy::Untyped)),
+        ExprKind::FixedLit(v) => Ok((*v, ExprTy::Q16)),
         ExprKind::Ident(name) => consts.get(name).copied().ok_or_else(|| {
             Diagnostic::error(
                 "E0227",
@@ -319,7 +361,10 @@ fn eval_const_expr(
         ExprKind::Unary { op, expr: inner } => {
             let (v, ty) = eval_const_expr(inner, consts)?;
             match op {
-                UnaryOp::Neg => Ok((0u64.wrapping_sub(v), ExprTy::I64)),
+                UnaryOp::Neg => Ok((
+                    0u64.wrapping_sub(v),
+                    if ty.is_q16() { ExprTy::Q16 } else { ExprTy::I64 },
+                )),
                 UnaryOp::BitNot => Ok((v ^ u64::MAX, ty)),
             }
         }
@@ -328,9 +373,33 @@ fn eval_const_expr(
             let (b, tb) = eval_const_expr(rhs, consts)?;
             let tm = ta.merge(tb);
             let res = match op {
-                BinOp::Add => (a.wrapping_add(b), tm),
-                BinOp::Sub => (a.wrapping_sub(b), tm),
-                BinOp::Mul => (a.wrapping_mul(b), tm),
+                BinOp::Add => {
+                    if (ta.is_q16() && !tb.is_q16() && b != 0) || (tb.is_q16() && !ta.is_q16() && a != 0) {
+                        return Err(Diagnostic::error(
+                            "E0229",
+                            "FixedPointTypeMismatch: cannot mix `q16` and integer in `const` `+`; write a decimal literal like `1.0`",
+                            expr.span,
+                        ));
+                    }
+                    (a.wrapping_add(b), tm)
+                }
+                BinOp::Sub => {
+                    if (ta.is_q16() && !tb.is_q16() && b != 0) || (tb.is_q16() && !ta.is_q16() && a != 0) {
+                        return Err(Diagnostic::error(
+                            "E0229",
+                            "FixedPointTypeMismatch: cannot mix `q16` and integer in `const` `-`; write a decimal literal like `1.0`",
+                            expr.span,
+                        ));
+                    }
+                    (a.wrapping_sub(b), tm)
+                }
+                BinOp::Mul => {
+                    if ta.is_q16() && tb.is_q16() {
+                        ((((a as i64).wrapping_mul(b as i64)) >> 16) as u64, ExprTy::Q16)
+                    } else {
+                        (a.wrapping_mul(b), tm)
+                    }
+                }
                 BinOp::Xor => (a ^ b, tm),
                 BinOp::And => (a & b, tm),
                 BinOp::Or => (a | b, tm),
@@ -833,7 +902,7 @@ fn resolve_v1_block(
         });
     }
 
-    let (ret_expr, _) = resolve_expr_v1(
+    let (ret_expr, ret_ty) = resolve_expr_v1(
         &decl.ret_expr,
         &env,
         schema,
@@ -843,6 +912,17 @@ fn resolve_v1_block(
         &decl.name,
         &mut used_logical_reads,
     )?;
+    let out_col_ty = schema.col_types[logical_write_col as usize];
+    if out_col_ty.is_q16() && !ret_ty.is_q16() && !is_zero_literal(&ret_expr) {
+        return Err(Diagnostic::error(
+            "E0229",
+            format!(
+                "FixedPointTypeMismatch: cannot assign non-`q16` integer to `q16` column `{}`; write a decimal literal like `10.0` (or `0`)",
+                decl.out_port.0
+            ),
+            decl.ret_expr.span,
+        ));
+    }
 
     let live_logical_reads = compute_live_read_mask(&resolved_lets, &ret_expr);
     // An `update` column is allowed to overwrite without reading its old value (no false unused warning on `update`)
@@ -966,6 +1046,7 @@ fn resolve_expr_v0(
 ) -> Result<(ResolvedExpr, ExprTy), Diagnostic> {
     match &expr.kind {
         ExprKind::IntLit(v) => Ok((ResolvedExpr::IntLit(*v), ExprTy::Untyped)),
+        ExprKind::FixedLit(v) => Ok((ResolvedExpr::IntLit(*v), ExprTy::Q16)),
         ExprKind::Ident(name) => match env.get(name) {
             Some(Binding::Col(cid, cty)) => {
                 let bit = 1u8 << *cid;
@@ -1002,7 +1083,7 @@ fn resolve_expr_v0(
         ExprKind::Unary { op, expr: inner } => {
             let (r, ty) = resolve_expr_v0(inner, env, declared_read_mask, block_name, used_read_mask)?;
             let out_ty = match op {
-                UnaryOp::Neg => ExprTy::I64,
+                UnaryOp::Neg => if ty.is_q16() { ExprTy::Q16 } else { ExprTy::I64 },
                 UnaryOp::BitNot => ty,
             };
             Ok((
@@ -1018,6 +1099,7 @@ fn resolve_expr_v0(
                 *op,
                 lhs,
                 rhs,
+                expr.span,
                 |e, u| resolve_expr_v0(e, env, declared_read_mask, block_name, u),
                 used_read_mask,
             )
@@ -1066,6 +1148,7 @@ fn resolve_expr_v1(
 ) -> Result<(ResolvedExpr, ExprTy), Diagnostic> {
     match &expr.kind {
         ExprKind::IntLit(v) => Ok((ResolvedExpr::IntLit(*v), ExprTy::Untyped)),
+        ExprKind::FixedLit(v) => Ok((ResolvedExpr::IntLit(*v), ExprTy::Q16)),
         ExprKind::Ident(name) => match env.get(name) {
             Some(Binding::Local(id, ty)) => Ok((ResolvedExpr::LocalRef(*id), *ty)),
             Some(Binding::Const(v, ty)) => Ok((ResolvedExpr::IntLit(*v), *ty)),
@@ -1167,7 +1250,7 @@ fn resolve_expr_v1(
                 used_read_mask,
             )?;
             let out_ty = match op {
-                UnaryOp::Neg => ExprTy::I64,
+                UnaryOp::Neg => if ty.is_q16() { ExprTy::Q16 } else { ExprTy::I64 },
                 UnaryOp::BitNot => ty,
             };
             Ok((
@@ -1182,6 +1265,7 @@ fn resolve_expr_v1(
             *op,
             lhs,
             rhs,
+            expr.span,
             |e, u| {
                 resolve_expr_v1(
                     e,
@@ -1231,6 +1315,7 @@ fn resolve_expr_v1(
                 block_name,
                 used_read_mask,
             )?;
+            check_q16_pair_compat("if/else", &t, tt, &e, et, expr.span)?;
             Ok((
                 ResolvedExpr::Builtin {
                     kind: BuiltinKind::Select,
@@ -1265,6 +1350,7 @@ fn resolve_binary<F>(
     op: BinOp,
     lhs: &Expr,
     rhs: &Expr,
+    span: Span,
     mut rec: F,
     used_read_mask: &mut u8,
 ) -> Result<(ResolvedExpr, ExprTy), Diagnostic>
@@ -1309,6 +1395,13 @@ where
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             let (l, lt) = rec(lhs, used_read_mask)?;
             let (r, rt) = rec(rhs, used_read_mask)?;
+            let sym = match op {
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                _ => ">=",
+            };
+            check_q16_pair_compat(sym, &l, lt, &r, rt, span)?;
             if lt.is_signed() || rt.is_signed() {
                 let kind = match op {
                     BinOp::Lt => BuiltinKind::Slt,
@@ -1334,9 +1427,38 @@ where
                 ))
             }
         }
+        BinOp::Mul => {
+            let (l, lt) = rec(lhs, used_read_mask)?;
+            let (r, rt) = rec(rhs, used_read_mask)?;
+            if lt.is_q16() && rt.is_q16() {
+                Ok((
+                    ResolvedExpr::Builtin {
+                        kind: BuiltinKind::Q16Mul,
+                        args: vec![l, r],
+                    },
+                    ExprTy::Q16,
+                ))
+            } else {
+                Ok((
+                    ResolvedExpr::Binary {
+                        op: BinOp::Mul,
+                        lhs: Box::new(l),
+                        rhs: Box::new(r),
+                    },
+                    lt.merge(rt),
+                ))
+            }
+        }
         _ => {
             let (l, lt) = rec(lhs, used_read_mask)?;
             let (r, rt) = rec(rhs, used_read_mask)?;
+            match op {
+                BinOp::Add => check_q16_pair_compat("+", &l, lt, &r, rt, span)?,
+                BinOp::Sub => check_q16_pair_compat("-", &l, lt, &r, rt, span)?,
+                BinOp::Eq => check_q16_pair_compat("==", &l, lt, &r, rt, span)?,
+                BinOp::Ne => check_q16_pair_compat("!=", &l, lt, &r, rt, span)?,
+                _ => {}
+            }
             let out_ty = match op {
                 BinOp::Eq | BinOp::Ne => ExprTy::U64,
                 _ => lt.merge(rt),
@@ -1399,20 +1521,10 @@ where
         ));
     }
 
-    let (kind, expected_arity, fixed_ty) = match name {
-        "select" => (BuiltinKind::Select, 3, None),
-        "slt" => (BuiltinKind::Slt, 2, Some(ExprTy::U64)),
-        "sgt" => (BuiltinKind::Sgt, 2, Some(ExprTy::U64)),
-        "sle" => (BuiltinKind::Sle, 2, Some(ExprTy::U64)),
-        "sge" => (BuiltinKind::Sge, 2, Some(ExprTy::U64)),
-        "min" => (BuiltinKind::Min, 2, Some(ExprTy::U64)),
-        "max" => (BuiltinKind::Max, 2, Some(ExprTy::U64)),
-        "smin" => (BuiltinKind::Smin, 2, Some(ExprTy::I64)),
-        "smax" => (BuiltinKind::Smax, 2, Some(ExprTy::I64)),
-        "abs" => (BuiltinKind::Abs, 1, Some(ExprTy::I64)),
-        "clamp" => (BuiltinKind::Clamp, 3, Some(ExprTy::U64)),
-        "sclamp" => (BuiltinKind::Sclamp, 3, Some(ExprTy::I64)),
-        "q16_mul" => (BuiltinKind::Q16Mul, 2, Some(ExprTy::I64)),
+    let expected_arity = match name {
+        "select" | "clamp" | "sclamp" => 3,
+        "slt" | "sgt" | "sle" | "sge" | "min" | "max" | "smin" | "smax" | "q16_mul" => 2,
+        "abs" => 1,
         _ => {
             return Err(Diagnostic::error(
                 "E0221",
@@ -1429,13 +1541,55 @@ where
         ));
     }
     let mut rargs = Vec::with_capacity(args.len());
+    let mut arg_tys = Vec::with_capacity(args.len());
     let mut merged = ExprTy::Untyped;
     for a in args {
         let (ra, ty) = rec(a, used_read_mask)?;
         merged = merged.merge(ty);
+        arg_tys.push(ty);
         rargs.push(ra);
     }
-    let out_ty = fixed_ty.unwrap_or(merged);
+    let (kind, out_ty) = match name {
+        "select" => {
+            check_q16_pair_compat("select", &rargs[1], arg_tys[1], &rargs[2], arg_tys[2], span)?;
+            (BuiltinKind::Select, arg_tys[1].merge(arg_tys[2]))
+        }
+        "slt" => (BuiltinKind::Slt, ExprTy::U64),
+        "sgt" => (BuiltinKind::Sgt, ExprTy::U64),
+        "sle" => (BuiltinKind::Sle, ExprTy::U64),
+        "sge" => (BuiltinKind::Sge, ExprTy::U64),
+        "min" => {
+            check_q16_pair_compat("min", &rargs[0], arg_tys[0], &rargs[1], arg_tys[1], span)?;
+            if merged.is_signed() {
+                (BuiltinKind::Smin, merged)
+            } else {
+                (BuiltinKind::Min, merged)
+            }
+        }
+        "max" => {
+            check_q16_pair_compat("max", &rargs[0], arg_tys[0], &rargs[1], arg_tys[1], span)?;
+            if merged.is_signed() {
+                (BuiltinKind::Smax, merged)
+            } else {
+                (BuiltinKind::Max, merged)
+            }
+        }
+        "smin" => (BuiltinKind::Smin, if merged.is_q16() { ExprTy::Q16 } else { ExprTy::I64 }),
+        "smax" => (BuiltinKind::Smax, if merged.is_q16() { ExprTy::Q16 } else { ExprTy::I64 }),
+        "abs" => (BuiltinKind::Abs, if arg_tys[0].is_q16() { ExprTy::Q16 } else { ExprTy::I64 }),
+        "clamp" => {
+            check_q16_pair_compat("clamp", &rargs[0], arg_tys[0], &rargs[1], arg_tys[1], span)?;
+            check_q16_pair_compat("clamp", &rargs[0], arg_tys[0], &rargs[2], arg_tys[2], span)?;
+            if merged.is_signed() {
+                (BuiltinKind::Sclamp, merged)
+            } else {
+                (BuiltinKind::Clamp, merged)
+            }
+        }
+        "sclamp" => (BuiltinKind::Sclamp, if merged.is_q16() { ExprTy::Q16 } else { ExprTy::I64 }),
+        "q16_mul" => (BuiltinKind::Q16Mul, if merged.is_q16() { ExprTy::Q16 } else { ExprTy::I64 }),
+        _ => unreachable!(),
+    };
     Ok((ResolvedExpr::Builtin { kind, args: rargs }, out_ty))
 }
 

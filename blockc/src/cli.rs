@@ -30,6 +30,8 @@ struct CliFlags {
     beats: usize,
     beat: Option<String>,
     seed: u64,
+    inits: Vec<(String, Vec<String>)>,
+    out_path: Option<String>,
 }
 
 fn parse_cli_flags(sub: &str, args: &[String]) -> Result<CliFlags, String> {
@@ -43,6 +45,8 @@ fn parse_cli_flags(sub: &str, args: &[String]) -> Result<CliFlags, String> {
     let mut beats = 1usize;
     let mut beat: Option<String> = None;
     let mut seed = 0x1234_5678_9ABC_DEF0u64;
+    let mut inits: Vec<(String, Vec<String>)> = Vec::new();
+    let mut out_path: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -82,6 +86,24 @@ fn parse_cli_flags(sub: &str, args: &[String]) -> Result<CliFlags, String> {
                     s.parse::<u64>().map_err(|_| format!("invalid --seed `{s}`"))?
                 };
             }
+            "--init" => {
+                i += 1;
+                let s = args.get(i).ok_or("--init requires `col=v0,v1,...`")?;
+                let (col, rest) = s
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --init `{s}` (expected `col=v0,v1,...`)"))?;
+                let vals: Vec<String> = rest
+                    .split(',')
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .collect();
+                inits.push((col.trim().to_string(), vals));
+            }
+            "--out" => {
+                i += 1;
+                let s = args.get(i).ok_or("--out requires a file path")?;
+                out_path = Some(s.clone());
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown flag `{other}` for `blockc {sub}`"));
             }
@@ -107,7 +129,88 @@ fn parse_cli_flags(sub: &str, args: &[String]) -> Result<CliFlags, String> {
         beats,
         beat,
         seed,
+        inits,
+        out_path,
     })
+}
+
+fn parse_q16_cli_value(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    let (neg, body) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, s)
+    };
+    let (int_str, frac_str) = match body.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (body, ""),
+    };
+    let int_part: u128 = int_str
+        .replace('_', "")
+        .parse::<u128>()
+        .map_err(|_| format!("invalid q16 value `{raw}`"))?;
+    let mut frac_num: u128 = 0;
+    let mut frac_digits: u32 = 0;
+    for ch in frac_str.chars() {
+        if ch == '_' {
+            continue;
+        }
+        let d = ch
+            .to_digit(10)
+            .ok_or_else(|| format!("invalid q16 fraction in `{raw}`"))?;
+        if frac_digits < 18 {
+            frac_num = frac_num * 10 + (d as u128);
+            frac_digits += 1;
+        }
+    }
+    let denom = 10u128.pow(frac_digits);
+    let total = int_part * 65536u128 + (frac_num * 65536u128 + denom / 2) / denom;
+    if total > (i64::MAX as u128) {
+        return Err(format!("q16 value `{raw}` overflows signed 64-bit range"));
+    }
+    let bits = total as u64;
+    Ok(if neg { 0u64.wrapping_sub(bits) } else { bits })
+}
+
+fn init_guarded_table(flags: &CliFlags, lowered: &LoweredProgram) -> Result<GuardedTable, String> {
+    if flags.inits.is_empty() {
+        return Ok(GuardedTable::new_seeded(flags.seed));
+    }
+    let mut hw = GuardedTable::new_zeroed();
+    for (col_name, vals) in &flags.inits {
+        let Some(&cid) = lowered.schema.name_to_col.get(col_name) else {
+            return Err(format!(
+                "--init references unknown column `{col_name}` in `{}`",
+                lowered.schema.name
+            ));
+        };
+        let cty = lowered.schema.col_types[cid as usize];
+        for (r, raw) in vals.iter().enumerate() {
+            if r >= MAX_ROWS {
+                return Err(format!("--init `{col_name}` exceeds MAX_ROWS ({MAX_ROWS})"));
+            }
+            let bits = match cty {
+                crate::ast::ColType::Q16 => parse_q16_cli_value(raw)?,
+                crate::ast::ColType::I64 => raw
+                    .parse::<i64>()
+                    .map(|v| v as u64)
+                    .map_err(|_| format!("invalid i64 value `{raw}` for column `{col_name}`"))?,
+                crate::ast::ColType::U64 => {
+                    if let Some(hex) = raw.strip_prefix("0x") {
+                        u64::from_str_radix(hex, 16)
+                            .map_err(|_| format!("invalid hex u64 `{raw}` for `{col_name}`"))?
+                    } else {
+                        raw.parse::<u64>()
+                            .map_err(|_| format!("invalid u64 value `{raw}` for `{col_name}`"))?
+                    }
+                }
+            };
+            hw.cols[cid as usize][r] = bits;
+        }
+    }
+    Ok(hw)
 }
 
 /// Read at most `MAX_SOURCE_BYTES + 1` bytes from disk before UTF-8 validation and lexing.
@@ -244,7 +347,7 @@ pub fn cmd_run(args: &[String]) -> Result<(), String> {
     let (_, _, lowered) = load_and_lower(&flags)?;
     print_permission_card(&lowered);
 
-    let mut hw = GuardedTable::new_seeded(flags.seed);
+    let mut hw = init_guarded_table(&flags, &lowered)?;
     let mut ref_ts = hw.to_verified_table(flags.rows);
 
     if lowered.blocks.is_empty() {
@@ -383,14 +486,16 @@ pub fn cmd_run(args: &[String]) -> Result<(), String> {
             } else {
                 ""
             };
-            let is_signed = lowered.schema.col_types[c].is_signed();
+            let cty = lowered.schema.col_types[c];
             let vals: Vec<String> = (0..show_rows)
                 .map(|r| {
                     let v = hw.cols[c][r];
-                    if is_signed {
-                        format!("{} ({v:#018x})", v as i64)
-                    } else {
-                        format!("{v:#018x}")
+                    match cty {
+                        crate::ast::ColType::Q16 => {
+                            format!("{:.4} ({v:#018x})", (v as i64) as f64 / 65536.0)
+                        }
+                        crate::ast::ColType::I64 => format!("{} ({v:#018x})", v as i64),
+                        crate::ast::ColType::U64 => format!("{v:#018x}"),
                     }
                 })
                 .collect();
@@ -400,6 +505,159 @@ pub fn cmd_run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+
+/// Execute a `.block` program on live x86-64 silicon and record beat-by-beat JSON trajectory
+/// for every exported (or logical) column, verified bit-exact against `block_ir::interp_block`.
+pub fn cmd_trace(args: &[String]) -> Result<(), String> {
+    let flags = parse_cli_flags("trace", args)?;
+    let (_, _, lowered) = load_and_lower(&flags)?;
+    if lowered.blocks.is_empty() {
+        return Err(format!("`{}` declares no blocks to execute", flags.path));
+    }
+
+    let mut hw = init_guarded_table(&flags, &lowered)?;
+    let mut ref_ts = hw.to_verified_table(flags.rows);
+
+    let mut cols_to_record: Vec<(usize, String, crate::ast::ColType)> = Vec::new();
+    for c in 0..MAX_COLS {
+        if lowered.schema.is_shadow_slot(c) {
+            continue;
+        }
+        if let Some(name) = &lowered.schema.col_names[c] {
+            let bit = 1u8 << (c as u8);
+            if lowered.schema.exported_mask == 0 || (lowered.schema.exported_mask & bit) != 0 {
+                cols_to_record.push((c, name.clone(), lowered.schema.col_types[c]));
+            }
+        }
+    }
+
+    let mut frames: Vec<Vec<Vec<u64>>> = Vec::with_capacity(flags.beats + 1);
+    let snapshot = |table: &GuardedTable, cols: &[(usize, String, crate::ast::ColType)], nrows: usize| {
+        cols.iter()
+            .map(|(c, _, _)| (0..nrows).map(|r| table.cols[*c][r]).collect::<Vec<u64>>())
+            .collect::<Vec<Vec<u64>>>()
+    };
+    frames.push(snapshot(&hw, &cols_to_record, flags.rows));
+
+    let mut eliminated_mask = 0u8;
+    let mut total_bytes = 0usize;
+    let mut total_insns = 0usize;
+
+    if lowered.beats.is_empty() {
+        let mut execs = Vec::new();
+        for lb in &lowered.blocks {
+            let opt_ir = if flags.enable_opt { optimize_block(&lb.ir) } else { lb.ir };
+            let eb = emit_block_x86(&opt_ir);
+            total_bytes += eb.len();
+            total_insns += eb.insn_count();
+            execs.push((lb.ir, ExecBlock::from_emitted(&eb)?));
+        }
+        for _ in 0..flags.beats {
+            for (raw_ir, ex) in &execs {
+                let _ = interp_block(raw_ir, &mut ref_ts);
+                ex.call(&mut hw.cols, flags.rows);
+                hw.check_guards()?;
+            }
+            frames.push(snapshot(&hw, &cols_to_record, flags.rows));
+        }
+    } else {
+        let bt = match &flags.beat {
+            Some(name) => lowered
+                .beats
+                .iter()
+                .find(|b| b.name == *name)
+                .ok_or_else(|| format!("unknown --beat `{name}` in `{}`", flags.path))?,
+            None => &lowered.beats[0],
+        };
+        let bt_idx = lowered.beats.iter().position(|b| b.name == bt.name).unwrap_or(0);
+        let raw_steps: Vec<_> = lowered.steps_for_beat(bt_idx).iter().map(|s| s.ir).collect();
+        let compiled = compile_beat(&lowered, bt, flags.enable_opt, flags.enable_fuse)?;
+        let mut execs = Vec::new();
+        for st in &compiled {
+            if let Some(ec) = st.eliminated_write_col {
+                eliminated_mask |= 1u8 << ec;
+            }
+            total_bytes += st.emitted.len();
+            total_insns += st.emitted.insn_count();
+            execs.push(ExecBlock::from_emitted(&st.emitted)?);
+        }
+        for _ in 0..flags.beats {
+            for ir in &raw_steps {
+                let _ = interp_block(ir, &mut ref_ts);
+            }
+            for ex in &execs {
+                ex.call(&mut hw.cols, flags.rows);
+                hw.check_guards()?;
+            }
+            frames.push(snapshot(&hw, &cols_to_record, flags.rows));
+        }
+        let obs = bt.exported_mask | bt.effective_pre_mask;
+        for c in 0..MAX_COLS {
+            let bit = 1u8 << (c as u8);
+            if (obs & bit) != 0 || (eliminated_mask & bit) == 0 {
+                for r in 0..MAX_ROWS {
+                    if hw.cols[c][r] != ref_ts.get(c, r).unwrap() {
+                        return Err(format!("trace silicon mismatch at col={c} row={r}"));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut json = String::new();
+    json.push_str("{\n");
+    json.push_str(&format!("  \"table\": \"{}\",\n", lowered.schema.name));
+    json.push_str(&format!("  \"rows\": {},\n", flags.rows));
+    json.push_str(&format!("  \"beats\": {},\n", flags.beats));
+    json.push_str(&format!("  \"x86_bytes\": {},\n", total_bytes));
+    json.push_str(&format!("  \"x86_insns\": {},\n", total_insns));
+    json.push_str("  \"columns\": [");
+    for (i, (_, name, cty)) in cols_to_record.iter().enumerate() {
+        if i > 0 {
+            json.push_str(", ");
+        }
+        json.push_str(&format!("{{\"name\": \"{name}\", \"type\": \"{}\"}}", cty.as_str()));
+    }
+    json.push_str("],\n  \"frames\": [\n");
+    for (fi, frame) in frames.iter().enumerate() {
+        if fi > 0 {
+            json.push_str(",\n");
+        }
+        json.push_str("    {");
+        for (ci, (_, name, cty)) in cols_to_record.iter().enumerate() {
+            if ci > 0 {
+                json.push_str(", ");
+            }
+            json.push_str(&format!("\"{name}\": ["));
+            for (ri, &raw) in frame[ci].iter().enumerate() {
+                if ri > 0 {
+                    json.push_str(", ");
+                }
+                match cty {
+                    crate::ast::ColType::Q16 => {
+                        json.push_str(&format!("{:.6}", (raw as i64) as f64 / 65536.0));
+                    }
+                    crate::ast::ColType::I64 => json.push_str(&format!("{}", raw as i64)),
+                    crate::ast::ColType::U64 => json.push_str(&format!("{raw}")),
+                }
+            }
+            json.push(']');
+        }
+        json.push('}');
+    }
+    json.push_str("\n  ]\n}\n");
+
+    if let Some(out) = &flags.out_path {
+        fs::write(out, &json).map_err(|e| format!("failed to write `{out}`: {e}"))?;
+        println!(
+            "Wrote verified x86-64 silicon trace ({} rows, {} beats, {}B/{} insns) to `{out}`",
+            flags.rows, flags.beats, total_bytes, total_insns
+        );
+    } else {
+        print!("{json}");
+    }
+    Ok(())
+}
 
 /// Glass-Floor 4-Layer Inspector: shows Surface Code/AST -> Math/Verified Block IR ->
 /// Verified x86-64 Machine Bytes -> Live Silicon Column State in one unified view.

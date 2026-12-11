@@ -1,0 +1,83 @@
+// CreateOS Block Language v1 (Step 3) — Q16.16 Black Hole Symplectic Orbit
+//
+// Pure decimal `q16` syntax (`body.x * body.x`, `-body.x * k`, `body.vx * DT`)
+// compiles directly to Verus-proved deterministic x86-64 silicon bytes.
+
+const HORIZON_R2 = 0.5
+const NEAR_R2    = 1.5
+const MID_R2     = 4.5
+
+const K_NEAR     = 0.125
+const K_MID      = 0.0625
+const K_FAR      = 0.015625
+const DT         = 0.25
+
+table blackhole {
+    x:  q16 export
+    y:  q16 export
+    vx: q16 export
+    vy: q16 export
+}
+
+block step_vx for each body in blackhole {
+    read   prev(body.x)
+    read   prev(body.y)
+    update body.vx
+
+    let r2 = body.x * body.x + body.y * body.y
+    let k  = if r2 < NEAR_R2 {
+        K_NEAR
+    } else if r2 < MID_R2 {
+        K_MID
+    } else {
+        K_FAR
+    }
+    let ax = -body.x * k
+    body.vx = if r2 < HORIZON_R2 {
+        0
+    } else {
+        body.vx + ax
+    }
+}
+
+block step_vy for each body in blackhole {
+    read   prev(body.x)
+    read   prev(body.y)
+    update body.vy
+
+    let r2 = body.x * body.x + body.y * body.y
+    let k  = if r2 < NEAR_R2 {
+        K_NEAR
+    } else if r2 < MID_R2 {
+        K_MID
+    } else {
+        K_FAR
+    }
+    let ay = -body.y * k
+    body.vy = if r2 < HORIZON_R2 {
+        0
+    } else {
+        body.vy + ay
+    }
+}
+
+block step_x for each body in blackhole {
+    read   body.vx
+    update body.x
+
+    body.x = body.x + body.vx * DT
+}
+
+block step_y for each body in blackhole {
+    read   body.vy
+    update body.y
+
+    body.y = body.y + body.vy * DT
+}
+
+beat orbit_step {
+    run step_vx
+    run step_vy
+    run step_x
+    run step_y
+}

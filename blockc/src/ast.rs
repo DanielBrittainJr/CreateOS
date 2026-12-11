@@ -9,6 +9,7 @@ use crate::span::Span;
 pub enum ColType {
     U64,
     I64,
+    Q16,
 }
 
 impl ColType {
@@ -16,11 +17,51 @@ impl ColType {
         match self {
             ColType::U64 => "u64",
             ColType::I64 => "i64",
+            ColType::Q16 => "q16",
+        }
+    }
+
+
+    pub fn is_q16(self) -> bool {
+        matches!(self, ColType::Q16)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EvalTy {
+    Untyped,
+    U64,
+    I64,
+    Q16,
+}
+
+impl EvalTy {
+    pub fn from_col(c: ColType) -> Self {
+        match c {
+            ColType::U64 => EvalTy::U64,
+            ColType::I64 => EvalTy::I64,
+            ColType::Q16 => EvalTy::Q16,
         }
     }
 
     pub fn is_signed(self) -> bool {
-        matches!(self, ColType::I64)
+        matches!(self, EvalTy::I64 | EvalTy::Q16)
+    }
+
+    pub fn is_q16(self) -> bool {
+        matches!(self, EvalTy::Q16)
+    }
+
+    pub fn merge(self, other: Self) -> Self {
+        if self.is_q16() || other.is_q16() {
+            EvalTy::Q16
+        } else if self.is_signed() || other.is_signed() {
+            EvalTy::I64
+        } else if matches!(self, EvalTy::U64) || matches!(other, EvalTy::U64) {
+            EvalTy::U64
+        } else {
+            EvalTy::Untyped
+        }
     }
 }
 
@@ -145,6 +186,7 @@ pub struct Expr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExprKind {
     IntLit(u64),
+    FixedLit(u64),
     Ident(String),
     Field {
         row: String,
@@ -179,6 +221,7 @@ impl Expr {
     pub fn to_sexp(&self) -> String {
         match &self.kind {
             ExprKind::IntLit(v) => v.to_string(),
+            ExprKind::FixedLit(v) => format!("{:.4}", (*v as i64) as f64 / 65536.0),
             ExprKind::Ident(s) => s.clone(),
             ExprKind::Field { row, col } => format!("{row}.{col}"),
             ExprKind::Prev { row, col } => format!("(prev {row}.{col})"),
@@ -229,32 +272,33 @@ impl Expr {
     /// Direct AST row evaluator over named column values + lexical `let` bindings (v0 compatible).
     pub fn eval(&self, env: &HashMap<String, u64>) -> Result<u64, String> {
         let empty_consts = HashMap::new();
-        let empty_signed = HashMap::new();
-        let (v, _) = self.eval_typed(env, env, &empty_consts, &empty_signed, &empty_signed)?;
+        let empty_tys = HashMap::new();
+        let (v, _) = self.eval_typed(env, env, &empty_consts, &empty_tys, &empty_tys)?;
         Ok(v)
     }
 
-    /// Type-aware AST evaluator supporting `const`, `i64` signed comparisons, `Field`, `Prev`, and `If`.
+    /// Type-aware AST evaluator supporting `const`, `i64` signed comparisons, `q16` fixed-point, `Field`, `Prev`, and `If`.
     pub fn eval_typed(
         &self,
         curr_env: &HashMap<String, u64>,
         prev_env: &HashMap<String, u64>,
-        consts: &HashMap<String, (u64, bool)>,
-        col_signed: &HashMap<String, bool>,
-        local_signed: &HashMap<String, bool>,
-    ) -> Result<(u64, bool), String> {
+        consts: &HashMap<String, (u64, EvalTy)>,
+        col_tys: &HashMap<String, EvalTy>,
+        local_tys: &HashMap<String, EvalTy>,
+    ) -> Result<(u64, EvalTy), String> {
         match &self.kind {
-            ExprKind::IntLit(v) => Ok((*v, false)),
+            ExprKind::IntLit(v) => Ok((*v, EvalTy::Untyped)),
+            ExprKind::FixedLit(v) => Ok((*v, EvalTy::Q16)),
             ExprKind::Ident(name) => {
                 if let Some(&v) = curr_env.get(name) {
-                    let s = local_signed
+                    let ty = local_tys
                         .get(name)
-                        .or_else(|| col_signed.get(name))
+                        .or_else(|| col_tys.get(name))
                         .copied()
-                        .unwrap_or(false);
-                    Ok((v, s))
-                } else if let Some(&(v, s)) = consts.get(name) {
-                    Ok((v, s))
+                        .unwrap_or(EvalTy::Untyped);
+                    Ok((v, ty))
+                } else if let Some(&(v, ty)) = consts.get(name) {
+                    Ok((v, ty))
                 } else {
                     Err(format!("AST eval: unbound identifier `{name}`"))
                 }
@@ -264,70 +308,80 @@ impl Expr {
                     .get(col)
                     .copied()
                     .ok_or_else(|| format!("AST eval: unbound column `{col}`"))?;
-                let s = col_signed.get(col).copied().unwrap_or(false);
-                Ok((v, s))
+                let ty = col_tys.get(col).copied().unwrap_or(EvalTy::Untyped);
+                Ok((v, ty))
             }
             ExprKind::Prev { col, .. } => {
                 let v = prev_env
                     .get(col)
                     .copied()
                     .ok_or_else(|| format!("AST eval: unbound prev column `{col}`"))?;
-                let s = col_signed.get(col).copied().unwrap_or(false);
-                Ok((v, s))
+                let ty = col_tys.get(col).copied().unwrap_or(EvalTy::Untyped);
+                Ok((v, ty))
             }
             ExprKind::Unary { op, expr } => {
-                let (v, s) = expr.eval_typed(curr_env, prev_env, consts, col_signed, local_signed)?;
+                let (v, ty) = expr.eval_typed(curr_env, prev_env, consts, col_tys, local_tys)?;
                 Ok(match op {
-                    UnaryOp::Neg => (0u64.wrapping_sub(v), true),
-                    UnaryOp::BitNot => (v ^ u64::MAX, s),
+                    UnaryOp::Neg => (
+                        0u64.wrapping_sub(v),
+                        if ty.is_q16() { EvalTy::Q16 } else { EvalTy::I64 },
+                    ),
+                    UnaryOp::BitNot => (v ^ u64::MAX, ty),
                 })
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                let (a, sa) = lhs.eval_typed(curr_env, prev_env, consts, col_signed, local_signed)?;
-                let (b, sb) = rhs.eval_typed(curr_env, prev_env, consts, col_signed, local_signed)?;
-                let signed = sa || sb;
+                let (a, ta) = lhs.eval_typed(curr_env, prev_env, consts, col_tys, local_tys)?;
+                let (b, tb) = rhs.eval_typed(curr_env, prev_env, consts, col_tys, local_tys)?;
+                let merged = ta.merge(tb);
+                let signed = merged.is_signed();
                 let res = match op {
-                    BinOp::Add => (a.wrapping_add(b), signed),
-                    BinOp::Sub => (a.wrapping_sub(b), signed),
-                    BinOp::Mul => (a.wrapping_mul(b), signed),
-                    BinOp::Xor => (a ^ b, signed),
-                    BinOp::And => (a & b, signed),
-                    BinOp::Or => (a | b, signed),
+                    BinOp::Add => (a.wrapping_add(b), merged),
+                    BinOp::Sub => (a.wrapping_sub(b), merged),
+                    BinOp::Mul => {
+                        if ta.is_q16() && tb.is_q16() {
+                            ((((a as i64).wrapping_mul(b as i64)) >> 16) as u64, EvalTy::Q16)
+                        } else {
+                            (a.wrapping_mul(b), merged)
+                        }
+                    }
+                    BinOp::Xor => (a ^ b, merged),
+                    BinOp::And => (a & b, merged),
+                    BinOp::Or => (a | b, merged),
                     BinOp::Shl => {
                         if b >= 64 {
                             return Err(format!("AST eval: shift amount {b} >= 64"));
                         }
-                        (a.wrapping_shl(b as u32), sa)
+                        (a.wrapping_shl(b as u32), ta)
                     }
                     BinOp::Shr => {
                         if b >= 64 {
                             return Err(format!("AST eval: shift amount {b} >= 64"));
                         }
-                        (a.wrapping_shr(b as u32), false)
+                        (a.wrapping_shr(b as u32), EvalTy::U64)
                     }
                     BinOp::Sar => {
                         if b >= 64 {
                             return Err(format!("AST eval: shift amount {b} >= 64"));
                         }
-                        (((a as i64) >> (b as u32)) as u64, true)
+                        (((a as i64) >> (b as u32)) as u64, EvalTy::I64)
                     }
-                    BinOp::Eq => (if a == b { 1 } else { 0 }, false),
-                    BinOp::Ne => (if a != b { 1 } else { 0 }, false),
+                    BinOp::Eq => (if a == b { 1 } else { 0 }, EvalTy::U64),
+                    BinOp::Ne => (if a != b { 1 } else { 0 }, EvalTy::U64),
                     BinOp::Lt => {
                         let cmp = if signed { (a as i64) < (b as i64) } else { a < b };
-                        (if cmp { 1 } else { 0 }, false)
+                        (if cmp { 1 } else { 0 }, EvalTy::U64)
                     }
                     BinOp::Le => {
                         let cmp = if signed { (a as i64) <= (b as i64) } else { a <= b };
-                        (if cmp { 1 } else { 0 }, false)
+                        (if cmp { 1 } else { 0 }, EvalTy::U64)
                     }
                     BinOp::Gt => {
                         let cmp = if signed { (a as i64) > (b as i64) } else { a > b };
-                        (if cmp { 1 } else { 0 }, false)
+                        (if cmp { 1 } else { 0 }, EvalTy::U64)
                     }
                     BinOp::Ge => {
                         let cmp = if signed { (a as i64) >= (b as i64) } else { a >= b };
-                        (if cmp { 1 } else { 0 }, false)
+                        (if cmp { 1 } else { 0 }, EvalTy::U64)
                     }
                 };
                 Ok(res)
@@ -337,75 +391,107 @@ impl Expr {
                 then_expr,
                 else_expr,
             } => {
-                let (c, _) = cond.eval_typed(curr_env, prev_env, consts, col_signed, local_signed)?;
-                let (t, st) =
-                    then_expr.eval_typed(curr_env, prev_env, consts, col_signed, local_signed)?;
-                let (e, se) =
-                    else_expr.eval_typed(curr_env, prev_env, consts, col_signed, local_signed)?;
-                Ok((if c != 0 { t } else { e }, st || se))
+                let (c, _) = cond.eval_typed(curr_env, prev_env, consts, col_tys, local_tys)?;
+                let (t, tt) =
+                    then_expr.eval_typed(curr_env, prev_env, consts, col_tys, local_tys)?;
+                let (e, et) =
+                    else_expr.eval_typed(curr_env, prev_env, consts, col_tys, local_tys)?;
+                Ok((if c != 0 { t } else { e }, tt.merge(et)))
             }
             ExprKind::Call { name, args } => {
                 let mut vals = Vec::with_capacity(args.len());
-                let mut any_signed = false;
+                let mut arg_tys = Vec::with_capacity(args.len());
+                let mut merged = EvalTy::Untyped;
                 for a in args {
-                    let (v, s) =
-                        a.eval_typed(curr_env, prev_env, consts, col_signed, local_signed)?;
+                    let (v, ty) =
+                        a.eval_typed(curr_env, prev_env, consts, col_tys, local_tys)?;
                     vals.push(v);
-                    any_signed |= s;
+                    arg_tys.push(ty);
+                    merged = merged.merge(ty);
                 }
-                let (res, out_signed) = match (name.as_str(), vals.as_slice()) {
-                    ("select", &[c, t, f]) => (if c != 0 { t } else { f }, any_signed),
+                let signed = merged.is_signed();
+                let (res, out_ty) = match (name.as_str(), vals.as_slice()) {
+                    ("select", &[c, t, f]) => {
+                        let branch_ty = arg_tys[1].merge(arg_tys[2]);
+                        (if c != 0 { t } else { f }, branch_ty)
+                    }
                     ("shl", &[x, k]) => {
                         if k >= 64 {
                             return Err(format!("AST eval: shl imm {k} >= 64"));
                         }
-                        (x.wrapping_shl(k as u32), any_signed)
+                        (x.wrapping_shl(k as u32), arg_tys[0])
                     }
                     ("shr", &[x, k]) => {
                         if k >= 64 {
                             return Err(format!("AST eval: shr imm {k} >= 64"));
                         }
-                        (x.wrapping_shr(k as u32), false)
+                        (x.wrapping_shr(k as u32), EvalTy::U64)
                     }
                     ("sar", &[x, k]) => {
                         if k >= 64 {
                             return Err(format!("AST eval: sar imm {k} >= 64"));
                         }
-                        (((x as i64) >> (k as u32)) as u64, true)
+                        (((x as i64) >> (k as u32)) as u64, EvalTy::I64)
                     }
-                    ("slt", &[a, b]) => (if (a as i64) < (b as i64) { 1 } else { 0 }, false),
-                    ("sgt", &[a, b]) => (if (a as i64) > (b as i64) { 1 } else { 0 }, false),
-                    ("sle", &[a, b]) => (if (a as i64) <= (b as i64) { 1 } else { 0 }, false),
-                    ("sge", &[a, b]) => (if (a as i64) >= (b as i64) { 1 } else { 0 }, false),
-                    ("min", &[a, b]) => (if a < b { a } else { b }, false),
-                    ("max", &[a, b]) => (if a > b { a } else { b }, false),
-                    ("smin", &[a, b]) => (if (a as i64) < (b as i64) { a } else { b }, true),
-                    ("smax", &[a, b]) => (if (a as i64) > (b as i64) { a } else { b }, true),
+                    ("slt", &[a, b]) => (if (a as i64) < (b as i64) { 1 } else { 0 }, EvalTy::U64),
+                    ("sgt", &[a, b]) => (if (a as i64) > (b as i64) { 1 } else { 0 }, EvalTy::U64),
+                    ("sle", &[a, b]) => (if (a as i64) <= (b as i64) { 1 } else { 0 }, EvalTy::U64),
+                    ("sge", &[a, b]) => (if (a as i64) >= (b as i64) { 1 } else { 0 }, EvalTy::U64),
+                    ("min", &[a, b]) => {
+                        let pick_a = if signed { (a as i64) < (b as i64) } else { a < b };
+                        (if pick_a { a } else { b }, merged)
+                    }
+                    ("max", &[a, b]) => {
+                        let pick_a = if signed { (a as i64) > (b as i64) } else { a > b };
+                        (if pick_a { a } else { b }, merged)
+                    }
+                    ("smin", &[a, b]) => (
+                        if (a as i64) < (b as i64) { a } else { b },
+                        if merged.is_q16() { EvalTy::Q16 } else { EvalTy::I64 },
+                    ),
+                    ("smax", &[a, b]) => (
+                        if (a as i64) > (b as i64) { a } else { b },
+                        if merged.is_q16() { EvalTy::Q16 } else { EvalTy::I64 },
+                    ),
                     ("abs", &[x]) => (
                         if (x as i64) < 0 {
                             0u64.wrapping_sub(x)
                         } else {
                             x
                         },
-                        true,
+                        if arg_tys[0].is_q16() { EvalTy::Q16 } else { EvalTy::I64 },
                     ),
                     ("clamp", &[x, lo, hi]) => {
-                        let m = if x > lo { x } else { lo };
-                        (if m < hi { m } else { hi }, false)
+                        let m = if signed {
+                            if (x as i64) > (lo as i64) { x } else { lo }
+                        } else if x > lo {
+                            x
+                        } else {
+                            lo
+                        };
+                        let r = if signed {
+                            if (m as i64) < (hi as i64) { m } else { hi }
+                        } else if m < hi {
+                            m
+                        } else {
+                            hi
+                        };
+                        (r, merged)
                     }
                     ("sclamp", &[x, lo, hi]) => {
                         let m = if (x as i64) > (lo as i64) { x } else { lo };
-                        (if (m as i64) < (hi as i64) { m } else { hi }, true)
+                        (
+                            if (m as i64) < (hi as i64) { m } else { hi },
+                            if merged.is_q16() { EvalTy::Q16 } else { EvalTy::I64 },
+                        )
                     }
-                    ("q16_mul", &[a, b]) => (((a.wrapping_mul(b) as i64) >> 16) as u64, true),
-                    _ => {
-                        return Err(format!(
-                            "AST eval: unknown builtin `{name}` with {} args",
-                            vals.len()
-                        ))
-                    }
+                    ("q16_mul", &[a, b]) => (
+                        (((a as i64).wrapping_mul(b as i64)) >> 16) as u64,
+                        if merged.is_q16() { EvalTy::Q16 } else { EvalTy::I64 },
+                    ),
+                    _ => return Err(format!("AST eval: unsupported builtin `{name}` with {} args", vals.len())),
                 };
-                Ok((res, out_signed))
+                Ok((res, out_ty))
             }
         }
     }
@@ -427,8 +513,8 @@ impl BlockDecl {
         &self,
         curr_cols: &HashMap<String, u64>,
         prev_cols: &HashMap<String, u64>,
-        consts: &HashMap<String, (u64, bool)>,
-        col_signed: &HashMap<String, bool>,
+        consts: &HashMap<String, (u64, EvalTy)>,
+        col_tys: &HashMap<String, EvalTy>,
     ) -> Result<u64, String> {
         let mut env = curr_cols.clone();
         // Inside an `update` block, reading the target column sees `prev_cols`, and
@@ -445,17 +531,17 @@ impl BlockDecl {
                 }
             }
         }
-        let mut local_signed: HashMap<String, bool> = HashMap::new();
+        let mut local_tys: HashMap<String, EvalTy> = HashMap::new();
         for stmt in &self.lets {
-            let (v, s) = stmt
+            let (v, ty) = stmt
                 .rhs
-                .eval_typed(&env, prev_cols, consts, col_signed, &local_signed)?;
+                .eval_typed(&env, prev_cols, consts, col_tys, &local_tys)?;
             env.insert(stmt.name.clone(), v);
-            local_signed.insert(stmt.name.clone(), s);
+            local_tys.insert(stmt.name.clone(), ty);
         }
         let (ret, _) = self
             .ret_expr
-            .eval_typed(&env, prev_cols, consts, col_signed, &local_signed)?;
+            .eval_typed(&env, prev_cols, consts, col_tys, &local_tys)?;
         Ok(ret)
     }
 }
@@ -469,22 +555,22 @@ impl ProgramAst {
         initial_cols: &HashMap<String, u64>,
         num_beats: usize,
     ) -> Result<HashMap<String, u64>, String> {
-        let mut consts: HashMap<String, (u64, bool)> = HashMap::new();
-        let mut col_signed: HashMap<String, bool> = HashMap::new();
+        let mut consts: HashMap<String, (u64, EvalTy)> = HashMap::new();
+        let mut col_tys: HashMap<String, EvalTy> = HashMap::new();
         let mut blocks: HashMap<String, &BlockDecl> = HashMap::new();
         let mut target_beat: Option<&BeatDecl> = None;
         let empty: HashMap<String, u64> = HashMap::new();
-        let empty_b: HashMap<String, bool> = HashMap::new();
+        let empty_t: HashMap<String, EvalTy> = HashMap::new();
 
         for item in &self.items {
             match item {
                 TopItem::Const(c) => {
-                    let (v, s) = c.expr.eval_typed(&empty, &empty, &consts, &col_signed, &empty_b)?;
-                    consts.insert(c.name.clone(), (v, s));
+                    let (v, ty) = c.expr.eval_typed(&empty, &empty, &consts, &col_tys, &empty_t)?;
+                    consts.insert(c.name.clone(), (v, ty));
                 }
                 TopItem::Schema(sc) => {
                     for f in &sc.fields {
-                        col_signed.insert(f.name.clone(), f.col_type.is_signed());
+                        col_tys.insert(f.name.clone(), EvalTy::from_col(f.col_type));
                     }
                 }
                 TopItem::Block(b) => {
@@ -506,7 +592,7 @@ impl ProgramAst {
                 let b = blocks
                     .get(bname)
                     .ok_or_else(|| format!("AST eval: unknown block `{bname}`"))?;
-                let val = b.eval_row_v1(&state, &prev, &consts, &col_signed)?;
+                let val = b.eval_row_v1(&state, &prev, &consts, &col_tys)?;
                 state.insert(b.out_port.0.clone(), val);
             }
         }

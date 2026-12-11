@@ -200,10 +200,11 @@ impl Parser {
         let (col_type, ty_span) = match self.peek().kind {
             TokenKind::KwU64 => (ColType::U64, self.advance().span),
             TokenKind::KwI64 => (ColType::I64, self.advance().span),
+            TokenKind::KwQ16 => (ColType::Q16, self.advance().span),
             _ => {
                 return Err(unexpected_token_diag(
                     self.peek(),
-                    "column type `u64` or `i64`",
+                    "column type `u64`, `i64`, or `q16`",
                 ));
             }
         };
@@ -806,6 +807,16 @@ impl Parser {
                     0usize,
                 )
             }
+            TokenKind::FixedLit(v) => {
+                self.advance();
+                (
+                    Expr {
+                        kind: ExprKind::FixedLit(v),
+                        span: tok.span,
+                    },
+                    0usize,
+                )
+            }
             TokenKind::KwIf => {
                 self.advance();
                 let (cond, cond_h) = self.parse_expr(0, depth + 1)?;
@@ -1056,6 +1067,7 @@ fn substitute_field(
             ExprKind::Ident(local_name.clone())
         }
         ExprKind::IntLit(v) => ExprKind::IntLit(*v),
+        ExprKind::FixedLit(v) => ExprKind::FixedLit(*v),
         ExprKind::Ident(s) => ExprKind::Ident(s.clone()),
         ExprKind::Field { row, col } => ExprKind::Field {
             row: row.clone(),

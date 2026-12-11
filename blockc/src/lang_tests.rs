@@ -107,6 +107,7 @@ pub fn run_all_lang_tests() -> Result<(), String> {
     test_step1_g1_hardening_and_physics()?;
     println!("  [PASS] Step 1 (G1+) A04/A05/A06, 3-mask liveness, unique diagnostics, unary folding & physics envelope verified.");
     test_step2_v1_surface_update_and_examples()?;
+    test_step3_q16_and_signed_builtins()?;
     println!("  [PASS] Step 2 Block Language v1 (`table`, `const`, `for each`, `read`/`update`/`prev`, `if/else`, E0225, 4-col blackhole) 3-way verified on silicon.");
     Ok(())
 }
@@ -1301,5 +1302,216 @@ beat main { run g1; run g2 }
         "E0228",
     )?;
 
+    Ok(())
+}
+
+fn test_step3_q16_and_signed_builtins() -> Result<(), String> {
+    println!("=== [blockc test-lang] Step 3: Signed min/max/clamp, q16 Fixed-Point & E0229 ===");
+    let def_c = CheckOptions::default();
+    let def_l = LowerOptions::default();
+
+    // 1. Lexer deterministic Q16.16 fixed-point literal checks
+    let toks = tokenize("0.5 1.5 9.81 -15.0").map_err(|d| format!("{d}"))?;
+    if toks[0].kind != TokenKind::FixedLit(32768)
+        || toks[1].kind != TokenKind::FixedLit(98304)
+        || toks[2].kind != TokenKind::FixedLit(642908)
+        || toks[3].kind != TokenKind::Minus
+        || toks[4].kind != TokenKind::FixedLit(983040)
+    {
+        return Err(format!("Step 3 fixed-point tokenization mismatch: {toks:?}"));
+    }
+
+    // 2. Signed `min` / `max` / `clamp` on negative i64 values on live x86-64 silicon!
+    let signed_src = r#"
+const FLOOR = -40
+const CEIL  = 25
+table vals {
+    a: i64 export
+    b: i64 export
+}
+block test_max for each v in vals {
+    update v.a
+    v.a = max(v.a - 10, FLOOR)
+}
+block test_clamp for each v in vals {
+    read v.a
+    update v.b
+    v.b = clamp(v.a + v.b, FLOOR, CEIL)
+}
+beat main {
+    run test_max
+    run test_clamp
+}
+"#;
+    let ast = parse(signed_src).map_err(|d| format!("{d}"))?;
+    let res = resolve_program(&ast, def_c).map_err(|d| format!("{d}"))?;
+    let low = lower_program(&res, def_l).map_err(|d| format!("{d}"))?;
+    let compiled = compile_beat(&low, &low.beats[0], true, true)?;
+    let execs: Vec<ExecBlock> = compiled
+        .iter()
+        .map(|s| ExecBlock::from_emitted(&s.emitted))
+        .collect::<Result<_, _>>()?;
+    let mut hw = GuardedTable::new_zeroed();
+    let init_a: [i64; 4] = [-35, -50, 5, 40];
+    let init_b: [i64; 4] = [-10, 100, 0, -5];
+    for r in 0..4 {
+        hw.cols[0][r] = init_a[r] as u64;
+        hw.cols[1][r] = init_b[r] as u64;
+    }
+    let mut ref_ts = hw.to_verified_table(4);
+    for _ in 0..3 {
+        for st in low.steps_for_beat(0) {
+            let _ = interp_block(&st.ir, &mut ref_ts);
+        }
+        for ex in &execs {
+            ex.call(&mut hw.cols, 4);
+            hw.check_guards()?;
+        }
+    }
+    for r in 0..4 {
+        let mut row = HashMap::new();
+        row.insert("a".to_string(), init_a[r] as u64);
+        row.insert("b".to_string(), init_b[r] as u64);
+        let ast_out = ast.eval_beat_row("main", &row, 3)?;
+        if hw.cols[0][r] != ast_out["a"] || hw.cols[1][r] != ast_out["b"] {
+            return Err(format!(
+                "Step 3 signed min/max/clamp AST mismatch at row {r}: hw=({}, {}) ast=({}, {})",
+                hw.cols[0][r] as i64,
+                hw.cols[1][r] as i64,
+                ast_out["a"] as i64,
+                ast_out["b"] as i64
+            ));
+        }
+        if hw.cols[0][r] != ref_ts.get(0, r).unwrap() || hw.cols[1][r] != ref_ts.get(1, r).unwrap() {
+            return Err(format!("Step 3 signed min/max/clamp interp mismatch at row {r}"));
+        }
+    }
+    if (hw.cols[0][0] as i64) != -40 || (hw.cols[1][1] as i64) != -40 || (hw.cols[1][3] as i64) != 25 {
+        return Err(format!(
+            "Step 3 signed clamp check failed: a[0]={}, b[1]={}",
+            hw.cols[0][0] as i64,
+            hw.cols[1][1] as i64
+        ));
+    }
+    println!("  [PASS] Signed i64 `max` / `clamp` verified 3-way on live x86-64 silicon.");
+
+    // 3. `bouncing_ball_q16.block` — real 9.81 gravity + 0.80 bounce restitution on live x86-64 silicon!
+    let ball_src = include_str!("../examples/bouncing_ball_q16.block");
+    let ball_ast = parse(ball_src).map_err(|d| format!("{d}"))?;
+    let ball_res = resolve_program(&ball_ast, def_c).map_err(|d| format!("{d}"))?;
+    let ball_low = lower_program(&ball_res, def_l).map_err(|d| format!("{d}"))?;
+    let ball_comp = compile_beat(&ball_low, &ball_low.beats[0], true, true)?;
+    let ball_execs: Vec<ExecBlock> = ball_comp
+        .iter()
+        .map(|s| ExecBlock::from_emitted(&s.emitted))
+        .collect::<Result<_, _>>()?;
+    let mut bhw = GuardedTable::new_zeroed();
+    // Row 0: dropped from y = 5.0m (5 * 65536 = 327680), vy = 0.0 -> must hit ground and bounce upward!
+    bhw.cols[0][0] = 0;
+    bhw.cols[1][0] = 5 * 65536;
+    bhw.cols[2][0] = 0;
+    let mut bref = bhw.to_verified_table(1);
+    let mut saw_upward_bounce = false;
+    for beat in 1..=90 {
+        for st in ball_low.steps_for_beat(0) {
+            let _ = interp_block(&st.ir, &mut bref);
+        }
+        for ex in &ball_execs {
+            ex.call(&mut bhw.cols, 1);
+            bhw.check_guards()?;
+        }
+        if beat > 50 && (bhw.cols[2][0] as i64) > 0 {
+            saw_upward_bounce = true;
+        }
+    }
+    let mut init_ball = HashMap::new();
+    init_ball.insert("x".to_string(), 0u64);
+    init_ball.insert("y".to_string(), 5 * 65536);
+    init_ball.insert("vy".to_string(), 0u64);
+    let ball_ast_out = ball_ast.eval_beat_row("main", &init_ball, 90)?;
+    for (c, name) in [(0usize, "x"), (1, "y"), (2, "vy")] {
+        if bhw.cols[c][0] != bref.get(c, 0).unwrap() || bhw.cols[c][0] != ball_ast_out[name] {
+            return Err(format!("bouncing_ball_q16 mismatch on col `{name}`"));
+        }
+    }
+    if !saw_upward_bounce {
+        return Err("bouncing_ball_q16 did not bounce upward after hitting ground!".into());
+    }
+    println!("  [PASS] `examples/bouncing_ball_q16.block` verified 90 beats 3-way on silicon (elastic bounce confirmed!).");
+
+    // 4. `blackhole_q16.block` — 64-beat 3-way silicon verification!
+    let bh_src = include_str!("../examples/blackhole_q16.block");
+    let bh_ast = parse(bh_src).map_err(|d| format!("{d}"))?;
+    let bh_res = resolve_program(&bh_ast, def_c).map_err(|d| format!("{d}"))?;
+    let bh_low = lower_program(&bh_res, def_l).map_err(|d| format!("{d}"))?;
+    let bh_comp = compile_beat(&bh_low, &bh_low.beats[0], true, true)?;
+    let bh_execs: Vec<ExecBlock> = bh_comp
+        .iter()
+        .map(|s| ExecBlock::from_emitted(&s.emitted))
+        .collect::<Result<_, _>>()?;
+    let mut qhw = GuardedTable::new_zeroed();
+    let orbits: [(i64, i64, i64, i64); 4] = [
+        (131072, 0, 0, 26214),     // (2.0, 0.0), vy = 0.4
+        (0, 163840, -22938, 0),    // (0.0, 2.5), vx = -0.35
+        (-98304, 65536, 19661, 26214),
+        (32768, 16384, 0, 0),      // inside horizon -> captured
+    ];
+    for (r, &(x, y, vx, vy)) in orbits.iter().enumerate() {
+        qhw.cols[0][r] = x as u64;
+        qhw.cols[1][r] = y as u64;
+        qhw.cols[2][r] = vx as u64;
+        qhw.cols[3][r] = vy as u64;
+    }
+    let mut qref = qhw.to_verified_table(4);
+    for _ in 0..64 {
+        for st in bh_low.steps_for_beat(0) {
+            let _ = interp_block(&st.ir, &mut qref);
+        }
+        for ex in &bh_execs {
+            ex.call(&mut qhw.cols, 4);
+            qhw.check_guards()?;
+        }
+    }
+    for (r, &(x, y, vx, vy)) in orbits.iter().enumerate() {
+        let mut row = HashMap::new();
+        row.insert("x".to_string(), x as u64);
+        row.insert("y".to_string(), y as u64);
+        row.insert("vx".to_string(), vx as u64);
+        row.insert("vy".to_string(), vy as u64);
+        let ast_out = bh_ast.eval_beat_row("orbit_step", &row, 64)?;
+        for (c, name) in [(0usize, "x"), (1, "y"), (2, "vx"), (3, "vy")] {
+            if qhw.cols[c][r] != qref.get(c, r).unwrap() || qhw.cols[c][r] != ast_out[name] {
+                return Err(format!("blackhole_q16 64-beat mismatch row={r} col={name}"));
+            }
+        }
+    }
+    println!("  [PASS] `examples/blackhole_q16.block` verified 64 beats 3-way on silicon (pure decimal `q16`).");
+
+    // 5. E0229: Mixing q16 with nonzero integer literal must be rejected at compile time!
+    let bad_q16_add = r#"
+table balls { y: q16 }
+block bad for each b in balls {
+    update b.y
+    b.y = b.y + 10
+}
+"#;
+    expect_err_code(
+        "E0229 q16 + nonzero int",
+        resolve_program(&parse(bad_q16_add).map_err(|d| format!("{d}"))?, def_c),
+        "E0229",
+    )?;
+    let bad_q16_assign = r#"
+table balls { y: q16 }
+block bad for each b in balls {
+    update b.y
+    b.y = 10
+}
+"#;
+    expect_err_code(
+        "E0229 assign nonzero int to q16",
+        resolve_program(&parse(bad_q16_assign).map_err(|d| format!("{d}"))?, def_c),
+        "E0229",
+    )?;
+    println!("  [PASS] `E0229` fixed-point mismatch guards verified.");
     Ok(())
 }

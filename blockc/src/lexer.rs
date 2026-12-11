@@ -26,6 +26,7 @@ pub enum TokenKind {
     KwBudget,
     KwU64,
     KwI64,
+    KwQ16,
     KwSelect,
 
     // v1 Active Surface Keywords
@@ -47,6 +48,7 @@ pub enum TokenKind {
     // Identifiers & Literals
     Ident(String),
     IntLit(u64),
+    FixedLit(u64),
 
     // v0 Operators & Punctuation
     Plus,      // +
@@ -99,6 +101,7 @@ impl TokenKind {
             TokenKind::KwBudget => "`budget`".into(),
             TokenKind::KwU64 => "`u64`".into(),
             TokenKind::KwI64 => "`i64`".into(),
+            TokenKind::KwQ16 => "`q16`".into(),
             TokenKind::KwSelect => "`select`".into(),
             TokenKind::KwTable => "`table`".into(),
             TokenKind::KwConst => "`const`".into(),
@@ -114,6 +117,7 @@ impl TokenKind {
             TokenKind::ReservedKw(k) => format!("reserved keyword `{k}`"),
             TokenKind::Ident(s) => format!("identifier `{s}`"),
             TokenKind::IntLit(v) => format!("integer literal `{v}`"),
+            TokenKind::FixedLit(v) => format!("fixed-point literal `{:.4}`", (*v as i64) as f64 / 65536.0),
             TokenKind::Plus => "`+`".into(),
             TokenKind::Minus => "`-`".into(),
             TokenKind::Star => "`*`".into(),
@@ -500,6 +504,9 @@ impl<'a> Lexer<'a> {
                         Span::from_usize(start, self.cursor),
                     ));
                 }
+                Some(b'.') if self.peek_next().is_some_and(|d| d.is_ascii_digit()) => {
+                    return self.lex_fixed_fraction(start, 0);
+                }
                 Some(c) if c.is_ascii_alphabetic() => {
                     while let Some(d) = self.peek() {
                         if d.is_ascii_alphanumeric() || d == b'_' {
@@ -580,8 +587,94 @@ impl<'a> Lexer<'a> {
             ));
         }
 
+        if self.peek() == Some(b'.') && self.peek_next().is_some_and(|d| d.is_ascii_digit()) {
+            return self.lex_fixed_fraction(start, val);
+        }
         Ok(Token {
             kind: TokenKind::IntLit(val),
+            span: Span::from_usize(start, self.cursor),
+        })
+    }
+
+    /// Parse `.frac_digits` following an integer part into exact deterministic Q16.16 (`1.0 == 65536`).
+    fn lex_fixed_fraction(&mut self, start: usize, int_part: u64) -> Result<Token, Diagnostic> {
+        self.cursor += 1; // consume '.'
+        let mut frac_num: u128 = 0;
+        let mut frac_digits: u32 = 0;
+        let mut prev_underscore = false;
+        let mut too_many_digits = false;
+
+        while let Some(c) = self.peek() {
+            if c == b'_' {
+                if prev_underscore {
+                    self.consume_ident_tail();
+                    return Err(Diagnostic::error(
+                        "E0004",
+                        "consecutive underscores are not allowed in fixed-point literal",
+                        Span::from_usize(start, self.cursor),
+                    ));
+                }
+                prev_underscore = true;
+                self.cursor += 1;
+            } else if c.is_ascii_digit() {
+                prev_underscore = false;
+                if frac_digits < 18 {
+                    frac_num = frac_num * 10 + (c - b'0') as u128;
+                    frac_digits += 1;
+                } else {
+                    too_many_digits = true;
+                }
+                self.cursor += 1;
+            } else if c.is_ascii_alphabetic() {
+                self.consume_ident_tail();
+                return Err(Diagnostic::error(
+                    "E0004",
+                    format!(
+                        "invalid character in fixed-point literal `{}`",
+                        &self.src[start..self.cursor]
+                    ),
+                    Span::from_usize(start, self.cursor),
+                ));
+            } else {
+                break;
+            }
+        }
+
+        if prev_underscore {
+            return Err(Diagnostic::error(
+                "E0004",
+                "trailing underscore is not allowed in fixed-point literal",
+                Span::from_usize(start, self.cursor),
+            ));
+        }
+        if too_many_digits {
+            return Err(Diagnostic::error(
+                "E0006",
+                format!(
+                    "fixed-point literal `{}` has more than 18 fractional digits",
+                    &self.src[start..self.cursor]
+                ),
+                Span::from_usize(start, self.cursor),
+            ));
+        }
+
+        let denom: u128 = 10u128.pow(frac_digits);
+        let scaled_int = (int_part as u128) * 65536u128;
+        let scaled_frac = (frac_num * 65536u128 + (denom / 2)) / denom;
+        let total = scaled_int + scaled_frac;
+        if total > (i64::MAX as u128) {
+            return Err(Diagnostic::error(
+                "E0006",
+                format!(
+                    "fixed-point literal `{}` overflows Q16.16 signed 64-bit range",
+                    &self.src[start..self.cursor]
+                ),
+                Span::from_usize(start, self.cursor),
+            ));
+        }
+
+        Ok(Token {
+            kind: TokenKind::FixedLit(total as u64),
             span: Span::from_usize(start, self.cursor),
         })
     }
@@ -704,6 +797,7 @@ fn match_keyword_or_ident(text: &str) -> TokenKind {
         "budget" => TokenKind::KwBudget,
         "u64" => TokenKind::KwU64,
         "i64" => TokenKind::KwI64,
+        "q16" => TokenKind::KwQ16,
         "select" => TokenKind::KwSelect,
 
         // v1 Active Surface Keywords

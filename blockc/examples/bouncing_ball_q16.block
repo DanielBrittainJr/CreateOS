@@ -1,0 +1,52 @@
+// CreateOS Block Language v1 (Step 3) — Deterministic Q16.16 Elastic Bouncing Balls
+//
+// Real decimal physics (`9.81` gravity, `0.016` dt, `0.80` bounce restitution) with
+// ZERO floating-point nondeterminism, ZERO NaN, ZERO CMake, and formal Verus proofs.
+
+const GRAVITY     = 9.81
+const DT          = 0.016
+const GROUND_Y    = 0.0
+const MAX_FALL    = -15.0
+const RESTITUTION = 0.80
+const WIND_X      = 1.25
+
+table balls {
+    x:  q16 export
+    y:  q16 export
+    vy: q16 export
+}
+
+block step_y for each ball in balls {
+    read   prev(ball.vy)
+    update ball.y
+
+    ball.y = max(ball.y + ball.vy * DT, GROUND_Y)
+}
+
+block step_vy for each ball in balls {
+    read   ball.y
+    update ball.vy
+
+    let fallen = max(ball.vy - GRAVITY * DT, MAX_FALL)
+    ball.vy = if ball.y <= GROUND_Y {
+        if fallen < 0.0 {
+            -fallen * RESTITUTION
+        } else {
+            fallen
+        }
+    } else {
+        fallen
+    }
+}
+
+block step_x for each ball in balls {
+    update ball.x
+
+    ball.x = ball.x + WIND_X * DT
+}
+
+beat main {
+    run step_y
+    run step_vy
+    run step_x
+}

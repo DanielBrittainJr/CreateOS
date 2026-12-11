@@ -303,6 +303,14 @@ struct GuardedTable {
 }
 
 impl GuardedTable {
+    pub(crate) fn new_zeroed() -> Self {
+        Self {
+            pre_guard: [CANARY; 8],
+            cols: [[0u64; MAX_ROWS]; MAX_COLS],
+            post_guard: [CANARY; 8],
+        }
+    }
+
     fn new_seeded(seed: u64) -> Self {
         let mut t = Self {
             pre_guard: [CANARY; 8],
@@ -1639,6 +1647,7 @@ fn main() {
         "compile" => cli::cmd_compile(rest),
         "run" => cli::cmd_run(rest),
         "glass" => cli::cmd_glass(rest),
+        "trace" => cli::cmd_trace(rest),
         "inspect" => cmd_inspect(),
         "bench" => cmd_bench(),
         "all" => cmd_verify()
@@ -1655,7 +1664,7 @@ fn main() {
                 cmd_bench()
             }),
         other => Err(format!(
-            "unknown blockc subcommand `{other}` (expected: verify | test-lang | check | dump | compile | run | glass | inspect | bench | all)"
+            "unknown blockc subcommand `{other}` (expected: verify | test-lang | check | dump | compile | run | glass | trace | inspect | bench | all)"
         )),
     };
 

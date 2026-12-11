@@ -612,7 +612,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         ("sys_gov", root.join("verified").join("sys_gov.rs"), 10usize, &["cap_pt", "sha256", "validator", "sched"]),
         ("block_ir", root.join("verified").join("block_ir.rs"), 213usize, &[]),
         ("block_ir_v1", root.join("verified").join("block_ir_v1.rs"), 169usize, &[]),
-        ("block_emit", root.join("verified").join("block_emit.rs"), 321usize, &["block_ir", "validator"]),
+        ("block_emit", root.join("verified").join("block_emit.rs"), 334usize, &["block_ir", "validator"]),
         ("system_isolation", root.join("verified").join("system_isolation.rs"), 70usize, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
@@ -1557,7 +1557,7 @@ fn run_seed_check(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), S
         "block_emit" => (
             root.join("verified").join("block_emit.rs"),
             &["block_ir", "validator"],
-            321,
+            334,
         ),
         "system_isolation" => (
             root.join("verified").join("system_isolation.rs"),

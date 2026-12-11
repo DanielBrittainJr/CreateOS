@@ -34,8 +34,8 @@ use block_ir::{
     BlockIr, ExprNode, FusionReject, MAX_COLS, MAX_NODES, MAX_ROWS,
     beat_adjacent_fusion_legal, block_args_wf, col_in_mask, contract_refines,
     eval_beat, eval_beat_n, eval_block, eval_block_cell, eval_node,
-    fuse_and_optimize_adjacent_in_beat, observe_view, replace_adjacent_in_beat,
-    table_eq_except, table_eq_on_mask, table_wf,
+    fuse_and_optimize_adjacent_in_beat, mask_subset, observe_view, optimize_block,
+    replace_adjacent_in_beat, table_eq_except, table_eq_on_mask, table_wf,
     u64_add, u64_and, u64_eq, u64_lt, u64_mul, u64_or, u64_sar, u64_select,
     u64_shl, u64_shr, u64_slt, u64_sub, u64_xor,
 };
@@ -2725,6 +2725,58 @@ pub open spec fn spec_block_steps(b: BlockIr, nrows: nat) -> nat {
     spec_block_steps_plan(b, spec_effective_plan(b), nrows)
 }
 
+#[verifier::opaque]
+pub open spec fn spec_fixed_steps_plan(plan: RegPlan) -> nat {
+    let hf = spec_has_frame(plan);
+    spec_prologue_insns(hf) + 2nat + spec_epilogue_insns(hf)
+}
+
+#[verifier::opaque]
+pub open spec fn spec_row_steps_plan(b: BlockIr, plan: RegPlan) -> nat {
+    4nat
+        + spec_nodes_insns_plan(b.nodes_spec(), plan, b.node_count_spec())
+        + spec_store_out_insns(spec_root_loc(b, plan))
+}
+
+#[verifier::opaque]
+pub open spec fn spec_block_fixed_steps(b: BlockIr) -> nat {
+    spec_fixed_steps_plan(spec_effective_plan(b))
+}
+
+#[verifier::opaque]
+pub open spec fn spec_block_row_steps(b: BlockIr) -> nat {
+    spec_row_steps_plan(b, spec_effective_plan(b))
+}
+
+pub proof fn lemma_block_steps_split(b: BlockIr, nrows: nat)
+    ensures
+        spec_block_steps(b, nrows) == spec_block_fixed_steps(b) + nrows * spec_block_row_steps(b),
+        spec_block_insn_count(b) + 2nat == spec_block_fixed_steps(b) + spec_block_row_steps(b),
+        spec_block_fixed_steps(b) == if spec_has_frame(spec_effective_plan(b)) { 10nat } else { 8nat },
+        spec_block_row_steps(b) >= 5nat,
+{
+    reveal(spec_fixed_steps_plan);
+    reveal(spec_row_steps_plan);
+    reveal(spec_block_fixed_steps);
+    reveal(spec_block_row_steps);
+}
+
+pub proof fn lemma_x86_cost_le(new: BlockIr, old: BlockIr, nrows: nat)
+    requires
+        spec_block_fixed_steps(new) <= spec_block_fixed_steps(old),
+        spec_block_row_steps(new) <= spec_block_row_steps(old),
+    ensures
+        spec_block_steps(new, nrows) <= spec_block_steps(old, nrows),
+        spec_block_insn_count(new) <= spec_block_insn_count(old),
+{
+    lemma_block_steps_split(new, nrows);
+    lemma_block_steps_split(old, nrows);
+    let r_new = spec_block_row_steps(new);
+    let r_old = spec_block_row_steps(old);
+    assert(nrows * r_new <= nrows * r_old) by (nonlinear_arith)
+        requires r_new <= r_old;
+}
+
 // ============================================================================
 // Section 3b: Layout Bounds & Clean `matches_at` Slice Lemmas
 // ============================================================================
@@ -5395,6 +5447,48 @@ proof fn lemma_step_cmov_loc(code: Seq<u8>, st: X86State, cc: CmovCc, dst: PhysR
     }
 }
 
+proof fn lemma_step_prologue_core(code: Seq<u8>, s1: X86State, nrows: nat)
+    requires
+        nrows <= MAX_ROWS,
+        !s1.halted && !s1.faulted,
+        s1.rdx == nrows as u64,
+        s1.scratch.len() == MAX_NODES,
+        matches_at(code, s1.rip as int, insn_mov_r9_rdx()),
+        matches_at(code, s1.rip as int + 3, insn_add_r9_r9()),
+        matches_at(code, s1.rip as int + 6, insn_add_r9_r9()),
+        matches_at(code, s1.rip as int + 9, insn_add_r9_r9()),
+        matches_at(code, s1.rip as int + 12, insn_xor_r8_r8()),
+    ensures ({
+        let st_end = spec_exec_x86(code, s1, 5nat);
+        &&& !st_end.halted && !st_end.faulted
+        &&& st_end.rip == (s1.rip + 15) as nat
+        &&& st_end.rsp == s1.rsp
+        &&& st_end.r8 == 0u64
+        &&& st_end.r9 == (nrows * 8) as u64
+        &&& st_end.table == s1.table
+        &&& st_end.scratch == s1.scratch
+    }),
+{
+    lemma_exec_step(code, s1, 5nat);
+    lemma_step_mov_r9_rdx(code, s1);
+    let s2 = spec_step_x86(code, s1);
+
+    lemma_exec_step(code, s2, 4nat);
+    lemma_step_add_r9_r9(code, s2);
+    let s3 = spec_step_x86(code, s2);
+
+    lemma_exec_step(code, s3, 3nat);
+    lemma_step_add_r9_r9(code, s3);
+    let s4 = spec_step_x86(code, s3);
+
+    lemma_exec_step(code, s4, 2nat);
+    lemma_step_add_r9_r9(code, s4);
+    let s5 = spec_step_x86(code, s4);
+
+    lemma_exec_step(code, s5, 1nat);
+    lemma_step_xor_r8_r8(code, s5);
+}
+
 proof fn lemma_step_prologue_plan(b: BlockIr, plan: RegPlan, st0: X86State, nrows: nat)
     requires
         block_args_wf(b.nodes_spec(), b.node_count_spec(), b.read_mask_spec(), b.write_col_spec(), b.cap_mask_spec()),
@@ -5456,24 +5550,7 @@ proof fn lemma_step_prologue_plan(b: BlockIr, plan: RegPlan, st0: X86State, nrow
     } else {
         st0
     };
-    lemma_exec_step(code, s1, 5nat);
-    lemma_step_mov_r9_rdx(code, s1);
-    let s2 = spec_step_x86(code, s1);
-
-    lemma_exec_step(code, s2, 4nat);
-    lemma_step_add_r9_r9(code, s2);
-    let s3 = spec_step_x86(code, s2);
-
-    lemma_exec_step(code, s3, 3nat);
-    lemma_step_add_r9_r9(code, s3);
-    let s4 = spec_step_x86(code, s3);
-
-    lemma_exec_step(code, s4, 2nat);
-    lemma_step_add_r9_r9(code, s4);
-    let s5 = spec_step_x86(code, s4);
-
-    lemma_exec_step(code, s5, 1nat);
-    lemma_step_xor_r8_r8(code, s5);
+    lemma_step_prologue_core(code, s1, nrows);
 }
 
 /// Live-value simulation invariant before node `i` (`0 <= i <= n`).
@@ -6220,8 +6297,7 @@ proof fn lemma_step_select_node_plan(
     lemma_step_select_suffix(code, st_mid, dst, t_loc, f_loc, vc, vt, vf, has_frame, num_spills);
 }
 
-/// `plan.loc[i]` and preserves all other live SSA values `j < i`.
-proof fn lemma_step_one_node_leaf_effect(
+proof fn lemma_step_one_node_const_effect(
     b: BlockIr,
     plan: RegPlan,
     st: X86State,
@@ -6235,7 +6311,7 @@ proof fn lemma_step_one_node_leaf_effect(
         table_wf(orig_s, MAX_ROWS as int),
         0 <= row < MAX_ROWS,
         0 <= i < b.node_count_spec(),
-        b.nodes_spec()[i] is Const || b.nodes_spec()[i] is ReadCol,
+        b.nodes_spec()[i] is Const,
         !st.halted && !st.faulted,
         st.rip == spec_node_offset_plan(b.nodes_spec(), plan, i) as nat,
         st.rsp == (if spec_has_frame(plan) { -FRAME_BYTES } else { 0int }),
@@ -6292,6 +6368,61 @@ proof fn lemma_step_one_node_leaf_effect(
                 }
             }
         }
+        _ => {}
+    }
+}
+
+proof fn lemma_step_one_node_readcol_effect(
+    b: BlockIr,
+    plan: RegPlan,
+    st: X86State,
+    orig_s: Seq<Seq<u64>>,
+    row: int,
+    i: int,
+)
+    requires
+        block_args_wf(b.nodes_spec(), b.node_count_spec(), b.read_mask_spec(), b.write_col_spec(), b.cap_mask_spec()),
+        spec_validate_reg_plan(b, plan),
+        table_wf(orig_s, MAX_ROWS as int),
+        0 <= row < MAX_ROWS,
+        0 <= i < b.node_count_spec(),
+        b.nodes_spec()[i] is ReadCol,
+        !st.halted && !st.faulted,
+        st.rip == spec_node_offset_plan(b.nodes_spec(), plan, i) as nat,
+        st.rsp == (if spec_has_frame(plan) { -FRAME_BYTES } else { 0int }),
+        st.r8 == (row * 8) as u64,
+        st.table.len() == MAX_COLS,
+        forall|c: int| 0 <= c < MAX_COLS ==> st.table[c].len() == MAX_ROWS,
+        forall|c: int| 0 <= c < MAX_COLS && col_in_mask(b.read_mask_spec(), c)
+            ==> st.table[c][row] == orig_s[c][row],
+        st.scratch.len() == MAX_NODES,
+        spec_live_inv(b, plan, st, orig_s, row, i),
+    ensures ({
+        let code = spec_emit_block_with_plan(b, plan);
+        let node = b.nodes_spec()[i];
+        let dst = plan.loc@[i];
+        let st_next = spec_exec_x86(code, st, spec_node_insns_plan(node, plan, i));
+        &&& !st_next.halted && !st_next.faulted
+        &&& st_next.rip == spec_node_offset_plan(b.nodes_spec(), plan, i + 1) as nat
+        &&& st_next.rsp == st.rsp
+        &&& st_next.r8 == st.r8
+        &&& st_next.r9 == st.r9
+        &&& st_next.table == st.table
+        &&& st_next.scratch.len() == MAX_NODES
+        &&& read_alloc_loc(st_next, dst) == eval_node(b.nodes_spec(), i, orig_s, row)
+        &&& forall|loc: AllocLoc| loc != dst && match loc {
+                AllocLoc::Reg(_) => true,
+                AllocLoc::Spill(s) => (s as int) < MAX_NODES,
+            } ==> read_alloc_loc(st_next, loc) == read_alloc_loc(st, loc)
+    }),
+{
+    lemma_emit_block_plan_node_slice(b, plan, i);
+    let code = spec_emit_block_with_plan(b, plan);
+    let node = b.nodes_spec()[i];
+    let dst = plan.loc@[i];
+    let pos = spec_node_offset_plan(b.nodes_spec(), plan, i);
+    assert(block_ir::node_wf_at(node, i, b.read_mask_spec()));
+    match node {
         ExprNode::ReadCol(c) => {
             assert(col_in_mask(b.read_mask_spec(), c as int));
             assert(st.table[c as int][row] == orig_s[c as int][row]);
@@ -6312,6 +6443,58 @@ proof fn lemma_step_one_node_leaf_effect(
                 }
             }
         }
+        _ => {}
+    }
+}
+
+/// `plan.loc[i]` and preserves all other live SSA values `j < i`.
+proof fn lemma_step_one_node_leaf_effect(
+    b: BlockIr,
+    plan: RegPlan,
+    st: X86State,
+    orig_s: Seq<Seq<u64>>,
+    row: int,
+    i: int,
+)
+    requires
+        block_args_wf(b.nodes_spec(), b.node_count_spec(), b.read_mask_spec(), b.write_col_spec(), b.cap_mask_spec()),
+        spec_validate_reg_plan(b, plan),
+        table_wf(orig_s, MAX_ROWS as int),
+        0 <= row < MAX_ROWS,
+        0 <= i < b.node_count_spec(),
+        b.nodes_spec()[i] is Const || b.nodes_spec()[i] is ReadCol,
+        !st.halted && !st.faulted,
+        st.rip == spec_node_offset_plan(b.nodes_spec(), plan, i) as nat,
+        st.rsp == (if spec_has_frame(plan) { -FRAME_BYTES } else { 0int }),
+        st.r8 == (row * 8) as u64,
+        st.table.len() == MAX_COLS,
+        forall|c: int| 0 <= c < MAX_COLS ==> st.table[c].len() == MAX_ROWS,
+        forall|c: int| 0 <= c < MAX_COLS && col_in_mask(b.read_mask_spec(), c)
+            ==> st.table[c][row] == orig_s[c][row],
+        st.scratch.len() == MAX_NODES,
+        spec_live_inv(b, plan, st, orig_s, row, i),
+    ensures ({
+        let code = spec_emit_block_with_plan(b, plan);
+        let node = b.nodes_spec()[i];
+        let dst = plan.loc@[i];
+        let st_next = spec_exec_x86(code, st, spec_node_insns_plan(node, plan, i));
+        &&& !st_next.halted && !st_next.faulted
+        &&& st_next.rip == spec_node_offset_plan(b.nodes_spec(), plan, i + 1) as nat
+        &&& st_next.rsp == st.rsp
+        &&& st_next.r8 == st.r8
+        &&& st_next.r9 == st.r9
+        &&& st_next.table == st.table
+        &&& st_next.scratch.len() == MAX_NODES
+        &&& read_alloc_loc(st_next, dst) == eval_node(b.nodes_spec(), i, orig_s, row)
+        &&& forall|loc: AllocLoc| loc != dst && match loc {
+                AllocLoc::Reg(_) => true,
+                AllocLoc::Spill(s) => (s as int) < MAX_NODES,
+            } ==> read_alloc_loc(st_next, loc) == read_alloc_loc(st, loc)
+    }),
+{
+    match b.nodes_spec()[i] {
+        ExprNode::Const(_) => lemma_step_one_node_const_effect(b, plan, st, orig_s, row, i),
+        ExprNode::ReadCol(_) => lemma_step_one_node_readcol_effect(b, plan, st, orig_s, row, i),
         _ => {}
     }
 }
@@ -7178,6 +7361,7 @@ pub struct EmittedBlock {
     insn_count: usize,
     digest: u64,
     write_col: u8,
+    has_frame: bool,
 }
 
 impl EmittedBlock {
@@ -7220,6 +7404,17 @@ impl EmittedBlock {
 
     pub closed spec fn write_col_spec(&self) -> u8 {
         self.write_col
+    }
+
+    pub closed spec fn has_frame_spec(&self) -> bool {
+        self.has_frame
+    }
+
+    pub fn has_frame(&self) -> (hf: bool)
+        ensures
+            hf == self.has_frame_spec(),
+    {
+        self.has_frame
     }
 
     pub proof fn lemma_emitted_wf(tracked &self)
@@ -7985,6 +8180,132 @@ fn emit_select_node_plan(
     pre_n + suf_n
 }
 
+fn emit_bin_node_plan_reg_anti(
+    buf: &mut [u8; MAX_EMITTED_BYTES],
+    pos: &mut usize,
+    op: BinAluOp,
+    dr: RegId,
+    a_loc: AllocLoc,
+) -> (insns: usize)
+    requires
+        match a_loc { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < MAX_NODES },
+        *old(pos) + 25 <= MAX_EMITTED_BYTES,
+    ensures ({
+        let d = to_phys(dr);
+        let seq_bytes = insn_load_loc(PhysReg::R10, a_loc) + insn_alu_reg(op, PhysReg::R10, d) + insn_mov_reg(d, PhysReg::R10);
+        &&& *final(pos) as int == *old(pos) as int + seq_bytes.len()
+        &&& insns as nat == 3nat
+        &&& matches_at(final(buf)@, *old(pos) as int, seq_bytes)
+        &&& forall|k: int| 0 <= k < *old(pos) as int ==> final(buf)@[k] == old(buf)@[k]
+    }),
+{
+    let start = *pos;
+    let d = to_phys_exec(dr);
+    emit_load_loc(buf, pos, PhysReg::R10, a_loc);
+    emit_alu_reg(buf, pos, op, PhysReg::R10, d);
+    emit_mov_reg(buf, pos, d, PhysReg::R10);
+    proof {
+        let s1 = insn_load_loc(PhysReg::R10, a_loc);
+        let s2 = insn_alu_reg(op, PhysReg::R10, d);
+        let s3 = insn_mov_reg(d, PhysReg::R10);
+        lemma_matches_at_join(buf@, start as int, s1, s2);
+        lemma_matches_at_join(buf@, start as int, s1 + s2, s3);
+    }
+    3usize
+}
+
+fn emit_bin_node_plan_reg(
+    buf: &mut [u8; MAX_EMITTED_BYTES],
+    pos: &mut usize,
+    op: BinAluOp,
+    dr: RegId,
+    a_loc: AllocLoc,
+    b_loc: AllocLoc,
+) -> (insns: usize)
+    requires
+        match a_loc { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < MAX_NODES },
+        match b_loc { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < MAX_NODES },
+        *old(pos) + 25 <= MAX_EMITTED_BYTES,
+    ensures ({
+        let dst = AllocLoc::Reg(dr);
+        let d = to_phys(dr);
+        let seq_bytes = if a_loc == dst {
+            insn_alu_loc(op, d, b_loc)
+        } else if b_loc == dst && bin_op_comm(op) {
+            insn_alu_loc(op, d, a_loc)
+        } else if b_loc == dst {
+            insn_load_loc(PhysReg::R10, a_loc) + insn_alu_reg(op, PhysReg::R10, d) + insn_mov_reg(d, PhysReg::R10)
+        } else {
+            insn_load_loc(d, a_loc) + insn_alu_loc(op, d, b_loc)
+        };
+        let cnt: nat = if a_loc == dst { 1nat } else if b_loc == dst && bin_op_comm(op) { 1nat } else if b_loc == dst { 3nat } else { 2nat };
+        &&& *final(pos) as int == *old(pos) as int + seq_bytes.len()
+        &&& insns as nat == cnt
+        &&& matches_at(final(buf)@, *old(pos) as int, seq_bytes)
+        &&& forall|k: int| 0 <= k < *old(pos) as int ==> final(buf)@[k] == old(buf)@[k]
+    }),
+{
+    let start = *pos;
+    let dst = AllocLoc::Reg(dr);
+    let d = to_phys_exec(dr);
+    if alloc_loc_eq(a_loc, dst) {
+        emit_alu_loc(buf, pos, op, d, b_loc);
+        1usize
+    } else if alloc_loc_eq(b_loc, dst) && bin_op_comm_exec(op) {
+        emit_alu_loc(buf, pos, op, d, a_loc);
+        1usize
+    } else if alloc_loc_eq(b_loc, dst) {
+        emit_bin_node_plan_reg_anti(buf, pos, op, dr, a_loc)
+    } else {
+        emit_load_loc(buf, pos, d, a_loc);
+        emit_alu_loc(buf, pos, op, d, b_loc);
+        proof {
+            lemma_matches_at_join(
+                buf@,
+                start as int,
+                insn_load_loc(d, a_loc),
+                insn_alu_loc(op, d, b_loc),
+            );
+        }
+        2usize
+    }
+}
+
+fn emit_bin_node_plan_spill(
+    buf: &mut [u8; MAX_EMITTED_BYTES],
+    pos: &mut usize,
+    op: BinAluOp,
+    ds: u8,
+    a_loc: AllocLoc,
+    b_loc: AllocLoc,
+) -> (insns: usize)
+    requires
+        (ds as int) < MAX_NODES,
+        match a_loc { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < MAX_NODES },
+        match b_loc { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < MAX_NODES },
+        *old(pos) + 25 <= MAX_EMITTED_BYTES,
+    ensures ({
+        let seq_bytes = insn_load_loc(PhysReg::R10, a_loc) + insn_alu_loc(op, PhysReg::R10, b_loc) + insn_store_spill(PhysReg::R10, ds as nat);
+        &&& *final(pos) as int == *old(pos) as int + seq_bytes.len()
+        &&& insns as nat == 3nat
+        &&& matches_at(final(buf)@, *old(pos) as int, seq_bytes)
+        &&& forall|k: int| 0 <= k < *old(pos) as int ==> final(buf)@[k] == old(buf)@[k]
+    }),
+{
+    let start = *pos;
+    emit_load_loc(buf, pos, PhysReg::R10, a_loc);
+    emit_alu_loc(buf, pos, op, PhysReg::R10, b_loc);
+    emit_store_spill(buf, pos, PhysReg::R10, ds);
+    proof {
+        let s1 = insn_load_loc(PhysReg::R10, a_loc);
+        let s2 = insn_alu_loc(op, PhysReg::R10, b_loc);
+        let s3 = insn_store_spill(PhysReg::R10, ds as nat);
+        lemma_matches_at_join(buf@, start as int, s1, s2);
+        lemma_matches_at_join(buf@, start as int, s1 + s2, s3);
+    }
+    3usize
+}
+
 fn emit_bin_node_plan(
     buf: &mut [u8; MAX_EMITTED_BYTES],
     pos: &mut usize,
@@ -8026,55 +8347,9 @@ fn emit_bin_node_plan(
         &&& forall|k: int| 0 <= k < *old(pos) as int ==> final(buf)@[k] == old(buf)@[k]
     }),
 {
-    let start = *pos;
     match dst {
-        AllocLoc::Reg(dr) => {
-            let d = to_phys_exec(dr);
-            if alloc_loc_eq(a_loc, dst) {
-                emit_alu_loc(buf, pos, op, d, b_loc);
-                1usize
-            } else if alloc_loc_eq(b_loc, dst) && bin_op_comm_exec(op) {
-                emit_alu_loc(buf, pos, op, d, a_loc);
-                1usize
-            } else if alloc_loc_eq(b_loc, dst) {
-                emit_load_loc(buf, pos, PhysReg::R10, a_loc);
-                emit_alu_reg(buf, pos, op, PhysReg::R10, d);
-                emit_mov_reg(buf, pos, d, PhysReg::R10);
-                proof {
-                    let s1 = insn_load_loc(PhysReg::R10, a_loc);
-                    let s2 = insn_alu_reg(op, PhysReg::R10, d);
-                    let s3 = insn_mov_reg(d, PhysReg::R10);
-                    lemma_matches_at_join(buf@, start as int, s1, s2);
-                    lemma_matches_at_join(buf@, start as int, s1 + s2, s3);
-                }
-                3usize
-            } else {
-                emit_load_loc(buf, pos, d, a_loc);
-                emit_alu_loc(buf, pos, op, d, b_loc);
-                proof {
-                    lemma_matches_at_join(
-                        buf@,
-                        start as int,
-                        insn_load_loc(d, a_loc),
-                        insn_alu_loc(op, d, b_loc),
-                    );
-                }
-                2usize
-            }
-        }
-        AllocLoc::Spill(ds) => {
-            emit_load_loc(buf, pos, PhysReg::R10, a_loc);
-            emit_alu_loc(buf, pos, op, PhysReg::R10, b_loc);
-            emit_store_spill(buf, pos, PhysReg::R10, ds);
-            proof {
-                let s1 = insn_load_loc(PhysReg::R10, a_loc);
-                let s2 = insn_alu_loc(op, PhysReg::R10, b_loc);
-                let s3 = insn_store_spill(PhysReg::R10, ds as nat);
-                lemma_matches_at_join(buf@, start as int, s1, s2);
-                lemma_matches_at_join(buf@, start as int, s1 + s2, s3);
-            }
-            3usize
-        }
+        AllocLoc::Reg(dr) => emit_bin_node_plan_reg(buf, pos, op, dr, a_loc, b_loc),
+        AllocLoc::Spill(ds) => emit_bin_node_plan_spill(buf, pos, op, ds, a_loc, b_loc),
     }
 }
 
@@ -8444,6 +8719,7 @@ pub fn emit_block_x86_with_plan(b: &BlockIr, plan: &RegPlan) -> (res: Option<Emi
             Some(eb) => {
                 &&& eb.bytes_spec() =~= spec_emit_block_with_plan(*b, *plan)
                 &&& eb.insn_count_spec() == spec_block_insn_count_plan(*b, *plan) as int
+                &&& eb.has_frame_spec() == spec_has_frame(*plan)
                 &&& eb.write_col_spec() == b.write_col_spec()
                 &&& validator::spec_stream_valid(eb.bytes_spec(), 0, validator::MAX_BLOCK_INSNS as int)
                 &&& validator::spec_stream_branches_aligned(eb.bytes_spec(), 0)
@@ -8569,6 +8845,7 @@ pub fn emit_block_x86_with_plan(b: &BlockIr, plan: &RegPlan) -> (res: Option<Emi
         insn_count: insns,
         digest,
         write_col: wcol,
+        has_frame,
     })
 }
 
@@ -8580,6 +8857,7 @@ pub fn emit_block_x86(b: &BlockIr) -> (eb: EmittedBlock)
     ensures
         eb.bytes_spec() =~= spec_emit_block(*b),
         eb.insn_count_spec() == spec_block_insn_count(*b) as int,
+        eb.has_frame_spec() == spec_has_frame(spec_effective_plan(*b)),
         eb.write_col_spec() == b.write_col_spec(),
         validator::spec_stream_valid(eb.bytes_spec(), 0, validator::MAX_BLOCK_INSNS as int),
         validator::spec_stream_branches_aligned(eb.bytes_spec(), 0),
@@ -8625,9 +8903,121 @@ pub fn emit_block_x86(b: &BlockIr) -> (eb: EmittedBlock)
                 insn_count: 1,
                 digest: fb.num_spills as u64,
                 write_col: 0,
+                has_frame: fb.num_spills > 0u8,
             }
         }
     }
+}
+
+/// Gate 8 total COST-3 emitter-monotone optimizer (`BlockIr -> (BlockIr, EmittedBlock)`):
+/// Runs `block_ir::optimize_block`, compares true x86 `(fixed_steps, row_steps)` under each
+/// block's effective `RegPlan`, and keeps the optimized block only when neither component
+/// increases — proving universally `spec_block_steps(out.0, nrows) <= spec_block_steps(*b, nrows)`
+/// and `spec_block_insn_count(out.0) <= spec_block_insn_count(*b)`.
+pub fn optimize_block_x86(b: &BlockIr) -> (out: (BlockIr, EmittedBlock))
+    ensures
+        out.0.domain_id_spec() == b.domain_id_spec(),
+        out.0.cap_mask_spec() == b.cap_mask_spec(),
+        out.0.write_col_spec() == b.write_col_spec(),
+        mask_subset(out.0.read_mask_spec(), b.read_mask_spec()),
+        forall|s: Seq<Seq<u64>>, nrows: int|
+            table_wf(s, nrows) ==> eval_block(out.0, s, nrows) =~= eval_block(*b, s, nrows),
+        spec_block_fixed_steps(out.0) <= spec_block_fixed_steps(*b),
+        spec_block_row_steps(out.0) <= spec_block_row_steps(*b),
+        spec_block_insn_count(out.0) <= spec_block_insn_count(*b),
+        forall|nrows: nat| spec_block_steps(out.0, nrows) <= spec_block_steps(*b, nrows),
+        out.1.bytes_spec() =~= spec_emit_block(out.0),
+        out.1.insn_count_spec() == spec_block_insn_count(out.0) as int,
+        out.1.has_frame_spec() == spec_has_frame(spec_effective_plan(out.0)),
+        out.1.write_col_spec() == out.0.write_col_spec(),
+        validator::spec_stream_valid(out.1.bytes_spec(), 0, validator::MAX_BLOCK_INSNS as int),
+        validator::spec_stream_branches_aligned(out.1.bytes_spec(), 0),
+        !validator::spec_stream_uses_avx2(out.1.bytes_spec(), 0),
+        out.1.digest_spec() == validator::spec_block_digest(out.1.bytes_spec()),
+        forall|s: Seq<Seq<u64>>, nrows: nat, rax0: u64, r8_0: u64, r9_0: u64, r10_0: u64, r11_0: u64, cf0: bool, zf0: bool, sf0: bool, of0: bool, flags_valid0: bool, scratch0: Seq<u64>|
+            table_wf(s, nrows as int) && scratch0.len() == MAX_NODES ==> ({
+                let fin = spec_exec_x86(
+                    out.1.bytes_spec(),
+                    #[trigger] init_x86_state_arb(s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, flags_valid0, scratch0),
+                    spec_block_steps(out.0, nrows),
+                );
+                &&& fin.halted
+                &&& !fin.faulted
+                &&& fin.rip == out.1.bytes_spec().len() - 2
+                &&& fin.rsp == 0
+                &&& fin.table =~= eval_block(*b, s, nrows as int)
+            }),
+{
+    let eb_orig = emit_block_x86(b);
+    let opt = optimize_block(b);
+    let eb_opt = emit_block_x86(&opt);
+
+    proof {
+        eb_orig.lemma_emitted_wf();
+        eb_opt.lemma_emitted_wf();
+        lemma_block_steps_split(*b, 0nat);
+        lemma_block_steps_split(opt, 0nat);
+    }
+
+    let f0: usize = if eb_orig.has_frame() { 10usize } else { 8usize };
+    let r0: usize = eb_orig.insn_count() + 2usize - f0;
+    let f1: usize = if eb_opt.has_frame() { 10usize } else { 8usize };
+    let r1: usize = eb_opt.insn_count() + 2usize - f1;
+
+    if f1 <= f0 && r1 <= r0 {
+        proof {
+            assert forall|nrows: nat| spec_block_steps(opt, nrows) <= spec_block_steps(*b, nrows) by {
+                lemma_x86_cost_le(opt, *b, nrows);
+            };
+            lemma_x86_cost_le(opt, *b, 0nat);
+            assert forall|s: Seq<Seq<u64>>, nrows: nat, rax0: u64, r8_0: u64, r9_0: u64, r10_0: u64, r11_0: u64, cf0: bool, zf0: bool, sf0: bool, of0: bool, flags_valid0: bool, scratch0: Seq<u64>|
+                table_wf(s, nrows as int) && scratch0.len() == MAX_NODES implies ({
+                    let fin = spec_exec_x86(
+                        eb_opt.bytes_spec(),
+                        #[trigger] init_x86_state_arb(s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, flags_valid0, scratch0),
+                        spec_block_steps(opt, nrows),
+                    );
+                    &&& fin.halted
+                    &&& !fin.faulted
+                    &&& fin.rip == eb_opt.bytes_spec().len() - 2
+                    &&& fin.rsp == 0
+                    &&& fin.table =~= eval_block(*b, s, nrows as int)
+                }) by {
+                let fin = spec_exec_x86(
+                    eb_opt.bytes_spec(),
+                    init_x86_state_arb(s, nrows, rax0, r8_0, r9_0, r10_0, r11_0, cf0, zf0, sf0, of0, flags_valid0, scratch0),
+                    spec_block_steps(opt, nrows),
+                );
+                assert(fin.table =~= eval_block(opt, s, nrows as int));
+                assert(eval_block(opt, s, nrows as int) =~= eval_block(*b, s, nrows as int));
+            };
+        }
+        (opt, eb_opt)
+    } else {
+        proof {
+            let rm = b.read_mask_spec();
+            assert((rm & !rm) == 0u8) by (bit_vector);
+        }
+        (*b, eb_orig)
+    }
+}
+
+/// Gate 8 total convenience wrapper returning only the cost-monotone `BlockIr`.
+pub fn optimize_block_costed(b: &BlockIr) -> (out: BlockIr)
+    ensures
+        out.domain_id_spec() == b.domain_id_spec(),
+        out.cap_mask_spec() == b.cap_mask_spec(),
+        out.write_col_spec() == b.write_col_spec(),
+        mask_subset(out.read_mask_spec(), b.read_mask_spec()),
+        forall|s: Seq<Seq<u64>>, nrows: int|
+            table_wf(s, nrows) ==> eval_block(out, s, nrows) =~= eval_block(*b, s, nrows),
+        spec_block_fixed_steps(out) <= spec_block_fixed_steps(*b),
+        spec_block_row_steps(out) <= spec_block_row_steps(*b),
+        spec_block_insn_count(out) <= spec_block_insn_count(*b),
+        forall|nrows: nat| spec_block_steps(out, nrows) <= spec_block_steps(*b, nrows),
+{
+    let (out, _eb) = optimize_block_x86(b);
+    out
 }
 
 /// Gate 8 total end-to-end verified compiler pipeline:

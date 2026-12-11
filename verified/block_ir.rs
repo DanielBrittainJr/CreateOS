@@ -2708,7 +2708,8 @@ proof fn lemma_compact_eval_cur(
 /// Proves universally:
 ///   1. Exact semantic equivalence on EVERY table state `s` and `nrows`.
 ///   2. Same domain, capability mask, and output column; read mask is a tightened subset.
-///   3. Both `node_count` and `block_row_cost` never increase (`<=` original).
+///   3. Both `node_count` and IR op-count `block_row_cost` (`Const=0, other=1`) never increase;
+///      x86 instruction/step monotonicity (`COST-3`) is enforced by `block_emit::optimize_block_x86`.
 pub fn optimize_block(b: &BlockIr) -> (opt: BlockIr)
     ensures
         opt.domain_id_spec() == b.domain_id_spec(),

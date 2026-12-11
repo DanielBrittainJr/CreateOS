@@ -31,3 +31,41 @@
 10. **Deterministic Verus DAG `BeatScheduler` & Zero-Copy `U_RO` Multi-Domain Pipeline (Cuts 7 & 8):**
     - `verified/sched.rs` governs cross-domain beat execution with proved acyclicity, global budget soundness, explicit `running` vs. `torn` tracking, single-dispatch-per-beat, Option-A SMI immunity (never blaming a domain for SMI interruptions), `n = 3` non-SMI quarantine, monotonic `LiveSwapSlot` re-admission, and zero torn-column cross-domain reads.
     - Cross-domain data flow maps `DOM1`'s output column (`COL_A_PAGE`) strictly `U_RO` into `DOM2_PT` (`USER_RO_COL_VA`), verified via exhaustive 4-level `audit_domain_pml4_exhaustive`, and unmapped (`P=0`) whenever the Producer is torn (enforced in hardware by `#PF(err=0x4)`).
+
+## Block Language v1 Semantics Decisions (Active)
+
+11. **`gather` Out-of-Range Semantics (`SEM-1`, `SEM-3`):**
+    - Out-of-range or negative indices, and short index regions, return `0` (indistinguishable from a real `0`). `dst` may not alias input regions.
+12. **`scatter` Conflict & Footprint Semantics (`SEM-2`, `SEM-3`, `SEM-4`):**
+    - Sequential last-write-wins in source index order `0..len`. Out-of-range indices are dropped; a short value region reads `0`. Because untouched cells in `dst` are preserved, `dst` belongs to the read footprint. Parallel or unordered scatter is forbidden until an injective-index or associative-commutative combine proof exists.
+13. **`scan` Default & Padding (`SEM-3`, `XFORM-3`):**
+    - Surface default is inclusive (`exclusive` and `reverse` are explicit variants). A source shorter than `dst` pads with the reduction identity. Tree scan requires proved `Assoc` + `Identity` lemmas.
+14. **`Q16` Fixed-Point Multiplication (`SEM-3`, `PROP-4`):**
+    - v1 target semantics: exact signed 128-bit product, floor division by `65536` (rounding toward `-inf`), wrapped to `i64`. Multiplicative identity is `65536`, non-associative, and permanently excluded from `RedOp`.
+    - Legacy v0 (`blockc`/`block_ir`) currently wraps at 64 bits before arithmetic right shift (diverging from exact 128-bit outside `±2^31` raw products) until frontend lowering switches to IR v1 in a single atomic commit.
+15. **Program Limits & Rejection Reasons (`SEM-3`):**
+    - v0 (`verified/block_ir.rs`) stays frozen at `32` nodes / `8` columns / `64` rows.
+    - v1 (`verified/block_ir_v1.rs`) supports `16` regions, `1_048_576` elements per region, `32` scalar registers, `512` ops, and `1_000_000` repeat fuel, with named rejection reasons planned.
+16. **Bounded `repeat` & Composition-by-Squaring (`SEM-2`, `XFORM-4`):**
+    - Explicit `fuel` bound (`<= 1_000_000`). On exhaustion, execution stops cleanly in its current state and sets an explicit `fuel_exhausted` flag (to be added to `ExecResult`). Composition-by-squaring is restricted to proved closed families (affine `ax + b` first).
+17. **Atomic Visibility & Restart Safety (`SEM-5`):**
+    - v0 maintains model-level clean-commit linkage in `verified/system_isolation.rs`.
+    - v1 requires read-only input regions + private shadow output regions + a single atomic publish recording `commit_version` so a torn beat publishes nothing and can restart cleanly from the committed inputs.
+18. **`cost <= k` Contracts & Cost Tiers (`COST-1`, `COST-5`):**
+    - Every `cost <= k` contract must name its unit and tier (`Proven` / `Modeled` / `Observed`), distinct from legacy node-count `budget <= N`. v0 x86 model steps (`spec_block_steps`) are `Proven` (under assumption `HW-A`); v1 interpreter units are `Modeled` until a v1 native emitter exists.
+19. **`SortBy` Determinism & Stability (`SEM-2`, `SEM-3`):**
+    - Defined as stable ascending signed key order using original element index as tie-breaker, so exactly one output is valid and any later sort schedule can be proved equivalent. Payload (and tag) regions must equal the key region length.
+20. **`COST-3` vs `COST-4` Optimization Policy:**
+    - Single-block optimization (`block_emit::optimize_block_x86` / `optimize_block_costed`) enforces `COST-3` monotonic x86 model steps (`spec_block_steps` and `spec_block_insn_count` never increase).
+    - Adjacent-block fusion (`compile_fused_adjacent_x86`) is governed by `COST-4` final admission rather than per-block `COST-3`.
+21. **Recorded IR v1 Edge-Case Rules (`SEM-1`, `SEM-3`):**
+    - Signed division by `0` -> `0`; `i64::MIN / -1` -> `i64::MIN`.
+    - Signed remainder by `0` -> `0`; `i64::MIN % -1` -> `0`.
+    - Shift counts (`Shl`, `Shr`, `Sar`) are masked to `0..63`.
+    - Out-of-range or negative `Load` index -> `0`.
+    - Out-of-range `Store` or `Swap` index -> no-op.
+    - Short source region in `MapUn`/`MapBin` -> missing inputs read as `0`.
+    - Short source region in `Scan` -> missing inputs read as reduction identity.
+    - Empty `Reduce` -> reduction identity.
+    - `Compact` preserves source order, truncates to `dst` capacity, and leaves unused `dst` suffix untouched.
+    - `Repeat` fuel exhaustion stops cleanly (and sets `fuel_exhausted` once wired).

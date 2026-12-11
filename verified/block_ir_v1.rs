@@ -1435,7 +1435,7 @@ pub open spec fn spec_op_single_work(op: OpV1, regions: Seq<RegionDesc>) -> nat 
         OpV1::SortBy { key, .. } =>
             if (key as int) < MAX_REGIONS {
                 let n = regions[key as int].len as nat;
-                // Heapsort worst-case sift steps <= 1 + 2 * n * (ceil_log2(n) + 1) + n
+                // Heapsort worst-case sift steps <= 1 + 3 * n * (ceil_log2(n) + 1)
                 1nat + 3nat * n * (spec_ceil_log2(n) + 1nat)
             } else {
                 1nat

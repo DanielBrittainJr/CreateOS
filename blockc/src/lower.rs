@@ -2,12 +2,12 @@
 //! plus live-interval inspection, beat fusion eligibility, and auto-derived Permission Cards.
 //!
 //! Zero unverified algebraic rewrites happen here: every optimization and fusion
-//! is delegated strictly to Verus-verified `block_ir::optimize_block`,
+//! is delegated strictly to Verus-verified `block_emit::optimize_block_x86`,
 //! `block_ir::fuse_adjacent_in_beat`, and `block_emit::compile_fused_adjacent_x86`.
 
-use block_emit::{compile_fused_adjacent_x86, emit_block_x86, EmittedBlock};
+use block_emit::{compile_fused_adjacent_x86, emit_block_x86, optimize_block_x86, EmittedBlock};
 use block_ir::{
-    derive_system_context, fuse_adjacent_in_beat, optimize_block, BlockIr, ExprNode, FusionReject,
+    derive_system_context, fuse_adjacent_in_beat, BlockIr, ExprNode, FusionReject,
     IrReject, SystemContext, MAX_COLS, MAX_NODES,
 };
 
@@ -574,12 +574,13 @@ pub fn compile_beat(
             }
         }
 
-        let ir = if enable_opt {
-            optimize_block(&raw_blocks[i])
+        let (ir, eb) = if enable_opt {
+            optimize_block_x86(&raw_blocks[i])
         } else {
-            raw_blocks[i]
+            let r = raw_blocks[i];
+            let e = emit_block_x86(&r);
+            (r, e)
         };
-        let eb = emit_block_x86(&ir);
         out.push(CompiledBeatStep {
             label: if enable_opt {
                 format!("opt({})", names[i])

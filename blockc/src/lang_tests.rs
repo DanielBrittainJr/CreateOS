@@ -12,9 +12,10 @@
 
 use std::collections::HashMap;
 
-use block_emit::{compile_fused_adjacent_x86, emit_block_x86};
+use block_emit::{compile_fused_adjacent_x86, emit_block_x86, optimize_block_x86};
 use block_ir::{
-    fuse_adjacent_in_beat, interp_block, optimize_block, BlockIr, MAX_COLS, MAX_ROWS,
+    fuse_adjacent_in_beat, interp_block, optimize_block, BlockIr, ExprNode, MAX_COLS, MAX_NODES,
+    MAX_ROWS,
 };
 
 use crate::ast::{BlockDecl, ProgramAst, TopItem};
@@ -109,6 +110,8 @@ pub fn run_all_lang_tests() -> Result<(), String> {
     test_step2_v1_surface_update_and_examples()?;
     test_step3_q16_and_signed_builtins()?;
     println!("  [PASS] Step 2 Block Language v1 (`table`, `const`, `for each`, `read`/`update`/`prev`, `if/else`, E0225, 4-col blackhole) 3-way verified on silicon.");
+    test_cost3_optimize_block_x86_blocks_regression()?;
+    println!("  [PASS] COST-3 x86 monotonicity: optimize_block_x86 blocks 7-node register-pressure regression on live silicon.");
     Ok(())
 }
 
@@ -1513,5 +1516,88 @@ block bad for each b in balls {
         "E0229",
     )?;
     println!("  [PASS] `E0229` fixed-point mismatch guards verified.");
+    Ok(())
+}
+
+/// COST-3 regression witness (7-node block where IR-only `optimize_block` folds
+/// `Or(u64::MAX, x)` and worsens register-planner x86 instruction count from 15 to 16).
+/// Verifies that:
+///   1. Raw `optimize_block` indeed regresses emitted x86 `insn_count`.
+///   2. `optimize_block_x86` rejects the regression and returns `<=` insns and `<=` frame cost.
+///   3. The emitted x86-64 machine code runs bit-exact on live silicon across `MAX_ROWS`.
+fn test_cost3_optimize_block_x86_blocks_regression() -> Result<(), String> {
+    let mut nodes = [ExprNode::Const(0); MAX_NODES];
+    nodes[0] = ExprNode::ReadCol(0);
+    nodes[1] = ExprNode::Const(u64::MAX);
+    nodes[2] = ExprNode::Sub(0, 1);
+    nodes[3] = ExprNode::Or(1, 0);
+    nodes[4] = ExprNode::Mul(0, 0);
+    nodes[5] = ExprNode::Eq(3, 4);
+    nodes[6] = ExprNode::Eq(2, 5);
+
+    let raw = BlockIr::new(nodes, 7, 0b0000_0001, 1, 1, 0b0000_0011)
+        .map_err(|_| "COST-3 witness BlockIr::new failed".to_string())?;
+
+    let eb_raw = emit_block_x86(&raw);
+    let ir_opt_raw = optimize_block(&raw);
+    let eb_opt_raw = emit_block_x86(&ir_opt_raw);
+
+    if eb_opt_raw.insn_count() <= eb_raw.insn_count() {
+        return Err(format!(
+            "COST-3 witness expected raw optimize_block to regress insn_count, got raw={} vs opt_raw={}",
+            eb_raw.insn_count(),
+            eb_opt_raw.insn_count()
+        ));
+    }
+
+    let (costed_ir, eb_costed) = optimize_block_x86(&raw);
+    if eb_costed.insn_count() > eb_raw.insn_count() {
+        return Err(format!(
+            "COST-3 optimize_block_x86 regressed insn_count: raw={} vs costed={}",
+            eb_raw.insn_count(),
+            eb_costed.insn_count()
+        ));
+    }
+    if eb_costed.has_frame() && !eb_raw.has_frame() {
+        return Err("COST-3 optimize_block_x86 introduced a stack frame where raw had none".into());
+    }
+    if costed_ir.node_count() != raw.node_count() {
+        return Err(format!(
+            "COST-3 optimize_block_x86 expected fallback to raw 7 nodes, got {}",
+            costed_ir.node_count()
+        ));
+    }
+
+    let mut hw = GuardedTable::new_zeroed();
+    let sample_inputs: [u64; 8] = [0, 1, 2, 42, 0x1234_5678, i64::MAX as u64, u64::MAX - 1, u64::MAX];
+    for r in 0..MAX_ROWS {
+        hw.cols[0][r] = sample_inputs[r % sample_inputs.len()].wrapping_add(r as u64);
+        hw.cols[1][r] = 0xDEAD_BEEF_CAFE_BABEu64 ^ (r as u64);
+    }
+    let mut ref_ts = hw.to_verified_table(MAX_ROWS);
+    let _ = interp_block(&raw, &mut ref_ts);
+
+    let ex = ExecBlock::from_emitted(&eb_costed)?;
+    ex.call(&mut hw.cols, MAX_ROWS);
+    hw.check_guards()?;
+
+    for c in 0..MAX_COLS {
+        for r in 0..MAX_ROWS {
+            if hw.cols[c][r] != ref_ts.get(c, r).unwrap() {
+                return Err(format!(
+                    "COST-3 silicon mismatch at col={c} row={r}: hw={:#x} vs ref={:#x}",
+                    hw.cols[c][r],
+                    ref_ts.get(c, r).unwrap()
+                ));
+            }
+        }
+    }
+    println!(
+        "    COST-3 witness insns: raw={} -> opt_raw={} (regressed) -> optimize_block_x86={} (guarded, has_frame={})",
+        eb_raw.insn_count(),
+        eb_opt_raw.insn_count(),
+        eb_costed.insn_count(),
+        eb_costed.has_frame()
+    );
     Ok(())
 }

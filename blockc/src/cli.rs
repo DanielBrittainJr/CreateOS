@@ -7,8 +7,8 @@
 use std::fs;
 use std::io::Read;
 
-use block_emit::emit_block_x86;
-use block_ir::{interp_block, optimize_block, MAX_COLS, MAX_ROWS};
+use block_emit::{emit_block_x86, optimize_block_x86};
+use block_ir::{interp_block, MAX_COLS, MAX_ROWS};
 
 use crate::lower::{
     compile_beat, compute_live_intervals, format_col_mask, lower_program, print_permission_card,
@@ -305,12 +305,11 @@ pub fn cmd_compile(args: &[String]) -> Result<(), String> {
     if lowered.beats.is_empty() {
         println!("\n=== Compiled Standalone Blocks (x86-64 Verified) ===");
         for lb in &lowered.blocks {
-            let ir = if flags.enable_opt {
-                optimize_block(&lb.ir)
+            let (ir, eb) = if flags.enable_opt {
+                optimize_block_x86(&lb.ir)
             } else {
-                lb.ir
+                (lb.ir, emit_block_x86(&lb.ir))
             };
-            let eb = emit_block_x86(&ir);
             println!(
                 "  [{}] nodes={} -> {}B, {} insns, digest={:#018x}",
                 lb.name,
@@ -368,12 +367,11 @@ pub fn cmd_run(args: &[String]) -> Result<(), String> {
         }
         let mut execs = Vec::new();
         for lb in &lowered.blocks {
-            let opt_ir = if flags.enable_opt {
-                optimize_block(&lb.ir)
+            let (_opt_ir, eb) = if flags.enable_opt {
+                optimize_block_x86(&lb.ir)
             } else {
-                lb.ir
+                (lb.ir, emit_block_x86(&lb.ir))
             };
-            let eb = emit_block_x86(&opt_ir);
             // Reference interpreter ALWAYS executes raw `lb.ir` so optimization is verified too.
             execs.push((lb.ir, ExecBlock::from_emitted(&eb)?));
         }
@@ -546,8 +544,11 @@ pub fn cmd_trace(args: &[String]) -> Result<(), String> {
     if lowered.beats.is_empty() {
         let mut execs = Vec::new();
         for lb in &lowered.blocks {
-            let opt_ir = if flags.enable_opt { optimize_block(&lb.ir) } else { lb.ir };
-            let eb = emit_block_x86(&opt_ir);
+            let (_opt_ir, eb) = if flags.enable_opt {
+                optimize_block_x86(&lb.ir)
+            } else {
+                (lb.ir, emit_block_x86(&lb.ir))
+            };
             total_bytes += eb.len();
             total_insns += eb.insn_count();
             execs.push((lb.ir, ExecBlock::from_emitted(&eb)?));
@@ -720,8 +721,11 @@ pub fn cmd_glass(args: &[String]) -> Result<(), String> {
     println!("------------------------------------------------------------------------");
     if lowered.beats.is_empty() {
         for lb in &lowered.blocks {
-            let ir = if flags.enable_opt { optimize_block(&lb.ir) } else { lb.ir };
-            let eb = emit_block_x86(&ir);
+            let (_ir, eb) = if flags.enable_opt {
+                optimize_block_x86(&lb.ir)
+            } else {
+                (lb.ir, emit_block_x86(&lb.ir))
+            };
             println!(
                 "  [{}] {}B, {} insns, digest={:#018x}",
                 lb.name,

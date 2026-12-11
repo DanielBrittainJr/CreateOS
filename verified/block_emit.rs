@@ -5489,6 +5489,265 @@ pub open spec fn spec_live_inv(
         ==> read_alloc_loc(st, plan.loc@[j]) == eval_node(b.nodes_spec(), j, orig_s, row)
 }
 
+proof fn lemma_step_bin_node_reg_a(
+    code: Seq<u8>,
+    st: X86State,
+    op: BinAluOp,
+    dr: RegId,
+    b_loc: AllocLoc,
+    va: u64,
+    vb: u64,
+    has_frame: bool,
+    num_spills: u8,
+)
+    requires
+        !st.halted && !st.faulted,
+        (num_spills as int) <= MAX_NODES,
+        has_frame == (num_spills > 0u8),
+        st.rsp == (if has_frame { -FRAME_BYTES } else { 0int }),
+        st.scratch.len() == MAX_NODES,
+        match b_loc { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < (num_spills as int) },
+        read_alloc_loc(st, AllocLoc::Reg(dr)) == va,
+        read_alloc_loc(st, b_loc) == vb,
+        matches_at(code, st.rip as int, insn_alu_loc(op, to_phys(dr), b_loc)),
+    ensures ({
+        let dst = AllocLoc::Reg(dr);
+        let seq_bytes = insn_alu_loc(op, to_phys(dr), b_loc);
+        let st_next = spec_exec_x86(code, st, 1nat);
+        &&& !st_next.halted && !st_next.faulted
+        &&& st_next.rip == (st.rip + seq_bytes.len()) as nat
+        &&& st_next.rsp == st.rsp
+        &&& st_next.r8 == st.r8
+        &&& st_next.r9 == st.r9
+        &&& st_next.table == st.table
+        &&& st_next.scratch.len() == MAX_NODES
+        &&& read_alloc_loc(st_next, dst) == eval_bin_op(op, va, vb)
+        &&& forall|other: AllocLoc| other != dst && (match other { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < MAX_NODES })
+            ==> read_alloc_loc(st_next, other) == read_alloc_loc(st, other)
+    }),
+{
+    lemma_exec_step(code, st, 1nat);
+    lemma_step_alu_loc(code, st, op, to_phys(dr), b_loc);
+}
+
+proof fn lemma_step_bin_node_reg_b_comm(
+    code: Seq<u8>,
+    st: X86State,
+    op: BinAluOp,
+    dr: RegId,
+    a_loc: AllocLoc,
+    va: u64,
+    vb: u64,
+    has_frame: bool,
+    num_spills: u8,
+)
+    requires
+        !st.halted && !st.faulted,
+        bin_op_comm(op),
+        (num_spills as int) <= MAX_NODES,
+        has_frame == (num_spills > 0u8),
+        st.rsp == (if has_frame { -FRAME_BYTES } else { 0int }),
+        st.scratch.len() == MAX_NODES,
+        match a_loc { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < (num_spills as int) },
+        read_alloc_loc(st, a_loc) == va,
+        read_alloc_loc(st, AllocLoc::Reg(dr)) == vb,
+        matches_at(code, st.rip as int, insn_alu_loc(op, to_phys(dr), a_loc)),
+    ensures ({
+        let dst = AllocLoc::Reg(dr);
+        let seq_bytes = insn_alu_loc(op, to_phys(dr), a_loc);
+        let st_next = spec_exec_x86(code, st, 1nat);
+        &&& !st_next.halted && !st_next.faulted
+        &&& st_next.rip == (st.rip + seq_bytes.len()) as nat
+        &&& st_next.rsp == st.rsp
+        &&& st_next.r8 == st.r8
+        &&& st_next.r9 == st.r9
+        &&& st_next.table == st.table
+        &&& st_next.scratch.len() == MAX_NODES
+        &&& read_alloc_loc(st_next, dst) == eval_bin_op(op, va, vb)
+        &&& forall|other: AllocLoc| other != dst && (match other { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < MAX_NODES })
+            ==> read_alloc_loc(st_next, other) == read_alloc_loc(st, other)
+    }),
+{
+    lemma_exec_step(code, st, 1nat);
+    lemma_step_alu_loc(code, st, op, to_phys(dr), a_loc);
+    lemma_bin_op_comm(op, va, vb);
+}
+
+proof fn lemma_step_bin_node_reg_b_anti(
+    code: Seq<u8>,
+    st: X86State,
+    op: BinAluOp,
+    dr: RegId,
+    a_loc: AllocLoc,
+    va: u64,
+    vb: u64,
+    has_frame: bool,
+    num_spills: u8,
+)
+    requires
+        !st.halted && !st.faulted,
+        (num_spills as int) <= MAX_NODES,
+        has_frame == (num_spills > 0u8),
+        st.rsp == (if has_frame { -FRAME_BYTES } else { 0int }),
+        st.scratch.len() == MAX_NODES,
+        match a_loc { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < (num_spills as int) },
+        read_alloc_loc(st, a_loc) == va,
+        read_alloc_loc(st, AllocLoc::Reg(dr)) == vb,
+        matches_at(
+            code,
+            st.rip as int,
+            insn_load_loc(PhysReg::R10, a_loc) + insn_alu_reg(op, PhysReg::R10, to_phys(dr)) + insn_mov_reg(to_phys(dr), PhysReg::R10),
+        ),
+    ensures ({
+        let dst = AllocLoc::Reg(dr);
+        let d = to_phys(dr);
+        let seq_bytes = insn_load_loc(PhysReg::R10, a_loc) + insn_alu_reg(op, PhysReg::R10, d) + insn_mov_reg(d, PhysReg::R10);
+        let st_next = spec_exec_x86(code, st, 3nat);
+        &&& !st_next.halted && !st_next.faulted
+        &&& st_next.rip == (st.rip + seq_bytes.len()) as nat
+        &&& st_next.rsp == st.rsp
+        &&& st_next.r8 == st.r8
+        &&& st_next.r9 == st.r9
+        &&& st_next.table == st.table
+        &&& st_next.scratch.len() == MAX_NODES
+        &&& read_alloc_loc(st_next, dst) == eval_bin_op(op, va, vb)
+        &&& forall|other: AllocLoc| other != dst && (match other { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < MAX_NODES })
+            ==> read_alloc_loc(st_next, other) == read_alloc_loc(st, other)
+    }),
+{
+    let pos = st.rip as int;
+    let d = to_phys(dr);
+    let s1 = insn_load_loc(PhysReg::R10, a_loc);
+    let s2 = insn_alu_reg(op, PhysReg::R10, d);
+    let s3 = insn_mov_reg(d, PhysReg::R10);
+    lemma_matches_at_concat(code, pos, s1 + s2, s3);
+    lemma_matches_at_concat(code, pos, s1, s2);
+    lemma_exec_step(code, st, 3nat);
+    lemma_step_load_loc(code, st, PhysReg::R10, a_loc);
+    let st1 = spec_step_x86(code, st);
+    lemma_exec_step(code, st1, 2nat);
+    lemma_step_alu_reg(code, st1, op, PhysReg::R10, d);
+    let st2 = spec_step_x86(code, st1);
+    lemma_exec_step(code, st2, 1nat);
+    lemma_step_mov_reg(code, st2, d, PhysReg::R10);
+}
+
+proof fn lemma_step_bin_node_reg_fresh(
+    code: Seq<u8>,
+    st: X86State,
+    op: BinAluOp,
+    dr: RegId,
+    a_loc: AllocLoc,
+    b_loc: AllocLoc,
+    va: u64,
+    vb: u64,
+    has_frame: bool,
+    num_spills: u8,
+)
+    requires
+        !st.halted && !st.faulted,
+        (num_spills as int) <= MAX_NODES,
+        has_frame == (num_spills > 0u8),
+        st.rsp == (if has_frame { -FRAME_BYTES } else { 0int }),
+        st.scratch.len() == MAX_NODES,
+        a_loc != AllocLoc::Reg(dr),
+        b_loc != AllocLoc::Reg(dr),
+        match a_loc { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < (num_spills as int) },
+        match b_loc { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < (num_spills as int) },
+        read_alloc_loc(st, a_loc) == va,
+        read_alloc_loc(st, b_loc) == vb,
+        matches_at(code, st.rip as int, insn_load_loc(to_phys(dr), a_loc) + insn_alu_loc(op, to_phys(dr), b_loc)),
+    ensures ({
+        let dst = AllocLoc::Reg(dr);
+        let d = to_phys(dr);
+        let seq_bytes = insn_load_loc(d, a_loc) + insn_alu_loc(op, d, b_loc);
+        let st_next = spec_exec_x86(code, st, 2nat);
+        &&& !st_next.halted && !st_next.faulted
+        &&& st_next.rip == (st.rip + seq_bytes.len()) as nat
+        &&& st_next.rsp == st.rsp
+        &&& st_next.r8 == st.r8
+        &&& st_next.r9 == st.r9
+        &&& st_next.table == st.table
+        &&& st_next.scratch.len() == MAX_NODES
+        &&& read_alloc_loc(st_next, dst) == eval_bin_op(op, va, vb)
+        &&& forall|other: AllocLoc| other != dst && (match other { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < MAX_NODES })
+            ==> read_alloc_loc(st_next, other) == read_alloc_loc(st, other)
+    }),
+{
+    let pos = st.rip as int;
+    let d = to_phys(dr);
+    let s1 = insn_load_loc(d, a_loc);
+    let s2 = insn_alu_loc(op, d, b_loc);
+    lemma_matches_at_concat(code, pos, s1, s2);
+    lemma_exec_step(code, st, 2nat);
+    lemma_step_load_loc(code, st, d, a_loc);
+    let st1 = spec_step_x86(code, st);
+    assert(read_alloc_loc(st1, b_loc) == vb);
+    lemma_exec_step(code, st1, 1nat);
+    lemma_step_alu_loc(code, st1, op, d, b_loc);
+}
+
+proof fn lemma_step_bin_node_spill(
+    code: Seq<u8>,
+    st: X86State,
+    op: BinAluOp,
+    ds: u8,
+    a_loc: AllocLoc,
+    b_loc: AllocLoc,
+    va: u64,
+    vb: u64,
+    has_frame: bool,
+    num_spills: u8,
+)
+    requires
+        !st.halted && !st.faulted,
+        (num_spills as int) <= MAX_NODES,
+        has_frame == (num_spills > 0u8),
+        st.rsp == (if has_frame { -FRAME_BYTES } else { 0int }),
+        st.scratch.len() == MAX_NODES,
+        (ds as int) < (num_spills as int),
+        match a_loc { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < (num_spills as int) },
+        match b_loc { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < (num_spills as int) },
+        read_alloc_loc(st, a_loc) == va,
+        read_alloc_loc(st, b_loc) == vb,
+        matches_at(
+            code,
+            st.rip as int,
+            insn_load_loc(PhysReg::R10, a_loc) + insn_alu_loc(op, PhysReg::R10, b_loc) + insn_store_spill(PhysReg::R10, ds as nat),
+        ),
+    ensures ({
+        let dst = AllocLoc::Spill(ds);
+        let seq_bytes = insn_load_loc(PhysReg::R10, a_loc) + insn_alu_loc(op, PhysReg::R10, b_loc) + insn_store_spill(PhysReg::R10, ds as nat);
+        let st_next = spec_exec_x86(code, st, 3nat);
+        &&& !st_next.halted && !st_next.faulted
+        &&& st_next.rip == (st.rip + seq_bytes.len()) as nat
+        &&& st_next.rsp == st.rsp
+        &&& st_next.r8 == st.r8
+        &&& st_next.r9 == st.r9
+        &&& st_next.table == st.table
+        &&& st_next.scratch.len() == MAX_NODES
+        &&& read_alloc_loc(st_next, dst) == eval_bin_op(op, va, vb)
+        &&& forall|other: AllocLoc| other != dst && (match other { AllocLoc::Reg(_) => true, AllocLoc::Spill(s) => (s as int) < MAX_NODES })
+            ==> read_alloc_loc(st_next, other) == read_alloc_loc(st, other)
+    }),
+{
+    let pos = st.rip as int;
+    let s1 = insn_load_loc(PhysReg::R10, a_loc);
+    let s2 = insn_alu_loc(op, PhysReg::R10, b_loc);
+    let s3 = insn_store_spill(PhysReg::R10, ds as nat);
+    lemma_matches_at_concat(code, pos, s1 + s2, s3);
+    lemma_matches_at_concat(code, pos, s1, s2);
+    lemma_exec_step(code, st, 3nat);
+    lemma_step_load_loc(code, st, PhysReg::R10, a_loc);
+    let st1 = spec_step_x86(code, st);
+    assert(read_alloc_loc(st1, b_loc) == vb);
+    lemma_exec_step(code, st1, 2nat);
+    lemma_step_alu_loc(code, st1, op, PhysReg::R10, b_loc);
+    let st2 = spec_step_x86(code, st1);
+    lemma_exec_step(code, st2, 1nat);
+    lemma_step_store_spill(code, st2, PhysReg::R10, ds as nat);
+}
+
 proof fn lemma_step_bin_node_plan(
     code: Seq<u8>,
     st: X86State,
@@ -5567,58 +5826,20 @@ proof fn lemma_step_bin_node_plan(
             ==> read_alloc_loc(st_next, other) == read_alloc_loc(st, other)
     }),
 {
-    let pos = st.rip as int;
     match dst {
         AllocLoc::Reg(dr) => {
-            let d = to_phys(dr);
             if a_loc == dst {
-                lemma_exec_step(code, st, 1nat);
-                lemma_step_alu_loc(code, st, op, d, b_loc);
+                lemma_step_bin_node_reg_a(code, st, op, dr, b_loc, va, vb, has_frame, num_spills);
             } else if b_loc == dst && bin_op_comm(op) {
-                lemma_exec_step(code, st, 1nat);
-                lemma_step_alu_loc(code, st, op, d, a_loc);
-                lemma_bin_op_comm(op, va, vb);
+                lemma_step_bin_node_reg_b_comm(code, st, op, dr, a_loc, va, vb, has_frame, num_spills);
             } else if b_loc == dst {
-                let s1 = insn_load_loc(PhysReg::R10, a_loc);
-                let s2 = insn_alu_reg(op, PhysReg::R10, d);
-                let s3 = insn_mov_reg(d, PhysReg::R10);
-                lemma_matches_at_concat(code, pos, s1 + s2, s3);
-                lemma_matches_at_concat(code, pos, s1, s2);
-                lemma_exec_step(code, st, 3nat);
-                lemma_step_load_loc(code, st, PhysReg::R10, a_loc);
-                let st1 = spec_step_x86(code, st);
-                lemma_exec_step(code, st1, 2nat);
-                lemma_step_alu_reg(code, st1, op, PhysReg::R10, d);
-                let st2 = spec_step_x86(code, st1);
-                lemma_exec_step(code, st2, 1nat);
-                lemma_step_mov_reg(code, st2, d, PhysReg::R10);
+                lemma_step_bin_node_reg_b_anti(code, st, op, dr, a_loc, va, vb, has_frame, num_spills);
             } else {
-                let s1 = insn_load_loc(d, a_loc);
-                let s2 = insn_alu_loc(op, d, b_loc);
-                lemma_matches_at_concat(code, pos, s1, s2);
-                lemma_exec_step(code, st, 2nat);
-                lemma_step_load_loc(code, st, d, a_loc);
-                let st1 = spec_step_x86(code, st);
-                assert(read_alloc_loc(st1, b_loc) == vb);
-                lemma_exec_step(code, st1, 1nat);
-                lemma_step_alu_loc(code, st1, op, d, b_loc);
+                lemma_step_bin_node_reg_fresh(code, st, op, dr, a_loc, b_loc, va, vb, has_frame, num_spills);
             }
         }
         AllocLoc::Spill(ds) => {
-            let s1 = insn_load_loc(PhysReg::R10, a_loc);
-            let s2 = insn_alu_loc(op, PhysReg::R10, b_loc);
-            let s3 = insn_store_spill(PhysReg::R10, ds as nat);
-            lemma_matches_at_concat(code, pos, s1 + s2, s3);
-            lemma_matches_at_concat(code, pos, s1, s2);
-            lemma_exec_step(code, st, 3nat);
-            lemma_step_load_loc(code, st, PhysReg::R10, a_loc);
-            let st1 = spec_step_x86(code, st);
-            assert(read_alloc_loc(st1, b_loc) == vb);
-            lemma_exec_step(code, st1, 2nat);
-            lemma_step_alu_loc(code, st1, op, PhysReg::R10, b_loc);
-            let st2 = spec_step_x86(code, st1);
-            lemma_exec_step(code, st2, 1nat);
-            lemma_step_store_spill(code, st2, PhysReg::R10, ds as nat);
+            lemma_step_bin_node_spill(code, st, op, ds, a_loc, b_loc, va, vb, has_frame, num_spills);
         }
     }
 }

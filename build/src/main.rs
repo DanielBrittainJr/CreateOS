@@ -610,8 +610,8 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         ("validator", root.join("verified").join("validator.rs"), 88usize, &["sha256"]),
         ("sched", root.join("verified").join("sched.rs"), 35usize, &["sha256", "validator"]),
         ("sys_gov", root.join("verified").join("sys_gov.rs"), 10usize, &["cap_pt", "sha256", "validator", "sched"]),
-        ("block_ir", root.join("verified").join("block_ir.rs"), 189usize, &[]),
-        ("block_emit", root.join("verified").join("block_emit.rs"), 138usize, &["block_ir", "validator"]),
+        ("block_ir", root.join("verified").join("block_ir.rs"), 213usize, &[]),
+        ("block_emit", root.join("verified").join("block_emit.rs"), 321usize, &["block_ir", "validator"]),
         ("system_isolation", root.join("verified").join("system_isolation.rs"), 70usize, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
@@ -1421,9 +1421,9 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
     println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (block_ir, validator, block_emit) ===");
     let specs: [(&str, usize, &[&str]); 4] = [
         ("sha256", 30usize, &[]),
-        ("block_ir", 189usize, &[]),
+        ("block_ir", 213usize, &[]),
         ("validator", 88usize, &["sha256"]),
-        ("block_emit", 138usize, &["block_ir", "validator"]),
+        ("block_emit", 321usize, &["block_ir", "validator"]),
     ];
     for (cname, min_v, deps) in specs {
         let src_path = root.join("verified").join(format!("{cname}.rs"));
@@ -1518,6 +1518,146 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
     Ok(())
 }
 
+fn run_seed_check(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), String> {
+    let lock_errs = lock.check_all();
+    if !lock_errs.is_empty() {
+        return Err(format!("FAIL Gate 1 tool lock:\n{}", lock_errs.join("\n")));
+    }
+    let crate_name = args
+        .first()
+        .map(|s| s.as_str())
+        .ok_or("seed-check requires <crate> (e.g. block_emit)")?;
+    let mut seeds: Vec<u32> = vec![0, 1, 2, 3, 4];
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seeds" => {
+                let raw = args.get(i + 1).ok_or("missing --seeds value")?;
+                seeds = raw
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse::<u32>().map_err(|_| format!("invalid seed `{s}`")))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if seeds.is_empty() {
+                    return Err("--seeds must list at least one seed".into());
+                }
+                i += 2;
+            }
+            other => return Err(format!("unknown seed-check arg: {other}")),
+        }
+    }
+
+    let (rs_path, deps, min_v): (PathBuf, &[&str], usize) = match crate_name {
+        "block_ir" => (root.join("verified").join("block_ir.rs"), &[], 213),
+        "validator" => (root.join("verified").join("validator.rs"), &["sha256"], 88),
+        "block_emit" => (
+            root.join("verified").join("block_emit.rs"),
+            &["block_ir", "validator"],
+            321,
+        ),
+        "system_isolation" => (
+            root.join("verified").join("system_isolation.rs"),
+            &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"],
+            70,
+        ),
+        other => {
+            return Err(format!(
+                "seed-check unsupported crate `{other}` (supported: block_ir, validator, block_emit, system_isolation)"
+            ))
+        }
+    };
+
+    let os_ver_out = root.join("out").join("verified");
+    let verus_exe = lock
+        .verus_core_files
+        .get("verus.exe")
+        .ok_or("tools.lock missing verus_core/verus.exe")?
+        .path
+        .clone();
+    let z3_exe = lock
+        .verus_core_files
+        .get("z3.exe")
+        .ok_or("tools.lock missing verus_core/z3.exe")?
+        .path
+        .clone();
+
+    for d in deps {
+        let vir = os_ver_out.join(format!("{d}.vir"));
+        let rlib = os_ver_out.join(format!("lib{d}.rlib"));
+        if !vir.exists() || !rlib.exists() {
+            return Err(format!(
+                "missing dependency artifact for `{d}` in {} — run `prove` first",
+                os_ver_out.display()
+            ));
+        }
+    }
+
+    println!("=== [seed-check] {crate_name} across Z3 seeds {seeds:?} (min_verified={min_v}) ===");
+    for seed in seeds {
+        let mut cmd = std::process::Command::new(&verus_exe);
+        for var in [
+            "VERUS_Z3_PATH",
+            "VERUS_SINGULAR_PATH",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "LINK",
+            "_LINK_",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("RUSTUP_TOOLCHAIN", &lock.toolchain_name)
+            .env("VERUS_Z3_PATH", &z3_exe)
+            .arg("--sysroot")
+            .arg(&lock.sysroot_dir)
+            .arg(&rs_path)
+            .args([
+                "--crate-name",
+                crate_name,
+                "--crate-type",
+                "lib",
+                "--triggers-mode",
+                "silent",
+            ]);
+        for d in deps {
+            cmd.arg("--import")
+                .arg(format!("{d}={}", os_ver_out.join(format!("{d}.vir")).display()))
+                .arg("--extern")
+                .arg(format!("{d}={}", os_ver_out.join(format!("lib{d}.rlib")).display()));
+        }
+        if !deps.is_empty() {
+            cmd.arg("-L").arg(format!("dependency={}", os_ver_out.display()));
+        }
+        cmd.arg("--smt-option").arg(format!("smt.random_seed={seed}"));
+
+        let t0 = std::time::Instant::now();
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed to spawn verus for seed {seed}: {e}"))?;
+        let elapsed_ms = t0.elapsed().as_millis();
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let counts = crate::runner::parse_verus_counts(&combined);
+        let ok = out.status.success() && matches!(counts, Some((v, e)) if e == 0 && v >= min_v);
+        match counts {
+            Some((v, e)) => println!(
+                "  [seed={seed}] {} — {v} verified, {e} errors ({elapsed_ms}ms)",
+                if ok { "PASS" } else { "FAIL" }
+            ),
+            None => println!("  [seed={seed}] FAIL — unparseable Verus output ({elapsed_ms}ms)"),
+        }
+        if !ok {
+            return Err(format!("FAIL seed-check {crate_name} on seed={seed}:\n{combined}"));
+        }
+    }
+    println!("PASS: {crate_name} verified cleanly across all requested Z3 seeds.");
+    Ok(())
+}
+
 fn print_usage() {
     eprintln!(
         "Usage: createos-build [--lock <path>] <command>\n\
@@ -1530,6 +1670,7 @@ fn print_usage() {
          \x20 probe-m1b [--no-qemu]\n\
          \x20 spike-ring3 [--no-qemu]\n\
          \x20 blockc [verify|inspect|bench|all]\n\
+         \x20 seed-check <crate> [--seeds 0,1,2,3,4]\n\
          \x20 check-trust <file> [--allow a,b] [--max-asm-lines N] [--ban-std]\n\
          \x20 check-totality <file>\n\
          \x20 check-efi <efi> [--max-frame-bytes N] [--allow-max-ldmxcsr N] [--allow-kpti-xrstor]"
@@ -1604,6 +1745,7 @@ fn real_main() -> Result<(), String> {
             run_spike_ring3(&lock, &root, !no_qemu)
         }
         "blockc" => run_blockc(&lock, &root, rest),
+        "seed-check" => run_seed_check(&lock, &root, rest),
         "check-trust" => {
             let file = PathBuf::from(rest.first().ok_or("check-trust requires <file>")?);
             let mut allow_owned: Vec<String> = Vec::new();

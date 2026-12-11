@@ -271,16 +271,20 @@ impl Expr {
 
     /// Direct AST row evaluator over named column values + lexical `let` bindings (v0 compatible).
     pub fn eval(&self, env: &HashMap<String, u64>) -> Result<u64, String> {
+        let empty_locals = HashMap::new();
         let empty_consts = HashMap::new();
         let empty_tys = HashMap::new();
-        let (v, _) = self.eval_typed(env, env, &empty_consts, &empty_tys, &empty_tys)?;
+        let (v, _) = self.eval_typed(&empty_locals, env, env, &empty_consts, &empty_tys, &empty_tys)?;
         Ok(v)
     }
 
     /// Type-aware AST evaluator supporting `const`, `i64` signed comparisons, `q16` fixed-point, `Field`, `Prev`, and `If`.
+    /// Keeps lexical `let` locals strictly separate from qualified `<row>.<col>` field lookups so a local
+    /// named `x` can never shadow `r.x` (matching `resolve.rs` scope separation).
     pub fn eval_typed(
         &self,
-        curr_env: &HashMap<String, u64>,
+        locals: &HashMap<String, u64>,
+        field_env: &HashMap<String, u64>,
         prev_env: &HashMap<String, u64>,
         consts: &HashMap<String, (u64, EvalTy)>,
         col_tys: &HashMap<String, EvalTy>,
@@ -290,12 +294,11 @@ impl Expr {
             ExprKind::IntLit(v) => Ok((*v, EvalTy::Untyped)),
             ExprKind::FixedLit(v) => Ok((*v, EvalTy::Q16)),
             ExprKind::Ident(name) => {
-                if let Some(&v) = curr_env.get(name) {
-                    let ty = local_tys
-                        .get(name)
-                        .or_else(|| col_tys.get(name))
-                        .copied()
-                        .unwrap_or(EvalTy::Untyped);
+                if let Some(&v) = locals.get(name) {
+                    let ty = local_tys.get(name).copied().unwrap_or(EvalTy::Untyped);
+                    Ok((v, ty))
+                } else if let Some(&v) = field_env.get(name) {
+                    let ty = col_tys.get(name).copied().unwrap_or(EvalTy::Untyped);
                     Ok((v, ty))
                 } else if let Some(&(v, ty)) = consts.get(name) {
                     Ok((v, ty))
@@ -304,7 +307,7 @@ impl Expr {
                 }
             }
             ExprKind::Field { col, .. } => {
-                let v = curr_env
+                let v = field_env
                     .get(col)
                     .copied()
                     .ok_or_else(|| format!("AST eval: unbound column `{col}`"))?;
@@ -320,7 +323,8 @@ impl Expr {
                 Ok((v, ty))
             }
             ExprKind::Unary { op, expr } => {
-                let (v, ty) = expr.eval_typed(curr_env, prev_env, consts, col_tys, local_tys)?;
+                let (v, ty) =
+                    expr.eval_typed(locals, field_env, prev_env, consts, col_tys, local_tys)?;
                 Ok(match op {
                     UnaryOp::Neg => (
                         0u64.wrapping_sub(v),
@@ -330,8 +334,10 @@ impl Expr {
                 })
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                let (a, ta) = lhs.eval_typed(curr_env, prev_env, consts, col_tys, local_tys)?;
-                let (b, tb) = rhs.eval_typed(curr_env, prev_env, consts, col_tys, local_tys)?;
+                let (a, ta) =
+                    lhs.eval_typed(locals, field_env, prev_env, consts, col_tys, local_tys)?;
+                let (b, tb) =
+                    rhs.eval_typed(locals, field_env, prev_env, consts, col_tys, local_tys)?;
                 let merged = ta.merge(tb);
                 let signed = merged.is_signed();
                 let res = match op {
@@ -391,11 +397,12 @@ impl Expr {
                 then_expr,
                 else_expr,
             } => {
-                let (c, _) = cond.eval_typed(curr_env, prev_env, consts, col_tys, local_tys)?;
-                let (t, tt) =
-                    then_expr.eval_typed(curr_env, prev_env, consts, col_tys, local_tys)?;
-                let (e, et) =
-                    else_expr.eval_typed(curr_env, prev_env, consts, col_tys, local_tys)?;
+                let (c, _) =
+                    cond.eval_typed(locals, field_env, prev_env, consts, col_tys, local_tys)?;
+                let (t, tt) = then_expr
+                    .eval_typed(locals, field_env, prev_env, consts, col_tys, local_tys)?;
+                let (e, et) = else_expr
+                    .eval_typed(locals, field_env, prev_env, consts, col_tys, local_tys)?;
                 Ok((if c != 0 { t } else { e }, tt.merge(et)))
             }
             ExprKind::Call { name, args } => {
@@ -404,7 +411,7 @@ impl Expr {
                 let mut merged = EvalTy::Untyped;
                 for a in args {
                     let (v, ty) =
-                        a.eval_typed(curr_env, prev_env, consts, col_tys, local_tys)?;
+                        a.eval_typed(locals, field_env, prev_env, consts, col_tys, local_tys)?;
                     vals.push(v);
                     arg_tys.push(ty);
                     merged = merged.merge(ty);
@@ -516,32 +523,33 @@ impl BlockDecl {
         consts: &HashMap<String, (u64, EvalTy)>,
         col_tys: &HashMap<String, EvalTy>,
     ) -> Result<u64, String> {
-        let mut env = curr_cols.clone();
+        let mut field_env = curr_cols.clone();
         // Inside an `update` block, reading the target column sees `prev_cols`, and
         // any column declared via `read prev(...)` sees `prev_cols`.
         if let Some(v1) = &self.v1 {
             if v1.is_update {
                 if let Some(&pv) = prev_cols.get(&self.out_port.0) {
-                    env.insert(self.out_port.0.clone(), pv);
+                    field_env.insert(self.out_port.0.clone(), pv);
                 }
             }
             for (cname, _) in &v1.read_prev {
                 if let Some(&pv) = prev_cols.get(cname) {
-                    env.insert(cname.clone(), pv);
+                    field_env.insert(cname.clone(), pv);
                 }
             }
         }
+        let mut locals: HashMap<String, u64> = HashMap::new();
         let mut local_tys: HashMap<String, EvalTy> = HashMap::new();
         for stmt in &self.lets {
             let (v, ty) = stmt
                 .rhs
-                .eval_typed(&env, prev_cols, consts, col_tys, &local_tys)?;
-            env.insert(stmt.name.clone(), v);
+                .eval_typed(&locals, &field_env, prev_cols, consts, col_tys, &local_tys)?;
+            locals.insert(stmt.name.clone(), v);
             local_tys.insert(stmt.name.clone(), ty);
         }
         let (ret, _) = self
             .ret_expr
-            .eval_typed(&env, prev_cols, consts, col_tys, &local_tys)?;
+            .eval_typed(&locals, &field_env, prev_cols, consts, col_tys, &local_tys)?;
         Ok(ret)
     }
 }
@@ -565,7 +573,9 @@ impl ProgramAst {
         for item in &self.items {
             match item {
                 TopItem::Const(c) => {
-                    let (v, ty) = c.expr.eval_typed(&empty, &empty, &consts, &col_tys, &empty_t)?;
+                    let (v, ty) = c
+                        .expr
+                        .eval_typed(&empty, &empty, &empty, &consts, &col_tys, &empty_t)?;
                     consts.insert(c.name.clone(), (v, ty));
                 }
                 TopItem::Schema(sc) => {

@@ -11,8 +11,8 @@ use block_emit::{emit_block_x86, optimize_block_x86};
 use block_ir::{interp_block, MAX_COLS, MAX_ROWS};
 
 use crate::lower::{
-    compile_beat, compute_live_intervals, format_col_mask, lower_program, print_permission_card,
-    LowerOptions, LoweredProgram,
+    compile_beat, compile_beat_with_observers, compute_live_intervals, format_col_mask,
+    lower_program, print_permission_card, LowerOptions, LoweredProgram,
 };
 use crate::lexer::MAX_SOURCE_BYTES;
 use crate::parser::parse;
@@ -66,10 +66,10 @@ fn parse_cli_flags(sub: &str, args: &[String]) -> Result<CliFlags, String> {
             }
             "--beats" => {
                 i += 1;
-                let s = args.get(i).ok_or("--beats requires an integer >= 1")?;
+                let s = args.get(i).ok_or("--beats requires an integer 1..=1000000")?;
                 beats = s.parse::<usize>().map_err(|_| format!("invalid --beats `{s}`"))?;
-                if beats == 0 {
-                    return Err("--beats must be >= 1".into());
+                if beats == 0 || beats > 1_000_000 {
+                    return Err("--beats must be within 1..=1000000".into());
                 }
             }
             "--beat" => {
@@ -253,6 +253,38 @@ fn load_and_lower(flags: &CliFlags) -> Result<(String, crate::ast::ProgramAst, L
     Ok((src, ast, lowered))
 }
 
+fn select_beat<'a>(
+    lowered: &'a LoweredProgram,
+    flags: &CliFlags,
+) -> Result<(usize, &'a crate::resolve::ResolvedBeat), String> {
+    match &flags.beat {
+        Some(name) => lowered
+            .beats
+            .iter()
+            .enumerate()
+            .find(|(_, b)| b.name == *name)
+            .ok_or_else(|| {
+                let avail: Vec<&str> = lowered.beats.iter().map(|b| b.name.as_str()).collect();
+                format!(
+                    "unknown --beat `{name}` in `{}` (available: {})",
+                    flags.path,
+                    avail.join(", ")
+                )
+            }),
+        None => {
+            if lowered.beats.len() > 1 {
+                let avail: Vec<&str> = lowered.beats.iter().map(|b| b.name.as_str()).collect();
+                return Err(format!(
+                    "`{}` defines multiple beats ({}); specify --beat <name>",
+                    flags.path,
+                    avail.join(", ")
+                ));
+            }
+            Ok((0, &lowered.beats[0]))
+        }
+    }
+}
+
 pub fn cmd_check(args: &[String]) -> Result<(), String> {
     let flags = parse_cli_flags("check", args)?;
     let (_, _, lowered) = load_and_lower(&flags)?;
@@ -375,53 +407,26 @@ pub fn cmd_run(args: &[String]) -> Result<(), String> {
             // Reference interpreter ALWAYS executes raw `lb.ir` so optimization is verified too.
             execs.push((lb.ir, ExecBlock::from_emitted(&eb)?));
         }
-        for _ in 0..flags.beats {
+        for beat_idx in 0..flags.beats {
             for (raw_ir, ex) in &execs {
                 let _ = interp_block(raw_ir, &mut ref_ts);
                 ex.call(&mut hw.cols, flags.rows);
                 hw.check_guards()?;
             }
-        }
-        // Verify bit-for-bit match against verified interpreter on all columns
-        for c in 0..MAX_COLS {
-            for r in 0..MAX_ROWS {
-                if hw.cols[c][r] != ref_ts.get(c, r).unwrap() {
-                    return Err(format!("silicon mismatch at col={c} row={r}"));
+            // Verify bit-for-bit match against verified interpreter on all columns after every beat
+            for c in 0..MAX_COLS {
+                for r in 0..MAX_ROWS {
+                    if hw.cols[c][r] != ref_ts.get(c, r).unwrap() {
+                        return Err(format!(
+                            "silicon mismatch at beat={} col={c} row={r}",
+                            beat_idx + 1
+                        ));
+                    }
                 }
             }
         }
     } else {
-        let bt = match &flags.beat {
-            Some(name) => lowered
-                .beats
-                .iter()
-                .find(|b| b.name == *name)
-                .ok_or_else(|| {
-                    let avail: Vec<&str> = lowered.beats.iter().map(|b| b.name.as_str()).collect();
-                    format!(
-                        "unknown --beat `{name}` in `{}` (available: {})",
-                        flags.path,
-                        avail.join(", ")
-                    )
-                })?,
-            None => {
-                if lowered.beats.len() > 1 {
-                    let avail: Vec<&str> = lowered.beats.iter().map(|b| b.name.as_str()).collect();
-                    return Err(format!(
-                        "`{}` defines multiple beats ({}); specify --beat <name>",
-                        flags.path,
-                        avail.join(", ")
-                    ));
-                }
-                &lowered.beats[0]
-            }
-        };
-
-        let bt_idx = lowered
-            .beats
-            .iter()
-            .position(|b| b.name == bt.name)
-            .unwrap_or(0);
+        let (bt_idx, bt) = select_beat(&lowered, &flags)?;
         let raw_steps: Vec<_> = lowered.steps_for_beat(bt_idx).iter().map(|s| s.ir).collect();
         let compiled = compile_beat(&lowered, bt, flags.enable_opt, flags.enable_fuse)?;
         let mut execs = Vec::new();
@@ -432,7 +437,10 @@ pub fn cmd_run(args: &[String]) -> Result<(), String> {
             execs.push(ExecBlock::from_emitted(&st.emitted)?);
         }
 
-        for _ in 0..flags.beats {
+        // Verify bit-for-bit observational equivalence on all observable AND non-eliminated columns
+        // after EVERY beat (never only at the end).
+        let obs = bt.exported_mask | bt.effective_pre_mask;
+        for beat_num in 0..flags.beats {
             for ir in &raw_steps {
                 let _ = interp_block(ir, &mut ref_ts);
             }
@@ -440,24 +448,20 @@ pub fn cmd_run(args: &[String]) -> Result<(), String> {
                 ex.call(&mut hw.cols, flags.rows);
                 hw.check_guards()?;
             }
-        }
-
-        // Verify bit-for-bit observational equivalence on all observable AND non-eliminated columns.
-        // Never reinterpret `obs == 0` as `0xFF`: verified fusion may legitimately eliminate
-        // non-observable intermediate columns.
-        let obs = bt.exported_mask | bt.effective_pre_mask;
-        for c in 0..MAX_COLS {
-            let bit = 1u8 << (c as u8);
-            let must_match = (obs & bit) != 0 || (eliminated_mask & bit) == 0;
-            if must_match {
-                for r in 0..MAX_ROWS {
-                    let got = hw.cols[c][r];
-                    let exp = ref_ts.get(c, r).unwrap();
-                    if got != exp {
-                        return Err(format!(
-                            "beat `{}` observable mismatch at col={c} row={r}: hw={got:#018x} ref={exp:#018x}",
-                            bt.name
-                        ));
+            for c in 0..MAX_COLS {
+                let bit = 1u8 << (c as u8);
+                let must_match = (obs & bit) != 0 || (eliminated_mask & bit) == 0;
+                if must_match {
+                    for r in 0..MAX_ROWS {
+                        let got = hw.cols[c][r];
+                        let exp = ref_ts.get(c, r).unwrap();
+                        if got != exp {
+                            return Err(format!(
+                                "beat `{}` observable mismatch at beat={} col={c} row={r}: hw={got:#018x} ref={exp:#018x}",
+                                bt.name,
+                                beat_num + 1
+                            ));
+                        }
                     }
                 }
             }
@@ -517,6 +521,7 @@ pub fn cmd_trace(args: &[String]) -> Result<(), String> {
     let mut ref_ts = hw.to_verified_table(flags.rows);
 
     let mut cols_to_record: Vec<(usize, String, crate::ast::ColType)> = Vec::new();
+    let mut recorded_mask = 0u8;
     for c in 0..MAX_COLS {
         if lowered.schema.is_shadow_slot(c) {
             continue;
@@ -525,6 +530,7 @@ pub fn cmd_trace(args: &[String]) -> Result<(), String> {
             let bit = 1u8 << (c as u8);
             if lowered.schema.exported_mask == 0 || (lowered.schema.exported_mask & bit) != 0 {
                 cols_to_record.push((c, name.clone(), lowered.schema.col_types[c]));
+                recorded_mask |= bit;
             }
         }
     }
@@ -542,6 +548,12 @@ pub fn cmd_trace(args: &[String]) -> Result<(), String> {
     let mut total_insns = 0usize;
 
     if lowered.beats.is_empty() {
+        if let Some(ref bname) = flags.beat {
+            return Err(format!(
+                "--beat `{bname}` requested, but `{}` declares no beats",
+                flags.path
+            ));
+        }
         let mut execs = Vec::new();
         for lb in &lowered.blocks {
             let (_opt_ir, eb) = if flags.enable_opt {
@@ -553,26 +565,36 @@ pub fn cmd_trace(args: &[String]) -> Result<(), String> {
             total_insns += eb.insn_count();
             execs.push((lb.ir, ExecBlock::from_emitted(&eb)?));
         }
-        for _ in 0..flags.beats {
+        for beat_num in 0..flags.beats {
             for (raw_ir, ex) in &execs {
                 let _ = interp_block(raw_ir, &mut ref_ts);
                 ex.call(&mut hw.cols, flags.rows);
                 hw.check_guards()?;
             }
+            for c in 0..MAX_COLS {
+                for r in 0..MAX_ROWS {
+                    if hw.cols[c][r] != ref_ts.get(c, r).unwrap() {
+                        return Err(format!(
+                            "trace silicon mismatch at beat={} col={c} row={r}",
+                            beat_num + 1
+                        ));
+                    }
+                }
+            }
             frames.push(snapshot(&hw, &cols_to_record, flags.rows));
         }
     } else {
-        let bt = match &flags.beat {
-            Some(name) => lowered
-                .beats
-                .iter()
-                .find(|b| b.name == *name)
-                .ok_or_else(|| format!("unknown --beat `{name}` in `{}`", flags.path))?,
-            None => &lowered.beats[0],
-        };
-        let bt_idx = lowered.beats.iter().position(|b| b.name == bt.name).unwrap_or(0);
+        let (bt_idx, bt) = select_beat(&lowered, &flags)?;
         let raw_steps: Vec<_> = lowered.steps_for_beat(bt_idx).iter().map(|s| s.ir).collect();
-        let compiled = compile_beat(&lowered, bt, flags.enable_opt, flags.enable_fuse)?;
+        // Pass all recorded trace columns as explicit observers so verified fusion never
+        // eliminates a column that `cmd_trace` outputs into the JSON trajectory.
+        let compiled = compile_beat_with_observers(
+            &lowered,
+            bt,
+            recorded_mask,
+            flags.enable_opt,
+            flags.enable_fuse,
+        )?;
         let mut execs = Vec::new();
         for st in &compiled {
             if let Some(ec) = st.eliminated_write_col {
@@ -582,7 +604,8 @@ pub fn cmd_trace(args: &[String]) -> Result<(), String> {
             total_insns += st.emitted.insn_count();
             execs.push(ExecBlock::from_emitted(&st.emitted)?);
         }
-        for _ in 0..flags.beats {
+        let obs = bt.exported_mask | bt.effective_pre_mask | recorded_mask;
+        for beat_num in 0..flags.beats {
             for ir in &raw_steps {
                 let _ = interp_block(ir, &mut ref_ts);
             }
@@ -590,18 +613,20 @@ pub fn cmd_trace(args: &[String]) -> Result<(), String> {
                 ex.call(&mut hw.cols, flags.rows);
                 hw.check_guards()?;
             }
-            frames.push(snapshot(&hw, &cols_to_record, flags.rows));
-        }
-        let obs = bt.exported_mask | bt.effective_pre_mask;
-        for c in 0..MAX_COLS {
-            let bit = 1u8 << (c as u8);
-            if (obs & bit) != 0 || (eliminated_mask & bit) == 0 {
-                for r in 0..MAX_ROWS {
-                    if hw.cols[c][r] != ref_ts.get(c, r).unwrap() {
-                        return Err(format!("trace silicon mismatch at col={c} row={r}"));
+            for c in 0..MAX_COLS {
+                let bit = 1u8 << (c as u8);
+                if (obs & bit) != 0 || (eliminated_mask & bit) == 0 {
+                    for r in 0..MAX_ROWS {
+                        if hw.cols[c][r] != ref_ts.get(c, r).unwrap() {
+                            return Err(format!(
+                                "trace silicon mismatch at beat={} col={c} row={r}",
+                                beat_num + 1
+                            ));
+                        }
                     }
                 }
             }
+            frames.push(snapshot(&hw, &cols_to_record, flags.rows));
         }
     }
 
@@ -665,6 +690,17 @@ pub fn cmd_trace(args: &[String]) -> Result<(), String> {
 pub fn cmd_glass(args: &[String]) -> Result<(), String> {
     let flags = parse_cli_flags("glass", args)?;
     let (src, ast, lowered) = load_and_lower(&flags)?;
+    let selected_beat = if lowered.beats.is_empty() {
+        if let Some(ref bname) = flags.beat {
+            return Err(format!(
+                "--beat `{bname}` requested, but `{}` declares no beats",
+                flags.path
+            ));
+        }
+        None
+    } else {
+        Some(select_beat(&lowered, &flags)?)
+    };
 
     println!("========================================================================");
     println!("  CREATEOS GLASS-FLOOR INSPECTOR — `{}`", flags.path);
@@ -681,18 +717,9 @@ pub fn cmd_glass(args: &[String]) -> Result<(), String> {
 [LAYER 2 / 4] Math / Verified Block IR & Permission Proof");
     println!("------------------------------------------------------------------------");
     print_permission_card(&lowered);
-    let steps_to_show: Vec<&crate::lower::LoweredBlock> = if !lowered.beats.is_empty() {
-        let bt_idx = match &flags.beat {
-            Some(name) => lowered
-                .beats
-                .iter()
-                .position(|b| b.name == *name)
-                .unwrap_or(0),
-            None => 0,
-        };
-        lowered.steps_for_beat(bt_idx).iter().collect()
-    } else {
-        lowered.blocks.iter().collect()
+    let steps_to_show: Vec<&crate::lower::LoweredBlock> = match selected_beat {
+        Some((bt_idx, _)) => lowered.steps_for_beat(bt_idx).iter().collect(),
+        None => lowered.blocks.iter().collect(),
     };
 
     for lb in &steps_to_show {
@@ -736,10 +763,7 @@ pub fn cmd_glass(args: &[String]) -> Result<(), String> {
             println!("    bytes: {}", format_hex(eb.as_bytes()));
         }
     } else {
-        let bt = match &flags.beat {
-            Some(name) => lowered.beats.iter().find(|b| b.name == *name).unwrap_or(&lowered.beats[0]),
-            None => &lowered.beats[0],
-        };
+        let (_, bt) = selected_beat.expect("beat selected when non-empty");
         let compiled = compile_beat(&lowered, bt, flags.enable_opt, flags.enable_fuse)?;
         for (si, st) in compiled.iter().enumerate() {
             println!(

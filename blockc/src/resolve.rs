@@ -196,7 +196,6 @@ pub struct ResolvedBlock {
     pub v1_is_update: bool,
     pub v1_logical_write_col: u8,
     pub v1_read_curr_mask: u8,
-    #[allow(dead_code)]
     pub v1_read_prev_mask: u8,
 }
 
@@ -280,7 +279,8 @@ pub fn resolve_program(
     }
 
     // Allocate shadow physical slots for any logical columns updated via v1 `update`
-    allocate_v1_shadow_slots(&mut schema, &block_decls)?;
+    // or written by a plain v1 `write` before a `read prev(...)` in any named beat.
+    allocate_v1_shadow_slots(&mut schema, &block_decls, &beat_decls)?;
 
     let mut warnings = Vec::new();
 
@@ -311,6 +311,24 @@ pub fn resolve_program(
         }
         let rbt = resolve_beat(bt, &schema, &blocks, &block_index, opts, &mut warnings)?;
         beats.push(rbt);
+    }
+
+    // Time-sensitive v1 blocks (`update` or `read prev(...)`) require a named `beat`
+    // so shadow commits and beat-start snapshots have well-defined boundaries.
+    if beats.is_empty() {
+        if let Some(b) = blocks
+            .iter()
+            .find(|b| b.is_v1 && (b.v1_is_update || b.v1_read_prev_mask != 0))
+        {
+            return Err(Diagnostic::error(
+                "E0231",
+                format!(
+                    "MissingBeatForTemporalBlock: block `{}` uses `update` or `prev(...)`, which requires a `beat` declaration",
+                    b.name
+                ),
+                b.span,
+            ));
+        }
     }
 
     // Finalize standalone block expressions (CurrColRef/PrevColRef -> concrete ColRef)
@@ -547,21 +565,86 @@ fn resolve_schema(decl: &SchemaDecl) -> Result<ResolvedSchema, Diagnostic> {
     })
 }
 
+enum ShadowReason {
+    Update,
+    ProtectedPlainWrite(String),
+}
+
 fn allocate_v1_shadow_slots(
     schema: &mut ResolvedSchema,
     blocks: &[&BlockDecl],
+    beats: &[&BeatDecl],
 ) -> Result<(), Diagnostic> {
-    let mut updated_cols: Vec<(u8, Span)> = Vec::new();
+    let mut shadow_reqs: Vec<(u8, Span, ShadowReason)> = Vec::new();
     let mut seen = 0u8;
 
     for b in blocks {
         if let Some(v1) = &b.v1 {
+            if v1.table_name != schema.name {
+                continue;
+            }
             if v1.is_update {
                 if let Some(&cid) = schema.name_to_col.get(&b.out_port.0) {
                     let bit = 1u8 << cid;
                     if (seen & bit) == 0 {
                         seen |= bit;
-                        updated_cols.push((cid, b.out_port.1));
+                        shadow_reqs.push((cid, b.out_port.1, ShadowReason::Update));
+                    }
+                }
+            }
+        }
+    }
+
+    // Pre-scan named beats in declaration order to find plain v1 `write` columns that are
+    // later read via `prev(...)` in the same beat; allocate shadows BEFORE resolving `cap`.
+    let mut block_map: HashMap<&str, &BlockDecl> = HashMap::new();
+    for b in blocks {
+        block_map.entry(b.name.as_str()).or_insert(*b);
+    }
+    for bt in beats {
+        let mut plain_seen = 0u8;
+        let mut plain_span: [Option<Span>; MAX_COLS] = [None; MAX_COLS];
+        for (bname, step_span) in &bt.steps {
+            let Some(&b) = block_map.get(bname.as_str()) else {
+                continue;
+            };
+            let Some(v1) = &b.v1 else {
+                continue;
+            };
+            if v1.table_name != schema.name {
+                continue;
+            }
+            let mut step_prev = 0u8;
+            for (cname, _) in &v1.read_prev {
+                if let Some(&cid) = schema.name_to_col.get(cname) {
+                    step_prev |= 1u8 << cid;
+                }
+            }
+            if v1.is_update {
+                if let Some(&cid) = schema.name_to_col.get(&b.out_port.0) {
+                    step_prev |= 1u8 << cid;
+                }
+            }
+            let newly_protected = plain_seen & step_prev;
+            if newly_protected != 0 {
+                for c in 0..MAX_COLS {
+                    let bit = 1u8 << (c as u8);
+                    if (newly_protected & bit) != 0 && (seen & bit) == 0 {
+                        seen |= bit;
+                        shadow_reqs.push((
+                            c as u8,
+                            plain_span[c].unwrap_or(*step_span),
+                            ShadowReason::ProtectedPlainWrite(bt.name.clone()),
+                        ));
+                    }
+                }
+            }
+            if !v1.is_update {
+                if let Some(&cid) = schema.name_to_col.get(&b.out_port.0) {
+                    let bit = 1u8 << cid;
+                    plain_seen |= bit;
+                    if plain_span[cid as usize].is_none() {
+                        plain_span[cid as usize] = Some(*step_span);
                     }
                 }
             }
@@ -569,22 +652,25 @@ fn allocate_v1_shadow_slots(
     }
 
     // Deterministic ascending logical-slot order for shadow assignment
-    updated_cols.sort_by_key(|&(cid, _)| cid);
+    shadow_reqs.sort_by_key(|(cid, _, _)| *cid);
 
-    for (cid, sp) in updated_cols {
+    for (cid, sp, reason) in shadow_reqs {
         let free = (0..MAX_COLS).find(|&s| schema.col_names[s].is_none());
         let Some(shadow_idx) = free else {
             let cname = schema.col_names[cid as usize]
                 .as_deref()
                 .unwrap_or("col");
-            return Err(Diagnostic::error(
-                "E0226",
-                format!(
+            let msg = match reason {
+                ShadowReason::Update => format!(
                     "PhysicalSlotOverflow: double-buffering `update {cname}` in `{}` requires more than MAX_COLS ({MAX_COLS}) physical slots",
                     schema.name
                 ),
-                sp,
-            ));
+                ShadowReason::ProtectedPlainWrite(beat_name) => format!(
+                    "PhysicalSlotOverflow: staging plain `write {cname}` before `read prev({cname})` in beat `{beat_name}` of `{}` requires a shadow slot exceeding MAX_COLS ({MAX_COLS})",
+                    schema.name
+                ),
+            };
+            return Err(Diagnostic::error("E0226", msg, sp));
         };
         let cname = schema.col_names[cid as usize]
             .clone()
@@ -593,7 +679,9 @@ fn allocate_v1_shadow_slots(
         schema.col_types[shadow_idx] = schema.col_types[cid as usize];
         schema.shadow_of[shadow_idx] = Some(cid);
         schema.logical_to_shadow[cid as usize] = Some(shadow_idx as u8);
-        schema.pre_mask |= 1u8 << cid;
+        if matches!(reason, ShadowReason::Update) {
+            schema.pre_mask |= 1u8 << cid;
+        }
     }
 
     Ok(())
@@ -1647,6 +1735,7 @@ fn resolve_beat(
 ) -> Result<ResolvedBeat, Diagnostic> {
     let mut step_block_indices = Vec::with_capacity(decl.steps.len());
     let mut any_v1 = false;
+    let mut first_legacy_in_beat: Option<(usize, Span)> = None;
 
     for (bname, sp) in &decl.steps {
         let Some(&idx) = block_index.get(bname) else {
@@ -1658,6 +1747,8 @@ fn resolve_beat(
         };
         if blocks[idx].is_v1 {
             any_v1 = true;
+        } else if first_legacy_in_beat.is_none() {
+            first_legacy_in_beat = Some((idx, *sp));
         }
         step_block_indices.push(idx);
     }
@@ -1696,6 +1787,18 @@ fn resolve_beat(
     }
 
     // v1 beat scheduling:
+    // 0. Reject mixed legacy v0 + v1 blocks in the same beat (legacy `ColRef` has no curr/prev split).
+    if let Some((leg_idx, leg_span)) = first_legacy_in_beat {
+        return Err(Diagnostic::error(
+            "E0230",
+            format!(
+                "MixedLegacyV1Beat: beat `{}` cannot mix legacy block `{}` with v1 `for each` blocks; rewrite all blocks in the beat using `for each`",
+                decl.name, blocks[leg_idx].name
+            ),
+            leg_span,
+        ));
+    }
+
     // 1. Collect all logical columns written/updated anywhere in this beat & reject duplicate writes.
     let mut written_anywhere = 0u8;
     for (step_pos, &idx) in step_block_indices.iter().enumerate() {
@@ -1717,11 +1820,26 @@ fn resolve_beat(
         written_anywhere |= wbit;
     }
 
-    // 2. Walk beat in order: enforce E0225 ordering, remap `read` -> shadow slot once updated,
-    //    keep `read prev(...)` & `update` reads on logical slot, write `update` to shadow slot.
-    let mut updated_so_far = 0u8;
+    // 1b. Scan beat in order to find plain v1 writes whose beat-start value is read later via `prev(...)`.
+    let mut plain_seen = 0u8;
+    let mut protected_in_beat = 0u8;
+    for &idx in &step_block_indices {
+        let b = &blocks[idx];
+        protected_in_beat |= plain_seen & b.v1_read_prev_mask;
+        if !b.v1_is_update {
+            plain_seen |= 1u8 << b.v1_logical_write_col;
+        }
+    }
+
+    // 2. Walk beat in order: enforce E0225 ordering, remap `read` -> shadow slot once staged,
+    //    keep `read prev(...)` & `update` reads on logical slot, and stage both `update` and
+    //    protected plain `write` columns onto their shadow slot before committing at beat end.
+    let mut staged_so_far = 0u8;
     let mut written_so_far = 0u8;
     let mut producer_domain = [0u8; MAX_COLS];
+    let mut producer_cap_mask = [0u8; MAX_COLS];
+    let mut producer_has_explicit_cap = [false; MAX_COLS];
+    let mut producer_span = [decl.span; MAX_COLS];
     let mut curr_slot_map = [0u8; MAX_COLS];
     for c in 0..MAX_COLS {
         curr_slot_map[c] = c as u8;
@@ -1735,24 +1853,22 @@ fn resolve_beat(
         let orig = &blocks[idx];
         let step_span = decl.steps[step_pos].1;
 
-        if orig.is_v1 {
-            // Check ordering: any same-beat `read` of a column that gets written LATER in this beat fails E0225!
-            for c in 0..MAX_COLS {
-                let bit = 1u8 << (c as u8);
-                if (orig.v1_read_curr_mask & bit) != 0
-                    && (written_anywhere & bit) != 0
-                    && (written_so_far & bit) == 0
-                {
-                    let cname = schema.col_names[c].as_deref().unwrap_or("col");
-                    return Err(Diagnostic::error(
-                        "E0225",
-                        format!(
-                            "OrderViolation: block `{}` reads `{}.{cname}` before it is updated in beat `{}`; move its producer earlier or use `read prev(...)`",
-                            orig.name, schema.name, decl.name
-                        ),
-                        step_span,
-                    ));
-                }
+        // Check ordering: any same-beat `read` of a column that gets written LATER in this beat fails E0225!
+        for c in 0..MAX_COLS {
+            let bit = 1u8 << (c as u8);
+            if (orig.v1_read_curr_mask & bit) != 0
+                && (written_anywhere & bit) != 0
+                && (written_so_far & bit) == 0
+            {
+                let cname = schema.col_names[c].as_deref().unwrap_or("col");
+                return Err(Diagnostic::error(
+                    "E0225",
+                    format!(
+                        "OrderViolation: block `{}` reads `{}.{cname}` before it is updated in beat `{}`; move its producer earlier or use `read prev(...)`",
+                        orig.name, schema.name, decl.name
+                    ),
+                    step_span,
+                ));
             }
         }
 
@@ -1768,29 +1884,47 @@ fn resolve_beat(
         let phys_live_reads = compute_live_read_mask(&remapped_lets, &remapped_ret);
 
         let mut phys_decl_reads = phys_live_reads;
-        if orig.is_v1 {
-            for c in 0..MAX_COLS {
-                let bit = 1u8 << (c as u8);
-                if (orig.v1_read_curr_mask & bit) != 0 {
-                    phys_decl_reads |= 1u8 << curr_slot_map[c];
-                }
-                if (orig.v1_read_prev_mask & bit) != 0 {
-                    phys_decl_reads |= bit;
-                }
+        for c in 0..MAX_COLS {
+            let bit = 1u8 << (c as u8);
+            if (orig.v1_read_curr_mask & bit) != 0 {
+                phys_decl_reads |= 1u8 << curr_slot_map[c];
             }
-        } else {
-            phys_decl_reads = orig.declared_read_mask;
+            if (orig.v1_read_prev_mask & bit) != 0 {
+                phys_decl_reads |= bit;
+            }
         }
 
+        let lcol = orig.v1_logical_write_col as usize;
+        let lbit = 1u8 << (lcol as u8);
+        let staged_here = orig.v1_is_update || ((protected_in_beat & lbit) != 0);
+        let step_write_col = if staged_here {
+            schema.logical_to_shadow[lcol]
+                .expect("staged v1 column must have allocated shadow slot")
+        } else {
+            orig.write_col
+        };
+
+        let step_footprint = phys_decl_reads | (1u8 << step_write_col);
         let phys_cap = if orig.has_explicit_cap {
+            if (step_footprint & !orig.cap_mask) != 0 {
+                return Err(Diagnostic::error(
+                    "E0212",
+                    format!(
+                        "UnauthorizedFootprint: beat `{}` step `{}` physical footprint {step_footprint:#04x} exceeds cap mask {:#04x}",
+                        decl.name, orig.name, orig.cap_mask
+                    ),
+                    step_span,
+                ));
+            }
             orig.cap_mask
         } else {
-            phys_decl_reads | (1u8 << orig.write_col)
+            step_footprint
         };
 
         let mut step_block = orig.clone();
         step_block.lets = remapped_lets;
         step_block.ret_expr = remapped_ret;
+        step_block.write_col = step_write_col;
         step_block.live_read_mask = phys_live_reads;
         step_block.declared_read_mask = phys_decl_reads;
         step_block.used_read_mask = phys_live_reads;
@@ -1800,25 +1934,35 @@ fn resolve_beat(
         written_mask |= 1u8 << step_block.write_col;
         concrete_steps.push(step_block);
 
-        let lcol = orig.v1_logical_write_col as usize;
-        let lbit = 1u8 << (lcol as u8);
         written_so_far |= lbit;
-        if orig.is_v1 && orig.v1_is_update {
-            let shadow = schema.logical_to_shadow[lcol]
-                .expect("update column must have shadow slot");
-            curr_slot_map[lcol] = shadow;
-            updated_so_far |= lbit;
+        if staged_here {
+            curr_slot_map[lcol] = step_write_col;
+            staged_so_far |= lbit;
             producer_domain[lcol] = orig.domain_id;
+            producer_cap_mask[lcol] = phys_cap;
+            producer_has_explicit_cap[lcol] = orig.has_explicit_cap;
+            producer_span[lcol] = step_span;
         }
     }
 
     // 3. Append verified 1-node `__commit_<col>` steps (shadow -> logical) at beat end
     for c in 0..MAX_COLS {
         let lbit = 1u8 << (c as u8);
-        if (updated_so_far & lbit) != 0 {
+        if (staged_so_far & lbit) != 0 {
             let shadow = schema.logical_to_shadow[c].expect("shadow slot");
             let cname = schema.col_names[c].as_deref().unwrap_or("col");
             let sbit = 1u8 << shadow;
+            let commit_cap = sbit | lbit;
+            if producer_has_explicit_cap[c] && (commit_cap & !producer_cap_mask[c]) != 0 {
+                return Err(Diagnostic::error(
+                    "E0212",
+                    format!(
+                        "UnauthorizedFootprint: beat `{}` commit `__commit_{cname}` footprint {commit_cap:#04x} exceeds producer cap mask {:#04x}",
+                        decl.name, producer_cap_mask[c]
+                    ),
+                    producer_span[c],
+                ));
+            }
             let commit_block = ResolvedBlock {
                 name: format!("__commit_{cname}"),
                 declared_read_mask: sbit,
@@ -1826,8 +1970,8 @@ fn resolve_beat(
                 live_read_mask: sbit,
                 write_col: c as u8,
                 domain_id: producer_domain[c],
-                cap_mask: sbit | lbit,
-                has_explicit_cap: false,
+                cap_mask: commit_cap,
+                has_explicit_cap: producer_has_explicit_cap[c],
                 budget: 1,
                 lets: Vec::new(),
                 ret_expr: ResolvedExpr::ColRef(shadow),

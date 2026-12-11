@@ -517,14 +517,27 @@ pub fn compile_beat(
     enable_opt: bool,
     enable_fuse: bool,
 ) -> Result<Vec<CompiledBeatStep>, String> {
+    compile_beat_with_observers(prog, beat, 0, enable_opt, enable_fuse)
+}
+
+/// Like `compile_beat`, while also marking `extra_observer_mask` columns as observed
+/// so callers such as all-fields `trace` never eliminate recorded intermediate columns.
+pub fn compile_beat_with_observers(
+    prog: &LoweredProgram,
+    beat: &ResolvedBeat,
+    extra_observer_mask: u8,
+    enable_opt: bool,
+    enable_fuse: bool,
+) -> Result<Vec<CompiledBeatStep>, String> {
     let beat_idx = prog
         .beats
         .iter()
         .position(|b| b.name == beat.name)
-        .unwrap_or(0);
+        .ok_or_else(|| format!("beat `{}` not found in lowered program", beat.name))?;
     let lowered_steps = prog.steps_for_beat(beat_idx);
     let raw_blocks: Vec<BlockIr> = lowered_steps.iter().map(|s| s.ir).collect();
     let names: Vec<&str> = lowered_steps.iter().map(|s| s.name.as_str()).collect();
+    let observed_exports = beat.exported_mask | extra_observer_mask;
 
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -533,7 +546,7 @@ pub fn compile_beat(
             let (eligible, _) = can_fuse_adjacent(
                 &raw_blocks,
                 i,
-                beat.exported_mask,
+                observed_exports,
                 beat.effective_pre_mask,
             );
             if eligible {
@@ -541,7 +554,7 @@ pub fn compile_beat(
                     if let Ok((fused_ir, eb)) = compile_fused_adjacent_x86(
                         &raw_blocks,
                         i,
-                        beat.exported_mask,
+                        observed_exports,
                         beat.effective_pre_mask,
                     ) {
                         out.push(CompiledBeatStep {
@@ -557,7 +570,7 @@ pub fn compile_beat(
                 } else if let Ok(fused_ir) = fuse_adjacent_in_beat(
                     &raw_blocks,
                     i,
-                    beat.exported_mask,
+                    observed_exports,
                     beat.effective_pre_mask,
                 ) {
                     let eb = emit_block_x86(&fused_ir);
@@ -631,6 +644,14 @@ pub fn print_permission_card(prog: &LoweredProgram) {
         max_row_ops = max_row_ops.max(b.ir.node_count());
         sum_row_ops += b.ir.node_count();
     }
+    for steps in &prog.beat_steps {
+        for s in steps {
+            total_reads |= s.ir.read_mask();
+            total_writes |= 1u8 << s.ir.write_col();
+            total_caps |= s.ir.cap_mask();
+            max_row_ops = max_row_ops.max(s.ir.node_count());
+        }
+    }
 
     let kind_label = if prog.schema.is_table { "table" } else { "schema" };
     println!("=== Verified Permission Card ({kind_label} `{}`) ===", prog.schema.name);
@@ -655,11 +676,14 @@ pub fn print_permission_card(prog: &LoweredProgram) {
         "  Blocks / Work Bound       : {} block(s), max {max_row_ops} ops/row, sum {sum_row_ops} ops/row (<= {MAX_NODES}/block)",
         prog.blocks.len()
     );
-    for bt in &prog.beats {
+    for (bi, bt) in prog.beats.iter().enumerate() {
+        let phys_steps = prog.steps_for_beat(bi);
+        let beat_ops: usize = phys_steps.iter().map(|s| s.ir.node_count()).sum();
         println!(
-            "  Beat `{}`                 : {} step(s), rbw={}, written={}, auto-carry={}, effective_pre={}",
+            "  Beat `{}`                 : {} logical / {} physical step(s) ({beat_ops} ops/row), rbw={}, written={}, auto-carry={}, effective_pre={}",
             bt.name,
             bt.step_block_indices.len(),
+            phys_steps.len(),
             format_col_mask(&prog.schema, bt.rbw_mask),
             format_col_mask(&prog.schema, bt.written_mask),
             format_col_mask(&prog.schema, bt.carry_mask),

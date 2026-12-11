@@ -112,6 +112,8 @@ pub fn run_all_lang_tests() -> Result<(), String> {
     println!("  [PASS] Step 2 Block Language v1 (`table`, `const`, `for each`, `read`/`update`/`prev`, `if/else`, E0225, 4-col blackhole) 3-way verified on silicon.");
     test_cost3_optimize_block_x86_blocks_regression()?;
     println!("  [PASS] COST-3 x86 monotonicity: optimize_block_x86 blocks 7-node register-pressure regression on live silicon.");
+    test_step4_5_write_then_prev_staging_and_trace_guards()?;
+    println!("  [PASS] Step 4.5 write-then-prev staging, shared-writer beats, explicit caps, E0226/E0230/E0231 & all-fields trace verified across all 4 (opt, fuse) modes.");
     Ok(())
 }
 
@@ -1599,5 +1601,753 @@ fn test_cost3_optimize_block_x86_blocks_regression() -> Result<(), String> {
         eb_costed.insn_count(),
         eb_costed.has_frame()
     );
+    Ok(())
+}
+
+/// Helper: run a named beat for `num_beats` across ALL 4 `(enable_opt, enable_fuse)` combinations
+/// and assert bit-exact 3-way parity (`AST == raw beat IR == live x86-64 silicon`) after EVERY beat
+/// on every logical column in `check_cols` for every initialized row.
+fn verify_beat_all_modes(
+    label: &str,
+    src: &str,
+    beat_name: &str,
+    init_rows: &[&[(&str, u64)]],
+    check_cols: &[&str],
+    num_beats: usize,
+) -> Result<(crate::resolve::ResolvedProgram, crate::lower::LoweredProgram, Vec<Vec<HashMap<String, u64>>>), String> {
+    let def_c = CheckOptions::default();
+    let def_l = LowerOptions::default();
+    let (ast, res, low) =
+        compile_checked(src, def_c, def_l).map_err(|d| format!("{label} compile failed: {d}"))?;
+    let bt_idx = low
+        .beats
+        .iter()
+        .position(|b| b.name == beat_name)
+        .ok_or_else(|| format!("{label}: missing beat `{beat_name}`"))?;
+    let bt = &low.beats[bt_idx];
+    let raw_irs: Vec<BlockIr> = low.steps_for_beat(bt_idx).iter().map(|s| s.ir).collect();
+    let nrows = init_rows.len();
+
+    // Always compare EVERY logical column in `exported_mask | effective_pre_mask` in addition
+    // to caller-requested columns so no declared observation or carry can escape verification.
+    let obs_mask = bt.exported_mask | bt.effective_pre_mask;
+    let mut effective_cols: Vec<String> = check_cols.iter().map(|s| (*s).to_string()).collect();
+    for c in 0..MAX_COLS {
+        if !low.schema.is_shadow_slot(c) && ((obs_mask & (1u8 << (c as u8))) != 0) {
+            if let Some(name) = &low.schema.col_names[c] {
+                if !effective_cols.iter().any(|existing| existing == name) {
+                    effective_cols.push(name.clone());
+                }
+            }
+        }
+    }
+
+    let mut per_beat_ast: Vec<Vec<HashMap<String, u64>>> = Vec::new();
+
+    for &(enable_opt, enable_fuse) in &[(false, false), (true, false), (false, true), (true, true)] {
+        let compiled = compile_beat(&low, bt, enable_opt, enable_fuse)?;
+        let execs: Vec<ExecBlock> = compiled
+            .iter()
+            .map(|st| ExecBlock::from_emitted(&st.emitted))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut eliminated_mask = 0u8;
+        for st in &compiled {
+            if let Some(ec) = st.eliminated_write_col {
+                eliminated_mask |= 1u8 << ec;
+            }
+        }
+
+        let mut hw = GuardedTable::new_zeroed();
+        let mut ast_rows: Vec<HashMap<String, u64>> = Vec::with_capacity(nrows);
+        for (r, row_spec) in init_rows.iter().enumerate() {
+            let mut m = HashMap::new();
+            for c in 0..MAX_COLS {
+                if !low.schema.is_shadow_slot(c) {
+                    if let Some(name) = &low.schema.col_names[c] {
+                        m.insert(name.clone(), 0u64);
+                    }
+                }
+            }
+            for &(cname, val) in *row_spec {
+                let &cid = low
+                    .schema
+                    .name_to_col
+                    .get(cname)
+                    .ok_or_else(|| format!("{label}: unknown init col `{cname}`"))?;
+                hw.cols[cid as usize][r] = val;
+                m.insert(cname.to_string(), val);
+            }
+            ast_rows.push(m);
+        }
+        let mut ref_ts = hw.to_verified_table(nrows);
+
+        let mut mode_history: Vec<Vec<HashMap<String, u64>>> = Vec::with_capacity(num_beats);
+        for beat_num in 1..=num_beats {
+            for ir in &raw_irs {
+                let _ = interp_block(ir, &mut ref_ts);
+            }
+            for ex in &execs {
+                ex.call(&mut hw.cols, nrows);
+                hw.check_guards()?;
+            }
+            for r in 0..nrows {
+                ast_rows[r] = ast.eval_beat_row(beat_name, &ast_rows[r], 1)?;
+                for cname in &effective_cols {
+                    let &cid = low
+                        .schema
+                        .name_to_col
+                        .get(cname.as_str())
+                        .ok_or_else(|| format!("{label}: unknown check col `{cname}`"))?;
+                    let cbit = 1u8 << cid;
+                    if (eliminated_mask & cbit) != 0 {
+                        return Err(format!(
+                            "{label} (opt={enable_opt} fuse={enable_fuse}) beat {beat_num}: checked/observed column `{cname}` was illegally eliminated by fusion"
+                        ));
+                    }
+                    let got_hw = hw.cols[cid as usize][r];
+                    let got_ref = ref_ts.get(cid as usize, r).unwrap();
+                    let got_ast = ast_rows[r][cname.as_str()];
+                    if got_hw != got_ref || got_hw != got_ast {
+                        return Err(format!(
+                            "{label} (opt={enable_opt} fuse={enable_fuse}) beat {beat_num} row {r} col `{cname}` mismatch: hw={} ref={} ast={}",
+                            got_hw as i64, got_ref as i64, got_ast as i64
+                        ));
+                    }
+                }
+            }
+            mode_history.push(ast_rows.clone());
+        }
+        if per_beat_ast.is_empty() {
+            per_beat_ast = mode_history;
+        }
+    }
+
+    Ok((res, low, per_beat_ast))
+}
+
+/// Step 4.5 release gate: bounded fix for v0/v1 plain `write` followed by `read prev(...)`,
+/// shared writers across protected/unprotected beats, explicit caps, slot overflow (`E0226`),
+/// mixed legacy/v1 beat rejection (`E0230`), no-beat temporal rejection (`E0231`), positive
+/// fusion control, and all-fields `cmd_trace` observer preservation.
+fn test_step4_5_write_then_prev_staging_and_trace_guards() -> Result<(), String> {
+    let def_c = CheckOptions::default();
+    let def_l = LowerOptions::default();
+
+    // 1. Exact `write-first` repro (`x=3`, `write x=7`, `read prev(x) -> old_x`, `read x -> new_x`):
+    //    must match slot trace, carry mask, and beat-by-beat values (7,3,7) -> (7,7,7) -> (7,7,7)
+    //    across ALL 4 (opt, fuse) combinations!
+    let write_first_src = r#"
+table state {
+    x:     i64 export
+    old_x: i64 export
+    new_x: i64 export
+}
+block set_x for each r in state {
+    write r.x
+    r.x = 7
+}
+block remember_old for each r in state {
+    read  prev(r.x)
+    write r.old_x
+    r.old_x = prev(r.x)
+}
+block observe_new for each r in state {
+    read  r.x
+    write r.new_x
+    r.new_x = r.x
+}
+beat main {
+    run set_x
+    run remember_old
+    run observe_new
+}
+"#;
+    let (_, wf_low, wf_hist) = verify_beat_all_modes(
+        "write-first",
+        write_first_src,
+        "main",
+        &[&[("x", 3u64), ("old_x", 0), ("new_x", 0)], &[("x", 42u64), ("old_x", 9), ("new_x", 9)]],
+        &["x", "old_x", "new_x"],
+        3,
+    )?;
+    // Verify exact expected slot layout & derived caps:
+    // x=0, old_x=1, new_x=2, __next_x=3
+    let wf_steps = wf_low.steps_for_beat(0);
+    if wf_steps.len() != 4 {
+        return Err(format!("write-first expected 4 physical steps (with __commit_x), got {}", wf_steps.len()));
+    }
+    let expected_trace: [(&str, u8, u8, u8); 4] = [
+        ("set_x", 0x00, 3, 0x08),
+        ("remember_old", 0x01, 1, 0x03),
+        ("observe_new", 0x08, 2, 0x0c),
+        ("__commit_x", 0x08, 0, 0x09),
+    ];
+    for (i, &(ename, eread, ewrite, ecap)) in expected_trace.iter().enumerate() {
+        let s = &wf_steps[i];
+        if s.name != ename
+            || s.ir.read_mask() != eread
+            || s.ir.write_col() != ewrite
+            || s.ir.cap_mask() != ecap
+        {
+            return Err(format!(
+                "write-first step {i} trace mismatch: got ({}, read={:#04x}, write={}, cap={:#04x}), exp ({ename}, read={eread:#04x}, write={ewrite}, cap={ecap:#04x})",
+                s.name, s.ir.read_mask(), s.ir.write_col(), s.ir.cap_mask()
+            ));
+        }
+    }
+    let wf_bt = &wf_low.beats[0];
+    if wf_bt.rbw_mask != 0x01
+        || wf_bt.written_mask != 0x0f
+        || wf_bt.carry_mask != 0x01
+        || wf_bt.effective_pre_mask != 0x01
+        || wf_bt.exported_mask != 0x07
+    {
+        return Err(format!(
+            "write-first masks mismatch: rbw={:#04x} written={:#04x} carry={:#04x} eff_pre={:#04x} export={:#04x}",
+            wf_bt.rbw_mask, wf_bt.written_mask, wf_bt.carry_mask, wf_bt.effective_pre_mask, wf_bt.exported_mask
+        ));
+    }
+    // Check explicit beat-1 and beat-2 values for row 0 (start x=3) and row 1 (start x=42)
+    if (wf_hist[0][0]["x"], wf_hist[0][0]["old_x"], wf_hist[0][0]["new_x"]) != (7, 3, 7)
+        || (wf_hist[1][0]["x"], wf_hist[1][0]["old_x"], wf_hist[1][0]["new_x"]) != (7, 7, 7)
+        || (wf_hist[0][1]["x"], wf_hist[0][1]["old_x"], wf_hist[0][1]["new_x"]) != (7, 42, 7)
+        || (wf_hist[1][1]["x"], wf_hist[1][1]["old_x"], wf_hist[1][1]["new_x"]) != (7, 7, 7)
+    {
+        return Err(format!("write-first beat values unexpected: {:?}", wf_hist));
+    }
+
+    // 1b. Non-exported carry variant: `x` is NOT exported, yet `carry_mask` protects `x` across beats!
+    let write_first_nonexport = write_first_src.replace("x:     i64 export", "x:     i64");
+    let (_, wfn_low, wfn_hist) = verify_beat_all_modes(
+        "write-first-nonexport-carry",
+        &write_first_nonexport,
+        "main",
+        &[&[("x", 3u64), ("old_x", 0), ("new_x", 0)]],
+        &["x", "old_x", "new_x"],
+        3,
+    )?;
+    if wfn_low.beats[0].carry_mask != 0x01
+        || wfn_low.beats[0].effective_pre_mask != 0x01
+        || wfn_low.beats[0].exported_mask != 0x06
+    {
+        return Err(format!(
+            "write-first non-export carry/export mismatch: carry={:#04x} eff_pre={:#04x} export={:#04x}",
+            wfn_low.beats[0].carry_mask, wfn_low.beats[0].effective_pre_mask, wfn_low.beats[0].exported_mask
+        ));
+    }
+    if (wfn_hist[0][0]["old_x"], wfn_hist[0][0]["new_x"]) != (3, 7)
+        || (wfn_hist[1][0]["old_x"], wfn_hist[1][0]["new_x"]) != (7, 7)
+    {
+        return Err("write-first non-export carry values mismatch".into());
+    }
+
+    // 2. Both order controls:
+    //    (a) `read prev(x)` BEFORE plain `write x` -> no shadow slot needed for `x`
+    let prev_first_src = r#"
+table state { x: i64 export, old_x: i64 export, new_x: i64 export }
+block remember_old for each r in state { read prev(r.x); write r.old_x; r.old_x = prev(r.x) }
+block set_x for each r in state { write r.x; r.x = 7 }
+block observe_new for each r in state { read r.x; write r.new_x; r.new_x = r.x }
+beat main { run remember_old; run set_x; run observe_new }
+"#;
+    let (_, pf_low, pf_hist) = verify_beat_all_modes(
+        "control-prev-before-write",
+        prev_first_src,
+        "main",
+        &[&[("x", 3u64), ("old_x", 0), ("new_x", 0)]],
+        &["x", "old_x", "new_x"],
+        3,
+    )?;
+    if pf_low.schema.logical_to_shadow[0].is_some() {
+        return Err("control prev-before-write unnecessarily allocated a shadow slot for `x`".into());
+    }
+    if (pf_hist[0][0]["x"], pf_hist[0][0]["old_x"], pf_hist[0][0]["new_x"]) != (7, 3, 7)
+        || (pf_hist[1][0]["x"], pf_hist[1][0]["old_x"], pf_hist[1][0]["new_x"]) != (7, 7, 7)
+    {
+        return Err("control prev-before-write values mismatch".into());
+    }
+
+    //    (b) `update x` BEFORE `read prev(x)` -> beat 1 (7,3,7), beat 2 (11,7,11), beat 3 (15,11,15)
+    let update_first_src = r#"
+table state { x: i64 export, old_x: i64 export, new_x: i64 export }
+block bump_x for each r in state { update r.x; r.x = r.x + 4 }
+block remember_old for each r in state { read prev(r.x); write r.old_x; r.old_x = prev(r.x) }
+block observe_new for each r in state { read r.x; write r.new_x; r.new_x = r.x }
+beat main { run bump_x; run remember_old; run observe_new }
+"#;
+    let (_, _, uf_hist) = verify_beat_all_modes(
+        "control-update-before-prev",
+        update_first_src,
+        "main",
+        &[&[("x", 3u64), ("old_x", 0), ("new_x", 0)]],
+        &["x", "old_x", "new_x"],
+        3,
+    )?;
+    if (uf_hist[0][0]["x"], uf_hist[0][0]["old_x"], uf_hist[0][0]["new_x"]) != (7, 3, 7)
+        || (uf_hist[1][0]["x"], uf_hist[1][0]["old_x"], uf_hist[1][0]["new_x"]) != (11, 7, 11)
+        || (uf_hist[2][0]["x"], uf_hist[2][0]["old_x"], uf_hist[2][0]["new_x"]) != (15, 11, 15)
+    {
+        return Err(format!("control update-before-prev values mismatch: {:?}", uf_hist));
+    }
+
+    // 3. Changing writer: `write x := prev(y); update y := y + 1` with later `read prev(x)` & `read x`
+    let changing_writer_src = r#"
+table sim {
+    x:     i64 export
+    y:     i64 export
+    old_x: i64 export
+    cur_x: i64 export
+}
+block copy_prev_y for each r in sim {
+    read  prev(r.y)
+    write r.x
+    r.x = prev(r.y)
+}
+block inc_y for each r in sim {
+    update r.y
+    r.y = r.y + 1
+}
+block snap_old_x for each r in sim {
+    read  prev(r.x)
+    write r.old_x
+    r.old_x = prev(r.x)
+}
+block snap_cur_x for each r in sim {
+    read  r.x
+    write r.cur_x
+    r.cur_x = r.x
+}
+beat step {
+    run copy_prev_y
+    run inc_y
+    run snap_old_x
+    run snap_cur_x
+}
+"#;
+    let (_, _, cw_hist) = verify_beat_all_modes(
+        "changing-writer",
+        changing_writer_src,
+        "step",
+        &[&[("x", 10u64), ("y", 100), ("old_x", 0), ("cur_x", 0)]],
+        &["x", "y", "old_x", "cur_x"],
+        4,
+    )?;
+    let exp_cw = [
+        (100u64, 101u64, 10u64, 100u64),
+        (101, 102, 100, 101),
+        (102, 103, 101, 102),
+        (103, 104, 102, 103),
+    ];
+    for (bi, &(ex, ey, eo, ec)) in exp_cw.iter().enumerate() {
+        let row = &cw_hist[bi][0];
+        if (row["x"], row["y"], row["old_x"], row["cur_x"]) != (ex, ey, eo, ec) {
+            return Err(format!("changing-writer beat {} mismatch: {:?}", bi + 1, row));
+        }
+    }
+
+    // 4. Multiple `prev` readers and `curr` readers through `let` locals
+    let multi_local_src = r#"
+table t {
+    x:  i64 export
+    o1: i64 export
+    o2: i64 export
+    c1: i64 export
+}
+block set_x for each r in t {
+    write r.x
+    r.x = 20
+}
+block prev_reader_1 for each r in t {
+    read  prev(r.x)
+    write r.o1
+    let a = prev(r.x);
+    let b = a + prev(r.x);
+    r.o1 = b + 1
+}
+block prev_reader_2 for each r in t {
+    read  prev(r.x)
+    read  r.o1
+    write r.o2
+    let p = prev(r.x);
+    r.o2 = r.o1 + p
+}
+block curr_reader for each r in t {
+    read  r.x
+    write r.c1
+    let cur = r.x;
+    r.c1 = cur * 3
+}
+beat main {
+    run set_x
+    run prev_reader_1
+    run prev_reader_2
+    run curr_reader
+}
+"#;
+    let (_, _, ml_hist) = verify_beat_all_modes(
+        "multi-prev-via-locals",
+        multi_local_src,
+        "main",
+        &[&[("x", 5u64), ("o1", 0), ("o2", 0), ("c1", 0)]],
+        &["x", "o1", "o2", "c1"],
+        2,
+    )?;
+    // Beat 1: prev(x)=5 -> o1=11, o2=16, c1=60, x=20
+    // Beat 2: prev(x)=20 -> o1=41, o2=61, c1=60, x=20
+    if (ml_hist[0][0]["x"], ml_hist[0][0]["o1"], ml_hist[0][0]["o2"], ml_hist[0][0]["c1"]) != (20, 11, 16, 60)
+        || (ml_hist[1][0]["x"], ml_hist[1][0]["o1"], ml_hist[1][0]["o2"], ml_hist[1][0]["c1"]) != (20, 41, 61, 60)
+    {
+        return Err(format!("multi-prev-via-locals mismatch: {:?}", ml_hist));
+    }
+
+    // 4b. Local-name shadowing column name (`let x = 9; r.old_x = r.x + x`) under both `read prev(r.x)`
+    //     and `read r.x`, plus verifying bare `r.x == prev(r.x)` under `read prev(r.x)` across all 4 modes!
+    let local_shadow_col_src = r#"
+table state {
+    x:      i64 export
+    old_x:  i64 export
+    old_eq: i64 export
+    new_x:  i64 export
+}
+block set_x for each r in state {
+    write r.x
+    r.x = 7
+}
+block shadow_prev for each r in state {
+    read  prev(r.x)
+    write r.old_x
+    let x = 9;
+    r.old_x = r.x + x
+}
+block check_prev_equiv for each r in state {
+    read  prev(r.x)
+    write r.old_eq
+    let x = 99;
+    r.old_eq = if r.x == prev(r.x) { 1 } else { x }
+}
+block shadow_curr for each r in state {
+    read  r.x
+    write r.new_x
+    let x = 9;
+    r.new_x = r.x + x
+}
+beat main {
+    run set_x
+    run shadow_prev
+    run check_prev_equiv
+    run shadow_curr
+}
+"#;
+    let (_, _, ls_hist) = verify_beat_all_modes(
+        "local-shadows-column-name",
+        local_shadow_col_src,
+        "main",
+        &[&[("x", 3u64), ("old_x", 0), ("old_eq", 0), ("new_x", 0)]],
+        &["x", "old_x", "old_eq", "new_x"],
+        2,
+    )?;
+    // Beat 1: prev(x)=3 -> old_x = 3+9 = 12 (NOT 18!), old_eq = 1, curr(x)=7 -> new_x = 7+9 = 16
+    // Beat 2: prev(x)=7 -> old_x = 7+9 = 16, old_eq = 1, curr(x)=7 -> new_x = 16
+    if (ls_hist[0][0]["x"], ls_hist[0][0]["old_x"], ls_hist[0][0]["old_eq"], ls_hist[0][0]["new_x"]) != (7, 12, 1, 16)
+        || (ls_hist[1][0]["x"], ls_hist[1][0]["old_x"], ls_hist[1][0]["old_eq"], ls_hist[1][0]["new_x"]) != (7, 16, 1, 16)
+    {
+        return Err(format!("local-shadows-column-name mismatch: {:?}", ls_hist));
+    }
+
+    // 4c. Unused `read prev(r.x)` inside a dead `let`: reserves shadow by declaration, prunes
+    //     unused read (no false carry), and fails `E0220` under `--strict-ports`.
+    let dead_prev_src = r#"
+table t { x: i64, y: i64 export }
+block set_x for each r in t { write r.x; r.x = 7 }
+block dead_prev for each r in t {
+    read  prev(r.x)
+    write r.y
+    let unused = prev(r.x);
+    r.y = 42
+}
+beat main { run set_x; run dead_prev }
+"#;
+    let (_, dp_low, dp_hist) = verify_beat_all_modes(
+        "dead-prev-decl",
+        dead_prev_src,
+        "main",
+        &[&[("x", 3u64), ("y", 0)]],
+        &["y"],
+        2,
+    )?;
+    if dp_low.schema.logical_to_shadow[0].is_none() || dp_low.beats[0].carry_mask != 0 {
+        return Err(format!(
+            "dead-prev-decl expected shadow reserved & zero false carry, got shadow={:?} carry={:#04x}",
+            dp_low.schema.logical_to_shadow[0], dp_low.beats[0].carry_mask
+        ));
+    }
+    if dp_hist[0][0]["y"] != 42 || dp_hist[1][0]["y"] != 42 {
+        return Err("dead-prev-decl output mismatch".into());
+    }
+    let strict_ports_c = CheckOptions { strict_ports: true, strict_pre: false };
+    expect_err_code(
+        "E0220 dead-prev strict-ports",
+        compile_checked(dead_prev_src, strict_ports_c, def_l),
+        "E0220",
+    )?;
+
+    // 5. Same plain-writer block reused in BOTH a protected beat AND an unprotected fusible beat
+    //    (also acts as positive fusion control proving fusion actually fires when allowed!).
+    let shared_writer_src = r#"
+table t {
+    a:     i64
+    x:     i64
+    old_x: i64 export
+    out_v: i64 export
+}
+block make_x for each r in t domain 1 cap { a, x, out_v } {
+    read  r.a
+    write r.x
+    r.x = r.a + 10
+}
+block grab_old for each r in t domain 1 cap { x, old_x } {
+    read  prev(r.x)
+    write r.old_x
+    r.old_x = prev(r.x)
+}
+block consume_x for each r in t domain 1 cap { a, x, out_v } {
+    read  r.x
+    write r.out_v
+    r.out_v = r.x * 2
+}
+beat protected {
+    run make_x
+    run grab_old
+    run consume_x
+}
+beat unprotected {
+    run make_x
+    run consume_x
+}
+"#;
+    let (_, sw_low, sw_prot_hist) = verify_beat_all_modes(
+        "shared-writer-protected",
+        shared_writer_src,
+        "protected",
+        &[&[("a", 4u64), ("x", 99), ("old_x", 0), ("out_v", 0)]],
+        &["x", "old_x", "out_v"],
+        2,
+    )?;
+    if (sw_prot_hist[0][0]["x"], sw_prot_hist[0][0]["old_x"], sw_prot_hist[0][0]["out_v"]) != (14, 99, 28)
+        || (sw_prot_hist[1][0]["x"], sw_prot_hist[1][0]["old_x"], sw_prot_hist[1][0]["out_v"]) != (14, 14, 28)
+    {
+        return Err(format!("shared-writer protected values mismatch: {:?}", sw_prot_hist));
+    }
+    // In `protected`, `make_x` must write shadow slot (4) and emit `__commit_x` (4 physical steps).
+    let prot_steps = sw_low.steps_for_beat(0);
+    if prot_steps.len() != 4 || prot_steps[0].ir.write_col() != 4 || prot_steps[3].name != "__commit_x" {
+        return Err("shared-writer protected beat did not stage `make_x` onto shadow slot".into());
+    }
+    // In `unprotected`, `make_x` must write logical `x` (1) directly with NO `__commit_x` (2 steps),
+    // `schema.pre_mask` must NOT force `x`, and `compile_beat` with fusion MUST actually fuse `make_x + consume_x`!
+    let unprot_steps = sw_low.steps_for_beat(1);
+    if unprot_steps.len() != 2 || unprot_steps[0].ir.write_col() != 1 {
+        return Err("shared-writer unprotected beat unnecessarily staged `make_x`".into());
+    }
+    if (sw_low.schema.pre_mask & (1u8 << 1)) != 0 {
+        return Err("protected plain write falsely forced `x` into global `schema.pre_mask`".into());
+    }
+    let unprot_fused = compile_beat(&sw_low, &sw_low.beats[1], true, true)?;
+    if !unprot_fused.iter().any(|s| s.was_fused && s.eliminated_write_col == Some(1)) {
+        return Err("positive fusion control failed: `unprotected` beat did not actually fuse `make_x + consume_x`".into());
+    }
+    // Also verify `unprotected` beat outputs bit-exact across all 4 (opt, fuse) modes on ALL declared
+    // exports (initialize `old_x=99` non-zero so any corruption of untouched exported `old_x` is caught!)
+    let (_, _, sw_unprot_hist) = verify_beat_all_modes(
+        "shared-writer-unprotected",
+        shared_writer_src,
+        "unprotected",
+        &[&[("a", 4u64), ("x", 99), ("old_x", 99), ("out_v", 0)]],
+        &["out_v"],
+        2,
+    )?;
+    if sw_unprot_hist[0][0]["out_v"] != 28
+        || sw_unprot_hist[1][0]["out_v"] != 28
+        || sw_unprot_hist[0][0]["old_x"] != 99
+        || sw_unprot_hist[1][0]["old_x"] != 99
+    {
+        return Err("shared-writer unprotected values mismatch".into());
+    }
+    // Carry guard on the fusible pair itself: when `x` is carried (`effective_pre_mask` includes `x`),
+    // `compile_beat_with_observers` / `can_fuse_adjacent` MUST NOT eliminate `x`!
+    let (can_fuse_with_carry, _) = can_fuse_adjacent(
+        &sw_low.steps_for_beat(1).iter().map(|s| s.ir).collect::<Vec<_>>(),
+        0,
+        sw_low.beats[1].exported_mask,
+        sw_low.beats[1].effective_pre_mask | (1u8 << 1),
+    );
+    if can_fuse_with_carry {
+        return Err("carry guard failed: fusible pair allowed elimination when intermediate was in effective_pre_mask".into());
+    }
+
+    // 6. Explicit `cap { ... }` on protected plain `write` + readers (valid succeeds; missing col fails E0212)
+    let explicit_cap_ok = r#"
+table t { x: i64 export, old_x: i64 export, new_x: i64 export }
+block set_x for each r in t cap { x } { write r.x; r.x = 7 }
+block grab_old for each r in t cap { x, old_x } { read prev(r.x); write r.old_x; r.old_x = prev(r.x) }
+block grab_new for each r in t cap { x, new_x } { read r.x; write r.new_x; r.new_x = r.x }
+beat main { run set_x; run grab_old; run grab_new }
+"#;
+    let (_, cap_low, cap_hist) = verify_beat_all_modes(
+        "explicit-cap-protected-write",
+        explicit_cap_ok,
+        "main",
+        &[&[("x", 3u64), ("old_x", 0), ("new_x", 0)]],
+        &["x", "old_x", "new_x"],
+        2,
+    )?;
+    // Explicit cap on `set_x` expanded `x` (0) -> `x | __next_x` (0x09), never wider!
+    if cap_low.steps_for_beat(0)[0].ir.cap_mask() != 0x09 {
+        return Err(format!(
+            "explicit-cap on set_x unexpected cap_mask {:#04x} (expected 0x09)",
+            cap_low.steps_for_beat(0)[0].ir.cap_mask()
+        ));
+    }
+    if (cap_hist[0][0]["x"], cap_hist[0][0]["old_x"], cap_hist[0][0]["new_x"]) != (7, 3, 7) {
+        return Err("explicit-cap-protected-write beat 1 mismatch".into());
+    }
+    let explicit_cap_bad = explicit_cap_ok.replace("cap { x, new_x }", "cap { new_x }");
+    expect_err_code(
+        "E0212 missing explicit cap on remapped reader",
+        compile_checked(&explicit_cap_bad, def_c, def_l),
+        "E0212",
+    )?;
+
+    // 7. E0226 slot overflow: all 8 columns occupied + plain `write` before `read prev` MUST reject!
+    let full8_overflow_src = r#"
+table full8 {
+    c0: i64, c1: i64, c2: i64, c3: i64,
+    c4: i64, c5: i64, c6: i64, c7: i64,
+}
+block set0 for each r in full8 { write r.c0; r.c0 = 7 }
+block read0 for each r in full8 { read prev(r.c0); write r.c1; r.c1 = prev(r.c0) }
+beat main { run set0; run read0 }
+"#;
+    let full8_res = compile_checked(full8_overflow_src, def_c, def_l);
+    match full8_res {
+        Err(ref d) if d.code == "E0226" && d.message.contains("main") && d.message.contains("c0") => {}
+        other => {
+            return Err(format!(
+                "E0226 protected-write overflow expected E0226 naming beat `main` and col `c0`, got {:?}",
+                other.err()
+            ));
+        }
+    }
+
+    // 8. E0230 mixed legacy v0 + v1 beat MUST reject cleanly
+    let mixed_legacy_v1_src = r#"
+table t { x: i64 export, y: i64 export }
+block set_x for each r in t { update r.x; r.x = r.x + 1 }
+block leg_y(in x) -> (out y) { x + 2 }
+beat mixed { run set_x; run leg_y }
+"#;
+    expect_err_code(
+        "E0230 mixed legacy+v1 beat",
+        compile_checked(mixed_legacy_v1_src, def_c, def_l),
+        "E0230",
+    )?;
+
+    // 9. E0231 no-beat temporal v1 blocks (`update` or `read prev`) MUST reject; pure `write` without beat stays legal
+    let nobeat_update_src = r#"
+table t { x: i64 export }
+block bump for each r in t { update r.x; r.x = r.x + 1 }
+"#;
+    expect_err_code(
+        "E0231 no-beat update",
+        compile_checked(nobeat_update_src, def_c, def_l),
+        "E0231",
+    )?;
+    let nobeat_prev_src = r#"
+table t { x: i64, y: i64 export }
+block lag for each r in t { read prev(r.x); write r.y; r.y = prev(r.x) }
+"#;
+    expect_err_code(
+        "E0231 no-beat prev",
+        compile_checked(nobeat_prev_src, def_c, def_l),
+        "E0231",
+    )?;
+    let nobeat_pure_v1 = r#"
+table t { x: i64, y: i64 export }
+block dbl for each r in t { read r.x; write r.y; r.y = r.x * 2 }
+"#;
+    compile_checked(nobeat_pure_v1, def_c, def_l)
+        .map_err(|d| format!("pure standalone v1 block without beat unexpectedly failed: {d}"))?;
+
+    // 10. All-fields `cmd_trace` (no `export` in schema) MUST NOT drop recorded intermediates during fusion!
+    //     First confirm positive fusion control on `WORKLOAD2_BLOCK_SRC` (where `col2` IS exported -> `col1` fuses).
+    let (_, _, w2_low) = compile_checked(WORKLOAD2_BLOCK_SRC, def_c, def_l)
+        .map_err(|d| format!("workload2 compile: {d}"))?;
+    let w2_fused = compile_beat(&w2_low, &w2_low.beats[0], true, true)?;
+    if !w2_fused.iter().any(|s| s.was_fused && s.eliminated_write_col == Some(1)) {
+        return Err("workload2 positive fusion control failed: expected col1 elimination".into());
+    }
+    //     Now remove `export` from `workload2.block` and run `cmd_trace` across ALL 4 (opt, fuse)
+    //     flag combinations: check every complete frame (initial + beat 1 + beat 2) so `col1` can never
+    //     be dropped or miss a frame!
+    let w2_noexport = WORKLOAD2_BLOCK_SRC.replace("col2: u64 @ 2 export,", "col2: u64 @ 2,");
+    let tmp_dir = std::env::temp_dir();
+    let w2_src_path = tmp_dir.join("blockc_step4_5_w2_noexport.block");
+    let w2_json_path = tmp_dir.join("blockc_step4_5_w2_noexport.json");
+    std::fs::write(&w2_src_path, &w2_noexport)
+        .map_err(|e| format!("write w2_noexport temp: {e}"))?;
+    let expected_frame0 = "{\"col0\": [3, 4], \"col1\": [0, 0], \"col2\": [0, 0], \"col3\": [1, 2], \"col4\": [10, 20]}";
+    let expected_frame12 = "{\"col0\": [3, 4], \"col1\": [32, 37], \"col2\": [43, 59], \"col3\": [1, 2], \"col4\": [10, 20]}";
+    let cli_modes: [&[&str]; 4] = [
+        &["--no-opt", "--no-fuse"],
+        &["--no-fuse"],
+        &["--no-opt"],
+        &[],
+    ];
+    for extra_flags in cli_modes {
+        let mut cli_args: Vec<String> = vec![
+            w2_src_path.to_string_lossy().to_string(),
+            "--rows".into(),
+            "2".into(),
+            "--beats".into(),
+            "2".into(),
+            "--init".into(),
+            "col0=3,4".into(),
+            "--init".into(),
+            "col3=1,2".into(),
+            "--init".into(),
+            "col4=10,20".into(),
+            "--out".into(),
+            w2_json_path.to_string_lossy().to_string(),
+        ];
+        for f in extra_flags {
+            cli_args.push((*f).to_string());
+        }
+        let trace_res = crate::cli::cmd_trace(&cli_args);
+        let json_text = std::fs::read_to_string(&w2_json_path).unwrap_or_default();
+        if let Err(e) = trace_res {
+            let _ = std::fs::remove_file(&w2_src_path);
+            let _ = std::fs::remove_file(&w2_json_path);
+            return Err(format!("all-fields cmd_trace ({extra_flags:?}) failed: {e}"));
+        }
+        let frame_lines: Vec<&str> = json_text
+            .lines()
+            .map(|l| l.trim().trim_end_matches(','))
+            .filter(|l| l.starts_with("{\"col0\":"))
+            .collect();
+        if frame_lines.len() != 3
+            || frame_lines[0] != expected_frame0
+            || frame_lines[1] != expected_frame12
+            || frame_lines[2] != expected_frame12
+        {
+            let _ = std::fs::remove_file(&w2_src_path);
+            let _ = std::fs::remove_file(&w2_json_path);
+            return Err(format!(
+                "all-fields cmd_trace ({extra_flags:?}) frame mismatch:\ngot={frame_lines:?}\nfull:\n{json_text}"
+            ));
+        }
+    }
+    let _ = std::fs::remove_file(&w2_src_path);
+    let _ = std::fs::remove_file(&w2_json_path);
+
     Ok(())
 }

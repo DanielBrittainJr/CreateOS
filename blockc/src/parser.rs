@@ -13,7 +13,10 @@ use crate::span::{Diagnostic, Span};
 
 pub const MAX_AST_DEPTH: usize = 32;
 pub const MAX_BLOCKS_PER_FILE: usize = 64;
+pub const MAX_BEATS_PER_FILE: usize = 32;
 pub const MAX_BEAT_LEN: usize = 32;
+pub const MAX_LETS_PER_BLOCK: usize = 64;
+pub const MAX_CALL_ARGS: usize = 8;
 
 pub struct Parser {
     tokens: Vec<Token>,
@@ -79,6 +82,7 @@ impl Parser {
     pub fn parse_program(&mut self) -> Result<ProgramAst, Diagnostic> {
         let mut items = Vec::new();
         let mut block_count = 0usize;
+        let mut beat_count = 0usize;
 
         while self.peek().kind != TokenKind::Eof {
             let item = match &self.peek().kind {
@@ -94,7 +98,17 @@ impl Parser {
                     }
                     TopItem::Block(self.parse_block()?)
                 }
-                TokenKind::KwBeat => TopItem::Beat(self.parse_beat()?),
+                TokenKind::KwBeat => {
+                    beat_count += 1;
+                    if beat_count > MAX_BEATS_PER_FILE {
+                        return Err(Diagnostic::error(
+                            "E0109",
+                            format!("beat count exceeds MAX_BEATS_PER_FILE ({MAX_BEATS_PER_FILE})"),
+                            self.peek().span,
+                        ));
+                    }
+                    TopItem::Beat(self.parse_beat()?)
+                }
                 _ => {
                     return Err(unexpected_token_diag(
                         self.peek(),
@@ -294,10 +308,17 @@ impl Parser {
         self.expect(&TokenKind::LBrace, "`{`")?;
         let mut lets = Vec::new();
         while self.peek().kind == TokenKind::KwLet {
+            if lets.len() >= MAX_LETS_PER_BLOCK {
+                return Err(Diagnostic::error(
+                    "E0110",
+                    format!("let binding count exceeds MAX_LETS_PER_BLOCK ({MAX_LETS_PER_BLOCK})"),
+                    self.peek().span,
+                ));
+            }
             let lkw = self.advance();
             let (lname, lname_span) = self.expect_ident("local variable name")?;
             self.expect(&TokenKind::Eq, "`=`")?;
-            let rhs = self.parse_expr(0, 0)?;
+            let (rhs, _) = self.parse_expr(0, 0)?;
             let semi = self.expect(&TokenKind::Semi, "`;`")?;
             lets.push(LetStmt {
                 name: lname,
@@ -307,7 +328,7 @@ impl Parser {
             });
         }
 
-        let ret_expr = self.parse_expr(0, 0)?;
+        let (ret_expr, _) = self.parse_expr(0, 0)?;
         let rbrace = self.expect(&TokenKind::RBrace, "`}`")?;
 
         Ok(BlockDecl {
@@ -352,8 +373,38 @@ impl Parser {
         })
     }
 
-    /// Pratt expression parser with strict depth bounding (`MAX_AST_DEPTH = 32`).
-    fn parse_expr(&mut self, min_bp: u8, depth: usize) -> Result<Expr, Diagnostic> {
+    /// Parse a parenthesized argument list (supports optional trailing comma and bounds `MAX_CALL_ARGS`).
+    fn parse_call_args(&mut self, depth: usize) -> Result<(Vec<Expr>, usize, Token), Diagnostic> {
+        let mut args = Vec::new();
+        let mut max_arg_h = 0usize;
+        while self.peek().kind != TokenKind::RParen {
+            if args.len() >= MAX_CALL_ARGS {
+                return Err(Diagnostic::error(
+                    "E0111",
+                    format!("call argument count exceeds MAX_CALL_ARGS ({MAX_CALL_ARGS})"),
+                    self.peek().span,
+                ));
+            }
+            let (arg, arg_h) = self.parse_expr(0, depth + 1)?;
+            if arg_h > max_arg_h {
+                max_arg_h = arg_h;
+            }
+            args.push(arg);
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+                if self.peek().kind == TokenKind::RParen {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let rparen = self.expect(&TokenKind::RParen, "`)`")?;
+        Ok((args, max_arg_h, rparen))
+    }
+
+    /// Pratt expression parser with strict recursion AND constructed AST-height bounding (`MAX_AST_DEPTH = 32`).
+    fn parse_expr(&mut self, min_bp: u8, depth: usize) -> Result<(Expr, usize), Diagnostic> {
         if depth > MAX_AST_DEPTH {
             return Err(Diagnostic::error(
                 "E0104",
@@ -364,91 +415,127 @@ impl Parser {
 
         // Prefix / primary
         let tok = self.peek().clone();
-        let mut lhs = match tok.kind {
+        let (mut lhs, mut lhs_h) = match tok.kind {
             TokenKind::IntLit(v) => {
                 self.advance();
-                Expr {
-                    kind: ExprKind::IntLit(v),
-                    span: tok.span,
-                }
+                (
+                    Expr {
+                        kind: ExprKind::IntLit(v),
+                        span: tok.span,
+                    },
+                    0usize,
+                )
             }
             TokenKind::KwSelect => {
                 self.advance();
                 self.expect(&TokenKind::LParen, "`(` after `select`")?;
-                let mut args = Vec::with_capacity(3);
-                args.push(self.parse_expr(0, depth + 1)?);
-                self.expect(&TokenKind::Comma, "`,`")?;
-                args.push(self.parse_expr(0, depth + 1)?);
-                self.expect(&TokenKind::Comma, "`,`")?;
-                args.push(self.parse_expr(0, depth + 1)?);
-                let rparen = self.expect(&TokenKind::RParen, "`)`")?;
-                Expr {
-                    kind: ExprKind::Call {
-                        name: "select".to_string(),
-                        args,
-                    },
-                    span: tok.span.merge(rparen.span),
+                let (args, max_arg_h, rparen) = self.parse_call_args(depth)?;
+                let h = max_arg_h + 1;
+                if h > MAX_AST_DEPTH {
+                    return Err(Diagnostic::error(
+                        "E0104",
+                        format!("expression AST height exceeds MAX_AST_DEPTH ({MAX_AST_DEPTH})"),
+                        tok.span.merge(rparen.span),
+                    ));
                 }
+                (
+                    Expr {
+                        kind: ExprKind::Call {
+                            name: "select".to_string(),
+                            args,
+                        },
+                        span: tok.span.merge(rparen.span),
+                    },
+                    h,
+                )
             }
             TokenKind::Ident(name) => {
                 self.advance();
                 if self.peek().kind == TokenKind::LParen {
                     self.advance();
-                    let mut args = Vec::new();
-                    if self.peek().kind != TokenKind::RParen {
-                        loop {
-                            args.push(self.parse_expr(0, depth + 1)?);
-                            if self.peek().kind == TokenKind::Comma {
-                                self.advance();
-                            } else {
-                                break;
-                            }
-                        }
+                    let (args, max_arg_h, rparen) = self.parse_call_args(depth)?;
+                    let h = max_arg_h + 1;
+                    if h > MAX_AST_DEPTH {
+                        return Err(Diagnostic::error(
+                            "E0104",
+                            format!("expression AST height exceeds MAX_AST_DEPTH ({MAX_AST_DEPTH})"),
+                            tok.span.merge(rparen.span),
+                        ));
                     }
-                    let rparen = self.expect(&TokenKind::RParen, "`)`")?;
-                    Expr {
-                        kind: ExprKind::Call { name, args },
-                        span: tok.span.merge(rparen.span),
-                    }
+                    (
+                        Expr {
+                            kind: ExprKind::Call { name, args },
+                            span: tok.span.merge(rparen.span),
+                        },
+                        h,
+                    )
                 } else {
-                    Expr {
-                        kind: ExprKind::Ident(name),
-                        span: tok.span,
-                    }
+                    (
+                        Expr {
+                            kind: ExprKind::Ident(name),
+                            span: tok.span,
+                        },
+                        0usize,
+                    )
                 }
             }
             TokenKind::Minus => {
                 self.advance();
-                let rhs = self.parse_expr(70, depth + 1)?;
+                let (rhs, rhs_h) = self.parse_expr(70, depth + 1)?;
                 let sp = tok.span.merge(rhs.span);
-                Expr {
-                    kind: ExprKind::Unary {
-                        op: UnaryOp::Neg,
-                        expr: Box::new(rhs),
-                    },
-                    span: sp,
+                let h = rhs_h + 1;
+                if h > MAX_AST_DEPTH {
+                    return Err(Diagnostic::error(
+                        "E0104",
+                        format!("expression AST height exceeds MAX_AST_DEPTH ({MAX_AST_DEPTH})"),
+                        sp,
+                    ));
                 }
+                (
+                    Expr {
+                        kind: ExprKind::Unary {
+                            op: UnaryOp::Neg,
+                            expr: Box::new(rhs),
+                        },
+                        span: sp,
+                    },
+                    h,
+                )
             }
             TokenKind::Tilde => {
                 self.advance();
-                let rhs = self.parse_expr(70, depth + 1)?;
+                let (rhs, rhs_h) = self.parse_expr(70, depth + 1)?;
                 let sp = tok.span.merge(rhs.span);
-                Expr {
-                    kind: ExprKind::Unary {
-                        op: UnaryOp::BitNot,
-                        expr: Box::new(rhs),
-                    },
-                    span: sp,
+                let h = rhs_h + 1;
+                if h > MAX_AST_DEPTH {
+                    return Err(Diagnostic::error(
+                        "E0104",
+                        format!("expression AST height exceeds MAX_AST_DEPTH ({MAX_AST_DEPTH})"),
+                        sp,
+                    ));
                 }
+                (
+                    Expr {
+                        kind: ExprKind::Unary {
+                            op: UnaryOp::BitNot,
+                            expr: Box::new(rhs),
+                        },
+                        span: sp,
+                    },
+                    h,
+                )
             }
             TokenKind::LParen => {
                 self.advance();
-                let inner = self.parse_expr(0, depth + 1)?;
+                let (inner, inner_h) = self.parse_expr(0, depth + 1)?;
                 let rparen = self.expect(&TokenKind::RParen, "`)`")?;
-                Expr {
-                    kind: inner.kind,
-                    span: tok.span.merge(rparen.span),
-                }
+                (
+                    Expr {
+                        kind: inner.kind,
+                        span: tok.span.merge(rparen.span),
+                    },
+                    inner_h,
+                )
             }
             TokenKind::ReservedOp(op) => {
                 return Err(Diagnostic::error(
@@ -469,7 +556,7 @@ impl Parser {
             }
         };
 
-        // Infix loop (exact binding powers from spec §3.2)
+        // Infix loop (exact binding powers; enforces constructed AST height during construction!)
         loop {
             let next = self.peek().clone();
             let Some((op, l_bp, r_bp)) = infix_binding_power(&next.kind) else {
@@ -486,8 +573,16 @@ impl Parser {
                 break;
             }
             self.advance();
-            let rhs = self.parse_expr(r_bp, depth + 1)?;
+            let (rhs, rhs_h) = self.parse_expr(r_bp, depth + 1)?;
             let sp = lhs.span.merge(rhs.span);
+            let h = lhs_h.max(rhs_h) + 1;
+            if h > MAX_AST_DEPTH {
+                return Err(Diagnostic::error(
+                    "E0104",
+                    format!("expression AST height exceeds MAX_AST_DEPTH ({MAX_AST_DEPTH})"),
+                    sp,
+                ));
+            }
             lhs = Expr {
                 kind: ExprKind::Binary {
                     op,
@@ -496,14 +591,16 @@ impl Parser {
                 },
                 span: sp,
             };
+            lhs_h = h;
         }
 
-        Ok(lhs)
+        Ok((lhs, lhs_h))
     }
 }
 
-/// Exact Pratt precedence table from `createos_block_language_v0_spec.md` §3.2:
-///   `|` (20/21) < `^` (30/31) < `&` (40/41) < `+`/`-` (50/51) < `*` (60/61) < unary `-`/`~` (70).
+/// Exact Pratt precedence table (Stage B2):
+///   `==`/`!=`/`<`/`<=`/`>`/`>=` (10/11) < `|` (20/21) < `^` (30/31) < `&` (40/41)
+///   < `<<`/`>>`/`>>>` (45/46) < `+`/`-` (50/51) < `*` (60/61) < unary `-`/`~` (70).
 fn infix_binding_power(kind: &TokenKind) -> Option<(BinOp, u8, u8)> {
     match kind {
         TokenKind::EqEq => Some((BinOp::Eq, 10, 11)),

@@ -2,9 +2,10 @@
 //!   `blockc check <file.block> [--strict-ports] [--strict-pre] [--dedup-reads]`
 //!   `blockc dump <file.block> [--dedup-reads]`
 //!   `blockc compile <file.block> [--no-opt] [--no-fuse] [--dedup-reads]`
-//!   `blockc run <file.block> [--rows N] [--beats B] [--seed S] [--no-opt] [--no-fuse] [--dedup-reads]`
+//!   `blockc run <file.block> [--beat NAME] [--rows N] [--beats B] [--seed S] [--no-opt] [--no-fuse] [--dedup-reads]`
 
 use std::fs;
+use std::io::Read;
 
 use block_emit::emit_block_x86;
 use block_ir::{interp_block, optimize_block, MAX_COLS, MAX_ROWS};
@@ -13,6 +14,7 @@ use crate::lower::{
     compile_beat, compute_live_intervals, format_col_mask, lower_program, print_permission_card,
     LowerOptions, LoweredProgram,
 };
+use crate::lexer::MAX_SOURCE_BYTES;
 use crate::parser::parse;
 use crate::resolve::{resolve_program, CheckOptions};
 use crate::{fmt_node, format_hex, ExecBlock, GuardedTable};
@@ -26,6 +28,7 @@ struct CliFlags {
     enable_fuse: bool,
     rows: usize,
     beats: usize,
+    beat: Option<String>,
     seed: u64,
 }
 
@@ -38,6 +41,7 @@ fn parse_cli_flags(sub: &str, args: &[String]) -> Result<CliFlags, String> {
     let mut enable_fuse = true;
     let mut rows = 8usize;
     let mut beats = 1usize;
+    let mut beat: Option<String> = None;
     let mut seed = 0x1234_5678_9ABC_DEF0u64;
 
     let mut i = 0usize;
@@ -63,6 +67,11 @@ fn parse_cli_flags(sub: &str, args: &[String]) -> Result<CliFlags, String> {
                 if beats == 0 {
                     return Err("--beats must be >= 1".into());
                 }
+            }
+            "--beat" => {
+                i += 1;
+                let s = args.get(i).ok_or("--beat requires a beat name")?;
+                beat = Some(s.clone());
             }
             "--seed" => {
                 i += 1;
@@ -96,13 +105,28 @@ fn parse_cli_flags(sub: &str, args: &[String]) -> Result<CliFlags, String> {
         enable_fuse,
         rows,
         beats,
+        beat,
         seed,
     })
 }
 
+/// Read at most `MAX_SOURCE_BYTES + 1` bytes from disk before UTF-8 validation and lexing.
+pub fn read_source_bounded(path: &str) -> Result<String, String> {
+    let file = fs::File::open(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    let mut buf = Vec::new();
+    file.take((MAX_SOURCE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    if buf.len() > MAX_SOURCE_BYTES {
+        return Err(format!(
+            "source file `{path}` exceeds MAX_SOURCE_BYTES ({MAX_SOURCE_BYTES} bytes)"
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("source file `{path}` is not valid UTF-8: {e}"))
+}
+
 fn load_and_lower(flags: &CliFlags) -> Result<(String, crate::ast::ProgramAst, LoweredProgram), String> {
-    let src = fs::read_to_string(&flags.path)
-        .map_err(|e| format!("failed to read `{}`: {e}", flags.path))?;
+    let src = read_source_bounded(&flags.path)?;
     let ast = parse(&src).map_err(|d| d.render(&flags.path, &src))?;
     let resolved = resolve_program(
         &ast,
@@ -223,20 +247,36 @@ pub fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut hw = GuardedTable::new_seeded(flags.seed);
     let mut ref_ts = hw.to_verified_table(flags.rows);
 
+    if lowered.blocks.is_empty() {
+        return Err(format!(
+            "`{}` declares no blocks to execute",
+            flags.path
+        ));
+    }
+
+    let mut eliminated_mask = 0u8;
+
     if lowered.beats.is_empty() {
+        if let Some(ref bname) = flags.beat {
+            return Err(format!(
+                "--beat `{bname}` requested, but `{}` declares no beats",
+                flags.path
+            ));
+        }
         let mut execs = Vec::new();
         for lb in &lowered.blocks {
-            let ir = if flags.enable_opt {
+            let opt_ir = if flags.enable_opt {
                 optimize_block(&lb.ir)
             } else {
                 lb.ir
             };
-            let eb = emit_block_x86(&ir);
-            execs.push((ir, ExecBlock::from_emitted(&eb)?));
+            let eb = emit_block_x86(&opt_ir);
+            // Reference interpreter ALWAYS executes raw `lb.ir` so optimization is verified too.
+            execs.push((lb.ir, ExecBlock::from_emitted(&eb)?));
         }
         for _ in 0..flags.beats {
-            for (ir, ex) in &execs {
-                let _ = interp_block(ir, &mut ref_ts);
+            for (raw_ir, ex) in &execs {
+                let _ = interp_block(raw_ir, &mut ref_ts);
                 ex.call(&mut hw.cols, flags.rows);
                 hw.check_guards()?;
             }
@@ -250,11 +290,39 @@ pub fn cmd_run(args: &[String]) -> Result<(), String> {
             }
         }
     } else {
-        let bt = &lowered.beats[0];
+        let bt = match &flags.beat {
+            Some(name) => lowered
+                .beats
+                .iter()
+                .find(|b| b.name == *name)
+                .ok_or_else(|| {
+                    let avail: Vec<&str> = lowered.beats.iter().map(|b| b.name.as_str()).collect();
+                    format!(
+                        "unknown --beat `{name}` in `{}` (available: {})",
+                        flags.path,
+                        avail.join(", ")
+                    )
+                })?,
+            None => {
+                if lowered.beats.len() > 1 {
+                    let avail: Vec<&str> = lowered.beats.iter().map(|b| b.name.as_str()).collect();
+                    return Err(format!(
+                        "`{}` defines multiple beats ({}); specify --beat <name>",
+                        flags.path,
+                        avail.join(", ")
+                    ));
+                }
+                &lowered.beats[0]
+            }
+        };
+
         let raw_steps: Vec<_> = bt.step_block_indices.iter().map(|&i| lowered.blocks[i].ir).collect();
         let compiled = compile_beat(&lowered, bt, flags.enable_opt, flags.enable_fuse)?;
         let mut execs = Vec::new();
         for st in &compiled {
+            if let Some(ec) = st.eliminated_write_col {
+                eliminated_mask |= 1u8 << ec;
+            }
             execs.push(ExecBlock::from_emitted(&st.emitted)?);
         }
 
@@ -268,11 +336,14 @@ pub fn cmd_run(args: &[String]) -> Result<(), String> {
             }
         }
 
-        // Verify bit-for-bit observational equivalence on all observable columns
+        // Verify bit-for-bit observational equivalence on all observable AND non-eliminated columns.
+        // Never reinterpret `obs == 0` as `0xFF`: verified fusion may legitimately eliminate
+        // non-observable intermediate columns.
         let obs = bt.exported_mask | bt.effective_pre_mask;
         for c in 0..MAX_COLS {
-            let is_obs = obs == 0 || ((obs >> (c as u8)) & 1) != 0;
-            if is_obs {
+            let bit = 1u8 << (c as u8);
+            let must_match = (obs & bit) != 0 || (eliminated_mask & bit) == 0;
+            if must_match {
                 for r in 0..MAX_ROWS {
                     let got = hw.cols[c][r];
                     let exp = ref_ts.get(c, r).unwrap();
@@ -294,7 +365,12 @@ pub fn cmd_run(args: &[String]) -> Result<(), String> {
     let show_rows = flags.rows.min(4);
     for c in 0..MAX_COLS {
         if let Some(name) = &lowered.schema.col_names[c] {
-            let tag = if ((lowered.schema.exported_mask >> (c as u8)) & 1) != 0 {
+            let bit = 1u8 << (c as u8);
+            if (eliminated_mask & bit) != 0 {
+                println!("  col{c} ({name}): [eliminated by verified fusion]");
+                continue;
+            }
+            let tag = if (lowered.schema.exported_mask & bit) != 0 {
                 " [export]"
             } else {
                 ""

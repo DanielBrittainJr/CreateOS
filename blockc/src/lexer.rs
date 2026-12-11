@@ -3,7 +3,7 @@
 //! Enforces compile-time DoS guards (`MAX_SOURCE_BYTES`, `MAX_TOKENS`),
 //! host-independent overflow-checked `u64` literals (rejecting leading zeros),
 //! and explicit recognition of reserved v1/v2 keywords and multi-char operators
-//! so invalid inputs like `a -- b` or `a == b` fail cleanly.
+//! so invalid inputs like `a -- b`, `a += b`, or `a === b` fail cleanly.
 
 use crate::span::{Diagnostic, Span};
 
@@ -241,12 +241,44 @@ impl<'a> Lexer<'a> {
 
         // Operators & punctuation (maximal munch: 3-char, then 2-char tokens checked first)
         let next = self.peek_next();
-        if b == b'>' && next == Some(b'>') && self.peek_third() == Some(b'>') {
-            self.cursor += 3;
-            return Ok(Token {
-                kind: TokenKind::Sar,
-                span: Span::from_usize(start, self.cursor),
-            });
+        let third = self.peek_third();
+        match (b, next, third) {
+            (b'>', Some(b'>'), Some(b'>')) => {
+                self.cursor += 3;
+                return Ok(Token {
+                    kind: TokenKind::Sar,
+                    span: Span::from_usize(start, self.cursor),
+                });
+            }
+            (b'=', Some(b'='), Some(b'=')) => {
+                self.cursor += 3;
+                return Ok(Token {
+                    kind: TokenKind::ReservedOp("==="),
+                    span: Span::from_usize(start, self.cursor),
+                });
+            }
+            (b'!', Some(b'='), Some(b'=')) => {
+                self.cursor += 3;
+                return Ok(Token {
+                    kind: TokenKind::ReservedOp("!=="),
+                    span: Span::from_usize(start, self.cursor),
+                });
+            }
+            (b'<', Some(b'<'), Some(b'=')) => {
+                self.cursor += 3;
+                return Ok(Token {
+                    kind: TokenKind::ReservedOp("<<="),
+                    span: Span::from_usize(start, self.cursor),
+                });
+            }
+            (b'>', Some(b'>'), Some(b'=')) => {
+                self.cursor += 3;
+                return Ok(Token {
+                    kind: TokenKind::ReservedOp(">>="),
+                    span: Span::from_usize(start, self.cursor),
+                });
+            }
+            _ => {}
         }
         match (b, next) {
             (b'-', Some(b'>')) => {
@@ -324,6 +356,27 @@ impl<'a> Lexer<'a> {
                 self.cursor += 2;
                 return Ok(Token {
                     kind: TokenKind::ReservedOp("||"),
+                    span: Span::from_usize(start, self.cursor),
+                });
+            }
+            (b'+', Some(b'=')) => {
+                self.cursor += 2;
+                return Ok(Token {
+                    kind: TokenKind::ReservedOp("+="),
+                    span: Span::from_usize(start, self.cursor),
+                });
+            }
+            (b'-', Some(b'=')) => {
+                self.cursor += 2;
+                return Ok(Token {
+                    kind: TokenKind::ReservedOp("-="),
+                    span: Span::from_usize(start, self.cursor),
+                });
+            }
+            (b'*', Some(b'=')) => {
+                self.cursor += 2;
+                return Ok(Token {
+                    kind: TokenKind::ReservedOp("*="),
                     span: Span::from_usize(start, self.cursor),
                 });
             }

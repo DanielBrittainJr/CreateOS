@@ -89,8 +89,11 @@ pub struct ResolvedLet {
 pub struct ResolvedBlock {
     pub name: String,
     pub declared_read_mask: u8,
+    /// Reads referenced anywhere in the resolved block (including dead `let` bindings).
     #[allow(dead_code)]
     pub used_read_mask: u8,
+    /// Reads transitively reachable from `ret_expr` (used for `--strict-ports` and beat carry).
+    pub live_read_mask: u8,
     pub write_col: u8,
     pub domain_id: u8,
     pub cap_mask: u8,
@@ -215,15 +218,20 @@ fn resolve_schema(decl: &SchemaDecl) -> Result<ResolvedSchema, Diagnostic> {
     let mut exported_mask = 0u8;
     let mut pre_mask = 0u8;
 
-    // Pass 1: validate names and reserve explicit `@ slot` indices first
+    // Pass 0: validate column name uniqueness across ALL fields (both explicit and implicit slots)
+    let mut seen_names: HashSet<&str> = HashSet::with_capacity(decl.fields.len());
     for f in &decl.fields {
-        if name_to_col.contains_key(&f.name) {
+        if !seen_names.insert(f.name.as_str()) {
             return Err(Diagnostic::error(
                 "E0203",
                 format!("duplicate column `{}` in schema `{}`", f.name, decl.name),
                 f.name_span,
             ));
         }
+    }
+
+    // Pass 1: reserve explicit `@ slot` indices first
+    for f in &decl.fields {
         if let Some((slot_val, slot_span)) = f.slot {
             if slot_val >= MAX_COLS as u64 {
                 return Err(Diagnostic::error(
@@ -371,7 +379,15 @@ fn resolve_block(
                         *sp,
                     ));
                 };
-                m |= 1u8 << cid;
+                let bit = 1u8 << cid;
+                if (m & bit) != 0 {
+                    return Err(Diagnostic::error(
+                        "E0223",
+                        format!("duplicate capability column `{cname}` in block `{}`", decl.name),
+                        *sp,
+                    ));
+                }
+                m |= bit;
             }
             let footprint = declared_read_mask | write_bit;
             if (footprint & !m) != 0 {
@@ -432,15 +448,20 @@ fn resolve_block(
         &mut used_read_mask,
     )?;
 
-    // Check unused declared input ports
-    if used_read_mask != declared_read_mask {
-        let unused = declared_read_mask & !used_read_mask;
+    // Derive live dependencies reachable from `ret_expr` (reverse liveness over acyclic `let`s).
+    // All `let`s (including dead ones) were already resolved & validated above so invalid dead code
+    // still fails with E0215/E0213/E0216, while `--strict-ports` and beat analysis see true live reads.
+    let live_read_mask = compute_live_read_mask(&resolved_lets, &ret_expr);
+
+    // Check unused declared input ports against live dependencies
+    if live_read_mask != declared_read_mask {
+        let unused = declared_read_mask & !live_read_mask;
         let msg = format!(
             "block `{}` declares unused input port(s) (mask {unused:#04x})",
             decl.name
         );
         if opts.strict_ports {
-            return Err(Diagnostic::error("E0216", msg, decl.name_span));
+            return Err(Diagnostic::error("E0220", msg, decl.name_span));
         }
         warnings.push(Diagnostic::warning("W0201", msg, decl.name_span));
     }
@@ -449,6 +470,7 @@ fn resolve_block(
         name: decl.name.clone(),
         declared_read_mask,
         used_read_mask,
+        live_read_mask,
         write_col,
         domain_id,
         cap_mask,
@@ -544,7 +566,7 @@ fn resolve_expr(
             if matches!(name.as_str(), "shl" | "shr" | "sar") {
                 if args.len() != 2 {
                     return Err(Diagnostic::error(
-                        "E0218",
+                        "E0222",
                         format!("builtin `{name}` expects 2 arguments, got {}", args.len()),
                         expr.span,
                     ));
@@ -587,7 +609,7 @@ fn resolve_expr(
                 "q16_mul" => (BuiltinKind::Q16Mul, 2),
                 _ => {
                     return Err(Diagnostic::error(
-                        "E0217",
+                        "E0221",
                         format!("unknown builtin `{name}` in block `{block_name}`"),
                         expr.span,
                     ));
@@ -595,7 +617,7 @@ fn resolve_expr(
             };
             if args.len() != expected_arity {
                 return Err(Diagnostic::error(
-                    "E0218",
+                    "E0222",
                     format!("builtin `{name}` expects {expected_arity} argument(s), got {}", args.len()),
                     expr.span,
                 ));
@@ -630,7 +652,7 @@ fn resolve_beat(
             ));
         };
         let b = &blocks[idx];
-        rbw_mask |= b.declared_read_mask & !written_mask;
+        rbw_mask |= b.live_read_mask & !written_mask;
         written_mask |= 1u8 << b.write_col;
         step_block_indices.push(idx);
     }
@@ -661,4 +683,36 @@ fn resolve_beat(
         effective_pre_mask,
         exported_mask: schema.exported_mask,
     })
+}
+
+fn mark_live_locals_and_reads(expr: &ResolvedExpr, live: &mut [bool], read_mask: &mut u8) {
+    match expr {
+        ResolvedExpr::IntLit(_) => {}
+        ResolvedExpr::ColRef(c) => *read_mask |= 1u8 << *c,
+        ResolvedExpr::LocalRef(id) => live[*id] = true,
+        ResolvedExpr::Unary { expr: inner, .. } | ResolvedExpr::ShiftImm { expr: inner, .. } => {
+            mark_live_locals_and_reads(inner, live, read_mask);
+        }
+        ResolvedExpr::Binary { lhs, rhs, .. } => {
+            mark_live_locals_and_reads(lhs, live, read_mask);
+            mark_live_locals_and_reads(rhs, live, read_mask);
+        }
+        ResolvedExpr::Builtin { args, .. } => {
+            for a in args {
+                mark_live_locals_and_reads(a, live, read_mask);
+            }
+        }
+    }
+}
+
+fn compute_live_read_mask(lets: &[ResolvedLet], ret_expr: &ResolvedExpr) -> u8 {
+    let mut live = vec![false; lets.len()];
+    let mut read_mask = 0u8;
+    mark_live_locals_and_reads(ret_expr, &mut live, &mut read_mask);
+    for i in (0..lets.len()).rev() {
+        if live[i] {
+            mark_live_locals_and_reads(&lets[i].rhs, &mut live, &mut read_mask);
+        }
+    }
+    read_mask
 }

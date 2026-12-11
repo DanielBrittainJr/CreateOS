@@ -1,6 +1,9 @@
-// CreateOS Stage B2 Deterministic Q16.16 Fixed-Point Black Hole Symplectic Orbit
-// Zero floating-point! 100% deterministic two\'s-complement Q16.16 integer physics
+// CreateOS Stage B2 Deterministic Q16.16 Fixed-Point Radial-Tier Orbit Demo
+// Zero floating-point! 100% deterministic two's-complement Q16.16 integer physics
 // (1.0 == 65536), bit-identical across every CPU and formally proved in Verus.
+//
+// Admitted numerical envelope: |x|, |y|, |vx|, |vy| <= 16 * 65536 (1_048_576),
+// guaranteeing |x^2|, |y^2| <= 2^40 (zero signed 64-bit wrap in q16_mul or r^2).
 //
 // Columns 0..3: current (x, y, vx, vy) in Q16.16 fixed-point
 // Columns 4..7: next    (nx, ny, nvx, nvy) in Q16.16 fixed-point (ping-pong output)
@@ -41,13 +44,18 @@ block step_vy(in x, y, vy) -> (out nvy) domain 1 cap { x, y, vy, nvy } budget <=
     select(captured, z, vy + ay)
 }
 
-// Symplectic Euler position integration: x_next = x + dt * vx_next (dt = 1/4 = >>> 2)
+// Symplectic Euler position integration: x_next = x + trunc_zero(nvx / 4)
+// Uses symmetric truncation toward zero (avoiding negative arithmetic-shift drift on {-1,-2,-3}).
 block step_x(in x, nvx) -> (out nx) domain 1 cap { x, nvx, nx } budget <= 32 {
-    x + (nvx >>> 2)
+    let neg = slt(nvx, 0);
+    let adj = select(neg, 3, 0);
+    x + ((nvx + adj) >>> 2)
 }
 
 block step_y(in y, nvy) -> (out ny) domain 1 cap { y, nvy, ny } budget <= 32 {
-    y + (nvy >>> 2)
+    let neg = slt(nvy, 0);
+    let adj = select(neg, 3, 0);
+    y + ((nvy + adj) >>> 2)
 }
 
 beat orbit_step {

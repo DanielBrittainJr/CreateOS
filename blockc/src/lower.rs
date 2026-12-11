@@ -114,14 +114,29 @@ pub fn lower_block(b: &ResolvedBlock, opts: LowerOptions) -> Result<BlockIr, Dia
     }
 
     let mut arr = [ExprNode::Const(0); MAX_NODES];
+    let mut ir_read_mask = 0u8;
     for (i, &n) in nodes.iter().enumerate() {
         arr[i] = n;
+        if let ExprNode::ReadCol(c) = n {
+            ir_read_mask |= 1u8 << c;
+        }
+    }
+
+    if (ir_read_mask & !b.declared_read_mask) != 0 {
+        return Err(Diagnostic::error(
+            "E0303",
+            format!(
+                "internal lowering invariant violated: block `{}` IR read_mask {ir_read_mask:#04x} exceeds declared_read_mask {:#04x}",
+                b.name, b.declared_read_mask
+            ),
+            b.span,
+        ));
     }
 
     BlockIr::new(
         arr,
         nodes.len(),
-        b.declared_read_mask,
+        ir_read_mask,
         b.write_col,
         b.domain_id,
         b.cap_mask,
@@ -182,14 +197,20 @@ fn lower_expr(
             Ok(idx)
         }
         ResolvedExpr::LocalRef(id) => Ok(local_node[*id].expect("referenced local must be lowered")),
-        ResolvedExpr::Unary { op, expr: inner } => match op {
-            UnaryOp::Neg => {
+        ResolvedExpr::Unary { op, expr: inner } => match (op, inner.as_ref()) {
+            (UnaryOp::Neg, ResolvedExpr::IntLit(v)) => {
+                emit_node(nodes, ExprNode::Const(0u64.wrapping_sub(*v)), b)
+            }
+            (UnaryOp::BitNot, ResolvedExpr::IntLit(v)) => {
+                emit_node(nodes, ExprNode::Const(!*v), b)
+            }
+            (UnaryOp::Neg, _) => {
                 // -e => 0 - e
                 let z = emit_node(nodes, ExprNode::Const(0), b)?;
                 let a = lower_expr(inner, nodes, local_node, col_cache, opts, b)?;
                 emit_node(nodes, ExprNode::Sub(z, a), b)
             }
-            UnaryOp::BitNot => {
+            (UnaryOp::BitNot, _) => {
                 // ~e => e ^ u64::MAX
                 let a = lower_expr(inner, nodes, local_node, col_cache, opts, b)?;
                 let m = emit_node(nodes, ExprNode::Const(u64::MAX), b)?;
@@ -451,6 +472,8 @@ pub struct CompiledBeatStep {
     pub ir: BlockIr,
     pub emitted: EmittedBlock,
     pub was_fused: bool,
+    /// When `was_fused`, the dead intermediate column written by producer `A` that fusion legally eliminated.
+    pub eliminated_write_col: Option<u8>,
 }
 
 /// Compile a beat with greedy verified adjacent fusion (`compile_fused_adjacent_x86`)
@@ -495,6 +518,7 @@ pub fn compile_beat(
                             ir: fused_ir,
                             emitted: eb,
                             was_fused: true,
+                            eliminated_write_col: Some(raw_blocks[i].write_col()),
                         });
                         i += 2;
                         continue;
@@ -511,6 +535,7 @@ pub fn compile_beat(
                         ir: fused_ir,
                         emitted: eb,
                         was_fused: true,
+                        eliminated_write_col: Some(raw_blocks[i].write_col()),
                     });
                     i += 2;
                     continue;
@@ -533,6 +558,7 @@ pub fn compile_beat(
             ir,
             emitted: eb,
             was_fused: false,
+            eliminated_write_col: None,
         });
         i += 1;
     }

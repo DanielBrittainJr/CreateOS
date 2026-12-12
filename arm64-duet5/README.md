@@ -21,6 +21,20 @@ This branch (`feat/arm64-duet5`) tracks the standalone bare-metal AArch64 (`#![n
 | **V3 (OLED Bring-Up)** | Verified on Duet 5 | Power-cycled `PP3300_DX_EDP` (TLMM north 67 `0x03943000` off 550 ms -> on 550 ms), re-enabled DSI + MDP timing + `EL_ON3` (`0x03d0c000`), verified visible OLED output at `59.98 Hz` |
 | **V4 (MMU + W^X + Normal-NC)** | **Verified on Duet 5** | Full 4 GiB stage-1 identity page tables, `SCTLR_EL1` `M+C+I+WXN`, unmapped 4 KiB stack guard, Normal-NC write-combining framebuffer: **`72.31×` faster full-screen fill (`111.91 ms -> 1.55 ms`, `646 FPS`, `5.36 GB/s`)** and `11.77 µs` worst-case 64×64 dirty-box update |
 | **V5 (GICv3 IRQs + 60 Hz Animation)** | **Verified on Duet 5** | ARM GICv3 + `sc7180` custom `INTID 18` 100 Hz timer interrupts (**`933` total IRQs, `0` spurious, `0` missed, `2.40 µs` jitter**) running live alongside **`360/360` tear-free 60 Hz animated OLED frames** (`76.61 µs` worst-case draw, `anim_end_line_max = 6`, `0` missed vblanks, `0` late draws) |
+| **V6 (8-Core SMP + SGI + `WFI`)** | **Verified on Duet 5** | **All `8/8` Kryo 468 cores online** (`6` Silver `0x51df805e` + `2` big Gold `0x51ff804f`), real `WFI` sleep (`0.47 µs` wake, `0` jitter), `28/28` inter-core SGI round-trips (`1.88–3.02 µs`), **`0.796 ms` 8-core 1080p fill (`10.42 GB/s`, `3.45×` over 1-core)**, `360/360` 8-lane live 60 Hz OLED animation (`2,880` lane updates, `0` missed, `1,041` total IRQs), `7/7` secondaries confirmed `OFF` via `PSCI_AFFINITY_INFO` |
+| **V7 (EL0 User-Space + Syscalls)** | Building locally | Unprivileged ARM64 `EL0` user-space isolation (`AP` + `PXN` + `UXN` + `AT S1E0`), real `SVC` syscalls, 4 live hardware-contained rogue app faults, and an unprivileged EL0 app animating live at 60 Hz on the OLED |
+
+## V6 Measured Real-Silicon Numbers (`19.2 MHz` Hardware Timer)
+Full verbatim log in [`evidence/v6-hardware-log.md`](evidence/v6-hardware-log.md).
+
+| Test | Measured on Real Duet 5 | Meaning |
+|---|---:|---|
+| 8-Core PSCI SMP Bring-Up | **`8 / 8` cores online** (`0xff`), `PSCI 1.1` | 6 Silver (`0x51df805e`) + 2 Gold (`0x51ff804f`), all `EL2->EL1` + shared W^X MMU |
+| Real `WFI` Sleep (`5 × 10 ms`) | `5 / 5` wakes, `9` ticks (`0.47 µs`) every sleep | `0` jitter, `0` spurious wakes (`wfi_ok=1`) |
+| Inter-Core GICv3 SGI (`INTID 1/0`) | `28 / 28` round-trips (`1.88–3.02 µs`) | True `Aff1`-addressed SGIs across all 7 secondary cores |
+| Full 1080p Fill (1-core vs 8-core) | `2.743 ms` (`3.02 GB/s`) → **`0.796 ms` (`10.42 GB/s`)** | **`3.45×` multi-core scaling**, `1,256 FPS` |
+| Live 8-Core 60 Hz OLED Animation | **`360 / 360` frames** (`2,880` lane updates) | `0` missed vblanks, `0` late draws, `361.46 µs` max draw, scanline `<= 25` |
+| Teardown & Return | `7 / 7` cores `EXIT_CLEAN` + `PSCI_AFFINITY_INFO=OFF` | `1,041` total IRQs (`0` missed), `60.000 Hz` OLED hold, `CREATEOS_DUET5_V6_RETURN` |
 
 ## V5 Measured Real-Silicon Numbers (`19.2 MHz` Hardware Timer)
 Full verbatim log in [`evidence/v5-hardware-log.md`](evidence/v5-hardware-log.md).
@@ -47,6 +61,7 @@ Full verbatim log in [`evidence/v4-hardware-log.md`](evidence/v4-hardware-log.md
 | OLED hold (`vcc.on=3`, `el.on=3`) | `130,560,186` (`0x7c830ba`) | `6.80001 s` | `408` frames = **`60.000 Hz`** (`hold_58_to_62hz=1`) |
 
 ## Directory Layout
-- `v5/` — Latest verified build: ARM GICv3 + `sc7180` `INTID 18` timer IRQs (`src/irq.rs`), live 60 Hz tear-free animated OLED demo (`src/anim.rs`), MMU + W^X (`src/mmu.rs`, `src/arch.rs`), board/DTB validator (`src/board.rs`), OLED controller (`src/screen.rs`), and 35 host unit tests (`checks/`)
+- `v6/` — Latest verified build: 8-core PSCI SMP (`src/smp.rs`, `src/dispatch.rs`), real `WFI` sleep + GICv3 SGI (`src/irq.rs`), 8-lane parallel 60 Hz OLED renderer (`src/anim.rs`), shared W^X MMU with 8 stack guards (`src/mmu.rs`, `src/arch.rs`), and 59 host unit tests (`checks/`)
+- `v5/` — Prior verified single-core GICv3 `INTID 18` IRQ + live 60 Hz OLED animation build
 - `v4/` — Prior verified MMU + W^X + Normal-NC write-combining benchmark (`72.31×` full-screen fill speedup)
-- `evidence/` — Verbatim `console-ramoops-0` real-hardware logs (`v4-hardware-log.md`, `v5-hardware-log.md`)
+- `evidence/` — Verbatim `console-ramoops-0` real-hardware logs (`v4-hardware-log.md`, `v5-hardware-log.md`, `v6-hardware-log.md`)

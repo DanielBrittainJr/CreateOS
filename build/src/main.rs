@@ -2005,6 +2005,8 @@ fn run_blockc_inner(
         .arg("--extern")
         .arg(format!("block_ir_v1={}", host_ver_dir.join("libblock_ir_v1.rlib").display()))
         .arg("--extern")
+        .arg(format!("sha256={}", host_ver_dir.join("libsha256.rlib").display()))
+        .arg("--extern")
         .arg(format!("validator={}", host_ver_dir.join("libvalidator.rlib").display()))
         .arg("--extern")
         .arg(format!("block_emit={}", host_ver_dir.join("libblock_emit.rlib").display()))

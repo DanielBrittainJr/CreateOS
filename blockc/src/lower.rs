@@ -59,6 +59,15 @@ pub fn lower_program(
     prog: &ResolvedProgram,
     opts: LowerOptions,
 ) -> Result<LoweredProgram, Diagnostic> {
+    for beat in &prog.beats {
+        if let Some(name) = &beat.scalar_export_name {
+            return Err(Diagnostic::error(
+                "E0304",
+                format!("beat `{}` exports `{name}`. Use `blockc run-v1` for scalar exports", beat.name),
+                beat.scalar_export_span.unwrap_or_default(),
+            ));
+        }
+    }
     let mut lowered_blocks = Vec::with_capacity(prog.blocks.len());
     for b in &prog.blocks {
         let ir = lower_block(b, opts)?;

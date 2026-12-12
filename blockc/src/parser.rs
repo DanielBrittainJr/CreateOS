@@ -5,7 +5,7 @@
 //! diagnostics for reserved keywords and operators.
 
 use crate::ast::{
-    BeatDecl, BinOp, BlockDecl, BlockV1Meta, ColType, ConstDecl, Expr, ExprKind, LetStmt,
+    BeatDecl, BeatScalarAgg, BeatScalarExport, BinOp, BlockDecl, BlockV1Meta, ColType, ConstDecl, Expr, ExprKind, LetStmt,
     ProgramAst, SchemaDecl, SchemaField, TopItem, UnaryOp,
 };
 use crate::lexer::{Token, TokenKind};
@@ -719,13 +719,82 @@ impl Parser {
         })
     }
 
+    fn parse_scalar_export(&mut self) -> Result<BeatScalarExport, Diagnostic> {
+        let start = self.expect(&TokenKind::KwExport, "`export`")?.span;
+        let (name, name_span) = self.expect_ident("scalar export name")?;
+        self.expect(&TokenKind::Eq, "`=`")?;
+        let (agg_name, agg_span) = self.expect_ident("`count_rows` or `sum_rows`")?;
+        let agg = match agg_name.as_str() {
+            "count_rows" => BeatScalarAgg::CountRows,
+            "sum_rows" => BeatScalarAgg::SumRows,
+            _ => {
+                return Err(Diagnostic::error(
+                    "E0102",
+                    format!("unknown aggregate `{agg_name}`, expected count_rows or sum_rows"),
+                    agg_span,
+                ))
+            }
+        };
+        self.expect(&TokenKind::LParen, "`(`")?;
+        self.expect(&TokenKind::KwFor, "`for`")?;
+        self.expect(&TokenKind::KwEach, "`each`")?;
+        let (row_name, row_span) = self.expect_ident("row binding name")?;
+        self.expect(&TokenKind::KwIn, "`in`")?;
+        let (table_name, table_span) = self.expect_ident("table name")?;
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut lets = Vec::new();
+        while self.peek().kind == TokenKind::KwLet {
+            let kw = self.advance();
+            if lets.len() >= MAX_LETS_PER_BLOCK {
+                return Err(Diagnostic::error("E0110", "too many export let bindings", kw.span));
+            }
+            let (name, name_span) = self.expect_ident("local variable name")?;
+            self.expect(&TokenKind::Eq, "`=`")?;
+            let (rhs, _) = self.parse_expr(0, 0)?;
+            let end = self.eat_optional_semi().unwrap_or(rhs.span);
+            lets.push(LetStmt { name, name_span, rhs, span: kw.span.merge(end) });
+        }
+        let (expr, _) = self.parse_expr(0, 0)?;
+        self.eat_optional_semi();
+        self.expect(&TokenKind::RBrace, "`}`")?;
+        let end = self.expect(&TokenKind::RParen, "`)`")?;
+        let span = start.merge(self.eat_optional_semi().unwrap_or(end.span));
+        Ok(BeatScalarExport {
+            name,
+            name_span,
+            agg,
+            row_name,
+            row_span,
+            table_name,
+            table_span,
+            lets,
+            expr,
+            span,
+        })
+    }
+
     fn parse_beat(&mut self) -> Result<BeatDecl, Diagnostic> {
         let kw = self.expect(&TokenKind::KwBeat, "`beat`")?;
         let (name, name_span) = self.expect_ident("beat name")?;
         self.expect(&TokenKind::LBrace, "`{`")?;
 
         let mut steps = Vec::new();
+        let mut scalar_export = None;
         while self.peek().kind != TokenKind::RBrace {
+            if self.peek().kind == TokenKind::KwExport {
+                if scalar_export.is_some() {
+                    return Err(Diagnostic::error("E0103", "duplicate beat export", self.peek().span));
+                }
+                scalar_export = Some(self.parse_scalar_export()?);
+                continue;
+            }
+            if scalar_export.is_some() {
+                return Err(Diagnostic::error(
+                    "E0102",
+                    "beat export must follow all steps",
+                    self.peek().span,
+                ));
+            }
             if steps.len() >= MAX_BEAT_LEN {
                 return Err(Diagnostic::error(
                     "E0108",
@@ -749,12 +818,7 @@ impl Parser {
         }
 
         let rbrace = self.expect(&TokenKind::RBrace, "`}`")?;
-        Ok(BeatDecl {
-            name,
-            name_span,
-            steps,
-            span: kw.span.merge(rbrace.span),
-        })
+        Ok(BeatDecl { name, name_span, steps, scalar_export, span: kw.span.merge(rbrace.span) })
     }
 
     /// Parse a parenthesized argument list (supports optional trailing comma and bounds `MAX_CALL_ARGS`).

@@ -65,6 +65,26 @@ impl EvalTy {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BeatScalarAgg {
+    CountRows,
+    SumRows,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BeatScalarExport {
+    pub name: String,
+    pub name_span: Span,
+    pub agg: BeatScalarAgg,
+    pub row_name: String,
+    pub row_span: Span,
+    pub table_name: String,
+    pub table_span: Span,
+    pub lets: Vec<LetStmt>,
+    pub expr: Expr,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramAst {
     pub items: Vec<TopItem>,
@@ -149,6 +169,7 @@ pub struct BeatDecl {
     pub name: String,
     pub name_span: Span,
     pub steps: Vec<(String, Span)>,
+    pub scalar_export: Option<BeatScalarExport>,
     pub span: Span,
 }
 
@@ -690,10 +711,212 @@ impl ProgramAst {
                     for (step, _) in &bt.steps {
                         out.push_str(&format!("  run {step}\n"));
                     }
+                    if let Some(ex) = &bt.scalar_export {
+                        let agg = match ex.agg {
+                            BeatScalarAgg::CountRows => "count_rows",
+                            BeatScalarAgg::SumRows => "sum_rows",
+                        };
+                        out.push_str(&format!("  export {} = {agg}(for each {} in {} {{\n",
+                            ex.name, ex.row_name, ex.table_name));
+                        for l in &ex.lets {
+                            out.push_str(&format!("    let {} = {};\n", l.name, l.rhs.to_sexp()));
+                        }
+                        out.push_str(&format!("    {}\n  }})\n", ex.expr.to_sexp()));
+                    }
                     out.push_str("}\n");
                 }
             }
         }
         out
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AstBeatV1Result {
+    pub cols: HashMap<String, Vec<i64>>,
+    pub scalar_export: Option<(String, i64)>,
+}
+
+type Typed = (i64, EvalTy);
+
+// Direct source oracle. Keep names and the two snapshots here, independent of
+// the resolver's slot maps, temporary lifetimes and emitted operations.
+#[derive(Default)]
+struct RowV1 {
+    constants: HashMap<String, Typed>,
+    locals: HashMap<String, Typed>,
+    start: HashMap<String, Typed>,
+    current: HashMap<String, Typed>,
+}
+
+impl RowV1 {
+    fn body(&mut self, lets: &[LetStmt], expr: &Expr, block: Option<&BlockDecl>) -> Result<i64, String> {
+        self.locals.clear();
+        for stmt in lets {
+            let value = self.eval(&stmt.rhs, block)?;
+            self.locals.insert(stmt.name.clone(), value);
+        }
+        Ok(self.eval(expr, block)?.0)
+    }
+
+    fn eval(&self, e: &Expr, block: Option<&BlockDecl>) -> Result<Typed, String> {
+        use block_ir_v1::total_q16_mul_wide;
+        use EvalTy::*;
+        let eval = |x: &Expr| self.eval(x, block);
+        let signed_ty = |t: EvalTy| if t.is_q16() { Q16 } else { I64 };
+        let lt = |a: i64, b: i64, t: EvalTy| {
+            if t.is_signed() {
+                a < b
+            } else {
+                (a as u64) < (b as u64)
+            }
+        };
+        Ok(match &e.kind {
+            ExprKind::IntLit(x) => (*x as i64, Untyped),
+            ExprKind::FixedLit(x) => (*x as i64, Q16),
+            ExprKind::Ident(n) => *self
+                .locals
+                .get(n)
+                .or_else(|| self.constants.get(n))
+                .ok_or_else(|| format!("unknown name `{n}`"))?,
+            ExprKind::Field { col, .. } | ExprKind::Prev { col, .. } => {
+                let previous = matches!(e.kind, ExprKind::Prev { .. })
+                    || block.is_some_and(|b| {
+                        b.v1.as_ref().is_some_and(|m| {
+                            (m.is_update && b.out_port.0 == *col)
+                                || m.read_prev.iter().any(|(name, _)| name == col)
+                        })
+                    });
+                let snapshot = if previous { &self.start } else { &self.current };
+                *snapshot.get(col).ok_or_else(|| format!("missing column `{col}`"))?
+            }
+            ExprKind::Unary { op, expr } => {
+                let (x, t) = eval(expr)?;
+                match op {
+                    UnaryOp::Neg => (x.wrapping_neg(), signed_ty(t)),
+                    UnaryOp::BitNot => (!x, t),
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let (a, ta) = eval(lhs)?;
+                let (b, tb) = eval(rhs)?;
+                let t = ta.merge(tb);
+                match op {
+                    BinOp::Add => (a.wrapping_add(b), t),
+                    BinOp::Sub => (a.wrapping_sub(b), t),
+                    BinOp::Mul if ta == Q16 && tb == Q16 => (total_q16_mul_wide(a, b), Q16),
+                    BinOp::Mul => (a.wrapping_mul(b), t),
+                    BinOp::And => (a & b, t),
+                    BinOp::Or => (a | b, t),
+                    BinOp::Xor => (a ^ b, t),
+                    BinOp::Eq => ((a == b) as i64, U64),
+                    BinOp::Ne => ((a != b) as i64, U64),
+                    BinOp::Lt => (lt(a, b, t) as i64, U64),
+                    BinOp::Gt => (lt(b, a, t) as i64, U64),
+                    BinOp::Le => ((!lt(b, a, t)) as i64, U64),
+                    BinOp::Ge => ((!lt(a, b, t)) as i64, U64),
+                    _ if !(0..64).contains(&b) => return Err("invalid shift amount".into()),
+                    BinOp::Shl => (a << b, ta),
+                    BinOp::Shr => (((a as u64) >> b) as i64, U64),
+                    BinOp::Sar => (a >> b, I64),
+                }
+            }
+            ExprKind::If { cond, then_expr, else_expr } => {
+                let (a, ta) = eval(then_expr)?;
+                let (b, tb) = eval(else_expr)?;
+                (if eval(cond)?.0 != 0 { a } else { b }, ta.merge(tb))
+            }
+            ExprKind::Call { name, args } => {
+                let vals = args.iter().map(eval).collect::<Result<Vec<_>, _>>()?;
+                let ty = vals.iter().fold(Untyped, |t, v| t.merge(v.1));
+                let t = if name.starts_with('s') { signed_ty(ty) } else { ty };
+                match (name.as_str(), vals.as_slice()) {
+                    ("shl" | "shr" | "sar", &[_, (b, _)]) if !(0..64).contains(&b) => {
+                        return Err("invalid shift amount".into());
+                    }
+                    ("shl", &[(a, ta), (b, _)]) => (a << b, ta),
+                    ("shr", &[(a, _), (b, _)]) => (((a as u64) >> b) as i64, U64),
+                    ("sar", &[(a, _), (b, _)]) => (a >> b, I64),
+                    ("select", &[(c, _), (a, ta), (b, tb)]) => (if c != 0 { a } else { b }, ta.merge(tb)),
+                    ("q16_mul", &[(a, _), (b, _)]) => (total_q16_mul_wide(a, b), signed_ty(ty)),
+                    ("abs", &[(a, _)]) => (a.wrapping_abs(), signed_ty(ty)),
+                    ("min" | "smin", &[(a, _), (b, _)]) => (if lt(a, b, t) { a } else { b }, t),
+                    ("max" | "smax", &[(a, _), (b, _)]) => (if lt(a, b, t) { b } else { a }, t),
+                    ("clamp" | "sclamp", &[(a, _), (lo, _), (hi, _)]) => {
+                        let m = if lt(a, lo, t) { lo } else { a };
+                        (if lt(m, hi, t) { m } else { hi }, t)
+                    }
+                    ("slt", &[(a, _), (b, _)]) => ((a < b) as i64, U64),
+                    ("sle", &[(a, _), (b, _)]) => ((a <= b) as i64, U64),
+                    ("sgt", &[(a, _), (b, _)]) => ((a > b) as i64, U64),
+                    ("sge", &[(a, _), (b, _)]) => ((a >= b) as i64, U64),
+                    _ => return Err(format!("unsupported v1 call `{name}`")),
+                }
+            }
+        })
+    }
+}
+
+impl ProgramAst {
+    pub fn eval_beat_v1_table(
+        &self,
+        beat_name: &str,
+        initial_cols: &HashMap<String, Vec<i64>>,
+        nrows: usize,
+    ) -> Result<AstBeatV1Result, String> {
+        let mut row = RowV1::default();
+        let mut blocks = HashMap::new();
+        let mut beat = None;
+        let mut fields = None;
+        for item in &self.items {
+            match item {
+                TopItem::Const(c) => {
+                    let v = row.eval(&c.expr, None)?;
+                    row.constants.insert(c.name.clone(), v);
+                }
+                TopItem::Schema(s) => fields = Some(&s.fields),
+                TopItem::Block(b) => {
+                    blocks.insert(&b.name, b);
+                }
+                TopItem::Beat(b) if b.name == beat_name => beat = Some(b),
+                _ => {}
+            }
+        }
+        let beat = beat.ok_or_else(|| format!("unknown beat `{beat_name}`"))?;
+        let fields = fields.ok_or("missing table")?;
+        let mut cols = HashMap::new();
+        for f in fields {
+            let data = initial_cols.get(&f.name).cloned().unwrap_or_else(|| vec![0; nrows]);
+            if data.len() != nrows {
+                return Err(format!("expected {nrows} rows for {}", f.name));
+            }
+            cols.insert(f.name.clone(), data);
+        }
+        let mut sum = 0i64;
+        for i in 0..nrows {
+            for f in fields {
+                row.start.insert(f.name.clone(), (cols[&f.name][i], EvalTy::from_col(f.col_type)));
+            }
+            row.current.clone_from(&row.start);
+            for (name, _) in &beat.steps {
+                let b = *blocks.get(name).ok_or_else(|| format!("unknown block `{name}`"))?;
+                let x = row.body(&b.lets, &b.ret_expr, Some(b))?;
+                row.current.get_mut(&b.out_port.0).ok_or("unknown output")?.0 = x;
+            }
+            if let Some(ex) = &beat.scalar_export {
+                let x = row.body(&ex.lets, &ex.expr, None)?;
+                sum = sum.wrapping_add(match ex.agg {
+                    BeatScalarAgg::CountRows => (x != 0) as i64,
+                    BeatScalarAgg::SumRows => x,
+                });
+            }
+            for (name, values) in &mut cols {
+                values[i] = row.current[name].0;
+            }
+        }
+        Ok(AstBeatV1Result {
+            cols,
+            scalar_export: beat.scalar_export.as_ref().map(|ex| (ex.name.clone(), sum)),
+        })
     }
 }

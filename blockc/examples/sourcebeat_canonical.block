@@ -1,0 +1,32 @@
+// Verus proves the emitter against an x86-64 ISA model. Each run-v1 beat
+// checks front-end lowering and live x86-64 execution by comparing AST, IR and CPU results.
+
+table demo {
+    x: i64 export
+    old_x: i64 export
+    new_x: i64 export
+}
+
+block write_x for each r in demo {
+    write r.x
+    r.x = 7
+}
+
+block capture_old for each r in demo {
+    read prev(r.x)
+    write r.old_x
+    r.old_x = prev(r.x)
+}
+
+block capture_new for each r in demo {
+    read r.x
+    write r.new_x
+    r.new_x = r.x
+}
+
+beat canonical {
+    run write_x
+    run capture_old
+    run capture_new
+    export count = count_rows(for each r in demo { r.old_x < r.new_x })
+}

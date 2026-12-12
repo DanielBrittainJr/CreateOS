@@ -14,14 +14,17 @@ extern crate block_emit_v1;
 extern crate block_ir;
 extern crate block_ir_v1;
 extern crate validator;
+extern crate sha256;
 
 mod ast;
 mod cli;
 mod lang_tests;
 mod lexer;
 mod lower;
+mod lower_v1;
 mod parser;
 mod resolve;
+mod run_v1;
 mod span;
 mod v1_tests;
 
@@ -59,6 +62,21 @@ mod win_exec {
     const PAGE_READWRITE: u32 = 0x04;
     const PAGE_EXECUTE_READ: u32 = 0x20;
 
+    // Win64 MEMORY_BASIC_INFORMATION. The protection field is at byte 36.
+    #[repr(C)]
+    struct MemoryBasicInformation {
+        base_address: *mut c_void,
+        allocation_base: *mut c_void,
+        allocation_protect: u32,
+        partition_id: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+
+    const _: () = assert!(std::mem::offset_of!(MemoryBasicInformation, protect) == 36);
+
     #[link(name = "kernel32")]
     extern "system" {
         fn VirtualAlloc(
@@ -73,6 +91,8 @@ mod win_exec {
             fl_new_protect: u32,
             lpfl_old_protect: *mut u32,
         ) -> i32;
+        fn VirtualQuery(address: *const c_void, info: *mut MemoryBasicInformation, len: usize) -> usize;
+        fn SetErrorMode(mode: u32) -> u32;
         fn VirtualFree(lp_address: *mut c_void, dw_size: usize, dw_free_type: u32) -> i32;
         fn GetCurrentProcess() -> *mut c_void;
         fn GetCurrentThread() -> *mut c_void;
@@ -91,102 +111,206 @@ mod win_exec {
     pub type BlockFn = unsafe extern "win64" fn(*mut u64, usize);
     pub type V1BlockFn = unsafe extern "win64" fn(*const AttemptCtxV1, usize);
 
-    /// Hardware MMU read-only 4 KiB page buffer (`VirtualAlloc(RW) -> populate ->
-    /// VirtualProtect(PAGE_READONLY) -> VirtualFree` on Drop) used by the Step 7 host harness
-    /// so live Windows x64 silicon enforces real hardware read-only page faults on RO inputs.
+    // VirtualProtect reports the previous flags. Query the mapped page
+    // afterwards so an unexpected protection always stops dispatch.
+    fn protect_page(mem: *mut c_void, mode: u32) -> Result<(), String> {
+        let mut old = 0;
+        let mut info: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info);
+        unsafe {
+            if VirtualProtect(mem, 4096, mode, &mut old) == 0 {
+                return Err(format!("VirtualProtect({mode:#x}) failed: {}", std::io::Error::last_os_error()));
+            }
+            if VirtualQuery(mem, &mut info, size) != size {
+                return Err(format!("VirtualQuery failed: {}", std::io::Error::last_os_error()));
+            }
+        }
+        if info.protect != mode {
+            return Err(format!("VirtualQuery returned protection {:#x}, expected {mode:#x}", info.protect));
+        }
+        Ok(())
+    }
+
+    // VirtualAlloc provides page alignment for both the data and the context.
+    // A page can be refreshed only with an exclusive borrow between dispatches.
+    struct DataPage(*mut c_void);
+
+    impl DataPage {
+        fn new() -> Result<Self, String> {
+            let mem = unsafe {
+                VirtualAlloc(ptr::null_mut(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+            };
+            if mem.is_null() {
+                return Err("VirtualAlloc failed for v1 data page".into());
+            }
+            Ok(Self(mem))
+        }
+
+        fn replace<T>(&mut self, data: &[T]) -> Result<(), String> {
+            let bytes = std::mem::size_of_val(data);
+            if bytes > 4096 {
+                return Err(format!("v1 data exceeds 4 KiB page: {bytes} bytes"));
+            }
+            protect_page(self.0, PAGE_READWRITE)?;
+            // SAFETY: the exclusive page has room for the entire slice.
+            // Copying raw bytes also preserves the context's alignment padding.
+            unsafe {
+                ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), self.0.cast(), bytes);
+            }
+            protect_page(self.0, PAGE_READONLY)
+        }
+    }
+
+    impl Drop for DataPage {
+        fn drop(&mut self) {
+            unsafe { VirtualFree(self.0, 0, MEM_RELEASE); }
+        }
+    }
+
     pub struct RoPageBuf {
-        ptr: *mut c_void,
+        page: DataPage,
         len: usize,
     }
 
     impl RoPageBuf {
         pub fn from_i64_slice(data: &[i64]) -> Result<Self, String> {
-            let bytes = data.len().saturating_mul(std::mem::size_of::<i64>());
-            if bytes > 4096 {
-                return Err(format!("RoPageBuf slice too large for 4 KiB page: {bytes} bytes"));
-            }
-            unsafe {
-                let mem = VirtualAlloc(
-                    ptr::null_mut(),
-                    4096,
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_READWRITE,
-                );
-                if mem.is_null() {
-                    return Err("VirtualAlloc(PAGE_READWRITE) failed for RoPageBuf".into());
-                }
-                if !data.is_empty() {
-                    ptr::copy_nonoverlapping(data.as_ptr(), mem as *mut i64, data.len());
-                }
-                let mut old_prot: u32 = 0;
-                if VirtualProtect(mem, 4096, PAGE_READONLY, &mut old_prot) == 0 {
-                    VirtualFree(mem, 0, MEM_RELEASE);
-                    return Err("VirtualProtect(PAGE_READONLY) failed for RoPageBuf".into());
-                }
-                Ok(Self { ptr: mem, len: data.len() })
-            }
+            let mut buf = Self { page: DataPage::new()?, len: 0 };
+            buf.replace(data)?;
+            Ok(buf)
+        }
+
+        pub fn replace(&mut self, data: &[i64]) -> Result<(), String> {
+            self.page.replace(data)?;
+            self.len = data.len();
+            Ok(())
         }
 
         pub fn as_ptr(&self) -> *const i64 {
-            self.ptr as *const i64
+            self.page.0.cast()
         }
 
         pub fn as_slice(&self) -> &[i64] {
-            unsafe { std::slice::from_raw_parts(self.ptr as *const i64, self.len) }
+            unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len) }
         }
     }
 
-    impl Drop for RoPageBuf {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = VirtualFree(self.ptr, 0, MEM_RELEASE);
-            }
-        }
-    }
-
-    /// Hardware MMU read-only 4 KiB page holding an `AttemptCtxV1` struct
-    /// (`VirtualAlloc(RW) -> populate -> VirtualProtect(PAGE_READONLY) -> VirtualFree` on Drop)
-    /// so live Windows x64 silicon enforces real hardware read-only page faults on BOTH
-    /// `AttemptCtxV1` (`RCX`) AND every RO input region (`RoPageBuf`).
     pub struct RoCtxPage {
-        ptr: *mut c_void,
+        page: DataPage,
     }
 
     impl RoCtxPage {
         pub fn from_ctx(ctx: &AttemptCtxV1) -> Result<Self, String> {
-            if std::mem::size_of::<AttemptCtxV1>() > 4096 {
-                return Err("AttemptCtxV1 exceeds 4 KiB page size".into());
-            }
-            unsafe {
-                let mem = VirtualAlloc(
-                    ptr::null_mut(),
-                    4096,
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_READWRITE,
-                );
-                if mem.is_null() {
-                    return Err("VirtualAlloc(PAGE_READWRITE) failed for RoCtxPage".into());
-                }
-                ptr::copy_nonoverlapping(ctx as *const AttemptCtxV1, mem as *mut AttemptCtxV1, 1);
-                let mut old_prot: u32 = 0;
-                if VirtualProtect(mem, 4096, PAGE_READONLY, &mut old_prot) == 0 {
-                    VirtualFree(mem, 0, MEM_RELEASE);
-                    return Err("VirtualProtect(PAGE_READONLY) failed for RoCtxPage".into());
-                }
-                Ok(Self { ptr: mem })
-            }
+            let mut page = Self { page: DataPage::new()? };
+            page.refresh(ctx)?;
+            Ok(page)
+        }
+
+        pub fn refresh(&mut self, ctx: &AttemptCtxV1) -> Result<(), String> {
+            self.page.replace(std::slice::from_ref(ctx))
         }
 
         pub fn as_ref(&self) -> &AttemptCtxV1 {
-            unsafe { &*(self.ptr as *const AttemptCtxV1) }
+            unsafe { &*self.page.0.cast::<AttemptCtxV1>() }
         }
     }
 
-    impl Drop for RoCtxPage {
-        fn drop(&mut self) {
+    // Isolated child only. No handler or probe is installed during normal dispatch.
+    pub(super) mod ro_trap {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static EXPECTED_RO_ADDR: AtomicUsize = AtomicUsize::new(0);
+
+        #[repr(C)]
+        struct ExceptionPointers {
+            record: *const ExceptionRecord,
+            context: *mut c_void,
+        }
+
+        #[repr(C)]
+        struct ExceptionRecord {
+            code: u32,
+            flags: u32,
+            nested: *const ExceptionRecord,
+            address: *mut c_void,
+            number_parameters: u32,
+            information: [usize; 15],
+        }
+
+        const _: () = assert!(std::mem::offset_of!(ExceptionRecord, information) == 32);
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AddVectoredExceptionHandler(
+                first: u32,
+                handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32,
+            ) -> *mut c_void;
+            fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
+            fn ExitProcess(code: u32) -> !;
+        }
+
+        unsafe extern "system" fn on_exception(info: *mut ExceptionPointers) -> i32 {
+            // Windows supplies a live EXCEPTION_RECORD. Read only populated
+            // parameters. No formatting, allocation or unwinding in the VEH.
             unsafe {
-                let _ = VirtualFree(self.ptr, 0, MEM_RELEASE);
+                let record = (*info).record;
+                if (*record).code == 0xc000_0005
+                    && (*record).number_parameters >= 2
+                    && (*record).information[0] == 1
+                    && (*record).information[1] == EXPECTED_RO_ADDR.load(Ordering::Acquire)
+                {
+                    ExitProcess(0x524f_0001);
+                }
             }
+            0 // EXCEPTION_CONTINUE_SEARCH
+        }
+
+        pub fn run(args: &[String]) -> Result<(), String> {
+            unsafe { SetErrorMode(0x0001 | 0x0002); }
+            let refreshed = match args {
+                [mode] if mode == "fresh" => false,
+                [mode] if mode == "refreshed" => true,
+                _ => return Err("expected __test-ro-trap fresh|refreshed".into()),
+            };
+
+            // Win64 leaf: mov qword ptr [rcx], 1; ret. The argument is an
+            // integer address. Rust never dereferences the read-only target for a store.
+            const STORE: [u8; 8] = [0x48, 0xc7, 0x01, 0x01, 0x00, 0x00, 0x00, 0xc3];
+            let code = DataPage::new()?;
+            unsafe { ptr::copy_nonoverlapping(STORE.as_ptr(), code.0.cast(), STORE.len()); }
+            protect_page(code.0, PAGE_EXECUTE_READ)?;
+            let probe: unsafe extern "win64" fn(usize) = unsafe {
+                if FlushInstructionCache(GetCurrentProcess(), code.0, STORE.len()) == 0 {
+                    return Err("FlushInstructionCache failed for RO probe".into());
+                }
+                std::mem::transmute(code.0)
+            };
+
+            // The very same code must first change a zero-filled writable page.
+            let rw = DataPage::new()?;
+            protect_page(rw.0, PAGE_READWRITE)?;
+            unsafe {
+                probe(rw.0 as usize);
+                if rw.0.cast::<u64>().read() != 1 {
+                    return Err("probe failed to write the writable control page".into());
+                }
+            }
+
+            let mut page = RoPageBuf::from_i64_slice(&[7])?;
+            if refreshed {
+                page.replace(&[9, 10])?;
+            }
+            let addr = page.as_ptr() as usize;
+            EXPECTED_RO_ADDR.store(addr, Ordering::Release);
+            unsafe {
+                let handle = AddVectoredExceptionHandler(1, on_exception);
+                if handle.is_null() {
+                    return Err("AddVectoredExceptionHandler failed for RO probe".into());
+                }
+                probe(addr);
+                RemoveVectoredExceptionHandler(handle);
+            }
+            Err("write to PAGE_READONLY unexpectedly succeeded".into())
         }
     }
 
@@ -196,8 +320,8 @@ mod win_exec {
     ///
     /// Host Win64 Trampoline ABI Qualification:
     ///   - Emitted blocks are verified scalar-only (`!uses_avx2`), leaf routines with zero nested
-    ///     `call` instructions, zero callee-saved register clobbers (volatile `RAX/R8/R9/R10/R11`
-    ///     only), and balanced `sub rsp, 256` / `add rsp, 256` preserving entry `RSP`.
+    ///     `call` instructions, zero callee-saved register clobbers (volatile `RAX/RCX/R8/R9/R10/R11`
+    ///     only), and balanced `sub rsp, 304` / `add rsp, 304` preserving entry `RSP`.
     ///   - Because the emitted body never invokes Win64 callees or aligned SSE/AVX instructions
     ///     and never raises unwindable exceptions, it does not register a Windows `.pdata` SEH
     ///     unwind table or re-align `RSP` by an extra 8 bytes on entry.
@@ -268,10 +392,9 @@ mod win_exec {
                 ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len() - 2);
                 *dst.add(bytes.len() - 2) = 0xC3; // ret
 
-                let mut old_prot: u32 = 0;
-                if VirtualProtect(mem, alloc_size, PAGE_EXECUTE_READ, &mut old_prot) == 0 {
+                if let Err(err) = protect_page(mem, PAGE_EXECUTE_READ) {
                     VirtualFree(mem, 0, MEM_RELEASE);
-                    return Err("VirtualProtect(PAGE_EXECUTE_READ) failed for v1 block".into());
+                    return Err(err);
                 }
                 if FlushInstructionCache(GetCurrentProcess(), mem, host_len) == 0 {
                     VirtualFree(mem, 0, MEM_RELEASE);
@@ -1866,10 +1989,12 @@ fn main() {
             }),
         "test-lang" => lang_tests::run_all_lang_tests(),
         "test-v1" => v1_tests::run_all_v1_tests(),
+        "__test-ro-trap" => win_exec::ro_trap::run(rest),
         "check" => cli::cmd_check(rest),
         "dump" => cli::cmd_dump(rest),
         "compile" => cli::cmd_compile(rest),
         "run" => cli::cmd_run(rest),
+        "run-v1" => cli::cmd_run_v1(rest),
         "glass" => cli::cmd_glass(rest),
         "trace" => cli::cmd_trace(rest),
         "inspect" => cmd_inspect(),
@@ -1892,7 +2017,7 @@ fn main() {
                 cmd_bench()
             }),
         other => Err(format!(
-            "unknown blockc subcommand `{other}` (expected: verify | test-lang | test-v1 | check | dump | compile | run | glass | trace | inspect | bench | all)"
+            "unknown blockc subcommand `{other}` (expected: verify | test-lang | test-v1 | check | dump | compile | run | run-v1 | glass | trace | inspect | bench | all)"
         )),
     };
 

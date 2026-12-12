@@ -1,4 +1,4 @@
-//! CreateOS v2 — Step 7 Formally Verified Narrow Ring-3 IR v1 x86-64 Code Generator
+//! CreateOS v2 — Step 7 / Step 8A Formally Verified Narrow Ring-3 IR v1 x86-64 Code Generator
 //! (`verified/block_emit_v1.rs`).
 //!
 //! Compiles a verified straight-line data-parallel subset of `block_ir_v1::OpV1` directly to
@@ -6,14 +6,19 @@
 //!   - `RCX` = user virtual address of read-only `AttemptCtxV1` (`region_ptrs: [u64; 16]` at
 //!             bytes `0..128`, `scalar_out_ptr: u64` at byte `128`)
 //!   - `RDX` = checked row count `nrows` (all active regions share uniform length `nrows`)
-//!   - Single dispatch with `sub rsp, 256` scalar-register frame `[rsp + r*8]`, zero callee-saved
-//!     register clobbers (uses only volatile `RAX, R8, R9, R10, R11`), `add rsp, 256`, and
-//!     exactly one final `ud2` (`0x0F 0x0B`) at the exact final 2 bytes.
+//!   - Single dispatch with `sub rsp, 304`. The 19*16-byte frame preserves Win64 entry
+//!     RSP ≡ 8 (mod 16). There are no nested calls or aligned 16-byte SSE operations.
+//!     Slots `0..32` hold scalar IR registers at `[rsp + r*8]`. Slots `32..38` are private scratch
+//!     used by `Q16MulWide` to spill/restore `RCX` and 32-bit limbs), zero callee-saved register
+//!     clobbers (uses only volatile `RAX, RCX, R8, R9, R10, R11`), `add rsp, 304`, and exactly one
+//!     final `ud2` (`0x0F 0x0B`) at the exact final 2 bytes.
 //!
-//! Supported Ring-3 v1 subset (`check_v1_ring3_subset`):
+//! Supported Ring-3 v1 subset (`spec_prog_v1_subset_ok`):
 //!   - `SetConst { dst, val }` + `Fill { dst, val_reg }` broadcast
 //!   - `MapUn { dst, src, op }` for `Copy | Neg | BitNot | LogNot`
-//!   - `MapBin { dst, a, b, op }` for `Add | Sub | Mul | And | Or | Xor | Eq | LtS | LtU`
+//!   - `MapBin { dst, a, b, op }` for `Add | Sub | Mul | And | Or | Xor | Eq | LtS | LtU | Q16MulWide`
+//!     (`Q16MulWide` compiles to an exact 4-limb 128-bit floor-downward product using only
+//!     existing `validator.rs` scalar ALU/shift/imul opcodes — zero `validator.rs` changes!)
 //!   - `MapSelect { dst, cond, t, f }` (branchless `cmovne`, in-place aliasing allowed)
 //!   - `Reduce { dst_reg, src, op: RedOp::Add }` + checked scalar output port (`[rcx + 128]`)
 //!
@@ -25,21 +30,21 @@
 //!   2. **Read-Only Input Confinement:** statically rejects any program whose `writes_mask`
 //!      intersects `ro_input_mask`, and proves emitted execution leaves every region outside
 //!      `writes_mask` bit-identical.
-//!   3. **Byte-Level Abstract x86-64 Refinement (`lemma_emit_v1_exec_refines_ir_v1`):**
+//!   3. **Byte-Level Abstract x86-64 Refinement (`lemma_emit_v1_exec_refines_ir_v1`) & Multi-Chunk
+//!      Composition (`lemma_emit_v1_multi_chunk_refines_ir_v1`, `lemma_emit_v1_two_chunk_refines_ir_v1`):**
 //!      executing the exact emitted bytes on the byte-decoded x86-64 state machine (`V1X86State`,
-//!      using symbolic region/port pointers `Val64::RegionPtr`/`ScalarOutPtr` and explicit
-//!      `flags_valid: bool` liveness discipline where every arithmetic/bitwise ALU instruction
-//!      clobbers `flags_valid = false`, `cmp` sets `flags_valid = true`, and `jae`/`setcc`/`cmovne`
-//!      fault if `!flags_valid`) from ANY arbitrary volatile GPRs, flags (`flags_valid` true or
-//!      false), and 256-byte stack frame terminates cleanly at `ud2`, restores `RSP`, preserves
-//!      `RDX`, matches `block_ir_v1::spec_run_prog` bit-for-bit on every memory cell, and writes
-//!      the exact `export_scalar_reg` value to `scalar_out`.
-//!   4. **Emitter Completeness, Universal Validator Admission, Exact Masks & Worst-Case Bounds:**
-//!      proves every supported op emits at most `72` bytes and `15` instructions
-//!      (`spec_emit_prog_v1 <= 34 + 72 * len <= 2,338 <= 4,096` bytes; conservative instruction
-//!      upper bound `<= 6 + 15 * len <= 486 <= 512`, with attainable max `483` since `32x MapSelect`
-//!      cannot initialize a scalar export), proves `emit_prog_bytes_exec` never overflows, exposes
-//!      exact equality against `block_ir_v1::spec_slice_{reads,writes,reg_reads,reg_writes}`, proves
+//!      with explicit tagged `rcx: Val64` checked on `[rcx + disp32]`, tagged `stack: Seq<Val64>`,
+//!      symbolic region/port pointers `Val64::RegionPtr`/`ScalarOutPtr`/`CtxPtr`, and explicit
+//!      `flags_valid: bool` liveness discipline) from ANY arbitrary volatile GPRs, flags, and
+//!      304-byte stack frame terminates cleanly at `ud2`, restores `RSP` and `RCX == CtxPtr`,
+//!      preserves `RDX`, matches `block_ir_v1::spec_run_prog` bit-for-bit on every memory cell
+//!      (including exact 128-bit floor-downward `Q16MulWide`), writes the exact `export_scalar_reg`
+//!      value to `scalar_out`, and composes cleanly across any sequence of verified chunks.
+//!   4. **Emitter Completeness, Universal Validator Admission & Exact Byte/Insn Accounting:**
+//!      proves exact per-op and whole-program byte and instruction counts (`spec_prog_byte_count <= 4096`
+//!      and `spec_prog_insn_count <= 512` enforced explicitly with `EmitV1Err::ProgramTooLarge`),
+//!      proves `emit_prog_bytes_exec` never overflows, exposes exact equality against
+//!      `block_ir_v1::spec_slice_{reads,writes,reg_reads,reg_writes}`, proves
 //!      `lemma_emit_v1_universally_admitted` directly against `validator`'s open specifications,
 //!      and combines it with `validator::validate_block`'s proved completeness to guarantee
 //!      `emit_v1_ring3(...).is_ok() <==> spec_prog_v1_subset_ok(...)` (retaining runtime validation
@@ -58,18 +63,11 @@ extern crate validator;
 mod emit_core {
 use block_ir_v1::{
     op_reads_mask, op_reg_reads_mask, op_reg_writes_mask, op_writes_mask, reg_bit,
-    spec_eval_bin, spec_eval_un, spec_fold, spec_op_reads_mask, spec_op_reg_reads_mask,
-    spec_op_reg_writes_mask, spec_op_writes_mask, spec_reg_bit, spec_region_bit,
-    spec_region_seq, spec_regions_disjoint_pair, spec_regions_wf, spec_run_prog, spec_run_slice,
-    spec_select_i64, spec_slice_reads, spec_slice_reg_reads, spec_slice_reg_writes,
-    spec_slice_writes, spec_step_op, BinOpV1, OpV1, RedOp, RegionDesc, UnOpV1,
-    V1State, MAX_REGIONS, MAX_REGION_LEN, MAX_REGS,
+    spec_op_reads_mask, spec_op_reg_reads_mask, spec_op_reg_writes_mask, spec_op_writes_mask,
+    spec_reg_bit, spec_slice_reads, spec_slice_reg_reads, spec_slice_reg_writes, spec_slice_writes,
+    BinOpV1, OpV1, RedOp, UnOpV1, MAX_REGIONS, MAX_REGS,
 };
-use sha256::{spec_sha256, Sha256Digest};
-use validator::{
-    spec_block_digest, spec_stream_branches_aligned, spec_stream_uses_avx2, spec_stream_valid,
-    validate_block, MAX_BLOCK_BYTES, MAX_BLOCK_INSNS,
-};
+use validator::{MAX_BLOCK_BYTES, MAX_BLOCK_INSNS};
 use vstd::prelude::*;
 
 verus! {
@@ -78,7 +76,7 @@ verus! {
 // Constants & Types
 // ============================================================================
 
-/// Maximum IR v1 ops admitted by the narrow Step 7 Ring-3 emitter (guarantees <= 4096B & <= 512 insns).
+/// Per-chunk op cap. Separate byte and instruction checks enforce <= 4096 bytes and <= 512 instructions.
 pub const MAX_V1_EMIT_OPS: usize = 32;
 
 /// Maximum emitted code bytes (one 4 KiB `U_RX` page).
@@ -87,13 +85,26 @@ pub const MAX_V1_EMIT_BYTES: usize = MAX_BLOCK_BYTES;
 /// Byte offset of `scalar_out_ptr` inside read-only `AttemptCtxV1` (`[rcx + 128]`).
 pub const ATTEMPT_CTX_SCALAR_OUT_OFF: u32 = 128u32;
 
-/// Stack frame bytes allocated for the 32 scalar IR registers (`32 * 8 = 256`).
-pub const V1_FRAME_BYTES: u32 = 256u32;
+/// Stack frame slots: `0..32` hold IR scalar registers `r0..r31`; `32..38` hold private `Q16MulWide` scratch.
+pub const V1_STACK_SLOTS: usize = 38;
+
+/// V1_FRAME_BYTES = 304 = 19*16 preserves Win64 entry RSP ≡ 8 (mod 16).
+/// No nested calls or aligned 16-byte SSE operations are emitted.
+pub const V1_FRAME_BYTES: u32 = 304u32;
+
+/// Private stack scratch offsets for `Q16MulWide` (slots `32..37`, disjoint from IR scalar regs `0..31`).
+pub const SCRATCH_RCX_OFF: u32 = 256u32;
+pub const SCRATCH_A0_OFF: u32 = 264u32;
+pub const SCRATCH_A1_OFF: u32 = 272u32;
+pub const SCRATCH_B0_OFF: u32 = 280u32;
+pub const SCRATCH_B1_OFF: u32 = 288u32;
+pub const SCRATCH_ACC_OFF: u32 = 296u32;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum EmitV1Err {
     EmptyProgram,
     TooManyOps,
+    ProgramTooLarge,
     UnsupportedOp,
     InvalidIndex,
     UninitializedScalarReg,
@@ -101,76 +112,6 @@ pub enum EmitV1Err {
     InvalidScalarExport,
     BufferOverflow,
     ValidatorRejected,
-}
-
-/// Emitted Ring-3 x86-64 code block produced by `emit_v1_ring3`.
-pub struct EmittedV1Block {
-    bytes: [u8; MAX_V1_EMIT_BYTES],
-    len: usize,
-    insn_count: usize,
-    digest: u64,
-    sha256: Sha256Digest,
-    reads_mask: u16,
-    writes_mask: u16,
-    reg_reads_mask: u32,
-    reg_writes_mask: u32,
-    has_scalar_export: bool,
-    export_scalar_reg: u8,
-}
-
-impl EmittedV1Block {
-    #[verifier::type_invariant]
-    spec fn inv(self) -> bool {
-        &&& 2 <= self.len <= MAX_V1_EMIT_BYTES
-        &&& spec_stream_valid(self.bytes@.subrange(0, self.len as int), 0, MAX_BLOCK_INSNS as int)
-        &&& spec_stream_branches_aligned(self.bytes@.subrange(0, self.len as int), 0)
-        &&& !spec_stream_uses_avx2(self.bytes@.subrange(0, self.len as int), 0)
-        &&& self.bytes@[self.len as int - 2] == 0x0Fu8
-        &&& self.bytes@[self.len as int - 1] == 0x0Bu8
-        &&& self.digest == spec_block_digest(self.bytes@.subrange(0, self.len as int))
-        &&& self.sha256.words@ == spec_sha256(self.bytes@.subrange(0, self.len as int))
-        &&& (self.has_scalar_export ==> (self.export_scalar_reg as int) < MAX_REGS)
-    }
-
-    pub closed spec fn spec_bytes(self) -> Seq<u8> {
-        self.bytes@.subrange(0, self.len as int)
-    }
-
-    pub closed spec fn spec_len(self) -> usize { self.len }
-    pub closed spec fn spec_insn_count(self) -> usize { self.insn_count }
-    pub closed spec fn spec_digest(self) -> u64 { self.digest }
-    pub closed spec fn spec_sha256(self) -> Sha256Digest { self.sha256 }
-    pub closed spec fn spec_reads_mask(self) -> u16 { self.reads_mask }
-    pub closed spec fn spec_writes_mask(self) -> u16 { self.writes_mask }
-    pub closed spec fn spec_reg_reads_mask(self) -> u32 { self.reg_reads_mask }
-    pub closed spec fn spec_reg_writes_mask(self) -> u32 { self.reg_writes_mask }
-    pub closed spec fn spec_has_scalar_export(self) -> bool { self.has_scalar_export }
-    pub closed spec fn spec_export_scalar_reg(self) -> u8 { self.export_scalar_reg }
-
-    pub fn as_bytes(&self) -> (s: &[u8])
-        ensures
-            s@ =~= self.spec_bytes(),
-            s.len() == self.spec_len(),
-            s.len() >= 2,
-            s@[s.len() - 2] == 0x0Fu8 && s@[s.len() - 1] == 0x0Bu8,
-            spec_stream_valid(s@, 0, MAX_BLOCK_INSNS as int),
-            spec_stream_branches_aligned(s@, 0),
-            !spec_stream_uses_avx2(s@, 0),
-    {
-        proof { use_type_invariant(self); }
-        slice_prefix(&self.bytes, self.len)
-    }
-
-    pub fn len(&self) -> (v: usize) ensures v == self.spec_len() { self.len }
-    pub fn insn_count(&self) -> (v: usize) ensures v == self.spec_insn_count() { self.insn_count }
-    pub fn digest(&self) -> (v: u64) ensures v == self.spec_digest() { self.digest }
-    pub fn sha256(&self) -> (v: Sha256Digest) ensures v == self.spec_sha256() { self.sha256 }
-    pub fn reads_mask(&self) -> (v: u16) ensures v == self.spec_reads_mask() { self.reads_mask }
-    pub fn writes_mask(&self) -> (v: u16) ensures v == self.spec_writes_mask() { self.writes_mask }
-    pub fn reg_reads_mask(&self) -> (v: u32) ensures v == self.spec_reg_reads_mask() { self.reg_reads_mask }
-    pub fn reg_writes_mask(&self) -> (v: u32) ensures v == self.spec_reg_writes_mask() { self.reg_writes_mask }
-    pub fn has_scalar_export(&self) -> (v: bool) ensures v == self.spec_has_scalar_export() { self.has_scalar_export }
-    pub fn export_scalar_reg(&self) -> (v: u8) ensures v == self.spec_export_scalar_reg() { self.export_scalar_reg }
 }
 
 fn slice_prefix(buf: &[u8; MAX_V1_EMIT_BYTES], len: usize) -> (s: &[u8])
@@ -200,6 +141,7 @@ pub open spec fn spec_binop_v1_supported(op: BinOpV1) -> bool {
             | BinOpV1::Eq
             | BinOpV1::LtS
             | BinOpV1::LtU
+            | BinOpV1::Q16MulWide
     )
 }
 
@@ -236,6 +178,81 @@ pub open spec fn spec_op_regs_initialized(op: OpV1, init_mask: u32) -> bool {
     (spec_op_reg_reads_mask(op) & (!init_mask)) == 0u32
 }
 
+pub open spec fn spec_op_byte_count(op: OpV1) -> nat {
+    match op {
+        OpV1::SetConst { .. } => 18nat,
+        OpV1::Fill { .. } => 39nat,
+        OpV1::MapUn { op: uop, .. } => match uop {
+            UnOpV1::Copy => 42nat,
+            UnOpV1::Neg => 51nat,
+            UnOpV1::BitNot => 55nat,
+            UnOpV1::LogNot => 62nat,
+            _ => 0nat,
+        },
+        OpV1::MapBin { op: bop, .. } => match bop {
+            BinOpV1::Add | BinOpV1::Sub | BinOpV1::And | BinOpV1::Or | BinOpV1::Xor => 53nat,
+            BinOpV1::Mul => 54nat,
+            BinOpV1::Eq | BinOpV1::LtS | BinOpV1::LtU => 67nat,
+            BinOpV1::Q16MulWide => 217nat,
+            _ => 0nat,
+        },
+        OpV1::MapSelect { .. } => 72nat,
+        OpV1::Reduce { op: RedOp::Add, .. } => 42nat,
+        _ => 0nat,
+    }
+}
+
+pub open spec fn spec_ops_prefix_byte_count(prog: Seq<OpV1>, k: int) -> nat
+    decreases k,
+{
+    if k <= 0 || k > prog.len() {
+        0nat
+    } else {
+        spec_ops_prefix_byte_count(prog, k - 1) + spec_op_byte_count(prog[k - 1])
+    }
+}
+
+pub open spec fn spec_prog_byte_count(prog: Seq<OpV1>, has_scalar_export: bool) -> nat {
+    7nat + spec_ops_prefix_byte_count(prog, prog.len() as int) + (if has_scalar_export { 18nat } else { 0nat }) + 9nat
+}
+
+pub open spec fn spec_op_insn_count(op: OpV1) -> nat {
+    match op {
+        OpV1::SetConst { .. } => 2nat,
+        OpV1::Fill { .. } => 8nat,
+        OpV1::MapUn { op: uop, .. } => match uop {
+            UnOpV1::Copy => 9nat,
+            UnOpV1::Neg => 12nat,
+            UnOpV1::BitNot => 11nat,
+            UnOpV1::LogNot => 13nat,
+            _ => 0nat,
+        },
+        OpV1::MapBin { op: bop, .. } => match bop {
+            BinOpV1::Add | BinOpV1::Sub | BinOpV1::Mul | BinOpV1::And | BinOpV1::Or | BinOpV1::Xor => 11nat,
+            BinOpV1::Eq | BinOpV1::LtS | BinOpV1::LtU => 13nat,
+            BinOpV1::Q16MulWide => 38nat,
+            _ => 0nat,
+        },
+        OpV1::MapSelect { .. } => 15nat,
+        OpV1::Reduce { op: RedOp::Add, .. } => 9nat,
+        _ => 0nat,
+    }
+}
+
+pub open spec fn spec_ops_prefix_insn_count(prog: Seq<OpV1>, k: int) -> nat
+    decreases k,
+{
+    if k <= 0 || k > prog.len() {
+        0nat
+    } else {
+        spec_ops_prefix_insn_count(prog, k - 1) + spec_op_insn_count(prog[k - 1])
+    }
+}
+
+pub open spec fn spec_prog_insn_count(prog: Seq<OpV1>, has_scalar_export: bool) -> nat {
+    1nat + spec_ops_prefix_insn_count(prog, prog.len() as int) + (if has_scalar_export { 3nat } else { 0nat }) + 2nat
+}
+
 pub open spec fn spec_prog_v1_subset_ok(
     prog: Seq<OpV1>,
     ro_input_mask: u16,
@@ -252,6 +269,61 @@ pub open spec fn spec_prog_v1_subset_ok(
         (export_scalar_reg as int) < MAX_REGS
         && (spec_init_regs_after(prog, prog.len() as int) & spec_reg_bit(export_scalar_reg)) != 0u32
     ))
+    &&& spec_prog_byte_count(prog, has_scalar_export) <= MAX_V1_EMIT_BYTES as nat
+    &&& spec_prog_insn_count(prog, has_scalar_export) <= MAX_BLOCK_INSNS as nat
+}
+
+fn op_byte_count(op: OpV1) -> (v: usize)
+    requires spec_op_v1_supported(op),
+    ensures v as nat == spec_op_byte_count(op),
+{
+    match op {
+        OpV1::SetConst { .. } => 18usize,
+        OpV1::Fill { .. } => 39usize,
+        OpV1::MapUn { op: uop, .. } => match uop {
+            UnOpV1::Copy => 42usize,
+            UnOpV1::Neg => 51usize,
+            UnOpV1::BitNot => 55usize,
+            UnOpV1::LogNot => 62usize,
+            _ => 0usize,
+        },
+        OpV1::MapBin { op: bop, .. } => match bop {
+            BinOpV1::Add | BinOpV1::Sub | BinOpV1::And | BinOpV1::Or | BinOpV1::Xor => 53usize,
+            BinOpV1::Mul => 54usize,
+            BinOpV1::Eq | BinOpV1::LtS | BinOpV1::LtU => 67usize,
+            BinOpV1::Q16MulWide => 217usize,
+            _ => 0usize,
+        },
+        OpV1::MapSelect { .. } => 72usize,
+        OpV1::Reduce { op: RedOp::Add, .. } => 42usize,
+        _ => 0usize,
+    }
+}
+
+fn op_insn_count(op: OpV1) -> (v: usize)
+    requires spec_op_v1_supported(op),
+    ensures v as nat == spec_op_insn_count(op),
+{
+    match op {
+        OpV1::SetConst { .. } => 2usize,
+        OpV1::Fill { .. } => 8usize,
+        OpV1::MapUn { op: uop, .. } => match uop {
+            UnOpV1::Copy => 9usize,
+            UnOpV1::Neg => 12usize,
+            UnOpV1::BitNot => 11usize,
+            UnOpV1::LogNot => 13usize,
+            _ => 0usize,
+        },
+        OpV1::MapBin { op: bop, .. } => match bop {
+            BinOpV1::Add | BinOpV1::Sub | BinOpV1::Mul | BinOpV1::And | BinOpV1::Or | BinOpV1::Xor => 11usize,
+            BinOpV1::Eq | BinOpV1::LtS | BinOpV1::LtU => 13usize,
+            BinOpV1::Q16MulWide => 38usize,
+            _ => 0usize,
+        },
+        OpV1::MapSelect { .. } => 15usize,
+        OpV1::Reduce { op: RedOp::Add, .. } => 9usize,
+        _ => 0usize,
+    }
 }
 
 fn check_op_v1_supported(op: OpV1) -> (res: Result<(), EmitV1Err>)
@@ -294,7 +366,8 @@ fn check_op_v1_supported(op: OpV1) -> (res: Result<(), EmitV1Err>)
                     | BinOpV1::Xor
                     | BinOpV1::Eq
                     | BinOpV1::LtS
-                    | BinOpV1::LtU => Ok(()),
+                    | BinOpV1::LtU
+                    | BinOpV1::Q16MulWide => Ok(()),
                     _ => Err(EmitV1Err::UnsupportedOp),
                 }
             }
@@ -347,12 +420,12 @@ pub open spec fn spec_le64(v: u64) -> Seq<u8> {
     ]
 }
 
-/// Prologue: `sub rsp, 256` (7 bytes).
+/// Prologue: `sub rsp, 304` (7 bytes).
 pub open spec fn spec_emit_prologue() -> Seq<u8> {
     seq![0x48u8, 0x81u8, 0xECu8] + spec_le32(V1_FRAME_BYTES)
 }
 
-/// Epilogue: `add rsp, 256; ud2` (9 bytes).
+/// Epilogue: `add rsp, 304; ud2` (9 bytes).
 pub open spec fn spec_emit_epilogue() -> Seq<u8> {
     seq![0x48u8, 0x81u8, 0xC4u8] + spec_le32(V1_FRAME_BYTES) + seq![0x0Fu8, 0x0Bu8]
 }
@@ -389,6 +462,7 @@ pub open spec fn spec_emit_row_loop(body: Seq<u8>) -> Seq<u8> {
         + spec_le32(back_rel)
 }
 
+#[verifier::opaque]
 pub open spec fn spec_emit_unop_alu(uop: UnOpV1) -> Seq<u8> {
     match uop {
         UnOpV1::Copy => Seq::empty(),
@@ -404,6 +478,7 @@ pub open spec fn spec_emit_unop_alu(uop: UnOpV1) -> Seq<u8> {
     }
 }
 
+#[verifier::opaque]
 pub open spec fn spec_emit_binop_mem_r11(bop: BinOpV1) -> Seq<u8> {
     match bop {
         BinOpV1::Add => seq![0x4Bu8, 0x03u8, 0x04u8, 0xC3u8],
@@ -425,6 +500,87 @@ pub open spec fn spec_emit_binop_mem_r11(bop: BinOpV1) -> Seq<u8> {
     }
 }
 
+/// `mov/add [rsp + disp32], rax/rcx` or `mov/add rax/rcx, [rsp + disp32]` (8 bytes).
+pub open spec fn spec_emit_stack_disp32(op: u8, modrm: u8, disp32: u32) -> Seq<u8> {
+    seq![0x48u8, op, modrm, 0x24u8] + spec_le32(disp32)
+}
+
+/// `imul rax/rcx, [rsp + disp32]` (9 bytes; modrm: rax=0x84, rcx=0x8C).
+pub open spec fn spec_emit_imul_stack(modrm: u8, disp32: u32) -> Seq<u8> {
+    seq![0x48u8, 0x0Fu8, 0xAFu8, modrm, 0x24u8] + spec_le32(disp32)
+}
+
+/// `Q16MulWide` loop body part 1 (7 insns, 35 B): load `a`, split into `a0` (`s1`) and `a1` (`s2`).
+#[verifier::opaque]
+pub open spec fn spec_q16_part1() -> Seq<u8> {
+    seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8] // mov rax, [r10 + r8*8]
+        + seq![0x48u8, 0x89u8, 0xC1u8] // mov rcx, rax
+        + seq![0x48u8, 0xC1u8, 0xE1u8, 32u8] // shl rcx, 32
+        + seq![0x48u8, 0xC1u8, 0xE9u8, 32u8] // shr rcx, 32
+        + spec_emit_stack_disp32(0x89u8, 0x8Cu8, SCRATCH_A0_OFF) // mov [rsp+264], rcx
+        + seq![0x48u8, 0xC1u8, 0xF8u8, 32u8] // sar rax, 32
+        + spec_emit_stack_disp32(0x89u8, 0x84u8, SCRATCH_A1_OFF) // mov [rsp+272], rax
+}
+
+/// `Q16MulWide` loop body part 2 (7 insns, 35 B): load `b`, split into `b0` (`s3`) and `b1` (`s4`).
+#[verifier::opaque]
+pub open spec fn spec_q16_part2() -> Seq<u8> {
+    seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC3u8] // mov rax, [r11 + r8*8]
+        + seq![0x48u8, 0x89u8, 0xC1u8] // mov rcx, rax
+        + seq![0x48u8, 0xC1u8, 0xE1u8, 32u8] // shl rcx, 32
+        + seq![0x48u8, 0xC1u8, 0xE9u8, 32u8] // shr rcx, 32
+        + spec_emit_stack_disp32(0x89u8, 0x8Cu8, SCRATCH_B0_OFF) // mov [rsp+280], rcx
+        + seq![0x48u8, 0xC1u8, 0xF8u8, 32u8] // sar rax, 32
+        + spec_emit_stack_disp32(0x89u8, 0x84u8, SCRATCH_B1_OFF) // mov [rsp+288], rax
+}
+
+/// `Q16MulWide` loop body part 3 (6 insns, 37 B): `s5 = ((a1 * b1) << 48) + ((a0 * b0) >>u 16)`.
+#[verifier::opaque]
+pub open spec fn spec_q16_part3() -> Seq<u8> {
+    spec_emit_imul_stack(0x8Cu8, SCRATCH_A0_OFF) // imul rcx, [rsp+264]
+        + seq![0x48u8, 0xC1u8, 0xE9u8, 16u8] // shr rcx, 16
+        + spec_emit_imul_stack(0x84u8, SCRATCH_A1_OFF) // imul rax, [rsp+272]
+        + seq![0x48u8, 0xC1u8, 0xE0u8, 48u8] // shl rax, 48
+        + seq![0x48u8, 0x01u8, 0xC8u8] // add rax, rcx
+        + spec_emit_stack_disp32(0x89u8, 0x84u8, SCRATCH_ACC_OFF) // mov [rsp+296], rax
+}
+
+/// `Q16MulWide` loop body part 4 (8 insns, 53 B): `((a0 * b1 + a1 * b0) << 16) + s5` -> `[r9 + r8*8]`.
+#[verifier::opaque]
+pub open spec fn spec_q16_part4() -> Seq<u8> {
+    spec_emit_stack_disp32(0x8Bu8, 0x84u8, SCRATCH_A0_OFF) // mov rax, [rsp+264]
+        + spec_emit_imul_stack(0x84u8, SCRATCH_B1_OFF) // imul rax, [rsp+288]
+        + spec_emit_stack_disp32(0x8Bu8, 0x8Cu8, SCRATCH_A1_OFF) // mov rcx, [rsp+272]
+        + spec_emit_imul_stack(0x8Cu8, SCRATCH_B0_OFF) // imul rcx, [rsp+280]
+        + seq![0x48u8, 0x01u8, 0xC8u8] // add rax, rcx
+        + seq![0x48u8, 0xC1u8, 0xE0u8, 16u8] // shl rax, 16
+        + spec_emit_stack_disp32(0x03u8, 0x84u8, SCRATCH_ACC_OFF) // add rax, [rsp+296]
+        + seq![0x4Bu8, 0x89u8, 0x04u8, 0xC1u8] // mov [r9 + r8*8], rax
+}
+
+/// Full `Q16MulWide` loop body (28 insns, 160 B).
+#[verifier::opaque]
+pub open spec fn spec_emit_q16_mul_wide_body() -> Seq<u8> {
+    spec_q16_part1() + spec_q16_part2() + spec_q16_part3() + spec_q16_part4()
+}
+
+/// Exact byte lengths of the opaque `Q16MulWide` sub-sequences.
+pub proof fn lemma_q16_body_len()
+    ensures
+        spec_q16_part1().len() == 35,
+        spec_q16_part2().len() == 35,
+        spec_q16_part3().len() == 37,
+        spec_q16_part4().len() == 53,
+        spec_emit_q16_mul_wide_body().len() == 160,
+{
+    reveal(spec_q16_part1);
+    reveal(spec_q16_part2);
+    reveal(spec_q16_part3);
+    reveal(spec_q16_part4);
+    reveal(spec_emit_q16_mul_wide_body);
+}
+
+#[verifier::opaque]
 pub open spec fn spec_emit_op(op: OpV1) -> Seq<u8> {
     match op {
         OpV1::SetConst { dst, val } =>
@@ -443,6 +599,14 @@ pub open spec fn spec_emit_op(op: OpV1) -> Seq<u8> {
                         + spec_emit_unop_alu(uop)
                         + seq![0x4Bu8, 0x89u8, 0x04u8, 0xC1u8], // mov [r9 + r8*8], rax
                 ),
+        OpV1::MapBin { dst, a, b, op: BinOpV1::Q16MulWide } =>
+            spec_emit_stack_disp32(0x89u8, 0x8Cu8, SCRATCH_RCX_OFF) // mov [rsp+256], rcx
+                + spec_emit_load_ctx_ptr(0x89u8, ((dst as int) * 8) as u32)
+                + spec_emit_load_ctx_ptr(0x91u8, ((a as int) * 8) as u32)
+                + spec_emit_load_ctx_ptr(0x99u8, ((b as int) * 8) as u32)
+                + seq![0x4Du8, 0x31u8, 0xC0u8] // xor r8, r8
+                + spec_emit_row_loop(spec_emit_q16_mul_wide_body())
+                + spec_emit_stack_disp32(0x8Bu8, 0x8Cu8, SCRATCH_RCX_OFF), // mov rcx, [rsp+256]
         OpV1::MapBin { dst, a, b, op: bop } =>
             spec_emit_load_ctx_ptr(0x89u8, ((dst as int) * 8) as u32)
                 + spec_emit_load_ctx_ptr(0x91u8, ((a as int) * 8) as u32)
@@ -510,38 +674,108 @@ pub open spec fn spec_emit_prog_v1(
         + spec_emit_epilogue()
 }
 
-pub const MAX_V1_OP_BYTES: usize = 72;
-pub const MAX_V1_PROG_BOUND_BYTES: usize = 34 + MAX_V1_EMIT_OPS * MAX_V1_OP_BYTES;
+pub const MAX_V1_OP_BYTES: usize = 217;
+pub const MAX_V1_PROG_BOUND_BYTES: usize = MAX_V1_EMIT_BYTES;
 
-/// Worst-case byte bound per supported op: every supported op emits at most 72 bytes
-/// (tight on `MapSelect = 72 B`).
+pub proof fn lemma_unop_len(uop: UnOpV1)
+    requires spec_unop_v1_supported(uop),
+    ensures
+        42 + spec_emit_unop_alu(uop).len() == spec_op_byte_count(OpV1::MapUn { dst: 0, src: 0, op: uop }),
+        spec_emit_unop_alu(uop).len() <= 20,
+{
+    reveal(spec_emit_unop_alu);
+}
+
+pub proof fn lemma_binop_len(bop: BinOpV1)
+    requires spec_binop_v1_supported(bop), !matches!(bop, BinOpV1::Q16MulWide),
+    ensures
+        49 + spec_emit_binop_mem_r11(bop).len() == spec_op_byte_count(OpV1::MapBin { dst: 0, a: 0, b: 0, op: bop }),
+        spec_emit_binop_mem_r11(bop).len() <= 18,
+{
+    reveal(spec_emit_binop_mem_r11);
+}
+
+proof fn lemma_len_set_const(dst: u8, val: i64)
+    ensures ({
+        let op = OpV1::SetConst { dst, val };
+        spec_emit_op(op).len() == spec_op_byte_count(op) && spec_emit_op(op).len() <= MAX_V1_OP_BYTES
+    }),
+{
+    reveal(spec_emit_op);
+}
+
+proof fn lemma_len_fill(dst: u8, val_reg: u8)
+    ensures ({
+        let op = OpV1::Fill { dst, val_reg };
+        spec_emit_op(op).len() == spec_op_byte_count(op) && spec_emit_op(op).len() <= MAX_V1_OP_BYTES
+    }),
+{
+    reveal(spec_emit_op);
+}
+
+proof fn lemma_len_map_un(dst: u8, src: u8, uop: UnOpV1)
+    requires spec_unop_v1_supported(uop),
+    ensures ({
+        let op = OpV1::MapUn { dst, src, op: uop };
+        spec_emit_op(op).len() == spec_op_byte_count(op) && spec_emit_op(op).len() <= MAX_V1_OP_BYTES
+    }),
+{
+    reveal(spec_emit_op);
+    lemma_unop_len(uop);
+}
+
+proof fn lemma_len_map_bin(dst: u8, a: u8, b: u8, bop: BinOpV1)
+    requires spec_binop_v1_supported(bop),
+    ensures ({
+        let op = OpV1::MapBin { dst, a, b, op: bop };
+        spec_emit_op(op).len() == spec_op_byte_count(op) && spec_emit_op(op).len() <= MAX_V1_OP_BYTES
+    }),
+{
+    reveal(spec_emit_op);
+    if matches!(bop, BinOpV1::Q16MulWide) {
+        lemma_q16_body_len();
+    } else {
+        lemma_binop_len(bop);
+    }
+}
+
+proof fn lemma_len_map_select(dst: u8, cond: u8, t: u8, f: u8)
+    ensures ({
+        let op = OpV1::MapSelect { dst, cond, t, f };
+        spec_emit_op(op).len() == spec_op_byte_count(op) && spec_emit_op(op).len() <= MAX_V1_OP_BYTES
+    }),
+{
+    reveal(spec_emit_op);
+}
+
+proof fn lemma_len_reduce_add(dst_reg: u8, src: u8)
+    ensures ({
+        let op = OpV1::Reduce { dst_reg, src, op: RedOp::Add };
+        spec_emit_op(op).len() == spec_op_byte_count(op) && spec_emit_op(op).len() <= MAX_V1_OP_BYTES
+    }),
+{
+    reveal(spec_emit_op);
+}
+
+/// Exact emitted byte length for every supported op (`<= MAX_V1_OP_BYTES = 217`, tight on `Q16MulWide`).
 pub proof fn lemma_emit_op_len_bound(op: OpV1)
     requires spec_op_v1_supported(op),
-    ensures spec_emit_op(op).len() <= MAX_V1_OP_BYTES as int,
+    ensures
+        spec_emit_op(op).len() == spec_op_byte_count(op) as int,
+        spec_emit_op(op).len() <= MAX_V1_OP_BYTES as int,
 {
     match op {
-        OpV1::SetConst { .. } => {}
-        OpV1::Fill { .. } => {}
-        OpV1::MapUn { op: uop, .. } => {
-            match uop {
-                UnOpV1::Copy | UnOpV1::Neg | UnOpV1::BitNot | UnOpV1::LogNot => {}
-                _ => {}
-            }
-        }
-        OpV1::MapBin { op: bop, .. } => {
-            match bop {
-                BinOpV1::Add | BinOpV1::Sub | BinOpV1::Mul | BinOpV1::And | BinOpV1::Or
-                | BinOpV1::Xor | BinOpV1::Eq | BinOpV1::LtS | BinOpV1::LtU => {}
-                _ => {}
-            }
-        }
-        OpV1::MapSelect { .. } => {}
-        OpV1::Reduce { .. } => {}
+        OpV1::SetConst { dst, val } => { lemma_len_set_const(dst, val); }
+        OpV1::Fill { dst, val_reg } => { lemma_len_fill(dst, val_reg); }
+        OpV1::MapUn { dst, src, op: uop } => { lemma_len_map_un(dst, src, uop); }
+        OpV1::MapBin { dst, a, b, op: bop } => { lemma_len_map_bin(dst, a, b, bop); }
+        OpV1::MapSelect { dst, cond, t, f } => { lemma_len_map_select(dst, cond, t, f); }
+        OpV1::Reduce { dst_reg, src, op: RedOp::Add } => { lemma_len_reduce_add(dst_reg, src); }
         _ => {}
     }
 }
 
-/// Worst-case whole-program byte bound (`<= 34 + 72 * prog.len() <= 2,338 <= 4,096`).
+/// Exact whole-program byte length (`spec_emit_prog_v1.len() == spec_prog_byte_count`).
 pub proof fn lemma_emit_prog_len_bound(
     prog: Seq<OpV1>,
     has_scalar_export: bool,
@@ -550,9 +784,10 @@ pub proof fn lemma_emit_prog_len_bound(
     requires
         1 <= prog.len() <= MAX_V1_EMIT_OPS,
         forall|k: int| 0 <= k < prog.len() ==> spec_op_v1_supported(#[trigger] prog[k]),
+        spec_prog_byte_count(prog, has_scalar_export) <= MAX_V1_EMIT_BYTES as nat,
     ensures
         spec_emit_prog_v1(prog, has_scalar_export, export_scalar_reg).len()
-            <= 34 + (MAX_V1_OP_BYTES as int) * prog.len(),
+            == spec_prog_byte_count(prog, has_scalar_export) as int,
         spec_emit_prog_v1(prog, has_scalar_export, export_scalar_reg).len()
             <= MAX_V1_PROG_BOUND_BYTES as int,
         MAX_V1_PROG_BOUND_BYTES <= MAX_V1_EMIT_BYTES,
@@ -565,12 +800,22 @@ proof fn lemma_emit_ops_prefix_len_bound(prog: Seq<OpV1>, k: int)
         0 <= k <= prog.len(),
         forall|i: int| 0 <= i < prog.len() ==> spec_op_v1_supported(#[trigger] prog[i]),
     ensures
-        spec_emit_ops_prefix(prog, k).len() <= (MAX_V1_OP_BYTES as int) * k,
+        spec_emit_ops_prefix(prog, k).len() == spec_ops_prefix_byte_count(prog, k) as int,
     decreases k,
 {
     if k > 0 {
         lemma_emit_ops_prefix_len_bound(prog, k - 1);
         lemma_emit_op_len_bound(prog[k - 1]);
+    }
+}
+
+proof fn lemma_ops_prefix_byte_count_mono(prog: Seq<OpV1>, j: int, n: int)
+    requires 0 <= j <= n <= prog.len(),
+    ensures spec_ops_prefix_byte_count(prog, j) <= spec_ops_prefix_byte_count(prog, n),
+    decreases n - j,
+{
+    if j < n {
+        lemma_ops_prefix_byte_count_mono(prog, j, n - 1);
     }
 }
 
@@ -625,9 +870,17 @@ proof fn lemma_slice_masks_snoc_range(prog: Seq<OpV1>, start: int, end: int)
     }
 }
 
+} // verus! (emit_core specs & lemmas)
+
 // ============================================================================
 // Section 3: Exec Byte Emitter Helpers (Proved Bit-Exact to `spec_emit_prog_v1`)
 // ============================================================================
+pub mod bytes {
+use super::*;
+use block_ir_v1::{BinOpV1, OpV1, RedOp, UnOpV1, MAX_REGIONS, MAX_REGS};
+use vstd::prelude::*;
+
+verus! {
 
 struct ByteWriter {
     buf: [u8; MAX_V1_EMIT_BYTES],
@@ -818,20 +1071,177 @@ fn emit_row_loop_from_slice(w: &mut ByteWriter, body: &[u8]) -> (ok: bool)
     true
 }
 
-fn emit_op_map_un(w: &mut ByteWriter, dst: u8, src: u8, uop: UnOpV1) -> (ok: bool)
-    requires old(w).len <= MAX_V1_EMIT_BYTES, (dst as int) < MAX_REGIONS, (src as int) < MAX_REGIONS, spec_unop_v1_supported(uop),
+fn emit_stack_disp32(w: &mut ByteWriter, op: u8, modrm: u8, disp32: u32) -> (ok: bool)
+    requires old(w).len <= MAX_V1_EMIT_BYTES,
     ensures
         final(w).len <= MAX_V1_EMIT_BYTES,
-        old(w).len + MAX_V1_OP_BYTES <= MAX_V1_EMIT_BYTES ==> ok,
-        ok ==> final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_op(OpV1::MapUn { dst, src, op: uop })
-            && final(w).len <= old(w).len + MAX_V1_OP_BYTES,
+        ok <==> old(w).len + 8 <= MAX_V1_EMIT_BYTES,
+        ok ==> final(w).len == old(w).len + 8
+            && final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_stack_disp32(op, modrm, disp32),
 {
     let ghost orig = w.view_bytes();
+    if !w.push_slice(&[0x48u8, op, modrm, 0x24u8]) { return false; }
+    if !w.push_le32(disp32) { return false; }
+    proof { assert(w.view_bytes() =~= orig + spec_emit_stack_disp32(op, modrm, disp32)); }
+    true
+}
+
+fn emit_imul_stack(w: &mut ByteWriter, modrm: u8, disp32: u32) -> (ok: bool)
+    requires old(w).len <= MAX_V1_EMIT_BYTES,
+    ensures
+        final(w).len <= MAX_V1_EMIT_BYTES,
+        ok <==> old(w).len + 9 <= MAX_V1_EMIT_BYTES,
+        ok ==> final(w).len == old(w).len + 9
+            && final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_imul_stack(modrm, disp32),
+{
+    let ghost orig = w.view_bytes();
+    if !w.push_slice(&[0x48u8, 0x0Fu8, 0xAFu8, modrm, 0x24u8]) { return false; }
+    if !w.push_le32(disp32) { return false; }
+    proof { assert(w.view_bytes() =~= orig + spec_emit_imul_stack(modrm, disp32)); }
+    true
+}
+
+fn emit_q16_part1(bw: &mut ByteWriter) -> (ok: bool)
+    requires old(bw).len <= MAX_V1_EMIT_BYTES,
+    ensures
+        final(bw).len <= MAX_V1_EMIT_BYTES,
+        old(bw).len + 35 <= MAX_V1_EMIT_BYTES ==> ok,
+        ok ==> final(bw).len == old(bw).len + 35
+            && final(bw).view_bytes() =~= old(bw).view_bytes() + spec_q16_part1(),
+{
+    let ghost orig = bw.view_bytes();
+    if !bw.push_slice(&[0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]) { return false; }
+    if !bw.push_slice(&[0x48u8, 0x89u8, 0xC1u8]) { return false; }
+    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xE1u8, 32u8]) { return false; }
+    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xE9u8, 32u8]) { return false; }
+    if !emit_stack_disp32(bw, 0x89u8, 0x8Cu8, SCRATCH_A0_OFF) { return false; }
+    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xF8u8, 32u8]) { return false; }
+    if !emit_stack_disp32(bw, 0x89u8, 0x84u8, SCRATCH_A1_OFF) { return false; }
+    proof {
+        reveal(spec_q16_part1);
+        assert(bw.view_bytes() =~= orig + spec_q16_part1());
+    }
+    true
+}
+
+fn emit_q16_part2(bw: &mut ByteWriter) -> (ok: bool)
+    requires old(bw).len <= MAX_V1_EMIT_BYTES,
+    ensures
+        final(bw).len <= MAX_V1_EMIT_BYTES,
+        old(bw).len + 35 <= MAX_V1_EMIT_BYTES ==> ok,
+        ok ==> final(bw).len == old(bw).len + 35
+            && final(bw).view_bytes() =~= old(bw).view_bytes() + spec_q16_part2(),
+{
+    let ghost orig = bw.view_bytes();
+    if !bw.push_slice(&[0x4Bu8, 0x8Bu8, 0x04u8, 0xC3u8]) { return false; }
+    if !bw.push_slice(&[0x48u8, 0x89u8, 0xC1u8]) { return false; }
+    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xE1u8, 32u8]) { return false; }
+    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xE9u8, 32u8]) { return false; }
+    if !emit_stack_disp32(bw, 0x89u8, 0x8Cu8, SCRATCH_B0_OFF) { return false; }
+    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xF8u8, 32u8]) { return false; }
+    if !emit_stack_disp32(bw, 0x89u8, 0x84u8, SCRATCH_B1_OFF) { return false; }
+    proof {
+        reveal(spec_q16_part2);
+        assert(bw.view_bytes() =~= orig + spec_q16_part2());
+    }
+    true
+}
+
+fn emit_q16_part3(bw: &mut ByteWriter) -> (ok: bool)
+    requires old(bw).len <= MAX_V1_EMIT_BYTES,
+    ensures
+        final(bw).len <= MAX_V1_EMIT_BYTES,
+        old(bw).len + 37 <= MAX_V1_EMIT_BYTES ==> ok,
+        ok ==> final(bw).len == old(bw).len + 37
+            && final(bw).view_bytes() =~= old(bw).view_bytes() + spec_q16_part3(),
+{
+    let ghost orig = bw.view_bytes();
+    if !emit_imul_stack(bw, 0x8Cu8, SCRATCH_A0_OFF) { return false; }
+    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xE9u8, 16u8]) { return false; }
+    if !emit_imul_stack(bw, 0x84u8, SCRATCH_A1_OFF) { return false; }
+    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xE0u8, 48u8]) { return false; }
+    if !bw.push_slice(&[0x48u8, 0x01u8, 0xC8u8]) { return false; }
+    if !emit_stack_disp32(bw, 0x89u8, 0x84u8, SCRATCH_ACC_OFF) { return false; }
+    proof {
+        reveal(spec_q16_part3);
+        assert(bw.view_bytes() =~= orig + spec_q16_part3());
+    }
+    true
+}
+
+fn emit_q16_part4(bw: &mut ByteWriter) -> (ok: bool)
+    requires old(bw).len <= MAX_V1_EMIT_BYTES,
+    ensures
+        final(bw).len <= MAX_V1_EMIT_BYTES,
+        old(bw).len + 53 <= MAX_V1_EMIT_BYTES ==> ok,
+        ok ==> final(bw).len == old(bw).len + 53
+            && final(bw).view_bytes() =~= old(bw).view_bytes() + spec_q16_part4(),
+{
+    let ghost orig = bw.view_bytes();
+    if !emit_stack_disp32(bw, 0x8Bu8, 0x84u8, SCRATCH_A0_OFF) { return false; }
+    if !emit_imul_stack(bw, 0x84u8, SCRATCH_B1_OFF) { return false; }
+    if !emit_stack_disp32(bw, 0x8Bu8, 0x8Cu8, SCRATCH_A1_OFF) { return false; }
+    if !emit_imul_stack(bw, 0x8Cu8, SCRATCH_B0_OFF) { return false; }
+    if !bw.push_slice(&[0x48u8, 0x01u8, 0xC8u8]) { return false; }
+    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xE0u8, 16u8]) { return false; }
+    if !emit_stack_disp32(bw, 0x03u8, 0x84u8, SCRATCH_ACC_OFF) { return false; }
+    if !bw.push_slice(&[0x4Bu8, 0x89u8, 0x04u8, 0xC1u8]) { return false; }
+    proof {
+        reveal(spec_q16_part4);
+        assert(bw.view_bytes() =~= orig + spec_q16_part4());
+    }
+    true
+}
+
+fn emit_op_q16_mul_wide(w: &mut ByteWriter, dst: u8, a: u8, b: u8) -> (ok: bool)
+    requires
+        old(w).len <= MAX_V1_EMIT_BYTES,
+        (dst as int) < MAX_REGIONS,
+        (a as int) < MAX_REGIONS,
+        (b as int) < MAX_REGIONS,
+    ensures
+        final(w).len <= MAX_V1_EMIT_BYTES,
+        old(w).len + 217 <= MAX_V1_EMIT_BYTES ==> ok,
+        ok ==> final(w).len == old(w).len + 217
+            && final(w).view_bytes() =~= old(w).view_bytes()
+                + spec_emit_op(OpV1::MapBin { dst, a, b, op: BinOpV1::Q16MulWide }),
+{
+    let ghost orig = w.view_bytes();
+    if !emit_stack_disp32(w, 0x89u8, 0x8Cu8, SCRATCH_RCX_OFF) { return false; }
     if !emit_load_ctx_ptr(w, 0x89u8, (dst as u32) * 8u32) { return false; }
-    if !emit_load_ctx_ptr(w, 0x91u8, (src as u32) * 8u32) { return false; }
+    if !emit_load_ctx_ptr(w, 0x91u8, (a as u32) * 8u32) { return false; }
+    if !emit_load_ctx_ptr(w, 0x99u8, (b as u32) * 8u32) { return false; }
     if !w.push_slice(&[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
     let mut bw = ByteWriter::new();
-    if !bw.push_slice(&[0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]) { return false; }
+    if !emit_q16_part1(&mut bw) { return false; }
+    if !emit_q16_part2(&mut bw) { return false; }
+    if !emit_q16_part3(&mut bw) { return false; }
+    if !emit_q16_part4(&mut bw) { return false; }
+    proof {
+        reveal(spec_emit_q16_mul_wide_body);
+        assert(bw.view_bytes() =~= spec_emit_q16_mul_wide_body());
+        assert(bw.len == 160);
+    }
+    let body_slice = slice_prefix(&bw.buf, bw.len);
+    if !emit_row_loop_from_slice(w, body_slice) { return false; }
+    if !emit_stack_disp32(w, 0x8Bu8, 0x8Cu8, SCRATCH_RCX_OFF) { return false; }
+    proof {
+        reveal(spec_emit_op);
+        assert(w.view_bytes() =~= orig + spec_emit_op(OpV1::MapBin { dst, a, b, op: BinOpV1::Q16MulWide }));
+    }
+    true
+}
+
+fn emit_unop_alu(bw: &mut ByteWriter, uop: UnOpV1) -> (ok: bool)
+    requires
+        old(bw).len == 4,
+        spec_unop_v1_supported(uop),
+    ensures
+        ok,
+        final(bw).len == old(bw).len + spec_emit_unop_alu(uop).len(),
+        final(bw).view_bytes() =~= old(bw).view_bytes() + spec_emit_unop_alu(uop),
+{
+    proof { reveal(spec_emit_unop_alu); }
     match uop {
         UnOpV1::Copy => {}
         UnOpV1::Neg => {
@@ -844,11 +1254,30 @@ fn emit_op_map_un(w: &mut ByteWriter, dst: u8, src: u8, uop: UnOpV1) -> (ok: boo
         }
         UnOpV1::LogNot => {
             if !bw.push_slice(&[0x4Du8, 0x31u8, 0xDBu8, 0x4Cu8, 0x39u8, 0xD8u8]) { return false; }
-            if !emit_mov_rax_imm64(&mut bw, 0i64) { return false; }
+            if !emit_mov_rax_imm64(bw, 0i64) { return false; }
             if !bw.push_slice(&[0x40u8, 0x0Fu8, 0x94u8, 0xC0u8]) { return false; }
         }
         _ => { return false; }
     }
+    true
+}
+
+fn emit_op_map_un(w: &mut ByteWriter, dst: u8, src: u8, uop: UnOpV1) -> (ok: bool)
+    requires old(w).len <= MAX_V1_EMIT_BYTES, (dst as int) < MAX_REGIONS, (src as int) < MAX_REGIONS, spec_unop_v1_supported(uop),
+    ensures
+        final(w).len <= MAX_V1_EMIT_BYTES,
+        old(w).len + spec_op_byte_count(OpV1::MapUn { dst, src, op: uop }) <= MAX_V1_EMIT_BYTES ==> ok,
+        ok ==> final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_op(OpV1::MapUn { dst, src, op: uop })
+            && final(w).len == old(w).len + spec_op_byte_count(OpV1::MapUn { dst, src, op: uop }),
+{
+    let ghost orig = w.view_bytes();
+    if !emit_load_ctx_ptr(w, 0x89u8, (dst as u32) * 8u32) { return false; }
+    if !emit_load_ctx_ptr(w, 0x91u8, (src as u32) * 8u32) { return false; }
+    if !w.push_slice(&[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
+    let mut bw = ByteWriter::new();
+    if !bw.push_slice(&[0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]) { return false; }
+    proof { lemma_unop_len(uop); }
+    if !emit_unop_alu(&mut bw, uop) { return false; }
     if !bw.push_slice(&[0x4Bu8, 0x89u8, 0x04u8, 0xC1u8]) { return false; }
     proof {
         assert(bw.view_bytes() =~=
@@ -858,7 +1287,48 @@ fn emit_op_map_un(w: &mut ByteWriter, dst: u8, src: u8, uop: UnOpV1) -> (ok: boo
     }
     let body_slice = slice_prefix(&bw.buf, bw.len);
     if !emit_row_loop_from_slice(w, body_slice) { return false; }
-    proof { assert(w.view_bytes() =~= orig + spec_emit_op(OpV1::MapUn { dst, src, op: uop })); }
+    proof {
+        reveal(spec_emit_op);
+        assert(w.view_bytes() =~= orig + spec_emit_op(OpV1::MapUn { dst, src, op: uop }));
+    }
+    true
+}
+
+fn emit_binop_alu(bw: &mut ByteWriter, bop: BinOpV1) -> (ok: bool)
+    requires
+        old(bw).len == 4,
+        spec_binop_v1_supported(bop),
+        !matches!(bop, BinOpV1::Q16MulWide),
+    ensures
+        ok,
+        final(bw).len == old(bw).len + spec_emit_binop_mem_r11(bop).len(),
+        final(bw).view_bytes() =~= old(bw).view_bytes() + spec_emit_binop_mem_r11(bop),
+{
+    proof { reveal(spec_emit_binop_mem_r11); }
+    match bop {
+        BinOpV1::Add => { if !bw.push_slice(&[0x4Bu8, 0x03u8, 0x04u8, 0xC3u8]) { return false; } }
+        BinOpV1::Sub => { if !bw.push_slice(&[0x4Bu8, 0x2Bu8, 0x04u8, 0xC3u8]) { return false; } }
+        BinOpV1::Mul => { if !bw.push_slice(&[0x4Bu8, 0x0Fu8, 0xAFu8, 0x04u8, 0xC3u8]) { return false; } }
+        BinOpV1::And => { if !bw.push_slice(&[0x4Bu8, 0x23u8, 0x04u8, 0xC3u8]) { return false; } }
+        BinOpV1::Or  => { if !bw.push_slice(&[0x4Bu8, 0x0Bu8, 0x04u8, 0xC3u8]) { return false; } }
+        BinOpV1::Xor => { if !bw.push_slice(&[0x4Bu8, 0x33u8, 0x04u8, 0xC3u8]) { return false; } }
+        BinOpV1::Eq  => {
+            if !bw.push_slice(&[0x4Bu8, 0x3Bu8, 0x04u8, 0xC3u8]) { return false; }
+            if !emit_mov_rax_imm64(bw, 0i64) { return false; }
+            if !bw.push_slice(&[0x40u8, 0x0Fu8, 0x94u8, 0xC0u8]) { return false; }
+        }
+        BinOpV1::LtS => {
+            if !bw.push_slice(&[0x4Bu8, 0x3Bu8, 0x04u8, 0xC3u8]) { return false; }
+            if !emit_mov_rax_imm64(bw, 0i64) { return false; }
+            if !bw.push_slice(&[0x40u8, 0x0Fu8, 0x9Cu8, 0xC0u8]) { return false; }
+        }
+        BinOpV1::LtU => {
+            if !bw.push_slice(&[0x4Bu8, 0x3Bu8, 0x04u8, 0xC3u8]) { return false; }
+            if !emit_mov_rax_imm64(bw, 0i64) { return false; }
+            if !bw.push_slice(&[0x40u8, 0x0Fu8, 0x92u8, 0xC0u8]) { return false; }
+        }
+        _ => { return false; }
+    }
     true
 }
 
@@ -871,10 +1341,13 @@ fn emit_op_map_bin(w: &mut ByteWriter, dst: u8, a: u8, b: u8, bop: BinOpV1) -> (
         spec_binop_v1_supported(bop),
     ensures
         final(w).len <= MAX_V1_EMIT_BYTES,
-        old(w).len + MAX_V1_OP_BYTES <= MAX_V1_EMIT_BYTES ==> ok,
+        old(w).len + spec_op_byte_count(OpV1::MapBin { dst, a, b, op: bop }) <= MAX_V1_EMIT_BYTES ==> ok,
         ok ==> final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_op(OpV1::MapBin { dst, a, b, op: bop })
-            && final(w).len <= old(w).len + MAX_V1_OP_BYTES,
+            && final(w).len == old(w).len + spec_op_byte_count(OpV1::MapBin { dst, a, b, op: bop }),
 {
+    if matches!(bop, BinOpV1::Q16MulWide) {
+        return emit_op_q16_mul_wide(w, dst, a, b);
+    }
     let ghost orig = w.view_bytes();
     if !emit_load_ctx_ptr(w, 0x89u8, (dst as u32) * 8u32) { return false; }
     if !emit_load_ctx_ptr(w, 0x91u8, (a as u32) * 8u32) { return false; }
@@ -882,30 +1355,8 @@ fn emit_op_map_bin(w: &mut ByteWriter, dst: u8, a: u8, b: u8, bop: BinOpV1) -> (
     if !w.push_slice(&[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
     let mut bw = ByteWriter::new();
     if !bw.push_slice(&[0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]) { return false; }
-    match bop {
-        BinOpV1::Add => { if !bw.push_slice(&[0x4Bu8, 0x03u8, 0x04u8, 0xC3u8]) { return false; } }
-        BinOpV1::Sub => { if !bw.push_slice(&[0x4Bu8, 0x2Bu8, 0x04u8, 0xC3u8]) { return false; } }
-        BinOpV1::Mul => { if !bw.push_slice(&[0x4Bu8, 0x0Fu8, 0xAFu8, 0x04u8, 0xC3u8]) { return false; } }
-        BinOpV1::And => { if !bw.push_slice(&[0x4Bu8, 0x23u8, 0x04u8, 0xC3u8]) { return false; } }
-        BinOpV1::Or  => { if !bw.push_slice(&[0x4Bu8, 0x0Bu8, 0x04u8, 0xC3u8]) { return false; } }
-        BinOpV1::Xor => { if !bw.push_slice(&[0x4Bu8, 0x33u8, 0x04u8, 0xC3u8]) { return false; } }
-        BinOpV1::Eq  => {
-            if !bw.push_slice(&[0x4Bu8, 0x3Bu8, 0x04u8, 0xC3u8]) { return false; }
-            if !emit_mov_rax_imm64(&mut bw, 0i64) { return false; }
-            if !bw.push_slice(&[0x40u8, 0x0Fu8, 0x94u8, 0xC0u8]) { return false; }
-        }
-        BinOpV1::LtS => {
-            if !bw.push_slice(&[0x4Bu8, 0x3Bu8, 0x04u8, 0xC3u8]) { return false; }
-            if !emit_mov_rax_imm64(&mut bw, 0i64) { return false; }
-            if !bw.push_slice(&[0x40u8, 0x0Fu8, 0x9Cu8, 0xC0u8]) { return false; }
-        }
-        BinOpV1::LtU => {
-            if !bw.push_slice(&[0x4Bu8, 0x3Bu8, 0x04u8, 0xC3u8]) { return false; }
-            if !emit_mov_rax_imm64(&mut bw, 0i64) { return false; }
-            if !bw.push_slice(&[0x40u8, 0x0Fu8, 0x92u8, 0xC0u8]) { return false; }
-        }
-        _ => { return false; }
-    }
+    proof { lemma_binop_len(bop); }
+    if !emit_binop_alu(&mut bw, bop) { return false; }
     if !bw.push_slice(&[0x4Bu8, 0x89u8, 0x04u8, 0xC1u8]) { return false; }
     proof {
         assert(bw.view_bytes() =~=
@@ -915,7 +1366,10 @@ fn emit_op_map_bin(w: &mut ByteWriter, dst: u8, a: u8, b: u8, bop: BinOpV1) -> (
     }
     let body_slice = slice_prefix(&bw.buf, bw.len);
     if !emit_row_loop_from_slice(w, body_slice) { return false; }
-    proof { assert(w.view_bytes() =~= orig + spec_emit_op(OpV1::MapBin { dst, a, b, op: bop })); }
+    proof {
+        reveal(spec_emit_op);
+        assert(w.view_bytes() =~= orig + spec_emit_op(OpV1::MapBin { dst, a, b, op: bop }));
+    }
     true
 }
 
@@ -928,9 +1382,9 @@ fn emit_op_map_select(w: &mut ByteWriter, dst: u8, cond: u8, t: u8, f: u8) -> (o
         (f as int) < MAX_REGIONS,
     ensures
         final(w).len <= MAX_V1_EMIT_BYTES,
-        old(w).len + MAX_V1_OP_BYTES <= MAX_V1_EMIT_BYTES ==> ok,
+        old(w).len + 72 <= MAX_V1_EMIT_BYTES ==> ok,
         ok ==> final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_op(OpV1::MapSelect { dst, cond, t, f })
-            && final(w).len <= old(w).len + MAX_V1_OP_BYTES,
+            && final(w).len == old(w).len + 72,
 {
     let ghost orig = w.view_bytes();
     if !emit_load_ctx_ptr(w, 0x89u8, (dst as u32) * 8u32) { return false; }
@@ -959,7 +1413,80 @@ fn emit_op_map_select(w: &mut ByteWriter, dst: u8, cond: u8, t: u8, f: u8) -> (o
     }
     let body_slice = slice_prefix(&bw.buf, bw.len);
     if !emit_row_loop_from_slice(w, body_slice) { return false; }
-    proof { assert(w.view_bytes() =~= orig + spec_emit_op(OpV1::MapSelect { dst, cond, t, f })); }
+    proof {
+        reveal(spec_emit_op);
+        assert(w.view_bytes() =~= orig + spec_emit_op(OpV1::MapSelect { dst, cond, t, f }));
+    }
+    true
+}
+
+fn emit_op_set_const(w: &mut ByteWriter, dst: u8, val: i64) -> (ok: bool)
+    requires old(w).len <= MAX_V1_EMIT_BYTES, spec_op_v1_supported(OpV1::SetConst { dst, val }),
+    ensures ({
+        let op = OpV1::SetConst { dst, val };
+        &&& final(w).len <= MAX_V1_EMIT_BYTES
+        &&& old(w).len + spec_op_byte_count(op) <= MAX_V1_EMIT_BYTES ==> ok
+        &&& ok ==> final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_op(op)
+            && final(w).len == old(w).len + spec_op_byte_count(op)
+    }),
+{
+    let ghost op = OpV1::SetConst { dst, val };
+    let ghost orig = w.view_bytes();
+    if !emit_mov_rax_imm64(w, val) { return false; }
+    if !emit_store_reg(w, dst) { return false; }
+    proof {
+        reveal(spec_emit_op);
+        assert(w.view_bytes() =~= orig + spec_emit_op(op));
+    }
+    true
+}
+
+fn emit_op_fill(w: &mut ByteWriter, dst: u8, val_reg: u8) -> (ok: bool)
+    requires old(w).len <= MAX_V1_EMIT_BYTES, spec_op_v1_supported(OpV1::Fill { dst, val_reg }),
+    ensures ({
+        let op = OpV1::Fill { dst, val_reg };
+        &&& final(w).len <= MAX_V1_EMIT_BYTES
+        &&& old(w).len + spec_op_byte_count(op) <= MAX_V1_EMIT_BYTES ==> ok
+        &&& ok ==> final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_op(op)
+            && final(w).len == old(w).len + spec_op_byte_count(op)
+    }),
+{
+    let ghost op = OpV1::Fill { dst, val_reg };
+    let ghost orig = w.view_bytes();
+    if !emit_load_ctx_ptr(w, 0x89u8, (dst as u32) * 8u32) { return false; }
+    if !emit_load_reg(w, val_reg) { return false; }
+    if !w.push_slice(&[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
+    let body: [u8; 4] = [0x4Bu8, 0x89u8, 0x04u8, 0xC1u8];
+    if !emit_row_loop_from_slice(w, &body) { return false; }
+    proof {
+        reveal(spec_emit_op);
+        assert(w.view_bytes() =~= orig + spec_emit_op(op));
+    }
+    true
+}
+
+fn emit_op_reduce_add(w: &mut ByteWriter, dst_reg: u8, src: u8) -> (ok: bool)
+    requires old(w).len <= MAX_V1_EMIT_BYTES, spec_op_v1_supported(OpV1::Reduce { dst_reg, src, op: RedOp::Add }),
+    ensures ({
+        let op = OpV1::Reduce { dst_reg, src, op: RedOp::Add };
+        &&& final(w).len <= MAX_V1_EMIT_BYTES
+        &&& old(w).len + spec_op_byte_count(op) <= MAX_V1_EMIT_BYTES ==> ok
+        &&& ok ==> final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_op(op)
+            && final(w).len == old(w).len + spec_op_byte_count(op)
+    }),
+{
+    let ghost op = OpV1::Reduce { dst_reg, src, op: RedOp::Add };
+    let ghost orig = w.view_bytes();
+    if !emit_load_ctx_ptr(w, 0x91u8, (src as u32) * 8u32) { return false; }
+    if !w.push_slice(&[0x48u8, 0x31u8, 0xC0u8]) { return false; }
+    if !w.push_slice(&[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
+    let body: [u8; 4] = [0x4Bu8, 0x03u8, 0x04u8, 0xC2u8];
+    if !emit_row_loop_from_slice(w, &body) { return false; }
+    if !emit_store_reg(w, dst_reg) { return false; }
+    proof {
+        reveal(spec_emit_op);
+        assert(w.view_bytes() =~= orig + spec_emit_op(op));
+    }
     true
 }
 
@@ -967,40 +1494,17 @@ fn emit_single_op_exec(w: &mut ByteWriter, op: OpV1) -> (ok: bool)
     requires old(w).len <= MAX_V1_EMIT_BYTES, spec_op_v1_supported(op),
     ensures
         final(w).len <= MAX_V1_EMIT_BYTES,
-        old(w).len + MAX_V1_OP_BYTES <= MAX_V1_EMIT_BYTES ==> ok,
+        old(w).len + spec_op_byte_count(op) <= MAX_V1_EMIT_BYTES ==> ok,
         ok ==> final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_op(op)
-            && final(w).len <= old(w).len + MAX_V1_OP_BYTES,
+            && final(w).len == old(w).len + spec_op_byte_count(op),
 {
-    let ghost orig = w.view_bytes();
     match op {
-        OpV1::SetConst { dst, val } => {
-            if !emit_mov_rax_imm64(w, val) { return false; }
-            if !emit_store_reg(w, dst) { return false; }
-            proof { assert(w.view_bytes() =~= orig + spec_emit_op(op)); }
-            true
-        }
-        OpV1::Fill { dst, val_reg } => {
-            if !emit_load_ctx_ptr(w, 0x89u8, (dst as u32) * 8u32) { return false; }
-            if !emit_load_reg(w, val_reg) { return false; }
-            if !w.push_slice(&[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
-            let body: [u8; 4] = [0x4Bu8, 0x89u8, 0x04u8, 0xC1u8];
-            if !emit_row_loop_from_slice(w, &body) { return false; }
-            proof { assert(w.view_bytes() =~= orig + spec_emit_op(op)); }
-            true
-        }
+        OpV1::SetConst { dst, val } => emit_op_set_const(w, dst, val),
+        OpV1::Fill { dst, val_reg } => emit_op_fill(w, dst, val_reg),
         OpV1::MapUn { dst, src, op: uop } => emit_op_map_un(w, dst, src, uop),
         OpV1::MapBin { dst, a, b, op: bop } => emit_op_map_bin(w, dst, a, b, bop),
         OpV1::MapSelect { dst, cond, t, f } => emit_op_map_select(w, dst, cond, t, f),
-        OpV1::Reduce { dst_reg, src, op: RedOp::Add } => {
-            if !emit_load_ctx_ptr(w, 0x91u8, (src as u32) * 8u32) { return false; }
-            if !w.push_slice(&[0x48u8, 0x31u8, 0xC0u8]) { return false; }
-            if !w.push_slice(&[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
-            let body: [u8; 4] = [0x4Bu8, 0x03u8, 0x04u8, 0xC2u8];
-            if !emit_row_loop_from_slice(w, &body) { return false; }
-            if !emit_store_reg(w, dst_reg) { return false; }
-            proof { assert(w.view_bytes() =~= orig + spec_emit_op(op)); }
-            true
-        }
+        OpV1::Reduce { dst_reg, src, op: RedOp::Add } => emit_op_reduce_add(w, dst_reg, src),
         _ => false,
     }
 }
@@ -1014,10 +1518,12 @@ fn emit_prog_bytes_exec(
         1 <= prog.len() <= MAX_V1_EMIT_OPS,
         forall|k: int| 0 <= k < prog.len() ==> spec_op_v1_supported(#[trigger] prog@[k]),
         has_scalar_export ==> (export_scalar_reg as int) < MAX_REGS,
+        spec_prog_byte_count(prog@, has_scalar_export) <= MAX_V1_EMIT_BYTES as nat,
     ensures
         res.is_ok(),
         match res {
             Ok(w) => {
+                &&& w.len as nat == spec_prog_byte_count(prog@, has_scalar_export)
                 &&& w.len <= MAX_V1_PROG_BOUND_BYTES
                 &&& w.len <= MAX_V1_EMIT_BYTES
                 &&& w.view_bytes() =~= spec_emit_prog_v1(prog@, has_scalar_export, export_scalar_reg)
@@ -1026,7 +1532,7 @@ fn emit_prog_bytes_exec(
         },
 {
     let mut w = ByteWriter::new();
-    // Prologue: sub rsp, 256
+    // Prologue: sub rsp, 304
     if !w.push_slice(&[0x48u8, 0x81u8, 0xECu8]) { return Err(EmitV1Err::BufferOverflow); }
     if !w.push_le32(V1_FRAME_BYTES) { return Err(EmitV1Err::BufferOverflow); }
     proof { assert(w.view_bytes() =~= spec_emit_prologue()); }
@@ -1035,13 +1541,17 @@ fn emit_prog_bytes_exec(
     while j < prog.len()
         invariant
             0 <= j <= prog.len() <= MAX_V1_EMIT_OPS,
-            w.len <= 7 + j * MAX_V1_OP_BYTES,
+            spec_prog_byte_count(prog@, has_scalar_export) <= MAX_V1_EMIT_BYTES as nat,
+            w.len as nat == 7nat + spec_ops_prefix_byte_count(prog@, j as int),
             w.len <= MAX_V1_EMIT_BYTES,
             forall|k: int| 0 <= k < prog.len() ==> spec_op_v1_supported(#[trigger] prog@[k]),
             w.view_bytes() =~= spec_emit_prologue() + spec_emit_ops_prefix(prog@, j as int),
         decreases prog.len() - j,
     {
         let ghost prev_ops = spec_emit_ops_prefix(prog@, j as int);
+        proof {
+            lemma_ops_prefix_byte_count_mono(prog@, j as int + 1, prog.len() as int);
+        }
         if !emit_single_op_exec(&mut w, prog[j]) {
             return Err(EmitV1Err::BufferOverflow);
         }
@@ -1070,7 +1580,7 @@ fn emit_prog_bytes_exec(
                 + spec_emit_scalar_export(has_scalar_export, export_scalar_reg));
     }
 
-    // Epilogue: add rsp, 256; ud2
+    // Epilogue: add rsp, 304; ud2
     if !w.push_slice(&[0x48u8, 0x81u8, 0xC4u8]) { return Err(EmitV1Err::BufferOverflow); }
     if !w.push_le32(V1_FRAME_BYTES) { return Err(EmitV1Err::BufferOverflow); }
     if !w.push_slice(&[0x0Fu8, 0x0Bu8]) { return Err(EmitV1Err::BufferOverflow); }
@@ -1080,12 +1590,102 @@ fn emit_prog_bytes_exec(
     Ok(w)
 }
 
+} // verus! (emit_core::bytes)
+
+pub mod api {
+use super::*;
+use super::super::*;
+use block_ir_v1::{
+    op_reads_mask, op_reg_reads_mask, op_reg_writes_mask, op_writes_mask, reg_bit,
+    spec_op_writes_mask, spec_slice_reads, spec_slice_reg_reads, spec_slice_reg_writes,
+    spec_slice_writes, OpV1, MAX_REGS,
+};
+use sha256::{spec_sha256, Sha256Digest};
+use validator::{
+    spec_block_digest, spec_stream_branches_aligned, spec_stream_uses_avx2, spec_stream_valid,
+    validate_block, MAX_BLOCK_INSNS,
+};
+use vstd::prelude::*;
+
+verus! {
+
+/// Emitted Ring-3 x86-64 code block produced by `emit_v1_ring3`.
+pub struct EmittedV1Block {
+    bytes: [u8; MAX_V1_EMIT_BYTES],
+    len: usize,
+    insn_count: usize,
+    digest: u64,
+    sha256: Sha256Digest,
+    reads_mask: u16,
+    writes_mask: u16,
+    reg_reads_mask: u32,
+    reg_writes_mask: u32,
+    has_scalar_export: bool,
+    export_scalar_reg: u8,
+}
+
+impl EmittedV1Block {
+    #[verifier::type_invariant]
+    spec fn inv(self) -> bool {
+        &&& 2 <= self.len <= MAX_V1_EMIT_BYTES
+        &&& spec_stream_valid(self.bytes@.subrange(0, self.len as int), 0, MAX_BLOCK_INSNS as int)
+        &&& spec_stream_branches_aligned(self.bytes@.subrange(0, self.len as int), 0)
+        &&& !spec_stream_uses_avx2(self.bytes@.subrange(0, self.len as int), 0)
+        &&& self.bytes@[self.len as int - 2] == 0x0Fu8
+        &&& self.bytes@[self.len as int - 1] == 0x0Bu8
+        &&& self.digest == spec_block_digest(self.bytes@.subrange(0, self.len as int))
+        &&& self.sha256.words@ == spec_sha256(self.bytes@.subrange(0, self.len as int))
+        &&& (self.has_scalar_export ==> (self.export_scalar_reg as int) < MAX_REGS)
+    }
+
+    pub closed spec fn spec_bytes(self) -> Seq<u8> {
+        self.bytes@.subrange(0, self.len as int)
+    }
+
+    pub closed spec fn spec_len(self) -> usize { self.len }
+    pub closed spec fn spec_insn_count(self) -> usize { self.insn_count }
+    pub closed spec fn spec_digest(self) -> u64 { self.digest }
+    pub closed spec fn spec_sha256(self) -> Sha256Digest { self.sha256 }
+    pub closed spec fn spec_reads_mask(self) -> u16 { self.reads_mask }
+    pub closed spec fn spec_writes_mask(self) -> u16 { self.writes_mask }
+    pub closed spec fn spec_reg_reads_mask(self) -> u32 { self.reg_reads_mask }
+    pub closed spec fn spec_reg_writes_mask(self) -> u32 { self.reg_writes_mask }
+    pub closed spec fn spec_has_scalar_export(self) -> bool { self.has_scalar_export }
+    pub closed spec fn spec_export_scalar_reg(self) -> u8 { self.export_scalar_reg }
+
+    pub fn as_bytes(&self) -> (s: &[u8])
+        ensures
+            s@ =~= self.spec_bytes(),
+            s.len() == self.spec_len(),
+            s.len() >= 2,
+            s@[s.len() - 2] == 0x0Fu8 && s@[s.len() - 1] == 0x0Bu8,
+            spec_stream_valid(s@, 0, MAX_BLOCK_INSNS as int),
+            spec_stream_branches_aligned(s@, 0),
+            !spec_stream_uses_avx2(s@, 0),
+    {
+        proof { use_type_invariant(self); }
+        slice_prefix(&self.bytes, self.len)
+    }
+
+    pub fn len(&self) -> (v: usize) ensures v == self.spec_len() { self.len }
+    pub fn insn_count(&self) -> (v: usize) ensures v == self.spec_insn_count() { self.insn_count }
+    pub fn digest(&self) -> (v: u64) ensures v == self.spec_digest() { self.digest }
+    pub fn sha256(&self) -> (v: Sha256Digest) ensures v == self.spec_sha256() { self.sha256 }
+    pub fn reads_mask(&self) -> (v: u16) ensures v == self.spec_reads_mask() { self.reads_mask }
+    pub fn writes_mask(&self) -> (v: u16) ensures v == self.spec_writes_mask() { self.writes_mask }
+    pub fn reg_reads_mask(&self) -> (v: u32) ensures v == self.spec_reg_reads_mask() { self.reg_reads_mask }
+    pub fn reg_writes_mask(&self) -> (v: u32) ensures v == self.spec_reg_writes_mask() { self.reg_writes_mask }
+    pub fn has_scalar_export(&self) -> (v: bool) ensures v == self.spec_has_scalar_export() { self.has_scalar_export }
+    pub fn export_scalar_reg(&self) -> (v: u8) ensures v == self.spec_export_scalar_reg() { self.export_scalar_reg }
+}
+
 /// Gate 8 total public Ring-3 IR v1 compiler (`0` `requires`).
-/// Validates the narrow subset, RO-input confinement, scalar register initialization,
-/// emits exact deterministic x86-64 bytes (`<= 2,338 B`, conservative bound `<= 486` insns),
-/// proves exact IR mask equality, verifies runtime `validator::validate_block` acceptance,
-/// and proves full executable completeness: `res.is_ok() <==> spec_prog_v1_subset_ok(...)`
-/// (combining `lemma_emit_v1_universally_admitted` with `validate_block`'s completeness).
+/// Validates the narrow subset (including exact 4-limb `Q16MulWide`), RO-input confinement,
+/// scalar register initialization, and exact 4 KiB / 512-instruction page budgets,
+/// emits exact deterministic x86-64 bytes, proves exact IR mask equality, verifies runtime
+/// `validator::validate_block` acceptance, and proves full executable completeness:
+/// `res.is_ok() <==> spec_prog_v1_subset_ok(...)` (retaining runtime validation while
+/// formally proving neither `BufferOverflow` nor `ValidatorRejected` can occur).
 pub fn emit_v1_ring3(
     prog: &[OpV1],
     ro_input_mask: u16,
@@ -1098,6 +1698,7 @@ pub fn emit_v1_ring3(
             Ok(eb) => {
                 &&& spec_prog_v1_subset_ok(prog@, ro_input_mask, has_scalar_export, export_scalar_reg)
                 &&& eb.spec_bytes() =~= spec_emit_prog_v1(prog@, has_scalar_export, export_scalar_reg)
+                &&& eb.spec_len() as nat == spec_prog_byte_count(prog@, has_scalar_export)
                 &&& eb.spec_len() <= MAX_V1_PROG_BOUND_BYTES
                 &&& eb.spec_reads_mask() == spec_slice_reads(prog@, 0, prog.len() as int)
                 &&& eb.spec_writes_mask() == spec_slice_writes(prog@, 0, prog.len() as int)
@@ -1128,6 +1729,8 @@ pub fn emit_v1_ring3(
     let mut writes_mask: u16 = 0;
     let mut reg_reads_mask: u32 = 0;
     let mut reg_writes_mask: u32 = 0;
+    let mut total_bytes: usize = 16usize + if has_scalar_export { 18usize } else { 0usize };
+    let mut total_insns: usize = 3usize + if has_scalar_export { 3usize } else { 0usize };
     proof {
         assert((0u16 & ro_input_mask) == 0u16) by (bit_vector);
     }
@@ -1140,6 +1743,12 @@ pub fn emit_v1_ring3(
             reg_reads_mask == spec_slice_reg_reads(prog@, 0, i as int),
             reg_writes_mask == spec_slice_reg_writes(prog@, 0, i as int),
             reg_writes_mask == spec_init_regs_after(prog@, i as int),
+            total_bytes as nat == 16nat + (if has_scalar_export { 18nat } else { 0nat })
+                + spec_ops_prefix_byte_count(prog@, i as int),
+            total_bytes <= 34 + i * MAX_V1_OP_BYTES,
+            total_insns as nat == 3nat + (if has_scalar_export { 3nat } else { 0nat })
+                + spec_ops_prefix_insn_count(prog@, i as int),
+            total_insns <= 6 + i * 38,
             (writes_mask & ro_input_mask) == 0u16,
             forall|k: int| 0 <= k < i as int ==> {
                 &&& spec_op_v1_supported(#[trigger] prog@[k])
@@ -1160,15 +1769,21 @@ pub fn emit_v1_ring3(
         }
         let orw = op_reg_writes_mask(op);
         let orm = op_reads_mask(op);
+        let ob = op_byte_count(op);
+        let oi = op_insn_count(op);
         proof {
             lemma_slice_masks_snoc_range(prog@, 0, i as int);
             assert(((writes_mask | ow) & ro_input_mask) == 0u16) by (bit_vector)
                 requires (writes_mask & ro_input_mask) == 0u16, (ow & ro_input_mask) == 0u16;
+            assert(ob <= MAX_V1_OP_BYTES);
+            assert(oi <= 38);
         }
         reads_mask = reads_mask | orm;
         writes_mask = writes_mask | ow;
         reg_reads_mask = reg_reads_mask | orr;
         reg_writes_mask = reg_writes_mask | orw;
+        total_bytes = total_bytes + ob;
+        total_insns = total_insns + oi;
         i = i + 1;
     }
 
@@ -1179,6 +1794,9 @@ pub fn emit_v1_ring3(
         if (reg_writes_mask & reg_bit(export_scalar_reg)) == 0u32 {
             return Err(EmitV1Err::InvalidScalarExport);
         }
+    }
+    if total_bytes > MAX_V1_EMIT_BYTES || total_insns > MAX_BLOCK_INSNS {
+        return Err(EmitV1Err::ProgramTooLarge);
     }
 
     let w = emit_prog_bytes_exec(prog, has_scalar_export, export_scalar_reg)?;
@@ -1215,20 +1833,25 @@ pub fn emit_v1_ring3(
     })
 }
 
-} // verus! (emit_core)
+} // verus! (emit_core::bytes::api)
+} // mod api
+} // mod bytes
+
+pub use self::bytes::api::{emit_v1_ring3, EmittedV1Block};
 } // mod emit_core
 
 // ============================================================================
-// Section 4: Concrete Byte-Level x86-64 Semantics & Whole-Program Refinement
+// Section 4a: Concrete Byte-Level x86-64 State Machine & Single-Insn Lemmas
 // ============================================================================
-mod refine {
+mod refine_core {
 use crate::emit_core::{
-    spec_binop_v1_supported, spec_emit_binop_mem_r11, spec_emit_epilogue, spec_emit_load_ctx_ptr,
-    spec_emit_load_reg, spec_emit_mov_rax_imm64, spec_emit_op, spec_emit_ops_prefix,
-    spec_emit_prog_v1, spec_emit_prologue, spec_emit_row_loop, spec_emit_scalar_export,
-    spec_emit_store_reg, spec_emit_unop_alu, spec_init_regs_after, spec_le32, spec_le64,
-    spec_op_regs_initialized, spec_op_v1_supported, spec_prog_v1_subset_ok,
-    spec_unop_v1_supported, ATTEMPT_CTX_SCALAR_OUT_OFF, V1_FRAME_BYTES,
+    spec_binop_v1_supported, spec_emit_binop_mem_r11, spec_emit_epilogue, spec_emit_imul_stack,
+    spec_emit_load_ctx_ptr, spec_emit_load_reg, spec_emit_mov_rax_imm64, spec_emit_op,
+    spec_emit_ops_prefix, spec_emit_prog_v1, spec_emit_prologue, spec_emit_row_loop,
+    spec_emit_scalar_export, spec_emit_stack_disp32, spec_emit_store_reg, spec_emit_unop_alu,
+    spec_init_regs_after, spec_le32, spec_le64, spec_op_regs_initialized, spec_op_v1_supported,
+    spec_prog_v1_subset_ok, spec_unop_v1_supported, ATTEMPT_CTX_SCALAR_OUT_OFF, V1_FRAME_BYTES,
+    V1_STACK_SLOTS,
 };
 use block_ir_v1::{
     spec_eval_bin, spec_eval_un, spec_fold, spec_op_reg_reads_mask, spec_op_reg_writes_mask,
@@ -1246,12 +1869,14 @@ pub enum Val64 {
     Int(i64),
     RegionPtr(u8),
     ScalarOutPtr,
+    CtxPtr,
 }
 
 pub struct V1X86State {
     pub ip: int,
     pub rsp_depth: int,
     pub rax: Val64,
+    pub rcx: Val64,
     pub rdx: usize,
     pub r8: usize,
     pub r9: Val64,
@@ -1263,7 +1888,7 @@ pub struct V1X86State {
     pub zf: bool,
     pub cf: bool,
     pub slt: bool,
-    pub stack: Seq<i64>,
+    pub stack: Seq<Val64>,
     pub mem: Seq<i64>,
     pub scalar_out: i64,
     pub halted_ud2: bool,
@@ -1396,10 +2021,10 @@ pub open spec fn spec_v1_x86_step(
     {
         // mov [rsp + disp32], rax
         let disp = spec_decode_le32_at(bytes, ip + 4) as int;
-        match st.rax {
-            Val64::Int(v) if st.rsp_depth == V1_FRAME_BYTES as int && disp % 8 == 0 && 0 <= disp / 8 < st.stack.len() =>
-                Some(V1X86State { ip: ip + 8, stack: st.stack.update(disp / 8, v), ..st }),
-            _ => None,
+        if st.rsp_depth == V1_FRAME_BYTES as int && disp % 8 == 0 && 0 <= disp / 8 < st.stack.len() {
+            Some(V1X86State { ip: ip + 8, stack: st.stack.update(disp / 8, st.rax), ..st })
+        } else {
+            None
         }
     } else if ip + 8 <= bytes.len()
         && bytes[ip] == 0x48u8 && bytes[ip + 1] == 0x8Bu8 && bytes[ip + 2] == 0x84u8 && bytes[ip + 3] == 0x24u8
@@ -1407,17 +2032,77 @@ pub open spec fn spec_v1_x86_step(
         // mov rax, [rsp + disp32]
         let disp = spec_decode_le32_at(bytes, ip + 4) as int;
         if st.rsp_depth == V1_FRAME_BYTES as int && disp % 8 == 0 && 0 <= disp / 8 < st.stack.len() {
-            Some(V1X86State { ip: ip + 8, rax: Val64::Int(st.stack[disp / 8]), ..st })
+            Some(V1X86State { ip: ip + 8, rax: st.stack[disp / 8], ..st })
+        } else {
+            None
+        }
+    } else if ip + 8 <= bytes.len()
+        && bytes[ip] == 0x48u8 && bytes[ip + 1] == 0x89u8 && bytes[ip + 2] == 0x8Cu8 && bytes[ip + 3] == 0x24u8
+    {
+        // mov [rsp + disp32], rcx
+        let disp = spec_decode_le32_at(bytes, ip + 4) as int;
+        if st.rsp_depth == V1_FRAME_BYTES as int && disp % 8 == 0 && 0 <= disp / 8 < st.stack.len() {
+            Some(V1X86State { ip: ip + 8, stack: st.stack.update(disp / 8, st.rcx), ..st })
+        } else {
+            None
+        }
+    } else if ip + 8 <= bytes.len()
+        && bytes[ip] == 0x48u8 && bytes[ip + 1] == 0x8Bu8 && bytes[ip + 2] == 0x8Cu8 && bytes[ip + 3] == 0x24u8
+    {
+        // mov rcx, [rsp + disp32]
+        let disp = spec_decode_le32_at(bytes, ip + 4) as int;
+        if st.rsp_depth == V1_FRAME_BYTES as int && disp % 8 == 0 && 0 <= disp / 8 < st.stack.len() {
+            Some(V1X86State { ip: ip + 8, rcx: st.stack[disp / 8], ..st })
+        } else {
+            None
+        }
+    } else if ip + 8 <= bytes.len()
+        && bytes[ip] == 0x48u8 && bytes[ip + 1] == 0x03u8 && bytes[ip + 2] == 0x84u8 && bytes[ip + 3] == 0x24u8
+    {
+        // add rax, [rsp + disp32] (clobbers EFLAGS)
+        let disp = spec_decode_le32_at(bytes, ip + 4) as int;
+        if st.rsp_depth == V1_FRAME_BYTES as int && disp % 8 == 0 && 0 <= disp / 8 < st.stack.len() {
+            match (st.rax, st.stack[disp / 8]) {
+                (Val64::Int(va), Val64::Int(vs)) =>
+                    Some(V1X86State { ip: ip + 8, rax: Val64::Int(va.wrapping_add(vs)), flags_valid: false, ..st }),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    } else if ip + 9 <= bytes.len()
+        && bytes[ip] == 0x48u8 && bytes[ip + 1] == 0x0Fu8 && bytes[ip + 2] == 0xAFu8
+        && (bytes[ip + 3] == 0x84u8 || bytes[ip + 3] == 0x8Cu8) && bytes[ip + 4] == 0x24u8
+    {
+        // imul rax/rcx, [rsp + disp32] (clobbers EFLAGS)
+        let modrm = bytes[ip + 3];
+        let disp = spec_decode_le32_at(bytes, ip + 5) as int;
+        if st.rsp_depth == V1_FRAME_BYTES as int && disp % 8 == 0 && 0 <= disp / 8 < st.stack.len() {
+            if modrm == 0x84u8 {
+                match (st.rax, st.stack[disp / 8]) {
+                    (Val64::Int(va), Val64::Int(vs)) =>
+                        Some(V1X86State { ip: ip + 9, rax: Val64::Int(va.wrapping_mul(vs)), flags_valid: false, ..st }),
+                    _ => None,
+                }
+            } else {
+                match (st.rcx, st.stack[disp / 8]) {
+                    (Val64::Int(vc), Val64::Int(vs)) =>
+                        Some(V1X86State { ip: ip + 9, rcx: Val64::Int(vc.wrapping_mul(vs)), flags_valid: false, ..st }),
+                    _ => None,
+                }
+            }
         } else {
             None
         }
     } else if ip + 7 <= bytes.len() && bytes[ip] == 0x4Cu8 && bytes[ip + 1] == 0x8Bu8
         && (bytes[ip + 2] == 0x89u8 || bytes[ip + 2] == 0x91u8 || bytes[ip + 2] == 0x99u8)
     {
-        // mov r9/r10/r11, [rcx + disp32]
+        // mov r9/r10/r11, [rcx + disp32] (strictly requires rcx == CtxPtr!)
         let modrm = bytes[ip + 2];
         let disp = spec_decode_le32_at(bytes, ip + 3);
-        let ptr_opt: Option<Val64> = if disp == ATTEMPT_CTX_SCALAR_OUT_OFF {
+        let ptr_opt: Option<Val64> = if st.rcx != Val64::CtxPtr {
+            None
+        } else if disp == ATTEMPT_CTX_SCALAR_OUT_OFF {
             Some(Val64::ScalarOutPtr)
         } else if (disp as int) % 8 == 0 && (disp as int) / 8 < MAX_REGIONS {
             Some(Val64::RegionPtr(((disp as int) / 8) as u8))
@@ -1664,6 +2349,77 @@ pub open spec fn spec_v1_x86_step(
         } else {
             None
         }
+    } else if ip + 3 <= bytes.len() && bytes[ip] == 0x48u8 && bytes[ip + 1] == 0x89u8 && bytes[ip + 2] == 0xC1u8 {
+        // mov rcx, rax (preserves EFLAGS)
+        Some(V1X86State { ip: ip + 3, rcx: st.rax, ..st })
+    } else if ip + 3 <= bytes.len() && bytes[ip] == 0x48u8 && bytes[ip + 1] == 0x01u8 && bytes[ip + 2] == 0xC8u8 {
+        // add rax, rcx (clobbers EFLAGS)
+        match (st.rax, st.rcx) {
+            (Val64::Int(va), Val64::Int(vc)) =>
+                Some(V1X86State { ip: ip + 3, rax: Val64::Int(va.wrapping_add(vc)), flags_valid: false, ..st }),
+            _ => None,
+        }
+    } else if ip + 4 <= bytes.len()
+        && bytes[ip] == 0x4Bu8 && bytes[ip + 1] == 0x8Bu8 && bytes[ip + 2] == 0x04u8 && bytes[ip + 3] == 0xC3u8
+    {
+        // mov rax, [r11 + r8*8]
+        match st.r11 {
+            Val64::RegionPtr(r) if (r as int) < regions.len() && (st.r8 as int) < regions[r as int].len as int =>
+                Some(V1X86State {
+                    ip: ip + 4,
+                    rax: Val64::Int(st.mem[regions[r as int].offset as int + st.r8 as int]),
+                    ..st
+                }),
+            _ => None,
+        }
+    } else if ip + 4 <= bytes.len() && bytes[ip] == 0x48u8 && bytes[ip + 1] == 0xC1u8
+        && (bytes[ip + 2] == 0xE0u8 || bytes[ip + 2] == 0xE1u8 || bytes[ip + 2] == 0xE9u8 || bytes[ip + 2] == 0xF8u8)
+        && bytes[ip + 3] < 64u8
+    {
+        // shl/shr/sar rax/rcx, imm8 (clobbers EFLAGS)
+        let modrm = bytes[ip + 2];
+        let imm = bytes[ip + 3];
+        if modrm == 0xE0u8 {
+            match st.rax {
+                Val64::Int(v) => Some(V1X86State {
+                    ip: ip + 4,
+                    rax: Val64::Int(((v as u64) << (imm as u64)) as i64),
+                    flags_valid: false,
+                    ..st
+                }),
+                _ => None,
+            }
+        } else if modrm == 0xE1u8 {
+            match st.rcx {
+                Val64::Int(v) => Some(V1X86State {
+                    ip: ip + 4,
+                    rcx: Val64::Int(((v as u64) << (imm as u64)) as i64),
+                    flags_valid: false,
+                    ..st
+                }),
+                _ => None,
+            }
+        } else if modrm == 0xE9u8 {
+            match st.rcx {
+                Val64::Int(v) => Some(V1X86State {
+                    ip: ip + 4,
+                    rcx: Val64::Int(((v as u64) >> (imm as u64)) as i64),
+                    flags_valid: false,
+                    ..st
+                }),
+                _ => None,
+            }
+        } else {
+            match st.rax {
+                Val64::Int(v) => Some(V1X86State {
+                    ip: ip + 4,
+                    rax: Val64::Int(v >> (imm as i64)),
+                    flags_valid: false,
+                    ..st
+                }),
+                _ => None,
+            }
+        }
     } else {
         None
     }
@@ -1688,7 +2444,7 @@ pub open spec fn spec_v1_x86_run(
     }
 }
 
-proof fn lemma_run_add(
+pub proof fn lemma_run_add(
     bytes: Seq<u8>,
     regions: Seq<RegionDesc>,
     st0: V1X86State,
@@ -1721,14 +2477,14 @@ pub open spec fn spec_uniform_regions_wf(regions: Seq<RegionDesc>, mem_len: int,
 }
 
 /// Stack agreement with IR v1 scalar registers on every register bit set in `init_mask`.
-pub open spec fn spec_stack_matches_regs(stack: Seq<i64>, regs: Seq<i64>, init_mask: u32) -> bool {
-    &&& stack.len() == MAX_REGS
+pub open spec fn spec_stack_matches_regs(stack: Seq<Val64>, regs: Seq<i64>, init_mask: u32) -> bool {
+    &&& stack.len() == V1_STACK_SLOTS
     &&& regs.len() == MAX_REGS
     &&& forall|r: int| 0 <= r < MAX_REGS && (init_mask & spec_reg_bit(r as u8)) != 0u32 ==>
-        stack[r] == regs[r]
+        stack[r] == Val64::Int(regs[r])
 }
 
-proof fn lemma_reg_bit_self_v1(r: u8)
+pub proof fn lemma_reg_bit_self_v1(r: u8)
     requires (r as int) < MAX_REGS,
     ensures (spec_reg_bit(r) & spec_reg_bit(r)) != 0u32,
 {
@@ -1736,7 +2492,7 @@ proof fn lemma_reg_bit_self_v1(r: u8)
     assert(((1u32 << ru) & (1u32 << ru)) != 0u32) by (bit_vector) requires ru < 32u32;
 }
 
-proof fn lemma_reg_bit_in_mask(r: u8, mask: u32)
+pub proof fn lemma_reg_bit_in_mask(r: u8, mask: u32)
     requires
         (r as int) < MAX_REGS,
         (spec_reg_bit(r) & (!mask)) == 0u32,
@@ -1749,8 +2505,8 @@ proof fn lemma_reg_bit_in_mask(r: u8, mask: u32)
         requires (b & (!mask)) == 0u32, (b & b) != 0u32;
 }
 
-proof fn lemma_stack_update_matches(
-    stack: Seq<i64>,
+pub proof fn lemma_stack_update_matches(
+    stack: Seq<Val64>,
     regs: Seq<i64>,
     init_mask: u32,
     dst: u8,
@@ -1761,7 +2517,7 @@ proof fn lemma_stack_update_matches(
         (dst as int) < MAX_REGS,
     ensures
         spec_stack_matches_regs(
-            stack.update(dst as int, val),
+            stack.update(dst as int, Val64::Int(val)),
             regs.update(dst as int, val),
             init_mask | spec_reg_bit(dst),
         ),
@@ -1769,7 +2525,7 @@ proof fn lemma_stack_update_matches(
     let new_mask = init_mask | spec_reg_bit(dst);
     let bdst = spec_reg_bit(dst);
     assert forall|r: int| 0 <= r < MAX_REGS && (new_mask & spec_reg_bit(r as u8)) != 0u32 implies
-        stack.update(dst as int, val)[r] == regs.update(dst as int, val)[r]
+        stack.update(dst as int, Val64::Int(val))[r] == Val64::Int(regs.update(dst as int, val)[r])
     by {
         if r != dst as int {
             let br = spec_reg_bit(r as u8);
@@ -1783,13 +2539,13 @@ proof fn lemma_stack_update_matches(
     };
 }
 
-proof fn lemma_bitnot_xor_neg1(x: i64)
+pub proof fn lemma_bitnot_xor_neg1(x: i64)
     ensures (x ^ (-1i64)) == !x,
 {
     assert((x ^ (-1i64)) == !x) by (bit_vector);
 }
 
-proof fn lemma_neg_rel32_u32(n: u32)
+pub proof fn lemma_neg_rel32_u32(n: u32)
     requires 1u32 <= n && n <= 256u32,
     ensures spec_rel32_signed((0u32).wrapping_sub(n)) == -(n as int),
 {
@@ -1798,7 +2554,7 @@ proof fn lemma_neg_rel32_u32(n: u32)
         requires back_u == (0u32).wrapping_sub(n), 1u32 <= n && n <= 256u32;
 }
 
-proof fn lemma_row_loop_hdr_latch_bytes(bytes: Seq<u8>, hdr_ip: int, body: Seq<u8>)
+pub proof fn lemma_row_loop_hdr_latch_bytes(bytes: Seq<u8>, hdr_ip: int, body: Seq<u8>)
     requires
         0 <= hdr_ip,
         body.len() <= 200,
@@ -1852,14 +2608,14 @@ proof fn lemma_row_loop_hdr_latch_bytes(bytes: Seq<u8>, hdr_ip: int, body: Seq<u
 
 // --- Opaque-step single-instruction lemmas (at most ONE reveal(spec_v1_x86_step) per fn -> O(1) SMT!) ---
 
-proof fn lemma_run_1(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, st1: V1X86State)
+pub proof fn lemma_run_1(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, st1: V1X86State)
     requires spec_v1_x86_step(bytes, regions, st) == Some(st1),
     ensures spec_v1_x86_run(bytes, regions, st, 1nat) == Some(st1),
 {
     assert(spec_v1_x86_run(bytes, regions, st1, 0nat) == Some(st1));
 }
 
-proof fn lemma_subrange_split(bytes: Seq<u8>, pos: int, a: Seq<u8>, b: Seq<u8>)
+pub proof fn lemma_subrange_split(bytes: Seq<u8>, pos: int, a: Seq<u8>, b: Seq<u8>)
     requires
         0 <= pos,
         pos + a.len() + b.len() <= bytes.len(),
@@ -1877,7 +2633,7 @@ proof fn lemma_subrange_split(bytes: Seq<u8>, pos: int, a: Seq<u8>, b: Seq<u8>)
     };
 }
 
-proof fn lemma_subrange_split3(bytes: Seq<u8>, pos: int, a: Seq<u8>, b: Seq<u8>, c: Seq<u8>)
+pub proof fn lemma_subrange_split3(bytes: Seq<u8>, pos: int, a: Seq<u8>, b: Seq<u8>, c: Seq<u8>)
     requires
         0 <= pos,
         pos + a.len() + b.len() + c.len() <= bytes.len(),
@@ -1891,7 +2647,7 @@ proof fn lemma_subrange_split3(bytes: Seq<u8>, pos: int, a: Seq<u8>, b: Seq<u8>,
     lemma_subrange_split(bytes, pos, a, b);
 }
 
-proof fn lemma_subrange_split4(bytes: Seq<u8>, pos: int, a: Seq<u8>, b: Seq<u8>, c: Seq<u8>, d: Seq<u8>)
+pub proof fn lemma_subrange_split4(bytes: Seq<u8>, pos: int, a: Seq<u8>, b: Seq<u8>, c: Seq<u8>, d: Seq<u8>)
     requires
         0 <= pos,
         pos + a.len() + b.len() + c.len() + d.len() <= bytes.len(),
@@ -1906,7 +2662,7 @@ proof fn lemma_subrange_split4(bytes: Seq<u8>, pos: int, a: Seq<u8>, b: Seq<u8>,
     lemma_subrange_split3(bytes, pos, a, b, c);
 }
 
-proof fn lemma_subrange_split5(
+pub proof fn lemma_subrange_split5(
     bytes: Seq<u8>,
     pos: int,
     a: Seq<u8>,
@@ -1933,7 +2689,7 @@ proof fn lemma_subrange_split5(
     lemma_subrange_split4(bytes, pos, a, b, c, d);
 }
 
-proof fn lemma_step_ud2(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
+pub proof fn lemma_step_ud2(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         0 <= st.ip,
@@ -1949,7 +2705,7 @@ proof fn lemma_step_ud2(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State
     st1
 }
 
-proof fn lemma_step_sub_rsp(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, imm: u32) -> (st1: V1X86State)
+pub proof fn lemma_step_sub_rsp(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, imm: u32) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         0 <= st.ip,
@@ -1967,7 +2723,7 @@ proof fn lemma_step_sub_rsp(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86S
     st1
 }
 
-proof fn lemma_step_add_rsp(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, imm: u32) -> (st1: V1X86State)
+pub proof fn lemma_step_add_rsp(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, imm: u32) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         0 <= st.ip,
@@ -1985,7 +2741,7 @@ proof fn lemma_step_add_rsp(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86S
     st1
 }
 
-proof fn lemma_step_mov_rax_imm64(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, val: i64) -> (st1: V1X86State)
+pub proof fn lemma_step_mov_rax_imm64(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, val: i64) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         0 <= st.ip,
@@ -2004,7 +2760,7 @@ proof fn lemma_step_mov_rax_imm64(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: 
     st1
 }
 
-proof fn lemma_step_mov_r11_imm64(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, val: u64) -> (st1: V1X86State)
+pub proof fn lemma_step_mov_r11_imm64(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, val: u64) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         0 <= st.ip,
@@ -2022,19 +2778,19 @@ proof fn lemma_step_mov_r11_imm64(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: 
     st1
 }
 
-proof fn lemma_step_store_reg(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, r: u8, v: i64) -> (st1: V1X86State)
+pub proof fn lemma_step_store_reg(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, r: u8, v: i64) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         (r as int) < MAX_REGS,
         st.rsp_depth == V1_FRAME_BYTES as int,
-        st.stack.len() == MAX_REGS,
+        st.stack.len() == V1_STACK_SLOTS,
         st.rax == Val64::Int(v),
         0 <= st.ip,
         st.ip + 8 <= bytes.len(),
         bytes.subrange(st.ip, st.ip + 8) =~= spec_emit_store_reg(r),
     ensures
         spec_v1_x86_run(bytes, regions, st, 1nat) == Some(st1),
-        st1 == (V1X86State { ip: st.ip + 8, stack: st.stack.update(r as int, v), ..st }),
+        st1 == (V1X86State { ip: st.ip + 8, stack: st.stack.update(r as int, Val64::Int(v)), ..st }),
 {
     lemma_subrange_split(bytes, st.ip, seq![0x48u8, 0x89u8, 0x84u8, 0x24u8], spec_le32(((r as int) * 8) as u32));
     lemma_le32_roundtrip(((r as int) * 8) as u32, bytes, st.ip + 4);
@@ -2044,18 +2800,18 @@ proof fn lemma_step_store_reg(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X8
     st1
 }
 
-proof fn lemma_step_load_reg(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, r: u8) -> (st1: V1X86State)
+pub proof fn lemma_step_load_reg(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, r: u8) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         (r as int) < MAX_REGS,
         st.rsp_depth == V1_FRAME_BYTES as int,
-        st.stack.len() == MAX_REGS,
+        st.stack.len() == V1_STACK_SLOTS,
         0 <= st.ip,
         st.ip + 8 <= bytes.len(),
         bytes.subrange(st.ip, st.ip + 8) =~= spec_emit_load_reg(r),
     ensures
         spec_v1_x86_run(bytes, regions, st, 1nat) == Some(st1),
-        st1 == (V1X86State { ip: st.ip + 8, rax: Val64::Int(st.stack[r as int]), ..st }),
+        st1 == (V1X86State { ip: st.ip + 8, rax: st.stack[r as int], ..st }),
 {
     lemma_subrange_split(bytes, st.ip, seq![0x48u8, 0x8Bu8, 0x84u8, 0x24u8], spec_le32(((r as int) * 8) as u32));
     lemma_le32_roundtrip(((r as int) * 8) as u32, bytes, st.ip + 4);
@@ -2065,7 +2821,7 @@ proof fn lemma_step_load_reg(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86
     st1
 }
 
-proof fn lemma_step_load_ctx_region(
+pub proof fn lemma_step_load_ctx_region(
     bytes: Seq<u8>,
     regions: Seq<RegionDesc>,
     st: V1X86State,
@@ -2074,6 +2830,7 @@ proof fn lemma_step_load_ctx_region(
 ) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
+        st.rcx == Val64::CtxPtr,
         modrm == 0x89u8 || modrm == 0x91u8 || modrm == 0x99u8,
         (reg_id as int) < MAX_REGIONS,
         0 <= st.ip,
@@ -2097,9 +2854,10 @@ proof fn lemma_step_load_ctx_region(
     st1
 }
 
-proof fn lemma_step_load_ctx_scalar_out(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
+pub proof fn lemma_step_load_ctx_scalar_out(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
+        st.rcx == Val64::CtxPtr,
         0 <= st.ip,
         st.ip + 7 <= bytes.len(),
         bytes.subrange(st.ip, st.ip + 7) =~= spec_emit_load_ctx_ptr(0x91u8, ATTEMPT_CTX_SCALAR_OUT_OFF),
@@ -2115,7 +2873,7 @@ proof fn lemma_step_load_ctx_scalar_out(bytes: Seq<u8>, regions: Seq<RegionDesc>
     st1
 }
 
-proof fn lemma_step_store_scalar_out(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, v: i64) -> (st1: V1X86State)
+pub proof fn lemma_step_store_scalar_out(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, v: i64) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         st.r10 == Val64::ScalarOutPtr,
@@ -2133,7 +2891,7 @@ proof fn lemma_step_store_scalar_out(bytes: Seq<u8>, regions: Seq<RegionDesc>, s
     st1
 }
 
-proof fn lemma_step_xor_r8(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
+pub proof fn lemma_step_xor_r8(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         0 <= st.ip,
@@ -2149,7 +2907,7 @@ proof fn lemma_step_xor_r8(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86St
     st1
 }
 
-proof fn lemma_step_xor_rax(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
+pub proof fn lemma_step_xor_rax(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         0 <= st.ip,
@@ -2165,7 +2923,7 @@ proof fn lemma_step_xor_rax(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86S
     st1
 }
 
-proof fn lemma_step_xor_r11(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
+pub proof fn lemma_step_xor_r11(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         0 <= st.ip,
@@ -2181,7 +2939,7 @@ proof fn lemma_step_xor_r11(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86S
     st1
 }
 
-proof fn lemma_step_sub_r11_rax(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, v11: i64, va: i64) -> (st1: V1X86State)
+pub proof fn lemma_step_sub_r11_rax(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, v11: i64, va: i64) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         st.r11 == Val64::Int(v11),
@@ -2199,7 +2957,7 @@ proof fn lemma_step_sub_r11_rax(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1
     st1
 }
 
-proof fn lemma_step_mov_rax_r11(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
+pub proof fn lemma_step_mov_rax_r11(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         0 <= st.ip,
@@ -2215,7 +2973,7 @@ proof fn lemma_step_mov_rax_r11(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1
     st1
 }
 
-proof fn lemma_step_xor_rax_r11(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, va: i64, v11: i64) -> (st1: V1X86State)
+pub proof fn lemma_step_xor_rax_r11(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, va: i64, v11: i64) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         st.rax == Val64::Int(va),
@@ -2233,7 +2991,7 @@ proof fn lemma_step_xor_rax_r11(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1
     st1
 }
 
-proof fn lemma_step_cmp_rax_r11(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, va: i64, v11: i64) -> (st1: V1X86State)
+pub proof fn lemma_step_cmp_rax_r11(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, va: i64, v11: i64) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         st.rax == Val64::Int(va),
@@ -2251,7 +3009,7 @@ proof fn lemma_step_cmp_rax_r11(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1
     st1
 }
 
-proof fn lemma_step_setcc_al(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, cc: u8) -> (st1: V1X86State)
+pub proof fn lemma_step_setcc_al(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, cc: u8) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         st.flags_valid,
@@ -2274,7 +3032,7 @@ proof fn lemma_step_setcc_al(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86
     st1
 }
 
-proof fn lemma_step_cmp_r8_rdx(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
+pub proof fn lemma_step_cmp_r8_rdx(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         st.r8 <= st.rdx,
@@ -2301,7 +3059,7 @@ proof fn lemma_step_cmp_r8_rdx(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X
     st1
 }
 
-proof fn lemma_step_jae(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, rel_u: u32) -> (st1: V1X86State)
+pub proof fn lemma_step_jae(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, rel_u: u32) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         st.flags_valid,
@@ -2323,7 +3081,7 @@ proof fn lemma_step_jae(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State
     st1
 }
 
-proof fn lemma_step_inc_r8(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
+pub proof fn lemma_step_inc_r8(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         st.r8 < st.rdx,
@@ -2342,7 +3100,7 @@ proof fn lemma_step_inc_r8(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86St
     st1
 }
 
-proof fn lemma_step_jmp(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, rel_u: u32) -> (st1: V1X86State)
+pub proof fn lemma_step_jmp(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, rel_u: u32) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         0 <= st.ip,
@@ -2359,7 +3117,7 @@ proof fn lemma_step_jmp(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State
     st1
 }
 
-proof fn lemma_step_loop_hdr(
+pub proof fn lemma_step_loop_hdr(
     bytes: Seq<u8>,
     regions: Seq<RegionDesc>,
     hdr_ip: int,
@@ -2394,7 +3152,7 @@ proof fn lemma_step_loop_hdr(
     s2
 }
 
-proof fn lemma_step_loop_latch(
+pub proof fn lemma_step_loop_latch(
     bytes: Seq<u8>,
     regions: Seq<RegionDesc>,
     hdr_ip: int,
@@ -2421,7 +3179,7 @@ proof fn lemma_step_loop_latch(
     s2
 }
 
-proof fn lemma_step_store_r9_r8(
+pub proof fn lemma_step_store_r9_r8(
     bytes: Seq<u8>,
     regions: Seq<RegionDesc>,
     st: V1X86State,
@@ -2451,7 +3209,7 @@ proof fn lemma_step_store_r9_r8(
     s1
 }
 
-proof fn lemma_step_load_r10_r8(
+pub proof fn lemma_step_load_r10_r8(
     bytes: Seq<u8>,
     regions: Seq<RegionDesc>,
     st: V1X86State,
@@ -2479,7 +3237,7 @@ proof fn lemma_step_load_r10_r8(
     s1
 }
 
-proof fn lemma_step_load_r11_from_r10_r8(
+pub proof fn lemma_step_load_r11_from_r10_r8(
     bytes: Seq<u8>,
     regions: Seq<RegionDesc>,
     st: V1X86State,
@@ -2507,7 +3265,7 @@ proof fn lemma_step_load_r11_from_r10_r8(
     s1
 }
 
-proof fn lemma_step_load_r10_from_r10_r8(
+pub proof fn lemma_step_load_r10_from_r10_r8(
     bytes: Seq<u8>,
     regions: Seq<RegionDesc>,
     st: V1X86State,
@@ -2535,7 +3293,7 @@ proof fn lemma_step_load_r10_from_r10_r8(
     s1
 }
 
-proof fn lemma_step_cmp_r11_zero(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, v11: i64) -> (st1: V1X86State)
+pub proof fn lemma_step_cmp_r11_zero(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, v11: i64) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         st.r11 == Val64::Int(v11),
@@ -2552,7 +3310,7 @@ proof fn lemma_step_cmp_r11_zero(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V
     s1
 }
 
-proof fn lemma_step_cmovne_rax_r10(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
+pub proof fn lemma_step_cmovne_rax_r10(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
     requires
         !st.halted_ud2,
         st.flags_valid,
@@ -2569,7 +3327,7 @@ proof fn lemma_step_cmovne_rax_r10(bytes: Seq<u8>, regions: Seq<RegionDesc>, st:
     s1
 }
 
-proof fn lemma_step_add_r10_r8(
+pub proof fn lemma_step_add_r10_r8(
     bytes: Seq<u8>,
     regions: Seq<RegionDesc>,
     st: V1X86State,
@@ -2600,7 +3358,7 @@ proof fn lemma_step_add_r10_r8(
     s1
 }
 
-proof fn lemma_step_binop_mem_1(
+pub proof fn lemma_step_binop_mem_1(
     bytes: Seq<u8>,
     regions: Seq<RegionDesc>,
     st: V1X86State,
@@ -2628,13 +3386,14 @@ proof fn lemma_step_binop_mem_1(
             ..st
         }),
 {
+    reveal(spec_emit_binop_mem_r11);
     reveal(spec_v1_x86_step);
     let s1 = spec_v1_x86_step(bytes, regions, st).unwrap();
     lemma_run_1(bytes, regions, st, s1);
     s1
 }
 
-proof fn lemma_step_cmp_r11_r8(
+pub proof fn lemma_step_cmp_r11_r8(
     bytes: Seq<u8>,
     regions: Seq<RegionDesc>,
     st: V1X86State,
@@ -2662,6 +3421,1175 @@ proof fn lemma_step_cmp_r11_r8(
     s1
 }
 
+// --- New Single-Instruction Step Lemmas for Exact 4-Limb Q16MulWide ---
+
+pub proof fn lemma_step_load_r11_r8(
+    bytes: Seq<u8>,
+    regions: Seq<RegionDesc>,
+    st: V1X86State,
+    src: u8,
+) -> (st1: V1X86State)
+    requires
+        !st.halted_ud2,
+        0 <= st.ip,
+        st.ip + 4 <= bytes.len(),
+        bytes.subrange(st.ip, st.ip + 4) =~= seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC3u8],
+        st.r11 == Val64::RegionPtr(src),
+        (src as int) < regions.len(),
+        (st.r8 as int) < regions[src as int].len as int,
+    ensures
+        spec_v1_x86_run(bytes, regions, st, 1nat) == Some(st1),
+        st1 == (V1X86State {
+            ip: st.ip + 4,
+            rax: Val64::Int(st.mem[regions[src as int].offset as int + st.r8 as int]),
+            ..st
+        }),
+{
+    reveal(spec_v1_x86_step);
+    let s1 = spec_v1_x86_step(bytes, regions, st).unwrap();
+    lemma_run_1(bytes, regions, st, s1);
+    s1
+}
+
+pub proof fn lemma_step_mov_rcx_rax(bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State) -> (st1: V1X86State)
+    requires
+        !st.halted_ud2,
+        0 <= st.ip,
+        st.ip + 3 <= bytes.len(),
+        bytes.subrange(st.ip, st.ip + 3) =~= seq![0x48u8, 0x89u8, 0xC1u8],
+    ensures
+        spec_v1_x86_run(bytes, regions, st, 1nat) == Some(st1),
+        st1 == (V1X86State { ip: st.ip + 3, rcx: st.rax, ..st }),
+{
+    reveal(spec_v1_x86_step);
+    let s1 = spec_v1_x86_step(bytes, regions, st).unwrap();
+    lemma_run_1(bytes, regions, st, s1);
+    s1
+}
+
+pub proof fn lemma_step_add_rax_rcx(
+    bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, va: i64, vc: i64,
+) -> (st1: V1X86State)
+    requires
+        !st.halted_ud2,
+        st.rax == Val64::Int(va),
+        st.rcx == Val64::Int(vc),
+        0 <= st.ip,
+        st.ip + 3 <= bytes.len(),
+        bytes.subrange(st.ip, st.ip + 3) =~= seq![0x48u8, 0x01u8, 0xC8u8],
+    ensures
+        spec_v1_x86_run(bytes, regions, st, 1nat) == Some(st1),
+        st1 == (V1X86State { ip: st.ip + 3, rax: Val64::Int(va.wrapping_add(vc)), flags_valid: false, ..st }),
+{
+    reveal(spec_v1_x86_step);
+    let s1 = spec_v1_x86_step(bytes, regions, st).unwrap();
+    lemma_run_1(bytes, regions, st, s1);
+    s1
+}
+
+pub proof fn lemma_step_shift_imm(
+    bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, modrm: u8, imm: u8, v: i64,
+) -> (st1: V1X86State)
+    requires
+        !st.halted_ud2,
+        modrm == 0xE0u8 || modrm == 0xE1u8 || modrm == 0xE9u8 || modrm == 0xF8u8,
+        imm < 64u8,
+        (modrm == 0xE0u8 || modrm == 0xF8u8) ==> st.rax == Val64::Int(v),
+        (modrm == 0xE1u8 || modrm == 0xE9u8) ==> st.rcx == Val64::Int(v),
+        0 <= st.ip,
+        st.ip + 4 <= bytes.len(),
+        bytes.subrange(st.ip, st.ip + 4) =~= seq![0x48u8, 0xC1u8, modrm, imm],
+    ensures
+        spec_v1_x86_run(bytes, regions, st, 1nat) == Some(st1),
+        st1 == if modrm == 0xE0u8 {
+            V1X86State { ip: st.ip + 4, rax: Val64::Int(((v as u64) << (imm as u64)) as i64), flags_valid: false, ..st }
+        } else if modrm == 0xE1u8 {
+            V1X86State { ip: st.ip + 4, rcx: Val64::Int(((v as u64) << (imm as u64)) as i64), flags_valid: false, ..st }
+        } else if modrm == 0xE9u8 {
+            V1X86State { ip: st.ip + 4, rcx: Val64::Int(((v as u64) >> (imm as u64)) as i64), flags_valid: false, ..st }
+        } else {
+            V1X86State { ip: st.ip + 4, rax: Val64::Int(v >> (imm as i64)), flags_valid: false, ..st }
+        },
+{
+    reveal(spec_v1_x86_step);
+    let s1 = spec_v1_x86_step(bytes, regions, st).unwrap();
+    lemma_run_1(bytes, regions, st, s1);
+    s1
+}
+
+pub proof fn lemma_step_store_stack_slot(
+    bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, modrm: u8, slot: usize,
+) -> (st1: V1X86State)
+    requires
+        !st.halted_ud2,
+        modrm == 0x84u8 || modrm == 0x8Cu8,
+        slot < V1_STACK_SLOTS,
+        st.rsp_depth == V1_FRAME_BYTES as int,
+        st.stack.len() == V1_STACK_SLOTS,
+        0 <= st.ip,
+        st.ip + 8 <= bytes.len(),
+        bytes.subrange(st.ip, st.ip + 8) =~= spec_emit_stack_disp32(0x89u8, modrm, ((slot as int) * 8) as u32),
+    ensures
+        spec_v1_x86_run(bytes, regions, st, 1nat) == Some(st1),
+        st1 == (V1X86State {
+            ip: st.ip + 8,
+            stack: st.stack.update(slot as int, if modrm == 0x84u8 { st.rax } else { st.rcx }),
+            ..st
+        }),
+{
+    let disp: u32 = ((slot as int) * 8) as u32;
+    lemma_subrange_split(bytes, st.ip, seq![0x48u8, 0x89u8, modrm, 0x24u8], spec_le32(disp));
+    lemma_le32_roundtrip(disp, bytes, st.ip + 4);
+    reveal(spec_v1_x86_step);
+    let s1 = spec_v1_x86_step(bytes, regions, st).unwrap();
+    lemma_run_1(bytes, regions, st, s1);
+    s1
+}
+
+pub proof fn lemma_step_load_stack_slot(
+    bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, modrm: u8, slot: usize,
+) -> (st1: V1X86State)
+    requires
+        !st.halted_ud2,
+        modrm == 0x84u8 || modrm == 0x8Cu8,
+        slot < V1_STACK_SLOTS,
+        st.rsp_depth == V1_FRAME_BYTES as int,
+        st.stack.len() == V1_STACK_SLOTS,
+        0 <= st.ip,
+        st.ip + 8 <= bytes.len(),
+        bytes.subrange(st.ip, st.ip + 8) =~= spec_emit_stack_disp32(0x8Bu8, modrm, ((slot as int) * 8) as u32),
+    ensures
+        spec_v1_x86_run(bytes, regions, st, 1nat) == Some(st1),
+        st1 == if modrm == 0x84u8 {
+            V1X86State { ip: st.ip + 8, rax: st.stack[slot as int], ..st }
+        } else {
+            V1X86State { ip: st.ip + 8, rcx: st.stack[slot as int], ..st }
+        },
+{
+    let disp: u32 = ((slot as int) * 8) as u32;
+    lemma_subrange_split(bytes, st.ip, seq![0x48u8, 0x8Bu8, modrm, 0x24u8], spec_le32(disp));
+    lemma_le32_roundtrip(disp, bytes, st.ip + 4);
+    reveal(spec_v1_x86_step);
+    let s1 = spec_v1_x86_step(bytes, regions, st).unwrap();
+    lemma_run_1(bytes, regions, st, s1);
+    s1
+}
+
+pub proof fn lemma_step_add_rax_stack_slot(
+    bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, slot: usize, va: i64, vs: i64,
+) -> (st1: V1X86State)
+    requires
+        !st.halted_ud2,
+        slot < V1_STACK_SLOTS,
+        st.rsp_depth == V1_FRAME_BYTES as int,
+        st.stack.len() == V1_STACK_SLOTS,
+        st.rax == Val64::Int(va),
+        st.stack[slot as int] == Val64::Int(vs),
+        0 <= st.ip,
+        st.ip + 8 <= bytes.len(),
+        bytes.subrange(st.ip, st.ip + 8) =~= spec_emit_stack_disp32(0x03u8, 0x84u8, ((slot as int) * 8) as u32),
+    ensures
+        spec_v1_x86_run(bytes, regions, st, 1nat) == Some(st1),
+        st1 == (V1X86State { ip: st.ip + 8, rax: Val64::Int(va.wrapping_add(vs)), flags_valid: false, ..st }),
+{
+    let disp: u32 = ((slot as int) * 8) as u32;
+    lemma_subrange_split(bytes, st.ip, seq![0x48u8, 0x03u8, 0x84u8, 0x24u8], spec_le32(disp));
+    lemma_le32_roundtrip(disp, bytes, st.ip + 4);
+    reveal(spec_v1_x86_step);
+    let s1 = spec_v1_x86_step(bytes, regions, st).unwrap();
+    lemma_run_1(bytes, regions, st, s1);
+    s1
+}
+
+pub proof fn lemma_step_imul_stack_slot(
+    bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, modrm: u8, slot: usize, vr: i64, vs: i64,
+) -> (st1: V1X86State)
+    requires
+        !st.halted_ud2,
+        modrm == 0x84u8 || modrm == 0x8Cu8,
+        slot < V1_STACK_SLOTS,
+        st.rsp_depth == V1_FRAME_BYTES as int,
+        st.stack.len() == V1_STACK_SLOTS,
+        (modrm == 0x84u8) ==> st.rax == Val64::Int(vr),
+        (modrm == 0x8Cu8) ==> st.rcx == Val64::Int(vr),
+        st.stack[slot as int] == Val64::Int(vs),
+        0 <= st.ip,
+        st.ip + 9 <= bytes.len(),
+        bytes.subrange(st.ip, st.ip + 9) =~= spec_emit_imul_stack(modrm, ((slot as int) * 8) as u32),
+    ensures
+        spec_v1_x86_run(bytes, regions, st, 1nat) == Some(st1),
+        st1 == if modrm == 0x84u8 {
+            V1X86State { ip: st.ip + 9, rax: Val64::Int(vr.wrapping_mul(vs)), flags_valid: false, ..st }
+        } else {
+            V1X86State { ip: st.ip + 9, rcx: Val64::Int(vr.wrapping_mul(vs)), flags_valid: false, ..st }
+        },
+{
+    let disp: u32 = ((slot as int) * 8) as u32;
+    lemma_subrange_split(bytes, st.ip, seq![0x48u8, 0x0Fu8, 0xAFu8, modrm, 0x24u8], spec_le32(disp));
+    lemma_le32_roundtrip(disp, bytes, st.ip + 5);
+    reveal(spec_v1_x86_step);
+    let s1 = spec_v1_x86_step(bytes, regions, st).unwrap();
+    lemma_run_1(bytes, regions, st, s1);
+    s1
+}
+
+} // verus! (refine_core)
+} // mod refine_core
+
+// ============================================================================
+// Section 4b: Exact 4-Limb Q16MulWide Algebraic & Refinement Proofs
+// (Isolated sibling module for parallel SMT verification)
+// ============================================================================
+mod refine_q16 {
+use crate::emit_core::{
+    lemma_q16_body_len, spec_emit_imul_stack, spec_emit_load_ctx_ptr, spec_emit_op,
+    spec_emit_q16_mul_wide_body, spec_emit_row_loop, spec_emit_stack_disp32, spec_q16_part1,
+    spec_q16_part2, spec_q16_part3, spec_q16_part4, SCRATCH_A0_OFF, SCRATCH_A1_OFF,
+    SCRATCH_ACC_OFF, SCRATCH_B0_OFF, SCRATCH_B1_OFF, SCRATCH_RCX_OFF, V1_FRAME_BYTES,
+    V1_STACK_SLOTS,
+};
+use crate::refine_core::{
+    lemma_row_loop_hdr_latch_bytes, lemma_run_add, lemma_step_add_rax_rcx,
+    lemma_step_add_rax_stack_slot, lemma_step_imul_stack_slot, lemma_step_load_ctx_region,
+    lemma_step_load_r10_r8, lemma_step_load_r11_r8, lemma_step_load_stack_slot,
+    lemma_step_loop_hdr, lemma_step_loop_latch, lemma_step_mov_rcx_rax, lemma_step_shift_imm,
+    lemma_step_store_r9_r8, lemma_step_store_stack_slot, lemma_step_xor_r8, lemma_subrange_split,
+    lemma_subrange_split3, lemma_subrange_split4, lemma_subrange_split5, spec_stack_matches_regs,
+    spec_uniform_regions_wf, spec_v1_x86_run, V1X86State, Val64,
+};
+use block_ir_v1::{
+    spec_eval_bin, spec_op_reg_writes_mask, spec_regions_disjoint_pair, spec_step_op,
+    spec_wrap_i64, BinOpV1, OpV1, RegionDesc, V1State, MAX_REGIONS, MAX_REGS,
+};
+use vstd::prelude::*;
+
+verus! {
+
+proof fn lemma_i64_u64_cast(x: i64)
+    ensures
+        x >= 0i64 ==> (#[verifier::truncate] (x as u64)) as int == x as int,
+        x < 0i64 ==> (#[verifier::truncate] (x as u64)) as int == (x as int) + 0x1_0000_0000_0000_0000int,
+{
+    let u: u64 = #[verifier::truncate] (x as u64);
+    if x >= 0i64 {
+        assert((u as i128) == (x as i128)) by (bit_vector)
+            requires x >= 0i64, u == (x as u64);
+    } else {
+        assert((u as i128) == (x as i128) + 0x1_0000_0000_0000_0000i128) by (bit_vector)
+            requires x < 0i64, u == (x as u64);
+    }
+}
+
+proof fn lemma_u64_i64_cast(u: u64)
+    ensures
+        u < 0x8000_0000_0000_0000u64 ==> (#[verifier::truncate] (u as i64)) as int == u as int,
+        u >= 0x8000_0000_0000_0000u64 ==> (#[verifier::truncate] (u as i64)) as int == (u as int) - 0x1_0000_0000_0000_0000int,
+{
+    let x: i64 = #[verifier::truncate] (u as i64);
+    if u < 0x8000_0000_0000_0000u64 {
+        assert((x as i128) == (u as i128)) by (bit_vector)
+            requires u < 0x8000_0000_0000_0000u64, x == (u as i64);
+    } else {
+        assert((x as i128) == (u as i128) - 0x1_0000_0000_0000_0000i128) by (bit_vector)
+            requires u >= 0x8000_0000_0000_0000u64, x == (u as i64);
+    }
+}
+
+proof fn lemma_wrapping_mul_in_range(x: i64, y: i64)
+    requires
+        -0x8000_0000_0000_0000int <= (x as int) * (y as int),
+        (x as int) * (y as int) < 0x8000_0000_0000_0000int,
+    ensures
+        x.wrapping_mul(y) as int == (x as int) * (y as int),
+{
+    let m: int = 0x1_0000_0000_0000_0000int;
+    let half: int = 0x8000_0000_0000_0000int;
+    let p: int = (x as int) * (y as int);
+    let r: int = p % m;
+    if p >= 0 {
+        assert(r == p) by (nonlinear_arith) requires 0 <= p, p < half, m == 2 * half, r == p % m;
+        assert(r < half);
+    } else {
+        assert(r == p + m) by (nonlinear_arith) requires -half <= p, p < 0, m == 2 * half, r == p % m;
+        assert(r >= half);
+    }
+}
+
+proof fn lemma_wrapping_add_mod64(x: i64, y: i64)
+    ensures ((x.wrapping_add(y) as int) - ((x as int) + (y as int))) % 0x1_0000_0000_0000_0000int == 0,
+{
+    let m: int = 0x1_0000_0000_0000_0000int;
+    let half: int = 0x8000_0000_0000_0000int;
+    let s: int = (x as int) + (y as int);
+    let r = x.wrapping_add(y);
+    if s >= half {
+        assert(r as int == s - m);
+        assert((-1int * m) % m == 0) by (nonlinear_arith) requires m == 0x1_0000_0000_0000_0000int;
+    } else if s < -half {
+        assert(r as int == s + m);
+        assert((1int * m) % m == 0) by (nonlinear_arith) requires m == 0x1_0000_0000_0000_0000int;
+    } else {
+        assert(r as int == s);
+    }
+}
+
+proof fn lemma_mod_sum_zero(a: int, b: int, m: int)
+    requires m > 0, a % m == 0, b % m == 0,
+    ensures (a + b) % m == 0,
+{
+    let qa = a / m;
+    let qb = b / m;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(a, m);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(b, m);
+    assert(a + b == (qa + qb) * m) by (nonlinear_arith)
+        requires a == m * qa, b == m * qb;
+    vstd::arithmetic::div_mod::lemma_mod_multiples_basic(qa + qb, m);
+}
+
+proof fn lemma_mod_mul_zero(a: int, c: int, m: int)
+    requires m > 0, a % m == 0,
+    ensures (a * c) % m == 0,
+{
+    let qa = a / m;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(a, m);
+    assert(a * c == (qa * c) * m) by (nonlinear_arith)
+        requires a == m * qa;
+    vstd::arithmetic::div_mod::lemma_mod_multiples_basic(qa * c, m);
+}
+
+proof fn lemma_bv_split_i64(x: i64)
+    ensures ({
+        let x0: i64 = #[verifier::truncate] ((((#[verifier::truncate] (x as u64)) << 32u64) >> 32u64) as i64);
+        let x1: i64 = x >> 32i64;
+        &&& 0 <= x0 as int
+        &&& (x0 as int) < 0x1_0000_0000int
+        &&& -0x8000_0000int <= x1 as int
+        &&& (x1 as int) < 0x8000_0000int
+        &&& x as int == (x1 as int) * 0x1_0000_0000int + (x0 as int)
+    }),
+{
+    let u: u64 = #[verifier::truncate] (x as u64);
+    let u0: u64 = (u << 32u64) >> 32u64;
+    let q: u64 = u >> 32u64;
+    let x1: i64 = x >> 32i64;
+    lemma_i64_u64_cast(x);
+    assert(
+        u0 == u % 0x1_0000_0000u64
+        && q == u / 0x1_0000_0000u64
+        && u0 < 0x1_0000_0000u64
+        && q < 0x1_0000_0000u64
+        && -0x8000_0000i64 <= x1
+        && x1 < 0x8000_0000i64
+        && (x >= 0i64 ==> (u < 0x8000_0000_0000_0000u64 && q < 0x8000_0000u64 && x1 == q as i64))
+        && (x < 0i64 ==> (u >= 0x8000_0000_0000_0000u64 && q >= 0x8000_0000u64 && x1 < 0i64
+            && (x1 as u64) == (q | 0xFFFF_FFFF_0000_0000u64)))
+    ) by (bit_vector)
+        requires u == (x as u64), u0 == ((u << 32u64) >> 32u64), q == (u >> 32u64), x1 == (x >> 32i64);
+    assert(u as int == (q as int) * 0x1_0000_0000int + (u0 as int));
+    if x >= 0i64 {
+        assert(u as int == x as int);
+        assert(x1 as int == q as int);
+    } else {
+        let m64: int = 0x1_0000_0000_0000_0000int;
+        let x1_u: u64 = #[verifier::truncate] (x1 as u64);
+        lemma_i64_u64_cast(x1);
+        assert((x1_u as i128) == (q as i128) + 0xFFFF_FFFF_0000_0000i128) by (bit_vector)
+            requires x1_u == (q | 0xFFFF_FFFF_0000_0000u64), q < 0x1_0000_0000u64;
+        assert(x1 as int == (q as int) - 0x1_0000_0000int);
+        assert(x as int == (x1 as int) * 0x1_0000_0000int + (u0 as int)) by (nonlinear_arith)
+            requires u as int == (x as int) + m64, u as int == (q as int) * 0x1_0000_0000int + (u0 as int),
+                x1 as int == (q as int) - 0x1_0000_0000int, m64 == 0x1_0000_0000int * 0x1_0000_0000int;
+    }
+}
+
+proof fn lemma_bv_shr16_div(u: u64)
+    ensures ((u >> 16u64) as i64) as int == (u as int) / 65536int,
+{
+    let r: u64 = u >> 16u64;
+    assert(r == u / 65536u64 && r < 0x1_0000_0000_0000u64) by (bit_vector) requires r == (u >> 16u64);
+    assert((r as i64) as int == r as int);
+}
+
+proof fn lemma_bv_shl16_mod(v: i64)
+    ensures ((#[verifier::truncate] (((#[verifier::truncate] (v as u64)) << 16u64) as i64)) as int - (v as int) * 65536int) % 0x1_0000_0000_0000_0000int == 0,
+{
+    let u: u64 = #[verifier::truncate] (v as u64);
+    let lo: u64 = u & 0xFFFF_FFFF_FFFFu64;
+    let sh: u64 = u << 16u64;
+    let shi: i64 = #[verifier::truncate] (sh as i64);
+    lemma_i64_u64_cast(v);
+    lemma_u64_i64_cast(sh);
+    assert(
+        lo == u % 0x1_0000_0000_0000u64
+        && lo < 0x1_0000_0000_0000u64
+        && sh == (lo << 16u64)
+        && sh / 65536u64 == lo
+        && sh % 65536u64 == 0u64
+    ) by (bit_vector)
+        requires lo == (u & 0xFFFF_FFFF_FFFFu64), sh == (u << 16u64);
+    let m64: int = 0x1_0000_0000_0000_0000int;
+    let m48: int = 0x1_0000_0000_0000int;
+    let q: int = (u as int) / m48;
+    assert(u as int == q * m48 + (lo as int));
+    assert(sh as int == (lo as int) * 65536int);
+    assert((sh as int) - (u as int) * 65536int == -q * m64) by (nonlinear_arith)
+        requires u as int == q * m48 + (lo as int), sh as int == (lo as int) * 65536int, m64 == m48 * 65536int;
+    let k_s: int = if sh < 0x8000_0000_0000_0000u64 { 0 } else { -1 };
+    let k_v: int = if v >= 0i64 { 0 } else { 1 };
+    assert((shi as int) == (sh as int) + k_s * m64);
+    assert((u as int) == (v as int) + k_v * m64);
+    let k_tot: int = k_s - q + k_v * 65536int;
+    assert((shi as int) - (v as int) * 65536int == k_tot * m64) by (nonlinear_arith)
+        requires
+            (shi as int) == (sh as int) + k_s * m64,
+            (u as int) == (v as int) + k_v * m64,
+            (sh as int) - (u as int) * 65536int == -q * m64,
+            k_tot == k_s - q + k_v * 65536int;
+    vstd::arithmetic::div_mod::lemma_mod_multiples_basic(k_tot, m64);
+}
+
+proof fn lemma_bv_shl48_mod(v: i64)
+    ensures ((#[verifier::truncate] (((#[verifier::truncate] (v as u64)) << 48u64) as i64)) as int - (v as int) * 0x1_0000_0000_0000int) % 0x1_0000_0000_0000_0000int == 0,
+{
+    let u: u64 = #[verifier::truncate] (v as u64);
+    let lo: u64 = u & 0xFFFFu64;
+    let sh: u64 = u << 48u64;
+    let shi: i64 = #[verifier::truncate] (sh as i64);
+    lemma_i64_u64_cast(v);
+    lemma_u64_i64_cast(sh);
+    assert(
+        lo == u % 65536u64
+        && lo < 65536u64
+        && sh == (lo << 48u64)
+        && sh / 0x1_0000_0000_0000u64 == lo
+        && sh % 0x1_0000_0000_0000u64 == 0u64
+    ) by (bit_vector)
+        requires lo == (u & 0xFFFFu64), sh == (u << 48u64);
+    let m64: int = 0x1_0000_0000_0000_0000int;
+    let m48: int = 0x1_0000_0000_0000int;
+    let q: int = (u as int) / 65536int;
+    assert(u as int == q * 65536int + (lo as int));
+    assert(sh as int == (lo as int) * m48);
+    assert((sh as int) - (u as int) * m48 == -q * m64) by (nonlinear_arith)
+        requires u as int == q * 65536int + (lo as int), sh as int == (lo as int) * m48, m64 == m48 * 65536int;
+    let k_s: int = if sh < 0x8000_0000_0000_0000u64 { 0 } else { -1 };
+    let k_v: int = if v >= 0i64 { 0 } else { 1 };
+    assert((shi as int) == (sh as int) + k_s * m64);
+    assert((u as int) == (v as int) + k_v * m64);
+    let k_tot: int = k_s - q + k_v * m48;
+    assert((shi as int) - (v as int) * m48 == k_tot * m64) by (nonlinear_arith)
+        requires
+            (shi as int) == (sh as int) + k_s * m64,
+            (u as int) == (v as int) + k_v * m64,
+            (sh as int) - (u as int) * m48 == -q * m64,
+            k_tot == k_s - q + k_v * m48;
+    vstd::arithmetic::div_mod::lemma_mod_multiples_basic(k_tot, m64);
+}
+
+proof fn lemma_i64_eq_wrap_of_congruent(r: i64, x: int)
+    requires ((r as int) - x) % 0x1_0000_0000_0000_0000int == 0,
+    ensures r == spec_wrap_i64(x),
+{
+    let m: int = 0x1_0000_0000_0000_0000int;
+    let half: int = 0x8000_0000_0000_0000int;
+    let k: int = ((r as int) - x) / m;
+    assert((r as int) - x == k * m) by (nonlinear_arith)
+        requires ((r as int) - x) % m == 0, k == ((r as int) - x) / m, m == 0x1_0000_0000_0000_0000int;
+    assert(x % m == (r as int) % m) by (nonlinear_arith)
+        requires (r as int) - x == k * m, m == 0x1_0000_0000_0000_0000int;
+    if r >= 0 {
+        assert((r as int) % m == r as int);
+    } else {
+        assert((r as int) % m == (r as int) + m) by (nonlinear_arith)
+            requires -half <= (r as int) < 0, m == 2 * half;
+    }
+}
+
+/// Pure mathematical equivalence theorem: the 4-limb 64-bit scalar formula emitted by
+/// `spec_emit_q16_mul_wide_body` computes `block_ir_v1::spec_eval_bin(BinOpV1::Q16MulWide, a, b)`
+/// bit-for-bit across all `2^128` signed `(a, b): (i64, i64)` inputs (including negative floor
+/// rounding and `i64::MIN` edge cases).
+pub proof fn lemma_q16_mul_wide_limbs_exact(a: i64, b: i64)
+    ensures ({
+        let a0: i64 = (((a as u64) << 32u64) >> 32u64) as i64;
+        let a1: i64 = a >> 32i64;
+        let b0: i64 = (((b as u64) << 32u64) >> 32u64) as i64;
+        let b1: i64 = b >> 32i64;
+        let lo: i64 = ((b0.wrapping_mul(a0) as u64) >> 16u64) as i64;
+        let hi: i64 = ((b1.wrapping_mul(a1) as u64) << 48u64) as i64;
+        let s5: i64 = hi.wrapping_add(lo);
+        let cross: i64 = ((a0.wrapping_mul(b1).wrapping_add(a1.wrapping_mul(b0)) as u64) << 16u64) as i64;
+        cross.wrapping_add(s5) == spec_eval_bin(BinOpV1::Q16MulWide, a, b)
+    }),
+{
+    lemma_bv_split_i64(a);
+    lemma_bv_split_i64(b);
+    let a0: i64 = #[verifier::truncate] ((((#[verifier::truncate] (a as u64)) << 32u64) >> 32u64) as i64);
+    let a1: i64 = a >> 32i64;
+    let b0: i64 = #[verifier::truncate] ((((#[verifier::truncate] (b as u64)) << 32u64) >> 32u64) as i64);
+    let b1: i64 = b >> 32i64;
+    let m64: int = 0x1_0000_0000_0000_0000int;
+    let m48: int = 0x1_0000_0000_0000int;
+    let m32: int = 0x1_0000_0000int;
+    let half: int = 0x8000_0000_0000_0000int;
+
+    // 1. Exact unsigned `a0 * b0 < 2^64`, and exact signed `a1*b1`, `a0*b1`, `a1*b0` within `i64`.
+    let p00_i: i64 = b0.wrapping_mul(a0);
+    let p00_u: u64 = #[verifier::truncate] (p00_i as u64);
+    lemma_i64_u64_cast(p00_i);
+    assert(0 <= (b0 as int) * (a0 as int) && (b0 as int) * (a0 as int) < m64) by (nonlinear_arith)
+        requires 0 <= (a0 as int), (a0 as int) < m32, 0 <= (b0 as int), (b0 as int) < m32, m64 == m32 * m32;
+    let p00_exact: int = (b0 as int) * (a0 as int);
+    assert(p00_exact % m64 == p00_exact) by (nonlinear_arith)
+        requires 0 <= p00_exact, p00_exact < m64;
+    if p00_exact < half {
+        assert(p00_i as int == p00_exact);
+        assert(p00_u as int == p00_exact);
+    } else {
+        assert(p00_i as int == p00_exact - m64);
+        assert(p00_i < 0i64);
+        assert(p00_u as int == p00_exact);
+    }
+    lemma_bv_shr16_div(p00_u);
+    let lo: i64 = #[verifier::truncate] ((p00_u >> 16u64) as i64);
+    assert(lo as int == ((a0 as int) * (b0 as int)) / 65536int);
+
+    let p11: i64 = b1.wrapping_mul(a1);
+    assert(-half <= (b1 as int) * (a1 as int) && (b1 as int) * (a1 as int) < half) by (nonlinear_arith)
+        requires
+            -0x8000_0000int <= (a1 as int), (a1 as int) < 0x8000_0000int,
+            -0x8000_0000int <= (b1 as int), (b1 as int) < 0x8000_0000int,
+            half == 0x8000_0000_0000_0000int;
+    lemma_wrapping_mul_in_range(b1, a1);
+    assert(p11 as int == (a1 as int) * (b1 as int));
+
+    let c01: i64 = a0.wrapping_mul(b1);
+    let c10: i64 = a1.wrapping_mul(b0);
+    assert(-half <= (a0 as int) * (b1 as int) && (a0 as int) * (b1 as int) < half) by (nonlinear_arith)
+        requires
+            0 <= (a0 as int), (a0 as int) < m32,
+            -0x8000_0000int <= (b1 as int), (b1 as int) < 0x8000_0000int,
+            m32 == 0x1_0000_0000int, half == 0x8000_0000_0000_0000int;
+    assert(-half <= (a1 as int) * (b0 as int) && (a1 as int) * (b0 as int) < half) by (nonlinear_arith)
+        requires
+            0 <= (b0 as int), (b0 as int) < m32,
+            -0x8000_0000int <= (a1 as int), (a1 as int) < 0x8000_0000int,
+            m32 == 0x1_0000_0000int, half == 0x8000_0000_0000_0000int;
+    lemma_wrapping_mul_in_range(a0, b1);
+    lemma_wrapping_mul_in_range(a1, b0);
+    assert(c01 as int == (a0 as int) * (b1 as int));
+    assert(c10 as int == (a1 as int) * (b0 as int));
+
+    // 2. Exact mathematical floor decomposition:
+    //    floor((a * b) / 2^16) == a1*b1*2^48 + (a0*b1 + a1*b0)*2^16 + floor((a0*b0) / 2^16).
+    let exact_q: int = ((a as int) * (b as int)) / 65536int;
+    let mid_sum: int = (a0 as int) * (b1 as int) + (a1 as int) * (b0 as int);
+    let q00: int = ((a0 as int) * (b0 as int)) / 65536int;
+    let r00: int = ((a0 as int) * (b0 as int)) % 65536int;
+    let top_q: int = (a1 as int) * (b1 as int) * m48 + mid_sum * 65536int;
+    assert((a as int) * (b as int) == top_q * 65536int + (a0 as int) * (b0 as int)) by (nonlinear_arith)
+        requires
+            a as int == (a1 as int) * m32 + (a0 as int),
+            b as int == (b1 as int) * m32 + (b0 as int),
+            mid_sum == (a0 as int) * (b1 as int) + (a1 as int) * (b0 as int),
+            top_q == (a1 as int) * (b1 as int) * m48 + mid_sum * 65536int,
+            m32 == 0x1_0000_0000int,
+            m48 == 0x1_0000_0000_0000int;
+    assert(exact_q == top_q + q00) by (nonlinear_arith)
+        requires
+            (a as int) * (b as int) == top_q * 65536int + (a0 as int) * (b0 as int),
+            (a0 as int) * (b0 as int) == q00 * 65536int + r00,
+            0 <= r00, r00 < 65536int,
+            exact_q == ((a as int) * (b as int)) / 65536int;
+
+    // 3. Modular congruence of shifts and wrapping additions modulo `2^64`.
+    let hi: i64 = #[verifier::truncate] (((#[verifier::truncate] (p11 as u64)) << 48u64) as i64);
+    let s5: i64 = hi.wrapping_add(lo);
+    let csum: i64 = c01.wrapping_add(c10);
+    let cross: i64 = #[verifier::truncate] (((#[verifier::truncate] (csum as u64)) << 16u64) as i64);
+    let res: i64 = cross.wrapping_add(s5);
+    lemma_bv_shl48_mod(p11);
+    lemma_bv_shl16_mod(csum);
+    lemma_wrapping_add_mod64(c01, c10);
+    lemma_wrapping_add_mod64(hi, lo);
+    lemma_wrapping_add_mod64(cross, s5);
+
+    lemma_mod_mul_zero((csum as int) - mid_sum, 65536int, m64);
+    lemma_mod_sum_zero((cross as int) - (csum as int) * 65536int, ((csum as int) - mid_sum) * 65536int, m64);
+    assert(((cross as int) - (csum as int) * 65536int) + ((csum as int) - mid_sum) * 65536int
+        == (cross as int) - mid_sum * 65536int);
+    lemma_mod_sum_zero((s5 as int) - ((hi as int) + (lo as int)), (hi as int) - (p11 as int) * m48, m64);
+    assert(((s5 as int) - ((hi as int) + (lo as int))) + ((hi as int) - (p11 as int) * m48)
+        == (s5 as int) - ((p11 as int) * m48 + (lo as int)));
+    lemma_mod_sum_zero(
+        (res as int) - ((cross as int) + (s5 as int)),
+        (cross as int) - mid_sum * 65536int,
+        m64,
+    );
+    lemma_mod_sum_zero(
+        ((res as int) - ((cross as int) + (s5 as int))) + ((cross as int) - mid_sum * 65536int),
+        (s5 as int) - ((p11 as int) * m48 + (lo as int)),
+        m64,
+    );
+    assert(
+        (((res as int) - ((cross as int) + (s5 as int))) + ((cross as int) - mid_sum * 65536int))
+            + ((s5 as int) - ((p11 as int) * m48 + (lo as int)))
+            == (res as int) - exact_q
+    );
+    lemma_i64_eq_wrap_of_congruent(res, exact_q);
+}
+
+proof fn lemma_step_q16_part1(
+    bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, a: u8,
+) -> (st_out: V1X86State)
+    requires
+        !st.halted_ud2,
+        st.rsp_depth == V1_FRAME_BYTES as int,
+        st.stack.len() == V1_STACK_SLOTS,
+        st.r10 == Val64::RegionPtr(a),
+        (a as int) < regions.len(),
+        (st.r8 as int) < regions[a as int].len as int,
+        0 <= st.ip,
+        st.ip + 35 <= bytes.len(),
+        bytes.subrange(st.ip, st.ip + 35) =~= spec_q16_part1(),
+    ensures ({
+        let va = st.mem[regions[a as int].offset as int + st.r8 as int];
+        let a0: i64 = (((va as u64) << 32u64) >> 32u64) as i64;
+        let a1: i64 = va >> 32i64;
+        &&& spec_v1_x86_run(bytes, regions, st, 7nat) == Some(st_out)
+        &&& st_out.ip == st.ip + 35
+        &&& !st_out.halted_ud2
+        &&& st_out.rsp_depth == st.rsp_depth
+        &&& st_out.rdx == st.rdx
+        &&& st_out.r8 == st.r8
+        &&& st_out.r9 == st.r9
+        &&& st_out.r10 == st.r10
+        &&& st_out.r11 == st.r11
+        &&& st_out.mem == st.mem
+        &&& st_out.scalar_out == st.scalar_out
+        &&& st_out.stack == st.stack.update(33, Val64::Int(a0)).update(34, Val64::Int(a1))
+    }),
+{
+    reveal(spec_q16_part1);
+    let ip = st.ip;
+    let va = st.mem[regions[a as int].offset as int + st.r8 as int];
+    let p1 = seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8];
+    let p2 = seq![0x48u8, 0x89u8, 0xC1u8];
+    let p3 = seq![0x48u8, 0xC1u8, 0xE1u8, 32u8];
+    let p4 = seq![0x48u8, 0xC1u8, 0xE9u8, 32u8];
+    let p5 = spec_emit_stack_disp32(0x89u8, 0x8Cu8, SCRATCH_A0_OFF);
+    let p6 = seq![0x48u8, 0xC1u8, 0xF8u8, 32u8];
+    let p7 = spec_emit_stack_disp32(0x89u8, 0x84u8, SCRATCH_A1_OFF);
+    lemma_subrange_split3(bytes, ip, p1 + p2 + p3 + p4 + p5, p6, p7);
+    lemma_subrange_split5(bytes, ip, p1, p2, p3, p4, p5);
+
+    let s1 = lemma_step_load_r10_r8(bytes, regions, st, a);
+    let s2 = lemma_step_mov_rcx_rax(bytes, regions, s1);
+    let s3 = lemma_step_shift_imm(bytes, regions, s2, 0xE1u8, 32u8, va);
+    let v_shl: i64 = ((va as u64) << 32u64) as i64;
+    let s4 = lemma_step_shift_imm(bytes, regions, s3, 0xE9u8, 32u8, v_shl);
+    assert(((v_shl as u64) >> 32u64) == (((va as u64) << 32u64) >> 32u64)) by (bit_vector)
+        requires v_shl == ((va as u64) << 32u64) as i64;
+    let s5 = lemma_step_store_stack_slot(bytes, regions, s4, 0x8Cu8, 33usize);
+    let s6 = lemma_step_shift_imm(bytes, regions, s5, 0xF8u8, 32u8, va);
+    let s7 = lemma_step_store_stack_slot(bytes, regions, s6, 0x84u8, 34usize);
+    lemma_run_add(bytes, regions, st, s1, s2, 1nat, 1nat);
+    lemma_run_add(bytes, regions, st, s2, s3, 2nat, 1nat);
+    lemma_run_add(bytes, regions, st, s3, s4, 3nat, 1nat);
+    lemma_run_add(bytes, regions, st, s4, s5, 4nat, 1nat);
+    lemma_run_add(bytes, regions, st, s5, s6, 5nat, 1nat);
+    lemma_run_add(bytes, regions, st, s6, s7, 6nat, 1nat);
+    s7
+}
+
+proof fn lemma_step_q16_part2(
+    bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, b: u8,
+) -> (st_out: V1X86State)
+    requires
+        !st.halted_ud2,
+        st.rsp_depth == V1_FRAME_BYTES as int,
+        st.stack.len() == V1_STACK_SLOTS,
+        st.r11 == Val64::RegionPtr(b),
+        (b as int) < regions.len(),
+        (st.r8 as int) < regions[b as int].len as int,
+        0 <= st.ip,
+        st.ip + 35 <= bytes.len(),
+        bytes.subrange(st.ip, st.ip + 35) =~= spec_q16_part2(),
+    ensures ({
+        let vb = st.mem[regions[b as int].offset as int + st.r8 as int];
+        let b0: i64 = (((vb as u64) << 32u64) >> 32u64) as i64;
+        let b1: i64 = vb >> 32i64;
+        &&& spec_v1_x86_run(bytes, regions, st, 7nat) == Some(st_out)
+        &&& st_out.ip == st.ip + 35
+        &&& !st_out.halted_ud2
+        &&& st_out.rsp_depth == st.rsp_depth
+        &&& st_out.rdx == st.rdx
+        &&& st_out.r8 == st.r8
+        &&& st_out.r9 == st.r9
+        &&& st_out.r10 == st.r10
+        &&& st_out.r11 == st.r11
+        &&& st_out.rax == Val64::Int(b1)
+        &&& st_out.rcx == Val64::Int(b0)
+        &&& st_out.mem == st.mem
+        &&& st_out.scalar_out == st.scalar_out
+        &&& st_out.stack == st.stack.update(35, Val64::Int(b0)).update(36, Val64::Int(b1))
+    }),
+{
+    reveal(spec_q16_part2);
+    let ip = st.ip;
+    let vb = st.mem[regions[b as int].offset as int + st.r8 as int];
+    let p1 = seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC3u8];
+    let p2 = seq![0x48u8, 0x89u8, 0xC1u8];
+    let p3 = seq![0x48u8, 0xC1u8, 0xE1u8, 32u8];
+    let p4 = seq![0x48u8, 0xC1u8, 0xE9u8, 32u8];
+    let p5 = spec_emit_stack_disp32(0x89u8, 0x8Cu8, SCRATCH_B0_OFF);
+    let p6 = seq![0x48u8, 0xC1u8, 0xF8u8, 32u8];
+    let p7 = spec_emit_stack_disp32(0x89u8, 0x84u8, SCRATCH_B1_OFF);
+    lemma_subrange_split3(bytes, ip, p1 + p2 + p3 + p4 + p5, p6, p7);
+    lemma_subrange_split5(bytes, ip, p1, p2, p3, p4, p5);
+
+    let s1 = lemma_step_load_r11_r8(bytes, regions, st, b);
+    let s2 = lemma_step_mov_rcx_rax(bytes, regions, s1);
+    let s3 = lemma_step_shift_imm(bytes, regions, s2, 0xE1u8, 32u8, vb);
+    let v_shl: i64 = ((vb as u64) << 32u64) as i64;
+    let s4 = lemma_step_shift_imm(bytes, regions, s3, 0xE9u8, 32u8, v_shl);
+    assert(((v_shl as u64) >> 32u64) == (((vb as u64) << 32u64) >> 32u64)) by (bit_vector)
+        requires v_shl == ((vb as u64) << 32u64) as i64;
+    let s5 = lemma_step_store_stack_slot(bytes, regions, s4, 0x8Cu8, 35usize);
+    let s6 = lemma_step_shift_imm(bytes, regions, s5, 0xF8u8, 32u8, vb);
+    let s7 = lemma_step_store_stack_slot(bytes, regions, s6, 0x84u8, 36usize);
+    lemma_run_add(bytes, regions, st, s1, s2, 1nat, 1nat);
+    lemma_run_add(bytes, regions, st, s2, s3, 2nat, 1nat);
+    lemma_run_add(bytes, regions, st, s3, s4, 3nat, 1nat);
+    lemma_run_add(bytes, regions, st, s4, s5, 4nat, 1nat);
+    lemma_run_add(bytes, regions, st, s5, s6, 5nat, 1nat);
+    lemma_run_add(bytes, regions, st, s6, s7, 6nat, 1nat);
+    s7
+}
+
+proof fn lemma_step_q16_part3(
+    bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, a0: i64, a1: i64, b0: i64, b1: i64,
+) -> (st_out: V1X86State)
+    requires
+        !st.halted_ud2,
+        st.rsp_depth == V1_FRAME_BYTES as int,
+        st.stack.len() == V1_STACK_SLOTS,
+        st.stack[33] == Val64::Int(a0),
+        st.stack[34] == Val64::Int(a1),
+        st.rcx == Val64::Int(b0),
+        st.rax == Val64::Int(b1),
+        0 <= st.ip,
+        st.ip + 37 <= bytes.len(),
+        bytes.subrange(st.ip, st.ip + 37) =~= spec_q16_part3(),
+    ensures ({
+        let lo: i64 = ((b0.wrapping_mul(a0) as u64) >> 16u64) as i64;
+        let hi: i64 = ((b1.wrapping_mul(a1) as u64) << 48u64) as i64;
+        let s5: i64 = hi.wrapping_add(lo);
+        &&& spec_v1_x86_run(bytes, regions, st, 6nat) == Some(st_out)
+        &&& st_out.ip == st.ip + 37
+        &&& !st_out.halted_ud2
+        &&& st_out.rsp_depth == st.rsp_depth
+        &&& st_out.rdx == st.rdx
+        &&& st_out.r8 == st.r8
+        &&& st_out.r9 == st.r9
+        &&& st_out.r10 == st.r10
+        &&& st_out.r11 == st.r11
+        &&& st_out.mem == st.mem
+        &&& st_out.scalar_out == st.scalar_out
+        &&& st_out.stack == st.stack.update(37, Val64::Int(s5))
+    }),
+{
+    reveal(spec_q16_part3);
+    let ip = st.ip;
+    let p1 = spec_emit_imul_stack(0x8Cu8, SCRATCH_A0_OFF);
+    let p2 = seq![0x48u8, 0xC1u8, 0xE9u8, 16u8];
+    let p3 = spec_emit_imul_stack(0x84u8, SCRATCH_A1_OFF);
+    let p4 = seq![0x48u8, 0xC1u8, 0xE0u8, 48u8];
+    let p5 = seq![0x48u8, 0x01u8, 0xC8u8];
+    let p6 = spec_emit_stack_disp32(0x89u8, 0x84u8, SCRATCH_ACC_OFF);
+    lemma_subrange_split(bytes, ip, p1 + p2 + p3 + p4 + p5, p6);
+    lemma_subrange_split5(bytes, ip, p1, p2, p3, p4, p5);
+
+    let p00 = b0.wrapping_mul(a0);
+    let lo: i64 = ((p00 as u64) >> 16u64) as i64;
+    let p11 = b1.wrapping_mul(a1);
+    let hi: i64 = ((p11 as u64) << 48u64) as i64;
+
+    let s1 = lemma_step_imul_stack_slot(bytes, regions, st, 0x8Cu8, 33usize, b0, a0);
+    let s2 = lemma_step_shift_imm(bytes, regions, s1, 0xE9u8, 16u8, p00);
+    let s3 = lemma_step_imul_stack_slot(bytes, regions, s2, 0x84u8, 34usize, b1, a1);
+    let s4 = lemma_step_shift_imm(bytes, regions, s3, 0xE0u8, 48u8, p11);
+    let s5 = lemma_step_add_rax_rcx(bytes, regions, s4, hi, lo);
+    let s6 = lemma_step_store_stack_slot(bytes, regions, s5, 0x84u8, 37usize);
+    lemma_run_add(bytes, regions, st, s1, s2, 1nat, 1nat);
+    lemma_run_add(bytes, regions, st, s2, s3, 2nat, 1nat);
+    lemma_run_add(bytes, regions, st, s3, s4, 3nat, 1nat);
+    lemma_run_add(bytes, regions, st, s4, s5, 4nat, 1nat);
+    lemma_run_add(bytes, regions, st, s5, s6, 5nat, 1nat);
+    s6
+}
+
+proof fn lemma_step_q16_part4(
+    bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State,
+    dst: u8, a0: i64, a1: i64, b0: i64, b1: i64, s5: i64,
+) -> (st_out: V1X86State)
+    requires
+        !st.halted_ud2,
+        st.rsp_depth == V1_FRAME_BYTES as int,
+        st.stack.len() == V1_STACK_SLOTS,
+        st.r9 == Val64::RegionPtr(dst),
+        (dst as int) < regions.len(),
+        (st.r8 as int) < regions[dst as int].len as int,
+        st.stack[33] == Val64::Int(a0),
+        st.stack[34] == Val64::Int(a1),
+        st.stack[35] == Val64::Int(b0),
+        st.stack[36] == Val64::Int(b1),
+        st.stack[37] == Val64::Int(s5),
+        0 <= st.ip,
+        st.ip + 53 <= bytes.len(),
+        bytes.subrange(st.ip, st.ip + 53) =~= spec_q16_part4(),
+    ensures ({
+        let cross: i64 = ((a0.wrapping_mul(b1).wrapping_add(a1.wrapping_mul(b0)) as u64) << 16u64) as i64;
+        let out_v: i64 = cross.wrapping_add(s5);
+        &&& spec_v1_x86_run(bytes, regions, st, 8nat) == Some(st_out)
+        &&& st_out.ip == st.ip + 53
+        &&& !st_out.halted_ud2
+        &&& st_out.rsp_depth == st.rsp_depth
+        &&& st_out.rdx == st.rdx
+        &&& st_out.r8 == st.r8
+        &&& st_out.r9 == st.r9
+        &&& st_out.r10 == st.r10
+        &&& st_out.r11 == st.r11
+        &&& st_out.stack == st.stack
+        &&& st_out.scalar_out == st.scalar_out
+        &&& st_out.mem == st.mem.update(regions[dst as int].offset as int + st.r8 as int, out_v)
+    }),
+{
+    reveal(spec_q16_part4);
+    let ip = st.ip;
+    let p1 = spec_emit_stack_disp32(0x8Bu8, 0x84u8, SCRATCH_A0_OFF);
+    let p2 = spec_emit_imul_stack(0x84u8, SCRATCH_B1_OFF);
+    let p3 = spec_emit_stack_disp32(0x8Bu8, 0x8Cu8, SCRATCH_A1_OFF);
+    let p4 = spec_emit_imul_stack(0x8Cu8, SCRATCH_B0_OFF);
+    let p5 = seq![0x48u8, 0x01u8, 0xC8u8];
+    let p6 = seq![0x48u8, 0xC1u8, 0xE0u8, 16u8];
+    let p7 = spec_emit_stack_disp32(0x03u8, 0x84u8, SCRATCH_ACC_OFF);
+    let p8 = seq![0x4Bu8, 0x89u8, 0x04u8, 0xC1u8];
+    lemma_subrange_split4(bytes, ip, p1 + p2 + p3 + p4 + p5, p6, p7, p8);
+    lemma_subrange_split5(bytes, ip, p1, p2, p3, p4, p5);
+
+    let c01 = a0.wrapping_mul(b1);
+    let c10 = a1.wrapping_mul(b0);
+    let csum = c01.wrapping_add(c10);
+    let cross: i64 = ((csum as u64) << 16u64) as i64;
+    let out_v = cross.wrapping_add(s5);
+
+    let s1 = lemma_step_load_stack_slot(bytes, regions, st, 0x84u8, 33usize);
+    let s2 = lemma_step_imul_stack_slot(bytes, regions, s1, 0x84u8, 36usize, a0, b1);
+    let s3 = lemma_step_load_stack_slot(bytes, regions, s2, 0x8Cu8, 34usize);
+    let s4 = lemma_step_imul_stack_slot(bytes, regions, s3, 0x8Cu8, 35usize, a1, b0);
+    let s5_st = lemma_step_add_rax_rcx(bytes, regions, s4, c01, c10);
+    let s6 = lemma_step_shift_imm(bytes, regions, s5_st, 0xE0u8, 16u8, csum);
+    let s7 = lemma_step_add_rax_stack_slot(bytes, regions, s6, 37usize, cross, s5);
+    let s8 = lemma_step_store_r9_r8(bytes, regions, s7, dst, out_v);
+    lemma_run_add(bytes, regions, st, s1, s2, 1nat, 1nat);
+    lemma_run_add(bytes, regions, st, s2, s3, 2nat, 1nat);
+    lemma_run_add(bytes, regions, st, s3, s4, 3nat, 1nat);
+    lemma_run_add(bytes, regions, st, s4, s5_st, 4nat, 1nat);
+    lemma_run_add(bytes, regions, st, s5_st, s6, 5nat, 1nat);
+    lemma_run_add(bytes, regions, st, s6, s7, 6nat, 1nat);
+    lemma_run_add(bytes, regions, st, s7, s8, 7nat, 1nat);
+    s8
+}
+
+proof fn lemma_step_q16_mul_wide_body(
+    bytes: Seq<u8>, regions: Seq<RegionDesc>, st: V1X86State, dst: u8, a: u8, b: u8,
+) -> (st_out: V1X86State)
+    requires
+        !st.halted_ud2,
+        st.rsp_depth == V1_FRAME_BYTES as int,
+        st.stack.len() == V1_STACK_SLOTS,
+        (dst as int) < regions.len(),
+        (a as int) < regions.len(),
+        (b as int) < regions.len(),
+        (st.r8 as int) < regions[dst as int].len as int,
+        (st.r8 as int) < regions[a as int].len as int,
+        (st.r8 as int) < regions[b as int].len as int,
+        st.r9 == Val64::RegionPtr(dst),
+        st.r10 == Val64::RegionPtr(a),
+        st.r11 == Val64::RegionPtr(b),
+        0 <= st.ip,
+        st.ip + 160 <= bytes.len(),
+        bytes.subrange(st.ip, st.ip + 160) =~= spec_emit_q16_mul_wide_body(),
+    ensures
+        spec_v1_x86_run(bytes, regions, st, 28nat) == Some(st_out),
+        st_out.ip == st.ip + 160,
+        !st_out.halted_ud2,
+        st_out.rsp_depth == st.rsp_depth,
+        st_out.rdx == st.rdx,
+        st_out.r8 == st.r8,
+        st_out.r9 == st.r9,
+        st_out.r10 == st.r10,
+        st_out.r11 == st.r11,
+        st_out.stack.len() == V1_STACK_SLOTS,
+        st_out.stack.subrange(0, 33) =~= st.stack.subrange(0, 33),
+        st_out.scalar_out == st.scalar_out,
+        st_out.mem == st.mem.update(
+            regions[dst as int].offset as int + st.r8 as int,
+            spec_eval_bin(
+                BinOpV1::Q16MulWide,
+                st.mem[regions[a as int].offset as int + st.r8 as int],
+                st.mem[regions[b as int].offset as int + st.r8 as int],
+            ),
+        ),
+{
+    let va = st.mem[regions[a as int].offset as int + st.r8 as int];
+    let vb = st.mem[regions[b as int].offset as int + st.r8 as int];
+    let a0: i64 = (((va as u64) << 32u64) >> 32u64) as i64;
+    let a1: i64 = va >> 32i64;
+    let b0: i64 = (((vb as u64) << 32u64) >> 32u64) as i64;
+    let b1: i64 = vb >> 32i64;
+    let lo: i64 = ((b0.wrapping_mul(a0) as u64) >> 16u64) as i64;
+    let hi: i64 = ((b1.wrapping_mul(a1) as u64) << 48u64) as i64;
+    let s5: i64 = hi.wrapping_add(lo);
+
+    reveal(spec_emit_q16_mul_wide_body);
+    lemma_q16_body_len();
+    lemma_subrange_split4(bytes, st.ip, spec_q16_part1(), spec_q16_part2(), spec_q16_part3(), spec_q16_part4());
+    let p1 = lemma_step_q16_part1(bytes, regions, st, a);
+    let p2 = lemma_step_q16_part2(bytes, regions, p1, b);
+    let p3 = lemma_step_q16_part3(bytes, regions, p2, a0, a1, b0, b1);
+    let p4 = lemma_step_q16_part4(bytes, regions, p3, dst, a0, a1, b0, b1, s5);
+    lemma_run_add(bytes, regions, st, p1, p2, 7nat, 7nat);
+    lemma_run_add(bytes, regions, st, p2, p3, 14nat, 6nat);
+    lemma_run_add(bytes, regions, st, p3, p4, 20nat, 8nat);
+    lemma_q16_mul_wide_limbs_exact(va, vb);
+    assert(p4.stack.subrange(0, 33) =~= st.stack.subrange(0, 33));
+    p4
+}
+
+proof fn lemma_emit_row_loop_q16_mul_wide(
+    bytes: Seq<u8>,
+    regions: Seq<RegionDesc>,
+    hdr_ip: int,
+    dst: u8,
+    a: u8,
+    b: u8,
+    nrows: usize,
+    st_in: V1X86State,
+) -> (res: (V1X86State, nat))
+    requires
+        spec_uniform_regions_wf(regions, st_in.mem.len() as int, nrows),
+        (dst as int) < MAX_REGIONS,
+        (a as int) < MAX_REGIONS,
+        (b as int) < MAX_REGIONS,
+        0 <= hdr_ip,
+        hdr_ip + 177 <= bytes.len(),
+        bytes.subrange(hdr_ip, hdr_ip + 177) =~= spec_emit_row_loop(spec_emit_q16_mul_wide_body()),
+        st_in.ip == hdr_ip,
+        !st_in.halted_ud2,
+        st_in.rsp_depth == V1_FRAME_BYTES as int,
+        st_in.stack.len() == V1_STACK_SLOTS,
+        st_in.rdx == nrows,
+        st_in.r8 <= nrows,
+        st_in.r9 == Val64::RegionPtr(dst),
+        st_in.r10 == Val64::RegionPtr(a),
+        st_in.r11 == Val64::RegionPtr(b),
+    ensures
+        spec_v1_x86_run(bytes, regions, st_in, res.1) == Some(res.0),
+        res.0.ip == hdr_ip + 177,
+        !res.0.halted_ud2,
+        res.0.rsp_depth == V1_FRAME_BYTES as int,
+        res.0.rdx == nrows,
+        res.0.stack.len() == V1_STACK_SLOTS,
+        res.0.stack.subrange(0, 33) =~= st_in.stack.subrange(0, 33),
+        res.0.scalar_out == st_in.scalar_out,
+        res.0.mem =~= Seq::new(
+            st_in.mem.len(),
+            |idx: int|
+                if regions[dst as int].offset as int + st_in.r8 as int <= idx
+                    && idx < regions[dst as int].offset as int + nrows as int
+                {
+                    let k = idx - regions[dst as int].offset as int;
+                    spec_eval_bin(
+                        BinOpV1::Q16MulWide,
+                        st_in.mem[regions[a as int].offset as int + k],
+                        st_in.mem[regions[b as int].offset as int + k],
+                    )
+                } else {
+                    st_in.mem[idx]
+                },
+        ),
+    decreases nrows - st_in.r8,
+{
+    lemma_q16_body_len();
+    let body = spec_emit_q16_mul_wide_body();
+    let s2 = lemma_step_loop_hdr(bytes, regions, hdr_ip, body, st_in);
+    if st_in.r8 == nrows {
+        (s2, 2nat)
+    } else {
+        lemma_row_loop_hdr_latch_bytes(bytes, hdr_ip, body);
+        let b28 = lemma_step_q16_mul_wide_body(bytes, regions, s2, dst, a, b);
+        let b30 = lemma_step_loop_latch(bytes, regions, hdr_ip, body, b28);
+        lemma_run_add(bytes, regions, st_in, s2, b28, 2nat, 28nat);
+        lemma_run_add(bytes, regions, st_in, b28, b30, 30nat, 2nat);
+        let (fin, rest_n) = lemma_emit_row_loop_q16_mul_wide(bytes, regions, hdr_ip, dst, a, b, nrows, b30);
+        lemma_run_add(bytes, regions, st_in, b30, fin, 32nat, rest_n);
+        if dst != a {
+            assert(spec_regions_disjoint_pair(regions[dst as int], regions[a as int]));
+        }
+        if dst != b {
+            assert(spec_regions_disjoint_pair(regions[dst as int], regions[b as int]));
+        }
+        assert forall|idx: int| 0 <= idx < st_in.mem.len() implies fin.mem[idx] == (
+            if regions[dst as int].offset as int + st_in.r8 as int <= idx
+                && idx < regions[dst as int].offset as int + nrows as int
+            {
+                let k = idx - regions[dst as int].offset as int;
+                spec_eval_bin(
+                    BinOpV1::Q16MulWide,
+                    st_in.mem[regions[a as int].offset as int + k],
+                    st_in.mem[regions[b as int].offset as int + k],
+                )
+            } else {
+                st_in.mem[idx]
+            }
+        ) by {
+            if idx > regions[dst as int].offset as int + st_in.r8 as int
+                && idx < regions[dst as int].offset as int + nrows as int
+            {
+                let k = idx - regions[dst as int].offset as int;
+                assert(regions[a as int].offset as int + k != regions[dst as int].offset as int + st_in.r8 as int);
+                assert(regions[b as int].offset as int + k != regions[dst as int].offset as int + st_in.r8 as int);
+            }
+        };
+        (fin, 32nat + rest_n)
+    }
+}
+
+pub proof fn lemma_refine_op_q16_mul_wide(
+    bytes: Seq<u8>,
+    regions: Seq<RegionDesc>,
+    ip0: int,
+    dst: u8,
+    a: u8,
+    b: u8,
+    init_mask: u32,
+    nrows: usize,
+    ir_st: V1State,
+    x_st: V1X86State,
+) -> (res: (V1X86State, nat))
+    requires
+        spec_uniform_regions_wf(regions, ir_st.mem.len() as int, nrows),
+        ir_st.regs.len() == MAX_REGS,
+        (dst as int) < MAX_REGIONS,
+        (a as int) < MAX_REGIONS,
+        (b as int) < MAX_REGIONS,
+        0 <= ip0,
+        ip0 + spec_emit_op(OpV1::MapBin { dst, a, b, op: BinOpV1::Q16MulWide }).len() <= bytes.len(),
+        bytes.subrange(ip0, ip0 + spec_emit_op(OpV1::MapBin { dst, a, b, op: BinOpV1::Q16MulWide }).len())
+            =~= spec_emit_op(OpV1::MapBin { dst, a, b, op: BinOpV1::Q16MulWide }),
+        x_st.ip == ip0,
+        !x_st.halted_ud2,
+        x_st.rsp_depth == V1_FRAME_BYTES as int,
+        x_st.rcx == Val64::CtxPtr,
+        x_st.rdx == nrows,
+        x_st.mem =~= ir_st.mem,
+        spec_stack_matches_regs(x_st.stack, ir_st.regs, init_mask),
+    ensures ({
+        let op = OpV1::MapBin { dst, a, b, op: BinOpV1::Q16MulWide };
+        let ir1 = spec_step_op(op, regions, ir_st);
+        &&& spec_v1_x86_run(bytes, regions, x_st, res.1) == Some(res.0)
+        &&& res.0.ip == ip0 + spec_emit_op(op).len()
+        &&& !res.0.halted_ud2
+        &&& res.0.rsp_depth == V1_FRAME_BYTES as int
+        &&& res.0.rcx == Val64::CtxPtr
+        &&& res.0.rdx == nrows
+        &&& res.0.scalar_out == x_st.scalar_out
+        &&& res.0.mem =~= ir1.mem
+        &&& spec_stack_matches_regs(res.0.stack, ir1.regs, init_mask | spec_op_reg_writes_mask(op))
+    }),
+{
+    reveal(spec_emit_op);
+    lemma_q16_body_len();
+    let s0_b = spec_emit_stack_disp32(0x89u8, 0x8Cu8, SCRATCH_RCX_OFF);
+    let s1_b = spec_emit_load_ctx_ptr(0x89u8, ((dst as int) * 8) as u32);
+    let s2_b = spec_emit_load_ctx_ptr(0x91u8, ((a as int) * 8) as u32);
+    let s3_b = spec_emit_load_ctx_ptr(0x99u8, ((b as int) * 8) as u32);
+    let s4_b = seq![0x4Du8, 0x31u8, 0xC0u8];
+    let lp_b = spec_emit_row_loop(spec_emit_q16_mul_wide_body());
+    let td_b = spec_emit_stack_disp32(0x8Bu8, 0x8Cu8, SCRATCH_RCX_OFF);
+
+    lemma_subrange_split3(bytes, ip0, s0_b + s1_b + s2_b + s3_b + s4_b, lp_b, td_b);
+    lemma_subrange_split5(bytes, ip0, s0_b, s1_b, s2_b, s3_b, s4_b);
+
+    let s0 = lemma_step_store_stack_slot(bytes, regions, x_st, 0x8Cu8, 32usize);
+    let s1 = lemma_step_load_ctx_region(bytes, regions, s0, 0x89u8, dst);
+    let s2 = lemma_step_load_ctx_region(bytes, regions, s1, 0x91u8, a);
+    let s3 = lemma_step_load_ctx_region(bytes, regions, s2, 0x99u8, b);
+    let s4 = lemma_step_xor_r8(bytes, regions, s3);
+    lemma_run_add(bytes, regions, x_st, s0, s1, 1nat, 1nat);
+    lemma_run_add(bytes, regions, x_st, s1, s2, 2nat, 1nat);
+    lemma_run_add(bytes, regions, x_st, s2, s3, 3nat, 1nat);
+    lemma_run_add(bytes, regions, x_st, s3, s4, 4nat, 1nat);
+
+    let (s_loop, ln) = lemma_emit_row_loop_q16_mul_wide(bytes, regions, ip0 + 32, dst, a, b, nrows, s4);
+    lemma_run_add(bytes, regions, x_st, s4, s_loop, 5nat, ln);
+    assert(s_loop.stack[32] == s_loop.stack.subrange(0, 33)[32]);
+    assert(s4.stack.subrange(0, 33)[32] == Val64::CtxPtr);
+    let s_fin = lemma_step_load_stack_slot(bytes, regions, s_loop, 0x8Cu8, 32usize);
+    lemma_run_add(bytes, regions, x_st, s_loop, s_fin, 5nat + ln, 1nat);
+    assert((init_mask | 0u32) == init_mask) by (bit_vector);
+    assert forall|r: int| 0 <= r < MAX_REGS && (init_mask & block_ir_v1::spec_reg_bit(r as u8)) != 0u32 implies
+        s_fin.stack[r] == Val64::Int(ir_st.regs[r])
+    by {
+        assert(s_fin.stack[r] == s_loop.stack.subrange(0, 33)[r]);
+        assert(s4.stack.subrange(0, 33)[r] == x_st.stack[r]);
+    };
+    (s_fin, 6nat + ln)
+}
+
+} // verus! (refine_q16)
+} // mod refine_q16
+
+// ============================================================================
+// Section 4c: Whole-Program & Multi-Chunk Refinement Composition
+// ============================================================================
+mod refine {
+use crate::emit_core::{
+    spec_binop_v1_supported, spec_emit_binop_mem_r11, spec_emit_epilogue, spec_emit_load_ctx_ptr,
+    spec_emit_load_reg, spec_emit_mov_rax_imm64, spec_emit_op, spec_emit_ops_prefix,
+    spec_emit_prog_v1, spec_emit_prologue, spec_emit_row_loop, spec_emit_scalar_export,
+    spec_emit_store_reg, spec_emit_unop_alu, spec_init_regs_after, spec_le32, spec_le64,
+    spec_op_regs_initialized, spec_op_v1_supported, spec_prog_v1_subset_ok,
+    spec_unop_v1_supported, ATTEMPT_CTX_SCALAR_OUT_OFF, V1_FRAME_BYTES, V1_STACK_SLOTS,
+};
+use crate::refine_core::{
+    lemma_bitnot_xor_neg1, lemma_reg_bit_in_mask, lemma_row_loop_hdr_latch_bytes, lemma_run_add,
+    lemma_stack_update_matches, lemma_step_add_r10_r8, lemma_step_add_rsp,
+    lemma_step_binop_mem_1, lemma_step_cmovne_rax_r10, lemma_step_cmp_r11_r8,
+    lemma_step_cmp_r11_zero, lemma_step_cmp_rax_r11, lemma_step_load_ctx_region,
+    lemma_step_load_ctx_scalar_out, lemma_step_load_r10_from_r10_r8, lemma_step_load_r10_r8,
+    lemma_step_load_r11_from_r10_r8, lemma_step_load_reg, lemma_step_loop_hdr,
+    lemma_step_loop_latch, lemma_step_mov_r11_imm64, lemma_step_mov_rax_imm64,
+    lemma_step_mov_rax_r11, lemma_step_setcc_al, lemma_step_store_r9_r8, lemma_step_store_reg,
+    lemma_step_store_scalar_out, lemma_step_sub_r11_rax, lemma_step_sub_rsp, lemma_step_ud2,
+    lemma_step_xor_r11, lemma_step_xor_r8, lemma_step_xor_rax, lemma_step_xor_rax_r11,
+    lemma_subrange_split, lemma_subrange_split3, lemma_subrange_split4, lemma_subrange_split5,
+    spec_stack_matches_regs, spec_uniform_regions_wf, spec_v1_x86_run, V1X86State, Val64,
+};
+use crate::refine_q16::lemma_refine_op_q16_mul_wide;
+use block_ir_v1::{
+    spec_eval_bin, spec_eval_un, spec_fold, spec_op_reg_reads_mask, spec_op_reg_writes_mask,
+    spec_op_writes_mask, spec_reg_bit, spec_region_bit, spec_region_seq,
+    spec_regions_disjoint_pair, spec_regions_wf, spec_run_prog, spec_run_slice,
+    spec_select_i64, spec_step_op, BinOpV1, OpV1, RedOp, RegionDesc, UnOpV1, V1State,
+    MAX_REGIONS, MAX_REGION_LEN, MAX_REGS,
+};
+use vstd::prelude::*;
+
+verus! {
+
 proof fn lemma_step_unop_alu(
     bytes: Seq<u8>,
     regions: Seq<RegionDesc>,
@@ -2681,6 +4609,7 @@ proof fn lemma_step_unop_alu(
         res.0.ip == st.ip + spec_emit_unop_alu(uop).len(),
         !res.0.halted_ud2,
         res.0.rax == Val64::Int(spec_eval_un(uop, v)),
+        res.0.rcx == st.rcx,
         res.0.rsp_depth == st.rsp_depth,
         res.0.rdx == st.rdx,
         res.0.r8 == st.r8,
@@ -2690,6 +4619,7 @@ proof fn lemma_step_unop_alu(
         res.0.mem == st.mem,
         res.0.scalar_out == st.scalar_out,
 {
+    reveal(spec_emit_unop_alu);
     let ip = st.ip;
     match uop {
         UnOpV1::Copy => {
@@ -2755,6 +4685,7 @@ proof fn lemma_step_binop_mem_r11(
     requires
         !st.halted_ud2,
         spec_binop_v1_supported(bop),
+        !matches!(bop, BinOpV1::Q16MulWide),
         st.rax == Val64::Int(va),
         st.r11 == Val64::RegionPtr(b),
         (b as int) < regions.len(),
@@ -2767,6 +4698,7 @@ proof fn lemma_step_binop_mem_r11(
         res.0.ip == st.ip + spec_emit_binop_mem_r11(bop).len(),
         !res.0.halted_ud2,
         res.0.rax == Val64::Int(spec_eval_bin(bop, va, st.mem[regions[b as int].offset as int + st.r8 as int])),
+        res.0.rcx == st.rcx,
         res.0.rsp_depth == st.rsp_depth,
         res.0.rdx == st.rdx,
         res.0.r8 == st.r8,
@@ -2777,6 +4709,7 @@ proof fn lemma_step_binop_mem_r11(
         res.0.mem == st.mem,
         res.0.scalar_out == st.scalar_out,
 {
+    reveal(spec_emit_binop_mem_r11);
     let ip = st.ip;
     match bop {
         BinOpV1::Add | BinOpV1::Sub | BinOpV1::Mul | BinOpV1::And | BinOpV1::Or | BinOpV1::Xor => {
@@ -2827,6 +4760,7 @@ proof fn lemma_step_map_select_body(
         (st.r8 as int) < regions[cond as int].len as int,
         (st.r8 as int) < regions[t as int].len as int,
         (st.r8 as int) < regions[f as int].len as int,
+        st.rcx == Val64::CtxPtr,
         st.r9 == Val64::RegionPtr(dst),
         0 <= st.ip,
         ({
@@ -2845,6 +4779,7 @@ proof fn lemma_step_map_select_body(
         spec_v1_x86_run(bytes, regions, st, 9nat) == Some(st_out),
         st_out.ip == st.ip + 45,
         !st_out.halted_ud2,
+        st_out.rcx == Val64::CtxPtr,
         st_out.rsp_depth == st.rsp_depth,
         st_out.rdx == st.rdx,
         st_out.r8 == st.r8,
@@ -2922,6 +4857,7 @@ proof fn lemma_emit_row_loop_fill(
         spec_v1_x86_run(bytes, regions, st_in, res.1) == Some(res.0),
         res.0.ip == hdr_ip + 21,
         !res.0.halted_ud2,
+        res.0.rcx == st_in.rcx,
         res.0.rsp_depth == st_in.rsp_depth,
         res.0.rdx == nrows,
         res.0.stack == st_in.stack,
@@ -2993,6 +4929,7 @@ proof fn lemma_emit_row_loop_map_un(
         &&& spec_v1_x86_run(bytes, regions, st_in, res.1) == Some(res.0)
         &&& res.0.ip == hdr_ip + loop_len
         &&& !res.0.halted_ud2
+        &&& res.0.rcx == st_in.rcx
         &&& res.0.rsp_depth == st_in.rsp_depth
         &&& res.0.rdx == nrows
         &&& res.0.stack == st_in.stack
@@ -3012,6 +4949,7 @@ proof fn lemma_emit_row_loop_map_un(
     }),
     decreases nrows - st_in.r8,
 {
+    crate::emit_core::lemma_unop_len(uop);
     let alu = spec_emit_unop_alu(uop);
     let body = seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8] + alu + seq![0x4Bu8, 0x89u8, 0x04u8, 0xC1u8];
     let s2 = lemma_step_loop_hdr(bytes, regions, hdr_ip, body, st_in);
@@ -3078,6 +5016,7 @@ proof fn lemma_emit_row_loop_map_bin(
         (a as int) < MAX_REGIONS,
         (b as int) < MAX_REGIONS,
         spec_binop_v1_supported(bop),
+        !matches!(bop, BinOpV1::Q16MulWide),
         0 <= hdr_ip,
         ({
             let body = seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]
@@ -3102,6 +5041,7 @@ proof fn lemma_emit_row_loop_map_bin(
         &&& spec_v1_x86_run(bytes, regions, st_in, res.1) == Some(res.0)
         &&& res.0.ip == hdr_ip + loop_len
         &&& !res.0.halted_ud2
+        &&& res.0.rcx == st_in.rcx
         &&& res.0.rsp_depth == st_in.rsp_depth
         &&& res.0.rdx == nrows
         &&& res.0.stack == st_in.stack
@@ -3125,6 +5065,7 @@ proof fn lemma_emit_row_loop_map_bin(
     }),
     decreases nrows - st_in.r8,
 {
+    crate::emit_core::lemma_binop_len(bop);
     let alu = spec_emit_binop_mem_r11(bop);
     let body = seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8] + alu + seq![0x4Bu8, 0x89u8, 0x04u8, 0xC1u8];
     let s2 = lemma_step_loop_hdr(bytes, regions, hdr_ip, body, st_in);
@@ -3219,11 +5160,13 @@ proof fn lemma_emit_row_loop_map_select(
         !st_in.halted_ud2,
         st_in.rdx == nrows,
         st_in.r8 <= nrows,
+        st_in.rcx == Val64::CtxPtr,
         st_in.r9 == Val64::RegionPtr(dst),
     ensures
         spec_v1_x86_run(bytes, regions, st_in, res.1) == Some(res.0),
         res.0.ip == hdr_ip + 62,
         !res.0.halted_ud2,
+        res.0.rcx == Val64::CtxPtr,
         res.0.rsp_depth == st_in.rsp_depth,
         res.0.rdx == nrows,
         res.0.stack == st_in.stack,
@@ -3326,6 +5269,7 @@ proof fn lemma_emit_row_loop_reduce_add(
         spec_v1_x86_run(bytes, regions, st_in, res.1) == Some(res.0),
         res.0.ip == hdr_ip + 21,
         !res.0.halted_ud2,
+        res.0.rcx == st_in.rcx,
         res.0.rsp_depth == st_in.rsp_depth,
         res.0.rdx == nrows,
         res.0.stack == st_in.stack,
@@ -3376,6 +5320,7 @@ proof fn lemma_refine_op_set_const(
         x_st.ip == ip0,
         !x_st.halted_ud2,
         x_st.rsp_depth == V1_FRAME_BYTES as int,
+        x_st.rcx == Val64::CtxPtr,
         x_st.rdx == nrows,
         x_st.mem =~= ir_st.mem,
         spec_stack_matches_regs(x_st.stack, ir_st.regs, init_mask),
@@ -3386,12 +5331,14 @@ proof fn lemma_refine_op_set_const(
         &&& res.0.ip == ip0 + spec_emit_op(op).len()
         &&& !res.0.halted_ud2
         &&& res.0.rsp_depth == V1_FRAME_BYTES as int
+        &&& res.0.rcx == Val64::CtxPtr
         &&& res.0.rdx == nrows
         &&& res.0.scalar_out == x_st.scalar_out
         &&& res.0.mem =~= ir1.mem
         &&& spec_stack_matches_regs(res.0.stack, ir1.regs, init_mask | spec_op_reg_writes_mask(op))
     }),
 {
+    reveal(spec_emit_op);
     lemma_subrange_split(bytes, ip0, spec_emit_mov_rax_imm64(val), spec_emit_store_reg(dst));
     let s1 = lemma_step_mov_rax_imm64(bytes, regions, x_st, val);
     let s2 = lemma_step_store_reg(bytes, regions, s1, dst, val);
@@ -3423,6 +5370,7 @@ proof fn lemma_refine_op_fill(
         x_st.ip == ip0,
         !x_st.halted_ud2,
         x_st.rsp_depth == V1_FRAME_BYTES as int,
+        x_st.rcx == Val64::CtxPtr,
         x_st.rdx == nrows,
         x_st.mem =~= ir_st.mem,
         spec_stack_matches_regs(x_st.stack, ir_st.regs, init_mask),
@@ -3433,12 +5381,14 @@ proof fn lemma_refine_op_fill(
         &&& res.0.ip == ip0 + spec_emit_op(op).len()
         &&& !res.0.halted_ud2
         &&& res.0.rsp_depth == V1_FRAME_BYTES as int
+        &&& res.0.rcx == Val64::CtxPtr
         &&& res.0.rdx == nrows
         &&& res.0.scalar_out == x_st.scalar_out
         &&& res.0.mem =~= ir1.mem
         &&& spec_stack_matches_regs(res.0.stack, ir1.regs, init_mask | spec_op_reg_writes_mask(op))
     }),
 {
+    reveal(spec_emit_op);
     lemma_reg_bit_in_mask(val_reg, init_mask);
     lemma_subrange_split4(
         bytes,
@@ -3484,6 +5434,7 @@ proof fn lemma_refine_op_map_un(
         x_st.ip == ip0,
         !x_st.halted_ud2,
         x_st.rsp_depth == V1_FRAME_BYTES as int,
+        x_st.rcx == Val64::CtxPtr,
         x_st.rdx == nrows,
         x_st.mem =~= ir_st.mem,
         spec_stack_matches_regs(x_st.stack, ir_st.regs, init_mask),
@@ -3494,12 +5445,14 @@ proof fn lemma_refine_op_map_un(
         &&& res.0.ip == ip0 + spec_emit_op(op).len()
         &&& !res.0.halted_ud2
         &&& res.0.rsp_depth == V1_FRAME_BYTES as int
+        &&& res.0.rcx == Val64::CtxPtr
         &&& res.0.rdx == nrows
         &&& res.0.scalar_out == x_st.scalar_out
         &&& res.0.mem =~= ir1.mem
         &&& spec_stack_matches_regs(res.0.stack, ir1.regs, init_mask | spec_op_reg_writes_mask(op))
     }),
 {
+    reveal(spec_emit_op);
     let body = seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8] + spec_emit_unop_alu(uop) + seq![0x4Bu8, 0x89u8, 0x04u8, 0xC1u8];
     lemma_subrange_split4(
         bytes,
@@ -3547,6 +5500,7 @@ proof fn lemma_refine_op_map_bin(
         x_st.ip == ip0,
         !x_st.halted_ud2,
         x_st.rsp_depth == V1_FRAME_BYTES as int,
+        x_st.rcx == Val64::CtxPtr,
         x_st.rdx == nrows,
         x_st.mem =~= ir_st.mem,
         spec_stack_matches_regs(x_st.stack, ir_st.regs, init_mask),
@@ -3557,12 +5511,17 @@ proof fn lemma_refine_op_map_bin(
         &&& res.0.ip == ip0 + spec_emit_op(op).len()
         &&& !res.0.halted_ud2
         &&& res.0.rsp_depth == V1_FRAME_BYTES as int
+        &&& res.0.rcx == Val64::CtxPtr
         &&& res.0.rdx == nrows
         &&& res.0.scalar_out == x_st.scalar_out
         &&& res.0.mem =~= ir1.mem
         &&& spec_stack_matches_regs(res.0.stack, ir1.regs, init_mask | spec_op_reg_writes_mask(op))
     }),
 {
+    if matches!(bop, BinOpV1::Q16MulWide) {
+        return lemma_refine_op_q16_mul_wide(bytes, regions, ip0, dst, a, b, init_mask, nrows, ir_st, x_st);
+    }
+    reveal(spec_emit_op);
     let body = seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8] + spec_emit_binop_mem_r11(bop) + seq![0x4Bu8, 0x89u8, 0x04u8, 0xC1u8];
     lemma_subrange_split5(
         bytes,
@@ -3613,6 +5572,7 @@ proof fn lemma_refine_op_map_select(
         x_st.ip == ip0,
         !x_st.halted_ud2,
         x_st.rsp_depth == V1_FRAME_BYTES as int,
+        x_st.rcx == Val64::CtxPtr,
         x_st.rdx == nrows,
         x_st.mem =~= ir_st.mem,
         spec_stack_matches_regs(x_st.stack, ir_st.regs, init_mask),
@@ -3623,12 +5583,14 @@ proof fn lemma_refine_op_map_select(
         &&& res.0.ip == ip0 + spec_emit_op(op).len()
         &&& !res.0.halted_ud2
         &&& res.0.rsp_depth == V1_FRAME_BYTES as int
+        &&& res.0.rcx == Val64::CtxPtr
         &&& res.0.rdx == nrows
         &&& res.0.scalar_out == x_st.scalar_out
         &&& res.0.mem =~= ir1.mem
         &&& spec_stack_matches_regs(res.0.stack, ir1.regs, init_mask | spec_op_reg_writes_mask(op))
     }),
 {
+    reveal(spec_emit_op);
     let body = spec_emit_load_ctx_ptr(0x91u8, ((cond as int) * 8) as u32)
         + seq![0x4Fu8, 0x8Bu8, 0x1Cu8, 0xC2u8]
         + spec_emit_load_ctx_ptr(0x91u8, ((f as int) * 8) as u32)
@@ -3677,6 +5639,7 @@ proof fn lemma_refine_op_reduce_add(
         x_st.ip == ip0,
         !x_st.halted_ud2,
         x_st.rsp_depth == V1_FRAME_BYTES as int,
+        x_st.rcx == Val64::CtxPtr,
         x_st.rdx == nrows,
         x_st.mem =~= ir_st.mem,
         spec_stack_matches_regs(x_st.stack, ir_st.regs, init_mask),
@@ -3687,12 +5650,14 @@ proof fn lemma_refine_op_reduce_add(
         &&& res.0.ip == ip0 + spec_emit_op(op).len()
         &&& !res.0.halted_ud2
         &&& res.0.rsp_depth == V1_FRAME_BYTES as int
+        &&& res.0.rcx == Val64::CtxPtr
         &&& res.0.rdx == nrows
         &&& res.0.scalar_out == x_st.scalar_out
         &&& res.0.mem =~= ir1.mem
         &&& spec_stack_matches_regs(res.0.stack, ir1.regs, init_mask | spec_op_reg_writes_mask(op))
     }),
 {
+    reveal(spec_emit_op);
     lemma_subrange_split5(
         bytes,
         ip0,
@@ -3739,6 +5704,7 @@ proof fn lemma_emit_single_op_refines(
         x_st.ip == ip0,
         !x_st.halted_ud2,
         x_st.rsp_depth == V1_FRAME_BYTES as int,
+        x_st.rcx == Val64::CtxPtr,
         x_st.rdx == nrows,
         x_st.mem =~= ir_st.mem,
         spec_stack_matches_regs(x_st.stack, ir_st.regs, init_mask),
@@ -3748,6 +5714,7 @@ proof fn lemma_emit_single_op_refines(
         &&& res.0.ip == ip0 + spec_emit_op(op).len()
         &&& !res.0.halted_ud2
         &&& res.0.rsp_depth == V1_FRAME_BYTES as int
+        &&& res.0.rcx == Val64::CtxPtr
         &&& res.0.rdx == nrows
         &&& res.0.scalar_out == x_st.scalar_out
         &&& res.0.mem =~= ir1.mem
@@ -3869,8 +5836,9 @@ proof fn lemma_emit_prefix_refines(
         x0.ip == 7,
         !x0.halted_ud2,
         x0.rsp_depth == V1_FRAME_BYTES as int,
+        x0.rcx == Val64::CtxPtr,
         x0.rdx == nrows,
-        x0.stack.len() == MAX_REGS,
+        x0.stack.len() == V1_STACK_SLOTS,
         x0.mem =~= ir0.mem,
     ensures ({
         let ir_k = spec_run_slice(prog, regions, ir0, 0, k);
@@ -3878,6 +5846,7 @@ proof fn lemma_emit_prefix_refines(
         &&& res.0.ip == 7 + spec_emit_ops_prefix(prog, k).len()
         &&& !res.0.halted_ud2
         &&& res.0.rsp_depth == V1_FRAME_BYTES as int
+        &&& res.0.rcx == Val64::CtxPtr
         &&& res.0.rdx == nrows
         &&& res.0.scalar_out == x0.scalar_out
         &&& res.0.mem =~= ir_k.mem
@@ -3889,7 +5858,7 @@ proof fn lemma_emit_prefix_refines(
         assert(spec_v1_x86_run(bytes, regions, x0, 0nat) == Some(x0));
         assert(spec_stack_matches_regs(x0.stack, ir0.regs, 0u32)) by {
             assert forall|r: int| 0 <= r < MAX_REGS && (0u32 & spec_reg_bit(r as u8)) != 0u32 implies
-                x0.stack[r] == ir0.regs[r]
+                x0.stack[r] == Val64::Int(ir0.regs[r])
             by {
                 let b = spec_reg_bit(r as u8);
                 assert((0u32 & b) == 0u32) by (bit_vector);
@@ -3948,6 +5917,45 @@ proof fn lemma_straight_slice_wf(
     }
 }
 
+// Prove the shape fact on a single state, independently of the recursive slice.
+proof fn lemma_supported_step_lens(op: OpV1, regions: Seq<RegionDesc>, st: V1State)
+    requires
+        spec_op_v1_supported(op),
+        spec_regions_wf(regions, st.mem.len() as int),
+        st.regs.len() == MAX_REGS,
+    ensures
+        spec_step_op(op, regions, st).mem.len() == st.mem.len(),
+        spec_step_op(op, regions, st).regs.len() == MAX_REGS,
+{
+    match op {
+        OpV1::Fill { .. } => {}
+        OpV1::MapUn { .. } => {}
+        OpV1::MapBin { .. } => {}
+        OpV1::MapSelect { .. } => {}
+        _ => {}
+    }
+}
+
+pub proof fn lemma_supported_slice_lens(
+    prog: Seq<OpV1>, regions: Seq<RegionDesc>, st: V1State, lo: int, hi: int,
+)
+    requires
+        0 <= lo <= hi <= prog.len(),
+        forall|i: int| lo <= i < hi ==> spec_op_v1_supported(#[trigger] prog[i]),
+        spec_regions_wf(regions, st.mem.len() as int),
+        st.regs.len() == MAX_REGS,
+    ensures
+        spec_run_slice(prog, regions, st, lo, hi).mem.len() == st.mem.len(),
+        spec_run_slice(prog, regions, st, lo, hi).regs.len() == MAX_REGS,
+    decreases hi - lo,
+{
+    if lo < hi {
+        let op = prog[lo];
+        lemma_supported_step_lens(op, regions, st);
+        lemma_supported_slice_lens(prog, regions, spec_step_op(op, regions, st), lo + 1, hi);
+    }
+}
+
 proof fn lemma_straight_slice_preserves_lens(
     prog: Seq<OpV1>,
     regions: Seq<RegionDesc>,
@@ -3965,23 +5973,8 @@ proof fn lemma_straight_slice_preserves_lens(
     ensures
         spec_run_slice(prog, regions, st0, 0, k).mem.len() == st0.mem.len(),
         spec_run_slice(prog, regions, st0, 0, k).regs.len() == MAX_REGS,
-    decreases k,
 {
-    if k > 0 {
-        lemma_straight_slice_snoc(prog, regions, ro_input_mask, has_scalar_export, export_scalar_reg, st0, k);
-        lemma_straight_slice_preserves_lens(prog, regions, ro_input_mask, has_scalar_export, export_scalar_reg, st0, k - 1);
-        let op = prog[k - 1];
-        assert(spec_op_v1_supported(op));
-        match op {
-            OpV1::SetConst { .. }
-            | OpV1::Fill { .. }
-            | OpV1::MapUn { .. }
-            | OpV1::MapBin { .. }
-            | OpV1::MapSelect { .. }
-            | OpV1::Reduce { .. } => {}
-            _ => {}
-        }
-    }
+    lemma_supported_slice_lens(prog, regions, st0, 0, k);
 }
 
 proof fn lemma_straight_slice_snoc(
@@ -4020,11 +6013,11 @@ proof fn lemma_straight_slice_snoc(
     }
 }
 
-/// Whole-Program Concrete x86-64 Refinement Theorem for the Step 7 Ring-3 IR v1 Subset:
-/// Executing the exact emitted bytes from ANY arbitrary volatile GPRs, flags, and 256-byte
-/// stack scratch terminates cleanly at `ud2`, restores `rsp_depth == 0`, preserves `rdx`,
-/// refines `block_ir_v1::spec_run_prog(prog, regions, ir0).mem` bit-for-bit, and writes the
-/// exact `export_scalar_reg` value to `scalar_out` when `has_scalar_export` is true.
+/// Whole-Program Concrete x86-64 Refinement Theorem for the Step 7 / Step 8A Ring-3 IR v1 Subset:
+/// Executing the exact emitted bytes from ANY arbitrary volatile GPRs, flags, and 304-byte
+/// stack scratch (with `rcx == Val64::CtxPtr`) terminates cleanly at `ud2`, restores `rsp_depth == 0`
+/// and `rcx == Val64::CtxPtr`, preserves `rdx`, refines `block_ir_v1::spec_run_prog(prog, regions, ir0).mem`
+/// bit-for-bit, and writes the exact `export_scalar_reg` value to `scalar_out` when `has_scalar_export` is true.
 pub proof fn lemma_emit_v1_exec_refines_ir_v1(
     prog: Seq<OpV1>,
     regions: Seq<RegionDesc>,
@@ -4042,8 +6035,9 @@ pub proof fn lemma_emit_v1_exec_refines_ir_v1(
         x0.ip == 0,
         !x0.halted_ud2,
         x0.rsp_depth == 0,
+        x0.rcx == Val64::CtxPtr,
         x0.rdx == nrows,
-        x0.stack.len() == MAX_REGS,
+        x0.stack.len() == V1_STACK_SLOTS,
         x0.mem =~= ir0.mem,
     ensures ({
         let bytes = spec_emit_prog_v1(prog, has_scalar_export, export_scalar_reg);
@@ -4052,7 +6046,9 @@ pub proof fn lemma_emit_v1_exec_refines_ir_v1(
         &&& res.0.halted_ud2
         &&& res.0.ip == bytes.len() - 2
         &&& res.0.rsp_depth == 0
+        &&& res.0.rcx == Val64::CtxPtr
         &&& res.0.rdx == nrows
+        &&& res.0.stack.len() == V1_STACK_SLOTS
         &&& res.0.mem =~= ir_fin.mem
         &&& (has_scalar_export ==> res.0.scalar_out == ir_fin.regs[export_scalar_reg as int])
         &&& (!has_scalar_export ==> res.0.scalar_out == x0.scalar_out)
@@ -4060,7 +6056,7 @@ pub proof fn lemma_emit_v1_exec_refines_ir_v1(
 {
     let bytes = spec_emit_prog_v1(prog, has_scalar_export, export_scalar_reg);
     lemma_prog_bytes_sections(prog, has_scalar_export, export_scalar_reg);
-    // Prologue: sub rsp, 256
+    // Prologue: sub rsp, 304
     let x1 = lemma_step_sub_rsp(bytes, regions, x0, V1_FRAME_BYTES);
     // All ops in `prog`
     let (x_ops, n_ops) = lemma_emit_prefix_refines(
@@ -4071,7 +6067,7 @@ pub proof fn lemma_emit_v1_exec_refines_ir_v1(
     assert(ir_fin == spec_run_slice(prog, regions, ir0, 0, prog.len() as int));
     // Optional checked scalar export store
     let (x_post_exp, n_exp): (V1X86State, nat) = if has_scalar_export {
-        assert(x_ops.stack[export_scalar_reg as int] == ir_fin.regs[export_scalar_reg as int]);
+        assert(x_ops.stack[export_scalar_reg as int] == Val64::Int(ir_fin.regs[export_scalar_reg as int]));
         let e1 = lemma_step_load_ctx_scalar_out(bytes, regions, x_ops);
         let e2 = lemma_step_load_reg(bytes, regions, e1, export_scalar_reg);
         let e3 = lemma_step_store_scalar_out(bytes, regions, e2, ir_fin.regs[export_scalar_reg as int]);
@@ -4083,7 +6079,7 @@ pub proof fn lemma_emit_v1_exec_refines_ir_v1(
         (x_ops, 0nat)
     };
     lemma_run_add(bytes, regions, x0, x_ops, x_post_exp, 1nat + n_ops, n_exp);
-    // Epilogue: add rsp, 256; ud2
+    // Epilogue: add rsp, 304; ud2
     let x_add = lemma_step_add_rsp(bytes, regions, x_post_exp, V1_FRAME_BYTES);
     let x_ud2 = lemma_step_ud2(bytes, regions, x_add);
     lemma_run_add(bytes, regions, x_post_exp, x_add, x_ud2, 1nat, 1nat);
@@ -4093,6 +6089,501 @@ pub proof fn lemma_emit_v1_exec_refines_ir_v1(
 
 } // verus! (refine)
 } // mod refine
+
+// ============================================================================
+// Section 4d: Multi-Chunk Whole-Program Refinement Composition
+// (Isolated sibling module — composes `lemma_emit_v1_exec_refines_ir_v1` cleanly)
+// ============================================================================
+mod refine_chunks {
+use crate::emit_core::{
+    spec_emit_prog_v1, spec_op_v1_supported, spec_prog_v1_subset_ok, V1_STACK_SLOTS,
+};
+use crate::refine::lemma_emit_v1_exec_refines_ir_v1;
+use crate::refine_core::{spec_uniform_regions_wf, spec_v1_x86_run, V1X86State, Val64};
+use block_ir_v1::{
+    spec_regions_wf, spec_run_prog, spec_run_slice, spec_step_op, OpV1, RegionDesc, V1State,
+    MAX_REGS,
+};
+use vstd::prelude::*;
+
+verus! {
+
+/// Concatenation of a sequence of straight-line IR v1 chunks into one logical program.
+pub open spec fn spec_concat_chunks(chunks: Seq<Seq<OpV1>>) -> Seq<OpV1>
+    decreases chunks.len(),
+{
+    if chunks.len() == 0 {
+        Seq::empty()
+    } else {
+        spec_concat_chunks(chunks.take(chunks.len() - 1)) + chunks[chunks.len() - 1]
+    }
+}
+
+/// Sequential Ring-3 dispatch of verified chunks `chunks[0..chunks.len())` on shared `regions`
+/// and `AttemptCtxV1`, resetting `ip = 0, halted_ud2 = false` at each chunk boundary and enabling
+/// the scalar export port on the final chunk when `has_scalar_export` is true.
+pub open spec fn spec_v1_x86_run_chunks(
+    chunks: Seq<Seq<OpV1>>,
+    regions: Seq<RegionDesc>,
+    has_scalar_export: bool,
+    export_scalar_reg: u8,
+    x0: V1X86State,
+    step_counts: Seq<nat>,
+) -> Option<V1X86State>
+    decreases chunks.len(),
+{
+    if chunks.len() == 0 {
+        if step_counts.len() == 0 { Some(x0) } else { None }
+    } else if step_counts.len() != chunks.len() {
+        None
+    } else {
+        let n = chunks.len() - 1;
+        match spec_v1_x86_run_chunks(
+            chunks.take(n),
+            regions,
+            false,
+            0u8,
+            x0,
+            step_counts.take(n),
+        ) {
+            None => None,
+            Some(x_prev) => {
+                let x_in = V1X86State { ip: 0, halted_ud2: false, ..x_prev };
+                let bytes = spec_emit_prog_v1(chunks[n], has_scalar_export, export_scalar_reg);
+                spec_v1_x86_run(bytes, regions, x_in, step_counts[n])
+            }
+        }
+    }
+}
+
+proof fn lemma_straight_run_slice_shift(
+    p: Seq<OpV1>,
+    q: Seq<OpV1>,
+    regions: Seq<RegionDesc>,
+    st: V1State,
+    lo: int,
+    hi: int,
+)
+    requires
+        0 <= lo <= hi <= q.len(),
+        forall|i: int| lo <= i < hi ==> spec_op_v1_supported(#[trigger] q[i]),
+    ensures
+        spec_run_slice(p + q, regions, st, p.len() + lo, p.len() + hi)
+            == spec_run_slice(q, regions, st, lo, hi),
+    decreases hi - lo,
+{
+    if lo < hi {
+        let pq = p + q;
+        assert(pq[p.len() + lo] == q[lo]);
+        let op = q[lo];
+        assert(spec_op_v1_supported(op));
+        let next = spec_step_op(op, regions, st);
+        lemma_straight_run_slice_shift(p, q, regions, next, lo + 1, hi);
+    }
+}
+
+proof fn lemma_straight_run_slice_prefix(
+    p: Seq<OpV1>,
+    q: Seq<OpV1>,
+    regions: Seq<RegionDesc>,
+    st: V1State,
+    lo: int,
+    hi: int,
+)
+    requires
+        0 <= lo <= hi <= p.len(),
+        forall|i: int| lo <= i < hi ==> spec_op_v1_supported(#[trigger] p[i]),
+    ensures
+        spec_run_slice(p + q, regions, st, lo, hi)
+            == spec_run_slice(p, regions, st, lo, hi),
+    decreases hi - lo,
+{
+    if lo < hi {
+        let pq = p + q;
+        assert(pq[lo] == p[lo]);
+        let op = p[lo];
+        assert(spec_op_v1_supported(op));
+        let next = spec_step_op(op, regions, st);
+        lemma_straight_run_slice_prefix(p, q, regions, next, lo + 1, hi);
+    }
+}
+
+proof fn lemma_straight_slice_wf_supported(prog: Seq<OpV1>, lo: int, hi: int)
+    requires
+        0 <= lo <= hi <= prog.len(),
+        forall|i: int| 0 <= i < prog.len() ==> spec_op_v1_supported(#[trigger] prog[i]),
+    ensures
+        block_ir_v1::spec_slice_wf(prog, lo, hi),
+    decreases hi - lo,
+{
+    if lo < hi {
+        assert(spec_op_v1_supported(prog[lo]));
+        lemma_straight_slice_wf_supported(prog, lo + 1, hi);
+    }
+}
+
+proof fn lemma_run_prog_concat_straight(
+    p: Seq<OpV1>,
+    q: Seq<OpV1>,
+    regions: Seq<RegionDesc>,
+    st0: V1State,
+)
+    requires
+        forall|i: int| 0 <= i < p.len() ==> spec_op_v1_supported(#[trigger] p[i]),
+        forall|j: int| 0 <= j < q.len() ==> spec_op_v1_supported(#[trigger] q[j]),
+    ensures
+        spec_run_prog(p + q, regions, st0) == spec_run_prog(q, regions, spec_run_prog(p, regions, st0)),
+{
+    let pq = p + q;
+    assert forall|k: int| 0 <= k < pq.len() implies spec_op_v1_supported(#[trigger] pq[k]) by {
+        if k < p.len() {
+            assert(pq[k] == p[k]);
+        } else {
+            assert(pq[k] == q[k - p.len()]);
+        }
+    };
+    lemma_straight_slice_wf_supported(pq, 0, p.len() as int);
+    lemma_straight_slice_wf_supported(pq, p.len() as int, pq.len() as int);
+    block_ir_v1::lemma_run_slice_seq_compose(pq, regions, st0, 0, p.len() as int, pq.len() as int);
+    lemma_straight_run_slice_prefix(p, q, regions, st0, 0, p.len() as int);
+    let mid = spec_run_prog(p, regions, st0);
+    lemma_straight_run_slice_shift(p, q, regions, mid, 0, q.len() as int);
+}
+
+proof fn lemma_concat_chunks_supported(chunks: Seq<Seq<OpV1>>, ro_input_mask: u16, has_scalar_export: bool, export_scalar_reg: u8)
+    requires
+        forall|c: int| 0 <= c < chunks.len() ==>
+            spec_prog_v1_subset_ok(
+                #[trigger] chunks[c],
+                ro_input_mask,
+                if c == chunks.len() - 1 { has_scalar_export } else { false },
+                if c == chunks.len() - 1 { export_scalar_reg } else { 0u8 },
+            ),
+    ensures
+        forall|i: int| 0 <= i < spec_concat_chunks(chunks).len() ==>
+            spec_op_v1_supported(#[trigger] spec_concat_chunks(chunks)[i]),
+    decreases chunks.len(),
+{
+    if chunks.len() > 0 {
+        let n = chunks.len() - 1;
+        let pre = chunks.take(n);
+        assert forall|c: int| 0 <= c < pre.len() implies
+            spec_prog_v1_subset_ok(#[trigger] pre[c], ro_input_mask, false, 0u8)
+        by {
+            assert(pre[c] == chunks[c]);
+        };
+        lemma_concat_chunks_supported(pre, ro_input_mask, false, 0u8);
+        let p = spec_concat_chunks(pre);
+        let q = chunks[n];
+        let pq = p + q;
+        assert(spec_concat_chunks(chunks) == pq);
+        assert forall|i: int| 0 <= i < pq.len() implies spec_op_v1_supported(#[trigger] pq[i]) by {
+            if i < p.len() {
+                assert(pq[i] == p[i]);
+            } else {
+                assert(pq[i] == q[i - p.len()]);
+            }
+        };
+    }
+}
+
+proof fn lemma_run_prog_preserves_lens_supported(prog: Seq<OpV1>, regions: Seq<RegionDesc>, st0: V1State, k: int)
+    requires
+        0 <= k <= prog.len(),
+        forall|i: int| 0 <= i < prog.len() ==> spec_op_v1_supported(#[trigger] prog[i]),
+        spec_regions_wf(regions, st0.mem.len() as int),
+        st0.regs.len() == MAX_REGS,
+    ensures
+        spec_run_slice(prog, regions, st0, 0, k).mem.len() == st0.mem.len(),
+        spec_run_slice(prog, regions, st0, 0, k).regs.len() == MAX_REGS,
+{
+    crate::refine::lemma_supported_slice_lens(prog, regions, st0, 0, k);
+}
+
+/// Multi-Chunk Whole-Program Concrete x86-64 Refinement Theorem (Step 8A):
+/// Executing any non-empty sequence of independently verified `EmittedV1Block` chunks
+/// sequentially on shared `regions` and `AttemptCtxV1` (with RO inputs untouched and scalar
+/// export emitted on the final chunk) refines `block_ir_v1::spec_run_prog` of the concatenated
+/// whole program bit-for-bit across all memory cells and the exported scalar value.
+pub proof fn lemma_emit_v1_multi_chunk_refines_ir_v1(
+    chunks: Seq<Seq<OpV1>>,
+    regions: Seq<RegionDesc>,
+    ro_input_mask: u16,
+    has_scalar_export: bool,
+    export_scalar_reg: u8,
+    nrows: usize,
+    ir0: V1State,
+    x0: V1X86State,
+) -> (res: (V1X86State, Seq<nat>))
+    requires
+        chunks.len() >= 1,
+        forall|c: int| 0 <= c < chunks.len() ==>
+            spec_prog_v1_subset_ok(
+                #[trigger] chunks[c],
+                ro_input_mask,
+                if c == chunks.len() - 1 { has_scalar_export } else { false },
+                if c == chunks.len() - 1 { export_scalar_reg } else { 0u8 },
+            ),
+        spec_uniform_regions_wf(regions, ir0.mem.len() as int, nrows),
+        ir0.regs.len() == MAX_REGS,
+        x0.ip == 0,
+        !x0.halted_ud2,
+        x0.rsp_depth == 0,
+        x0.rcx == Val64::CtxPtr,
+        x0.rdx == nrows,
+        x0.stack.len() == V1_STACK_SLOTS,
+        x0.mem =~= ir0.mem,
+    ensures ({
+        let whole = spec_concat_chunks(chunks);
+        let ir_fin = spec_run_prog(whole, regions, ir0);
+        &&& res.1.len() == chunks.len()
+        &&& spec_v1_x86_run_chunks(chunks, regions, has_scalar_export, export_scalar_reg, x0, res.1) == Some(res.0)
+        &&& res.0.halted_ud2
+        &&& res.0.rsp_depth == 0
+        &&& res.0.rcx == Val64::CtxPtr
+        &&& res.0.rdx == nrows
+        &&& res.0.stack.len() == V1_STACK_SLOTS
+        &&& res.0.mem =~= ir_fin.mem
+        &&& (has_scalar_export ==> res.0.scalar_out == ir_fin.regs[export_scalar_reg as int])
+        &&& (!has_scalar_export ==> res.0.scalar_out == x0.scalar_out)
+    }),
+    decreases chunks.len(),
+{
+    let n = chunks.len() - 1;
+    let last = chunks[n];
+    if n == 0 {
+        let (xf, sf) = lemma_emit_v1_exec_refines_ir_v1(
+            last, regions, ro_input_mask, has_scalar_export, export_scalar_reg, nrows, ir0, x0,
+        );
+        let counts = seq![sf];
+        assert(chunks.take(0) =~= Seq::<Seq<OpV1>>::empty());
+        assert(counts.take(0) =~= Seq::<nat>::empty());
+        assert(spec_v1_x86_run_chunks(chunks.take(0), regions, false, 0u8, x0, counts.take(0)) == Some(x0));
+        assert(spec_concat_chunks(chunks.take(0)) =~= Seq::<OpV1>::empty());
+        assert(spec_concat_chunks(chunks) =~= last);
+        let x_in = V1X86State { ip: 0, halted_ud2: false, ..x0 };
+        assert(x_in == x0);
+        assert(spec_v1_x86_run_chunks(chunks, regions, has_scalar_export, export_scalar_reg, x0, counts) == Some(xf));
+        (xf, counts)
+    } else {
+        let pre = chunks.take(n);
+        assert forall|c: int| 0 <= c < pre.len() implies
+            spec_prog_v1_subset_ok(#[trigger] pre[c], ro_input_mask, false, 0u8)
+        by {
+            assert(pre[c] == chunks[c]);
+        };
+        let (x_mid, pre_counts) = lemma_emit_v1_multi_chunk_refines_ir_v1(
+            pre, regions, ro_input_mask, false, 0u8, nrows, ir0, x0,
+        );
+        let p = spec_concat_chunks(pre);
+        lemma_concat_chunks_supported(pre, ro_input_mask, false, 0u8);
+        lemma_run_prog_preserves_lens_supported(p, regions, ir0, p.len() as int);
+        let ir_mid = spec_run_prog(p, regions, ir0);
+        let x_in = V1X86State { ip: 0, halted_ud2: false, ..x_mid };
+        let (x_fin, s_last) = lemma_emit_v1_exec_refines_ir_v1(
+            last, regions, ro_input_mask, has_scalar_export, export_scalar_reg, nrows, ir_mid, x_in,
+        );
+        lemma_run_prog_concat_straight(p, last, regions, ir0);
+        let counts = pre_counts.push(s_last);
+        assert(counts.take(n) =~= pre_counts);
+        assert(counts[n] == s_last);
+        assert(spec_concat_chunks(chunks) =~= p + last);
+        assert(spec_v1_x86_run_chunks(chunks, regions, has_scalar_export, export_scalar_reg, x0, counts) == Some(x_fin));
+        (x_fin, counts)
+    }
+}
+
+/// A separate host call supplies each entry image. Only region memory is
+/// threaded through the calls. In particular, the stack contents, flags and
+/// volatile work registers need not agree with the preceding exit image.
+pub open spec fn spec_v1_chunk_entry(x: V1X86State, nrows: usize) -> bool {
+    &&& x.ip == 0
+    &&& !x.halted_ud2
+    &&& x.rsp_depth == 0
+    &&& x.rcx == Val64::CtxPtr
+    &&& x.rdx == nrows
+    &&& x.stack.len() == V1_STACK_SLOTS
+}
+
+pub open spec fn spec_v1_x86_run_at_entries(
+    chunks: Seq<Seq<OpV1>>,
+    regions: Seq<RegionDesc>,
+    has_scalar_export: bool,
+    export_scalar_reg: u8,
+    initial_mem: Seq<i64>,
+    entries: Seq<V1X86State>,
+    counts: Seq<nat>,
+) -> Option<V1X86State>
+    decreases chunks.len(),
+{
+    if chunks.len() == 0 || entries.len() != chunks.len() || counts.len() != chunks.len() {
+        None
+    } else {
+        let n = chunks.len() - 1;
+        let bytes = spec_emit_prog_v1(chunks[n], has_scalar_export, export_scalar_reg);
+        if n == 0 {
+            let x = V1X86State { mem: initial_mem, ..entries[0] };
+            spec_v1_x86_run(bytes, regions, x, counts[0])
+        } else {
+            match spec_v1_x86_run_at_entries(
+                chunks.take(n), regions, false, 0u8, initial_mem, entries.take(n), counts.take(n),
+            ) {
+                None => None,
+                Some(prev) => {
+                    let x = V1X86State { mem: prev.mem, ..entries[n] };
+                    spec_v1_x86_run(bytes, regions, x, counts[n])
+                }
+            }
+        }
+    }
+}
+
+/// Every independently admitted chunk reads only scalar registers it defines.
+/// For any sequence of ABI entry images, the full memory and final export
+/// therefore agree with a single IR execution of the concatenated program.
+pub proof fn lemma_emit_v1_chunks_any_boundary_state(
+    chunks: Seq<Seq<OpV1>>,
+    regions: Seq<RegionDesc>,
+    ro_input_mask: u16,
+    has_scalar_export: bool,
+    export_scalar_reg: u8,
+    nrows: usize,
+    ir0: V1State,
+    entries: Seq<V1X86State>,
+) -> (res: (V1X86State, Seq<nat>))
+    requires
+        chunks.len() >= 1,
+        entries.len() == chunks.len(),
+        forall|i: int| 0 <= i < entries.len() ==> spec_v1_chunk_entry(#[trigger] entries[i], nrows),
+        forall|c: int| 0 <= c < chunks.len() ==>
+            spec_prog_v1_subset_ok(
+                #[trigger] chunks[c], ro_input_mask,
+                if c == chunks.len() - 1 { has_scalar_export } else { false },
+                if c == chunks.len() - 1 { export_scalar_reg } else { 0u8 },
+            ),
+        spec_uniform_regions_wf(regions, ir0.mem.len() as int, nrows),
+        ir0.regs.len() == MAX_REGS,
+    ensures ({
+        let ir_fin = spec_run_prog(spec_concat_chunks(chunks), regions, ir0);
+        &&& res.1.len() == chunks.len()
+        &&& spec_v1_x86_run_at_entries(
+            chunks, regions, has_scalar_export, export_scalar_reg, ir0.mem, entries, res.1,
+        ) == Some(res.0)
+        &&& res.0.halted_ud2
+        &&& res.0.rsp_depth == 0
+        &&& res.0.rcx == Val64::CtxPtr
+        &&& res.0.rdx == nrows
+        &&& res.0.stack.len() == V1_STACK_SLOTS
+        &&& res.0.mem =~= ir_fin.mem
+        &&& (has_scalar_export ==> res.0.scalar_out == ir_fin.regs[export_scalar_reg as int])
+        &&& (!has_scalar_export ==> res.0.scalar_out == entries.last().scalar_out)
+    }),
+    decreases chunks.len(),
+{
+    let n = chunks.len() - 1;
+    let last = chunks[n];
+    let pre = chunks.take(n);
+    let p = spec_concat_chunks(pre);
+    let (ir_in, mem, prior) = if n == 0 {
+        assert(p =~= Seq::<OpV1>::empty());
+        assert(spec_concat_chunks(chunks) =~= last);
+        (ir0, ir0.mem, Seq::<nat>::empty())
+    } else {
+        assert forall|i: int| 0 <= i < pre.len() implies
+            spec_prog_v1_subset_ok(#[trigger] pre[i], ro_input_mask, false, 0u8)
+        by { assert(pre[i] == chunks[i]); };
+        let images = entries.take(n);
+        assert forall|i: int| 0 <= i < images.len() implies
+            spec_v1_chunk_entry(#[trigger] images[i], nrows)
+        by { assert(images[i] == entries[i]); };
+        let (prev, counts) = lemma_emit_v1_chunks_any_boundary_state(
+            pre, regions, ro_input_mask, false, 0u8, nrows, ir0, images,
+        );
+        lemma_concat_chunks_supported(pre, ro_input_mask, false, 0u8);
+        lemma_run_prog_preserves_lens_supported(p, regions, ir0, p.len() as int);
+        lemma_run_prog_concat_straight(p, last, regions, ir0);
+        (spec_run_prog(p, regions, ir0), prev.mem, counts)
+    };
+    let x = V1X86State { mem, ..entries[n] };
+    let (out, steps) = lemma_emit_v1_exec_refines_ir_v1(
+        last, regions, ro_input_mask, has_scalar_export, export_scalar_reg, nrows, ir_in, x,
+    );
+    let counts = prior.push(steps);
+    assert(counts.take(n) =~= prior);
+    assert(counts[n] == steps);
+    (out, counts)
+}
+
+/// Two-Chunk Whole-Program Refinement Corollary (direct match for 2-chunk Black-Hole Orbit split).
+pub proof fn lemma_emit_v1_two_chunk_refines_ir_v1(
+    chunk1: Seq<OpV1>,
+    chunk2: Seq<OpV1>,
+    regions: Seq<RegionDesc>,
+    ro_input_mask: u16,
+    has_scalar_export: bool,
+    export_scalar_reg: u8,
+    nrows: usize,
+    ir0: V1State,
+    x0: V1X86State,
+) -> (res: (V1X86State, nat, nat))
+    requires
+        spec_prog_v1_subset_ok(chunk1, ro_input_mask, false, 0u8),
+        spec_prog_v1_subset_ok(chunk2, ro_input_mask, has_scalar_export, export_scalar_reg),
+        spec_uniform_regions_wf(regions, ir0.mem.len() as int, nrows),
+        ir0.regs.len() == MAX_REGS,
+        x0.ip == 0,
+        !x0.halted_ud2,
+        x0.rsp_depth == 0,
+        x0.rcx == Val64::CtxPtr,
+        x0.rdx == nrows,
+        x0.stack.len() == V1_STACK_SLOTS,
+        x0.mem =~= ir0.mem,
+    ensures ({
+        let chunks = seq![chunk1, chunk2];
+        let ir_fin = spec_run_prog(chunk1 + chunk2, regions, ir0);
+        &&& spec_v1_x86_run_chunks(
+            chunks, regions, has_scalar_export, export_scalar_reg, x0, seq![res.1, res.2],
+        ) == Some(res.0)
+        &&& res.0.halted_ud2
+        &&& res.0.rsp_depth == 0
+        &&& res.0.rcx == Val64::CtxPtr
+        &&& res.0.rdx == nrows
+        &&& res.0.mem =~= ir_fin.mem
+        &&& (has_scalar_export ==> res.0.scalar_out == ir_fin.regs[export_scalar_reg as int])
+        &&& (!has_scalar_export ==> res.0.scalar_out == x0.scalar_out)
+    }),
+{
+    let chunks = seq![chunk1, chunk2];
+    assert forall|c: int| 0 <= c < chunks.len() implies
+        spec_prog_v1_subset_ok(
+            #[trigger] chunks[c],
+            ro_input_mask,
+            if c == chunks.len() - 1 { has_scalar_export } else { false },
+            if c == chunks.len() - 1 { export_scalar_reg } else { 0u8 },
+        )
+    by {
+        if c == 0 {
+            assert(chunks[0] == chunk1);
+        } else {
+            assert(chunks[1] == chunk2);
+        }
+    };
+    let (x2, counts) = lemma_emit_v1_multi_chunk_refines_ir_v1(
+        chunks, regions, ro_input_mask, has_scalar_export, export_scalar_reg, nrows, ir0, x0,
+    );
+    let s1 = counts[0];
+    let s2 = counts[1];
+    assert(counts =~= seq![s1, s2]);
+    assert(chunks.take(1) =~= seq![chunk1]);
+    assert(chunks.take(1).take(0) =~= Seq::<Seq<OpV1>>::empty());
+    assert(spec_concat_chunks(chunks.take(1).take(0)) =~= Seq::<OpV1>::empty());
+    assert(spec_concat_chunks(chunks.take(1)) =~= chunk1);
+    assert(spec_concat_chunks(chunks) =~= chunk1 + chunk2);
+    (x2, s1, s2)
+}
+
+} // verus! (refine_chunks)
+} // mod refine_chunks
 
 // ============================================================================
 // Section 5a: Single-Instruction Validator Decode & Opaque Step Primitives
@@ -4615,8 +7106,9 @@ pub proof fn lemma_decode_rex_reg3(code: Seq<u8>, pos: int, rex: u8, op: u8, mod
     requires
         code.len() <= MAX_BLOCK_BYTES,
         0x40u8 <= rex <= 0x4Fu8,
-        op == 0x29u8 || op == 0x31u8 || op == 0x39u8 || op == 0x89u8,
-        modrm == 0xC0u8 || modrm == 0xC3u8 || modrm == 0xD0u8 || modrm == 0xD8u8 || modrm == 0xDBu8,
+        op == 0x01u8 || op == 0x29u8 || op == 0x31u8 || op == 0x39u8 || op == 0x89u8,
+        modrm == 0xC0u8 || modrm == 0xC1u8 || modrm == 0xC3u8 || modrm == 0xC8u8
+            || modrm == 0xD0u8 || modrm == 0xD8u8 || modrm == 0xDBu8,
         matches_at(code, pos, seq![rex, op, modrm]),
     ensures
         spec_insn_at(code, pos, 3int, false, false, None::<int>),
@@ -4627,7 +7119,9 @@ pub proof fn lemma_decode_rex_reg3(code: Seq<u8>, pos: int, rex: u8, op: u8, mod
     assert(code[pos] == pat[0] && code[pos + 1] == pat[1] && code[pos + 2] == pat[2]);
     assert(
         ((0xC0u8 >> 6u8) & 3u8) == 3u8
+        && ((0xC1u8 >> 6u8) & 3u8) == 3u8
         && ((0xC3u8 >> 6u8) & 3u8) == 3u8
+        && ((0xC8u8 >> 6u8) & 3u8) == 3u8
         && ((0xD0u8 >> 6u8) & 3u8) == 3u8
         && ((0xD8u8 >> 6u8) & 3u8) == 3u8
         && ((0xDBu8 >> 6u8) & 3u8) == 3u8
@@ -4782,6 +7276,68 @@ pub proof fn lemma_decode_jmp_back(code: Seq<u8>, pos: int, back_dist: u32)
     assert(spec_decode_rel32_target(code, pos + 1, pos + 5) == Some(pos + 5 - (back_dist as int)));
 }
 
+pub proof fn lemma_decode_shift_imm4(code: Seq<u8>, pos: int, modrm: u8, imm: u8)
+    requires
+        code.len() <= MAX_BLOCK_BYTES,
+        modrm == 0xE0u8 || modrm == 0xE1u8 || modrm == 0xE9u8 || modrm == 0xF8u8,
+        imm < 64u8,
+        matches_at(code, pos, seq![0x48u8, 0xC1u8, modrm, imm]),
+    ensures
+        spec_insn_at(code, pos, 4int, false, false, None::<int>),
+{
+    reveal(matches_bytes);
+    reveal(spec_insn_at);
+    let pat = seq![0x48u8, 0xC1u8, modrm, imm];
+    assert(code[pos] == pat[0] && code[pos + 1] == pat[1]
+        && code[pos + 2] == pat[2] && code[pos + 3] == pat[3]);
+    assert(
+        ((0xE0u8 & 0xC0u8) == 0xC0u8 && ((0xE0u8 >> 3u8) & 7u8) == 4u8)
+        && ((0xE1u8 & 0xC0u8) == 0xC0u8 && ((0xE1u8 >> 3u8) & 7u8) == 4u8)
+        && ((0xE9u8 & 0xC0u8) == 0xC0u8 && ((0xE9u8 >> 3u8) & 7u8) == 5u8)
+        && ((0xF8u8 & 0xC0u8) == 0xC0u8 && ((0xF8u8 >> 3u8) & 7u8) == 7u8)
+    ) by (bit_vector);
+}
+
+pub proof fn lemma_decode_stack_disp32_8(code: Seq<u8>, pos: int, op: u8, modrm: u8, disp32: u32)
+    requires
+        code.len() <= MAX_BLOCK_BYTES,
+        op == 0x89u8 || op == 0x8Bu8 || op == 0x03u8,
+        modrm == 0x84u8 || modrm == 0x8Cu8,
+        matches_at(code, pos, crate::emit_core::spec_emit_stack_disp32(op, modrm, disp32)),
+    ensures
+        spec_insn_at(code, pos, 8int, false, false, None::<int>),
+{
+    reveal(matches_bytes);
+    reveal(spec_insn_at);
+    let pat = crate::emit_core::spec_emit_stack_disp32(op, modrm, disp32);
+    assert(code[pos] == pat[0] && code[pos + 1] == pat[1] && code[pos + 2] == pat[2]);
+    assert(
+        (((0x84u8 >> 6u8) & 3u8) == 2u8 && (0x84u8 & 7u8) == 4u8)
+        && (((0x8Cu8 >> 6u8) & 3u8) == 2u8 && (0x8Cu8 & 7u8) == 4u8)
+    ) by (bit_vector);
+    assert(spec_decode_modrm_tail(code, pos + 2) == Some(6int));
+}
+
+pub proof fn lemma_decode_imul_stack9(code: Seq<u8>, pos: int, modrm: u8, disp32: u32)
+    requires
+        code.len() <= MAX_BLOCK_BYTES,
+        modrm == 0x84u8 || modrm == 0x8Cu8,
+        matches_at(code, pos, crate::emit_core::spec_emit_imul_stack(modrm, disp32)),
+    ensures
+        spec_insn_at(code, pos, 9int, false, false, None::<int>),
+{
+    reveal(matches_bytes);
+    reveal(spec_insn_at);
+    let pat = crate::emit_core::spec_emit_imul_stack(modrm, disp32);
+    assert(code[pos] == pat[0] && code[pos + 1] == pat[1]
+        && code[pos + 2] == pat[2] && code[pos + 3] == pat[3]);
+    assert(
+        (((0x84u8 >> 6u8) & 3u8) == 2u8 && (0x84u8 & 7u8) == 4u8)
+        && (((0x8Cu8 >> 6u8) & 3u8) == 2u8 && (0x8Cu8 & 7u8) == 4u8)
+    ) by (bit_vector);
+    assert(spec_decode_modrm_tail(code, pos + 3) == Some(6int));
+}
+
 } // verus! (val_decode)
 } // mod val_decode
 
@@ -4791,24 +7347,30 @@ pub proof fn lemma_decode_jmp_back(code: Seq<u8>, pos: int, back_dist: u32)
 // ============================================================================
 mod val_admit {
 use crate::emit_core::{
-    lemma_emit_prog_len_bound, spec_binop_v1_supported, spec_emit_binop_mem_r11,
-    spec_emit_epilogue, spec_emit_load_ctx_ptr, spec_emit_load_reg, spec_emit_mov_rax_imm64,
-    spec_emit_op, spec_emit_ops_prefix, spec_emit_prog_v1, spec_emit_prologue,
-    spec_emit_row_loop, spec_emit_scalar_export, spec_emit_store_reg, spec_emit_unop_alu,
-    spec_le32, spec_op_v1_supported, spec_prog_v1_subset_ok, spec_unop_v1_supported,
-    ATTEMPT_CTX_SCALAR_OUT_OFF, MAX_V1_EMIT_OPS, MAX_V1_PROG_BOUND_BYTES, V1_FRAME_BYTES,
+    lemma_emit_prog_len_bound, lemma_q16_body_len, spec_binop_v1_supported,
+    spec_emit_binop_mem_r11,
+    spec_emit_epilogue, spec_emit_imul_stack, spec_emit_load_ctx_ptr, spec_emit_load_reg,
+    spec_emit_mov_rax_imm64, spec_emit_op, spec_emit_ops_prefix, spec_emit_prog_v1,
+    spec_emit_prologue, spec_emit_q16_mul_wide_body, spec_emit_row_loop, spec_emit_scalar_export,
+    spec_emit_stack_disp32, spec_emit_store_reg, spec_emit_unop_alu, spec_le32, spec_op_insn_count,
+    spec_op_v1_supported, spec_ops_prefix_insn_count, spec_prog_insn_count,
+    spec_prog_v1_subset_ok, spec_q16_part1, spec_q16_part2, spec_q16_part3, spec_q16_part4,
+    spec_unop_v1_supported, ATTEMPT_CTX_SCALAR_OUT_OFF, MAX_V1_EMIT_OPS, MAX_V1_PROG_BOUND_BYTES,
+    SCRATCH_A0_OFF, SCRATCH_A1_OFF, SCRATCH_ACC_OFF, SCRATCH_B0_OFF, SCRATCH_B1_OFF,
+    SCRATCH_RCX_OFF, V1_FRAME_BYTES,
 };
 use crate::val_decode::{
     lemma_admit_finish, lemma_aligned_cons, lemma_bf_concat, lemma_bf_cons,
     lemma_bf_extend_aligned, lemma_bf_one, lemma_bf_to_steps, lemma_bf_zero,
-    lemma_decode_cmp_r11_0, lemma_decode_cmovne, lemma_decode_imul_sib5, lemma_decode_inc_r8,
-    lemma_decode_jae_fwd, lemma_decode_jmp_back, lemma_decode_load_ctx_ptr,
+    lemma_decode_cmp_r11_0, lemma_decode_cmovne, lemma_decode_imul_sib5, lemma_decode_imul_stack9,
+    lemma_decode_inc_r8, lemma_decode_jae_fwd, lemma_decode_jmp_back, lemma_decode_load_ctx_ptr,
     lemma_decode_mov_imm64, lemma_decode_mov_rax_imm64, lemma_decode_rex_reg3,
-    lemma_decode_rex_sib4, lemma_decode_setcc_al, lemma_decode_stack_reg8,
-    lemma_decode_store_scalar_out, lemma_decode_sub_or_add_rsp, lemma_matches_eq,
-    lemma_matches_join, lemma_matches_self, lemma_matches_split, lemma_steps_concat,
-    lemma_steps_cons, lemma_steps_implies_is_start, lemma_steps_zero, lemma_ud2_end_aligned,
-    matches_at, spec_admit_aligned, spec_admit_is_start, spec_bf_steps, spec_steps,
+    lemma_decode_rex_sib4, lemma_decode_setcc_al, lemma_decode_shift_imm4,
+    lemma_decode_stack_disp32_8, lemma_decode_stack_reg8, lemma_decode_store_scalar_out,
+    lemma_decode_sub_or_add_rsp, lemma_matches_eq, lemma_matches_join, lemma_matches_self,
+    lemma_matches_split, lemma_steps_concat, lemma_steps_cons, lemma_steps_implies_is_start,
+    lemma_steps_zero, lemma_ud2_end_aligned, matches_at, spec_admit_aligned, spec_admit_is_start,
+    spec_bf_steps, spec_steps,
 };
 use block_ir_v1::{BinOpV1, OpV1, RedOp, UnOpV1};
 use validator::{
@@ -4819,14 +7381,11 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Tight upper bound on emitted instructions per supported `OpV1` (tight on `MapSelect = 15`).
-pub const MAX_V1_OP_INSNS: usize = 15;
+/// Tight upper bound on emitted instructions per supported `OpV1` (tight on `MapBin(Q16MulWide) = 38`).
+pub const MAX_V1_OP_INSNS: usize = 38;
 
-/// Conservative upper bound on emitted instructions per full program:
-/// `1 (prologue) + 15 * 32 (ops) + 3 (scalar export) + 2 (epilogue) = 486 <= 512`.
-/// (Safe conservative cap; the attainable maximum is `483` instructions because an
-/// all-`MapSelect` 32-op program cannot initialize a scalar register for export.)
-pub const MAX_V1_PROG_BOUND_INSNS: usize = 6 + MAX_V1_EMIT_OPS * MAX_V1_OP_INSNS;
+/// Exact instruction cap enforced by `spec_prog_v1_subset_ok` (`<= MAX_BLOCK_INSNS = 512`).
+pub const MAX_V1_PROG_BOUND_INSNS: usize = MAX_BLOCK_INSNS;
 
 // ---------------------------------------------------------------------------
 // Composite Fragment & Row-Loop Admission Lemmas
@@ -4873,7 +7432,7 @@ proof fn lemma_split_row_loop(code: Seq<u8>, hdr: int, body: Seq<u8>)
 proof fn lemma_row_loop_steps(code: Seq<u8>, hdr: int, body: Seq<u8>, n_body: nat)
     requires
         code.len() <= MAX_BLOCK_BYTES,
-        body.len() <= 60,
+        body.len() <= 512,
         matches_at(code, hdr, spec_emit_row_loop(body)),
         hdr + spec_emit_row_loop(body).len() < code.len(),
         spec_bf_steps(code, hdr + 9, hdr + 9 + body.len(), n_body),
@@ -4902,7 +7461,7 @@ proof fn lemma_row_loop_steps(code: Seq<u8>, hdr: int, body: Seq<u8>, n_body: na
 proof fn lemma_row_loop_extend_aligned(code: Seq<u8>, hdr: int, body: Seq<u8>, n_body: nat)
     requires
         code.len() <= MAX_BLOCK_BYTES,
-        body.len() <= 60,
+        body.len() <= 512,
         matches_at(code, hdr, spec_emit_row_loop(body)),
         hdr + spec_emit_row_loop(body).len() < code.len(),
         spec_bf_steps(code, hdr + 9, hdr + 9 + body.len(), n_body),
@@ -4935,8 +7494,15 @@ proof fn lemma_unop_alu_bf(code: Seq<u8>, pos: int, uop: UnOpV1) -> (n: nat)
         matches_at(code, pos, spec_emit_unop_alu(uop)),
     ensures
         spec_bf_steps(code, pos, pos + spec_emit_unop_alu(uop).len(), n),
-        n <= 4nat,
+        n == match uop {
+            UnOpV1::Copy => 0nat,
+            UnOpV1::Neg => 3nat,
+            UnOpV1::BitNot => 2nat,
+            UnOpV1::LogNot => 4nat,
+            _ => 0nat,
+        },
 {
+    reveal(spec_emit_unop_alu);
     match uop {
         UnOpV1::Copy => {
             lemma_bf_zero(code, pos);
@@ -4998,11 +7564,17 @@ proof fn lemma_binop_mem_bf(code: Seq<u8>, pos: int, bop: BinOpV1) -> (n: nat)
     requires
         code.len() <= MAX_BLOCK_BYTES,
         spec_binop_v1_supported(bop),
+        !matches!(bop, BinOpV1::Q16MulWide),
         matches_at(code, pos, spec_emit_binop_mem_r11(bop)),
     ensures
         spec_bf_steps(code, pos, pos + spec_emit_binop_mem_r11(bop).len(), n),
-        n <= 3nat,
+        n == match bop {
+            BinOpV1::Add | BinOpV1::Sub | BinOpV1::Mul | BinOpV1::And | BinOpV1::Or | BinOpV1::Xor => 1nat,
+            BinOpV1::Eq | BinOpV1::LtS | BinOpV1::LtU => 3nat,
+            _ => 0nat,
+        },
 {
+    reveal(spec_emit_binop_mem_r11);
     match bop {
         BinOpV1::Add => { lemma_decode_rex_sib4(code, pos, 0x4Bu8, 0x03u8, 0x04u8, 0xC3u8); lemma_bf_one(code, pos, 4); 1nat }
         BinOpV1::Sub => { lemma_decode_rex_sib4(code, pos, 0x4Bu8, 0x2Bu8, 0x04u8, 0xC3u8); lemma_bf_one(code, pos, 4); 1nat }
@@ -5118,6 +7690,7 @@ proof fn lemma_op_setconst_admit(
         n == 2nat,
         prove_aligned ==> spec_admit_aligned(code, pos),
 {
+    reveal(spec_emit_op);
     let op_end = pos + 18;
     lemma_matches_split(code, pos, spec_emit_mov_rax_imm64(val), spec_emit_store_reg(dst));
     lemma_decode_mov_rax_imm64(code, pos, val);
@@ -5146,6 +7719,7 @@ proof fn lemma_op_fill_admit(
         n == 8nat,
         prove_aligned ==> spec_admit_aligned(code, pos),
 {
+    reveal(spec_emit_op);
     let s1 = spec_emit_load_ctx_ptr(0x89u8, ((dst as int) * 8) as u32);
     let s2 = spec_emit_load_reg(val_reg);
     let s3 = seq![0x4Du8, 0x31u8, 0xC0u8];
@@ -5196,9 +7770,11 @@ proof fn lemma_op_mapun_admit(
         ),
     ensures
         spec_steps(code, pos, pos + spec_emit_op(OpV1::MapUn { dst, src, op: uop }).len(), n),
-        n <= MAX_V1_OP_INSNS as nat,
+        n == spec_op_insn_count(OpV1::MapUn { dst, src, op: uop }),
         prove_aligned ==> spec_admit_aligned(code, pos),
 {
+    reveal(spec_emit_unop_alu);
+    reveal(spec_emit_op);
     let s1 = spec_emit_load_ctx_ptr(0x89u8, ((dst as int) * 8) as u32);
     let s2 = spec_emit_load_ctx_ptr(0x91u8, ((src as int) * 8) as u32);
     let s3 = seq![0x4Du8, 0x31u8, 0xC0u8];
@@ -5247,12 +7823,298 @@ proof fn lemma_op_mapun_admit(
     n_body + 7nat
 }
 
+proof fn lemma_q16_part1_bf(code: Seq<u8>, pos: int)
+    requires
+        code.len() <= MAX_BLOCK_BYTES,
+        matches_at(code, pos, spec_q16_part1()),
+    ensures
+        spec_bf_steps(code, pos, pos + 35, 7nat),
+{
+    reveal(spec_q16_part1);
+    let p1 = seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8];
+    let p2 = seq![0x48u8, 0x89u8, 0xC1u8];
+    let p3 = seq![0x48u8, 0xC1u8, 0xE1u8, 32u8];
+    let p4 = seq![0x48u8, 0xC1u8, 0xE9u8, 32u8];
+    let p5 = spec_emit_stack_disp32(0x89u8, 0x8Cu8, SCRATCH_A0_OFF);
+    let p6 = seq![0x48u8, 0xC1u8, 0xF8u8, 32u8];
+    let p7 = spec_emit_stack_disp32(0x89u8, 0x84u8, SCRATCH_A1_OFF);
+    let c2 = p1 + p2;
+    let c3 = c2 + p3;
+    let c4 = c3 + p4;
+    let c5 = c4 + p5;
+    let c6 = c5 + p6;
+    lemma_matches_split(code, pos, c6, p7);
+    lemma_matches_split(code, pos, c5, p6);
+    lemma_matches_split(code, pos, c4, p5);
+    lemma_matches_split(code, pos, c3, p4);
+    lemma_matches_split(code, pos, c2, p3);
+    lemma_matches_split(code, pos, p1, p2);
+
+    lemma_decode_rex_sib4(code, pos, 0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8);
+    lemma_decode_rex_reg3(code, pos + 4, 0x48u8, 0x89u8, 0xC1u8);
+    lemma_decode_shift_imm4(code, pos + 7, 0xE1u8, 32u8);
+    lemma_decode_shift_imm4(code, pos + 11, 0xE9u8, 32u8);
+    lemma_decode_stack_disp32_8(code, pos + 15, 0x89u8, 0x8Cu8, SCRATCH_A0_OFF);
+    lemma_decode_shift_imm4(code, pos + 23, 0xF8u8, 32u8);
+    lemma_decode_stack_disp32_8(code, pos + 27, 0x89u8, 0x84u8, SCRATCH_A1_OFF);
+
+    lemma_bf_zero(code, pos + 35);
+    lemma_bf_cons(code, pos + 27, 8, pos + 35, 0nat);
+    lemma_bf_cons(code, pos + 23, 4, pos + 35, 1nat);
+    lemma_bf_cons(code, pos + 15, 8, pos + 35, 2nat);
+    lemma_bf_cons(code, pos + 11, 4, pos + 35, 3nat);
+    lemma_bf_cons(code, pos + 7, 4, pos + 35, 4nat);
+    lemma_bf_cons(code, pos + 4, 3, pos + 35, 5nat);
+    lemma_bf_cons(code, pos, 4, pos + 35, 6nat);
+}
+
+proof fn lemma_q16_part2_bf(code: Seq<u8>, pos: int)
+    requires
+        code.len() <= MAX_BLOCK_BYTES,
+        matches_at(code, pos, spec_q16_part2()),
+    ensures
+        spec_bf_steps(code, pos, pos + 35, 7nat),
+{
+    reveal(spec_q16_part2);
+    let p1 = seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC3u8];
+    let p2 = seq![0x48u8, 0x89u8, 0xC1u8];
+    let p3 = seq![0x48u8, 0xC1u8, 0xE1u8, 32u8];
+    let p4 = seq![0x48u8, 0xC1u8, 0xE9u8, 32u8];
+    let p5 = spec_emit_stack_disp32(0x89u8, 0x8Cu8, SCRATCH_B0_OFF);
+    let p6 = seq![0x48u8, 0xC1u8, 0xF8u8, 32u8];
+    let p7 = spec_emit_stack_disp32(0x89u8, 0x84u8, SCRATCH_B1_OFF);
+    let c2 = p1 + p2;
+    let c3 = c2 + p3;
+    let c4 = c3 + p4;
+    let c5 = c4 + p5;
+    let c6 = c5 + p6;
+    lemma_matches_split(code, pos, c6, p7);
+    lemma_matches_split(code, pos, c5, p6);
+    lemma_matches_split(code, pos, c4, p5);
+    lemma_matches_split(code, pos, c3, p4);
+    lemma_matches_split(code, pos, c2, p3);
+    lemma_matches_split(code, pos, p1, p2);
+
+    lemma_decode_rex_sib4(code, pos, 0x4Bu8, 0x8Bu8, 0x04u8, 0xC3u8);
+    lemma_decode_rex_reg3(code, pos + 4, 0x48u8, 0x89u8, 0xC1u8);
+    lemma_decode_shift_imm4(code, pos + 7, 0xE1u8, 32u8);
+    lemma_decode_shift_imm4(code, pos + 11, 0xE9u8, 32u8);
+    lemma_decode_stack_disp32_8(code, pos + 15, 0x89u8, 0x8Cu8, SCRATCH_B0_OFF);
+    lemma_decode_shift_imm4(code, pos + 23, 0xF8u8, 32u8);
+    lemma_decode_stack_disp32_8(code, pos + 27, 0x89u8, 0x84u8, SCRATCH_B1_OFF);
+
+    lemma_bf_zero(code, pos + 35);
+    lemma_bf_cons(code, pos + 27, 8, pos + 35, 0nat);
+    lemma_bf_cons(code, pos + 23, 4, pos + 35, 1nat);
+    lemma_bf_cons(code, pos + 15, 8, pos + 35, 2nat);
+    lemma_bf_cons(code, pos + 11, 4, pos + 35, 3nat);
+    lemma_bf_cons(code, pos + 7, 4, pos + 35, 4nat);
+    lemma_bf_cons(code, pos + 4, 3, pos + 35, 5nat);
+    lemma_bf_cons(code, pos, 4, pos + 35, 6nat);
+}
+
+proof fn lemma_q16_part3_bf(code: Seq<u8>, pos: int)
+    requires
+        code.len() <= MAX_BLOCK_BYTES,
+        matches_at(code, pos, spec_q16_part3()),
+    ensures
+        spec_bf_steps(code, pos, pos + 37, 6nat),
+{
+    reveal(spec_q16_part3);
+    let p1 = spec_emit_imul_stack(0x8Cu8, SCRATCH_A0_OFF);
+    let p2 = seq![0x48u8, 0xC1u8, 0xE9u8, 16u8];
+    let p3 = spec_emit_imul_stack(0x84u8, SCRATCH_A1_OFF);
+    let p4 = seq![0x48u8, 0xC1u8, 0xE0u8, 48u8];
+    let p5 = seq![0x48u8, 0x01u8, 0xC8u8];
+    let p6 = spec_emit_stack_disp32(0x89u8, 0x84u8, SCRATCH_ACC_OFF);
+    let c2 = p1 + p2;
+    let c3 = c2 + p3;
+    let c4 = c3 + p4;
+    let c5 = c4 + p5;
+    lemma_matches_split(code, pos, c5, p6);
+    lemma_matches_split(code, pos, c4, p5);
+    lemma_matches_split(code, pos, c3, p4);
+    lemma_matches_split(code, pos, c2, p3);
+    lemma_matches_split(code, pos, p1, p2);
+
+    lemma_decode_imul_stack9(code, pos, 0x8Cu8, SCRATCH_A0_OFF);
+    lemma_decode_shift_imm4(code, pos + 9, 0xE9u8, 16u8);
+    lemma_decode_imul_stack9(code, pos + 13, 0x84u8, SCRATCH_A1_OFF);
+    lemma_decode_shift_imm4(code, pos + 22, 0xE0u8, 48u8);
+    lemma_decode_rex_reg3(code, pos + 26, 0x48u8, 0x01u8, 0xC8u8);
+    lemma_decode_stack_disp32_8(code, pos + 29, 0x89u8, 0x84u8, SCRATCH_ACC_OFF);
+
+    lemma_bf_zero(code, pos + 37);
+    lemma_bf_cons(code, pos + 29, 8, pos + 37, 0nat);
+    lemma_bf_cons(code, pos + 26, 3, pos + 37, 1nat);
+    lemma_bf_cons(code, pos + 22, 4, pos + 37, 2nat);
+    lemma_bf_cons(code, pos + 13, 9, pos + 37, 3nat);
+    lemma_bf_cons(code, pos + 9, 4, pos + 37, 4nat);
+    lemma_bf_cons(code, pos, 9, pos + 37, 5nat);
+}
+
+proof fn lemma_q16_part4_bf(code: Seq<u8>, pos: int)
+    requires
+        code.len() <= MAX_BLOCK_BYTES,
+        matches_at(code, pos, spec_q16_part4()),
+    ensures
+        spec_bf_steps(code, pos, pos + 53, 8nat),
+{
+    reveal(spec_q16_part4);
+    let p1 = spec_emit_stack_disp32(0x8Bu8, 0x84u8, SCRATCH_A0_OFF);
+    let p2 = spec_emit_imul_stack(0x84u8, SCRATCH_B1_OFF);
+    let p3 = spec_emit_stack_disp32(0x8Bu8, 0x8Cu8, SCRATCH_A1_OFF);
+    let p4 = spec_emit_imul_stack(0x8Cu8, SCRATCH_B0_OFF);
+    let p5 = seq![0x48u8, 0x01u8, 0xC8u8];
+    let p6 = seq![0x48u8, 0xC1u8, 0xE0u8, 16u8];
+    let p7 = spec_emit_stack_disp32(0x03u8, 0x84u8, SCRATCH_ACC_OFF);
+    let p8 = seq![0x4Bu8, 0x89u8, 0x04u8, 0xC1u8];
+    let c2 = p1 + p2;
+    let c3 = c2 + p3;
+    let c4 = c3 + p4;
+    let c5 = c4 + p5;
+    let c6 = c5 + p6;
+    let c7 = c6 + p7;
+    lemma_matches_split(code, pos, c7, p8);
+    lemma_matches_split(code, pos, c6, p7);
+    lemma_matches_split(code, pos, c5, p6);
+    lemma_matches_split(code, pos, c4, p5);
+    lemma_matches_split(code, pos, c3, p4);
+    lemma_matches_split(code, pos, c2, p3);
+    lemma_matches_split(code, pos, p1, p2);
+
+    lemma_decode_stack_disp32_8(code, pos, 0x8Bu8, 0x84u8, SCRATCH_A0_OFF);
+    lemma_decode_imul_stack9(code, pos + 8, 0x84u8, SCRATCH_B1_OFF);
+    lemma_decode_stack_disp32_8(code, pos + 17, 0x8Bu8, 0x8Cu8, SCRATCH_A1_OFF);
+    lemma_decode_imul_stack9(code, pos + 25, 0x8Cu8, SCRATCH_B0_OFF);
+    lemma_decode_rex_reg3(code, pos + 34, 0x48u8, 0x01u8, 0xC8u8);
+    lemma_decode_shift_imm4(code, pos + 37, 0xE0u8, 16u8);
+    lemma_decode_stack_disp32_8(code, pos + 41, 0x03u8, 0x84u8, SCRATCH_ACC_OFF);
+    lemma_decode_rex_sib4(code, pos + 49, 0x4Bu8, 0x89u8, 0x04u8, 0xC1u8);
+
+    lemma_bf_zero(code, pos + 53);
+    lemma_bf_cons(code, pos + 49, 4, pos + 53, 0nat);
+    lemma_bf_cons(code, pos + 41, 8, pos + 53, 1nat);
+    lemma_bf_cons(code, pos + 37, 4, pos + 53, 2nat);
+    lemma_bf_cons(code, pos + 34, 3, pos + 53, 3nat);
+    lemma_bf_cons(code, pos + 25, 9, pos + 53, 4nat);
+    lemma_bf_cons(code, pos + 17, 8, pos + 53, 5nat);
+    lemma_bf_cons(code, pos + 8, 9, pos + 53, 6nat);
+    lemma_bf_cons(code, pos, 8, pos + 53, 7nat);
+}
+
+proof fn lemma_q16_body_bf(code: Seq<u8>, pos: int)
+    requires
+        code.len() <= MAX_BLOCK_BYTES,
+        matches_at(code, pos, spec_emit_q16_mul_wide_body()),
+    ensures
+        spec_bf_steps(code, pos, pos + 160, 28nat),
+{
+    reveal(spec_emit_q16_mul_wide_body);
+    lemma_q16_body_len();
+    let q1 = spec_q16_part1();
+    let q2 = spec_q16_part2();
+    let q3 = spec_q16_part3();
+    let q4 = spec_q16_part4();
+    lemma_matches_split(code, pos, q1 + q2 + q3, q4);
+    lemma_matches_split(code, pos, q1 + q2, q3);
+    lemma_matches_split(code, pos, q1, q2);
+    lemma_q16_part1_bf(code, pos);
+    lemma_q16_part2_bf(code, pos + 35);
+    lemma_q16_part3_bf(code, pos + 70);
+    lemma_q16_part4_bf(code, pos + 107);
+    lemma_bf_concat(code, pos, pos + 35, pos + 70, 7nat, 7nat);
+    lemma_bf_concat(code, pos, pos + 70, pos + 107, 14nat, 6nat);
+    lemma_bf_concat(code, pos, pos + 107, pos + 160, 20nat, 8nat);
+}
+
+proof fn lemma_op_q16_mul_wide_admit(
+    code: Seq<u8>, pos: int, dst: u8, a: u8, b: u8, n_before: nat, prove_aligned: bool,
+) -> (n: nat)
+    requires
+        code.len() <= MAX_BLOCK_BYTES,
+        matches_at(code, pos, spec_emit_op(OpV1::MapBin { dst, a, b, op: BinOpV1::Q16MulWide })),
+        pos + spec_emit_op(OpV1::MapBin { dst, a, b, op: BinOpV1::Q16MulWide }).len() < code.len(),
+        prove_aligned ==> (
+            spec_steps(code, 0, pos, n_before)
+            && spec_admit_aligned(
+                code,
+                pos + spec_emit_op(OpV1::MapBin { dst, a, b, op: BinOpV1::Q16MulWide }).len(),
+            )
+        ),
+    ensures
+        spec_steps(code, pos, pos + spec_emit_op(OpV1::MapBin { dst, a, b, op: BinOpV1::Q16MulWide }).len(), n),
+        n == 38nat,
+        prove_aligned ==> spec_admit_aligned(code, pos),
+{
+    reveal(spec_emit_op);
+    lemma_q16_body_len();
+    let s0 = spec_emit_stack_disp32(0x89u8, 0x8Cu8, SCRATCH_RCX_OFF);
+    let s1 = spec_emit_load_ctx_ptr(0x89u8, ((dst as int) * 8) as u32);
+    let s2 = spec_emit_load_ctx_ptr(0x91u8, ((a as int) * 8) as u32);
+    let s3 = spec_emit_load_ctx_ptr(0x99u8, ((b as int) * 8) as u32);
+    let s4 = seq![0x4Du8, 0x31u8, 0xC0u8];
+    let body = spec_emit_q16_mul_wide_body();
+    let lp = spec_emit_row_loop(body);
+    let td = spec_emit_stack_disp32(0x8Bu8, 0x8Cu8, SCRATCH_RCX_OFF);
+    let hdr = pos + 32;
+    let loop_end = hdr + 177;
+    let op_end = loop_end + 8;
+
+    let c1 = s0 + s1;
+    let c2 = c1 + s2;
+    let c3 = c2 + s3;
+    let c4 = c3 + s4;
+    let c5 = c4 + lp;
+    lemma_matches_split(code, pos, c5, td);
+    lemma_matches_split(code, pos, c4, lp);
+    lemma_matches_split(code, pos, c3, s4);
+    lemma_matches_split(code, pos, c2, s3);
+    lemma_matches_split(code, pos, c1, s2);
+    lemma_matches_split(code, pos, s0, s1);
+
+    lemma_decode_stack_disp32_8(code, pos, 0x89u8, 0x8Cu8, SCRATCH_RCX_OFF);
+    lemma_decode_load_ctx_ptr(code, pos + 8, 0x89u8, ((dst as int) * 8) as u32);
+    lemma_decode_load_ctx_ptr(code, pos + 15, 0x91u8, ((a as int) * 8) as u32);
+    lemma_decode_load_ctx_ptr(code, pos + 22, 0x99u8, ((b as int) * 8) as u32);
+    lemma_decode_rex_reg3(code, pos + 29, 0x4Du8, 0x31u8, 0xC0u8);
+    lemma_bf_zero(code, hdr);
+    lemma_bf_cons(code, pos + 29, 3, hdr, 0nat);
+    lemma_bf_cons(code, pos + 22, 7, hdr, 1nat);
+    lemma_bf_cons(code, pos + 15, 7, hdr, 2nat);
+    lemma_bf_cons(code, pos + 8, 7, hdr, 3nat);
+    lemma_bf_cons(code, pos, 8, hdr, 4nat);
+    lemma_bf_to_steps(code, pos, hdr, 5nat);
+
+    lemma_split_row_loop(code, hdr, body);
+    lemma_q16_body_bf(code, hdr + 9);
+    lemma_row_loop_steps(code, hdr, body, 28nat);
+
+    lemma_decode_stack_disp32_8(code, loop_end, 0x8Bu8, 0x8Cu8, SCRATCH_RCX_OFF);
+    lemma_bf_one(code, loop_end, 8);
+    lemma_bf_to_steps(code, loop_end, op_end, 1nat);
+
+    lemma_steps_concat(code, pos, hdr, loop_end, 5nat, 32nat);
+    lemma_steps_concat(code, pos, loop_end, op_end, 37nat, 1nat);
+    if prove_aligned {
+        lemma_steps_concat(code, 0, pos, hdr, n_before, 5nat);
+        lemma_steps_concat(code, 0, hdr, loop_end, n_before + 5nat, 32nat);
+        lemma_steps_implies_is_start(code, 0, hdr, n_before + 5nat);
+        lemma_steps_implies_is_start(code, 0, loop_end, n_before + 37nat);
+        lemma_bf_extend_aligned(code, loop_end, op_end, 1nat);
+        lemma_row_loop_extend_aligned(code, hdr, body, 28nat);
+        lemma_bf_extend_aligned(code, pos, hdr, 5nat);
+    }
+    38nat
+}
+
 proof fn lemma_op_mapbin_setup_bf(
     code: Seq<u8>, pos: int, dst: u8, a: u8, b: u8, bop: BinOpV1,
 )
     requires
         code.len() <= MAX_BLOCK_BYTES,
         spec_binop_v1_supported(bop),
+        !matches!(bop, BinOpV1::Q16MulWide),
         matches_at(code, pos, spec_emit_op(OpV1::MapBin { dst, a, b, op: bop })),
     ensures ({
         let ld = seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8];
@@ -5264,6 +8126,7 @@ proof fn lemma_op_mapbin_setup_bf(
         &&& body.len() <= 26
     }),
 {
+    reveal(spec_emit_op);
     let s1 = spec_emit_load_ctx_ptr(0x89u8, ((dst as int) * 8) as u32);
     let s2 = spec_emit_load_ctx_ptr(0x91u8, ((a as int) * 8) as u32);
     let s3 = spec_emit_load_ctx_ptr(0x99u8, ((b as int) * 8) as u32);
@@ -5287,24 +8150,25 @@ proof fn lemma_op_mapbin_setup_bf(
     lemma_bf_cons(code, pos + 14, 7, pos + 24, 1nat);
     lemma_bf_cons(code, pos + 7, 7, pos + 24, 2nat);
     lemma_bf_cons(code, pos, 7, pos + 24, 3nat);
-    match bop {
-        BinOpV1::Add | BinOpV1::Sub | BinOpV1::Mul | BinOpV1::And | BinOpV1::Or
-        | BinOpV1::Xor | BinOpV1::Eq | BinOpV1::LtS | BinOpV1::LtU => {}
-        _ => {}
-    }
+    reveal(spec_emit_binop_mem_r11);
 }
 
 proof fn lemma_op_mapbin_body_bf(code: Seq<u8>, pos: int, bop: BinOpV1) -> (n: nat)
     requires
         code.len() <= MAX_BLOCK_BYTES,
         spec_binop_v1_supported(bop),
+        !matches!(bop, BinOpV1::Q16MulWide),
         matches_at(code, pos,
             seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]
                 + spec_emit_binop_mem_r11(bop)
                 + seq![0x4Bu8, 0x89u8, 0x04u8, 0xC1u8]),
     ensures
         spec_bf_steps(code, pos, pos + 8 + spec_emit_binop_mem_r11(bop).len(), n),
-        n <= 5nat,
+        n == match bop {
+            BinOpV1::Add | BinOpV1::Sub | BinOpV1::Mul | BinOpV1::And | BinOpV1::Or | BinOpV1::Xor => 3nat,
+            BinOpV1::Eq | BinOpV1::LtS | BinOpV1::LtU => 5nat,
+            _ => 0nat,
+        },
 {
     let ld = seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8];
     let alu = spec_emit_binop_mem_r11(bop);
@@ -5335,9 +8199,13 @@ proof fn lemma_op_mapbin_admit(
         ),
     ensures
         spec_steps(code, pos, pos + spec_emit_op(OpV1::MapBin { dst, a, b, op: bop }).len(), n),
-        n <= MAX_V1_OP_INSNS as nat,
+        n == spec_op_insn_count(OpV1::MapBin { dst, a, b, op: bop }),
         prove_aligned ==> spec_admit_aligned(code, pos),
 {
+    if matches!(bop, BinOpV1::Q16MulWide) {
+        return lemma_op_q16_mul_wide_admit(code, pos, dst, a, b, n_before, prove_aligned);
+    }
+    reveal(spec_emit_op);
     let ld = seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8];
     let alu = spec_emit_binop_mem_r11(bop);
     let st = seq![0x4Bu8, 0x89u8, 0x04u8, 0xC1u8];
@@ -5378,6 +8246,7 @@ proof fn lemma_op_mapselect_admit(
         n == 15nat,
         prove_aligned ==> spec_admit_aligned(code, pos),
 {
+    reveal(spec_emit_op);
     let s1 = spec_emit_load_ctx_ptr(0x89u8, ((dst as int) * 8) as u32);
     let s2 = seq![0x4Du8, 0x31u8, 0xC0u8];
     let body = spec_emit_load_ctx_ptr(0x91u8, ((cond as int) * 8) as u32)
@@ -5433,6 +8302,7 @@ proof fn lemma_op_reduce_admit(
         n == 9nat,
         prove_aligned ==> spec_admit_aligned(code, pos),
 {
+    reveal(spec_emit_op);
     let s1 = spec_emit_load_ctx_ptr(0x91u8, ((src as int) * 8) as u32);
     let s2 = seq![0x48u8, 0x31u8, 0xC0u8];
     let s3 = seq![0x4Du8, 0x31u8, 0xC0u8];
@@ -5498,7 +8368,7 @@ proof fn lemma_op_admit(
         ),
     ensures
         spec_steps(code, pos, pos + spec_emit_op(op).len(), n),
-        n <= MAX_V1_OP_INSNS as nat,
+        n == spec_op_insn_count(op),
         prove_aligned ==> spec_admit_aligned(code, pos),
 {
     match op {
@@ -5521,7 +8391,7 @@ proof fn lemma_ops_prefix_steps(code: Seq<u8>, prog: Seq<OpV1>, k: int, base: in
         base + spec_emit_ops_prefix(prog, k).len() < code.len(),
     ensures
         spec_steps(code, base, base + spec_emit_ops_prefix(prog, k).len(), n),
-        n <= (MAX_V1_OP_INSNS as nat) * (k as nat),
+        n == spec_ops_prefix_insn_count(prog, k),
     decreases k,
 {
     if k == 0 {
@@ -5579,7 +8449,7 @@ proof fn lemma_scalar_export_bf(
         matches_at(code, pos, spec_emit_scalar_export(has_scalar_export, export_scalar_reg)),
     ensures
         spec_bf_steps(code, pos, pos + spec_emit_scalar_export(has_scalar_export, export_scalar_reg).len(), n),
-        n <= 3nat,
+        n == if has_scalar_export { 3nat } else { 0nat },
 {
     if has_scalar_export {
         let e1 = spec_emit_load_ctx_ptr(0x91u8, ATTEMPT_CTX_SCALAR_OUT_OFF);
@@ -5645,6 +8515,7 @@ proof fn lemma_prog_steps_from_sections(
     requires
         1 <= prog.len() <= MAX_V1_EMIT_OPS,
         forall|i: int| 0 <= i < prog.len() ==> spec_op_v1_supported(#[trigger] prog[i]),
+        spec_prog_insn_count(prog, has_scalar_export) <= MAX_BLOCK_INSNS as nat,
         b.len() <= MAX_BLOCK_BYTES,
         b.len() == 7 + spec_emit_ops_prefix(prog, prog.len() as int).len()
             + spec_emit_scalar_export(has_scalar_export, export_scalar_reg).len() + 9,
@@ -5662,6 +8533,7 @@ proof fn lemma_prog_steps_from_sections(
         ),
     ensures
         spec_steps(b, 0, b.len() - 2, total_before_ud2),
+        total_before_ud2 + 1nat == spec_prog_insn_count(prog, has_scalar_export),
         total_before_ud2 + 1nat <= MAX_V1_PROG_BOUND_INSNS as nat,
 {
     let pos_ops: int = 7;
@@ -5735,12 +8607,12 @@ proof fn lemma_prog_aligned_from_sections(
     lemma_bf_extend_aligned(b, 0, pos_ops, 1nat);
 }
 
-/// Universal Validator Admission Theorem for the Step 7 Ring-3 IR v1 Compiler:
+/// Universal Validator Admission Theorem for the Step 7 / Step 8A Ring-3 IR v1 Compiler:
 /// For EVERY program accepted by `spec_prog_v1_subset_ok`, the deterministic emitted byte
 /// stream `spec_emit_prog_v1(prog, has_scalar_export, export_scalar_reg)` satisfies ALL
 /// mathematical admission predicates of `verified/validator.rs` (`spec_stream_valid` within
-/// `<= 486 <= 512` instructions, `spec_stream_branches_aligned`, `!spec_stream_uses_avx2`,
-/// byte bound `<= 2,338 <= 4,096`, and trailing `ud2` `0x0F 0x0B`).
+/// `<= 512` instructions, `spec_stream_branches_aligned`, `!spec_stream_uses_avx2`,
+/// byte bound `<= 4,096`, and trailing `ud2` `0x0F 0x0B`).
 pub proof fn lemma_emit_v1_universally_admitted(
     prog: Seq<OpV1>,
     ro_input_mask: u16,
@@ -5771,5 +8643,11 @@ pub proof fn lemma_emit_v1_universally_admitted(
 } // mod val_admit
 
 pub use self::emit_core::*;
+pub use self::refine_core::{
+    spec_decode_le32_at, spec_decode_le64_at, spec_rel32_signed, spec_stack_matches_regs,
+    spec_uniform_regions_wf, spec_v1_x86_run, spec_v1_x86_step, V1X86State, Val64,
+};
+pub use self::refine_q16::lemma_q16_mul_wide_limbs_exact;
 pub use self::refine::*;
+pub use self::refine_chunks::*;
 pub use self::val_admit::*;

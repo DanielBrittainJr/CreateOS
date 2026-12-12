@@ -23,6 +23,13 @@ pub struct CheckOptions {
 }
 
 #[derive(Clone, Debug)]
+pub struct ResolvedScalar {
+    pub agg: crate::ast::BeatScalarAgg,
+    pub lets: Vec<ResolvedLet>,
+    pub expr: ResolvedExpr,
+}
+
+#[derive(Clone, Debug)]
 pub struct ResolvedSchema {
     pub name: String,
     pub is_table: bool,
@@ -202,6 +209,9 @@ pub struct ResolvedBlock {
 #[derive(Clone, Debug)]
 pub struct ResolvedBeat {
     pub name: String,
+    pub scalar_export_name: Option<String>,
+    pub scalar_export_span: Option<Span>,
+    pub scalar_body: Option<ResolvedScalar>,
     pub step_block_indices: Vec<usize>,
     /// Concrete per-step resolved blocks (including verified `__commit_*` steps) for beats using v1 blocks.
     pub v1_steps: Option<Vec<ResolvedBlock>>,
@@ -231,6 +241,19 @@ pub fn resolve_program(
     ast: &ProgramAst,
     opts: CheckOptions,
 ) -> Result<ResolvedProgram, Diagnostic> {
+    // Scalar beats have no legacy physical representation. Keep their logical
+    // columns intact until lower_program reports E0304 or run-v1 assigns regions.
+    let scalar = ast.items.iter().any(|item| matches!(item, TopItem::Beat(b) if b.scalar_export.is_some()));
+    resolve_program_inner(ast, opts, scalar)
+}
+
+pub fn resolve_source_v1(ast: &ProgramAst) -> Result<ResolvedProgram, Diagnostic> {
+    resolve_program_inner(ast, CheckOptions::default(), true)
+}
+
+fn resolve_program_inner(
+    ast: &ProgramAst, opts: CheckOptions, logical: bool,
+) -> Result<ResolvedProgram, Diagnostic> {
     let mut const_decls: Vec<&ConstDecl> = Vec::new();
     let mut schemas: Vec<&SchemaDecl> = Vec::new();
     let mut block_decls: Vec<&BlockDecl> = Vec::new();
@@ -245,7 +268,7 @@ pub fn resolve_program(
         }
     }
 
-    let consts = resolve_consts(&const_decls)?;
+    let consts = resolve_consts(&const_decls, logical)?;
 
     if schemas.is_empty() {
         return Err(Diagnostic::error(
@@ -280,7 +303,9 @@ pub fn resolve_program(
 
     // Allocate shadow physical slots for any logical columns updated via v1 `update`
     // or written by a plain v1 `write` before a `read prev(...)` in any named beat.
-    allocate_v1_shadow_slots(&mut schema, &block_decls, &beat_decls)?;
+    if !logical {
+        allocate_v1_shadow_slots(&mut schema, &block_decls, &beat_decls)?;
+    }
 
     let mut warnings = Vec::new();
 
@@ -294,7 +319,11 @@ pub fn resolve_program(
                 b.name_span,
             ));
         }
-        let rb = resolve_block(b, &schema, &consts, opts, &mut warnings)?;
+        let rb = if b.v1.is_some() {
+            resolve_v1_block(b, &schema, &consts, opts, &mut warnings, logical)?
+        } else {
+            resolve_block(b, &schema, &consts, opts, &mut warnings)?
+        };
         block_index.insert(b.name.clone(), blocks.len());
         blocks.push(rb);
     }
@@ -309,7 +338,7 @@ pub fn resolve_program(
                 bt.name_span,
             ));
         }
-        let rbt = resolve_beat(bt, &schema, &blocks, &block_index, opts, &mut warnings)?;
+        let rbt = resolve_beat(bt, &schema, &blocks, &block_index, &consts, opts, &mut warnings, logical)?;
         beats.push(rbt);
     }
 
@@ -333,7 +362,7 @@ pub fn resolve_program(
 
     // Finalize standalone block expressions (CurrColRef/PrevColRef -> concrete ColRef)
     for b in &mut blocks {
-        if b.is_v1 {
+        if b.is_v1 && !logical {
             finalize_standalone_v1_block(b);
         }
     }
@@ -346,7 +375,7 @@ pub fn resolve_program(
     })
 }
 
-fn resolve_consts(decls: &[&ConstDecl]) -> Result<HashMap<String, (u64, ExprTy)>, Diagnostic> {
+fn resolve_consts(decls: &[&ConstDecl], wide: bool) -> Result<HashMap<String, (u64, ExprTy)>, Diagnostic> {
     let mut consts: HashMap<String, (u64, ExprTy)> = HashMap::new();
     for c in decls {
         if consts.contains_key(&c.name) {
@@ -356,7 +385,7 @@ fn resolve_consts(decls: &[&ConstDecl]) -> Result<HashMap<String, (u64, ExprTy)>
                 c.name_span,
             ));
         }
-        let val = eval_const_expr(&c.expr, &consts)?;
+        let val = eval_const_expr(&c.expr, &consts, wide)?;
         consts.insert(c.name.clone(), val);
     }
     Ok(consts)
@@ -365,6 +394,7 @@ fn resolve_consts(decls: &[&ConstDecl]) -> Result<HashMap<String, (u64, ExprTy)>
 fn eval_const_expr(
     expr: &Expr,
     consts: &HashMap<String, (u64, ExprTy)>,
+    wide: bool,
 ) -> Result<(u64, ExprTy), Diagnostic> {
     match &expr.kind {
         ExprKind::IntLit(v) => Ok((*v, ExprTy::Untyped)),
@@ -377,7 +407,7 @@ fn eval_const_expr(
             )
         }),
         ExprKind::Unary { op, expr: inner } => {
-            let (v, ty) = eval_const_expr(inner, consts)?;
+            let (v, ty) = eval_const_expr(inner, consts, wide)?;
             match op {
                 UnaryOp::Neg => Ok((
                     0u64.wrapping_sub(v),
@@ -387,8 +417,8 @@ fn eval_const_expr(
             }
         }
         ExprKind::Binary { op, lhs, rhs } => {
-            let (a, ta) = eval_const_expr(lhs, consts)?;
-            let (b, tb) = eval_const_expr(rhs, consts)?;
+            let (a, ta) = eval_const_expr(lhs, consts, wide)?;
+            let (b, tb) = eval_const_expr(rhs, consts, wide)?;
             let tm = ta.merge(tb);
             let res = match op {
                 BinOp::Add => {
@@ -413,7 +443,18 @@ fn eval_const_expr(
                 }
                 BinOp::Mul => {
                     if ta.is_q16() && tb.is_q16() {
-                        ((((a as i64).wrapping_mul(b as i64)) >> 16) as u64, ExprTy::Q16)
+                        let wide_res = block_ir_v1::total_q16_mul_wide(a as i64, b as i64);
+                        if !wide {
+                            let narrow = (a as i64).wrapping_mul(b as i64) >> 16;
+                            if narrow != wide_res {
+                                return Err(Diagnostic::error(
+                                    "E0232",
+                                    format!("legacy v0 narrow q16 constant product ({narrow}) differs from IR v1 Q16MulWide ({wide_res}). Use `blockc run-v1`"),
+                                    expr.span,
+                                ));
+                            }
+                        }
+                        (wide_res as u64, ExprTy::Q16)
                     } else {
                         (a.wrapping_mul(b), tm)
                     }
@@ -459,7 +500,16 @@ fn eval_const_expr(
                     ));
                 }
             };
+            if wide && matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Sar) {
+                return Err(Diagnostic::error("E0402", "Ring-3 v1 does not support shifts", expr.span));
+            }
             Ok(res)
+        }
+        ExprKind::Call { name, args } if wide && name == "q16_mul" && args.len() == 2 => {
+            let (a, ta) = eval_const_expr(&args[0], consts, wide)?;
+            let (b, tb) = eval_const_expr(&args[1], consts, wide)?;
+            let ty = if ta.merge(tb).is_q16() { ExprTy::Q16 } else { ExprTy::I64 };
+            Ok((block_ir_v1::total_q16_mul_wide(a as i64, b as i64) as u64, ty))
         }
         _ => Err(Diagnostic::error(
             "E0227",
@@ -694,9 +744,6 @@ fn resolve_block(
     opts: CheckOptions,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<ResolvedBlock, Diagnostic> {
-    if decl.v1.is_some() {
-        return resolve_v1_block(decl, schema, consts, opts, warnings);
-    }
 
     let mut declared_read_mask = 0u8;
     for (col_name, sp) in &decl.in_ports {
@@ -829,12 +876,13 @@ fn resolve_v1_block(
     consts: &HashMap<String, (u64, ExprTy)>,
     opts: CheckOptions,
     warnings: &mut Vec<Diagnostic>,
+    logical: bool,
 ) -> Result<ResolvedBlock, Diagnostic> {
     let v1 = decl.v1.as_ref().expect("v1 metadata");
 
     if v1.table_name != schema.name {
         return Err(Diagnostic::error(
-            "E0224",
+            if logical { "E0222" } else { "E0224" },
             format!(
                 "block `{}` iterates over unknown table `{}` (declared table is `{}`)",
                 decl.name, v1.table_name, schema.name
@@ -939,7 +987,7 @@ fn resolve_v1_block(
         read_prev_mask |= 1u8 << logical_write_col;
     }
 
-    let physical_write_col = if v1.is_update {
+    let physical_write_col = if v1.is_update && !logical {
         schema.logical_to_shadow[logical_write_col as usize]
             .expect("update column must have allocated shadow slot")
     } else {
@@ -1001,6 +1049,9 @@ fn resolve_v1_block(
         &mut used_logical_reads,
     )?;
     let out_col_ty = schema.col_types[logical_write_col as usize];
+    if logical && !out_col_ty.is_q16() && ret_ty.is_q16() {
+        return Err(Diagnostic::error("E0229", "cannot assign q16 to an integer column", decl.ret_expr.span));
+    }
     if out_col_ty.is_q16() && !ret_ty.is_q16() && !is_zero_literal(&ret_expr) {
         return Err(Diagnostic::error(
             "E0229",
@@ -1216,6 +1267,7 @@ fn resolve_expr_v0(
                 args,
                 expr.span,
                 block_name,
+                false,
                 |e, u| resolve_expr_v0(e, env, declared_read_mask, block_name, u),
                 used_read_mask,
             )
@@ -1417,6 +1469,7 @@ fn resolve_expr_v1(
             args,
             expr.span,
             block_name,
+            true,
             |e, u| {
                 resolve_expr_v1(
                     e,
@@ -1568,6 +1621,7 @@ fn resolve_call<F>(
     args: &[Expr],
     span: Span,
     block_name: &str,
+    v1: bool,
     mut rec: F,
     used_read_mask: &mut u8,
 ) -> Result<(ResolvedExpr, ExprTy), Diagnostic>
@@ -1637,6 +1691,22 @@ where
         arg_tys.push(ty);
         rargs.push(ra);
     }
+    // A zero first argument can be compatible with either bound while the
+    // bounds disagree. Check all three source operands against the merged type.
+    if matches!(name, "clamp" | "sclamp") && merged.is_q16() {
+        for (arg, ty) in args.iter().zip(&arg_tys) {
+            if !ty.is_q16() && !matches!(arg.kind, ExprKind::IntLit(0)) {
+                return Err(Diagnostic::error(
+                    "E0229",
+                    format!("FixedPointTypeMismatch: `{name}` with q16 requires q16 arguments or literal 0"),
+                    arg.span,
+                ));
+            }
+        }
+    }
+    if v1 && matches!(name, "slt" | "sgt" | "sle" | "sge" | "smin" | "smax") {
+        check_q16_pair_compat(name, &rargs[0], arg_tys[0], &rargs[1], arg_tys[1], span)?;
+    }
     let (kind, out_ty) = match name {
         "select" => {
             check_q16_pair_compat("select", &rargs[1], arg_tys[1], &rargs[2], arg_tys[2], span)?;
@@ -1666,8 +1736,6 @@ where
         "smax" => (BuiltinKind::Smax, if merged.is_q16() { ExprTy::Q16 } else { ExprTy::I64 }),
         "abs" => (BuiltinKind::Abs, if arg_tys[0].is_q16() { ExprTy::Q16 } else { ExprTy::I64 }),
         "clamp" => {
-            check_q16_pair_compat("clamp", &rargs[0], arg_tys[0], &rargs[1], arg_tys[1], span)?;
-            check_q16_pair_compat("clamp", &rargs[0], arg_tys[0], &rargs[2], arg_tys[2], span)?;
             if merged.is_signed() {
                 (BuiltinKind::Sclamp, merged)
             } else {
@@ -1725,14 +1793,48 @@ fn finalize_standalone_v1_block(b: &mut ResolvedBlock) {
     }
 }
 
+fn resolve_scalar(
+    ex: &crate::ast::BeatScalarExport,
+    schema: &ResolvedSchema,
+    consts: &HashMap<String, (u64, ExprTy)>,
+) -> Result<ResolvedScalar, Diagnostic> {
+    if ex.table_name != schema.name || !schema.is_table {
+        return Err(Diagnostic::error("E0222", format!("unknown table `{}`", ex.table_name), ex.table_span));
+    }
+    let mut env: HashMap<_, _> =
+        consts.iter().map(|(name, &(v, ty))| (name.clone(), Binding::Const(v, ty))).collect();
+    // Both masks are open here only. Field selects beat-end, explicit Prev selects beat-start.
+    let resolve = |expr: &Expr, env: &HashMap<String, Binding>| {
+        resolve_expr_v1(expr, env, schema, &ex.row_name, u8::MAX, u8::MAX, &ex.name, &mut 0)
+    };
+    let mut lets = Vec::new();
+    for stmt in &ex.lets {
+        if env.contains_key(&stmt.name) || stmt.name == ex.row_name {
+            return Err(Diagnostic::error(
+                "E0210",
+                format!("duplicate binding `{}`", stmt.name),
+                stmt.name_span,
+            ));
+        }
+        let (rhs, ty) = resolve(&stmt.rhs, &env)?;
+        env.insert(stmt.name.clone(), Binding::Local(lets.len(), ty));
+        lets.push(ResolvedLet { name: stmt.name.clone(), rhs });
+    }
+    let (expr, _) = resolve(&ex.expr, &env)?;
+    Ok(ResolvedScalar { agg: ex.agg, lets, expr })
+}
+
 fn resolve_beat(
     decl: &BeatDecl,
     schema: &ResolvedSchema,
     blocks: &[ResolvedBlock],
     block_index: &HashMap<String, usize>,
+    consts: &HashMap<String, (u64, ExprTy)>,
     opts: CheckOptions,
     warnings: &mut Vec<Diagnostic>,
+    logical: bool,
 ) -> Result<ResolvedBeat, Diagnostic> {
+    let scalar_body = decl.scalar_export.as_ref().map(|ex| resolve_scalar(ex, schema, consts)).transpose()?;
     let mut step_block_indices = Vec::with_capacity(decl.steps.len());
     let mut any_v1 = false;
     let mut first_legacy_in_beat: Option<(usize, Span)> = None;
@@ -1777,6 +1879,9 @@ fn resolve_beat(
         return Ok(ResolvedBeat {
             name: decl.name.clone(),
             step_block_indices,
+            scalar_export_name: decl.scalar_export.as_ref().map(|e| e.name.clone()),
+            scalar_export_span: decl.scalar_export.as_ref().map(|e| e.span),
+            scalar_body,
             v1_steps: None,
             rbw_mask,
             written_mask,
@@ -1872,6 +1977,12 @@ fn resolve_beat(
             }
         }
 
+        if logical {
+            rbw_mask |= orig.v1_read_prev_mask | (orig.v1_read_curr_mask & !written_so_far);
+            written_so_far |= 1u8 << orig.v1_logical_write_col;
+            written_mask = written_so_far;
+            continue;
+        }
         let remapped_lets: Vec<ResolvedLet> = orig
             .lets
             .iter()
@@ -1993,8 +2104,11 @@ fn resolve_beat(
 
     Ok(ResolvedBeat {
         name: decl.name.clone(),
+        scalar_export_name: decl.scalar_export.as_ref().map(|e| e.name.clone()),
+        scalar_export_span: decl.scalar_export.as_ref().map(|e| e.span),
+        scalar_body,
         step_block_indices,
-        v1_steps: Some(concrete_steps),
+        v1_steps: if logical { None } else { Some(concrete_steps) },
         rbw_mask,
         written_mask,
         carry_mask,

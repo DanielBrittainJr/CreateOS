@@ -51,6 +51,8 @@ fn parse_cli_flags(sub: &str, args: &[String]) -> Result<CliFlags, String> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--strict-ports" | "--strict-pre" | "--dedup-reads" | "--no-opt" | "--no-fuse" | "--out"
+                if sub == "run-v1" => return Err(format!("unsupported run-v1 flag `{}`", args[i])),
             "--strict-ports" => strict_ports = true,
             "--strict-pre" => strict_pre = true,
             "--dedup-reads" => dedup_reads = true,
@@ -166,12 +168,33 @@ fn parse_q16_cli_value(raw: &str) -> Result<u64, String> {
         }
     }
     let denom = 10u128.pow(frac_digits);
-    let total = int_part * 65536u128 + (frac_num * 65536u128 + denom / 2) / denom;
-    if total > (i64::MAX as u128) {
+    let total = int_part.checked_mul(65536)
+        .and_then(|v| v.checked_add((frac_num * 65536 + denom / 2) / denom))
+        .ok_or_else(|| format!("q16 value `{raw}` overflows signed 64-bit range"))?;
+    if total > (i64::MAX as u128) + neg as u128 {
         return Err(format!("q16 value `{raw}` overflows signed 64-bit range"));
     }
     let bits = total as u64;
     Ok(if neg { 0u64.wrapping_sub(bits) } else { bits })
+}
+
+fn parse_init(cty: crate::ast::ColType, col_name: &str, raw: &str) -> Result<u64, String> {
+    Ok(match cty {
+        crate::ast::ColType::Q16 => parse_q16_cli_value(raw)?,
+        crate::ast::ColType::I64 => raw
+            .parse::<i64>()
+            .map(|v| v as u64)
+            .map_err(|_| format!("invalid i64 value `{raw}` for column `{col_name}`"))?,
+        crate::ast::ColType::U64 => {
+            if let Some(hex) = raw.strip_prefix("0x") {
+                u64::from_str_radix(hex, 16)
+                    .map_err(|_| format!("invalid hex u64 `{raw}` for `{col_name}`"))?
+            } else {
+                raw.parse::<u64>()
+                    .map_err(|_| format!("invalid u64 value `{raw}` for `{col_name}`"))?
+            }
+        }
+    })
 }
 
 fn init_guarded_table(flags: &CliFlags, lowered: &LoweredProgram) -> Result<GuardedTable, String> {
@@ -191,22 +214,7 @@ fn init_guarded_table(flags: &CliFlags, lowered: &LoweredProgram) -> Result<Guar
             if r >= MAX_ROWS {
                 return Err(format!("--init `{col_name}` exceeds MAX_ROWS ({MAX_ROWS})"));
             }
-            let bits = match cty {
-                crate::ast::ColType::Q16 => parse_q16_cli_value(raw)?,
-                crate::ast::ColType::I64 => raw
-                    .parse::<i64>()
-                    .map(|v| v as u64)
-                    .map_err(|_| format!("invalid i64 value `{raw}` for column `{col_name}`"))?,
-                crate::ast::ColType::U64 => {
-                    if let Some(hex) = raw.strip_prefix("0x") {
-                        u64::from_str_radix(hex, 16)
-                            .map_err(|_| format!("invalid hex u64 `{raw}` for `{col_name}`"))?
-                    } else {
-                        raw.parse::<u64>()
-                            .map_err(|_| format!("invalid u64 value `{raw}` for `{col_name}`"))?
-                    }
-                }
-            };
+            let bits = parse_init(cty, col_name, raw)?;
             hw.cols[cid as usize][r] = bits;
         }
     }
@@ -373,8 +381,93 @@ pub fn cmd_compile(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub fn cmd_run_v1(args: &[String]) -> Result<(), String> {
+    use crate::run_v1::{active, locked, publisher, Runner};
+    use beat_pub::{MAX_PUB_COLS, MAX_PUB_ROWS};
+    let flags = parse_cli_flags("run-v1", args)?;
+    if flags.rows > MAX_PUB_ROWS {
+        return Err(format!("run-v1 accepts 0..={MAX_PUB_ROWS} rows per published beat"));
+    }
+    let src = read_source_bounded(&flags.path)?;
+    let ast = parse(&src).map_err(|d| d.render(&flags.path, &src))?;
+    let p = crate::lower_v1::compile_source_beat_v1(&ast, flags.beat.as_deref())
+        .map_err(|d| d.render(&flags.path, &src))?;
+    let mut cols = [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS];
+    if flags.inits.is_empty() {
+        let mut x = flags.seed ^ 0x9e37_79b9_7f4a_7c15;
+        for col in &mut cols[..p.cols.len()] {
+            for v in &mut col[..flags.rows] {
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                *v = x.wrapping_mul(0x2545_f491_4f6c_dd1d) as i64;
+            }
+        }
+    }
+    for (name, vals) in &flags.inits {
+        let i = p
+            .cols
+            .iter()
+            .position(|c| c.name == *name)
+            .ok_or_else(|| format!("unknown --init column `{name}`"))?;
+        if vals.len() > flags.rows {
+            return Err(format!("--init {name} exceeds --rows"));
+        }
+        for (r, raw) in vals.iter().enumerate() {
+            cols[i][r] = parse_init(p.cols[i].ty, name, raw)? as i64;
+        }
+    }
+    let host = publisher(cols, flags.rows, p.cols.len(), 0)?;
+    let mut runner = Runner::new(&ast, &p)?;
+    println!(
+        "{} | {} | {} rows | {} ops | {} chunks | SHA-256 {}",
+        p.name,
+        crate::lower_v1::Q16_MODE,
+        flags.rows,
+        p.whole_ops.len(),
+        p.chunks.len(),
+        format_hex(&p.program_digest).replace(' ', "")
+    );
+    println!(
+        "IR certificate at {MAX_PUB_ROWS} rows | work bound {} | model parallel span {}",
+        p.work_bound, p.model_parallel_span
+    );
+    for (i, chunk) in p.chunks.iter().enumerate() {
+        println!(
+            "  chunk {} | ops {:?} | {} bytes | {} instructions | scalar {}",
+            i + 1,
+            chunk.range,
+            chunk.emitted.len(),
+            chunk.emitted.insn_count(),
+            chunk.emitted.has_scalar_export()
+        );
+    }
+    let mut retired = active(&host)?.slot;
+    for _ in 0..flags.beats {
+        let (_, snapshot) = runner.attempt(&host, false)?;
+        locked(&host, |s| s.recycle_retired_slot(retired).map_err(|_| "slot recycle failed".into()))?;
+        retired = snapshot.slot;
+        println!("beat {} | cursor {} | AST = IR v1 = live x86-64", snapshot.version, snapshot.cursor);
+        for (i, c) in p.cols.iter().enumerate() {
+            let values = &snapshot.cols[i][..snapshot.nrows];
+            match c.ty {
+                crate::ast::ColType::U64 => {
+                    println!("  {} = {:?}", c.name, values.iter().map(|&x| x as u64).collect::<Vec<_>>())
+                }
+                crate::ast::ColType::Q16 => println!("  {} (Q16 raw) = {values:?}", c.name),
+                crate::ast::ColType::I64 => println!("  {} = {values:?}", c.name),
+            }
+        }
+        if let Some(name) = &p.scalar_export {
+            println!("  export {name} = {}", snapshot.scalar_export);
+        }
+    }
+    Ok(())
+}
+
 pub fn cmd_run(args: &[String]) -> Result<(), String> {
     let flags = parse_cli_flags("run", args)?;
+    println!("q16=narrow-v0");
     let (_, _, lowered) = load_and_lower(&flags)?;
     print_permission_card(&lowered);
 

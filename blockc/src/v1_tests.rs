@@ -2707,6 +2707,7 @@ fn fmt_emit_v1_err(e: EmitV1Err) -> &'static str {
     match e {
         EmitV1Err::EmptyProgram => "EmptyProgram",
         EmitV1Err::TooManyOps => "TooManyOps",
+        EmitV1Err::ProgramTooLarge => "ProgramTooLarge",
         EmitV1Err::UnsupportedOp => "UnsupportedOp",
         EmitV1Err::InvalidIndex => "InvalidIndex",
         EmitV1Err::WritesReadOnlyRegion => "WritesReadOnlyRegion",
@@ -2717,33 +2718,7 @@ fn fmt_emit_v1_err(e: EmitV1Err) -> &'static str {
     }
 }
 
-fn make_disjoint_grant(
-    ro_count: usize,
-    rw_count: usize,
-    declared_out_count: usize,
-    pfn_base: u64,
-) -> AttemptPageGrant {
-    let mut ro_pfns = [0u64; MAX_ATTEMPT_RO_PAGES];
-    for i in 0..ro_count {
-        ro_pfns[i] = pfn_base + 10 + (i as u64);
-    }
-    let mut rw_pfns = [0u64; MAX_ATTEMPT_RW_PAGES];
-    for i in 0..rw_count {
-        rw_pfns[i] = pfn_base + 30 + (i as u64);
-    }
-    AttemptPageGrant {
-        dom_id: 0,
-        ctx_pfn: pfn_base,
-        code_pfn: pfn_base + 1,
-        stack_pfn: pfn_base + 2,
-        scalar_out_pfn: pfn_base + 3,
-        ro_in_pfns: ro_pfns,
-        ro_in_count: ro_count,
-        rw_out_pfns: rw_pfns,
-        rw_out_count: rw_count,
-        declared_out_count,
-    }
-}
+use crate::run_v1::make_disjoint_grant;
 
 struct HostSyncedPub {
     pub_state: BeatPublisher,
@@ -3949,8 +3924,8 @@ fn test_step7_beat_publisher_attempt_cap_and_ring3_silicon() -> Result<(), Strin
             OpV1::Repeat { fuel: 2, cond_reg: 0, body_len: 0 },
             OpV1::If { cond_reg: 0, then_len: 0, else_len: 0 },
             OpV1::SortBy { key: 0, payload: 1, has_payload: false, tag: 2 },
-            OpV1::MapBin { dst: 1, a: 0, b: 0, op: BinOpV1::Q16MulWide },
             OpV1::MapBin { dst: 1, a: 0, b: 0, op: BinOpV1::DivS },
+            OpV1::MapBin { dst: 1, a: 0, b: 0, op: BinOpV1::RemS },
             OpV1::Reduce { dst_reg: 0, src: 0, op: RedOp::MinS },
         ] {
             if !matches!(emit_v1_ring3(&[bad_op], 0, false, 0), Err(EmitV1Err::UnsupportedOp)) {
@@ -3965,6 +3940,655 @@ fn test_step7_beat_publisher_attempt_cap_and_ring3_silicon() -> Result<(), Strin
     Ok(())
 }
 
+// v1-9: exercise the actual source compiler and the CLI's publication path.
+use crate::lower_v1::{compile_source_beat_v1, CompiledSourceBeatV1};
+use crate::run_v1::{active, locked, publisher, Publisher, Runner, Table};
+
+fn run_v1_chunks_silicon_and_verify_parity(
+    runner: &mut Runner<'_>,
+    host: &Publisher,
+    interrupted: bool,
+) -> Result<SnapView, String> {
+    let before = active(host)?;
+    let (outcome, after) = runner.attempt(host, interrupted)?;
+    if interrupted {
+        if outcome != PublishOutcome::WithheldInterrupted || after != before || active(host)? != before {
+            return Err("interruption leaked a partial snapshot or advanced the cursor".into());
+        }
+    } else if !matches!(outcome, PublishOutcome::Published { .. })
+        || after.version != before.version + 1
+        || after.cursor != before.cursor + 1
+        || active(host)? != after
+    {
+        return Err("beat did not publish exactly once".into());
+    }
+    Ok(after)
+}
+
+fn test_wide_silicon_grid() -> Result<(), String> {
+    let edges = [
+        0,
+        1,
+        -1,
+        32768,
+        -32768,
+        65536,
+        -65536,
+        i32::MIN as i64,
+        i32::MAX as i64,
+        1i64 << 32,
+        -(1i64 << 32),
+        i64::MIN,
+        i64::MAX,
+        i64::MIN + 1,
+        i64::MAX - 1,
+    ];
+    let mul = |dst, a, b| OpV1::MapBin { dst, a, b, op: BinOpV1::Q16MulWide };
+    // Batch distinct, left-alias, right-alias and square results into disjoint
+    // columns. Every pair exercises all four instructions in the same call.
+    let ops = [mul(2, 0, 1), mul(3, 3, 1), mul(4, 0, 4), mul(5, 5, 5)];
+    for a in edges {
+        for batch in edges.chunks(MAX_PUB_ROWS) {
+            let mut initial = [[0i64; MAX_PUB_ROWS]; MAX_REGIONS];
+            for (i, &b) in batch.iter().enumerate() {
+                for r in [0, 3, 5] {
+                    initial[r][i] = a;
+                }
+                for r in [1, 4] {
+                    initial[r][i] = b;
+                }
+            }
+            let (out, ..) = run_v1_silicon_and_verify_parity(
+                "wide-grid",
+                &ops,
+                3,
+                false,
+                0,
+                &initial,
+                batch.len(),
+                9999,
+            )?;
+            for (i, &b) in batch.iter().enumerate() {
+                let product = total_q16_mul_wide(a, b);
+                if product != ((a as i128 * b as i128).div_euclid(65536)) as i64
+                    || [out[2][i], out[3][i], out[4][i]] != [product; 3]
+                    || out[5][i] != total_q16_mul_wide(a, a)
+                {
+                    return Err(format!("wide multiply/alias failed for ({a},{b})"));
+                }
+            }
+        }
+    }
+    let mut initial = [[0; MAX_PUB_ROWS]; MAX_REGIONS];
+    initial[0][0] = i64::MAX;
+    initial[1][0] = -32768;
+    let chain = [mul(2, 0, 1); 14];
+    let (out, _, _, count, _) =
+        run_v1_silicon_and_verify_parity("wide-13", &chain[..13], 3, false, 0, &initial, 1, 0)?;
+    if count != 497
+        || out[2][0] != total_q16_mul_wide(i64::MAX, -32768)
+        || !matches!(emit_v1_ring3(&chain, 3, false, 0), Err(EmitV1Err::ProgramTooLarge))
+    {
+        return Err("expected 13 wide products (497 instructions) accepted and 14 (535) rejected".into());
+    }
+    Ok(())
+}
+
+fn source(src: &str) -> Result<(crate::ast::ProgramAst, CompiledSourceBeatV1), String> {
+    let ast = crate::parser::parse(src).map_err(|d| d.render("v1-9", src))?;
+    let p = compile_source_beat_v1(&ast, None).map_err(|d| d.render("v1-9", src))?;
+    let mut lo = 0;
+    for c in &p.chunks {
+        let hi = c.range.end;
+        if c.range.start != lo
+            || hi <= lo
+            || hi - lo > MAX_V1_EMIT_OPS
+            || matches!(p.whole_ops[hi - 1], OpV1::SetConst { .. })
+            || matches!(p.whole_ops[lo], OpV1::Fill { .. })
+            || c.emitted.len() > block_emit_v1::MAX_V1_EMIT_BYTES
+            || c.emitted.insn_count() > validator::MAX_BLOCK_INSNS
+            || c.emitted.has_scalar_export() != (hi == p.whole_ops.len() && p.scalar_export.is_some())
+        {
+            return Err("invalid chunk boundary, budget or scalar flag".into());
+        }
+        lo = hi;
+    }
+    if lo != p.whole_ops.len() {
+        return Err("missing operations".into());
+    }
+    Ok((ast, p))
+}
+
+fn test_canonical_source() -> Result<(), String> {
+    let (ast, p) = source(include_str!("../examples/sourcebeat_canonical.block"))?;
+    if p.ro_input_mask != 1
+        || p.scalar_export.as_deref() != Some("count")
+        || !ast.dump().contains("export count = count_rows")
+    {
+        return Err("canonical input layout or export lost".into());
+    }
+    let mut runner = Runner::new(&ast, &p)?;
+    let mut initial = [[0; MAX_PUB_ROWS]; MAX_PUB_COLS];
+    initial[0][0] = 3;
+    let host = publisher(initial, 1, 3, 0)?;
+    for expected in [(7, 3, 7, 1), (7, 7, 7, 0)] {
+        let s = run_v1_chunks_silicon_and_verify_parity(&mut runner, &host, false)?;
+        if (s.cols[0][0], s.cols[1][0], s.cols[2][0], s.scalar_export) != expected {
+            return Err(format!("canonical expected {expected:?}"));
+        }
+    }
+    let empty = publisher(initial, 0, 3, 9999)?;
+    if run_v1_chunks_silicon_and_verify_parity(&mut runner, &empty, false)?.scalar_export != 0 {
+        return Err("empty count retained old scalar".into());
+    }
+    Ok(())
+}
+
+// The reader holds a real lease while the writer dispatches without the
+// mutex. Both channel ends are dropped on failure so neither side can hang.
+fn with_reader<T>(host: &Publisher, write: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let before = active(host)?;
+    std::thread::scope(|scope| {
+        let (ready, wait_ready) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let reader = scope.spawn(move || -> Result<(), String> {
+            let pin = locked(host, |s| s.pin_active_reader().map_err(|_| "pin failed".into()))?;
+            ready.send(()).map_err(|_| "reader handshake failed")?;
+            wait_release.recv().map_err(|_| "writer stopped")?;
+            locked(host, |s| {
+                let snapshot = s.read_pinned(&pin);
+                s.unpin_reader(pin).map_err(|_| "unpin failed")?;
+                if snapshot != Some(before) {
+                    return Err("reader saw a changed snapshot".into());
+                }
+                Ok(())
+            })
+        });
+        wait_ready.recv().map_err(|_| "reader stopped")?;
+        let result = write();
+        let protected = locked(host, |s| {
+            if s.recycle_retired_slot(before.slot) != Err(PubErr::SlotInUseOrPinned) {
+                return Err("publisher recycled a pinned slot".into());
+            }
+            Ok(())
+        });
+        release.send(()).map_err(|_| "reader stopped")?;
+        reader.join().map_err(|_| "reader panicked")??;
+        protected?;
+        let value = result?;
+        locked(host, |s| {
+            s.recycle_retired_slot(before.slot).map_err(|_| "could not recycle retired slot".into())
+        })?;
+        Ok(value)
+    })
+}
+
+fn orbit_beat(runner: &mut Runner<'_>, host: &Publisher) -> Result<SnapView, String> {
+    let base = active(host)?;
+    let col = |i: usize| &base.cols[i][..base.nrows];
+    let (x, y, vx, vy, count) = ref_blackhole_orbit_beat(col(0), col(1), col(2), col(3));
+    let view = run_v1_chunks_silicon_and_verify_parity(runner, host, false)?;
+    for (i, expected) in [x, y, vx, vy].iter().enumerate() {
+        if view.cols[i][..base.nrows] != expected[..] {
+            return Err(format!("orbit reference mismatch for column {i} at beat {}", view.version));
+        }
+    }
+    if view.scalar_export != count {
+        return Err(format!("orbit expected {count} inside"));
+    }
+    Ok(view)
+}
+
+fn test_orbit_source() -> Result<(), String> {
+    let (ast, p) = source(include_str!("../examples/blackhole_q16_count.block"))?;
+    let again = compile_source_beat_v1(&ast, Some("orbit_step")).map_err(|d| d.message)?;
+    let sizes: Vec<_> = p.chunks.iter()
+        .map(|c| (c.range.len(), c.emitted.len(), c.emitted.insn_count()))
+        .collect();
+    if sizes != [(5, 560, 100), (31, 1821, 338), (31, 2240, 415)] {
+        return Err(format!("orbit chunk ops/bytes/instructions changed: {sizes:?}"));
+    }
+    if p.program_digest != again.program_digest
+        || p.scalar_export.as_deref() != Some("inside_horizon")
+    {
+        return Err("orbit chunking, digest or export mismatch".into());
+    }
+    let last = &p.chunks.last().ok_or("missing final chunk")?.emitted;
+    let xy = (1u16 << p.cols[0].out_region) | (1u16 << p.cols[1].out_region);
+    if last.writes_mask() & xy != xy || !last.has_scalar_export() {
+        return Err("interruption must precede both position writes and count".into());
+    }
+    let mut runner = Runner::new(&ast, &p)?;
+    let mut bodies: Table = [[0; MAX_PUB_ROWS]; MAX_PUB_COLS];
+    bodies[0] = [16384, 65536, -65536, 131072, -131072, 196608, -1, 49152];
+    bodies[1] = [0, 0, 32768, 0, 65536, 65536, 32768, 0];
+    bodies[2] = [16384, 0, 16384, -8192, 12288, -4096, 9999, -131072];
+    bodies[3] = [-16384, 49152, -32768, 32768, -24576, 16384, -9999, 0];
+    let host = publisher(bodies, 8, 4, 9999)?;
+    let first = with_reader(&host, || orbit_beat(&mut runner, &host))?;
+    if first.cols[0][7] != 14848 || first.scalar_export != 3 {
+        return Err("plunger was not counted at beat end".into());
+    }
+    for _ in 1..8 {
+        with_reader(&host, || orbit_beat(&mut runner, &host))?;
+    }
+
+    let mut target: Table = [[0; MAX_PUB_ROWS]; MAX_PUB_COLS];
+    target[0][..6].copy_from_slice(&[32768, 80265, 98304, 1, 1i64 << 32, 65536]);
+    target[1][..6].copy_from_slice(&[32768, 0, 98304, 65536, 0, 0]);
+    target[2][5] = -122880;
+    target[3][5] = 131072;
+    let t = orbit_beat(&mut runner, &publisher(target, 6, 4, 9999)?)?;
+    if t.cols[2][..4] != [-4096, -5017, -1536, -1]
+        || t.cols[0][4] != (1i64 << 32) - (1i64 << 24)
+        || (t.cols[0][5], t.cols[1][5], t.scalar_export) != (32768, 32768, 1)
+    {
+        return Err("threshold, negative floor or 2^32 product failed".into());
+    }
+    orbit_beat(&mut runner, &publisher(target, 0, 4, 9999)?)?;
+
+    let retry = publisher(bodies, 8, 4, 9999)?;
+    let actual = with_reader(&retry, || {
+        let frozen = active(&retry)?;
+        let withheld = run_v1_chunks_silicon_and_verify_parity(&mut runner, &retry, true)?;
+        if withheld != frozen {
+            return Err("prefix changed frozen inputs".into());
+        }
+        orbit_beat(&mut runner, &retry)
+    })?;
+    if actual != first || actual.cursor != 1 || actual.version != 1 {
+        return Err("retry differs from uninterrupted baseline".into());
+    }
+    Ok(())
+}
+
+fn test_source_diagnostics() -> Result<(), String> {
+    let table = "table t { a: i64, b: i64, q: q16 }";
+    let blocks = "block set for each r in t { write r.a r.a = 7 }
+                  block copy for each r in t { read r.a write r.b r.b = r.a }";
+    for (body, expected) in [
+        ("run set run set", "E0228"),
+        ("run copy run set", "E0225"),
+        ("export s = sum_rows(for each r in t { r.a }) export x = 1", "E0103"),
+        ("export s = sum_rows(for each r in t { r.a }) run set", "E0102"),
+        ("export s = sum_rows(for each r in t { r.a }) set;", "E0102"),
+        ("export s = unknown(for each r in t { r.a })", "E0102"),
+        ("export s = sum_rows(for each r in wrong { r.a })", "E0222"),
+        ("export s = sum_rows(for each r in t { r.missing })", "E0207"),
+        ("export s = sum_rows(for each r in t { x.q })", "E0224"),
+        ("export s = sum_rows(for each r in t { missing })", "E0213"),
+        ("export s = sum_rows(for each r in t { let v = 1 let v = 2 v })", "E0210"),
+        ("export s = sum_rows(for each r in t { r.q + r.a })", "E0229"),
+        ("export s = sum_rows(for each r in t { smin(r.q, r.a) })", "E0229"),
+        ("export s = sum_rows(for each r in t { r.a << 64 })", "E0216"),
+        ("export s = sum_rows(for each r in t { r.a << 2 })", "E0402"),
+        ("export s = sum_rows(for each r in t { r.a >> 2 })", "E0402"),
+        ("export s = sum_rows(for each r in t { r.a >>> 2 })", "E0402"),
+        ("export s = sum_rows(for each r in t { let unused = r.a << 1; r.a })", "E0402"),
+        ("export s = sum_rows(for each r in t { select(1, 1, 2.0) })", "E0229"),
+    ] {
+        let src = format!("{table} {blocks} beat demo {{ {body} }}");
+        let err = crate::parser::parse(&src).and_then(|a| compile_source_beat_v1(&a, None)).err();
+        if err.as_ref().map(|e| e.code) != Some(expected) {
+            return Err(format!("{body}: expected {expected}, got {err:?}"));
+        }
+    }
+    for (decl, code) in [
+        ("block b for each r in t domain 0 { read r.a write r.b r.b = r.a }", "E0406"),
+        ("block b for each r in t domain 1 { read r.a write r.b r.b = r.a }", "E0406"),
+        ("block b for each r in t { update r.b let unused = ~shl(r.b, 1); r.b = r.b }", "E0402"),
+        ("block b for each r in t { update r.b r.b = smax(r.b, sar(r.b, 1)) }", "E0402"),
+        ("block b for each r in t budget <= 1 { read r.a write r.b r.b = r.a + 1 }", "E0407"),
+        ("block b for each r in t { write r.b r.b = r.a }", "E0215"),
+        ("block b for each r in u { write r.b r.b = 1 }", "E0222"),
+        ("block b(in a) -> (out b) { a }", "E0230"),
+    ] {
+        let src = format!("{table} {blocks} {decl} beat demo {{ run set run b }}");
+        let err = crate::parser::parse(&src).and_then(|a| compile_source_beat_v1(&a, None)).err();
+        if err.as_ref().map(|e| e.code) != Some(code) {
+            return Err(format!("{decl}: expected {code}, got {err:?}"));
+        }
+    }
+    let ast = crate::parser::parse(include_str!("../examples/sourcebeat_canonical.block"))
+        .map_err(|d| d.message)?;
+    let legacy = crate::resolve::resolve_program(&ast, Default::default()).map_err(|d| d.message)?;
+    let err = crate::lower::lower_program(&legacy, Default::default()).err();
+    if !err.is_some_and(|e| e.code == "E0304" && e.message.contains("run-v1")) {
+        return Err("legacy lowerer dropped a scalar export".into());
+    }
+    Ok(())
+}
+
+fn test_source_shift_validation() -> Result<(), String> {
+    // Compilation is independent of the row count. Separately exercise the
+    // eager AST oracle with zero rows and with a negative operand.
+    for (op, shifted) in [("shl", -16i64), ("shr", i64::MAX - 3), ("sar", -4)] {
+        for (body, value) in [
+            (format!("let unused = {op}(r.x, 1); r.x"), -8),
+            (format!("{op}(r.x, 1)"), shifted),
+        ] {
+            let src = format!("table t {{ x: i64 }} beat go {{
+                export s = sum_rows(for each r in t {{ {body} }}) }}");
+            let ast = crate::parser::parse(&src).map_err(|d| d.message)?;
+            for rows in [0, 1] {
+                let input = std::collections::HashMap::from([("x".to_string(), vec![-8; rows])]);
+                let view = ast.eval_beat_v1_table("go", &input, rows)?;
+                let expected = if rows == 0 { 0 } else { value };
+                if view.scalar_export != Some(("s".to_string(), expected)) {
+                    return Err(format!("wrong AST result for {body} at {rows} rows"));
+                }
+                if !compile_source_beat_v1(&ast, None).is_err_and(|d| d.code == "E0402") {
+                    return Err(format!("expected E0402 for {body} at {rows} rows"));
+                }
+            }
+        }
+    }
+    println!("    Dead and live shl/shr/sar rejected with E0402, AST checked at 0 and 1 rows");
+    Ok(())
+}
+
+fn test_source_q16_clamps() -> Result<(), String> {
+    let program = |expr: &str| format!(
+        "table t {{ x: q16 }} block b for each r in t {{
+            update r.x r.x = {expr}
+        }} beat go {{ run b }}"
+    );
+    for name in ["clamp", "sclamp"] {
+        for args in ["0, 1, 2.0", "0, 2.0, 1", "1, 0, 2.0", "1, 2.0, 0", "2.0, 0, 1", "2.0, 1, 0"] {
+            let expr = format!("{name}({args})");
+            let ast = crate::parser::parse(&program(&expr)).map_err(|d| d.message)?;
+            if !compile_source_beat_v1(&ast, None).is_err_and(|d| d.code == "E0229") {
+                return Err(format!("expected E0229 for {expr}"));
+            }
+        }
+        // The select predicate is a boolean. Only its two values must agree.
+        let (ast, p) = source(&program(&format!(
+            "select(r.x < 0.0, {name}(0, 0.0, 2.0), {name}(r.x, 0, 2.0))"
+        )))?;
+        let mut input: Table = [[0; MAX_PUB_ROWS]; MAX_PUB_COLS];
+        input[0][..3].copy_from_slice(&[-65536, 98304, 196608]);
+        let host = publisher(input, 3, 1, 0)?;
+        let view = run_v1_chunks_silicon_and_verify_parity(&mut Runner::new(&ast, &p)?, &host, false)?;
+        if view.cols[0][..3] != [0, 98304, 131072] {
+            return Err(format!("incorrect Q16 {name} with literal zero"));
+        }
+    }
+    println!("    12 mixed clamp/sclamp cases rejected with E0229, valid Q16 zeros matched on silicon");
+    Ok(())
+}
+
+fn test_source_builtins() -> Result<(), String> {
+    let src = "table t { x: i64, y: u64, z: i64 }
+        block calc for each r in t {
+            read r.x read r.y write r.z
+            let a = min(r.y, 5) ^ max(r.y, 6)
+            let b = smin(r.x, -1) + smax(r.x, 1)
+            let c = sclamp(abs(r.x), 1, 10) + clamp(r.y, 0, 9)
+            let d = (r.y > 5) & (r.y >= 6) & (r.y != 0)
+            r.z = select(d, ~a | b, c)
+        }
+        beat go { run calc export sum = sum_rows(for each r in t {
+            let v = r.z - prev(r.z); if r.x <= 0 { v } else { -v };
+        }); }";
+    let (ast, p) = source(src)?;
+    let mut runner = Runner::new(&ast, &p)?;
+    let mut input = [[0; MAX_PUB_ROWS]; MAX_PUB_COLS];
+    input[0][..3].copy_from_slice(&[-8, 0, 10]);
+    input[1][..3].copy_from_slice(&[1, -1, 4]);
+    input[2][..3].copy_from_slice(&[6, 4, 3]);
+    let view = run_v1_chunks_silicon_and_verify_parity(&mut runner, &publisher(input, 3, 3, 9999)?, false)?;
+    if view.cols[2][..3] != [9, 5, 14] || view.scalar_export != -7 {
+        return Err("signed/unsigned selection or previous sum mismatch".into());
+    }
+    if runner.attempt(&publisher(input, 0, 3, 9999)?, false)?.1.scalar_export != 0 {
+        return Err("empty sum retained prior scalar".into());
+    }
+    let (ast, p) = source(
+        "table t { a: i64 } beat go {
+        export n = count_rows(for each r in t { r.a }) }",
+    )?;
+    if Runner::new(&ast, &p)?.attempt(&publisher(input, 3, 1, 9999)?, false)?.1.scalar_export != 2 {
+        return Err("nonzero count normalization failed".into());
+    }
+    Ok(())
+}
+
+fn test_source_q16_modes() -> Result<(), String> {
+    let mut input: Table = [[0; MAX_PUB_ROWS]; MAX_PUB_COLS];
+    let (ast, p) = source(
+        "const S = 65536.0 * 65536.0
+        table t { x: q16 } block square for each r in t {
+            update r.x r.x = q16_mul(r.x,r.x) + S
+        } beat go { run square }",
+    )?;
+    input[0][0] = 1i64 << 32;
+    let s = Runner::new(&ast, &p)?.attempt(&publisher(input, 1, 1, 42)?, false)?.1;
+    if s.cols[0][0] != 1i64 << 49 || s.scalar_export != 42 {
+        return Err("wide constant/explicit product or carried scalar mismatch".into());
+    }
+    if !crate::resolve::resolve_program(&ast, Default::default())
+        .is_err_and(|d| d.code == "E0232" && d.message.contains("run-v1"))
+    {
+        return Err("legacy constant folding silently lost a wide Q16 product".into());
+    }
+
+    // Products 2^64 and 2^80 distinguish a disagreement in bits 63..79
+    // from an overflow where both shifted results truncate to zero.
+    let (ast, p) = source(
+        "table t { x: q16 export } block square for each r in t {
+             update r.x r.x = q16_mul(r.x, r.x)
+         } beat go { run square }",
+    )?;
+    input[0][..2].copy_from_slice(&[1i64 << 32, 1i64 << 40]);
+    let wide = Runner::new(&ast, &p)?.attempt(&publisher(input, 2, 1, 0)?, false)?.1;
+    let legacy = crate::resolve::resolve_program(&ast, Default::default()).map_err(|d| d.message)?;
+    let lowered = crate::lower::lower_program(&legacy, Default::default()).map_err(|d| d.message)?;
+    let mut hw = crate::GuardedTable::new_zeroed();
+    hw.cols[0][..2].copy_from_slice(&[1u64 << 32, 1u64 << 40]);
+    let mut reference = hw.to_verified_table(2);
+    for step in lowered.steps_for_beat(0) {
+        let _ = block_ir::interp_block(&step.ir, &mut reference);
+    }
+    for step in crate::lower::compile_beat(&lowered, &lowered.beats[0], true, true)? {
+        crate::ExecBlock::from_emitted(&step.emitted)?.call(&mut hw.cols, 2);
+        hw.check_guards()?;
+    }
+    if wide.cols[0][..2] != [1i64 << 48, 0] || hw.cols[0][..2] != [0, 0]
+        || (0..2).any(|i| reference.get(0, i) != Some(0))
+    {
+        return Err("runtime Q16 narrow/wide boundary changed".into());
+    }
+    println!("    Q16 constant 2^49 vs E0232, runtime wide [2^48, 0], narrow [0, 0]");
+    Ok(())
+}
+
+fn test_chunk_limits_and_regions() -> Result<(), String> {
+    // Only the instruction budget forces this split. There are 14 maps and
+    // 3054 bytes before splitting, but 535 instructions including the frame.
+    let powers = |base: &str| {
+        let read = if base == "y" { "read r.y" } else { "" };
+        format!(
+            "table t {{ x: q16 y: q16 }}
+        block power for each r in t {{ {read} update r.x r.x = (r.{base} * r.x) {} }}
+        beat go {{ run power }}",
+            " * r.x".repeat(13)
+        )
+    };
+    let (ast, p) = source(&powers("x"))?;
+    if p.chunks.len() != 2 || p.chunks[1].emitted.insn_count() != 497 || p.chunks[0].range != (0..1) {
+        return Err("instruction-limited split did not pack 13 products".into());
+    }
+    let mut input = [[0; MAX_PUB_ROWS]; MAX_PUB_COLS];
+    input[0][0] = -65536;
+    let view = Runner::new(&ast, &p)?.attempt(&publisher(input, 1, 2, 0)?, false)?.1;
+    if view.cols[0][0] != -65536 {
+        return Err("scratch value lost between chunks".into());
+    }
+    // The final chunk stays identical. A digest of just that chunk would miss this edit.
+    let (_, edited) = source(&powers("y"))?;
+    if p.program_digest == edited.program_digest
+        || !p.chunks[1].emitted.sha256().eq_digest(&edited.chunks[1].emitted.sha256())
+    {
+        return Err("digest did not distinguish a prefix-only edit".into());
+    }
+
+    let mut src = String::from("table t { a: i64 b: i64 c: i64 d: i64 e: i64 f: i64 g: i64 h: i64 }");
+    let mut steps = String::new();
+    for c in 'a'..='h' {
+        src.push_str(&format!(" block flip_{c} for each r in t {{ update r.{c} r.{c} = ~r.{c} }}"));
+        steps.push_str(&format!(" run flip_{c}"));
+    }
+    src.push_str(&format!(" beat go {{ {steps} }}"));
+    let (ast, p) = source(&src)?;
+    let v = Runner::new(&ast, &p)?.attempt(&publisher(input, 1, 8, 0)?, false)?.1;
+    for (i, c) in p.cols.iter().enumerate() {
+        if c.ro_region != Some(i as u8) || c.out_region != (i + 8) as u8 || v.cols[i][0] != !input[i][0] {
+            return Err("eight-column region layout mismatch".into());
+        }
+    }
+    let overflow = src.replace("~r.a", "r.a + 1");
+    let ast = crate::parser::parse(&overflow).map_err(|d| d.message)?;
+    if !compile_source_beat_v1(&ast, None).is_err_and(|e| e.code == "E0401") {
+        return Err("exhausted scratch pool must not overwrite an input or output".into());
+    }
+    Ok(())
+}
+
+fn test_source_scratch_lifetimes() -> Result<(), String> {
+    // Extend both force calculations to five thresholds and a fallback.
+    // One row per branch, with y and the initial velocity zero.
+    let ladder = include_str!("../examples/blackhole_q16_count.block").replace(
+        "if r2 < NEAR_R2 {",
+        "if r2 < 0.625 { 1.0 } else if r2 < 0.875 { 0.5 }
+         else if r2 < 1.125 { 0.25 } else if r2 < NEAR_R2 {",
+    );
+    let (ast, p) = source(&ladder)?;
+    let mut input: Table = [[0; MAX_PUB_ROWS]; MAX_PUB_COLS];
+    input[0][..6].copy_from_slice(&[49152, 57344, 65536, 73728, 98304, 196608]);
+    let view = Runner::new(&ast, &p)?.attempt(&publisher(input, 6, 4, 0)?, false)?.1;
+    if view.cols[2][..6] != [-49152, -28672, -16384, -9216, -6144, -3072] {
+        return Err("five-band gravity ladder selected the wrong force".into());
+    }
+
+    input[0][0] = 5;
+    for chained in [false, true] {
+        let mut src = String::from("table t { x: i64 y: i64 }
+            block b for each r in t { read r.x write r.y ");
+        for i in 0..15 {
+            let arg = if chained && i > 0 { format!("d{}", i - 1) } else { "r.x".to_string() };
+            src.push_str(&format!("let d{i} = {arg} + 1 "));
+        }
+        src.push_str("r.y = r.x + 1 } beat go { run b }");
+        let (ast, p) = source(&src)?;
+        let view = Runner::new(&ast, &p)?.attempt(&publisher(input, 1, 2, 0)?, false)?.1;
+        if p.whole_ops.len() != 3 || view.cols[1][0] != 6 {
+            return Err("dead lets affected emitted work or the live result".into());
+        }
+    }
+
+    // All generated assignment lets are live, but only until the next assignment.
+    let chain = format!("table t {{ x: i64 }}
+        block inc for each r in t {{ update r.x {} }} beat go {{ run inc }}",
+        "r.x = r.x + 1 ".repeat(15));
+    let (ast, p) = source(&chain)?;
+    let view = Runner::new(&ast, &p)?.attempt(&publisher(input, 1, 1, 0)?, false)?.1;
+    if view.cols[0][0] != 20 {
+        return Err("assignment chain lost a live intermediate".into());
+    }
+    println!("    Five-band orbit, 15 dead lets, dead chain and 15 live assignments passed");
+    Ok(())
+}
+
+fn check_ro_trap(mode: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let mut child = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+        .args(["__test-ro-trap", mode])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        let reason = match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            Ok(None) => "timed out after 5 seconds".to_string(),
+            Err(e) => e.to_string(),
+        };
+        child.kill().map_err(|e| format!("RO probe {mode} {reason}, kill failed: {e}"))?;
+        child.wait().map_err(|e| e.to_string())?;
+        return Err(format!("RO probe {mode} {reason}"));
+    };
+    if status.code() != Some(0x524f_0001) {
+        return Err(format!("RO probe {mode} expected VEH sentinel 0x524F_0001, got {status}"));
+    }
+    println!("    PAGE_READONLY {mode} verified exact write fault, VEH exit 0x524F_0001");
+    Ok(())
+}
+
+fn test_source_negative_controls() -> Result<(), String> {
+    check_ro_trap("fresh")?;
+    check_ro_trap("refreshed")?;
+
+    // Change only the IR oracle, leaving both the original emitted code and
+    // the AST intact. Signed -1 < 7 is true, unsigned MAX < 7 is false.
+    let (ast, mut p) = source(include_str!("../examples/sourcebeat_canonical.block"))?;
+    let op = p.whole_ops.iter_mut().find_map(|ir| match ir {
+        OpV1::MapBin { op, .. } if matches!(*op, BinOpV1::LtS) => Some(op),
+        _ => None,
+    }).ok_or("canonical signed comparison missing")?;
+    *op = BinOpV1::LtU;
+    let mut input: Table = [[0; MAX_PUB_ROWS]; MAX_PUB_COLS];
+    input[0][0] = -1;
+    let host = publisher(input, 1, 3, 9999)?;
+    let before = active(&host)?;
+    let err = Runner::new(&ast, &p)?.attempt(&host, false).err().ok_or("planted IR fault escaped")?;
+    if !err.contains("IR/silicon mismatch") || active(&host)? != before
+        || locked(&host, |s| Ok(s.has_active_attempt()))?
+    {
+        return Err(format!("IR fault failed to withhold publication or release the attempt: {err}"));
+    }
+    let clean = compile_source_beat_v1(&ast, None).map_err(|d| d.message)?;
+    // Change only the AST. The clean IR and its emitted bytes still agree on x = 7.
+    let mut changed = ast.clone();
+    let write = changed.items.iter_mut().find_map(|item| match item {
+        crate::ast::TopItem::Block(b) if b.name == "write_x" => Some(b),
+        _ => None,
+    }).ok_or("canonical writer missing")?;
+    write.ret_expr.kind = crate::ast::ExprKind::IntLit(8);
+    let err = Runner::new(&changed, &clean)?.attempt(&host, false).err().ok_or("planted AST fault escaped")?;
+    // Runner propagates the original mismatch only after checking WithheldInterrupted.
+    if err != "AST/IR/silicon mismatch in column x" || active(&host)? != before
+        || locked(&host, |s| Ok(s.has_active_attempt()))?
+    {
+        return Err(format!("AST fault failed to withhold publication or release the attempt: {err}"));
+    }
+    let view = run_v1_chunks_silicon_and_verify_parity(&mut Runner::new(&ast, &clean)?, &host, false)?;
+    if view.scalar_export != 1 {
+        return Err("retry after withheld faults gave an incorrect count".into());
+    }
+    println!("    IR and AST mismatches both withheld, unchanged snapshot, retry published once");
+    Ok(())
+}
+
+fn test_step8a_q16_silicon_sourcebeat_and_blackhole_e2e() -> Result<(), String> {
+    test_wide_silicon_grid()?;
+    test_canonical_source()?;
+    test_orbit_source()?;
+    test_source_diagnostics()?;
+    test_source_shift_validation()?;
+    test_source_q16_clamps()?;
+    test_source_builtins()?;
+    test_source_q16_modes()?;
+    test_chunk_limits_and_regions()?;
+    test_source_scratch_lifetimes()?;
+    test_source_negative_controls()?;
+    println!("  [PASS] v1-9. 225 wide Q16 pairs + aliases, 497/535 instruction boundary, canonical, 8x8 orbit + 6 thresholds + empty, pinned interruption/retry, builtins and diagnostics.");
+    Ok(())
+}
+
 pub fn run_all_v1_tests() -> Result<(), String> {
     println!("=== [blockc test-v1] Verified IR v1 Runtime & Whole-Program Differential Oracle ===");
     test_step2_sortby()?;
@@ -3975,6 +4599,7 @@ pub fn run_all_v1_tests() -> Result<(), String> {
     test_step5_contracts_registers_steps_and_sourcebeat()?;
     test_step6_q16_mul_wide_map_select_and_blackhole_orbit()?;
     test_step7_beat_publisher_attempt_cap_and_ring3_silicon()?;
-    println!("=== [blockc test-v1] ALL 8 IR V1 TEST SUITES PASSED ===");
+    test_step8a_q16_silicon_sourcebeat_and_blackhole_e2e()?;
+    println!("=== [blockc test-v1] ALL 9 IR V1 TEST SUITES PASSED ===");
     Ok(())
 }

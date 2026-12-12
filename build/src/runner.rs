@@ -28,6 +28,22 @@ pub struct ProcOutput {
     pub elapsed_ms: u64,
 }
 
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
 pub fn run_command_with_timeout(
     exe: &Path,
     args: &[String],
@@ -64,6 +80,7 @@ pub fn run_command_with_timeout(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", exe.display()))?;
+    let child_pid = child.id();
 
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
@@ -90,6 +107,7 @@ pub fn run_command_with_timeout(
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     timed_out = true;
+                    kill_process_tree(child_pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -97,6 +115,7 @@ pub fn run_command_with_timeout(
                 thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
+                kill_process_tree(child_pid);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("try_wait failed: {e}"));
@@ -306,7 +325,17 @@ pub fn try_restore_cache(
     cache_key: &str,
     expected_outputs: &[(String, PathBuf)],
 ) -> Option<(String, String)> {
-    if std::env::var_os("CREATEOS_FRESH_BUILD").is_some() {
+    let allow_cache = std::env::var_os("CREATEOS_FRESH_BUILD").is_none();
+    try_restore_cache_ex(cache_dir, cache_key, expected_outputs, allow_cache)
+}
+
+pub fn try_restore_cache_ex(
+    cache_dir: &Path,
+    cache_key: &str,
+    expected_outputs: &[(String, PathBuf)],
+    allow_cache: bool,
+) -> Option<(String, String)> {
+    if !allow_cache {
         return None;
     }
     let entry_dir = cache_dir.join(cache_key);
@@ -464,6 +493,8 @@ pub fn commit_cache_atomic(
 pub struct VerusRunResult {
     pub ok: bool,
     pub cache_hit: bool,
+    pub timed_out: bool,
+    pub exit_code: Option<i32>,
     pub verified_count: usize,
     pub error_count: usize,
     pub outputs_digest: String,
@@ -490,6 +521,51 @@ pub fn parse_verus_counts(log: &str) -> Option<(usize, usize)> {
     last
 }
 
+/// Strict SMT rejection check (Fable Bug 4): rejects ok runs, timeouts, exit_code == 0,
+/// unparseable / missing-import / syntax failures (no `verification results::`), and checks
+/// optional exact `0 verified, 1 errors` + expected function/diagnostic marker.
+pub fn is_genuine_smt_rejection_for(
+    r: &VerusRunResult,
+    expected_marker: Option<&str>,
+    require_exact_zero_one: bool,
+) -> bool {
+    if r.ok || r.timed_out || r.exit_code == Some(0) || r.log.starts_with("TIMEOUT") {
+        return false;
+    }
+    let Some((v, e)) = parse_verus_counts(&r.log) else {
+        return false;
+    };
+    if require_exact_zero_one {
+        if v != 0 || e != 1 {
+            return false;
+        }
+    } else if e < 1 {
+        return false;
+    }
+    let has_smt_diag = r.log.contains("assertion failed")
+        || r.log.contains("postcondition not satisfied")
+        || r.log.contains("precondition not satisfied")
+        || r.log.contains("requires not satisfied")
+        || r.log.contains("ensures not satisfied")
+        || r.log.contains("invariant not satisfied")
+        || r.log.contains("decreases not satisfied")
+        || r.log.contains("possible arithmetic underflow/overflow")
+        || r.log.contains("recommendation not met");
+    if !(r.log.contains("error:") && has_smt_diag) {
+        return false;
+    }
+    if let Some(marker) = expected_marker {
+        if !r.log.contains(marker) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn is_genuine_smt_rejection(r: &VerusRunResult) -> bool {
+    is_genuine_smt_rejection_for(r, None, false)
+}
+
 pub fn prove_verus_crate(
     lock: &ToolLock,
     mode: &str, // "core" or "host"
@@ -503,6 +579,43 @@ pub fn prove_verus_crate(
     min_verified: usize,
     timeout: Duration,
 ) -> Result<VerusRunResult, String> {
+    let allow_cache = std::env::var_os("CREATEOS_FRESH_BUILD").is_none();
+    prove_verus_crate_ex(
+        lock,
+        mode,
+        crate_name,
+        rs_file,
+        out_dir,
+        cache_dir,
+        imports,
+        export_vir,
+        compile_rlib,
+        min_verified,
+        timeout,
+        allow_cache,
+        true,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prove_verus_crate_ex(
+    lock: &ToolLock,
+    mode: &str, // "core" or "host"
+    crate_name: &str,
+    rs_file: &Path,
+    out_dir: &Path,
+    cache_dir: &Path,
+    imports: &[(String, PathBuf, Option<PathBuf>)],
+    export_vir: bool,
+    compile_rlib: bool,
+    min_verified: usize,
+    timeout: Duration,
+    allow_cache: bool,
+    commit_cache: bool,
+    num_threads: Option<usize>,
+) -> Result<VerusRunResult, String> {
+    let t_req = Instant::now();
     let (_verus_dir, verus_files) = match mode {
         "core" => (&lock.verus_core_dir, &lock.verus_core_files),
         "host" => (&lock.verus_host_dir, &lock.verus_host_files),
@@ -550,10 +663,16 @@ pub fn prove_verus_crate(
     } else if compile_rlib {
         canonical_args.push("target_flags=host_overflow_opt2".into());
     }
+    let schema = if let Some(nt) = num_threads {
+        canonical_args.push(format!("num_threads={nt}"));
+        "verus-prove-v3"
+    } else {
+        "verus-prove-v2"
+    };
 
     let job_name = format!("verus:{mode}:{crate_name}");
     let cache_key = compute_recipe_key(
-        "verus-prove-v2",
+        schema,
         &job_name,
         &tool_hashes,
         &canonical_args,
@@ -563,17 +682,19 @@ pub fn prove_verus_crate(
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create out_dir {}: {e}", out_dir.display()))?;
 
-    if let Some((log, out_digest)) = try_restore_cache(cache_dir, &cache_key, &expected_outputs) {
+    if let Some((log, out_digest)) = try_restore_cache_ex(cache_dir, &cache_key, &expected_outputs, allow_cache) {
         if let Some((v, e)) = parse_verus_counts(&log) {
             if e == 0 && v >= min_verified {
                 return Ok(VerusRunResult {
                     ok: true,
                     cache_hit: true,
+                    timed_out: false,
+                    exit_code: Some(0),
                     verified_count: v,
                     error_count: e,
                     outputs_digest: out_digest,
                     log,
-                    elapsed_ms: 0,
+                    elapsed_ms: t_req.elapsed().as_millis() as u64,
                 });
             }
         }
@@ -590,6 +711,10 @@ pub fn prove_verus_crate(
         "--triggers-mode".into(),
         "silent".into(),
     ];
+    if let Some(nt) = num_threads {
+        cmd_args.push("--num-threads".into());
+        cmd_args.push(nt.to_string());
+    }
     let mut dep_dirs: Vec<PathBuf> = Vec::new();
     for (imp_name, vir_p, rlib_opt) in imports {
         cmd_args.push("--import".into());
@@ -656,6 +781,8 @@ pub fn prove_verus_crate(
         return Ok(VerusRunResult {
             ok: false,
             cache_hit: false,
+            timed_out: true,
+            exit_code: None,
             verified_count: 0,
             error_count: 1,
             outputs_digest: String::new(),
@@ -668,10 +795,16 @@ pub fn prove_verus_crate(
     let ok = res.exit_code == Some(0) && e == 0 && v >= min_verified;
 
     if ok {
-        let out_digest = commit_cache_atomic(cache_dir, &cache_key, &expected_outputs, &combined)?;
+        let out_digest = if commit_cache {
+            commit_cache_atomic(cache_dir, &cache_key, &expected_outputs, &combined)?
+        } else {
+            compute_outputs_digest(&expected_outputs)?
+        };
         Ok(VerusRunResult {
             ok: true,
             cache_hit: false,
+            timed_out: false,
+            exit_code: res.exit_code,
             verified_count: v,
             error_count: e,
             outputs_digest: out_digest,
@@ -682,6 +815,8 @@ pub fn prove_verus_crate(
         Ok(VerusRunResult {
             ok: false,
             cache_hit: false,
+            timed_out: false,
+            exit_code: res.exit_code,
             verified_count: v,
             error_count: if e == 0 { 1 } else { e },
             outputs_digest: String::new(),

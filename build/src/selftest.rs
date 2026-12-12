@@ -3,34 +3,50 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 use std::time::Duration;
 
 use cost_gate::{verdict, OVER, UNKNOWN, WITHIN};
 use ecs_graph::{decide_one, should_propagate, EcsGraph, GraphErr, JobDecision};
 use release_gate::{can_publish, Gate};
 
+use crate::floors::{floor, validate_table};
 use crate::gates::{
     audit_efi_disasm, audit_efi_disasm_str, inspect_efi_stack, scan_gate8_totality_str,
     scan_trust_str,
 };
 use crate::json_lock::ToolLock;
 use crate::runner::{
-    commit_cache_atomic, compile_rustc_with_depfile, compute_recipe_key, prove_verus_crate,
-    run_command_with_timeout, try_restore_cache,
+    commit_cache_atomic, compile_rustc_with_depfile, compute_recipe_key, is_genuine_smt_rejection,
+    is_genuine_smt_rejection_for, prove_verus_crate, prove_verus_crate_ex,
+    run_command_with_timeout, try_restore_cache_ex, VerusRunResult,
 };
 use crate::sha256::{digest_to_key, sha256_bytes, to_hex};
+use crate::{enforce_cost, run_parallel_batch, Base12Snapshot};
+
+static SELFTEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn make_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     let base = std::env::temp_dir();
-    let dir = base.join(format!("{prefix}-{}", std::process::id()));
-    if dir.exists() {
-        let _ = fs::remove_dir_all(&dir);
-    }
-    fs::create_dir_all(&dir).map_err(|e| format!("failed to create temp dir: {e}"))?;
+    let seq = SELFTEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = base.join(format!("{prefix}-{}-{seq}", std::process::id()));
+    fs::create_dir(&dir)
+        .map_err(|e| format!("failed to create unique temp dir {}: {e}", dir.display()))?;
     Ok(dir)
 }
 
 pub fn run_self_test(lock: &ToolLock, root: &Path) -> Result<(), String> {
+    run_self_test_ex(lock, root, true, None)
+}
+
+pub fn run_self_test_ex(
+    lock: &ToolLock,
+    root: &Path,
+    run_gate1: bool,
+    base12_rx: Option<Receiver<Arc<Base12Snapshot>>>,
+) -> Result<(), String> {
     println!("=== CREATEOS v2 BUILD ENGINE SELF-TEST & SCALING SUITE ===");
 
     // -----------------------------------------------------------------------
@@ -44,9 +60,11 @@ pub fn run_self_test(lock: &ToolLock, root: &Path) -> Result<(), String> {
     if h_abc != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
         return Err(format!("FAIL [SHA-256 abc vector]: got {h_abc}"));
     }
-    let lock_errs = lock.check_all();
-    if !lock_errs.is_empty() {
-        return Err(format!("FAIL [Gate 1 tools.lock.json]: {:?}", lock_errs));
+    if run_gate1 {
+        let lock_errs = lock.check_all();
+        if !lock_errs.is_empty() {
+            return Err(format!("FAIL [Gate 1 tools.lock.json]: {:?}", lock_errs));
+        }
     }
     if lock.qemu_dll_files.is_empty() {
         return Err("FAIL [Gate 1 qemu.lock.json]: empty QEMU DLL closure!".into());
@@ -106,6 +124,25 @@ pub fn run_self_test(lock: &ToolLock, root: &Path) -> Result<(), String> {
         if g.register_job(vec![1], 2, vec![1]) != Err(GraphErr::CycleOrInvalidDep) {
             return Err("FAIL [plant cycle_dep]: was not rejected!".into());
         }
+        // Produced input without producer in deps MUST fail
+        if g.register_job(vec![1], 2, vec![]) != Err(GraphErr::CycleOrInvalidDep) {
+            return Err("FAIL [plant missing_producer_dep]: was not rejected!".into());
+        }
+        // 1-job self-loop (job reads its own output) MUST fail
+        {
+            let mut g_self = EcsGraph::new(1);
+            if g_self.register_job(vec![0], 0, vec![]) != Err(GraphErr::CycleOrInvalidDep) {
+                return Err("FAIL [plant 1-job self_loop]: was not rejected!".into());
+            }
+        }
+        // 2-job file cycle (job 0 reads 1 -> writes 0; job 1 reads 0 -> writes 1) MUST fail
+        {
+            let mut g_cyc = EcsGraph::new(2);
+            let _ = g_cyc.register_job(vec![1], 0, vec![]).map_err(|e| format!("{e:?}"))?;
+            if g_cyc.register_job(vec![0], 1, vec![0]) != Err(GraphErr::CycleOrInvalidDep) {
+                return Err("FAIL [plant 2-job file_cycle]: was not rejected!".into());
+            }
+        }
         // Invalid FileId MUST fail
         if g.register_job(vec![99], 2, vec![j0]) != Err(GraphErr::InvalidFileId) {
             return Err("FAIL [plant invalid_file_id]: was not rejected!".into());
@@ -118,9 +155,34 @@ pub fn run_self_test(lock: &ToolLock, root: &Path) -> Result<(), String> {
         if reader.observed_count() == affected.len() {
             return Err("FAIL [plant extra_scan]: extra read was not detected by Reader!".into());
         }
+        // Wide fan-in linear-time registration test (200 produced inputs + duplicate inputs + error mark-reset check)
+        {
+            const WIDE: usize = 200;
+            let mut wg = EcsGraph::new(1 + WIDE + 2);
+            let mut wide_inputs = Vec::with_capacity(WIDE + 2);
+            let mut wide_deps = Vec::with_capacity(WIDE);
+            for i in 0..WIDE {
+                let jid = wg
+                    .register_job(vec![0], 1 + i, vec![])
+                    .map_err(|e| format!("wide prod {i} failed: {e:?}"))?;
+                wide_inputs.push(1 + i);
+                wide_deps.push(jid);
+            }
+            // Error path with partial marks MUST reset marks cleanly (missing last dep)
+            let mut bad_deps = wide_deps.clone();
+            bad_deps.pop();
+            if wg.register_job(wide_inputs.clone(), 1 + WIDE, bad_deps) != Err(GraphErr::CycleOrInvalidDep) {
+                return Err("FAIL [wide ecs missing_dep]: was not rejected!".into());
+            }
+            // Now register wide consumer with duplicate inputs cleanly (proves marks were reset)
+            wide_inputs.push(1);
+            wide_inputs.push(WIDE);
+            wg.register_job(wide_inputs, 1 + WIDE, wide_deps)
+                .map_err(|e| format!("wide join after error reset failed: {e:?}"))?;
+        }
     }
     println!(
-        "PASS [2/8 Proved Flat ECS N vs 10N] {} (O(1) visits); rejected dup-producer, cycle, bad-id, extra_scan.",
+        "PASS [2/8 Proved Flat ECS N vs 10N] {} (O(1) visits); rejected dup-producer, cycle, bad-id, extra_scan; O(N) wide fan-in verified.",
         scaling_report.join(", ")
     );
 
@@ -193,6 +255,34 @@ pub fn run_self_test(lock: &ToolLock, root: &Path) -> Result<(), String> {
         if verdict(&vec![u32::MAX, u32::MAX], &vec![u32::MAX, u32::MAX], 150, 1) != UNKNOWN {
             return Err("FAIL [plant cost_overflow]: expected UNKNOWN".into());
         }
+        // Enforced cost gate MUST return Ok on WITHIN and Err on OVER / zero-margin / overflow / mismatch
+        if enforce_cost("selftest_ok", &card, &costs, 150, 29).is_err() {
+            return Err("FAIL [enforce_cost WITHIN]: unexpectedly rejected".into());
+        }
+        if enforce_cost("selftest_over", &card, &costs, 150, 31).is_ok() {
+            return Err("FAIL [plant enforce_cost OVER]: was not rejected!".into());
+        }
+        if enforce_cost("selftest_zero", &card, &costs, 0, 1).is_ok() {
+            return Err("FAIL [plant enforce_cost zero_margin]: was not rejected!".into());
+        }
+        if enforce_cost("selftest_ovf", &vec![u32::MAX, u32::MAX], &vec![u32::MAX, u32::MAX], 150, 1).is_ok() {
+            return Err("FAIL [plant enforce_cost overflow]: was not rejected!".into());
+        }
+        if enforce_cost("selftest_len", &vec![1u32], &costs, 150, 1).is_ok() {
+            return Err("FAIL [plant enforce_cost len_mismatch]: was not rejected!".into());
+        }
+        if floor("no_such_crate").is_ok() {
+            return Err("FAIL [plant floors unknown_crate]: was not rejected!".into());
+        }
+        if validate_table(&[("a", 1), ("a", 2)]).is_ok() {
+            return Err("FAIL [plant floors duplicate_name]: was not rejected!".into());
+        }
+        if validate_table(&[("b", 1), ("a", 2)]).is_ok() {
+            return Err("FAIL [plant floors unsorted]: was not rejected!".into());
+        }
+        if validate_table(&[("a", 0)]).is_ok() {
+            return Err("FAIL [plant floors zero_floor]: was not rejected!".into());
+        }
     }
     println!("PASS [4/8 Proved Cost Gate] WITHIN / OVER / UNKNOWN (zero-margin, overflow) verified.");
 
@@ -200,7 +290,7 @@ pub fn run_self_test(lock: &ToolLock, root: &Path) -> Result<(), String> {
     // 5. Runner Trust Plants (R3 .d undeclared_read, cache tamper/swap, timeout)
     // -----------------------------------------------------------------------
     let tdir = make_temp_dir("createos-v2-selftest")?;
-    let res = run_temp_tests(lock, root, &tdir);
+    let res = run_temp_tests(lock, root, &tdir, base12_rx);
     let _ = fs::remove_dir_all(&tdir);
     res?;
 
@@ -208,7 +298,12 @@ pub fn run_self_test(lock: &ToolLock, root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), String> {
+fn run_temp_tests(
+    lock: &ToolLock,
+    root: &Path,
+    tdir: &Path,
+    base12_rx: Option<Receiver<Arc<Base12Snapshot>>>,
+) -> Result<(), String> {
     // 5a. Runner cache tamper / foreign key / swapped output / job rename
     {
         let cdir = tdir.join("cache-trust");
@@ -234,7 +329,7 @@ fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), Strin
         let dst_a = work.join("out_a.bin");
         let dst_b = work.join("out_b.bin");
         let dst_outs = vec![("a.bin".into(), dst_a.clone()), ("b.bin".into(), dst_b.clone())];
-        if try_restore_cache(&cdir, &k1, &dst_outs).is_none() {
+        if try_restore_cache_ex(&cdir, &k1, &dst_outs, true).is_none() {
             return Err("FAIL [cache restore]: clean multi-output cache missed!".into());
         }
 
@@ -244,7 +339,7 @@ fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), Strin
         for f in ["manifest.txt", "log.txt", "a.bin", "b.bin"] {
             fs::copy(cdir.join(&k1).join(f), foreign_dir.join(f)).map_err(|e| e.to_string())?;
         }
-        if try_restore_cache(&cdir, &k2, &dst_outs).is_some() {
+        if try_restore_cache_ex(&cdir, &k2, &dst_outs, true).is_some() {
             return Err("FAIL [plant foreign_cache]: copied foreign cache entry was accepted!".into());
         }
 
@@ -254,7 +349,7 @@ fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), Strin
         fs::rename(cdir.join(&k1).join("b.bin"), cdir.join(&k1).join("a.bin"))
             .map_err(|e| e.to_string())?;
         fs::rename(&tmp_swap, cdir.join(&k1).join("b.bin")).map_err(|e| e.to_string())?;
-        if try_restore_cache(&cdir, &k1, &dst_outs).is_some() {
+        if try_restore_cache_ex(&cdir, &k1, &dst_outs, true).is_some() {
             return Err("FAIL [plant swapped_outputs]: swapped cache artifacts were accepted!".into());
         }
     }
@@ -322,20 +417,61 @@ fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), Strin
         }
     }
 
-    // 5c. Plant `job_timeout`: runaway child MUST be cleanly killed past hard timeout
+    // 5c. Plant `job_timeout` + grandchild process-tree kill: runaway child + grandchild MUST BOTH be killed!
     {
         let self_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+        let gpid_file = tdir.join("grandchild.pid");
         let res = run_command_with_timeout(
             &self_exe,
-            &["--internal-sleep-10s".into()],
+            &[
+                "--internal-spawn-sleep-10s".into(),
+                gpid_file.to_string_lossy().into_owned(),
+            ],
             None,
             &[],
-            Duration::from_millis(200),
+            Duration::from_millis(450),
         )?;
         if !res.timed_out || res.elapsed_ms > 5000 {
             return Err(format!(
                 "FAIL [plant job_timeout]: timed_out={} elapsed={}ms",
                 res.timed_out, res.elapsed_ms
+            ));
+        }
+        #[cfg(windows)]
+        {
+            if let Ok(pid_txt) = fs::read_to_string(&gpid_file) {
+                let gpid = pid_txt.trim();
+                if !gpid.is_empty() {
+                    std::thread::sleep(Duration::from_millis(120));
+                    let chk = std::process::Command::new("tasklist")
+                        .args(["/FI", &format!("PID eq {gpid}"), "/FO", "CSV", "/NH"])
+                        .output()
+                        .map_err(|e| format!("tasklist check failed: {e}"))?;
+                    let out = String::from_utf8_lossy(&chk.stdout);
+                    if out.contains(&format!("\"{gpid}\"")) {
+                        return Err(format!(
+                            "FAIL [plant grandchild_kill]: grandchild PID {gpid} survived parent timeout!"
+                        ));
+                    }
+                }
+            } else {
+                return Err("FAIL [plant grandchild_kill]: child did not spawn grandchild before timeout".into());
+            }
+        }
+        // 5d. Parallel batch runner: 3 concurrent sleepers at 200ms MUST all time out with peak_active == 3!
+        let batch_tasks = vec![
+            (vec!["--internal-sleep-10s".into()], None),
+            (vec!["--internal-sleep-10s".into()], None),
+            (vec!["--internal-sleep-10s".into()], None),
+        ];
+        let (batch_res, peak_active) =
+            run_parallel_batch(&self_exe, &batch_tasks, &[], Duration::from_millis(200), 8)?;
+        if batch_res.len() != 3 || !batch_res.iter().all(|r| r.timed_out) || peak_active != 3 {
+            return Err(format!(
+                "FAIL [plant parallel_batch_timeout]: len={} all_to={} peak_active={}",
+                batch_res.len(),
+                batch_res.iter().all(|r| r.timed_out),
+                peak_active
             ));
         }
     }
@@ -411,6 +547,22 @@ fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), Strin
             return Err(format!("FAIL [Gate 2 semicolon-packed asm count]: expected 3, got {}", n_semi));
         }
 
+        // Out-of-line `mod secret;` and rlimit/spinoff/loop_isolation plants (Gate 2) MUST be caught!
+        let (v_mod, _) = scan_trust_str("mod_plant.rs", "mod secret;\n", true, true, &empty_allow);
+        if v_mod.is_empty() {
+            return Err("FAIL [Gate 2 plant mod_file]: out-of-line `mod secret;` NOT CAUGHT!".into());
+        }
+        for (label, src) in [
+            ("rlimit_attr", "#[verifier::rlimit(50)]\nfn f() {}\n"),
+            ("spinoff_attr", "#[verifier::spinoff_prover]\nfn f() {}\n"),
+            ("loop_iso_attr", "#[verifier::loop_isolation(false)]\nfn f() {}\n"),
+        ] {
+            let (vr, _) = scan_trust_str(label, src, true, true, &empty_allow);
+            if vr.is_empty() {
+                return Err(format!("FAIL [Gate 2 plant {label}]: NOT CAUGHT!"));
+            }
+        }
+
         // Gate 8 totality plants
         let g8_bad_req = "pub fn bad(x: u32) -> u32 requires x < 10 { x }\n";
         if scan_gate8_totality_str("g8_req", g8_bad_req).is_empty() {
@@ -419,6 +571,17 @@ fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), Strin
         let g8_bad_field = "pub struct S { pub x: u32 }\nimpl S { #[verifier::type_invariant] spec fn inv(self) -> bool { self.x < 5 } }\n";
         if scan_gate8_totality_str("g8_field", g8_bad_field).is_empty() {
             return Err("FAIL [Gate 8 plant pub_field]: NOT CAUGHT!".into());
+        }
+        // Fable Blind Spot #2 & Bug 5 plants: `impl Trait` in signatures/return types MUST NOT clear tracked impl struct!
+        for (lbl, code) in [
+            ("g8_impl_fn", "pub struct S { pub x: u32 }\nimpl S { fn m(f: impl Fn(u8) -> u8) -> u8 { 0 } #[verifier::type_invariant] spec fn inv(self) -> bool { self.x < 5 } }\n"),
+            ("g8_ref_lt_impl", "pub struct S { pub x: u32 }\nimpl S { fn m<'a>(&'a self) -> &'a impl Copy { &self.x } #[verifier::type_invariant] spec fn inv(self) -> bool { self.x < 5 } }\n"),
+            ("g8_ref_mut_impl", "pub struct S { pub x: u32 }\nimpl S { fn m(&mut self) -> &mut impl Copy { &mut self.x } #[verifier::type_invariant] spec fn inv(self) -> bool { self.x < 5 } }\n"),
+            ("g8_arr_impl", "pub struct S { pub x: u32 }\nimpl S { fn m(&self) -> [impl Copy; 2] { [0u8, 0u8] } #[verifier::type_invariant] spec fn inv(self) -> bool { self.x < 5 } }\n"),
+        ] {
+            if scan_gate8_totality_str(lbl, code).is_empty() {
+                return Err(format!("FAIL [Gate 8 plant {lbl}]: NOT CAUGHT!"));
+            }
         }
         let g8_bad_path_impl = "pub struct S { pub x: u32 }\nimpl crate::S { #[verifier::type_invariant] spec fn inv(self) -> bool { self.x < 5 } }\n";
         if scan_gate8_totality_str("g8_path_impl", g8_bad_path_impl).is_empty() {
@@ -446,7 +609,7 @@ fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), Strin
         )
         .map_err(|e| e.to_string())?;
         let v_cache = tdir.join("verus-cache");
-        let r1 = prove_verus_crate(
+        let r1 = prove_verus_crate_ex(
             lock,
             "core",
             "good_v",
@@ -458,8 +621,11 @@ fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), Strin
             true,
             1,
             Duration::from_secs(60),
+            true,
+            true,
+            None,
         )?;
-        let r2 = prove_verus_crate(
+        let r2 = prove_verus_crate_ex(
             lock,
             "core",
             "good_v",
@@ -471,6 +637,9 @@ fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), Strin
             true,
             1,
             Duration::from_secs(60),
+            true,
+            true,
+            None,
         )?;
         if !r1.ok || r1.cache_hit || !r2.ok || !r2.cache_hit {
             return Err(format!(
@@ -485,7 +654,7 @@ fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), Strin
             "use vstd::prelude::*;\nverus! {\npub proof fn must_fail() { assert(false); }\n}\n",
         )
         .map_err(|e| e.to_string())?;
-        let rb = prove_verus_crate(
+        let rb = prove_verus_crate_ex(
             lock,
             "core",
             "vacuity_plant",
@@ -497,9 +666,65 @@ fn run_temp_tests(lock: &ToolLock, root: &Path, tdir: &Path) -> Result<(), Strin
             false,
             1,
             Duration::from_secs(60),
+            false,
+            false,
+            None,
         )?;
-        if rb.ok {
-            return Err("FAIL [Gate 4 anti-vacuity]: assert(false) was NOT rejected!".into());
+        if !is_genuine_smt_rejection_for(&rb, Some("vacuity_plant"), true) {
+            return Err(format!(
+                "FAIL [Gate 4 anti-vacuity]: assert(false) was NOT genuinely rejected by SMT!\n{}",
+                rb.log
+            ));
+        }
+        // Real non-SMT failure plants (Fable Bug 4): missing-import and syntax-error MUST NOT count as genuine SMT rejection!
+        let miss_rs = tdir.join("missing_import_plant.rs");
+        fs::write(&miss_rs, "extern crate no_such_crate_xyz;\nuse vstd::prelude::*;\nverus! { pub proof fn f() {} }\n")
+            .map_err(|e| e.to_string())?;
+        let r_miss = prove_verus_crate_ex(
+            lock, "core", "missing_import_plant", &miss_rs, &tdir.join("vout_miss"), &v_cache,
+            &[], false, false, 1, Duration::from_secs(30), false, false, None,
+        )?;
+        if is_genuine_smt_rejection(&r_miss) {
+            return Err(format!("FAIL [plant missing_import]: falsely accepted as genuine SMT rejection!\n{}", r_miss.log));
+        }
+        let syn_rs = tdir.join("syntax_err_plant.rs");
+        fs::write(&syn_rs, "use vstd::prelude::*;\nverus! { pub proof fn broken( { }\n")
+            .map_err(|e| e.to_string())?;
+        let r_syn = prove_verus_crate_ex(
+            lock, "core", "syntax_err_plant", &syn_rs, &tdir.join("vout_syn"), &v_cache,
+            &[], false, false, 1, Duration::from_secs(30), false, false, None,
+        )?;
+        if is_genuine_smt_rejection(&r_syn) {
+            return Err(format!("FAIL [plant syntax_err]: falsely accepted as genuine SMT rejection!\n{}", r_syn.log));
+        }
+        // Negative controls on `is_genuine_smt_rejection`: timeout and `0 verified, 0 errors` MUST return false!
+        let fake_timeout = VerusRunResult {
+            ok: false,
+            cache_hit: false,
+            timed_out: true,
+            exit_code: None,
+            verified_count: 0,
+            error_count: 1,
+            outputs_digest: String::new(),
+            log: "TIMEOUT after 5ms\n".into(),
+            elapsed_ms: 5,
+        };
+        if is_genuine_smt_rejection(&fake_timeout) {
+            return Err("FAIL [plant genuine_smt timeout]: timeout falsely accepted as SMT rejection!".into());
+        }
+        let fake_zero = VerusRunResult {
+            ok: false,
+            cache_hit: false,
+            timed_out: false,
+            exit_code: Some(1),
+            verified_count: 0,
+            error_count: 1,
+            outputs_digest: String::new(),
+            log: "verification results:: 0 verified, 0 errors\n".into(),
+            elapsed_ms: 5,
+        };
+        if is_genuine_smt_rejection(&fake_zero) {
+            return Err("FAIL [plant genuine_smt zero_errors]: 0-error summary falsely accepted as SMT rejection!".into());
         }
     }
     println!("PASS [6/8 Gates 2, 3, 4 & 8] Caught 28 trust plants (incl. axiom/verus_verify(external)/verifier(external)/naked_asm/linker_attr/path), split+semi asm ratchet, 5 Gate 8 plants; Verus Miss->Hit & assert(false) verified.");
@@ -721,8 +946,11 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
             &[("RUSTUP_TOOLCHAIN", &lock.toolchain_name)],
             Duration::from_secs(30),
         )?;
-        if p_e8.exit_code == Some(0) {
-            return Err("FAIL [Rule E8 rustc -F unsafe-code plant]: unsafe compiled!".into());
+        if p_e8.timed_out || p_e8.exit_code == Some(0) || !p_e8.stderr.contains("unsafe") {
+            return Err(format!(
+                "FAIL [Rule E8 rustc -F unsafe-code plant]: timed_out={} exit={:?} stderr={}",
+                p_e8.timed_out, p_e8.exit_code, p_e8.stderr
+            ));
         }
         println!(
             "PASS [8/9 Rule E8 Wall Negative Control] Both `rustc -F unsafe-code` and Gate 2 rejected planted `unsafe` in safe core."
@@ -735,54 +963,80 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
     {
         let mut_dir = tdir.join("gate2b");
         fs::create_dir_all(&mut_dir).map_err(|e| e.to_string())?;
-        let ecs_cache = root.join("out").join("ecs-cache");
-        let os_out = mut_dir.join("os_out");
         let verified_dir = root.join("verified");
 
-        // 9a. Prove/restore the REAL OS crates (`boot_guards`, `cap_pt`, `validator`, `sched`,
-        // `block_ir`, `block_emit`, `system_isolation`) via the shared ECS cache, then verify
-        // a cross-crate `assert(false)` canary importing them!
         let base_crates: [(&str, usize, &[&str]); 12] = [
-            ("boot_guards", 155, &[]),
-            ("ptable", 55, &[]),
-            ("slots", 5, &[]),
-            ("cap_pt", 53, &[]),
-            ("vtd", 130, &[]),
-            ("sha256", 30, &[]),
-            ("validator", 88, &["sha256"]),
-            ("sched", 35, &["sha256", "validator"]),
-            ("sys_gov", 10, &["cap_pt", "sha256", "validator", "sched"]),
-            ("block_ir", 180, &[]),
-            ("block_emit", 130, &["block_ir", "validator"]),
-            ("system_isolation", 70, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
+            ("boot_guards", floor("boot_guards")?, &[]),
+            ("ptable", floor("ptable")?, &[]),
+            ("slots", floor("slots")?, &[]),
+            ("cap_pt", floor("cap_pt")?, &[]),
+            ("vtd", floor("vtd")?, &[]),
+            ("sha256", floor("sha256")?, &[]),
+            ("validator", floor("validator")?, &["sha256"]),
+            ("sched", floor("sched")?, &["sha256", "validator"]),
+            ("sys_gov", floor("sys_gov")?, &["cap_pt", "sha256", "validator", "sched"]),
+            ("block_ir", floor("block_ir")?, &[]),
+            ("block_emit", floor("block_emit")?, &["block_ir", "validator"]),
+            ("system_isolation", floor("system_isolation")?, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
         ];
-        for (cname, min_v, deps) in base_crates {
-            let imp: Vec<(String, PathBuf, Option<PathBuf>)> = deps
-                .iter()
-                .map(|d| {
-                    (
-                        (*d).to_string(),
-                        os_out.join(format!("{d}.vir")),
-                        Some(os_out.join(format!("lib{d}.rlib"))),
-                    )
-                })
-                .collect();
-            let rb = prove_verus_crate(
-                lock,
-                "core",
-                cname,
-                &verified_dir.join(format!("{cname}.rs")),
-                &os_out,
-                &ecs_cache,
-                &imp,
-                true,
-                true,
-                min_v,
-                Duration::from_secs(120),
-            )?;
-            if !rb.ok {
-                return Err(format!("FAIL [Gate 2b real OS crate {cname}]: {}", rb.log));
+
+        // In Lane 4 (`verify-step`), receive read-only pinned Base12 from sole producer Lane 3
+        // (NEVER touching `out/ecs-cache`!). In standalone `self-test`, build/restore locally.
+        let _base12_guard: Option<Arc<Base12Snapshot>>;
+        let os_out: PathBuf;
+        if let Some(rx) = base12_rx {
+            let snap = rx
+                .recv()
+                .map_err(|_| "FAIL [Gate 2b Lane 4]: prove lane failed before publishing Base12 snapshot".to_string())?;
+            if snap.crates.len() != base_crates.len() {
+                return Err(format!(
+                    "FAIL [Gate 2b Lane 4]: Base12 count {} != {}",
+                    snap.crates.len(),
+                    base_crates.len()
+                ));
             }
+            for ((exp_name, exp_floor, _), (got_name, got_v)) in base_crates.iter().zip(snap.crates.iter()) {
+                if got_name != exp_name || *got_v < *exp_floor {
+                    return Err(format!(
+                        "FAIL [Gate 2b Lane 4]: Base12 mismatch expected ({exp_name} >= {exp_floor}), got ({got_name} = {got_v})"
+                    ));
+                }
+            }
+            os_out = snap.dir.clone();
+            _base12_guard = Some(snap);
+        } else {
+            let ecs_cache = root.join("out").join("ecs-cache");
+            let local_out = mut_dir.join("os_out");
+            for (cname, min_v, deps) in base_crates {
+                let imp: Vec<(String, PathBuf, Option<PathBuf>)> = deps
+                    .iter()
+                    .map(|d| {
+                        (
+                            (*d).to_string(),
+                            local_out.join(format!("{d}.vir")),
+                            Some(local_out.join(format!("lib{d}.rlib"))),
+                        )
+                    })
+                    .collect();
+                let rb = prove_verus_crate(
+                    lock,
+                    "core",
+                    cname,
+                    &verified_dir.join(format!("{cname}.rs")),
+                    &local_out,
+                    &ecs_cache,
+                    &imp,
+                    true,
+                    true,
+                    min_v,
+                    Duration::from_secs(120),
+                )?;
+                if !rb.ok {
+                    return Err(format!("FAIL [Gate 2b real OS crate {cname}]: {}", rb.log));
+                }
+            }
+            os_out = local_out;
+            _base12_guard = None;
         }
 
         let canary_rs = mut_dir.join("g2b_real_canary.rs");
@@ -822,28 +1076,8 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
                 )
             })
             .collect();
-        let rc = prove_verus_crate(
-            lock,
-            "core",
-            "g2b_real_canary",
-            &canary_rs,
-            &mut_dir.join("canary_out"),
-            &mut_dir.join("vcache"),
-            &canary_imp,
-            false,
-            false,
-            1,
-            Duration::from_secs(90),
-        )?;
-        if rc.ok || rc.error_count == 0 || !rc.log.contains("verification results::") {
-            return Err(format!(
-                "FAIL [Gate 2b real OS cross-crate assert(false) canary]: ok={} errors={}\n{}",
-                rc.ok, rc.error_count, rc.log
-            ));
-        }
 
-        // 9b. Three targeted spec-mutation negative controls directly against temp copies of the
-        // REAL `verified/boot_guards.rs`, `verified/cap_pt.rs`, and `verified/sched.rs`!
+        // 9b specs: 4 targeted real OS-crate spec mutants (each runs in its own private dir/cache in parallel!)
         let real_mutants: [(&str, &str, &str, &str, &[&str]); 4] = [
             (
                 "mut_real_boot_guards_rrsba_bit5",
@@ -874,48 +1108,105 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
                 &["sha256", "validator"],
             ),
         ];
-        let mut_cache = mut_dir.join("mut_cache");
-        for (mname, src_file, needle, replacement, deps) in real_mutants {
-            let orig = fs::read_to_string(verified_dir.join(src_file))
-                .map_err(|e| format!("failed reading verified/{src_file}: {e}"))?;
-            let orig_norm = orig.replace("\r\n", "\n");
-            if !orig_norm.contains(needle) {
-                return Err(format!(
-                    "FAIL [Gate 2b mutant {mname}]: anchor not found in verified/{src_file}!"
-                ));
+
+        // Run Suite 9a (12-crate canary) + all 4 Suite 9b mutants in parallel against read-only `os_out`!
+        let (canary_res, mut_results): (Result<(), String>, Vec<Result<(), String>>) = std::thread::scope(|s| {
+            let os_out_ref = &os_out;
+            let mut_dir_ref = &mut_dir;
+            let verified_dir_ref = &verified_dir;
+            let canary_rs_ref = &canary_rs;
+            let canary_imp_ref = &canary_imp;
+
+            let h_canary = s.spawn(move || {
+                let rc = prove_verus_crate_ex(
+                    lock,
+                    "core",
+                    "g2b_real_canary",
+                    canary_rs_ref,
+                    &mut_dir_ref.join("canary_out"),
+                    &mut_dir_ref.join("vcache"),
+                    canary_imp_ref,
+                    false,
+                    false,
+                    1,
+                    Duration::from_secs(90),
+                    false,
+                    false,
+                    None,
+                )?;
+                if !is_genuine_smt_rejection_for(&rc, Some("g2b_real_canary"), true) {
+                    return Err(format!(
+                        "FAIL [Gate 2b real OS cross-crate assert(false) canary]: ok={} errors={}\n{}",
+                        rc.ok, rc.error_count, rc.log
+                    ));
+                }
+                Ok(())
+            });
+
+            let mut mh = Vec::with_capacity(4);
+            for (mname, src_file, needle, replacement, deps) in real_mutants {
+                mh.push(s.spawn(move || {
+                    let orig = fs::read_to_string(verified_dir_ref.join(src_file))
+                        .map_err(|e| format!("failed reading verified/{src_file}: {e}"))?;
+                    let orig_norm = orig.replace("\r\n", "\n");
+                    if !orig_norm.contains(needle) {
+                        return Err(format!(
+                            "FAIL [Gate 2b mutant {mname}]: anchor not found in verified/{src_file}!"
+                        ));
+                    }
+                    let mutated = orig_norm.replacen(needle, replacement, 1);
+                    let m_root = mut_dir_ref.join(mname);
+                    fs::create_dir(&m_root).map_err(|e| e.to_string())?;
+                    let mp = m_root.join(format!("{mname}.rs"));
+                    fs::write(&mp, mutated).map_err(|e| e.to_string())?;
+                    let imp: Vec<(String, PathBuf, Option<PathBuf>)> = deps
+                        .iter()
+                        .map(|d| {
+                            (
+                                (*d).to_string(),
+                                os_out_ref.join(format!("{d}.vir")),
+                                Some(os_out_ref.join(format!("lib{d}.rlib"))),
+                            )
+                        })
+                        .collect();
+                    let rm = prove_verus_crate_ex(
+                        lock,
+                        "core",
+                        mname,
+                        &mp,
+                        &m_root.join("out"),
+                        &m_root.join("cache"),
+                        &imp,
+                        false,
+                        false,
+                        1,
+                        Duration::from_secs(120),
+                        false,
+                        false,
+                        None,
+                    )?;
+                    if !is_genuine_smt_rejection_for(&rm, Some(mname), false) {
+                        return Err(format!(
+                            "FAIL [Gate 2b real spec mutant {mname}]: NOT GENUINELY REJECTED BY SMT! ok={} errors={}\n{}",
+                            rm.ok, rm.error_count, rm.log
+                        ));
+                    }
+                    Ok(())
+                }));
             }
-            let mutated = orig_norm.replacen(needle, replacement, 1);
-            let mp = mut_dir.join(format!("{mname}.rs"));
-            fs::write(&mp, mutated).map_err(|e| e.to_string())?;
-            let imp: Vec<(String, PathBuf, Option<PathBuf>)> = deps
-                .iter()
-                .map(|d| {
-                    (
-                        (*d).to_string(),
-                        os_out.join(format!("{d}.vir")),
-                        Some(os_out.join(format!("lib{d}.rlib"))),
-                    )
-                })
+
+            let cr = h_canary
+                .join()
+                .unwrap_or_else(|_| Err("Suite 9a canary thread panicked".into()));
+            let mrs = mh
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("Suite 9b mutant thread panicked".into())))
                 .collect();
-            let rm = prove_verus_crate(
-                lock,
-                "core",
-                mname,
-                &mp,
-                &mut_dir.join(format!("{mname}_out")),
-                &mut_cache,
-                &imp,
-                false,
-                false,
-                1,
-                Duration::from_secs(120),
-            )?;
-            if rm.ok || rm.error_count == 0 || !rm.log.contains("verification results::") {
-                return Err(format!(
-                    "FAIL [Gate 2b real spec mutant {mname}]: NOT REJECTED BY SMT! ok={} errors={}\n{}",
-                    rm.ok, rm.error_count, rm.log
-                ));
-            }
+            (cr, mrs)
+        });
+        canary_res?;
+        for mr in mut_results {
+            mr?;
         }
         // 9c. Runtime execution of the verified 3-domain non-vacuity witness (`system_isolation`):
         // proves `prove_three_domain_witness_non_vacuous()` returns `true` and runs two beats of

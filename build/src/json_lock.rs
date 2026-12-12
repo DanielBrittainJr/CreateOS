@@ -247,7 +247,7 @@ pub struct ToolLock {
     pub qemu_files: BTreeMap<String, LockedFile>,
     /// Open read-only `FILE_SHARE_READ` handles retained across the build run to eliminate
     /// check-then-exec TOCTOU replacement of toolchain, sysroot libraries, Verus, QEMU, and OVMF (NEON-1 / DB3-3).
-    pinned_handles: std::cell::RefCell<Vec<File>>,
+    pinned_handles: std::sync::Mutex<Vec<File>>,
 }
 
 fn strip_verbatim_prefix(p: &Path) -> PathBuf {
@@ -644,7 +644,7 @@ impl ToolLock {
             qemu_closure_sha256: computed_qemu_closure,
             qemu_dll_files,
             qemu_files,
-            pinned_handles: std::cell::RefCell::new(Vec::new()),
+            pinned_handles: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -693,51 +693,11 @@ impl ToolLock {
     /// Gate 1: Verify exact byte size and SHA-256 of EVERY locked binary & artifact directly
     /// over open `FILE_SHARE_READ` handles, and retain those handles for the lifetime of `ToolLock`
     /// to prevent check-then-exec TOCTOU replacement (NEON-1).
-    pub fn check_all(&self) -> Vec<String> {
+    /// Directory membership audit over sysroot `lib/`, sysroot `bin/`, `qemu.dir`,
+    /// `verus_core_dir`, and `verus_host_dir`. Called after pinning in `check_all` and again
+    /// before reporting success in single-session `verify-step` (Fable Inv #6).
+    pub fn verify_dirs_clean(&self) -> Vec<String> {
         let mut errors = Vec::new();
-        let mut handles = Vec::new();
-        let groups: [(&str, &BTreeMap<String, LockedFile>); 6] = [
-            ("toolchain", &self.toolchain_binaries),
-            ("sysroot", &self.sysroot_files),
-            ("verus_core", &self.verus_core_files),
-            ("verus_host", &self.verus_host_files),
-            ("qemu", &self.qemu_files),
-            ("qemu_dll", &self.qemu_dll_files),
-        ];
-        for (gname, map) in groups {
-            for (name, info) in map {
-                let label = format!("{gname}/{name}");
-                let mut f = match open_read_pinned(&info.path) {
-                    Ok(f) => f,
-                    Err(_) => {
-                        errors.push(format!("MISSING locked tool {label}: {}", info.path.display()));
-                        continue;
-                    }
-                };
-                match hash_open_file_hex(&mut f) {
-                    Ok((actual_size, actual_sha)) => {
-                        if actual_size != info.size {
-                            errors.push(format!(
-                                "SIZE MISMATCH {label}: expected {}, got {actual_size}",
-                                info.size
-                            ));
-                            continue;
-                        }
-                        if actual_sha != info.sha256.to_ascii_lowercase() {
-                            errors.push(format!(
-                                "SHA-256 MISMATCH {label}: expected {}..., got {}...",
-                                &info.sha256[..16.min(info.sha256.len())],
-                                &actual_sha[..16.min(actual_sha.len())]
-                            ));
-                            continue;
-                        }
-                        handles.push(f);
-                    }
-                    Err(e) => errors.push(format!("HASH ERROR {label}: {e}")),
-                }
-            }
-        }
-        // Daybreak #3 Finding #3: Reject ANY unlisted library/DLL in sysroot target lib/ or bin/!
         let tlib_dir = self
             .sysroot_dir
             .join("lib")
@@ -746,9 +706,23 @@ impl ToolLock {
             .join("lib");
         match fs::read_dir(&tlib_dir) {
             Ok(rd) => {
-                for ent in rd.flatten() {
+                for ent_res in rd {
+                    let ent = match ent_res {
+                        Ok(e) => e,
+                        Err(e) => {
+                            errors.push(format!("FAILED entry in sysroot target lib dir {}: {e}", tlib_dir.display()));
+                            continue;
+                        }
+                    };
                     let p = ent.path();
-                    if p.is_file() {
+                    let ft = match ent.file_type() {
+                        Ok(t) => t,
+                        Err(e) => {
+                            errors.push(format!("FAILED file_type {}: {e}", p.display()));
+                            continue;
+                        }
+                    };
+                    if ft.is_file() {
                         let is_pdb = p
                             .extension()
                             .and_then(|s| s.to_str())
@@ -769,9 +743,23 @@ impl ToolLock {
         let bin_dir = self.sysroot_dir.join("bin");
         match fs::read_dir(&bin_dir) {
             Ok(rd) => {
-                for ent in rd.flatten() {
+                for ent_res in rd {
+                    let ent = match ent_res {
+                        Ok(e) => e,
+                        Err(e) => {
+                            errors.push(format!("FAILED entry in sysroot bin dir {}: {e}", bin_dir.display()));
+                            continue;
+                        }
+                    };
                     let p = ent.path();
-                    if p.is_file() {
+                    let ft = match ent.file_type() {
+                        Ok(t) => t,
+                        Err(e) => {
+                            errors.push(format!("FAILED file_type {}: {e}", p.display()));
+                            continue;
+                        }
+                    };
+                    if ft.is_file() {
                         let is_dll = p
                             .extension()
                             .and_then(|s| s.to_str())
@@ -790,30 +778,254 @@ impl ToolLock {
             Err(e) => errors.push(format!("FAILED reading sysroot bin dir {}: {e}", bin_dir.display())),
         }
 
-        // Reject ANY unlisted `.dll` in `qemu.dir` so the host QMP oracle cannot load side-loaded DLLs!
-        match fs::read_dir(&self.qemu_dir) {
-            Ok(rd) => {
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if p.is_file() {
-                        let is_dll = p
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .map(|e| e.eq_ignore_ascii_case("dll"))
-                            .unwrap_or(false);
-                        if is_dll {
+        // Reject ANY unlisted `.dll` in `qemu.dir`, and ANY unlisted file (`.dll`, `.rlib`,
+        // `.rmeta`, `.vir`, `.exe`, etc., except unused shipped `cargo-verus.exe`) in
+        // `verus_core_dir` and `verus_host_dir`.
+        for (dir_label, dir_path, map, dll_only) in [
+            ("QEMU", &self.qemu_dir, &self.qemu_dll_files, true),
+            ("VERUS_CORE", &self.verus_core_dir, &self.verus_core_files, false),
+            ("VERUS_HOST", &self.verus_host_dir, &self.verus_host_files, false),
+        ] {
+            match fs::read_dir(dir_path) {
+                Ok(rd) => {
+                    for ent_res in rd {
+                        let ent = match ent_res {
+                            Ok(e) => e,
+                            Err(e) => {
+                                errors.push(format!("FAILED entry in {dir_label} dir {}: {e}", dir_path.display()));
+                                continue;
+                            }
+                        };
+                        let p = ent.path();
+                        let ft = match ent.file_type() {
+                            Ok(t) => t,
+                            Err(e) => {
+                                errors.push(format!("FAILED file_type {}: {e}", p.display()));
+                                continue;
+                            }
+                        };
+                        if ft.is_file() {
                             let fname = ent.file_name().to_string_lossy().into_owned();
-                            if !self.qemu_dll_files.contains_key(&fname) {
-                                errors.push(format!("UNLISTED QEMU DLL: {fname}"));
+                            if dll_only {
+                                let is_dll = p
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .map(|e| e.eq_ignore_ascii_case("dll"))
+                                    .unwrap_or(false);
+                                if is_dll && !map.contains_key(&fname) {
+                                    errors.push(format!("UNLISTED {dir_label} DLL: {fname}"));
+                                }
+                            } else if !fname.eq_ignore_ascii_case("cargo-verus.exe")
+                                && !map.contains_key(&fname)
+                            {
+                                errors.push(format!("UNLISTED {dir_label} FILE: {fname}"));
                             }
                         }
                     }
                 }
+                Err(e) => errors.push(format!("FAILED reading {dir_label} dir {}: {e}", dir_path.display())),
             }
-            Err(e) => errors.push(format!("FAILED reading qemu dir {}: {e}", self.qemu_dir.display())),
+        }
+        errors
+    }
+
+    pub fn check_all(&self) -> Vec<String> {
+        let t_g1 = std::time::Instant::now();
+        let groups: [(&str, &BTreeMap<String, LockedFile>); 6] = [
+            ("toolchain", &self.toolchain_binaries),
+            ("sysroot", &self.sysroot_files),
+            ("verus_core", &self.verus_core_files),
+            ("verus_host", &self.verus_host_files),
+            ("qemu", &self.qemu_files),
+            ("qemu_dll", &self.qemu_dll_files),
+        ];
+        let mut items: Vec<(String, &LockedFile)> = Vec::new();
+        for (gname, map) in groups {
+            for (name, info) in map {
+                items.push((format!("{gname}/{name}"), info));
+            }
+        }
+        let total_entries = items.len();
+        // Largest-first 8-worker parallel hash & pin with safe same-canonical-path dedup
+        // (Fable 5.2 rules: open & pin first handle with FILE_SHARE_READ, canonicalize AFTER pin,
+        // skip re-hash ONLY when canonical path + expected size + expected sha256 match identically,
+        // and still open & retain a separate pinned handle for every duplicate slot so handles == entries).
+        let mut order: Vec<usize> = (0..total_entries).collect();
+        order.sort_by(|&a, &b| items[b].1.size.cmp(&items[a].1.size));
+
+        let mut errors = Vec::new();
+        let mut first_by_canon: BTreeMap<String, (usize, u64, String)> = BTreeMap::new();
+        let mut hash_indices: Vec<usize> = Vec::with_capacity(total_entries);
+        let mut dedup_pairs: Vec<(usize, usize)> = Vec::new();
+        for &idx in &order {
+            let (ref label, info) = items[idx];
+            let exp_sha = info.sha256.to_ascii_lowercase();
+            match fs::canonicalize(&info.path) {
+                Ok(cp) => {
+                    let key = cp.to_string_lossy().to_ascii_lowercase();
+                    if let Some(&(primary_idx, p_sz, ref p_sha)) = first_by_canon.get(&key) {
+                        if p_sz != info.size || *p_sha != exp_sha {
+                            errors.push(format!(
+                                "CONFLICTING LOCK EXPECTATIONS ON SAME PATH {label}: primary slot {primary_idx} vs slot {idx}"
+                            ));
+                            hash_indices.push(idx);
+                        } else {
+                            dedup_pairs.push((idx, primary_idx));
+                        }
+                    } else {
+                        first_by_canon.insert(key, (idx, info.size, exp_sha));
+                        hash_indices.push(idx);
+                    }
+                }
+                Err(_) => hash_indices.push(idx),
+            }
         }
 
-        *self.pinned_handles.borrow_mut() = handles;
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let worker_count = 8usize.min(hash_indices.len().max(1));
+        let per_worker: Vec<Result<Vec<(usize, Result<(u64, File, String), String>)>, String>> = std::thread::scope(|s| {
+            let mut hs = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let hash_ref = &hash_indices;
+                let items_ref = &items;
+                let next_ref = &next_idx;
+                hs.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if pos >= hash_ref.len() {
+                            break;
+                        }
+                        let idx = hash_ref[pos];
+                        let (ref label, info) = items_ref[idx];
+                        let r = match open_read_pinned(&info.path) {
+                            Err(_) => Err(format!("MISSING locked tool {label}: {}", info.path.display())),
+                            Ok(mut f) => match hash_open_file_hex(&mut f) {
+                                Err(e) => Err(format!("HASH ERROR {label}: {e}")),
+                                Ok((actual_size, actual_sha)) => {
+                                    if actual_size != info.size {
+                                        Err(format!(
+                                            "SIZE MISMATCH {label}: expected {}, got {actual_size}",
+                                            info.size
+                                        ))
+                                    } else if actual_sha != info.sha256.to_ascii_lowercase() {
+                                        Err(format!(
+                                            "SHA-256 MISMATCH {label}: expected {}..., got {}...",
+                                            &info.sha256[..16.min(info.sha256.len())],
+                                            &actual_sha[..16.min(actual_sha.len())]
+                                        ))
+                                    } else {
+                                        let post_pin_canon = fs::canonicalize(&info.path)
+                                            .map(|c| c.to_string_lossy().to_ascii_lowercase())
+                                            .unwrap_or_default();
+                                        Ok((actual_size, f, post_pin_canon))
+                                    }
+                                }
+                            },
+                        };
+                        local.push((idx, r));
+                    }
+                    local
+                }));
+            }
+            hs.into_iter()
+                .map(|h| h.join().map_err(|_| "Gate 1 hash worker panicked".to_string()))
+                .collect()
+        });
+
+        let mut slots: Vec<Option<Result<(u64, File, String), String>>> =
+            (0..total_entries).map(|_| None).collect();
+        for wr in per_worker {
+            match wr {
+                Ok(vec) => {
+                    for (idx, r) in vec {
+                        if slots[idx].is_some() {
+                            errors.push(format!("GATE 1 DUPLICATE WORKER SLOT {idx}"));
+                        } else {
+                            slots[idx] = Some(r);
+                        }
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        // Resolve same-path duplicate entries AFTER primary handles are pinned: re-canonicalize under pin,
+        // verify exact identity, and open an independent FILE_SHARE_READ handle for each duplicate slot.
+        let mut skipped_rehash = 0usize;
+        for (dup_idx, primary_idx) in dedup_pairs {
+            let (ref label, info) = items[dup_idx];
+            let primary_canon = match slots[primary_idx] {
+                Some(Ok((_, _, ref c))) if !c.is_empty() => Some(c.clone()),
+                _ => None,
+            };
+            let res = match (primary_canon, open_read_pinned(&info.path)) {
+                (Some(pc), Ok(f)) => {
+                    let dup_canon = fs::canonicalize(&info.path)
+                        .map(|c| c.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if dup_canon == pc {
+                        skipped_rehash += 1;
+                        Ok((info.size, f, dup_canon))
+                    } else {
+                        // Ambiguous path changed: fall back to full hash immediately
+                        let mut f2 = f;
+                        match hash_open_file_hex(&mut f2) {
+                            Ok((sz, sha)) if sz == info.size && sha == info.sha256.to_ascii_lowercase() => {
+                                Ok((sz, f2, dup_canon))
+                            }
+                            Ok((sz, _)) => Err(format!("DEDUP FALLBACK MISMATCH {label}: size={sz}")),
+                            Err(e) => Err(format!("DEDUP FALLBACK HASH ERROR {label}: {e}")),
+                        }
+                    }
+                }
+                (_, Err(_)) => Err(format!("MISSING locked tool {label}: {}", info.path.display())),
+                (None, Ok(_)) => Err(format!("PRIMARY PIN FAILED FOR DEDUP {label}")),
+            };
+            slots[dup_idx] = Some(res);
+        }
+
+        let hashed_count = total_entries.saturating_sub(skipped_rehash);
+        let mut handles = Vec::with_capacity(total_entries);
+        let mut total_bytes = 0u64;
+        for (idx, slot) in slots.into_iter().enumerate() {
+            match slot {
+                Some(Ok((sz, f, _))) => {
+                    total_bytes = total_bytes.saturating_add(sz);
+                    handles.push(f);
+                }
+                Some(Err(e)) => errors.push(e),
+                None => errors.push(format!("GATE 1 MISSING WORKER RESULT FOR SLOT {idx}")),
+            }
+        }
+        if errors.is_empty() && handles.len() != total_entries {
+            errors.push(format!(
+                "PIN COUNT MISMATCH: pinned {} handles for {} locked entries",
+                handles.len(),
+                total_entries
+            ));
+        }
+        if errors.is_empty() && hashed_count + skipped_rehash != total_entries {
+            errors.push(format!(
+                "HASH ACCOUNTING MISMATCH: hashed({hashed_count}) + skipped({skipped_rehash}) != {total_entries}"
+            ));
+        }
+
+        // Retain all verified FILE_SHARE_READ handles before auditing directory membership.
+        match self.pinned_handles.lock() {
+            Ok(mut guard) => *guard = handles,
+            Err(_) => errors.push("GATE 1 PINNED HANDLES MUTEX POISONED".into()),
+        }
+        errors.extend(self.verify_dirs_clean());
+
+        eprintln!(
+            "[gate1] entries={} hashed={} skipped={} bytes={} errors={} ms={}",
+            total_entries,
+            hashed_count,
+            skipped_rehash,
+            total_bytes,
+            errors.len(),
+            t_g1.elapsed().as_millis()
+        );
         errors
     }
 }

@@ -17,9 +17,9 @@
 //!      - Verifies `simplify_scalar_op` peephole equivalence
 
 use block_ir_v1::{
-    certify_prog_v1, certify_prog_v1_checked, eval_red, exec_prog_v1, red_identity,
-    simplify_scalar_op, BinOpV1, OpV1, RedOp, RegionDesc, RejectV1, UnOpV1, MAX_FUEL,
-    MAX_PROG_OPS, MAX_REGIONS, MAX_REGION_LEN, MAX_REGS,
+    certify_prog_v1, certify_prog_v1_checked, eval_red, exec_prog_v1, op_reg_reads_mask,
+    op_reg_writes_mask, red_identity, simplify_scalar_op, BinOpV1, OpV1, RedOp, RegionDesc,
+    RejectV1, UnOpV1, MAX_FUEL, MAX_PROG_OPS, MAX_REGIONS, MAX_REGION_LEN, MAX_REGS,
 };
 
 fn fmt_reject(r: RejectV1) -> &'static str {
@@ -337,7 +337,230 @@ fn ref_step_op(op: OpV1, regions: &[RegionDesc; MAX_REGIONS], st: &RefState) -> 
     out
 }
 
-fn ref_run_repeat(
+fn ref_ceil_log2(n: u64) -> u64 {
+    if n <= 1 {
+        0
+    } else {
+        let mut lg = 0u64;
+        let mut p = 1u64;
+        while p < n {
+            p <<= 1;
+            lg += 1;
+        }
+        lg
+    }
+}
+
+fn ref_op_single_work(op: OpV1, regions: &[RegionDesc; MAX_REGIONS]) -> u64 {
+    match op {
+        OpV1::SetConst { .. }
+        | OpV1::SetUn { .. }
+        | OpV1::SetBin { .. }
+        | OpV1::SetBinImm { .. }
+        | OpV1::SetSelect { .. }
+        | OpV1::SetRegionLen { .. }
+        | OpV1::Load { .. }
+        | OpV1::Store { .. }
+        | OpV1::Swap { .. }
+        | OpV1::If { .. }
+        | OpV1::Repeat { .. } => 1,
+        OpV1::Fill { dst, .. }
+        | OpV1::MapUn { dst, .. }
+        | OpV1::MapBin { dst, .. }
+        | OpV1::Scan { dst, .. }
+        | OpV1::Gather { dst, .. } => 1 + regions[dst as usize].len as u64,
+        OpV1::Reduce { src, .. } | OpV1::Compact { src, .. } => 1 + regions[src as usize].len as u64,
+        OpV1::Scatter { idx, .. } => 1 + regions[idx as usize].len as u64,
+        OpV1::SortBy { key, .. } => {
+            let n = regions[key as usize].len as u64;
+            1 + 3 * n * (ref_ceil_log2(n) + 1)
+        }
+    }
+}
+
+fn ref_op_single_span(op: OpV1, regions: &[RegionDesc; MAX_REGIONS]) -> u64 {
+    match op {
+        OpV1::SetConst { .. }
+        | OpV1::SetUn { .. }
+        | OpV1::SetBin { .. }
+        | OpV1::SetBinImm { .. }
+        | OpV1::SetSelect { .. }
+        | OpV1::SetRegionLen { .. }
+        | OpV1::Load { .. }
+        | OpV1::Store { .. }
+        | OpV1::Swap { .. }
+        | OpV1::Fill { .. }
+        | OpV1::MapUn { .. }
+        | OpV1::MapBin { .. }
+        | OpV1::Gather { .. }
+        | OpV1::If { .. }
+        | OpV1::Repeat { .. } => 1,
+        OpV1::Reduce { src, .. } | OpV1::Compact { src, .. } => {
+            let n = regions[src as usize].len as u64;
+            (1 + ref_ceil_log2(n)).min(1 + n)
+        }
+        OpV1::Scan { dst, .. } => {
+            let n = regions[dst as usize].len as u64;
+            (1 + ref_ceil_log2(n)).min(1 + n)
+        }
+        OpV1::Scatter { .. } | OpV1::SortBy { .. } => ref_op_single_work(op, regions),
+    }
+}
+
+fn ref_slice_work_and_span(
+    prog: &[OpV1],
+    regions: &[RegionDesc; MAX_REGIONS],
+    start: usize,
+    end: usize,
+) -> (u64, u64) {
+    if start >= end {
+        return (0, 0);
+    }
+    match prog[start] {
+        OpV1::If { then_len, else_len, .. } => {
+            let t_start = start + 1;
+            let t_end = t_start + then_len as usize;
+            let e_end = t_end + else_len as usize;
+            let (wt, st) = ref_slice_work_and_span(prog, regions, t_start, t_end);
+            let (we, se) = ref_slice_work_and_span(prog, regions, t_end, e_end);
+            let (wr, sr) = ref_slice_work_and_span(prog, regions, e_end, end);
+            (1 + wt.max(we) + wr, 1 + st.max(se) + sr)
+        }
+        OpV1::Repeat { fuel, body_len, .. } => {
+            let b_start = start + 1;
+            let b_end = b_start + body_len as usize;
+            let (wb, sb) = ref_slice_work_and_span(prog, regions, b_start, b_end);
+            let (wr, sr) = ref_slice_work_and_span(prog, regions, b_end, end);
+            (1 + (fuel as u64) * (1 + wb) + wr, 1 + (fuel as u64) * (1 + sb) + sr)
+        }
+        op => {
+            let ow = ref_op_single_work(op, regions);
+            let os = ref_op_single_span(op, regions);
+            let (wr, sr) = ref_slice_work_and_span(prog, regions, start + 1, end);
+            (ow + wr, os + sr)
+        }
+    }
+}
+
+fn ref_heapsort_actual_steps(orig_keys: &[i64]) -> u64 {
+    let n = orig_keys.len();
+    if n == 0 {
+        return 1;
+    }
+    if n == 1 {
+        return 2;
+    }
+    let mut keys = orig_keys.to_vec();
+    let mut tags: Vec<i64> = (0..n as i64).collect();
+    let mut total = 1u64 + n as u64;
+    let sift = |ks: &mut [i64], ts: &mut [i64], heap_len: usize, mut cur: usize| -> u64 {
+        let mut s = 0u64;
+        loop {
+            let left = 2 * cur + 1;
+            if left >= heap_len {
+                return s + 1;
+            }
+            let mut largest = cur;
+            if ks[left] > ks[largest] || (ks[left] == ks[largest] && ts[left] > ts[largest]) {
+                largest = left;
+            }
+            let right = left + 1;
+            if right < heap_len
+                && (ks[right] > ks[largest] || (ks[right] == ks[largest] && ts[right] > ts[largest]))
+            {
+                largest = right;
+            }
+            if largest == cur {
+                return s + 1;
+            }
+            ks.swap(cur, largest);
+            ts.swap(cur, largest);
+            cur = largest;
+            s += 1;
+        }
+    };
+    for i in (0..n).rev() {
+        total += sift(&mut keys, &mut tags, n, i);
+    }
+    for end in (2..=n).rev() {
+        let ne = end - 1;
+        keys.swap(0, ne);
+        tags.swap(0, ne);
+        total += sift(&mut keys, &mut tags, ne, 0) + 1;
+    }
+    total
+}
+
+fn ref_op_exec_steps(op: OpV1, regions: &[RegionDesc; MAX_REGIONS], st: &RefState) -> u64 {
+    match op {
+        OpV1::SortBy { key, .. } => {
+            let kr = regions[key as usize];
+            ref_heapsort_actual_steps(&st.mem[kr.offset..kr.offset + kr.len])
+        }
+        _ => ref_op_single_work(op, regions),
+    }
+}
+
+fn ref_op_reg_reads_mask(op: OpV1) -> u32 {
+    match op {
+        OpV1::SetConst { .. }
+        | OpV1::SetRegionLen { .. }
+        | OpV1::MapUn { .. }
+        | OpV1::MapBin { .. }
+        | OpV1::Reduce { .. }
+        | OpV1::Scan { .. }
+        | OpV1::Gather { .. }
+        | OpV1::Scatter { .. }
+        | OpV1::Compact { .. }
+        | OpV1::SortBy { .. } => 0,
+        OpV1::SetUn { src, .. } => 1u32 << src,
+        OpV1::SetBin { a, b, .. } => (1u32 << a) | (1u32 << b),
+        OpV1::SetBinImm { a, .. } => 1u32 << a,
+        OpV1::SetSelect { cond, t, f, .. } => (1u32 << cond) | (1u32 << t) | (1u32 << f),
+        OpV1::Load { idx_reg, .. } => 1u32 << idx_reg,
+        OpV1::Store { idx_reg, val_reg, .. } => (1u32 << idx_reg) | (1u32 << val_reg),
+        OpV1::Swap { idx_a_reg, idx_b_reg, .. } => (1u32 << idx_a_reg) | (1u32 << idx_b_reg),
+        OpV1::Fill { val_reg, .. } => 1u32 << val_reg,
+        OpV1::If { cond_reg, .. } | OpV1::Repeat { cond_reg, .. } => 1u32 << cond_reg,
+    }
+}
+
+fn ref_op_reg_writes_mask(op: OpV1) -> u32 {
+    match op {
+        OpV1::SetConst { dst, .. }
+        | OpV1::SetUn { dst, .. }
+        | OpV1::SetBin { dst, .. }
+        | OpV1::SetBinImm { dst, .. }
+        | OpV1::SetSelect { dst, .. }
+        | OpV1::SetRegionLen { dst, .. }
+        | OpV1::Load { dst, .. } => 1u32 << dst,
+        OpV1::Reduce { dst_reg, .. } => 1u32 << dst_reg,
+        OpV1::Compact { dst_len_reg, .. } => 1u32 << dst_len_reg,
+        OpV1::Store { .. }
+        | OpV1::Swap { .. }
+        | OpV1::Fill { .. }
+        | OpV1::MapUn { .. }
+        | OpV1::MapBin { .. }
+        | OpV1::Scan { .. }
+        | OpV1::Gather { .. }
+        | OpV1::Scatter { .. }
+        | OpV1::SortBy { .. }
+        | OpV1::If { .. }
+        | OpV1::Repeat { .. } => 0,
+    }
+}
+
+fn ref_slice_reg_masks(prog: &[OpV1]) -> (u32, u32) {
+    let mut r = 0u32;
+    let mut w = 0u32;
+    for &op in prog {
+        r |= ref_op_reg_reads_mask(op);
+        w |= ref_op_reg_writes_mask(op);
+    }
+    (r, w)
+}
+
+fn ref_run_repeat_with_steps(
     prog: &[OpV1],
     regions: &[RegionDesc; MAX_REGIONS],
     mut st: RefState,
@@ -345,49 +568,56 @@ fn ref_run_repeat(
     b_end: usize,
     cond_reg: u8,
     fuel: u32,
-) -> RefState {
-    let mut rem = fuel;
-    while rem > 0 && st.regs[cond_reg as usize] != 0 {
-        st = ref_run_slice(prog, regions, st, b_start, b_end);
-        rem -= 1;
+) -> (RefState, u64) {
+    let mut steps = 0u64;
+    let mut left = fuel;
+    while left > 0 && st.regs[cond_reg as usize] != 0 {
+        let (next_st, body_steps) = ref_run_slice_with_steps(prog, regions, st, b_start, b_end);
+        st = next_st;
+        steps += 1 + body_steps;
+        left -= 1;
     }
     if st.regs[cond_reg as usize] != 0 {
         st.fuel_exhausted = true;
     }
-    st
+    (st, steps)
 }
 
-fn ref_run_slice(
+fn ref_run_slice_with_steps(
     prog: &[OpV1],
     regions: &[RegionDesc; MAX_REGIONS],
     st: RefState,
     start: usize,
     end: usize,
-) -> RefState {
-    if start == end {
-        return st;
+) -> (RefState, u64) {
+    if start >= end {
+        return (st, 0);
     }
     match prog[start] {
         OpV1::If { cond_reg, then_len, else_len } => {
             let t_start = start + 1;
             let t_end = t_start + then_len as usize;
             let e_end = t_end + else_len as usize;
-            let mid = if st.regs[cond_reg as usize] != 0 {
-                ref_run_slice(prog, regions, st, t_start, t_end)
+            let (mid, s_br) = if st.regs[cond_reg as usize] != 0 {
+                ref_run_slice_with_steps(prog, regions, st, t_start, t_end)
             } else {
-                ref_run_slice(prog, regions, st, t_end, e_end)
+                ref_run_slice_with_steps(prog, regions, st, t_end, e_end)
             };
-            ref_run_slice(prog, regions, mid, e_end, end)
+            let (fin, s_rest) = ref_run_slice_with_steps(prog, regions, mid, e_end, end);
+            (fin, 1 + s_br + s_rest)
         }
         OpV1::Repeat { fuel, cond_reg, body_len } => {
             let b_start = start + 1;
             let b_end = b_start + body_len as usize;
-            let mid = ref_run_repeat(prog, regions, st, b_start, b_end, cond_reg, fuel);
-            ref_run_slice(prog, regions, mid, b_end, end)
+            let (mid, s_loop) = ref_run_repeat_with_steps(prog, regions, st, b_start, b_end, cond_reg, fuel);
+            let (fin, s_rest) = ref_run_slice_with_steps(prog, regions, mid, b_end, end);
+            (fin, 1 + s_loop + s_rest)
         }
         op => {
+            let s1 = ref_op_exec_steps(op, regions, &st);
             let mid = ref_step_op(op, regions, &st);
-            ref_run_slice(prog, regions, mid, start + 1, end)
+            let (fin, s_rest) = ref_run_slice_with_steps(prog, regions, mid, start + 1, end);
+            (fin, s1 + s_rest)
         }
     }
 }
@@ -397,8 +627,8 @@ fn ref_run_prog(
     regions: &[RegionDesc; MAX_REGIONS],
     mem: &[i64],
     regs: &[i64; MAX_REGS],
-) -> RefState {
-    ref_run_slice(
+) -> (RefState, u64) {
+    ref_run_slice_with_steps(
         prog,
         regions,
         RefState {
@@ -424,23 +654,48 @@ fn assert_matches_ref(
         .ok_or_else(|| format!("[{label}] certify_prog_v1 unexpectedly returned None"))?;
     if cert_checked.reads_mask != cert_opt.reads_mask
         || cert_checked.writes_mask != cert_opt.writes_mask
+        || cert_checked.reg_reads_mask != cert_opt.reg_reads_mask
+        || cert_checked.reg_writes_mask != cert_opt.reg_writes_mask
         || cert_checked.work_bound != cert_opt.work_bound
-        || cert_checked.span_bound != cert_opt.span_bound
+        || cert_checked.model_parallel_span != cert_opt.model_parallel_span
     {
         return Err(format!("[{label}] certify_prog_v1_checked != certify_prog_v1"));
     }
+    let (exp_rr, exp_rw) = ref_slice_reg_masks(prog);
+    if cert_checked.reg_reads_mask != exp_rr || cert_checked.reg_writes_mask != exp_rw {
+        return Err(format!(
+            "[{label}] register masks mismatch: got ({:#010x},{:#010x}) exp ({exp_rr:#010x},{exp_rw:#010x})",
+            cert_checked.reg_reads_mask, cert_checked.reg_writes_mask
+        ));
+    }
+    let (exp_work, exp_span) = ref_slice_work_and_span(prog, &arena.regions, 0, prog.len());
+    if cert_checked.work_bound != exp_work || cert_checked.model_parallel_span != exp_span {
+        return Err(format!(
+            "[{label}] work/span mismatch vs independent oracle: got ({},{}) exp ({exp_work},{exp_span})",
+            cert_checked.work_bound, cert_checked.model_parallel_span
+        ));
+    }
 
-    let expected = ref_run_prog(prog, &arena.regions, &arena.mem, regs);
+    let orig_regs = *regs;
+    let (expected, expected_steps) = ref_run_prog(prog, &arena.regions, &arena.mem, regs);
     let res = exec_prog_v1(prog, &arena.regions, &mut arena.mem, regs);
     if !res.ok || res.reject.is_some() {
         return Err(format!("[{label}] exec_prog_v1 failed unexpectedly"));
     }
     if res.cert.reads_mask != cert_checked.reads_mask
         || res.cert.writes_mask != cert_checked.writes_mask
+        || res.cert.reg_reads_mask != cert_checked.reg_reads_mask
+        || res.cert.reg_writes_mask != cert_checked.reg_writes_mask
         || res.cert.work_bound != cert_checked.work_bound
-        || res.cert.span_bound != cert_checked.span_bound
+        || res.cert.model_parallel_span != cert_checked.model_parallel_span
     {
         return Err(format!("[{label}] exec_prog_v1 cert != certify_prog_v1_checked"));
+    }
+    if res.steps != expected_steps {
+        return Err(format!(
+            "[{label}] exact steps mismatch: exec={} ref={expected_steps}",
+            res.steps
+        ));
     }
     if res.steps > res.cert.work_bound {
         return Err(format!(
@@ -448,11 +703,19 @@ fn assert_matches_ref(
             res.steps, res.cert.work_bound
         ));
     }
-    if res.cert.span_bound > res.cert.work_bound {
+    if res.cert.model_parallel_span > res.cert.work_bound {
         return Err(format!(
-            "[{label}] span_bound {} > work_bound {}",
-            res.cert.span_bound, res.cert.work_bound
+            "[{label}] model_parallel_span {} > work_bound {}",
+            res.cert.model_parallel_span, res.cert.work_bound
         ));
+    }
+    for r in 0..MAX_REGS {
+        if (res.cert.reg_writes_mask & (1u32 << r)) == 0 && regs[r] != orig_regs[r] {
+            return Err(format!(
+                "[{label}] register frame violated on unwritten r{r}: {} -> {}",
+                orig_regs[r], regs[r]
+            ));
+        }
     }
     if arena.mem != expected.mem {
         return Err(format!(
@@ -515,13 +778,17 @@ fn assert_rejected(
         || res.steps != 0
         || res.cert.reads_mask != 0
         || res.cert.writes_mask != 0
+        || res.cert.reg_reads_mask != 0
+        || res.cert.reg_writes_mask != 0
         || res.cert.work_bound != 0
-        || res.cert.span_bound != 0
+        || res.cert.model_parallel_span != 0
     {
         return Err(format!(
-            "[{label}] exec_prog_v1 bad rejection result (ok={} fuel_ex={} steps={} cert_r={} cert_w={} cert_work={} cert_span={})",
+            "[{label}] exec_prog_v1 bad rejection result (ok={} fuel_ex={} steps={} cert_r={} cert_w={} cert_rr={} cert_rw={} cert_work={} cert_span={})",
             res.ok, res.fuel_exhausted, res.steps,
-            res.cert.reads_mask, res.cert.writes_mask, res.cert.work_bound, res.cert.span_bound
+            res.cert.reads_mask, res.cert.writes_mask,
+            res.cert.reg_reads_mask, res.cert.reg_writes_mask,
+            res.cert.work_bound, res.cert.model_parallel_span
         ));
     }
     if mem != mem_snap.as_slice() {
@@ -1451,6 +1718,11 @@ fn test_step4_rejections_and_peephole() -> Result<(), String> {
         let a = Arena::new();
         for &op in &candidates {
             let simp = simplify_scalar_op(op);
+            if op_reg_writes_mask(simp) != op_reg_writes_mask(op)
+                || (op_reg_reads_mask(simp) & !op_reg_reads_mask(op)) != 0
+            {
+                return Err("simplify_scalar_op violated register footprint preservation".into());
+            }
             for &x in &[0i64, 1, -1, 42, -99, i64::MIN, i64::MAX] {
                 let mut r1 = [0i64; MAX_REGS];
                 let mut r2 = [0i64; MAX_REGS];
@@ -1462,14 +1734,260 @@ fn test_step4_rejections_and_peephole() -> Result<(), String> {
                 let mut m2 = Vec::new();
                 let res1 = exec_prog_v1(&[op], &a.regions, &mut m1, &mut r1);
                 let res2 = exec_prog_v1(&[simp], &a.regions, &mut m2, &mut r2);
-                if !res1.ok || !res2.ok || r1 != r2 {
-                    return Err("simplify_scalar_op broke execution equivalence".into());
+                if !res1.ok || !res2.ok || r1 != r2 || res1.steps != res2.steps {
+                    return Err("simplify_scalar_op broke execution or step equivalence".into());
                 }
             }
         }
     }
 
     println!("  [PASS] v1-5. All 5 explicit RejectV1 variants (zero mutation) + simplify_scalar_op equivalence verified.");
+    Ok(())
+}
+
+// ============================================================================
+// Suite 6: Step 5 Frozen Contracts (Exact Steps, Register Effects, Fuel OR, SourceBeat)
+// ============================================================================
+
+fn test_step5_contracts_registers_steps_and_sourcebeat() -> Result<(), String> {
+    // 6a. Canonical `SourceBeat` reference example (`docs/SOURCE-BEAT-SPEC.md` §2):
+    //     Single row x=3, prior count=0 -> write x=7, old_x=prev(x), new_x=curr(x), count=count_rows(old_x < new_x)
+    //     Beat 1: (x, old_x, new_x, count) = (7, 3, 7, 1)
+    //     Beat 2: (x, old_x, new_x, count) = (7, 7, 7, 0)
+    //     Zero-row control: count == 0 even when count_reg started at dirty 999!
+    {
+        // Region map: r0=committed_x (RO input), r1=next_x, r2=old_x, r3=new_x, r4=lt_mask
+        let source_beat_prog = [
+            OpV1::SetConst { dst: 0, val: 7 },
+            OpV1::Fill { dst: 1, val_reg: 0 },
+            OpV1::MapUn { dst: 2, src: 0, op: UnOpV1::Copy },
+            OpV1::MapUn { dst: 3, src: 1, op: UnOpV1::Copy },
+            OpV1::MapBin { dst: 4, a: 2, b: 3, op: BinOpV1::LtS },
+            OpV1::Reduce { dst_reg: 1, src: 4, op: RedOp::Add },
+        ];
+
+        // Beat 1: committed_x = [3]
+        let mut a1 = Arena::new();
+        a1.add_region(0, &[3]);
+        a1.add_filled(1, 1, 0);
+        a1.add_filled(2, 1, 0);
+        a1.add_filled(3, 1, 0);
+        a1.add_filled(4, 1, 0);
+        let mut r1 = [0i64; MAX_REGS];
+        r1[1] = 0;   // prior count = 0
+        r1[17] = 555; // untouched register must survive (register frame)
+        let (s1, w1, f1, rm1, wm1) = assert_matches_ref("sourcebeat-b1", &source_beat_prog, &mut a1, &mut r1)?;
+        // committed_x (r0) is strictly RO (not in wm1!) -> candidate next_x=7, old_x=3, new_x=7, count=1
+        if f1 || (wm1 & 1) != 0 || a1.slice(0) != [3] || a1.slice(1) != [7] || a1.slice(2) != [3] || a1.slice(3) != [7] || r1[1] != 1 {
+            return Err("SourceBeat beat 1 output or RO-input invariant mismatch".into());
+        }
+        // Expected exact steps for nrows=1: 1 (SetConst) + 5*(1+1) (Fill, MapUn, MapUn, MapBin, Reduce) = 11 == work_bound
+        if s1 != 11 || w1 != 11 || rm1 != ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)) {
+            return Err(format!("SourceBeat beat 1 steps/masks mismatch: s={s1} w={w1} rm={rm1:#x}"));
+        }
+        if r1[17] != 555 {
+            return Err("SourceBeat beat 1 clobbered unwritten register r17".into());
+        }
+
+        // Beat 2: publish candidate next_x ([7]) as committed_x -> expect (7, 7, 7, 0)
+        let mut a2 = Arena::new();
+        a2.add_region(0, a1.slice(1));
+        a2.add_filled(1, 1, 0);
+        a2.add_filled(2, 1, 0);
+        a2.add_filled(3, 1, 0);
+        a2.add_filled(4, 1, 0);
+        let mut r2 = [0i64; MAX_REGS];
+        r2[1] = r1[1]; // prior count = 1; must be overwritten with 0!
+        let (_, _, f2, _, _) = assert_matches_ref("sourcebeat-b2", &source_beat_prog, &mut a2, &mut r2)?;
+        if f2 || a2.slice(1) != [7] || a2.slice(2) != [7] || a2.slice(3) != [7] || r2[1] != 0 {
+            return Err("SourceBeat beat 2 output mismatch (expected 7,7,7,0)".into());
+        }
+
+        // Zero-row control: nrows=0 -> count MUST be 0 even with dirty incoming r1=999
+        let mut a0 = Arena::new();
+        for rid in 0..5 {
+            a0.add_filled(rid, 0, 0);
+        }
+        let mut r0 = [999i64; MAX_REGS];
+        let (s0, _, f0, _, _) = assert_matches_ref("sourcebeat-zero-rows", &source_beat_prog, &mut a0, &mut r0)?;
+        if f0 || r0[1] != 0 || s0 != 6 {
+            return Err(format!("SourceBeat zero-row control mismatch: r1={} steps={s0}", r0[1]));
+        }
+    }
+
+    // 6b. Register + memory non-interference with DIFFERING starting registers (drops s2.regs == s1.regs!),
+    //     testing BOTH the expensive `r0=1` arm (19 steps) AND the cheap `r0=0` arm (2 steps) against
+    //     `work_bound == 39`, PLUS the top register bit `r31` (`1u32 << 31 = 0x8000_0000`)!
+    {
+        // Reads regs {0 (If cond), 1 (Repeat cond + Sub), 2 (Load idx), 3 (Add + Fill), 4 (Add)};
+        // writes regs {1, 3, 4}; reads mem {0}; writes mem {1}.
+        let prog = [
+            OpV1::If { cond_reg: 0, then_len: 5, else_len: 1 },
+            // then: repeat while r1 != 0 (fuel 8): load r4 = mem[0][r2]; r3 += r4; r1 -= 1
+            OpV1::Repeat { fuel: 8, cond_reg: 1, body_len: 3 },
+            OpV1::Load { dst: 4, region: 0, idx_reg: 2 },
+            OpV1::SetBin { dst: 3, op: BinOpV1::Add, a: 3, b: 4 },
+            OpV1::SetBinImm { dst: 1, op: BinOpV1::Sub, a: 1, imm: 1 },
+            OpV1::Fill { dst: 1, val_reg: 3 },
+            // else: r3 = 77
+            OpV1::SetConst { dst: 3, val: 77 },
+        ];
+
+        let build = |unread_mem: i64| -> Arena {
+            let mut a = Arena::new();
+            a.add_region(0, &[10, 20, 30, 40]);
+            a.add_filled(1, 4, 0);
+            a.add_region(2, &[unread_mem, unread_mem ^ 1]); // unread/unwritten region
+            a
+        };
+
+        // Arm 1: `r0=1`, `r1=3` -> exact 19 steps (1 If + 1 Repeat + 3*(1+3) + (1+4) Fill), work_bound == 39
+        let mut a1 = build(111);
+        let mut a2 = build(-777_777);
+        let mut r1 = [0i64; MAX_REGS];
+        let mut r2 = [0i64; MAX_REGS];
+        for r in 5..MAX_REGS {
+            r1[r] = (r as i64) * 1000 + 7;
+            r2[r] = -((r as i64) * 999_999 + 13);
+        }
+        for regs in [&mut r1, &mut r2] {
+            regs[0] = 1;
+            regs[1] = 3;
+            regs[2] = 2;
+            regs[3] = 5;
+            regs[4] = 0;
+        }
+        r1[31] = 12345;
+        r2[31] = -98765;
+
+        let (s1, w1, f1, _, _) = assert_matches_ref("reg-noninterf-then-1", &prog, &mut a1, &mut r1)?;
+        let (s2, w2, f2, _, _) = assert_matches_ref("reg-noninterf-then-2", &prog, &mut a2, &mut r2)?;
+        if s1 != 19 || s2 != 19 || w1 != 39 || w2 != 39 || f1 || f2 {
+            return Err(format!("reg-noninterf-then steps/fuel mismatch: s=({s1},{s2}) w=({w1},{w2}) f=({f1},{f2})"));
+        }
+        if a1.slice(1) != [95, 95, 95, 95] || a1.slice(1) != a2.slice(1) || r1[3] != 95 || r2[3] != 95 {
+            return Err("reg-noninterf-then observed outputs diverged".into());
+        }
+        for r in 5..MAX_REGS {
+            let exp1 = if r == 31 { 12345 } else { (r as i64) * 1000 + 7 };
+            let exp2 = if r == 31 { -98765 } else { -((r as i64) * 999_999 + 13) };
+            if r1[r] != exp1 || r2[r] != exp2 {
+                return Err(format!("register frame violated on r{r}"));
+            }
+        }
+
+        // Arm 2: `r0=0` (else branch) -> exact 2 steps (1 If + 1 SetConst), work_bound == 39, mem[1] untouched!
+        let mut ae1 = build(222);
+        let mut ae2 = build(-888);
+        let mut re1 = [0i64; MAX_REGS];
+        let mut re2 = [0i64; MAX_REGS];
+        for r in 5..MAX_REGS {
+            re1[r] = r as i64;
+            re2[r] = -(r as i64) - 1;
+        }
+        let (se1, we1, fe1, _, _) = assert_matches_ref("reg-noninterf-else-1", &prog, &mut ae1, &mut re1)?;
+        let (se2, we2, fe2, _, _) = assert_matches_ref("reg-noninterf-else-2", &prog, &mut ae2, &mut re2)?;
+        if se1 != 2 || se2 != 2 || we1 != 39 || we2 != 39 || fe1 || fe2 || re1[3] != 77 || re2[3] != 77 || ae1.slice(1) != [0, 0, 0, 0] {
+            return Err(format!("reg-noninterf-else mismatch: s=({se1},{se2}) w=({we1},{we2}) r3=({},{})", re1[3], re2[3]));
+        }
+
+        // Top register bit (`r31`, bit 31 = 0x8000_0000) read/write/frame check!
+        let top_reg_prog = [
+            OpV1::SetBinImm { dst: 31, op: BinOpV1::Add, a: 31, imm: 5 },
+            OpV1::If { cond_reg: 31, then_len: 1, else_len: 0 },
+            OpV1::SetConst { dst: 30, val: 1 },
+        ];
+        let mut atop = Arena::new();
+        let mut rtop = [0i64; MAX_REGS];
+        rtop[31] = 10;
+        rtop[0] = 777;
+        let cert_top = certify_prog_v1_checked(&top_reg_prog, &atop.regions, 0)
+            .map_err(|e| format!("top-reg cert failed: {}", fmt_reject(e)))?;
+        if cert_top.reg_reads_mask != (1u32 << 31) || cert_top.reg_writes_mask != ((1u32 << 31) | (1u32 << 30)) {
+            return Err(format!(
+                "top-reg r31 masks mismatch: rr={:#010x} rw={:#010x}",
+                cert_top.reg_reads_mask, cert_top.reg_writes_mask
+            ));
+        }
+        assert_matches_ref("top-reg-r31", &top_reg_prog, &mut atop, &mut rtop)?;
+        if rtop[31] != 15 || rtop[30] != 1 || rtop[0] != 777 {
+            return Err("top-reg r31 execution/frame mismatch".into());
+        }
+    }
+
+    // 6c. Sequential `fuel_exhausted` OR-composition + exact step additivity across (exhaust ++ clean)
+    {
+        let prog_exhaust = [
+            OpV1::SetConst { dst: 0, val: 5 },
+            OpV1::Repeat { fuel: 3, cond_reg: 0, body_len: 1 },
+            OpV1::SetBinImm { dst: 0, op: BinOpV1::Sub, a: 0, imm: 1 },
+        ];
+        let prog_clean = [
+            OpV1::SetConst { dst: 1, val: 2 },
+            OpV1::Repeat { fuel: 10, cond_reg: 1, body_len: 2 },
+            OpV1::SetBinImm { dst: 2, op: BinOpV1::Add, a: 2, imm: 10 },
+            OpV1::SetBinImm { dst: 1, op: BinOpV1::Sub, a: 1, imm: 1 },
+        ];
+        let mut prog_cat = Vec::new();
+        prog_cat.extend_from_slice(&prog_exhaust);
+        prog_cat.extend_from_slice(&prog_clean);
+
+        let mut a_a = Arena::new();
+        let mut r_a = [0i64; MAX_REGS];
+        let (sa, _, fa, _, _) = assert_matches_ref("fuel-or-A", &prog_exhaust, &mut a_a, &mut r_a)?;
+        let (sb, wb, fb, _, _) = assert_matches_ref("fuel-or-B", &prog_clean, &mut a_a, &mut r_a)?;
+
+        let mut a_cat = Arena::new();
+        let mut r_cat = [0i64; MAX_REGS];
+        let (sab, wab, fab, _, _) = assert_matches_ref("fuel-or-AB", &prog_cat, &mut a_cat, &mut r_cat)?;
+        if !fa || fb || !fab || r_a != r_cat || sab != sa + sb || sab >= wab || sb >= wb {
+            return Err(format!(
+                "fuel OR / step additivity failed: fa={fa} fb={fb} fab={fab} sa={sa} sb={sb} sab={sab} wab={wab}"
+            ));
+        }
+    }
+
+    // 6d. `SortBy` actual executed heapsort event count (n=1 -> 2 < 4 allowance; n=8 varies by input
+    //     order, matching our independent heapsort event oracle bit-for-bit and always <= work_bound!)
+    {
+        let sort_prog = [OpV1::SortBy { key: 0, payload: 1, has_payload: true, tag: 2 }];
+
+        // n=1 case: actual executed steps == 2 < 4 == work_bound (Astra's exact counterexample!)
+        let mut a1 = Arena::new();
+        a1.add_region(0, &[42]);
+        a1.add_region(1, &[9]);
+        a1.add_filled(2, 1, 0);
+        let mut r1 = [0i64; MAX_REGS];
+        let (s1, w1, _, _, _) = assert_matches_ref("sortby-actual-n1", &sort_prog, &mut a1, &mut r1)?;
+        if s1 != 2 || w1 != 4 {
+            return Err(format!("SortBy n=1 expected actual steps=2 < work_bound=4, got s={s1} w={w1}"));
+        }
+
+        // n=8 sorted vs reversed vs all-equal: actual steps match independent heapsort event trace & <= work_bound
+        let mut observed_steps = Vec::new();
+        for keys in [
+            [1i64, 2, 3, 4, 5, 6, 7, 8],
+            [8i64, 7, 6, 5, 4, 3, 2, 1],
+            [42i64, 42, 42, 42, 42, 42, 42, 42],
+        ] {
+            let mut a = Arena::new();
+            a.add_region(0, &keys);
+            a.add_region(1, &[10, 20, 30, 40, 50, 60, 70, 80]);
+            a.add_filled(2, 8, 0);
+            let mut regs = [0i64; MAX_REGS];
+            let (s, w, _, _, _) = assert_matches_ref("sortby-actual-n8", &sort_prog, &mut a, &mut regs)?;
+            if s >= w {
+                return Err(format!("SortBy n=8 actual steps unexpectedly equaled worst-case allowance: s={s} w={w}"));
+            }
+            observed_steps.push(s);
+        }
+        // Sorted vs reversed heapsort take strictly different numbers of sift swaps!
+        if observed_steps[0] == observed_steps[1] {
+            return Err(format!("SortBy sorted vs reversed unexpectedly reported identical steps: {observed_steps:?}"));
+        }
+    }
+
+    println!("  [PASS] v1-6. Step 5 contracts (exact steps, reg masks/frame/non-interference, fuel OR, SourceBeat example) verified.");
     Ok(())
 }
 
@@ -1480,6 +1998,7 @@ pub fn run_all_v1_tests() -> Result<(), String> {
     test_step4_all_opcodes_and_inplace()?;
     test_step4_control_flow_fuel_composition_and_noninterference()?;
     test_step4_rejections_and_peephole()?;
-    println!("=== [blockc test-v1] ALL 5 IR V1 TEST SUITES PASSED ===");
+    test_step5_contracts_registers_steps_and_sourcebeat()?;
+    println!("=== [blockc test-v1] ALL 6 IR V1 TEST SUITES PASSED ===");
     Ok(())
 }

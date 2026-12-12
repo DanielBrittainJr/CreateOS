@@ -326,11 +326,22 @@ pub fn scan_trust_str(
 
     let tn = toks.len();
     let mut attr_depth = 0usize;
+    let mut in_use_stmt = false;
+    let mut use_line = 0usize;
     for k in 0..tn {
         let t = toks[k].text.as_str();
         let ln = toks[k].line;
         let next = if k + 1 < tn { toks[k + 1].text.as_str() } else { "" };
         let next2 = if k + 2 < tn { toks[k + 2].text.as_str() } else { "" };
+
+        // Single-pass Θ(t) `use ... as ...;` tracking (eliminates O(t^2) repeated lookahead)
+        if in_use_stmt {
+            if t == ";" {
+                in_use_stmt = false;
+            } else if t == "as" {
+                push_hit(use_line, "use_alias", "forbidden `use_alias`");
+            }
+        }
 
         // Track `#[ ... ]` and `#![ ... ]` attribute brackets for linker/path attribute bans.
         if t == "#" && (next == "[" || (next == "!" && next2 == "[")) && attr_depth == 0 {
@@ -355,6 +366,9 @@ pub fn scan_trust_str(
                 }
                 "external" => {
                     push_hit(ln, "external", "forbidden `external` inside attribute");
+                }
+                "rlimit" | "spinoff_prover" | "spinoff_all" | "loop_isolation" => {
+                    push_hit(ln, "rlimit_escape", "forbidden Verus rlimit/spinoff/loop_isolation override");
                 }
                 _ => {}
             }
@@ -418,22 +432,22 @@ pub fn scan_trust_str(
             "axiom" => push_hit(ln, "axiom", "forbidden Verus `axiom` declaration"),
             "verus_verify" => push_hit(ln, "verus_verify", "forbidden `verus_verify` attribute"),
             "verus_spec" => push_hit(ln, "verus_spec", "forbidden `verus_spec` attribute"),
+            "rlimit" | "spinoff_prover" | "spinoff_all" | "loop_isolation" => {
+                push_hit(ln, "rlimit_escape", "forbidden Verus rlimit/spinoff/loop_isolation override");
+            }
             "integer_ring" => push_hit(ln, "integer_ring", "forbidden Verus `integer_ring` solver"),
             "include" | "include_str" | "include_bytes" if next == "!" => {
                 push_hit(ln, "include_macro", "forbidden `include_macro`");
+            }
+            "mod" if next != "{" && next2 == ";" => {
+                push_hit(ln, "mod_file", "forbidden out-of-line `mod <name>;` (not hashed or scanned)");
             }
             "macro_rules" if next == "!" => push_hit(ln, "macro_rules", "forbidden `macro_rules`"),
             "unsafe" => push_hit(ln, "unsafe", "forbidden `unsafe`"),
             "asm" | "global_asm" | "naked_asm" if next == "!" => push_hit(ln, "asm", "forbidden `asm`"),
             "use" => {
-                let mut m = k + 1;
-                while m < tn && toks[m].text != ";" {
-                    if toks[m].text == "as" {
-                        push_hit(ln, "use_alias", "forbidden `use_alias`");
-                        break;
-                    }
-                    m += 1;
-                }
+                in_use_stmt = true;
+                use_line = ln;
             }
             "std" if ban_std && next == "::" => push_hit(ln, "std", "forbidden `std`"),
             "extern" if ban_std && next == "crate" && next2 == "std" => {
@@ -520,11 +534,17 @@ pub fn scan_gate8_totality_str(label: &str, raw: &str) -> Vec<String> {
     let mut current_impl_struct: Option<String> = None;
     let mut impl_brace_depth: usize = 0;
     let mut brace_depth: usize = 0;
+    let mut paren_depth: usize = 0;
 
     let mut i = 0;
     while i < toks.len() {
         let t = &toks[i].text;
-        if t == "{" {
+        let prev = if i > 0 { toks[i - 1].text.as_str() } else { "" };
+        if t == "(" {
+            paren_depth += 1;
+        } else if t == ")" {
+            paren_depth = paren_depth.saturating_sub(1);
+        } else if t == "{" {
             brace_depth += 1;
         } else if t == "}" {
             if brace_depth > 0 {
@@ -533,7 +553,12 @@ pub fn scan_gate8_totality_str(label: &str, raw: &str) -> Vec<String> {
             if current_impl_struct.is_some() && brace_depth < impl_brace_depth {
                 current_impl_struct = None;
             }
-        } else if t == "impl" {
+        } else if t == "impl"
+            && paren_depth == 0
+            && matches!(prev, "" | "}" | ";" | "]" | "{" | "unsafe" | "default")
+        {
+            // Strict allow-list for item-level `impl` blocks (blocks `-> &'a impl T`,
+            // `-> &mut impl T`, `-> [impl T; 2]`, and advances `i` in single-pass Θ(t)).
             let mut j = i + 1;
             if j < toks.len() && toks[j].text == "<" {
                 let mut g = 1usize;
@@ -550,7 +575,7 @@ pub fn scan_gate8_totality_str(label: &str, raw: &str) -> Vec<String> {
             // MED-1: Resolve last path segment before `{`/`<`/`where` (handles `impl crate::Foo` & `impl Trait for crate::Foo`)
             let mut ty: Option<String> = None;
             let mut gen_depth = 0usize;
-            while j < toks.len() && toks[j].text != "{" && toks[j].text != ";" {
+            while j < toks.len() && toks[j].text != "{" && toks[j].text != ";" && toks[j].text != ")" {
                 let w = toks[j].text.as_str();
                 if w == "<" {
                     gen_depth += 1;
@@ -577,6 +602,10 @@ pub fn scan_gate8_totality_str(label: &str, raw: &str) -> Vec<String> {
                     impl_brace_depth = brace_depth + 1;
                 }
             }
+            // Advance directly to `j` (stopping before `{`/`;`/`)` so it is processed next) -> Θ(t)
+            if j > i + 1 {
+                i = j - 1;
+            }
         } else if t == "type_invariant" {
             if let Some(ref ty) = current_impl_struct {
                 invariant_structs.insert(ty.clone());
@@ -597,11 +626,17 @@ pub fn scan_gate8_totality_str(label: &str, raw: &str) -> Vec<String> {
     // Pass 2: Enforce zero `requires` on `pub` exec `fn`, `pub trait` exec methods, and
     // `impl <Trait> for <Type>` exec methods (NEON-7), plus private fields on invariant structs.
     let mut p2_brace_depth = 0usize;
+    let mut p2_paren_depth = 0usize;
     let mut trait_block_depth: Option<usize> = None;
     i = 0;
     while i < toks.len() {
         let cur_t = toks[i].text.as_str();
-        if cur_t == "{" {
+        let prev_t = if i > 0 { toks[i - 1].text.as_str() } else { "" };
+        if cur_t == "(" {
+            p2_paren_depth += 1;
+        } else if cur_t == ")" {
+            p2_paren_depth = p2_paren_depth.saturating_sub(1);
+        } else if cur_t == "{" {
             p2_brace_depth += 1;
         } else if cur_t == "}" {
             if trait_block_depth == Some(p2_brace_depth) {
@@ -610,14 +645,14 @@ pub fn scan_gate8_totality_str(label: &str, raw: &str) -> Vec<String> {
             p2_brace_depth = p2_brace_depth.saturating_sub(1);
         }
 
-        // Detect `pub trait ... {` or `impl ... for ... {` entering a trait-method scope (NEON-7)
-        if trait_block_depth.is_none()
-            && ((cur_t == "pub"
-                && i + 1 < toks.len()
-                && toks[i + 1].text == "trait")
-                || cur_t == "impl")
-        {
-            let is_pub_trait = cur_t == "pub";
+        // Detect `pub trait ... {` or item-level `impl ... for ... {` in single-pass Θ(t)
+        let is_p2_pub_trait = cur_t == "pub"
+            && i + 1 < toks.len()
+            && toks[i + 1].text == "trait";
+        let is_p2_item_impl = cur_t == "impl"
+            && p2_paren_depth == 0
+            && matches!(prev_t, "" | "}" | ";" | "]" | "{" | "unsafe" | "default");
+        if trait_block_depth.is_none() && (is_p2_pub_trait || is_p2_item_impl) {
             let mut j = i + 1;
             let mut ad = 0usize;
             let mut saw_for = false;
@@ -632,9 +667,14 @@ pub fn scan_gate8_totality_str(label: &str, raw: &str) -> Vec<String> {
                 }
                 j += 1;
             }
-            if j < toks.len() && toks[j].text == "{" && (is_pub_trait || saw_for) {
+            if j < toks.len() && toks[j].text == "{" && (is_p2_pub_trait || saw_for) {
                 trait_block_depth = Some(p2_brace_depth + 1);
             }
+            if j > i + 1 {
+                i = j - 1;
+            }
+            i += 1;
+            continue;
         }
 
         let check_fn_at = |fn_idx: usize, decl_line: usize, kind: &str, out: &mut Vec<String>| {

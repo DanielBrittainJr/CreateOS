@@ -2,7 +2,7 @@
 //!
 //! Works identically on Windows, Linux, and macOS via either:
 //!   - `cargo xtask <self-test|prove|build|check-lock>`  (recommended)
-//!   - `rustc build/bootstrap.rs -o out/xtask && ./out/xtask <cmd>` (standalone)
+//!   - `rustc -C opt-level=2 -C overflow-checks=on build/bootstrap.rs -o out/xtask && ./out/xtask <cmd>` (standalone)
 //!
 //! Zero Python, zero PowerShell, zero Bash, zero external crates.
 //! Hardened pre-exec trust root: embeds pure-Rust FIPS 180-4 SHA-256 and verifies
@@ -16,6 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
+use std::time::Instant;
 
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
@@ -575,7 +576,8 @@ fn verify_and_pin_sysroot_closure(
     }
 
     let mut ch = Sha256::new();
-    for (rel, expected_sz, expected_sha) in &entries {
+    let mut work_paths: Vec<(usize, PathBuf, String, u64, String)> = Vec::with_capacity(entries.len());
+    for (idx, (rel, expected_sz, expected_sha)) in entries.iter().enumerate() {
         if rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') {
             return Err(format!("PRE-HASH invalid sysroot rel path `{rel}`"));
         }
@@ -584,20 +586,75 @@ fn verify_and_pin_sysroot_closure(
         for part in rel.split('/') {
             full.push(part);
         }
-        let mut f = open_read_pinned(&full)?;
-        let (actual_sz, actual_sha) = hash_open_file(&mut f)?;
-        if actual_sz != *expected_sz || actual_sha != *expected_sha {
-            return Err(format!(
-                "PRE-HASH SYSROOT FILE TAMPER `{rel}`: expected size={expected_sz} sha256={expected_sha}, got size={actual_sz} sha256={actual_sha}"
-            ));
-        }
-        pinned_handles.push(f);
-        verified_rels.insert(rel.clone());
+        work_paths.push((idx, full, rel.clone(), *expected_sz, expected_sha.clone()));
     }
     let computed_closure = to_hex(&ch.finalize());
     if computed_closure != canon_sm_closure {
         return Err(format!(
             "PRE-HASH SYSROOT CLOSURE MISMATCH: expected {canon_sm_closure}, computed {computed_closure}"
+        ));
+    }
+
+    // Largest-first 8-worker parallel hash & pin with strict N-of-N handle accounting.
+    let mut order: Vec<usize> = (0..work_paths.len()).collect();
+    order.sort_by(|&a, &b| work_paths[b].3.cmp(&work_paths[a].3));
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let worker_count = 8usize.min(work_paths.len().max(1));
+    let per_worker: Vec<Result<Vec<(usize, Result<File, String>)>, String>> = std::thread::scope(|s| {
+        let mut hs = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let order_ref = &order;
+            let work_ref = &work_paths;
+            let next_ref = &next_idx;
+            hs.push(s.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if pos >= order_ref.len() {
+                        break;
+                    }
+                    let idx = order_ref[pos];
+                    let (_, ref full, ref rel, expected_sz, ref expected_sha) = work_ref[idx];
+                    let r = open_read_pinned(full).and_then(|mut f| {
+                        let (actual_sz, actual_sha) = hash_open_file(&mut f)?;
+                        if actual_sz != expected_sz || actual_sha != *expected_sha {
+                            Err(format!(
+                                "PRE-HASH SYSROOT FILE TAMPER `{rel}`: expected size={expected_sz} sha256={expected_sha}, got size={actual_sz} sha256={actual_sha}"
+                            ))
+                        } else {
+                            Ok(f)
+                        }
+                    });
+                    local.push((idx, r));
+                }
+                local
+            }));
+        }
+        hs.into_iter()
+            .map(|h| h.join().map_err(|_| "PRE-HASH sysroot worker panicked".to_string()))
+            .collect()
+    });
+
+    let mut ordered_results: Vec<Option<Result<File, String>>> = (0..work_paths.len()).map(|_| None).collect();
+    for wr in per_worker {
+        for (idx, r) in wr? {
+            if ordered_results[idx].is_some() {
+                return Err(format!("PRE-HASH duplicate worker slot {idx}"));
+            }
+            ordered_results[idx] = Some(r);
+        }
+    }
+    let mut sysroot_pinned = 0usize;
+    for (idx, slot) in ordered_results.into_iter().enumerate() {
+        let f = slot.ok_or_else(|| format!("PRE-HASH missing sysroot worker result for slot {idx}"))??;
+        pinned_handles.push(f);
+        verified_rels.insert(work_paths[idx].2.clone());
+        sysroot_pinned += 1;
+    }
+    if sysroot_pinned != entries.len() {
+        return Err(format!(
+            "PRE-HASH SYSROOT PIN COUNT MISMATCH: pinned {sysroot_pinned} != expected {}",
+            entries.len()
         ));
     }
 
@@ -607,12 +664,15 @@ fn verify_and_pin_sysroot_closure(
         .join("rustlib")
         .join("x86_64-pc-windows-msvc")
         .join("lib");
-    for ent in fs::read_dir(&tlib)
+    for ent_res in fs::read_dir(&tlib)
         .map_err(|e| format!("PRE-HASH read_dir {}: {e}", tlib.display()))?
-        .flatten()
     {
+        let ent = ent_res.map_err(|e| format!("PRE-HASH read_dir entry {}: {e}", tlib.display()))?;
         let p = ent.path();
-        if p.is_file() {
+        let ft = ent
+            .file_type()
+            .map_err(|e| format!("PRE-HASH file_type {}: {e}", p.display()))?;
+        if ft.is_file() {
             let is_pdb = p
                 .extension()
                 .and_then(|s| s.to_str())
@@ -627,12 +687,15 @@ fn verify_and_pin_sysroot_closure(
             }
         }
     }
-    for ent in fs::read_dir(&expected_bin)
+    for ent_res in fs::read_dir(&expected_bin)
         .map_err(|e| format!("PRE-HASH read_dir {}: {e}", expected_bin.display()))?
-        .flatten()
     {
+        let ent = ent_res.map_err(|e| format!("PRE-HASH read_dir entry {}: {e}", expected_bin.display()))?;
         let p = ent.path();
-        if p.is_file() {
+        let ft = ent
+            .file_type()
+            .map_err(|e| format!("PRE-HASH file_type {}: {e}", p.display()))?;
+        if ft.is_file() {
             let is_dll = p
                 .extension()
                 .and_then(|s| s.to_str())
@@ -654,15 +717,24 @@ fn verify_and_pin_sysroot_closure(
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("read_dir {} failed: {e}", dir.display()))?;
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("read_dir entry {} failed: {e}", dir.display()))?;
         let p = entry.path();
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("file_type {} failed: {e}", p.display()))?;
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if p.is_dir() {
+        if ft.is_dir() {
             if name == "target" {
                 continue;
             }
             collect_rs_files(&p, out)?;
-        } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+        } else if p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.eq_ignore_ascii_case("rs"))
+            .unwrap_or(false)
+        {
             out.push(p);
         }
     }
@@ -706,7 +778,25 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn verify_sha256_kat() -> Result<(), String> {
+    let mut h0 = Sha256::new();
+    h0.update(b"");
+    let d0 = to_hex(&h0.finalize());
+    if d0 != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
+        return Err(format!("BOOTSTRAP SHA-256 KAT (empty) FAILED: {d0}"));
+    }
+    let mut h1 = Sha256::new();
+    h1.update(b"abc");
+    let d1 = to_hex(&h1.finalize());
+    if d1 != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
+        return Err(format!("BOOTSTRAP SHA-256 KAT (abc) FAILED: {d1}"));
+    }
+    Ok(())
+}
+
 fn real_main() -> Result<i32, String> {
+    let t_boot = Instant::now();
+    verify_sha256_kat()?;
     let root = find_repo_root()?;
     let canon_lock_path = root.join("tools").join("tools.lock.json");
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -736,12 +826,28 @@ fn real_main() -> Result<i32, String> {
     // Verify rustc, rust-lld, llvm-objdump, and ALL 9 verus_host files BEFORE spawning anything,
     // and hold open FILE_SHARE_READ handles across child execution to prevent TOCTOU replacement.
     let mut pinned_handles: Vec<File> = Vec::with_capacity(12);
-
-    let (rustc_path, h_rustc) =
-        verify_locked_entry(&lock_txt, &canon_lock_txt, "\"toolchain\"", "rustc.exe")?;
+    let t_tc = Instant::now();
+    let tc_names = [
+        "rustc.exe",
+        "rustc_driver-58995fd3f1c8ecc6.dll",
+        "rust-lld.exe",
+        "llvm-objdump.exe",
+    ];
+    let tc_results: Vec<Result<(PathBuf, File), String>> = std::thread::scope(|s| {
+        let mut hs = Vec::with_capacity(4);
+        for name in tc_names {
+            let lt = &lock_txt;
+            let clt = &canon_lock_txt;
+            hs.push(s.spawn(move || verify_locked_entry(lt, clt, "\"toolchain\"", name)));
+        }
+        hs.into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("PRE-HASH toolchain worker panicked".into())))
+            .collect()
+    });
+    let mut tc_iter = tc_results.into_iter();
+    let (rustc_path, h_rustc) = tc_iter.next().ok_or("missing rustc slot")??;
     pinned_handles.push(h_rustc);
-    let (driver_path, h_driver) =
-        verify_locked_entry(&lock_txt, &canon_lock_txt, "\"toolchain\"", "rustc_driver-58995fd3f1c8ecc6.dll")?;
+    let (driver_path, h_driver) = tc_iter.next().ok_or("missing driver slot")??;
     pinned_handles.push(h_driver);
     let canon_rustc_dir = fs::canonicalize(&rustc_path)
         .map_err(|e| format!("PRE-HASH AFFINITY rustc.exe: {e}"))?
@@ -760,13 +866,13 @@ fn real_main() -> Result<i32, String> {
             canon_rustc_dir.display()
         ));
     }
-    let (lld_path, h_lld) =
-        verify_locked_entry(&lock_txt, &canon_lock_txt, "\"toolchain\"", "rust-lld.exe")?;
+    let (lld_path, h_lld) = tc_iter.next().ok_or("missing lld slot")??;
     pinned_handles.push(h_lld);
-    let (objdump_path, h_objdump) =
-        verify_locked_entry(&lock_txt, &canon_lock_txt, "\"toolchain\"", "llvm-objdump.exe")?;
+    let (objdump_path, h_objdump) = tc_iter.next().ok_or("missing objdump slot")??;
     pinned_handles.push(h_objdump);
+    let tc_ms = t_tc.elapsed().as_millis();
 
+    let t_sys = Instant::now();
     let (sysroot_cli, sysroot_closure_sha) = verify_and_pin_sysroot_closure(
         &root,
         &lock_txt,
@@ -776,7 +882,9 @@ fn real_main() -> Result<i32, String> {
         &objdump_path,
         &mut pinned_handles,
     )?;
+    let sys_ms = t_sys.elapsed().as_millis();
 
+    let t_vh = Instant::now();
     const VERUS_HOST_ENTRIES: [&str; 9] = [
         "verus.exe",
         "rust_verify.exe",
@@ -795,27 +903,70 @@ fn real_main() -> Result<i32, String> {
     )?)?);
     let canon_vh_dir = fs::canonicalize(&verus_host_dir)
         .map_err(|e| format!("PRE-HASH AFFINITY verus_host.dir: {e}"))?;
+    let vh_results: Vec<Result<(&'static str, PathBuf, File), String>> = std::thread::scope(|s| {
+        let mut hs = Vec::with_capacity(VERUS_HOST_ENTRIES.len());
+        for entry in VERUS_HOST_ENTRIES {
+            let lt = &lock_txt;
+            let clt = &canon_lock_txt;
+            let cvd = &canon_vh_dir;
+            hs.push(s.spawn(move || {
+                let (p, h) = verify_locked_entry(lt, clt, "\"verus_host\"", entry)?;
+                let cp = fs::canonicalize(&p)
+                    .map_err(|e| format!("PRE-HASH AFFINITY verus_host/{entry}: {e}"))?;
+                let parent = cp.parent().ok_or_else(|| {
+                    format!("PRE-HASH AFFINITY: verus_host/{entry} has no parent")
+                })?;
+                if parent != *cvd {
+                    return Err(format!(
+                        "PRE-HASH AFFINITY VIOLATION: verus_host/{entry} parent `{}` != verus_host.dir `{}`",
+                        parent.display(),
+                        cvd.display()
+                    ));
+                }
+                Ok((entry, p, h))
+            }));
+        }
+        hs.into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("PRE-HASH verus_host worker panicked".into())))
+            .collect()
+    });
     let mut verus_host_exe = PathBuf::new();
     let mut verus_host_z3 = PathBuf::new();
-    for entry in VERUS_HOST_ENTRIES {
-        let (p, h) = verify_locked_entry(&lock_txt, &canon_lock_txt, "\"verus_host\"", entry)?;
-        let cp = fs::canonicalize(&p)
-            .map_err(|e| format!("PRE-HASH AFFINITY verus_host/{entry}: {e}"))?;
-        let parent = cp.parent().ok_or_else(|| format!("PRE-HASH AFFINITY: verus_host/{entry} has no parent"))?;
-        if parent != canon_vh_dir {
-            return Err(format!(
-                "PRE-HASH AFFINITY VIOLATION: verus_host/{entry} parent `{}` != verus_host.dir `{}`",
-                parent.display(),
-                canon_vh_dir.display()
-            ));
-        }
+    let mut vh_pinned = 0usize;
+    for res in vh_results {
+        let (entry, p, h) = res?;
         if entry == "verus.exe" {
             verus_host_exe = p;
         } else if entry == "z3.exe" {
             verus_host_z3 = p;
         }
         pinned_handles.push(h);
+        vh_pinned += 1;
     }
+    if vh_pinned != VERUS_HOST_ENTRIES.len() {
+        return Err(format!(
+            "PRE-HASH VERUS_HOST PIN COUNT MISMATCH: pinned {vh_pinned} != {}",
+            VERUS_HOST_ENTRIES.len()
+        ));
+    }
+    // Reject any unlisted file in verus_host dir (Fable Bug 7: .dll/.rlib/.rmeta/.vir/.exe except unused cargo-verus.exe).
+    for ent_res in fs::read_dir(&canon_vh_dir)
+        .map_err(|e| format!("PRE-HASH read_dir verus_host {}: {e}", canon_vh_dir.display()))?
+    {
+        let ent = ent_res.map_err(|e| format!("PRE-HASH verus_host dir entry error: {e}"))?;
+        let ft = ent
+            .file_type()
+            .map_err(|e| format!("PRE-HASH verus_host file_type {}: {e}", ent.path().display()))?;
+        if ft.is_file() {
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if !fname.eq_ignore_ascii_case("cargo-verus.exe")
+                && !VERUS_HOST_ENTRIES.iter().any(|&e| e == fname)
+            {
+                return Err(format!("PRE-HASH UNLISTED VERUS_HOST FILE: {fname}"));
+            }
+        }
+    }
+    let vh_ms = t_vh.elapsed().as_millis();
 
     let ver_out = root.join("out").join("build-verified");
     let eng_out = root.join("out").join("build-engine");
@@ -825,14 +976,23 @@ fn real_main() -> Result<i32, String> {
     fs::create_dir_all(&ver_out).map_err(|e| e.to_string())?;
     fs::create_dir_all(&eng_out).map_err(|e| e.to_string())?;
 
+    let t_fp = Instant::now();
     let inputs_fp = compute_build_inputs_fingerprint(&root, &canon_lock_path, &lock_path, &sysroot_closure_sha)?;
+    let fp_ms = t_fp.elapsed().as_millis();
 
     // Verify existing createos-build.exe against its recorded content-hash stamp;
     // rebuild cleanly on ANY input drift or binary hash mismatch (never trust mtime alone!).
+    let t_stamp = Instant::now();
     let mut pinned_engine: Option<File> = None;
     let force_fresh = env::var_os("CREATEOS_FRESH_BUILD").is_some()
         || env::args().any(|a| a == "--fresh");
-    let needs_bootstrap = if !force_fresh && engine_exe.exists() && stamp_path.exists() {
+    let (needs_bootstrap, stamp_reason) = if force_fresh {
+        (true, "MISS(fresh)")
+    } else if !engine_exe.exists() {
+        (true, "MISS(no_exe)")
+    } else if !stamp_path.exists() {
+        (true, "MISS(no_stamp)")
+    } else {
         let stamp_txt = fs::read_to_string(&stamp_path).unwrap_or_default();
         let mut lines = stamp_txt.lines();
         let rec_inputs = lines.next().unwrap_or("").trim();
@@ -844,16 +1004,26 @@ fn real_main() -> Result<i32, String> {
             }) {
                 Ok((actual_sha, f)) if actual_sha == rec_exe_sha => {
                     pinned_engine = Some(f);
-                    false
+                    (false, "HIT")
                 }
-                _ => true,
+                _ => (true, "MISS(exe_hash)"),
             }
         } else {
-            true
+            (true, "MISS(inputs_changed)")
         }
-    } else {
-        true
     };
+    let stamp_ms = t_stamp.elapsed().as_millis();
+    eprintln!(
+        "[bootstrap] entries={} toolchain={}ms sysroot={}ms verus_host={}ms fp={}ms stamp={}ms({}) total={}ms",
+        pinned_handles.len(),
+        tc_ms,
+        sys_ms,
+        vh_ms,
+        fp_ms,
+        stamp_ms,
+        stamp_reason,
+        t_boot.elapsed().as_millis()
+    );
 
     if needs_bootstrap {
         println!("=== Bootstrapping Pure-Rust + Verus Build Engine (pre-hash verified, zero shell scripts) ===");

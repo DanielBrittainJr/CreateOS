@@ -9,6 +9,7 @@ extern crate cost_gate;
 extern crate ecs_graph;
 extern crate release_gate;
 
+mod floors;
 mod gates;
 mod json_lock;
 mod qmp_oracle;
@@ -21,12 +22,46 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Read-only pinned snapshot of the 12 non-`block_ir_v1` core OS crates handed from
+/// Lane 3 (`prove`) to Lane 4 (`self-test`) via `sync_channel(1)` so Lane 4 starts
+/// Suite 9 immediately without waiting on `block_ir_v1` and NEVER touches `out/ecs-cache`.
+pub struct Base12Snapshot {
+    pub dir: PathBuf,
+    pub crates: Vec<(String, usize)>,
+    _pins: Vec<fs::File>,
+}
+
+impl Drop for Base12Snapshot {
+    fn drop(&mut self) {
+        self._pins.clear();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+static BASE12_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn open_share_read(path: &Path) -> Result<fs::File, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(1); // FILE_SHARE_READ
+    }
+    opts.open(path)
+        .map_err(|e| format!("failed to pin read-only {}: {e}", path.display()))
+}
 
 use cost_gate::{verdict, OVER, UNKNOWN, WITHIN};
 use ecs_graph::EcsGraph;
 use release_gate::{can_publish, can_publish_with_oracle, Gate, Key, RuntimeOracleSuite};
 
+use crate::floors::floor;
 use crate::gates::{
     audit_efi_disasm, check_map_no_cxx_frame_handler, inspect_efi_stack, scan_gate8_totality_file,
     scan_trust_file,
@@ -34,28 +69,123 @@ use crate::gates::{
 use crate::json_lock::ToolLock;
 use crate::qmp_oracle::run_qemu_with_host_oracle;
 use crate::runner::{
-    compile_rustc_with_depfile, prove_verus_crate, run_command_with_timeout,
+    compile_rustc_with_depfile, is_genuine_smt_rejection_for, prove_verus_crate,
+    prove_verus_crate_ex, run_command_with_timeout, ProcOutput,
 };
-use crate::selftest::run_self_test;
+use crate::selftest::{run_self_test, run_self_test_ex};
 use crate::sha256::{digest_to_key, sha256_file, sha256_file_bytes, to_hex, Sha256};
 
 fn collect_rs_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     if !dir.exists() {
         return Ok(());
     }
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+    let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+    for ent_res in fs::read_dir(dir)
         .map_err(|e| format!("read_dir {} failed: {e}", dir.display()))?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .collect();
-    entries.sort();
-    for p in entries {
-        if p.is_dir() {
+    {
+        let ent = ent_res.map_err(|e| format!("read_dir entry {} failed: {e}", dir.display()))?;
+        let p = ent.path();
+        let ft = ent
+            .file_type()
+            .map_err(|e| format!("file_type {} failed: {e}", p.display()))?;
+        entries.push((p, ft.is_dir()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (p, is_dir) in entries {
+        if is_dir {
             collect_rs_recursive(&p, out)?;
-        } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+        } else if p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.eq_ignore_ascii_case("rs"))
+            .unwrap_or(false)
+        {
             out.push(p);
         }
     }
     Ok(())
+}
+
+pub fn enforce_cost(
+    label: &str,
+    card: &Vec<u32>,
+    costs: &Vec<u32>,
+    margin_pct: u32,
+    elapsed_ms: u64,
+) -> Result<(), String> {
+    let v = verdict(card, costs, margin_pct, elapsed_ms);
+    let v_str = match v {
+        WITHIN => "WITHIN",
+        OVER => "OVER",
+        UNKNOWN => "UNKNOWN",
+        _ => "INVALID",
+    };
+    println!(
+        "  COST GATE [{label}] (Verus cost_gate::verdict): elapsed={}ms margin={}% -> {}",
+        elapsed_ms, margin_pct, v_str
+    );
+    match v {
+        WITHIN => Ok(()),
+        OVER => Err(format!("COST GATE {label}: OVER ({elapsed_ms} ms)")),
+        UNKNOWN => Err(format!("COST GATE {label}: UNKNOWN ({elapsed_ms} ms)")),
+        other => Err(format!("COST GATE {label}: INVALID ({other})")),
+    }
+}
+
+pub fn run_parallel_batch(
+    exe: &Path,
+    tasks: &[(Vec<String>, Option<PathBuf>)],
+    envs: &[(String, String)],
+    timeout: Duration,
+    max_parallel: usize,
+) -> Result<(Vec<ProcOutput>, usize), String> {
+    let cap = max_parallel.max(1);
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    let mut all_out: Vec<ProcOutput> = Vec::with_capacity(tasks.len());
+    for chunk in tasks.chunks(cap) {
+        let chunk_res: Vec<Result<ProcOutput, String>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for (args, cwd) in chunk {
+                let active_ref = &active;
+                let peak_ref = &peak;
+                handles.push(s.spawn(move || {
+                    let cur = active_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut prev = peak_ref.load(Ordering::SeqCst);
+                    while cur > prev {
+                        match peak_ref.compare_exchange_weak(
+                            prev,
+                            cur,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => prev = actual,
+                        }
+                    }
+                    let env_refs: Vec<(&str, &str)> =
+                        envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    let res = run_command_with_timeout(
+                        exe,
+                        args,
+                        cwd.as_deref(),
+                        &env_refs,
+                        timeout,
+                    );
+                    active_ref.fetch_sub(1, Ordering::SeqCst);
+                    res
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("parallel worker panicked".into())))
+                .collect()
+        });
+        for r in chunk_res {
+            all_out.push(r?);
+        }
+    }
+    Ok((all_out, peak.load(Ordering::SeqCst)))
 }
 
 fn find_repo_root() -> Result<PathBuf, String> {
@@ -588,7 +718,60 @@ fn print_live_map(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+const DEFAULT_V1_THREADS: usize = 3;
+const DEFAULT_SEED_THREADS: usize = 2;
+
 fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) -> Result<(), String> {
+    let allow_cache = env::var_os("CREATEOS_FRESH_BUILD").is_none();
+    run_pipeline_inner(lock, root, prove_only, run_qemu, true, allow_cache, None, None, Some(DEFAULT_V1_THREADS))?;
+    let dir_errs = lock.verify_dirs_clean();
+    if !dir_errs.is_empty() {
+        return Err(format!("FAIL Gate 1 exit directory audit:\n{}", dir_errs.join("\n")));
+    }
+    Ok(())
+}
+
+/// Gate 2 trust scan for verified crates: enforces ZERO escapes, ZERO out-of-line `mod name;`,
+/// and ZERO `rlimit`/`spinoff`/`loop_isolation` tokens on every crate except grandfathering the
+/// 2 legacy `#[verifier::rlimit(...)]` attributes already in `block_emit` and `system_isolation`
+/// (never allowing any new one).
+fn scan_verified_crate_trust(cname: &str, src: &Path, ban_std: bool) -> Result<(Vec<String>, usize), String> {
+    let empty_allow: BTreeSet<&str> = BTreeSet::new();
+    let (all_v, asm_n) = scan_trust_file(src, true, ban_std, &empty_allow)?;
+    if matches!(cname, "block_emit" | "system_isolation") {
+        let mut allow_rlimit: BTreeSet<&str> = BTreeSet::new();
+        allow_rlimit.insert("rlimit_escape");
+        let (other_v, _) = scan_trust_file(src, true, ban_std, &allow_rlimit)?;
+        let rlimit_count = all_v.len().saturating_sub(other_v.len());
+        if !other_v.is_empty() {
+            return Ok((other_v, asm_n));
+        }
+        if rlimit_count > 2 {
+            return Ok((
+                vec![format!(
+                    "{}: legacy rlimit_escape count grew to {rlimit_count}/2",
+                    src.display()
+                )],
+                asm_n,
+            ));
+        }
+        Ok((Vec::new(), asm_n))
+    } else {
+        Ok((all_v, asm_n))
+    }
+}
+
+fn run_pipeline_inner(
+    lock: &ToolLock,
+    root: &Path,
+    prove_only: bool,
+    run_qemu: bool,
+    run_gate1: bool,
+    allow_cache: bool,
+    base12_tx: Option<SyncSender<Arc<Base12Snapshot>>>,
+    session_start: Option<Instant>,
+    v1_threads: Option<usize>,
+) -> Result<(), String> {
     let t_start = Instant::now();
     let out_dir = root.join("out");
     let cache_dir = out_dir.join("ecs-cache");
@@ -596,24 +779,24 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     let os_ver_out = out_dir.join("verified");
 
     let build_verified_crates = [
-        ("release_gate", root.join("build").join("verified").join("release_gate.rs"), 15usize),
-        ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), 8usize),
-        ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), 20usize),
+        ("release_gate", root.join("build").join("verified").join("release_gate.rs"), floor("build/release_gate")?),
+        ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), floor("build/cost_gate")?),
+        ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), floor("build/ecs_graph")?),
     ];
     let os_verified_crates: [(&str, PathBuf, usize, &[&str]); 13] = [
-        ("boot_guards", root.join("verified").join("boot_guards.rs"), 155usize, &[]),
-        ("ptable", root.join("verified").join("ptable.rs"), 62usize, &[]),
-        ("slots", root.join("verified").join("slots.rs"), 7usize, &[]),
-        ("cap_pt", root.join("verified").join("cap_pt.rs"), 53usize, &[]),
-        ("vtd", root.join("verified").join("vtd.rs"), 108usize, &[]),
-        ("sha256", root.join("verified").join("sha256.rs"), 30usize, &[]),
-        ("validator", root.join("verified").join("validator.rs"), 88usize, &["sha256"]),
-        ("sched", root.join("verified").join("sched.rs"), 35usize, &["sha256", "validator"]),
-        ("sys_gov", root.join("verified").join("sys_gov.rs"), 10usize, &["cap_pt", "sha256", "validator", "sched"]),
-        ("block_ir", root.join("verified").join("block_ir.rs"), 213usize, &[]),
-        ("block_ir_v1", root.join("verified").join("block_ir_v1.rs"), 289usize, &[]),
-        ("block_emit", root.join("verified").join("block_emit.rs"), 334usize, &["block_ir", "validator"]),
-        ("system_isolation", root.join("verified").join("system_isolation.rs"), 70usize, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
+        ("boot_guards", root.join("verified").join("boot_guards.rs"), floor("boot_guards")?, &[]),
+        ("ptable", root.join("verified").join("ptable.rs"), floor("ptable")?, &[]),
+        ("slots", root.join("verified").join("slots.rs"), floor("slots")?, &[]),
+        ("cap_pt", root.join("verified").join("cap_pt.rs"), floor("cap_pt")?, &[]),
+        ("vtd", root.join("verified").join("vtd.rs"), floor("vtd")?, &[]),
+        ("sha256", root.join("verified").join("sha256.rs"), floor("sha256")?, &[]),
+        ("validator", root.join("verified").join("validator.rs"), floor("validator")?, &["sha256"]),
+        ("sched", root.join("verified").join("sched.rs"), floor("sched")?, &["sha256", "validator"]),
+        ("sys_gov", root.join("verified").join("sys_gov.rs"), floor("sys_gov")?, &["cap_pt", "sha256", "validator", "sched"]),
+        ("block_ir", root.join("verified").join("block_ir.rs"), floor("block_ir")?, &[]),
+        ("block_emit", root.join("verified").join("block_emit.rs"), floor("block_emit")?, &["block_ir", "validator"]),
+        ("system_isolation", root.join("verified").join("system_isolation.rs"), floor("system_isolation")?, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
+        ("block_ir_v1", root.join("verified").join("block_ir_v1.rs"), floor("block_ir_v1")?, &[]),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -749,7 +932,14 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         graph.file_count(),
         graph.job_count()
     );
-    let lock_errs = lock.check_all();
+    // Act on Gate 1 tool-lock errors BEFORE executing `z3 --version`!
+    if run_gate1 {
+        let lock_errs = lock.check_all();
+        if !lock_errs.is_empty() {
+            run_gated(&mut source_gate, false)?;
+            return Err(format!("FAIL Gate 1 tool lock:\n{}", lock_errs.join("\n")));
+        }
+    }
     let z3_ver_out = run_command_with_timeout(
         &lock.z3_exe()?.path,
         &["--version".to_string()],
@@ -760,10 +950,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     let z3_ver = z3_ver_out.stdout.trim().to_string();
     let z3_ok = z3_ver_out.exit_code == Some(0)
         && z3_ver.contains("Z3 version 4.16.0");
-    run_gated(&mut source_gate, lock_errs.is_empty() && z3_ok)?;
-    if !lock_errs.is_empty() {
-        return Err(format!("FAIL Gate 1 tool lock:\n{}", lock_errs.join("\n")));
-    }
+    run_gated(&mut source_gate, z3_ok)?;
     if !z3_ok {
         return Err(format!("FAIL Gate 1 Z3 solver version audit: `{z3_ver}`"));
     }
@@ -777,16 +964,21 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         &lock.lock_sha256[..16.min(lock.lock_sha256.len())]
     );
 
-    let empty_allow: BTreeSet<&str> = BTreeSet::new();
-
-    // Scan build/verified/**/*.rs (strict Gate 2 + strict Gate 8 totality!)
-    let mut bv_files = Vec::new();
-    collect_rs_recursive(&root.join("build").join("verified"), &mut bv_files)?;
-    if bv_files.is_empty() {
-        return Err("FAIL: no .rs files under build/verified/".into());
+    // Scan exact proof roster for build/verified/ AND reject any unlisted `.rs` files in the tree!
+    let mut bv_walk = Vec::new();
+    collect_rs_recursive(&root.join("build").join("verified"), &mut bv_walk)?;
+    let bv_expected: BTreeSet<PathBuf> = build_verified_crates
+        .iter()
+        .map(|(_, p, _)| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    for p in &bv_walk {
+        let cp = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        if !bv_expected.contains(&cp) {
+            return Err(format!("FAIL Gate 2/8: unlisted source file in build/verified/: {}", p.display()));
+        }
     }
-    for src in &bv_files {
-        let (v, asm_n) = scan_trust_file(src, true, false, &empty_allow)?;
+    for (cname, src, _) in &build_verified_crates {
+        let (v, asm_n) = scan_verified_crate_trust(cname, src, false)?;
         let g8 = scan_gate8_totality_file(src)?;
         let ok = v.is_empty() && asm_n == 0 && g8.is_empty();
         run_gated(&mut source_gate, ok)?;
@@ -801,19 +993,26 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         }
         let rel = src.strip_prefix(root).unwrap_or(src);
         println!(
-            "OK: {} clean (0 escapes, 0 floats, 0 asm, Gate 8 total pub API).",
+            "OK: {} clean (0 escapes, 0 rlimit, 0 floats, 0 asm, Gate 8 total pub API).",
             rel.display()
         );
     }
 
-    // Scan verified/**/*.rs (strict Gate 2 + ban_std + HARD Gate 8 totality enforcement!)
-    let mut ov_files = Vec::new();
-    collect_rs_recursive(&root.join("verified"), &mut ov_files)?;
-    if ov_files.is_empty() {
-        return Err("FAIL: no .rs files under verified/".into());
+    // Scan exact proof roster for verified/ AND reject any unlisted `.rs` files in the tree!
+    let mut ov_walk = Vec::new();
+    collect_rs_recursive(&root.join("verified"), &mut ov_walk)?;
+    let ov_expected: BTreeSet<PathBuf> = os_verified_crates
+        .iter()
+        .map(|(_, p, _, _)| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    for p in &ov_walk {
+        let cp = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        if !ov_expected.contains(&cp) {
+            return Err(format!("FAIL Gate 2/8: unlisted source file in verified/: {}", p.display()));
+        }
     }
-    for src in &ov_files {
-        let (v, asm_n) = scan_trust_file(src, true, true, &empty_allow)?;
+    for (cname, src, _, _) in &os_verified_crates {
+        let (v, asm_n) = scan_verified_crate_trust(cname, src, true)?;
         let g8 = scan_gate8_totality_file(src)?;
         let ok = v.is_empty() && asm_n == 0 && g8.is_empty();
         run_gated(&mut source_gate, ok)?;
@@ -836,92 +1035,292 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     // -----------------------------------------------------------------------
     // [2/6] Verus-Host (Build Engine Core) + Verus-Core (OS Crates) Proofs
     // -----------------------------------------------------------------------
+    // Fork zero-dep `core/block_ir_v1` immediately alongside the 3 build + 12 base OS crates
+    // so Base12 can be handed off to Lane 4 (`self-test`) in ~0.3s while v1 proves in parallel!
     println!("=== [2/6] Verus Proofs + Atomic SHA-256 .vir/.rlib Cache ===");
-    for (cname, src, min_v) in &build_verified_crates {
-        let r = prove_verus_crate(
-            lock,
-            "host",
-            cname,
-            src,
-            &build_ver_out,
-            &cache_dir,
-            &[],
-            true,
-            true,
-            *min_v,
-            Duration::from_secs(120),
-        )?;
-        run_gated(&mut source_gate, r.ok)?;
-        if r.cache_hit {
-            metrics.verus_cached += 1;
-        } else {
-            metrics.verus_executed += 1;
-        }
-        metrics.build_verified_items += r.verified_count;
-        println!(
-            "  [build/{cname}] [{}] {} verified, {} errors ({}ms)",
-            if r.cache_hit { "CACHE HIT" } else { "VERIFIED" },
-            r.verified_count,
-            r.error_count,
-            r.elapsed_ms
-        );
-        if !r.ok {
-            return Err(format!("FAIL Verus build/{cname}:\n{}", r.log));
-        }
-    }
+    let v1_entry = &os_verified_crates[12];
+    debug_assert_eq!(v1_entry.0, "block_ir_v1");
+    let base12_entries = &os_verified_crates[..12];
 
     let mut rlibs: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for (cname, src, min_v, deps) in &os_verified_crates {
-        let imp_list: Vec<(String, PathBuf, Option<PathBuf>)> = deps
-            .iter()
-            .map(|dep| {
-                (
-                    (*dep).to_string(),
-                    os_ver_out.join(format!("{dep}.vir")),
-                    Some(os_ver_out.join(format!("lib{dep}.rlib"))),
-                )
-            })
-            .collect();
-        let r = prove_verus_crate(
-            lock,
-            "core",
-            cname,
-            src,
-            &os_ver_out,
-            &cache_dir,
-            &imp_list,
-            true,
-            true,
-            *min_v,
-            Duration::from_secs(120),
-        )?;
-        run_gated(&mut source_gate, r.ok)?;
-        if r.cache_hit {
-            metrics.verus_cached += 1;
-        } else {
-            metrics.verus_executed += 1;
-        }
-        metrics.total_verified_items += r.verified_count;
-        println!(
-            "  [verified/{cname}] [{}] {} verified, {} errors ({}ms)",
-            if r.cache_hit { "CACHE HIT" } else { "VERIFIED" },
-            r.verified_count,
-            r.error_count,
-            r.elapsed_ms
-        );
-        if !r.ok {
-            return Err(format!("FAIL Verus verified/{cname}:\n{}", r.log));
-        }
-        rlibs.insert((*cname).to_string(), os_ver_out.join(format!("lib{cname}.rlib")));
-    }
+    let v1_res: Result<(crate::runner::VerusRunResult, u128), String> = std::thread::scope(|s| {
+        let v1_src = v1_entry.1.clone();
+        let v1_min = v1_entry.2;
+        let os_ver_out_v1 = os_ver_out.clone();
+        let cache_dir_v1 = cache_dir.clone();
+        let h_v1 = s.spawn(move || {
+            let r = prove_verus_crate_ex(
+                lock,
+                "core",
+                "block_ir_v1",
+                &v1_src,
+                &os_ver_out_v1,
+                &cache_dir_v1,
+                &[],
+                true,
+                true,
+                v1_min,
+                Duration::from_secs(120),
+                allow_cache,
+                true,
+                v1_threads,
+            )?;
+            let end_ms = session_start.map(|st| st.elapsed().as_millis()).unwrap_or(0);
+            Ok((r, end_ms))
+        });
 
-    // Gate 2b (Main Pipeline): Real Cross-Crate Anti-Vacuity Canary importing ALL 12 compiled
-    // OS `.vir` files (`boot_guards`, `ptable`, `slots`, `cap_pt`, `vtd`, `sha256`, `validator`,
-    // `sched`, `sys_gov`, `block_ir`, `block_emit`, `system_isolation`). If ANY axiom/spec contradiction exists across
-    // the OS verification suite, Z3 would accept `assert(false)` and Gate 2b fails closed!
+        let mut base_err: Option<String> = None;
+        for (cname, src, min_v) in &build_verified_crates {
+            match prove_verus_crate_ex(
+                lock,
+                "host",
+                cname,
+                src,
+                &build_ver_out,
+                &cache_dir,
+                &[],
+                true,
+                true,
+                *min_v,
+                Duration::from_secs(120),
+                allow_cache,
+                true,
+                None,
+            ) {
+                Ok(r) => {
+                    if let Err(e) = run_gated(&mut source_gate, r.ok) {
+                        base_err = Some(e);
+                        break;
+                    }
+                    if r.cache_hit {
+                        metrics.verus_cached += 1;
+                    } else {
+                        metrics.verus_executed += 1;
+                    }
+                    metrics.build_verified_items += r.verified_count;
+                    println!(
+                        "  [build/{cname}] [{}] {} verified, {} errors ({}ms)",
+                        if r.cache_hit { "CACHE HIT" } else { "VERIFIED" },
+                        r.verified_count,
+                        r.error_count,
+                        r.elapsed_ms
+                    );
+                    if !r.ok {
+                        base_err = Some(format!("FAIL Verus build/{cname}:\n{}", r.log));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    base_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        let mut base12_verified: Vec<(String, usize)> = Vec::with_capacity(12);
+        if base_err.is_none() {
+            for (cname, src, min_v, deps) in base12_entries {
+                let imp_list: Vec<(String, PathBuf, Option<PathBuf>)> = deps
+                    .iter()
+                    .map(|dep| {
+                        (
+                            (*dep).to_string(),
+                            os_ver_out.join(format!("{dep}.vir")),
+                            Some(os_ver_out.join(format!("lib{dep}.rlib"))),
+                        )
+                    })
+                    .collect();
+                match prove_verus_crate_ex(
+                    lock,
+                    "core",
+                    cname,
+                    src,
+                    &os_ver_out,
+                    &cache_dir,
+                    &imp_list,
+                    true,
+                    true,
+                    *min_v,
+                    Duration::from_secs(120),
+                    allow_cache,
+                    true,
+                    None,
+                ) {
+                    Ok(r) => {
+                        if let Err(e) = run_gated(&mut source_gate, r.ok) {
+                            base_err = Some(e);
+                            break;
+                        }
+                        if r.cache_hit {
+                            metrics.verus_cached += 1;
+                        } else {
+                            metrics.verus_executed += 1;
+                        }
+                        metrics.total_verified_items += r.verified_count;
+                        println!(
+                            "  [verified/{cname}] [{}] {} verified, {} errors ({}ms)",
+                            if r.cache_hit { "CACHE HIT" } else { "VERIFIED" },
+                            r.verified_count,
+                            r.error_count,
+                            r.elapsed_ms
+                        );
+                        if !r.ok {
+                            base_err = Some(format!("FAIL Verus verified/{cname}:\n{}", r.log));
+                            break;
+                        }
+                        rlibs.insert((*cname).to_string(), os_ver_out.join(format!("lib{cname}.rlib")));
+                        base12_verified.push(((*cname).to_string(), r.verified_count));
+                    }
+                    Err(e) => {
+                        base_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Publish read-only pinned Base12 snapshot to Lane 4 BEFORE waiting for core/block_ir_v1!
+        if base_err.is_none() {
+            if let Some(tx) = base12_tx {
+                let seq = BASE12_SEQ.fetch_add(1, Ordering::Relaxed);
+                let snap_dir = std::env::temp_dir()
+                    .join(format!("createos-base12-{}-{seq}", std::process::id()));
+                let snap_res: Result<Arc<Base12Snapshot>, String> = (|| {
+                    fs::create_dir(&snap_dir)
+                        .map_err(|e| format!("failed creating Base12 dir {}: {e}", snap_dir.display()))?;
+                    let mut pins = Vec::with_capacity(24);
+                    for (cname, _) in &base12_verified {
+                        for fname in [format!("{cname}.vir"), format!("lib{cname}.rlib")] {
+                            let src = os_ver_out.join(&fname);
+                            let dst = snap_dir.join(&fname);
+                            fs::copy(&src, &dst)
+                                .map_err(|e| format!("failed copying Base12 {fname}: {e}"))?;
+                            pins.push(open_share_read(&dst)?);
+                        }
+                    }
+                    Ok(Arc::new(Base12Snapshot {
+                        dir: snap_dir.clone(),
+                        crates: base12_verified,
+                        _pins: pins,
+                    }))
+                })();
+                match snap_res {
+                    Ok(snap) => {
+                        if let Some(st) = session_start {
+                            println!(
+                                "  [prove->lane4] Published read-only pinned Base12 snapshot at {}ms",
+                                st.elapsed().as_millis()
+                            );
+                        }
+                        let _ = tx.send(snap);
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_dir_all(&snap_dir);
+                        base_err = Some(e);
+                    }
+                }
+            }
+        } else {
+            // Drop sender immediately on failure so Lane 4 fails fast instead of blocking.
+            drop(base12_tx);
+        }
+
+        let joined_v1 = h_v1
+            .join()
+            .unwrap_or_else(|_| Err("core/block_ir_v1 worker panicked".into()));
+        if let Some(e) = base_err {
+            return Err(e);
+        }
+        joined_v1
+    });
+
+    let (r_v1, core_v1_end_ms) = v1_res?;
+    run_gated(&mut source_gate, r_v1.ok)?;
+    if r_v1.cache_hit {
+        metrics.verus_cached += 1;
+    } else {
+        metrics.verus_executed += 1;
+    }
+    metrics.total_verified_items += r_v1.verified_count;
+    println!(
+        "  [verified/block_ir_v1] [{}] {} verified, {} errors ({}ms, core_v1_end={}ms)",
+        if r_v1.cache_hit { "CACHE HIT" } else { "VERIFIED" },
+        r_v1.verified_count,
+        r_v1.error_count,
+        r_v1.elapsed_ms,
+        core_v1_end_ms
+    );
+    if !r_v1.ok {
+        return Err(format!("FAIL Verus verified/block_ir_v1:\n{}", r_v1.log));
+    }
+    rlibs.insert("block_ir_v1".to_string(), os_ver_out.join("libblock_ir_v1.rlib"));
+
+    // Gate 2b (Main Pipeline): Clean positive twin + real Cross-Crate Anti-Vacuity Canary importing
+    // ALL 13 compiled OS `.vir` files. Twin proves imports compile & verify cleanly; canary proves
+    // `assert(false)` is genuinely rejected by Z3 (not a timeout, syntax error, or 0-verified exit).
     {
         let canary_dir = out_dir.join("gate2b-canary");
         fs::create_dir_all(&canary_dir).map_err(|e| e.to_string())?;
+        let all_os_imports: Vec<(String, PathBuf, Option<PathBuf>)> = os_verified_crates
+            .iter()
+            .map(|(cname, _, _, _)| {
+                (
+                    (*cname).to_string(),
+                    os_ver_out.join(format!("{cname}.vir")),
+                    Some(os_ver_out.join(format!("lib{cname}.rlib"))),
+                )
+            })
+            .collect();
+        let twin_rs = canary_dir.join("os_cross_crate_twin.rs");
+        fs::write(
+            &twin_rs,
+            concat!(
+                "#![no_std]\n",
+                "extern crate boot_guards;\n",
+                "extern crate cap_pt;\n",
+                "extern crate sha256;\n",
+                "extern crate sched;\n",
+                "extern crate sys_gov;\n",
+                "extern crate block_ir_v1;\n",
+                "extern crate system_isolation;\n",
+                "use vstd::prelude::*;\n",
+                "verus! {\n",
+                "pub proof fn gate2b_real_os_cross_crate_twin() {\n",
+                "    let _ = boot_guards::SPEC_CTRL_RRSBA_DIS_S;\n",
+                "    let _ = cap_pt::PTE_XD;\n",
+                "    let _ = sha256::MAX_SHA256_MSG_LEN;\n",
+                "    let _ = sched::MAX_SCHED_DOMAINS;\n",
+                "    let _ = sys_gov::MAX_GOV_DOMAINS;\n",
+                "    let _ = block_ir_v1::MAX_REGIONS;\n",
+                "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
+                "    assert(true);\n",
+                "}\n",
+                "}\n"
+            ),
+        )
+        .map_err(|e| format!("failed writing Gate 2b twin: {e}"))?;
+        let rt = prove_verus_crate(
+            lock,
+            "core",
+            "os_cross_crate_twin",
+            &twin_rs,
+            &canary_dir,
+            &cache_dir,
+            &all_os_imports,
+            false,
+            false,
+            1,
+            Duration::from_secs(90),
+        )?;
+        let twin_ok = rt.ok && rt.verified_count >= 1 && rt.error_count == 0;
+        run_gated(&mut source_gate, twin_ok)?;
+        if !twin_ok {
+            return Err(format!(
+                "FAIL Gate 2b real cross-crate positive twin (ok={}, verified={}, errors={}):\n{}",
+                rt.ok, rt.verified_count, rt.error_count, rt.log
+            ));
+        }
+
         let canary_rs = canary_dir.join("os_cross_crate_canary.rs");
         fs::write(
             &canary_rs,
@@ -950,17 +1349,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             ),
         )
         .map_err(|e| format!("failed writing Gate 2b canary: {e}"))?;
-        let all_os_imports: Vec<(String, PathBuf, Option<PathBuf>)> = os_verified_crates
-            .iter()
-            .map(|(cname, _, _, _)| {
-                (
-                    (*cname).to_string(),
-                    os_ver_out.join(format!("{cname}.vir")),
-                    Some(os_ver_out.join(format!("lib{cname}.rlib"))),
-                )
-            })
-            .collect();
-        let rc = prove_verus_crate(
+        let rc = prove_verus_crate_ex(
             lock,
             "core",
             "os_cross_crate_canary",
@@ -972,9 +1361,12 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             false,
             1,
             Duration::from_secs(90),
+            false,
+            false,
+            None,
         )?;
         let canary_rejected_by_smt =
-            !rc.ok && rc.error_count >= 1 && rc.log.contains("verification results::");
+            is_genuine_smt_rejection_for(&rc, Some("os_cross_crate_canary"), true);
         run_gated(&mut source_gate, canary_rejected_by_smt)?;
         if !canary_rejected_by_smt {
             return Err(format!(
@@ -983,18 +1375,22 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
             ));
         }
         println!(
-            "  [Gate 2b] Real cross-crate anti-vacuity canary (all 13 OS .vir crates imported) rejected by Z3 ({} errors, {}ms).",
-            rc.error_count, rc.elapsed_ms
+            "  [Gate 2b] Real cross-crate anti-vacuity twin passed ({}ms) & canary (all 13 OS .vir crates imported) genuinely rejected by Z3 ({} errors, {}ms).",
+            rt.elapsed_ms, rc.error_count, rc.elapsed_ms
         );
     }
 
     if prove_only {
+        let permits = source_gate.permits(source_key, 1);
         println!(
             "PASS: Prove-only complete (build core: {} verified, OS core: {} verified, source_gate permits={}).",
             metrics.build_verified_items,
             metrics.total_verified_items,
-            source_gate.permits(source_key, 1)
+            permits
         );
+        if !permits {
+            return Err("FAIL: prove-only source_gate does not permit!".into());
+        }
         return Ok(());
     }
 
@@ -1003,6 +1399,9 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
     // -----------------------------------------------------------------------
     println!("=== [3/6] Rule E8 Wall (HAL vs Safe Core), Trust Ratchet & R3 Depfile Build ===");
     // 3a. Layer 2 (`kernel/core/src/**`): ZERO unsafe, ZERO asm, ZERO floats, ZERO std + mandatory `#![forbid(unsafe_code)]`
+    // Kernel crates are multi-file and protected by rustc `.d` depfile enforcement (R3), so `mod_file` is allowed here ONLY.
+    let mut core_allow: BTreeSet<&str> = BTreeSet::new();
+    core_allow.insert("mod_file");
     let core_lib_raw = fs::read_to_string(core_src_dir.join("lib.rs"))
         .map_err(|e| format!("failed reading kernel/core/src/lib.rs: {e}"))?;
     let core_lib_clean = crate::gates::strip_rust_comments_and_strings(&core_lib_raw);
@@ -1012,7 +1411,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         core_violations.push("kernel/core/src/lib.rs missing #![forbid(unsafe_code)]".into());
     }
     for src_f in &core_rs_files {
-        let (v, asm_n) = scan_trust_file(src_f, true, true, &empty_allow)?;
+        let (v, asm_n) = scan_trust_file(src_f, true, true, &core_allow)?;
         if !v.is_empty() || asm_n > 0 {
             core_violations.push(format!("{}: trust={v:?} asm={asm_n}", src_f.display()));
         }
@@ -1023,11 +1422,12 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         return Err(format!("FAIL Rule E8 on kernel/core: {core_violations:?}"));
     }
 
-    // 3b. Layer 1 (`kernel/hal/src/**`): ONLY layer allowed unsafe + asm (total asm <= MAX_ASM_LINES)
+    // 3b. Layer 1 (`kernel/hal/src/**`): ONLY layer allowed unsafe + asm (total asm <= MAX_ASM_LINES) + `mod_file` (R3 `.d`)
     let mut hal_allow: BTreeSet<&str> = BTreeSet::new();
     hal_allow.insert("unsafe");
     hal_allow.insert("asm");
     hal_allow.insert("linker_attr");
+    hal_allow.insert("mod_file");
     let mut hal_violations: Vec<String> = Vec::new();
     let mut hal_asm_total: usize = 0;
     for src_f in &hal_rs_files {
@@ -1337,13 +1737,6 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         metrics.qemu_runs,
     ];
     let costs = vec![300_000u32, 800_000, 25_000, 300_000, 20_000, 1_000_000];
-    let v = verdict(&card, &costs, 200, elapsed_ms);
-    let v_str = match v {
-        WITHIN => "WITHIN",
-        OVER => "OVER",
-        UNKNOWN => "UNKNOWN",
-        _ => "INVALID",
-    };
     println!(
         "  COUNTS: verus_exec={}, verus_hit={}, rustc_exec={}, rustc_hit={}, qemu_runs={}, verified_total={} (build={} + os={})",
         metrics.verus_executed,
@@ -1355,7 +1748,7 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
         metrics.build_verified_items,
         metrics.total_verified_items
     );
-    println!("  COST GATE (Verus cost_gate::verdict): elapsed={}ms -> {}", elapsed_ms, v_str);
+    enforce_cost("build", &card, &costs, 200, elapsed_ms)?;
 
     // Re-hash BOOTX64.EFI right before publish to prove zero TOCTOU drift!
     let final_efi_key = digest_to_key(
@@ -1396,21 +1789,45 @@ fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) 
 }
 
 fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), String> {
-    let lock_errs = lock.check_all();
-    if !lock_errs.is_empty() {
-        return Err(format!("FAIL Gate 1 tool lock:\n{}", lock_errs.join("\n")));
+    let allow_cache = env::var_os("CREATEOS_FRESH_BUILD").is_none();
+    run_blockc_inner(lock, root, args, true, allow_cache, Some(DEFAULT_V1_THREADS))?;
+    let dir_errs = lock.verify_dirs_clean();
+    if !dir_errs.is_empty() {
+        return Err(format!("FAIL Gate 1 exit directory audit:\n{}", dir_errs.join("\n")));
+    }
+    Ok(())
+}
+
+fn run_blockc_inner(
+    lock: &ToolLock,
+    root: &Path,
+    args: &[String],
+    run_gate1: bool,
+    allow_cache: bool,
+    v1_threads: Option<usize>,
+) -> Result<(), String> {
+    if run_gate1 {
+        let lock_errs = lock.check_all();
+        if !lock_errs.is_empty() {
+            return Err(format!("FAIL Gate 1 tool lock:\n{}", lock_errs.join("\n")));
+        }
     }
 
-    let empty_allow: BTreeSet<&str> = BTreeSet::new();
-    for name in ["sha256.rs", "block_ir.rs", "block_ir_v1.rs", "validator.rs", "block_emit.rs"] {
-        let p = root.join("verified").join(name);
-        let (v, asm_n) = scan_trust_file(&p, true, true, &empty_allow)?;
+    for (cname, fname) in [
+        ("sha256", "sha256.rs"),
+        ("block_ir", "block_ir.rs"),
+        ("block_ir_v1", "block_ir_v1.rs"),
+        ("validator", "validator.rs"),
+        ("block_emit", "block_emit.rs"),
+    ] {
+        let p = root.join("verified").join(fname);
+        let (v, asm_n) = scan_verified_crate_trust(cname, &p, true)?;
         if !v.is_empty() || asm_n > 0 {
-            return Err(format!("FAIL Gate 2 trust on verified/{name}: {v:?} asm={asm_n}"));
+            return Err(format!("FAIL Gate 2 trust on verified/{fname}: {v:?} asm={asm_n}"));
         }
         let g8 = scan_gate8_totality_file(&p)?;
         if !g8.is_empty() {
-            return Err(format!("FAIL Gate 8 totality on verified/{name}:\n{}", g8.join("\n")));
+            return Err(format!("FAIL Gate 8 totality on verified/{fname}:\n{}", g8.join("\n")));
         }
     }
 
@@ -1422,12 +1839,13 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
     fs::create_dir_all(&blockc_out_dir).map_err(|e| e.to_string())?;
 
     println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (block_ir, block_ir_v1, validator, block_emit) ===");
+    let t_host = Instant::now();
     let specs: [(&str, usize, &[&str]); 5] = [
-        ("sha256", 30usize, &[]),
-        ("block_ir", 213usize, &[]),
-        ("block_ir_v1", 289usize, &[]),
-        ("validator", 88usize, &["sha256"]),
-        ("block_emit", 334usize, &["block_ir", "validator"]),
+        ("sha256", floor("sha256")?, &[]),
+        ("block_ir", floor("block_ir")?, &[]),
+        ("block_ir_v1", floor("block_ir_v1")?, &[]),
+        ("validator", floor("validator")?, &["sha256"]),
+        ("block_emit", floor("block_emit")?, &["block_ir", "validator"]),
     ];
     for (cname, min_v, deps) in specs {
         let src_path = root.join("verified").join(format!("{cname}.rs"));
@@ -1441,7 +1859,7 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
                 )
             })
             .collect();
-        let vr = prove_verus_crate(
+        let vr = prove_verus_crate_ex(
             lock,
             "host",
             cname,
@@ -1453,6 +1871,9 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
             true,
             min_v,
             Duration::from_secs(120),
+            allow_cache,
+            true,
+            if cname == "block_ir_v1" { v1_threads } else { None },
         )?;
         let tag = if vr.cache_hit { "CACHE HIT" } else { "VERIFIED" };
         println!(
@@ -1463,6 +1884,7 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
             return Err(format!("FAIL Verus host/{cname}:\n{}", vr.log));
         }
     }
+    let host_verus_ms = t_host.elapsed().as_millis();
 
     let blockc_src = root.join("blockc").join("src").join("main.rs");
     let blockc_exe = blockc_out_dir.join("blockc.exe");
@@ -1503,14 +1925,17 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
         .arg(&blockc_src)
         .arg("-o")
         .arg(&blockc_exe);
+    let t_rustc = Instant::now();
     let status = cmd
         .status()
         .map_err(|e| format!("failed to spawn rustc for blockc: {e}"))?;
+    let rustc_ms = t_rustc.elapsed().as_millis();
     if !status.success() {
         return Err(format!("rustc failed building blockc (status={status})"));
     }
-    println!("  [blockc] Built {}", blockc_exe.display());
+    println!("  [blockc] Built {} ({rustc_ms}ms)", blockc_exe.display());
 
+    let t_run = Instant::now();
     let mut run_cmd = std::process::Command::new(&blockc_exe);
     run_cmd
         .env("CREATEOS_OBJDUMP", &lock.objdump_exe()?.path)
@@ -1518,6 +1943,11 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
     let run_status = run_cmd
         .status()
         .map_err(|e| format!("failed to run {}: {e}", blockc_exe.display()))?;
+    let run_ms = t_run.elapsed().as_millis();
+    println!(
+        "  [blockc timing] host_verus={}ms rustc={}ms run={}ms",
+        host_verus_ms, rustc_ms, run_ms
+    );
     if !run_status.success() {
         return Err(format!("blockc exited with status {run_status}"));
     }
@@ -1525,9 +1955,26 @@ fn run_blockc(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), Strin
 }
 
 fn run_seed_check(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), String> {
-    let lock_errs = lock.check_all();
-    if !lock_errs.is_empty() {
-        return Err(format!("FAIL Gate 1 tool lock:\n{}", lock_errs.join("\n")));
+    run_seed_check_inner(lock, root, args, true, Some(DEFAULT_V1_THREADS))?;
+    let dir_errs = lock.verify_dirs_clean();
+    if !dir_errs.is_empty() {
+        return Err(format!("FAIL Gate 1 exit directory audit:\n{}", dir_errs.join("\n")));
+    }
+    Ok(())
+}
+
+fn run_seed_check_inner(
+    lock: &ToolLock,
+    root: &Path,
+    args: &[String],
+    run_gate1: bool,
+    v1_threads: Option<usize>,
+) -> Result<(), String> {
+    if run_gate1 {
+        let lock_errs = lock.check_all();
+        if !lock_errs.is_empty() {
+            return Err(format!("FAIL Gate 1 tool lock:\n{}", lock_errs.join("\n")));
+        }
     }
     let crate_name = args
         .first()
@@ -1553,19 +2000,26 @@ fn run_seed_check(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), S
         }
     }
 
+    let mut seen_seeds = BTreeSet::new();
+    for &s in &seeds {
+        if !seen_seeds.insert(s) {
+            return Err(format!("duplicate seed `{s}` in --seeds"));
+        }
+    }
+
     let (rs_path, deps, min_v): (PathBuf, &[&str], usize) = match crate_name {
-        "block_ir" => (root.join("verified").join("block_ir.rs"), &[], 213),
-        "block_ir_v1" => (root.join("verified").join("block_ir_v1.rs"), &[], 289),
-        "validator" => (root.join("verified").join("validator.rs"), &["sha256"], 88),
+        "block_ir" => (root.join("verified").join("block_ir.rs"), &[], floor("block_ir")?),
+        "block_ir_v1" => (root.join("verified").join("block_ir_v1.rs"), &[], floor("block_ir_v1")?),
+        "validator" => (root.join("verified").join("validator.rs"), &["sha256"], floor("validator")?),
         "block_emit" => (
             root.join("verified").join("block_emit.rs"),
             &["block_ir", "validator"],
-            334,
+            floor("block_emit")?,
         ),
         "system_isolation" => (
             root.join("verified").join("system_isolation.rs"),
             &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"],
-            70,
+            floor("system_isolation")?,
         ),
         other => {
             return Err(format!(
@@ -1599,69 +2053,262 @@ fn run_seed_check(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), S
         }
     }
 
-    println!("=== [seed-check] {crate_name} across Z3 seeds {seeds:?} (min_verified={min_v}) ===");
-    for seed in seeds {
-        let mut cmd = std::process::Command::new(&verus_exe);
-        for var in [
-            "VERUS_Z3_PATH",
-            "VERUS_SINGULAR_PATH",
-            "RUSTC_WRAPPER",
-            "RUSTC_WORKSPACE_WRAPPER",
-            "RUSTFLAGS",
-            "CARGO_ENCODED_RUSTFLAGS",
-            "LINK",
-            "_LINK_",
-        ] {
-            cmd.env_remove(var);
-        }
-        cmd.env("RUSTUP_TOOLCHAIN", &lock.toolchain_name)
-            .env("VERUS_Z3_PATH", &z3_exe)
-            .arg("--sysroot")
-            .arg(&lock.sysroot_dir)
-            .arg(&rs_path)
-            .args([
-                "--crate-name",
-                crate_name,
-                "--crate-type",
-                "lib",
-                "--triggers-mode",
-                "silent",
-            ]);
+    const SEED_TIMEOUT: Duration = Duration::from_secs(120);
+    const MAX_PARALLEL_SEEDS: usize = 8;
+    let seed_root = root.join("out").join("seed-check").join(crate_name);
+    fs::create_dir_all(&seed_root).map_err(|e| format!("failed creating {}: {e}", seed_root.display()))?;
+
+    let mut tasks: Vec<(Vec<String>, Option<PathBuf>)> = Vec::with_capacity(seeds.len());
+    for &seed in &seeds {
+        let mut cmd_args: Vec<String> = vec![
+            "--sysroot".into(),
+            lock.sysroot_dir.to_string_lossy().into_owned(),
+            rs_path.to_string_lossy().into_owned(),
+            "--crate-name".into(),
+            crate_name.into(),
+            "--crate-type".into(),
+            "lib".into(),
+            "--triggers-mode".into(),
+            "silent".into(),
+        ];
         for d in deps {
-            cmd.arg("--import")
-                .arg(format!("{d}={}", os_ver_out.join(format!("{d}.vir")).display()))
-                .arg("--extern")
-                .arg(format!("{d}={}", os_ver_out.join(format!("lib{d}.rlib")).display()));
+            cmd_args.push("--import".into());
+            cmd_args.push(format!("{d}={}", os_ver_out.join(format!("{d}.vir")).display()));
+            cmd_args.push("--extern".into());
+            cmd_args.push(format!("{d}={}", os_ver_out.join(format!("lib{d}.rlib")).display()));
         }
         if !deps.is_empty() {
-            cmd.arg("-L").arg(format!("dependency={}", os_ver_out.display()));
+            cmd_args.push("-L".into());
+            cmd_args.push(format!("dependency={}", os_ver_out.display()));
         }
-        cmd.arg("--smt-option").arg(format!("smt.random_seed={seed}"));
+        cmd_args.push("--smt-option".into());
+        cmd_args.push(format!("smt.random_seed={seed}"));
+        if crate_name == "block_ir_v1" {
+            if let Some(nt) = v1_threads {
+                cmd_args.push("--num-threads".into());
+                cmd_args.push(nt.to_string());
+            }
+        }
 
-        let t0 = std::time::Instant::now();
-        let out = cmd
-            .output()
-            .map_err(|e| format!("failed to spawn verus for seed {seed}: {e}"))?;
-        let elapsed_ms = t0.elapsed().as_millis();
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let cwd = seed_root.join(format!("seed-{seed}"));
+        fs::create_dir_all(&cwd).map_err(|e| format!("failed creating {}: {e}", cwd.display()))?;
+        tasks.push((cmd_args, Some(cwd)));
+    }
+    let envs = vec![
+        ("RUSTUP_TOOLCHAIN".to_string(), lock.toolchain_name.clone()),
+        ("VERUS_Z3_PATH".to_string(), z3_exe.to_string_lossy().into_owned()),
+    ];
+
+    println!(
+        "=== [seed-check] {crate_name} across Z3 seeds {seeds:?} (min_verified={min_v}, max_parallel={MAX_PARALLEL_SEEDS}, timeout=120s) ==="
+    );
+    let t_batch = Instant::now();
+    let (outputs, peak_parallel) =
+        run_parallel_batch(&verus_exe, &tasks, &envs, SEED_TIMEOUT, MAX_PARALLEL_SEEDS)?;
+    let batch_wall_ms = t_batch.elapsed().as_millis();
+    let mut sum_seed_ms: u64 = 0;
+    let mut first_err: Option<String> = None;
+
+    for (&seed, out) in seeds.iter().zip(outputs.iter()) {
+        sum_seed_ms = sum_seed_ms.saturating_add(out.elapsed_ms);
+        let combined = format!("{}\n{}", out.stdout, out.stderr);
+        if out.timed_out {
+            println!("  [seed={seed}] FAIL — TIMEOUT ({}ms)", out.elapsed_ms);
+            if first_err.is_none() {
+                first_err = Some(format!("FAIL seed-check {crate_name} on seed={seed}: TIMEOUT ({}ms)", out.elapsed_ms));
+            }
+            continue;
+        }
         let counts = crate::runner::parse_verus_counts(&combined);
-        let ok = out.status.success() && matches!(counts, Some((v, e)) if e == 0 && v >= min_v);
+        let ok = out.exit_code == Some(0) && matches!(counts, Some((v, e)) if e == 0 && v >= min_v);
         match counts {
             Some((v, e)) => println!(
-                "  [seed={seed}] {} — {v} verified, {e} errors ({elapsed_ms}ms)",
-                if ok { "PASS" } else { "FAIL" }
+                "  [seed={seed}] {} — {v} verified, {e} errors ({}ms)",
+                if ok { "PASS" } else { "FAIL" },
+                out.elapsed_ms
             ),
-            None => println!("  [seed={seed}] FAIL — unparseable Verus output ({elapsed_ms}ms)"),
+            None => println!(
+                "  [seed={seed}] FAIL — unparseable Verus output ({}ms)",
+                out.elapsed_ms
+            ),
         }
-        if !ok {
-            return Err(format!("FAIL seed-check {crate_name} on seed={seed}:\n{combined}"));
+        if !ok && first_err.is_none() {
+            first_err = Some(format!("FAIL seed-check {crate_name} on seed={seed}:\n{combined}"));
         }
     }
+    println!(
+        "  [seed-check summary] verus_launches={} peak_parallel={} batch_wall_ms={} sum_of_seed_ms={}",
+        seeds.len(),
+        peak_parallel,
+        batch_wall_ms,
+        sum_seed_ms
+    );
+    if let Some(err) = first_err {
+        return Err(err);
+    }
     println!("PASS: {crate_name} verified cleanly across all requested Z3 seeds.");
+    Ok(())
+}
+
+fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), String> {
+    let crate_name = args
+        .first()
+        .map(|s| s.as_str())
+        .ok_or("verify-step requires <crate> (e.g. block_ir_v1)")?;
+    // Pass freshness explicitly to production lanes (NEVER process-wide env var) so self-test
+    // fixture cache-hit checks in Suites 5 & 6 still work cleanly under `--fresh` (Fable Bug 2).
+    let allow_cache = !args.iter().skip(1).any(|a| a == "--fresh")
+        && env::var_os("CREATEOS_FRESH_BUILD").is_none();
+    let mut v1_threads: usize = DEFAULT_V1_THREADS;
+    let mut seed_threads: Option<usize> = Some(DEFAULT_SEED_THREADS);
+    let mut ai = 1usize;
+    while ai < args.len() {
+        match args[ai].as_str() {
+            "--fresh" => ai += 1,
+            "--v1-threads" => {
+                let raw = args.get(ai + 1).ok_or("missing --v1-threads value")?;
+                v1_threads = raw.parse().map_err(|_| format!("invalid --v1-threads `{raw}`"))?;
+                if v1_threads == 0 || v1_threads > 8 {
+                    return Err("--v1-threads must be in 1..=8".into());
+                }
+                ai += 2;
+            }
+            "--seed-threads" => {
+                let raw = args.get(ai + 1).ok_or("missing --seed-threads value")?;
+                let st: usize = raw.parse().map_err(|_| format!("invalid --seed-threads `{raw}`"))?;
+                if st == 0 || st > 8 {
+                    return Err("--seed-threads must be in 1..=8".into());
+                }
+                seed_threads = Some(st);
+                ai += 2;
+            }
+            other => return Err(format!("unknown verify-step arg `{other}`")),
+        }
+    }
+    let eff_seed_threads = seed_threads.unwrap_or(v1_threads);
+    println!("=== [verify-step] Single-Session Overlapped Verification for `{crate_name}` (v1_threads={v1_threads}, seed_threads={eff_seed_threads}, R12 1:1 full coverage) ===");
+    let t_all = Instant::now();
+
+    // Run Gate 1 ONCE on the main thread (parallel 4-worker SHA-256 + 467 FILE_SHARE_READ pins held for session).
+    let t_g1 = Instant::now();
+    let lock_errs = lock.check_all();
+    if !lock_errs.is_empty() {
+        return Err(format!("FAIL Gate 1 tool lock:\n{}", lock_errs.join("\n")));
+    }
+    let gate1_ms = t_g1.elapsed().as_millis();
+
+    // Zero-dep crates (block_ir, block_ir_v1) overlap 4 lanes in one session:
+    //   Lane 1: 5-seed check (private per-seed dirs)
+    //   Lane 2: `blockc verify` (mode="host" keys in `out/ecs-cache` + `out/host-verified`, `out/blockc`)
+    //   Lane 3: `prove` (mode="core" keys; forks `core/block_ir_v1` immediately, sends read-only `Arc<Base12Snapshot>` to Lane 4)
+    //   Lane 4: `self-test` (Suites 1-8 start immediately; Suite 9 consumes pinned read-only Base12, NEVER writes `out/ecs-cache`)
+    let seed_has_no_deps = matches!(crate_name, "block_ir" | "block_ir_v1");
+    let (base12_tx, base12_rx) = mpsc::sync_channel::<Arc<Base12Snapshot>>(1);
+
+    let (seed_res, blockc_res, prove_res, st_res): (
+        Result<u128, String>,
+        Result<u128, String>,
+        Result<(u128, Option<u128>), String>,
+        Result<(u128, u128), String>,
+    ) = std::thread::scope(|s| {
+        let h_seed = if seed_has_no_deps {
+            Some(s.spawn(move || {
+                let t = Instant::now();
+                run_seed_check_inner(
+                    lock,
+                    root,
+                    &[crate_name.into(), "--seeds".into(), "0,1,2,3,4".into()],
+                    false,
+                    Some(eff_seed_threads),
+                )?;
+                Ok(t.elapsed().as_millis())
+            }))
+        } else {
+            None
+        };
+        let h_blockc = s.spawn(move || {
+            let t = Instant::now();
+            run_blockc_inner(lock, root, &["verify".into()], false, allow_cache, Some(v1_threads))?;
+            Ok(t.elapsed().as_millis())
+        });
+        let h_prove = s.spawn(move || {
+            let tp = Instant::now();
+            run_pipeline_inner(
+                lock,
+                root,
+                true,
+                false,
+                false,
+                allow_cache,
+                Some(base12_tx),
+                Some(t_all),
+                Some(v1_threads),
+            )?;
+            let prove_ms = tp.elapsed().as_millis();
+
+            let late_seed_ms = if !seed_has_no_deps {
+                let ts = Instant::now();
+                run_seed_check_inner(
+                    lock,
+                    root,
+                    &[crate_name.into(), "--seeds".into(), "0,1,2,3,4".into()],
+                    false,
+                    Some(eff_seed_threads),
+                )?;
+                Some(ts.elapsed().as_millis())
+            } else {
+                None
+            };
+            Ok((prove_ms, late_seed_ms))
+        });
+        let h_st = s.spawn(move || {
+            let st_start_ms = t_all.elapsed().as_millis();
+            let tst = Instant::now();
+            run_self_test_ex(lock, root, false, Some(base12_rx))?;
+            Ok((st_start_ms, tst.elapsed().as_millis()))
+        });
+
+        let sr = match h_seed {
+            Some(h) => h.join().unwrap_or_else(|_| Err("verify-step seed lane panicked".into())),
+            None => Ok(0),
+        };
+        let br = h_blockc.join().unwrap_or_else(|_| Err("verify-step blockc lane panicked".into()));
+        let pr = h_prove.join().unwrap_or_else(|_| Err("verify-step prove lane panicked".into()));
+        let str_r = h_st.join().unwrap_or_else(|_| Err("verify-step self-test lane panicked".into()));
+        (sr, br, pr, str_r)
+    });
+
+    let blockc_ms = blockc_res?;
+    let (prove_ms, late_seed_ms) = prove_res?;
+    let (st_start_ms, selftest_ms) = st_res?;
+    let seed_ms = if seed_has_no_deps {
+        seed_res?
+    } else {
+        late_seed_ms.unwrap_or(0)
+    };
+
+    // Re-audit all 5 tool directories at session exit before declaring PASS (Fable Inv #6).
+    let dir_errs = lock.verify_dirs_clean();
+    if !dir_errs.is_empty() {
+        return Err(format!("FAIL Gate 1 exit directory audit:\n{}", dir_errs.join("\n")));
+    }
+
+    let total_ms = t_all.elapsed().as_millis() as u64;
+    println!(
+        "=== [verify-step summary] gate1={}ms seed_lane={}ms blockc_lane={}ms prove={}ms self_test={}ms (start={}ms) engine_total={}ms ===",
+        gate1_ms, seed_ms, blockc_ms, prove_ms, selftest_ms, st_start_ms, total_ms
+    );
+    // Hard non-growing sub-30s ceiling (Opus S0 + Math Astra):
+    // Fixed card [1] x 27,999ms engine ceiling (100% margin) leaves ~2s for Cargo+bootstrap < 30,000ms outer wall.
+    const VERIFY_STEP_ENGINE_CEIL_HUNDREDTHS_MS: u32 = 2_799_900;
+    enforce_cost(
+        "verify-step",
+        &vec![1u32],
+        &vec![VERIFY_STEP_ENGINE_CEIL_HUNDREDTHS_MS],
+        100,
+        total_ms,
+    )?;
+    println!("PASS: verify-step `{crate_name}` complete ({total_ms}ms).");
     Ok(())
 }
 
@@ -1678,6 +2325,7 @@ fn print_usage() {
          \x20 spike-ring3 [--no-qemu]\n\
          \x20 blockc [verify|inspect|bench|all]\n\
          \x20 seed-check <crate> [--seeds 0,1,2,3,4]\n\
+         \x20 verify-step <crate> [--fresh]\n\
          \x20 check-trust <file> [--allow a,b] [--max-asm-lines N] [--ban-std]\n\
          \x20 check-totality <file>\n\
          \x20 check-efi <efi> [--max-frame-bytes N] [--allow-max-ldmxcsr N] [--allow-kpti-xrstor]"
@@ -1688,6 +2336,18 @@ fn real_main() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.first().map(|s| s.as_str()) == Some("--internal-sleep-10s") {
         std::thread::sleep(Duration::from_secs(10));
+        return Ok(());
+    }
+    if args.first().map(|s| s.as_str()) == Some("--internal-spawn-sleep-10s") {
+        let pid_file = args.get(1).ok_or("missing pid_file")?;
+        let self_exe = env::current_exe().map_err(|e| e.to_string())?;
+        let mut child = process::Command::new(self_exe)
+            .arg("--internal-sleep-10s")
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        fs::write(pid_file, child.id().to_string()).map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_secs(10));
+        let _ = child.wait();
         return Ok(());
     }
     if args.is_empty() {
@@ -1753,6 +2413,7 @@ fn real_main() -> Result<(), String> {
         }
         "blockc" => run_blockc(&lock, &root, rest),
         "seed-check" => run_seed_check(&lock, &root, rest),
+        "verify-step" => run_verify_step(&lock, &root, rest),
         "check-trust" => {
             let file = PathBuf::from(rest.first().ok_or("check-trust requires <file>")?);
             let mut allow_owned: Vec<String> = Vec::new();

@@ -45,14 +45,16 @@
     - Legacy v0 (`blockc`/`block_ir`) currently wraps at 64 bits before arithmetic right shift (diverging from exact 128-bit outside `±2^31` raw products) until frontend lowering switches to IR v1 in a single atomic commit.
 15. **Program Limits & Rejection Reasons (`SEM-3`):**
     - v0 (`verified/block_ir.rs`) stays frozen at `32` nodes / `8` columns / `64` rows.
-    - v1 (`verified/block_ir_v1.rs`) supports `16` regions, `1_048_576` elements per region, `32` scalar registers, `512` ops, and `1_000_000` repeat fuel, with named rejection reasons planned.
+    - v1 (`verified/block_ir_v1.rs`) supports `16` regions, `1_048_576` elements per region, `32` scalar registers, `512` ops, and `1_000_000` repeat fuel, with named `RejectV1` variants (`TooManyOps`, `BadRegions`, `BadOp`, `BadRegionShape`, `BoundOverflow`) proved exact (`<==>`) with zero state mutation and all-zero `ProgCert` on rejection.
 16. **Bounded `repeat` & Composition-by-Squaring (`SEM-2`, `XFORM-4`):**
-    - Explicit `fuel` bound (`<= 1_000_000`). On exhaustion, execution stops cleanly in its current state and sets an explicit `fuel_exhausted` flag (to be added to `ExecResult`). Composition-by-squaring is restricted to proved closed families (affine `ax + b` first).
-17. **Atomic Visibility & Restart Safety (`SEM-5`):**
+    - Explicit `fuel` bound (`<= 1_000_000`). On exhaustion, the `Repeat` loop stops cleanly in its current state and sets sticky `fuel_exhausted = true` on `ExecResult` (proved OR-monotonic across sequential composition in `lemma_run_prog_fuel_or`, while leaving subsequent IR ops in the reference interpreter total and panic-free).
+    - At the beat publication boundary (`docs/SOURCE-BEAT-SPEC.md`, Step 7 `BeatPublisher`), `fuel_exhausted == true` **withholds the entire beat** (zero partial publication). Composition-by-squaring is restricted to proved closed families (affine `ax + b` first).
+17. **Atomic Visibility, `SourceBeat` Meaning & Restart Safety (`SEM-5`):**
     - v0 maintains model-level clean-commit linkage in `verified/system_isolation.rs`.
-    - v1 requires read-only input regions + private shadow output regions + a single atomic publish recording `commit_version` so a torn beat publishes nothing and can restart cleanly from the committed inputs.
-18. **`cost <= k` Contracts & Cost Tiers (`COST-1`, `COST-5`):**
-    - Every `cost <= k` contract must name its unit and tier (`Proven` / `Modeled` / `Observed`), distinct from legacy node-count `budget <= N`. v0 x86 model steps (`spec_block_steps`) are `Proven` (under assumption `HW-A`); v1 interpreter units are `Modeled` until a v1 native emitter exists.
+    - v1 source semantics (`docs/SOURCE-BEAT-SPEC.md`) define a beat as a pure function from `(committed_snapshot, frozen_inputs, program_version)` to one indivisible candidate record + status before physical storage assignment. Execution requires read-only input regions, private output/scratch regions, and a single atomic publication switch recording `commit_version` and `next_cursor` so a torn or fuel-exhausted beat publishes nothing and can restart cleanly from committed inputs.
+18. **`cost <= k` Contracts, `ProgCert` Effects & Cost-Unit Separation (`COST-1`, `COST-5`):**
+    - Every `cost <= k` contract must name its unit and tier (`Proven` / `Modeled` / `Observed`), distinct from legacy node-count `budget <= N`. v0 x86 model steps (`spec_block_steps`) are `Proven` (under assumption `HW-A`); v1 interpreter steps (`spec_run_prog_steps`) are `Modeled` until a v1 native emitter exists.
+    - `ProgCert` certifies explicit memory effects (`reads_mask`, `writes_mask: u16`), register effects (`reg_reads_mask`, `reg_writes_mask: u32`), exact `AdmissionBound` (`work_bound: u64`, proved `res.steps == spec_run_prog_steps(...) <= work_bound`), and abstract `model_parallel_span: u64` (`<= work_bound`). `AdmissionBound`, `model_parallel_span`, compiler `RankingCost`, and kernel `TickReservation` are kept strictly separate.
 19. **`SortBy` Determinism & Stability (`SEM-2`, `SEM-3`):**
     - Defined as stable ascending signed key order using original element index as tie-breaker, so exactly one output is valid and any later sort schedule can be proved equivalent. Payload (and tag) regions must equal the key region length.
 20. **`COST-3` vs `COST-4` Optimization Policy:**
@@ -68,4 +70,4 @@
     - Short source region in `Scan` -> missing inputs read as reduction identity.
     - Empty `Reduce` -> reduction identity.
     - `Compact` preserves source order, truncates to `dst` capacity, and leaves unused `dst` suffix untouched.
-    - `Repeat` fuel exhaustion stops cleanly (and sets `fuel_exhausted` once wired).
+    - `Repeat` fuel exhaustion stops the loop cleanly in its current state, sets sticky OR-combined `fuel_exhausted = true` on `ExecResult`, continues subsequent IR ops in the total interpreter, and causes beat publication (`docs/SOURCE-BEAT-SPEC.md`) to withhold the entire beat.

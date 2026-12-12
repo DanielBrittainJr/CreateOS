@@ -77,6 +77,12 @@ spec fn dag_and_producers_ok(jobs: Seq<JobRecord>, producer: Seq<Option<usize>>,
         ==> producer[f].unwrap() < jobs.len() && jobs[producer[f].unwrap() as int].output == f as usize
     &&& forall|j: int, k: int| 0 <= j < jobs.len() && 0 <= k < jobs[j].deps@.len()
         ==> (#[trigger] jobs[j].deps@[k]) < j
+    &&& forall|j: int| 0 <= j < jobs.len()
+        ==> !(#[trigger] jobs[j].inputs@).contains(jobs[j].output)
+    &&& forall|j: int, k: int| 0 <= j < jobs.len() && 0 <= k < jobs[j].inputs@.len()
+        && producer[(#[trigger] jobs[j].inputs@[k]) as int] is Some
+        ==> producer[jobs[j].inputs@[k] as int].unwrap() < j
+            && jobs[j].deps@.contains(producer[jobs[j].inputs@[k] as int].unwrap())
 }
 
 proof fn lemma_push_contains(s: Seq<usize>, tail: usize, key: usize)
@@ -114,23 +120,56 @@ proof fn lemma_push_no_dups(s: Seq<usize>, tail: usize)
     }
 }
 
-fn vec_contains_usize(v: &Vec<usize>, target: usize) -> (found: bool)
-    ensures found == v@.contains(target),
+fn clear_marks_prefix(marks: &mut Vec<bool>, list: &Vec<usize>, count: usize)
+    requires
+        count <= list.len(),
+        forall|k: int| 0 <= k < count ==> (#[trigger] list@[k]) < old(marks).len(),
+        forall|x: int| 0 <= x < old(marks).len() && (#[trigger] old(marks)@[x])
+            ==> list@.take(count as int).contains(x as usize),
+    ensures
+        final(marks).len() == old(marks).len(),
+        forall|x: int| 0 <= x < final(marks).len() ==> !(#[trigger] final(marks)@[x]),
 {
     let mut i: usize = 0;
-    while i < v.len()
+    while i < count
         invariant
-            i <= v.len(),
-            forall|k: int| 0 <= k < i ==> v@[k] != target,
-        decreases v.len() - i,
+            i <= count,
+            count <= list.len(),
+            marks.len() == old(marks).len(),
+            forall|k: int| 0 <= k < count ==> (#[trigger] list@[k]) < marks.len(),
+            forall|x: int| 0 <= x < marks.len() && (#[trigger] marks@[x])
+                ==> list@.subrange(i as int, count as int).contains(x as usize),
+        decreases count - i,
     {
-        if v[i] == target {
-            assert(v@[i as int] == target);
-            return true;
-        }
+        let idx = list[i];
+        let ghost prev = marks@;
+        marks.set(idx, false);
+        assert forall|x: int| 0 <= x < marks.len() && (#[trigger] marks@[x])
+            implies list@.subrange(i as int + 1, count as int).contains(x as usize) by {
+            assert(x != idx as int);
+            assert(prev[x]);
+            let sub = list@.subrange(i as int, count as int);
+            assert(sub.contains(x as usize));
+            let pos = sub.index_of(x as usize);
+            assert(sub[pos] == x as usize);
+            assert(pos > 0) by {
+                if pos == 0 {
+                    assert(sub[0] == list@[i as int]);
+                    assert(list@[i as int] == idx);
+                }
+            };
+            assert(list@.subrange(i as int + 1, count as int)[pos - 1] == x as usize);
+        };
         i += 1;
     }
-    false
+    assert forall|x: int| 0 <= x < marks.len() implies !(#[trigger] marks@[x]) by {
+        if marks@[x] {
+            let empty = list@.subrange(count as int, count as int);
+            assert(empty.contains(x as usize));
+            let pos = empty.index_of(x as usize);
+            assert(0 <= pos < empty.len());
+        }
+    };
 }
 
 fn append_bucket_entry(buckets: &mut Vec<Vec<usize>>, f: usize, j: usize)
@@ -230,12 +269,15 @@ pub use job_access::Reader;
 verus! {
 
 /// Flat integer-indexed ECS build graph with reverse file->jobs buckets,
-/// single-producer ownership, and strict DAG acyclicity.
+/// single-producer ownership, strict DAG acyclicity, and O(1 + |deps| + |inputs|)
+/// registration via reusable sparse-reset `Vec<bool>` mark arrays.
 pub struct EcsGraph {
     file_count: usize,
     jobs: Vec<JobRecord>,
     buckets: Vec<Vec<usize>>,
     producer: Vec<Option<usize>>,
+    dep_marks: Vec<bool>,
+    file_marks: Vec<bool>,
 }
 
 impl EcsGraph {
@@ -243,6 +285,10 @@ impl EcsGraph {
     spec fn inv(self) -> bool {
         &&& buckets_well_formed(self.jobs@, self.buckets@, self.file_count)
         &&& dag_and_producers_ok(self.jobs@, self.producer@, self.file_count)
+        &&& self.dep_marks@.len() == self.jobs@.len()
+        &&& forall|k: int| 0 <= k < self.dep_marks@.len() ==> !(#[trigger] self.dep_marks@[k])
+        &&& self.file_marks@.len() == self.file_count
+        &&& forall|f: int| 0 <= f < self.file_marks@.len() ==> !(#[trigger] self.file_marks@[f])
     }
 
     pub closed spec fn files(&self) -> usize { self.file_count }
@@ -257,18 +303,22 @@ impl EcsGraph {
     {
         let mut buckets: Vec<Vec<usize>> = Vec::new();
         let mut producer: Vec<Option<usize>> = Vec::new();
+        let mut file_marks: Vec<bool> = Vec::new();
         let mut i: usize = 0;
         while i < file_count
             invariant
                 i <= file_count,
                 buckets.len() == i,
                 producer.len() == i,
+                file_marks.len() == i,
                 forall|f: int| 0 <= f < i ==> (#[trigger] buckets[f]@).len() == 0,
                 forall|f: int| 0 <= f < i ==> (#[trigger] producer[f]) is None,
+                forall|f: int| 0 <= f < i ==> !(#[trigger] file_marks[f]),
             decreases file_count - i,
         {
             buckets.push(Vec::new());
             producer.push(None);
+            file_marks.push(false);
             i += 1;
         }
         Self {
@@ -276,6 +326,8 @@ impl EcsGraph {
             jobs: Vec::new(),
             buckets,
             producer,
+            dep_marks: Vec::new(),
+            file_marks,
         }
     }
 
@@ -305,16 +357,19 @@ impl EcsGraph {
         }
         let mut owned = Self::new(0);
         core::mem::swap(self, &mut owned);
-        let EcsGraph { file_count, jobs, mut buckets, mut producer } = owned;
+        let EcsGraph { file_count, jobs, mut buckets, mut producer, dep_marks, mut file_marks } = owned;
         let id = file_count;
         buckets.push(Vec::new());
         producer.push(None);
+        file_marks.push(false);
         let next_count = id + 1;
         *self = EcsGraph {
             file_count: next_count,
             jobs,
             buckets,
             producer,
+            dep_marks,
+            file_marks,
         };
         Some(id)
     }
@@ -331,7 +386,8 @@ impl EcsGraph {
         ensures
             res is Ok ==> res.unwrap() == old(self).jobs_seq().len()
                 && final(self).jobs_seq().len() == old(self).jobs_seq().len() + 1
-                && final(self).files() == old(self).files(),
+                && final(self).files() == old(self).files()
+                && !inputs@.contains(output),
             res is Err ==> final(self).jobs_seq() == old(self).jobs_seq()
                 && final(self).files() == old(self).files(),
     {
@@ -345,62 +401,150 @@ impl EcsGraph {
         if self.producer[output].is_some() {
             return Err(GraphErr::DuplicateOutput);
         }
+        // Reject producing a file already read by an earlier job (blocks 2-job & k-job file cycles)
+        if self.buckets[output].len() > 0 {
+            return Err(GraphErr::CycleOrInvalidDep);
+        }
 
         let j = self.jobs.len();
 
-        // Validate all deps strictly precede j (DAG acyclicity by construction)
+        // Move self out to use reusable O(1) mark arrays cleanly while preserving type_invariant
+        // on EVERY return path (both Ok and Err).
+        let mut owned = Self::new(0);
+        core::mem::swap(self, &mut owned);
+        let EcsGraph {
+            file_count,
+            mut jobs,
+            mut buckets,
+            mut producer,
+            mut dep_marks,
+            mut file_marks,
+        } = owned;
+
+        // Pass 1 (O(|deps|)): Validate all deps strictly precede j and mark dep_marks[dep] = true
         let mut d: usize = 0;
         while d < deps.len()
             invariant
                 d <= deps.len(),
+                j == jobs.len(),
+                jobs@ == old(self).jobs@,
+                file_count == old(self).file_count,
+                buckets_well_formed(jobs@, buckets@, file_count),
+                dag_and_producers_ok(jobs@, producer@, file_count),
+                dep_marks.len() == j,
+                file_marks.len() == file_count,
+                forall|f: int| 0 <= f < file_count ==> !(#[trigger] file_marks@[f]),
                 forall|k: int| 0 <= k < d ==> (#[trigger] deps@[k]) < j,
+                forall|x: int| 0 <= x < j ==> (#[trigger] dep_marks@[x]) == deps@.take(d as int).contains(x as usize),
             decreases deps.len() - d,
         {
-            if deps[d] >= j {
+            let dep_id = deps[d];
+            if dep_id >= j {
+                clear_marks_prefix(&mut dep_marks, &deps, d);
+                *self = EcsGraph { file_count, jobs, buckets, producer, dep_marks, file_marks };
                 return Err(GraphErr::CycleOrInvalidDep);
             }
+            let ghost prev_d = deps@.take(d as int);
+            assert(deps@.take(d as int + 1) =~= prev_d.push(dep_id));
+            dep_marks.set(dep_id, true);
+            assert forall|x: int| 0 <= x < j
+                implies (#[trigger] dep_marks@[x]) == deps@.take(d as int + 1).contains(x as usize) by {
+                lemma_push_contains(prev_d, dep_id, x as usize);
+            };
             d += 1;
         }
+        assert(deps@.take(deps.len() as int) =~= deps@);
 
-        // Validate all inputs and build deduplicated unique_inputs list
+        // Pass 2 (O(|inputs|)): Validate all inputs via O(1) dep_marks & deduplicate via O(1) file_marks
         let mut unique_inputs: Vec<usize> = Vec::new();
         let mut k: usize = 0;
         while k < inputs.len()
             invariant
                 k <= inputs.len(),
+                j == jobs.len(),
+                jobs@ == old(self).jobs@,
+                file_count == old(self).file_count,
+                output < file_count,
+                producer@.len() == file_count,
+                dep_marks.len() == j,
+                file_marks.len() == file_count,
+                buckets_well_formed(jobs@, buckets@, file_count),
+                dag_and_producers_ok(jobs@, producer@, file_count),
+                forall|di: int| 0 <= di < deps.len() ==> (#[trigger] deps@[di]) < j,
+                forall|x: int| 0 <= x < j ==> (#[trigger] dep_marks@[x]) == deps@.contains(x as usize),
                 forall|u: int| 0 <= u < unique_inputs.len()
-                    ==> (#[trigger] unique_inputs@[u]) < self.file_count,
+                    ==> (#[trigger] unique_inputs@[u]) < file_count,
+                forall|u: int| 0 <= u < unique_inputs.len()
+                    ==> (#[trigger] unique_inputs@[u]) != output,
+                forall|u: int| 0 <= u < unique_inputs.len()
+                    && producer@[(#[trigger] unique_inputs@[u]) as int] is Some
+                    ==> producer@[unique_inputs@[u] as int].unwrap() < j
+                        && deps@.contains(producer@[unique_inputs@[u] as int].unwrap()),
                 unique_inputs@.no_duplicates(),
                 forall|f: usize| unique_inputs@.contains(f) <==> inputs@.take(k as int).contains(f),
+                forall|f: int| 0 <= f < file_count ==> (#[trigger] file_marks@[f]) == unique_inputs@.contains(f as usize),
             decreases inputs.len() - k,
         {
             let f = inputs[k];
-            if f >= self.file_count {
+            if f >= file_count {
+                assert(deps@.take(deps.len() as int) =~= deps@);
+                clear_marks_prefix(&mut dep_marks, &deps, deps.len());
+                let ulen = unique_inputs.len();
+                assert(unique_inputs@.take(ulen as int) =~= unique_inputs@);
+                clear_marks_prefix(&mut file_marks, &unique_inputs, ulen);
+                *self = EcsGraph { file_count, jobs, buckets, producer, dep_marks, file_marks };
                 return Err(GraphErr::InvalidFileId);
+            }
+            if f == output {
+                assert(deps@.take(deps.len() as int) =~= deps@);
+                clear_marks_prefix(&mut dep_marks, &deps, deps.len());
+                let ulen = unique_inputs.len();
+                assert(unique_inputs@.take(ulen as int) =~= unique_inputs@);
+                clear_marks_prefix(&mut file_marks, &unique_inputs, ulen);
+                *self = EcsGraph { file_count, jobs, buckets, producer, dep_marks, file_marks };
+                return Err(GraphErr::CycleOrInvalidDep);
+            }
+            if let Some(prod) = producer[f] {
+                if !dep_marks[prod] {
+                    assert(deps@.take(deps.len() as int) =~= deps@);
+                    clear_marks_prefix(&mut dep_marks, &deps, deps.len());
+                    let ulen = unique_inputs.len();
+                    assert(unique_inputs@.take(ulen as int) =~= unique_inputs@);
+                    clear_marks_prefix(&mut file_marks, &unique_inputs, ulen);
+                    *self = EcsGraph { file_count, jobs, buckets, producer, dep_marks, file_marks };
+                    return Err(GraphErr::CycleOrInvalidDep);
+                }
             }
             let ghost prev_prefix = inputs@.take(k as int);
             assert(inputs@.take(k as int + 1) =~= prev_prefix.push(f));
-            if !vec_contains_usize(&unique_inputs, f) {
+            if !file_marks[f] {
                 let ghost prev_u = unique_inputs@;
                 proof { lemma_push_no_dups(prev_u, f); }
                 unique_inputs.push(f);
+                file_marks.set(f, true);
                 assert forall|x: usize| unique_inputs@.contains(x) <==> inputs@.take(k as int + 1).contains(x) by {
                     lemma_push_contains(prev_u, f, x);
                     lemma_push_contains(prev_prefix, f, x);
-                }
+                };
+                assert forall|x: int| 0 <= x < file_count
+                    implies (#[trigger] file_marks@[x]) == unique_inputs@.contains(x as usize) by {
+                    lemma_push_contains(prev_u, f, x as usize);
+                };
             } else {
                 assert forall|x: usize| unique_inputs@.contains(x) <==> inputs@.take(k as int + 1).contains(x) by {
                     lemma_push_contains(prev_prefix, f, x);
-                }
+                };
             }
             k += 1;
         }
         assert(inputs@.take(inputs.len() as int) =~= inputs@);
 
-        // Move self out to mutate Vec fields cleanly while preserving type_invariant
-        let mut owned = Self::new(0);
-        core::mem::swap(self, &mut owned);
-        let EcsGraph { file_count, mut jobs, mut buckets, mut producer } = owned;
+        // Sparse-reset both mark arrays in O(|deps| + |unique_inputs|) and extend dep_marks for job j
+        clear_marks_prefix(&mut dep_marks, &deps, deps.len());
+        let ulen = unique_inputs.len();
+        assert(unique_inputs@.take(ulen as int) =~= unique_inputs@);
+        clear_marks_prefix(&mut file_marks, &unique_inputs, ulen);
+        dep_marks.push(false);
 
         // Append j to each unique input's reverse bucket
         let ghost before_buckets = buckets@;
@@ -447,9 +591,39 @@ impl EcsGraph {
         }
         assert(unique_inputs@.take(unique_inputs.len() as int) =~= unique_inputs@);
 
+        let ghost before_producer = producer@;
         let rec = JobRecord { inputs: unique_inputs, output, deps };
         jobs.push(rec);
         producer.set(output, Some(j));
+
+        assert(!jobs@[j as int].inputs@.contains(output)) by {
+            if jobs@[j as int].inputs@.contains(output) {
+                let idx = jobs@[j as int].inputs@.index_of(output);
+                assert(jobs@[j as int].inputs@[idx] == output);
+            }
+        };
+        assert forall|n: int, idx: int| 0 <= n < jobs.len() && 0 <= idx < jobs@[n].inputs@.len()
+            && producer@[(#[trigger] jobs@[n].inputs@[idx]) as int] is Some
+            implies producer@[jobs@[n].inputs@[idx] as int].unwrap() < n
+                && jobs@[n].deps@.contains(producer@[jobs@[n].inputs@[idx] as int].unwrap()) by {
+            let f = jobs@[n].inputs@[idx];
+            if n < j {
+                assert(job_reads(jobs@[n], f)) by {
+                    assert(jobs@[n].inputs@[idx] == f);
+                };
+                assert(before_buckets[f as int]@.contains(n as usize));
+                assert(f != output) by {
+                    if f == output {
+                        assert(before_buckets[output as int]@.len() == 0);
+                    }
+                };
+                assert(producer@[f as int] == before_producer[f as int]);
+            } else {
+                assert(n == j);
+                assert(f != output);
+                assert(producer@[f as int] == before_producer[f as int]);
+            }
+        };
 
         // Prove reverse-bucket invariant holds after adding job j
         assert forall|f: int| 0 <= f < buckets.len()
@@ -487,7 +661,7 @@ impl EcsGraph {
             }
         }
 
-        *self = EcsGraph { file_count, jobs, buckets, producer };
+        *self = EcsGraph { file_count, jobs, buckets, producer, dep_marks, file_marks };
         Ok(j)
     }
 

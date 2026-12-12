@@ -10,7 +10,7 @@
 //!   - 7 proved commutative monoids (`RedOp`) with fold-split theorem for parallel tree reduce/scan
 //!   - Pre-proved universal algebraic identities + RelCost monotonic simplifier linked to `spec_step_op`
 //!   - Multi-region arbitrary-length memory model (no 8-col / 64-row / 32-op ceiling)
-//!   - Closed total operator set: Fill, Map, Reduce, Scan, Gather, Scatter, Compact, SortBy,
+//!   - Closed total operator set: Fill, Map, MapSelect, Reduce, Scan, Gather, Scatter, Compact, SortBy,
 //!     total Load/Store/Swap, structured If, and fuel-bounded Repeat with explicit `fuel_exhausted`
 //!   - Independent constructive mathematical semantics (`spec_step_op`, `spec_run_slice`, `spec_run_prog`)
 //!     and whole-program refinement theorem for `exec_prog_v1` with explicit rejection (`RejectV1`)
@@ -58,6 +58,26 @@ pub open spec fn spec_sub_i64(a: i64, b: i64) -> i64 {
 
 pub open spec fn spec_mul_i64(a: i64, b: i64) -> i64 {
     a.wrapping_mul(b)
+}
+
+/// Exact signed 2's-complement wrap of any mathematical integer modulo `2^64` into `i64`.
+pub open spec fn spec_wrap_i64(x: int) -> i64 {
+    let m: int = 0x1_0000_0000_0000_0000int;
+    let half: int = 0x8000_0000_0000_0000int;
+    let r: int = x % m;
+    (if r < half { r } else { r - m }) as i64
+}
+
+/// Exact pre-wrap Q16.16 wide product with mathematical floor division toward `-inf`:
+/// `floor((a * b) / 65536)`.
+pub open spec fn spec_q16_mul_wide_exact(a: i64, b: i64) -> int {
+    ((a as int) * (b as int)) / 65536int
+}
+
+/// Exact IR v1 `Q16MulWide` semantics (`DECISIONS.md` #14):
+/// exact signed 128-bit product, floor division by `65536` (toward `-inf`), wrapped to `i64`.
+pub open spec fn spec_q16_mul_wide(a: i64, b: i64) -> i64 {
+    spec_wrap_i64(spec_q16_mul_wide_exact(a, b))
 }
 
 pub open spec fn spec_div_s(a: i64, b: i64) -> i64 {
@@ -189,6 +209,86 @@ pub fn abs_u64(x: i64) -> (out: u64)
     } else {
         (0u64).wrapping_sub(x as u64)
     }
+}
+
+/// Pure arithmetic bridge: taking bits `[16..80)` of `p as u128` equals `spec_wrap_i64(floor(p / 65536))`
+/// for EVERY `p: i128` (positive, zero, or negative), because `2^128 / 2^16 = 2^112` is a multiple of `2^64`.
+proof fn lemma_i128_u128_shr16_eq_wrap_floor(p: i128)
+    ensures
+        (((p as u128) >> 16u128) as u64) as i64 == spec_wrap_i64((p as int) / 65536int),
+{
+    let u: u128 = #[verifier::truncate] (p as u128);
+    let s: u128 = u >> 16u128;
+    let lo: u64 = #[verifier::truncate] (s as u64);
+    let out: i64 = #[verifier::truncate] (lo as i64);
+
+    let m64: int = 0x1_0000_0000_0000_0000int;
+    let half64: int = 0x8000_0000_0000_0000int;
+    let m112: int = 0x1_0000_0000_0000_0000_0000_0000_0000int;
+    let m128: int = 0x1_0000_0000_0000_0000_0000_0000_0000_0000int;
+
+    if p < 0i128 {
+        assert(u == (((p - i128::MIN) as u128) + 0x8000_0000_0000_0000_0000_0000_0000_0000u128))
+            by (bit_vector)
+            requires p < 0i128, u == (p as u128);
+        assert((p - i128::MIN) as int == (p as int) + 0x8000_0000_0000_0000_0000_0000_0000_0000int);
+        assert(u as int == p as int + m128);
+    } else {
+        assert(u as int == p as int);
+    }
+    assert((u >> 16u128) == (u / 65536u128)) by (bit_vector);
+    assert(s as int == (u as int) / 65536int);
+
+    assert((lo as u128) == (s % 0x1_0000_0000_0000_0000u128)) by (bit_vector)
+        requires lo == (s as u64);
+    assert((lo as int) == (s as int) % m64);
+
+    if lo >= 0x8000_0000_0000_0000u64 {
+        assert(out == (i64::MIN + ((lo - 0x8000_0000_0000_0000u64) as i64))) by (bit_vector)
+            requires lo >= 0x8000_0000_0000_0000u64, out == (lo as i64);
+        assert((out as int) == (lo as int) - m64);
+    } else {
+        assert((out as int) == (lo as int));
+    }
+
+    let q: int = (p as int) / 65536int;
+    let r: int = (p as int) % 65536int;
+    assert((p as int) == q * 65536int + r && 0 <= r < 65536int);
+    if p >= 0i128 {
+        assert(s as int == q);
+    } else {
+        assert(m128 == m112 * 65536int);
+        assert(u as int == (q + m112) * 65536int + r);
+        assert((u as int) / 65536int == q + m112) by (nonlinear_arith)
+            requires u as int == (q + m112) * 65536int + r, 0 <= r < 65536int;
+        assert(m112 == 0x1_0000_0000_0000int * m64);
+        assert((q + m112) % m64 == q % m64) by (nonlinear_arith)
+            requires m112 == 0x1_0000_0000_0000int * m64, m64 == 0x1_0000_0000_0000_0000int;
+    }
+    assert((lo as int) == q % m64);
+    assert(out == spec_wrap_i64(q));
+}
+
+/// Total branch-free Q16.16 wide multiply (exact 128-bit product, floor division by `65536`,
+/// wrapped to `i64`; Gate 8 total, zero `requires`).
+pub fn total_q16_mul_wide(a: i64, b: i64) -> (out: i64)
+    ensures
+        out == spec_q16_mul_wide(a, b),
+{
+    proof {
+        assert(i128::MIN as int <= (a as int) * (b as int) <= i128::MAX as int) by (nonlinear_arith)
+            requires
+                i64::MIN <= a <= i64::MAX,
+                i64::MIN <= b <= i64::MAX;
+    }
+    let prod: i128 = (a as i128) * (b as i128);
+    let u: u128 = prod as u128;
+    let shifted: u128 = u >> 16u128;
+    let out: i64 = (shifted as u64) as i64;
+    proof {
+        lemma_i128_u128_shr16_eq_wrap_floor(prod);
+    }
+    out
 }
 
 pub fn total_div_s(a: i64, b: i64) -> (out: i64)
@@ -515,6 +615,7 @@ pub enum BinOpV1 {
     LtU,
     MinS,
     MaxS,
+    Q16MulWide,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -562,7 +663,12 @@ pub open spec fn spec_eval_bin(op: BinOpV1, a: i64, b: i64) -> i64 {
         BinOpV1::LtU => if (a as u64) < (b as u64) { 1i64 } else { 0i64 },
         BinOpV1::MinS => if a < b { a } else { b },
         BinOpV1::MaxS => if a > b { a } else { b },
+        BinOpV1::Q16MulWide => spec_q16_mul_wide(a, b),
     }
+}
+
+pub open spec fn spec_select_i64(c: i64, t: i64, f: i64) -> i64 {
+    if c != 0i64 { t } else { f }
 }
 
 pub open spec fn spec_red_identity(op: RedOp) -> i64 {
@@ -629,6 +735,7 @@ pub fn eval_bin(op: BinOpV1, a: i64, b: i64) -> (out: i64)
         BinOpV1::LtU => if (a as u64) < (b as u64) { 1i64 } else { 0i64 },
         BinOpV1::MinS => if a < b { a } else { b },
         BinOpV1::MaxS => if a > b { a } else { b },
+        BinOpV1::Q16MulWide => total_q16_mul_wide(a, b),
     }
 }
 
@@ -758,6 +865,119 @@ pub proof fn lemma_and_dist_xor(x: i64, y: i64, z: i64)
     ensures (x & (y ^ z)) == ((x & y) ^ (x & z)),
 {
     assert((x & (y ^ z)) == ((x & y) ^ (x & z))) by (bit_vector);
+}
+
+// --- Q16.16 Wide Multiply Algebraic Laws & Explicit Non-Assoc / Negation Counterexamples ---
+
+/// Exact floor-rounding characterization of `spec_q16_mul_wide_exact`:
+/// `65536 * q <= a * b < 65536 * (q + 1)` for all `a, b: i64`.
+pub proof fn lemma_q16_mul_wide_floor_bounds(a: i64, b: i64)
+    ensures ({
+        let q = spec_q16_mul_wide_exact(a, b);
+        &&& 65536int * q <= (a as int) * (b as int)
+        &&& (a as int) * (b as int) < 65536int * (q + 1)
+    }),
+{
+    let p: int = (a as int) * (b as int);
+    let q: int = p / 65536int;
+    let r: int = p % 65536int;
+    assert(p == q * 65536int + r && 0 <= r < 65536int);
+}
+
+/// Whenever the exact floored quotient fits in signed `i64`, `spec_q16_mul_wide` is wrap-free.
+pub proof fn lemma_q16_mul_wide_nowrap(a: i64, b: i64)
+    requires
+        i64::MIN as int <= spec_q16_mul_wide_exact(a, b) <= i64::MAX as int,
+    ensures
+        spec_q16_mul_wide(a, b) as int == spec_q16_mul_wide_exact(a, b),
+{
+    let q = spec_q16_mul_wide_exact(a, b);
+    let m: int = 0x1_0000_0000_0000_0000int;
+    let half: int = 0x8000_0000_0000_0000int;
+    if q >= 0 {
+        assert(q % m == q);
+        assert(q < half);
+    } else {
+        assert(q % m == q + m);
+        assert(q + m >= half);
+    }
+}
+
+/// Commutativity of `Q16MulWide`.
+pub proof fn lemma_q16_mul_wide_comm(a: i64, b: i64)
+    ensures
+        spec_q16_mul_wide(a, b) == spec_q16_mul_wide(b, a),
+{
+    assert((a as int) * (b as int) == (b as int) * (a as int)) by (nonlinear_arith);
+}
+
+/// Multiplicative right identity `65536` (`1.0` in Q16.16).
+pub proof fn lemma_q16_mul_wide_id_right(a: i64)
+    ensures
+        spec_q16_mul_wide(a, 65536i64) == a,
+{
+    assert(((a as int) * 65536int) / 65536int == a as int);
+    lemma_q16_mul_wide_nowrap(a, 65536i64);
+}
+
+/// Multiplicative left identity `65536` (`1.0` in Q16.16).
+pub proof fn lemma_q16_mul_wide_id_left(a: i64)
+    ensures
+        spec_q16_mul_wide(65536i64, a) == a,
+{
+    lemma_q16_mul_wide_comm(65536i64, a);
+    lemma_q16_mul_wide_id_right(a);
+}
+
+/// Right zero absorption of `Q16MulWide`.
+pub proof fn lemma_q16_mul_wide_zero_right(a: i64)
+    ensures
+        spec_q16_mul_wide(a, 0i64) == 0i64,
+{
+    assert(((a as int) * 0int) == 0int);
+    assert(0int / 65536int == 0int);
+}
+
+/// Left zero absorption of `Q16MulWide`.
+pub proof fn lemma_q16_mul_wide_zero_left(a: i64)
+    ensures
+        spec_q16_mul_wide(0i64, a) == 0i64,
+{
+    lemma_q16_mul_wide_comm(0i64, a);
+    lemma_q16_mul_wide_zero_right(a);
+}
+
+/// Formal non-associativity witness (`Q16MulWide` is permanently excluded from `RedOp`):
+/// `(256 * 128) * 131072 == 0 != 1 == 256 * (128 * 131072)`.
+pub proof fn lemma_q16_mul_wide_not_assoc()
+    ensures
+        spec_q16_mul_wide(spec_q16_mul_wide(256i64, 128i64), 131072i64) == 0i64,
+        spec_q16_mul_wide(256i64, spec_q16_mul_wide(128i64, 131072i64)) == 1i64,
+        spec_q16_mul_wide(spec_q16_mul_wide(256i64, 128i64), 131072i64)
+            != spec_q16_mul_wide(256i64, spec_q16_mul_wide(128i64, 131072i64)),
+{
+    assert(spec_q16_mul_wide_exact(256i64, 128i64) == 0int);
+    assert(spec_q16_mul_wide(256i64, 128i64) == 0i64);
+    assert(spec_q16_mul_wide_exact(0i64, 131072i64) == 0int);
+    assert(spec_q16_mul_wide(0i64, 131072i64) == 0i64);
+    assert(spec_q16_mul_wide_exact(128i64, 131072i64) == 256int);
+    assert(spec_q16_mul_wide(128i64, 131072i64) == 256i64);
+    assert(spec_q16_mul_wide_exact(256i64, 256i64) == 1int);
+    assert(spec_q16_mul_wide(256i64, 256i64) == 1i64);
+}
+
+/// Formal negation non-distribution witness under floor-toward-`-inf` rounding:
+/// `q16_mul_wide(-1, 32768) == -1 != 0 == -q16_mul_wide(1, 32768)`.
+pub proof fn lemma_q16_mul_wide_neg_counterexample()
+    ensures
+        spec_q16_mul_wide(-1i64, 32768i64) == -1i64,
+        (0i64).wrapping_sub(spec_q16_mul_wide(1i64, 32768i64)) == 0i64,
+        spec_q16_mul_wide(-1i64, 32768i64) != (0i64).wrapping_sub(spec_q16_mul_wide(1i64, 32768i64)),
+{
+    assert(spec_q16_mul_wide_exact(-1i64, 32768i64) == -1int);
+    lemma_q16_mul_wide_nowrap(-1i64, 32768i64);
+    assert(spec_q16_mul_wide_exact(1i64, 32768i64) == 0int);
+    lemma_q16_mul_wide_nowrap(1i64, 32768i64);
 }
 
 // --- Commutative Monoid Library for `RedOp` & Formal `Reduce`/`Scan` Fold Theory ---
@@ -1024,7 +1244,11 @@ pub open spec fn spec_scan_elem_result(
 
 pub open spec fn spec_bin_cost(op: BinOpV1) -> nat {
     match op {
-        BinOpV1::DivS | BinOpV1::RemS | BinOpV1::DivU | BinOpV1::RemU => 3nat,
+        BinOpV1::DivS
+        | BinOpV1::RemS
+        | BinOpV1::DivU
+        | BinOpV1::RemU
+        | BinOpV1::Q16MulWide => 3nat,
         BinOpV1::Add
         | BinOpV1::Sub
         | BinOpV1::Mul
@@ -1054,7 +1278,7 @@ pub open spec fn spec_un_cost(op: UnOpV1) -> nat {
 
 /// Peephole `RankingCost` heuristic (used only to rank equivalent scalar ops in `simplify_scalar_op`;
 /// intentionally distinct from `AdmissionBound` `spec_op_single_work` and `model_parallel_span`).
-/// Exhaustive over all 20 `OpV1` variants (zero catch-all wildcard).
+/// Exhaustive over all 21 `OpV1` variants (zero catch-all wildcard).
 pub open spec fn spec_op_ranking_cost(op: OpV1) -> nat {
     match op {
         OpV1::SetConst { .. } => 1nat,
@@ -1069,6 +1293,7 @@ pub open spec fn spec_op_ranking_cost(op: OpV1) -> nat {
         | OpV1::Fill { .. }
         | OpV1::MapUn { .. }
         | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
         | OpV1::Reduce { .. }
         | OpV1::Scan { .. }
         | OpV1::Gather { .. }
@@ -1081,7 +1306,7 @@ pub open spec fn spec_op_ranking_cost(op: OpV1) -> nat {
 }
 
 /// Peephole-simplify a single scalar `OpV1` using pre-proved identities,
-/// proving semantic equivalence across ALL 20 `OpV1` variants (whole-state `spec_step_op`),
+/// proving semantic equivalence across ALL 21 `OpV1` variants (whole-state `spec_step_op`),
 /// valid-index preservation (`spec_op_wf_indices`), read/write footprint preservation
 /// (both regions and registers), exact admission-step preservation (`spec_op_single_work`),
 /// and monotonic `RankingCost` non-increase (`spec_op_ranking_cost(out) <= spec_op_ranking_cost(op)`).
@@ -1216,6 +1441,36 @@ pub fn simplify_scalar_op(op: OpV1) -> (out: OpV1)
                         };
                     }
                     OpV1::SetUn { dst, op: UnOpV1::Copy, src: a }
+                }
+                BinOpV1::Q16MulWide if imm == 65536i64 => {
+                    proof {
+                        assert forall|regs: Seq<i64>| regs.len() == MAX_REGS implies
+                            spec_eval_scalar_op(OpV1::SetUn { dst, op: UnOpV1::Copy, src: a }, regs)
+                                == spec_eval_scalar_op(op, regs)
+                        by {
+                            if (a as int) < MAX_REGS {
+                                lemma_q16_mul_wide_id_right(regs[a as int]);
+                            } else {
+                                lemma_q16_mul_wide_id_right(0i64);
+                            }
+                        };
+                    }
+                    OpV1::SetUn { dst, op: UnOpV1::Copy, src: a }
+                }
+                BinOpV1::Q16MulWide if imm == 0i64 => {
+                    proof {
+                        assert forall|regs: Seq<i64>| regs.len() == MAX_REGS implies
+                            spec_eval_scalar_op(OpV1::SetConst { dst, val: 0i64 }, regs)
+                                == spec_eval_scalar_op(op, regs)
+                        by {
+                            if (a as int) < MAX_REGS {
+                                lemma_q16_mul_wide_zero_right(regs[a as int]);
+                            } else {
+                                lemma_q16_mul_wide_zero_right(0i64);
+                            }
+                        };
+                    }
+                    OpV1::SetConst { dst, val: 0i64 }
                 }
                 _ => op,
             }
@@ -1358,6 +1613,7 @@ pub enum OpV1 {
     Fill { dst: u8, val_reg: u8 },
     MapUn { dst: u8, src: u8, op: UnOpV1 },
     MapBin { dst: u8, a: u8, b: u8, op: BinOpV1 },
+    MapSelect { dst: u8, cond: u8, t: u8, f: u8 },
     Reduce { dst_reg: u8, src: u8, op: RedOp },
     Scan { dst: u8, src: u8, op: RedOp, inclusive: bool, reverse: bool },
     Gather { dst: u8, table: u8, idx: u8 },
@@ -1429,6 +1685,7 @@ pub open spec fn spec_op_reads_mask(op: OpV1) -> u16 {
         OpV1::Swap { region, .. } => spec_region_bit(region),
         OpV1::MapUn { src, .. } => spec_region_bit(src),
         OpV1::MapBin { a, b, .. } => spec_region_bit(a) | spec_region_bit(b),
+        OpV1::MapSelect { cond, t, f, .. } => spec_region_bit(cond) | spec_region_bit(t) | spec_region_bit(f),
         OpV1::Reduce { src, .. } => spec_region_bit(src),
         OpV1::Scan { src, .. } => spec_region_bit(src),
         OpV1::Gather { table, idx, .. } => spec_region_bit(table) | spec_region_bit(idx),
@@ -1460,6 +1717,7 @@ pub open spec fn spec_op_writes_mask(op: OpV1) -> u16 {
         OpV1::Fill { dst, .. } => spec_region_bit(dst),
         OpV1::MapUn { dst, .. } => spec_region_bit(dst),
         OpV1::MapBin { dst, .. } => spec_region_bit(dst),
+        OpV1::MapSelect { dst, .. } => spec_region_bit(dst),
         OpV1::Scan { dst, .. } => spec_region_bit(dst),
         OpV1::Gather { dst, .. } => spec_region_bit(dst),
         OpV1::Scatter { dst, .. } => spec_region_bit(dst),
@@ -1491,6 +1749,7 @@ pub fn op_reads_mask(op: OpV1) -> (out: u16)
         OpV1::Swap { region, .. } => region_bit(region),
         OpV1::MapUn { src, .. } => region_bit(src),
         OpV1::MapBin { a, b, .. } => region_bit(a) | region_bit(b),
+        OpV1::MapSelect { cond, t, f, .. } => region_bit(cond) | region_bit(t) | region_bit(f),
         OpV1::Reduce { src, .. } => region_bit(src),
         OpV1::Scan { src, .. } => region_bit(src),
         OpV1::Gather { table, idx, .. } => region_bit(table) | region_bit(idx),
@@ -1524,6 +1783,7 @@ pub fn op_writes_mask(op: OpV1) -> (out: u16)
         OpV1::Fill { dst, .. } => region_bit(dst),
         OpV1::MapUn { dst, .. } => region_bit(dst),
         OpV1::MapBin { dst, .. } => region_bit(dst),
+        OpV1::MapSelect { dst, .. } => region_bit(dst),
         OpV1::Scan { dst, .. } => region_bit(dst),
         OpV1::Gather { dst, .. } => region_bit(dst),
         OpV1::Scatter { dst, .. } => region_bit(dst),
@@ -1569,6 +1829,7 @@ pub open spec fn spec_op_reg_reads_mask(op: OpV1) -> u32 {
         | OpV1::SetRegionLen { .. }
         | OpV1::MapUn { .. }
         | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
         | OpV1::Reduce { .. }
         | OpV1::Scan { .. }
         | OpV1::Gather { .. }
@@ -1605,6 +1866,7 @@ pub open spec fn spec_op_reg_writes_mask(op: OpV1) -> u32 {
         | OpV1::Fill { .. }
         | OpV1::MapUn { .. }
         | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
         | OpV1::Scan { .. }
         | OpV1::Gather { .. }
         | OpV1::Scatter { .. }
@@ -1622,6 +1884,7 @@ pub fn op_reg_reads_mask(op: OpV1) -> (out: u32)
         | OpV1::SetRegionLen { .. }
         | OpV1::MapUn { .. }
         | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
         | OpV1::Reduce { .. }
         | OpV1::Scan { .. }
         | OpV1::Gather { .. }
@@ -1659,6 +1922,7 @@ pub fn op_reg_writes_mask(op: OpV1) -> (out: u32)
         | OpV1::Fill { .. }
         | OpV1::MapUn { .. }
         | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
         | OpV1::Scan { .. }
         | OpV1::Gather { .. }
         | OpV1::Scatter { .. }
@@ -2475,6 +2739,8 @@ pub open spec fn spec_op_single_work(op: OpV1, regions: Seq<RegionDesc>) -> nat 
             if (dst as int) < MAX_REGIONS { 1nat + regions[dst as int].len as nat } else { 1nat },
         OpV1::MapBin { dst, .. } =>
             if (dst as int) < MAX_REGIONS { 1nat + regions[dst as int].len as nat } else { 1nat },
+        OpV1::MapSelect { dst, .. } =>
+            if (dst as int) < MAX_REGIONS { 1nat + regions[dst as int].len as nat } else { 1nat },
         OpV1::Reduce { src, .. } =>
             if (src as int) < MAX_REGIONS { 1nat + regions[src as int].len as nat } else { 1nat },
         OpV1::Scan { dst, .. } =>
@@ -2511,7 +2777,11 @@ pub open spec fn spec_op_single_span(op: OpV1, regions: Seq<RegionDesc>) -> nat 
         | OpV1::If { .. }
         | OpV1::Repeat { .. } => 1nat,
         // Embarrassingly parallel: O(1) model span
-        OpV1::Fill { .. } | OpV1::MapUn { .. } | OpV1::MapBin { .. } | OpV1::Gather { .. } => 1nat,
+        OpV1::Fill { .. }
+        | OpV1::MapUn { .. }
+        | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
+        | OpV1::Gather { .. } => 1nat,
         // Tree-parallel: O(log n) model span
         OpV1::Reduce { src, .. } =>
             if (src as int) < MAX_REGIONS {
@@ -2555,6 +2825,9 @@ pub open spec fn spec_op_wf_indices(op: OpV1) -> bool {
         OpV1::MapUn { dst, src, .. } => (dst as int) < MAX_REGIONS && (src as int) < MAX_REGIONS,
         OpV1::MapBin { dst, a, b, .. } =>
             (dst as int) < MAX_REGIONS && (a as int) < MAX_REGIONS && (b as int) < MAX_REGIONS,
+        OpV1::MapSelect { dst, cond, t, f } =>
+            (dst as int) < MAX_REGIONS && (cond as int) < MAX_REGIONS
+            && (t as int) < MAX_REGIONS && (f as int) < MAX_REGIONS,
         OpV1::Reduce { dst_reg, src, .. } => (dst_reg as int) < MAX_REGS && (src as int) < MAX_REGIONS,
         OpV1::Scan { dst, src, .. } => (dst as int) < MAX_REGIONS && (src as int) < MAX_REGIONS,
         OpV1::Gather { dst, table, idx } =>
@@ -2587,7 +2860,26 @@ pub open spec fn spec_op_wf_regions(op: OpV1, regions: Seq<RegionDesc>) -> bool 
             && (tag as int) < MAX_REGIONS
             && regions[tag as int].len == regions[key as int].len
             && (!has_payload || regions[payload as int].len == regions[key as int].len),
-        _ => true,
+        OpV1::SetConst { .. }
+        | OpV1::SetUn { .. }
+        | OpV1::SetBin { .. }
+        | OpV1::SetBinImm { .. }
+        | OpV1::SetSelect { .. }
+        | OpV1::SetRegionLen { .. }
+        | OpV1::Load { .. }
+        | OpV1::Store { .. }
+        | OpV1::Swap { .. }
+        | OpV1::Fill { .. }
+        | OpV1::MapUn { .. }
+        | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
+        | OpV1::Reduce { .. }
+        | OpV1::Scan { .. }
+        | OpV1::Gather { .. }
+        | OpV1::Scatter { .. }
+        | OpV1::Compact { .. }
+        | OpV1::If { .. }
+        | OpV1::Repeat { .. } => true,
     }
 }
 
@@ -2878,6 +3170,9 @@ fn check_op_wf_indices(op: OpV1) -> (ok: bool)
         OpV1::MapUn { dst, src, .. } => (dst as usize) < MAX_REGIONS && (src as usize) < MAX_REGIONS,
         OpV1::MapBin { dst, a, b, .. } =>
             (dst as usize) < MAX_REGIONS && (a as usize) < MAX_REGIONS && (b as usize) < MAX_REGIONS,
+        OpV1::MapSelect { dst, cond, t, f } =>
+            (dst as usize) < MAX_REGIONS && (cond as usize) < MAX_REGIONS
+            && (t as usize) < MAX_REGIONS && (f as usize) < MAX_REGIONS,
         OpV1::Reduce { dst_reg, src, .. } => (dst_reg as usize) < MAX_REGS && (src as usize) < MAX_REGIONS,
         OpV1::Scan { dst, src, .. } => (dst as usize) < MAX_REGIONS && (src as usize) < MAX_REGIONS,
         OpV1::Gather { dst, table, idx } =>
@@ -2911,7 +3206,26 @@ fn check_op_wf_regions(op: OpV1, regions: &[RegionDesc; MAX_REGIONS]) -> (ok: bo
             && (tag as usize) < MAX_REGIONS
             && regions[tag as usize].len == regions[key as usize].len
             && (!has_payload || regions[payload as usize].len == regions[key as usize].len),
-        _ => true,
+        OpV1::SetConst { .. }
+        | OpV1::SetUn { .. }
+        | OpV1::SetBin { .. }
+        | OpV1::SetBinImm { .. }
+        | OpV1::SetSelect { .. }
+        | OpV1::SetRegionLen { .. }
+        | OpV1::Load { .. }
+        | OpV1::Store { .. }
+        | OpV1::Swap { .. }
+        | OpV1::Fill { .. }
+        | OpV1::MapUn { .. }
+        | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
+        | OpV1::Reduce { .. }
+        | OpV1::Scan { .. }
+        | OpV1::Gather { .. }
+        | OpV1::Scatter { .. }
+        | OpV1::Compact { .. }
+        | OpV1::If { .. }
+        | OpV1::Repeat { .. } => true,
     }
 }
 
@@ -3012,6 +3326,8 @@ fn op_single_work_exec(op: OpV1, regions: &[RegionDesc; MAX_REGIONS]) -> (w: u64
             if (dst as usize) < MAX_REGIONS { 1u64 + regions[dst as usize].len as u64 } else { 1u64 },
         OpV1::MapBin { dst, .. } =>
             if (dst as usize) < MAX_REGIONS { 1u64 + regions[dst as usize].len as u64 } else { 1u64 },
+        OpV1::MapSelect { dst, .. } =>
+            if (dst as usize) < MAX_REGIONS { 1u64 + regions[dst as usize].len as u64 } else { 1u64 },
         OpV1::Reduce { src, .. } =>
             if (src as usize) < MAX_REGIONS { 1u64 + regions[src as usize].len as u64 } else { 1u64 },
         OpV1::Scan { dst, .. } =>
@@ -3058,7 +3374,11 @@ fn op_single_span_exec(op: OpV1, regions: &[RegionDesc; MAX_REGIONS]) -> (s: u64
         | OpV1::Swap { .. }
         | OpV1::If { .. }
         | OpV1::Repeat { .. } => 1u64,
-        OpV1::Fill { .. } | OpV1::MapUn { .. } | OpV1::MapBin { .. } | OpV1::Gather { .. } => 1u64,
+        OpV1::Fill { .. }
+        | OpV1::MapUn { .. }
+        | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
+        | OpV1::Gather { .. } => 1u64,
         OpV1::Reduce { src, .. } =>
             if (src as usize) < MAX_REGIONS {
                 let n = regions[src as usize].len as u64;
@@ -5924,7 +6244,7 @@ pub open spec fn spec_sortby_mem(
 }
 
 /// Independent constructive mathematical semantics for every non-control `OpV1` opcode (all 18 primitives).
-/// All bulk/in-place operators (`MapUn`, `MapBin`, `Scan`, `SortBy`, etc.) reference the pre-operation `st.mem`.
+/// All bulk/in-place operators (`MapUn`, `MapBin`, `MapSelect`, `Scan`, `SortBy`, etc.) reference the pre-operation `st.mem`.
 pub open spec fn spec_step_op(op: OpV1, regions: Seq<RegionDesc>, st: V1State) -> V1State {
     match op {
         OpV1::SetConst { dst, val } =>
@@ -6046,6 +6366,26 @@ pub open spec fn spec_step_op(op: OpV1, regions: Seq<RegionDesc>, st: V1State) -
             );
             V1State { mem: new_mem, regs: st.regs, fuel_exhausted: st.fuel_exhausted }
         }
+        OpV1::MapSelect { dst, cond, t, f } => {
+            let dr = regions[dst as int];
+            let cr = regions[cond as int];
+            let tr = regions[t as int];
+            let fr = regions[f as int];
+            let new_mem = Seq::new(
+                st.mem.len(),
+                |idx: int|
+                    if dr.offset as int <= idx && idx < dr.offset as int + dr.len as int {
+                        let k = idx - dr.offset as int;
+                        let vc = if k < cr.len as int { st.mem[cr.offset as int + k] } else { 0i64 };
+                        let vt = if k < tr.len as int { st.mem[tr.offset as int + k] } else { 0i64 };
+                        let vf = if k < fr.len as int { st.mem[fr.offset as int + k] } else { 0i64 };
+                        spec_select_i64(vc, vt, vf)
+                    } else {
+                        st.mem[idx]
+                    },
+            );
+            V1State { mem: new_mem, regs: st.regs, fuel_exhausted: st.fuel_exhausted }
+        }
         OpV1::Reduce { dst_reg, src, op: rop } => {
             let v = spec_fold(rop, spec_region_seq(regions, st.mem, src as int));
             V1State { mem: st.mem, regs: st.regs.update(dst_reg as int, v), fuel_exhausted: st.fuel_exhausted }
@@ -6151,7 +6491,7 @@ pub open spec fn spec_run_repeat(
     }
 }
 
-/// Whole-slice constructive mathematical semantics covering all 20 `OpV1` opcodes (including nested `If` and `Repeat`).
+/// Whole-slice constructive mathematical semantics covering all 21 `OpV1` opcodes (including nested `If` and `Repeat`).
 pub open spec fn spec_run_slice(
     prog: Seq<OpV1>,
     regions: Seq<RegionDesc>,
@@ -6208,7 +6548,7 @@ pub open spec fn spec_run_prog(
     spec_run_slice(prog, regions, st, 0, prog.len() as int)
 }
 
-/// Exact single-op executed event count across ALL 20 `OpV1` variants (exhaustive, zero wildcard):
+/// Exact single-op executed event count across ALL 21 `OpV1` variants (exhaustive, zero wildcard):
 /// equals `spec_op_single_work` for every fixed-work leaf op and exact `spec_heapsort_steps` for `SortBy`.
 pub open spec fn spec_op_exec_steps(op: OpV1, regions: Seq<RegionDesc>, st: V1State) -> nat {
     match op {
@@ -6224,6 +6564,7 @@ pub open spec fn spec_op_exec_steps(op: OpV1, regions: Seq<RegionDesc>, st: V1St
         | OpV1::Fill { .. }
         | OpV1::MapUn { .. }
         | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
         | OpV1::Reduce { .. }
         | OpV1::Scan { .. }
         | OpV1::Gather { .. }
@@ -6315,7 +6656,7 @@ pub open spec fn spec_run_repeat_steps(
 }
 
 /// Independent exact execution-charge specification for a structured slice (taken `If` branch,
-/// exact `Repeat` iterations, and exact `spec_op_single_work` per executed leaf op).
+/// exact `Repeat` iterations, and exact `spec_op_exec_steps` per executed leaf op).
 pub open spec fn spec_run_slice_steps(
     prog: Seq<OpV1>,
     regions: Seq<RegionDesc>,
@@ -6558,6 +6899,7 @@ proof fn lemma_step_op_fuel_or(
         | OpV1::Fill { .. }
         | OpV1::MapUn { .. }
         | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
         | OpV1::Reduce { .. }
         | OpV1::Scan { .. }
         | OpV1::Gather { .. }
@@ -6932,6 +7274,7 @@ proof fn lemma_step_op_preserves_wf_and_frame(
         OpV1::Fill { dst, .. }
         | OpV1::MapUn { dst, .. }
         | OpV1::MapBin { dst, .. }
+        | OpV1::MapSelect { dst, .. }
         | OpV1::Scan { dst, .. }
         | OpV1::Gather { dst, .. } => {
             lemma_write_only_in_region_arena_frame(regions, st.mem, st1.mem, dst);
@@ -7417,7 +7760,14 @@ proof fn lemma_step_op_reads_only_map_red_scan(
         s2.fuel_exhausted == s1.fuel_exhausted,
         spec_op_wf_indices(op),
         spec_op_wf_regions(op, regions),
-        matches!(op, OpV1::MapUn { .. } | OpV1::MapBin { .. } | OpV1::Reduce { .. } | OpV1::Scan { .. }),
+        matches!(
+            op,
+            OpV1::MapUn { .. }
+                | OpV1::MapBin { .. }
+                | OpV1::MapSelect { .. }
+                | OpV1::Reduce { .. }
+                | OpV1::Scan { .. }
+        ),
         spec_mem_agree_on_mask(regions, s1.mem, s2.mem, spec_op_reads_mask(op)),
     ensures ({
         let o1 = spec_step_op(op, regions, s1);
@@ -7469,6 +7819,36 @@ proof fn lemma_step_op_reads_only_map_red_scan(
                 if k < regions[b as int].len as int {
                     assert(spec_region_elem(regions, s1.mem, b as int, k)
                         == spec_region_elem(regions, s2.mem, b as int, k));
+                }
+            };
+            assert forall|r: int| 0 <= r < MAX_REGS && (0u32 & spec_reg_bit(r as u8)) != 0u32
+                implies o1.regs[r] == o2.regs[r]
+            by {
+                let bb = spec_reg_bit(r as u8);
+                assert((0u32 & bb) == 0u32) by (bit_vector);
+            };
+        }
+        OpV1::MapSelect { dst, cond, t, f } => {
+            lemma_region_bit_in_or3(cond, t, f);
+            assert forall|r: int, k: int|
+                0 <= r < MAX_REGIONS
+                && (spec_region_bit(dst) & spec_region_bit(r as u8)) != 0u16
+                && 0 <= k < regions[r].len as int
+                implies #[trigger] spec_region_elem(regions, o1.mem, r, k)
+                    == spec_region_elem(regions, o2.mem, r, k)
+            by {
+                if r != dst as int { lemma_region_bit_disjoint(dst, r as u8); }
+                if k < regions[cond as int].len as int {
+                    assert(spec_region_elem(regions, s1.mem, cond as int, k)
+                        == spec_region_elem(regions, s2.mem, cond as int, k));
+                }
+                if k < regions[t as int].len as int {
+                    assert(spec_region_elem(regions, s1.mem, t as int, k)
+                        == spec_region_elem(regions, s2.mem, t as int, k));
+                }
+                if k < regions[f as int].len as int {
+                    assert(spec_region_elem(regions, s1.mem, f as int, k)
+                        == spec_region_elem(regions, s2.mem, f as int, k));
                 }
             };
             assert forall|r: int| 0 <= r < MAX_REGS && (0u32 & spec_reg_bit(r as u8)) != 0u32
@@ -7765,6 +8145,7 @@ proof fn lemma_step_op_reads_only(
         | OpV1::Fill { .. } => lemma_step_op_reads_only_scalar_mem(op, regions, s1, s2),
         OpV1::MapUn { .. }
         | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
         | OpV1::Reduce { .. }
         | OpV1::Scan { .. } => lemma_step_op_reads_only_map_red_scan(op, regions, s1, s2),
         OpV1::Gather { .. }
@@ -8516,6 +8897,169 @@ fn exec_map_bin_region(
     1u64 + d_len as u64
 }
 
+/// Verified helper for `OpV1::MapSelect` (handles disjoint AND all in-place aliasing
+/// combinations `dst == cond`, `dst == t`, `dst == f`, while proving every element reads
+/// pre-operation `old(mem)@` with zero-padded short inputs).
+fn exec_map_select_region(
+    mem: &mut [i64],
+    d_off: usize,
+    d_len: usize,
+    c_off: usize,
+    c_len: usize,
+    t_off: usize,
+    t_len: usize,
+    f_off: usize,
+    f_len: usize,
+) -> (steps: u64)
+    requires
+        d_len <= MAX_REGION_LEN,
+        c_len <= MAX_REGION_LEN,
+        t_len <= MAX_REGION_LEN,
+        f_len <= MAX_REGION_LEN,
+        d_off + d_len <= old(mem).len(),
+        c_off + c_len <= old(mem).len(),
+        t_off + t_len <= old(mem).len(),
+        f_off + f_len <= old(mem).len(),
+        (d_off == c_off && d_len == c_len)
+            || d_len == 0
+            || c_len == 0
+            || (d_off + d_len <= c_off)
+            || (c_off + c_len <= d_off),
+        (d_off == t_off && d_len == t_len)
+            || d_len == 0
+            || t_len == 0
+            || (d_off + d_len <= t_off)
+            || (t_off + t_len <= d_off),
+        (d_off == f_off && d_len == f_len)
+            || d_len == 0
+            || f_len == 0
+            || (d_off + d_len <= f_off)
+            || (f_off + f_len <= d_off),
+    ensures
+        final(mem)@ =~= Seq::new(
+            old(mem)@.len(),
+            |idx: int|
+                if d_off as int <= idx && idx < d_off as int + d_len as int {
+                    let k = idx - d_off as int;
+                    let vc = if k < c_len as int { old(mem)@[c_off as int + k] } else { 0i64 };
+                    let vt = if k < t_len as int { old(mem)@[t_off as int + k] } else { 0i64 };
+                    let vf = if k < f_len as int { old(mem)@[f_off as int + k] } else { 0i64 };
+                    spec_select_i64(vc, vt, vf)
+                } else {
+                    old(mem)@[idx]
+                },
+        ),
+        steps == 1u64 + d_len as u64,
+{
+    let ghost orig_mem = mem@;
+    let mut i: usize = 0;
+    while i < d_len
+        invariant
+            orig_mem == old(mem)@,
+            mem.len() == orig_mem.len(),
+            0 <= i <= d_len <= MAX_REGION_LEN,
+            c_len <= MAX_REGION_LEN,
+            t_len <= MAX_REGION_LEN,
+            f_len <= MAX_REGION_LEN,
+            d_off + d_len <= mem.len(),
+            c_off + c_len <= mem.len(),
+            t_off + t_len <= mem.len(),
+            f_off + f_len <= mem.len(),
+            (d_off == c_off && d_len == c_len)
+                || d_len == 0
+                || c_len == 0
+                || (d_off + d_len <= c_off)
+                || (c_off + c_len <= d_off),
+            (d_off == t_off && d_len == t_len)
+                || d_len == 0
+                || t_len == 0
+                || (d_off + d_len <= t_off)
+                || (t_off + t_len <= d_off),
+            (d_off == f_off && d_len == f_len)
+                || d_len == 0
+                || f_len == 0
+                || (d_off + d_len <= f_off)
+                || (f_off + f_len <= d_off),
+            forall|k: int| 0 <= k < i as int ==> #[trigger] spec_at(mem@, d_off as int, k)
+                == spec_select_i64(
+                    if k < c_len as int { orig_mem[c_off as int + k] } else { 0i64 },
+                    if k < t_len as int { orig_mem[t_off as int + k] } else { 0i64 },
+                    if k < f_len as int { orig_mem[f_off as int + k] } else { 0i64 },
+                ),
+            forall|idx: int| 0 <= idx < orig_mem.len()
+                && !(d_off as int <= idx && idx < d_off as int + i as int)
+                ==> mem[idx] == orig_mem[idx],
+        decreases d_len - i,
+    {
+        let vc = if i < c_len { mem[c_off + i] } else { 0i64 };
+        let vt = if i < t_len { mem[t_off + i] } else { 0i64 };
+        let vf = if i < f_len { mem[f_off + i] } else { 0i64 };
+        proof {
+            if i < c_len {
+                let cidx = c_off as int + i as int;
+                assert(!(d_off as int <= cidx && cidx < d_off as int + i as int));
+                assert(vc == orig_mem[cidx]);
+            }
+            if i < t_len {
+                let tidx = t_off as int + i as int;
+                assert(!(d_off as int <= tidx && tidx < d_off as int + i as int));
+                assert(vt == orig_mem[tidx]);
+            }
+            if i < f_len {
+                let fidx = f_off as int + i as int;
+                assert(!(d_off as int <= fidx && fidx < d_off as int + i as int));
+                assert(vf == orig_mem[fidx]);
+            }
+        }
+        let ghost prev_mem = mem@;
+        mem[d_off + i] = if vc != 0i64 { vt } else { vf };
+        proof {
+            assert forall|k: int| 0 <= k <= i as int implies #[trigger] spec_at(mem@, d_off as int, k)
+                == spec_select_i64(
+                    if k < c_len as int { orig_mem[c_off as int + k] } else { 0i64 },
+                    if k < t_len as int { orig_mem[t_off as int + k] } else { 0i64 },
+                    if k < f_len as int { orig_mem[f_off as int + k] } else { 0i64 },
+                )
+            by {
+                if k < i as int {
+                    assert(spec_at(prev_mem, d_off as int, k)
+                        == spec_select_i64(
+                            if k < c_len as int { orig_mem[c_off as int + k] } else { 0i64 },
+                            if k < t_len as int { orig_mem[t_off as int + k] } else { 0i64 },
+                            if k < f_len as int { orig_mem[f_off as int + k] } else { 0i64 },
+                        ));
+                }
+            };
+        }
+        i = i + 1;
+    }
+    proof {
+        assert forall|idx: int| 0 <= idx < orig_mem.len() implies
+            mem@[idx] == (if d_off as int <= idx && idx < d_off as int + d_len as int {
+                let k = idx - d_off as int;
+                spec_select_i64(
+                    if k < c_len as int { orig_mem[c_off as int + k] } else { 0i64 },
+                    if k < t_len as int { orig_mem[t_off as int + k] } else { 0i64 },
+                    if k < f_len as int { orig_mem[f_off as int + k] } else { 0i64 },
+                )
+            } else {
+                orig_mem[idx]
+            })
+        by {
+            if d_off as int <= idx && idx < d_off as int + d_len as int {
+                let k = idx - d_off as int;
+                assert(spec_at(mem@, d_off as int, k)
+                    == spec_select_i64(
+                        if k < c_len as int { orig_mem[c_off as int + k] } else { 0i64 },
+                        if k < t_len as int { orig_mem[t_off as int + k] } else { 0i64 },
+                        if k < f_len as int { orig_mem[f_off as int + k] } else { 0i64 },
+                    ));
+            }
+        };
+    }
+    1u64 + d_len as u64
+}
+
 /// Verified helper for `OpV1::Gather`.
 fn exec_gather_region(
     mem: &mut [i64],
@@ -9152,6 +9696,7 @@ fn exec_single_op_array_basic(
             OpV1::Fill { .. }
                 | OpV1::MapUn { .. }
                 | OpV1::MapBin { .. }
+                | OpV1::MapSelect { .. }
                 | OpV1::Reduce { .. }
                 | OpV1::Scan { .. }
         ),
@@ -9194,6 +9739,26 @@ fn exec_single_op_array_basic(
                 }
             }
             exec_map_bin_region(mem, dr.offset, dr.len, ar.offset, ar.len, br.offset, br.len, bop)
+        }
+        OpV1::MapSelect { dst, cond, t, f } => {
+            let dr = regions[dst as usize];
+            let cr = regions[cond as usize];
+            let tr = regions[t as usize];
+            let fr = regions[f as usize];
+            proof {
+                if dst != cond {
+                    assert(spec_regions_disjoint_pair(dr, cr));
+                }
+                if dst != t {
+                    assert(spec_regions_disjoint_pair(dr, tr));
+                }
+                if dst != f {
+                    assert(spec_regions_disjoint_pair(dr, fr));
+                }
+            }
+            exec_map_select_region(
+                mem, dr.offset, dr.len, cr.offset, cr.len, tr.offset, tr.len, fr.offset, fr.len,
+            )
         }
         OpV1::Reduce { dst_reg, src, op: rop } => {
             let sr = regions[src as usize];
@@ -9462,6 +10027,7 @@ fn exec_single_op(
         OpV1::Fill { .. }
         | OpV1::MapUn { .. }
         | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
         | OpV1::Reduce { .. }
         | OpV1::Scan { .. } => exec_single_op_array_basic(op, regions, mem, regs, fuel_ex),
         OpV1::Gather { .. }

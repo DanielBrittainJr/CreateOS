@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 pub const FLOORS: [(&str, usize); 16] = [
     ("block_emit", 334),
     ("block_ir", 213),
-    ("block_ir_v1", 400),
+    ("block_ir_v1", 426),
     ("boot_guards", 155),
     ("build/cost_gate", 8),
     ("build/ecs_graph", 30),

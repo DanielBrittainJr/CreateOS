@@ -41,8 +41,8 @@
 13. **`scan` Default & Padding (`SEM-3`, `XFORM-3`):**
     - Surface default is inclusive (`exclusive` and `reverse` are explicit variants). A source shorter than `dst` pads with the reduction identity. Tree scan requires proved `Assoc` + `Identity` lemmas.
 14. **`Q16` Fixed-Point Multiplication (`SEM-3`, `PROP-4`):**
-    - v1 target semantics: exact signed 128-bit product, floor division by `65536` (rounding toward `-inf`), wrapped to `i64`. Multiplicative identity is `65536`, non-associative, and permanently excluded from `RedOp`.
-    - Legacy v0 (`blockc`/`block_ir`) currently wraps at 64 bits before arithmetic right shift (diverging from exact 128-bit outside `±2^31` raw products) until frontend lowering switches to IR v1 in a single atomic commit.
+    - v1 semantics (`BinOpV1::Q16MulWide` in `verified/block_ir_v1.rs`): exact signed 128-bit product, floor division by `65536` (rounding toward `-inf`), wrapped to `i64` (`total_q16_mul_wide` proved bit-exact via `lemma_i128_u128_shr16_eq_wrap_floor`). Multiplicative identity `65536`, zero absorption, commutativity, and floor-rounding bounds are proved; explicit Verus counterexamples prove non-associativity (`(256 * 128) * 131072 = 0 != 1 = 256 * (128 * 131072)`) and negation non-distribution (`q16(-1, 32768) = -1 != 0 = -q16(1, 32768)`), and `Q16MulWide` is permanently excluded from `RedOp`.
+    - Legacy v0 (`blockc`/`block_ir`) currently wraps at 64 bits before arithmetic right shift (diverging from exact 128-bit whenever the raw product overflows signed `i64`, e.g., operands beyond `±2^31`) until frontend lowering switches to IR v1 in a single atomic commit.
 15. **Program Limits & Rejection Reasons (`SEM-3`):**
     - v0 (`verified/block_ir.rs`) stays frozen at `32` nodes / `8` columns / `64` rows.
     - v1 (`verified/block_ir_v1.rs`) supports `16` regions, `1_048_576` elements per region, `32` scalar registers, `512` ops, and `1_000_000` repeat fuel, with named `RejectV1` variants (`TooManyOps`, `BadRegions`, `BadOp`, `BadRegionShape`, `BoundOverflow`) proved exact (`<==>`) with zero state mutation and all-zero `ProgCert` on rejection.
@@ -66,7 +66,7 @@
     - Shift counts (`Shl`, `Shr`, `Sar`) are masked to `0..63`.
     - Out-of-range or negative `Load` index -> `0`.
     - Out-of-range `Store` or `Swap` index -> no-op.
-    - Short source region in `MapUn`/`MapBin` -> missing inputs read as `0`.
+    - Short source region in `MapUn`/`MapBin`/`MapSelect` -> missing inputs read as `0`; in-place region aliasing (`dst` equal to any input region ID, disjoint-or-exact-same ID only) is allowed and reads pre-operation memory.
     - Short source region in `Scan` -> missing inputs read as reduction identity.
     - Empty `Reduce` -> reduction identity.
     - `Compact` preserves source order, truncates to `dst` capacity, and leaves unused `dst` suffix untouched.

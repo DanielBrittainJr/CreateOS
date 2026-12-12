@@ -8,18 +8,20 @@
 //!   2. Step 3 `RedOp` commutative monoids (all 7 ops x 12^3 edge triples, `Reduce` empty/full
 //!      + arbitrary split-tree parity, `Scan` across all 7 ops x 4 modes x out-of-place/in-place/short-src).
 //!   3. Step 4 independent whole-program mathematical reference oracle (`ref_run_prog`):
-//!      - Covers ALL 20 `OpV1` opcodes, all 7 `UnOpV1`s, all 20 `BinOpV1`s, all 7 `RedOp`s
-//!      - Verifies in-place semantics (`MapUn`, `MapBin`, `Scan`) read pre-operation memory
+//!      - Covers ALL 21 `OpV1` opcodes, all 7 `UnOpV1`s, all 21 `BinOpV1`s, all 7 `RedOp`s
+//!      - Verifies in-place semantics (`MapUn`, `MapBin`, `MapSelect`, `Scan`) read pre-operation memory
 //!      - Verifies nested `If`, nested `Repeat`, exact & sticky `fuel_exhausted` semantics
 //!      - Verifies sequential composition, whole-arena frame (including unmapped sentinel cells),
 //!        and read-mask non-interference
 //!      - Verifies all 5 explicit `RejectV1` variants with zero memory/register mutation
 //!      - Verifies `simplify_scalar_op` peephole equivalence
+//!   4. Step 6 `Q16MulWide` + `MapSelect` + 14-region Black-Hole Symplectic Orbit fit against `MAX_REGIONS = 16`.
 
 use block_ir_v1::{
     certify_prog_v1, certify_prog_v1_checked, eval_red, exec_prog_v1, op_reg_reads_mask,
-    op_reg_writes_mask, red_identity, simplify_scalar_op, BinOpV1, OpV1, RedOp, RegionDesc,
-    RejectV1, UnOpV1, MAX_FUEL, MAX_PROG_OPS, MAX_REGIONS, MAX_REGION_LEN, MAX_REGS,
+    op_reg_writes_mask, red_identity, simplify_scalar_op, total_q16_mul_wide, BinOpV1, OpV1,
+    RedOp, RegionDesc, RejectV1, UnOpV1, MAX_FUEL, MAX_PROG_OPS, MAX_REGIONS, MAX_REGION_LEN,
+    MAX_REGS,
 };
 
 fn fmt_reject(r: RejectV1) -> &'static str {
@@ -146,6 +148,7 @@ fn ref_eval_bin(op: BinOpV1, a: i64, b: i64) -> i64 {
         BinOpV1::LtU => if (a as u64) < (b as u64) { 1 } else { 0 },
         BinOpV1::MinS => if a <= b { a } else { b },
         BinOpV1::MaxS => if a >= b { a } else { b },
+        BinOpV1::Q16MulWide => ((a as i128) * (b as i128)).div_euclid(65536i128) as i64,
     }
 }
 
@@ -250,6 +253,18 @@ fn ref_step_op(op: OpV1, regions: &[RegionDesc; MAX_REGIONS], st: &RefState) -> 
                 let va = if k < ar.len { st.mem[ar.offset + k] } else { 0 };
                 let vb = if k < br.len { st.mem[br.offset + k] } else { 0 };
                 out.mem[dr.offset + k] = ref_eval_bin(bop, va, vb);
+            }
+        }
+        OpV1::MapSelect { dst, cond, t, f } => {
+            let dr = regions[dst as usize];
+            let cr = regions[cond as usize];
+            let tr = regions[t as usize];
+            let fr = regions[f as usize];
+            for k in 0..dr.len {
+                let vc = if k < cr.len { st.mem[cr.offset + k] } else { 0 };
+                let vt = if k < tr.len { st.mem[tr.offset + k] } else { 0 };
+                let vf = if k < fr.len { st.mem[fr.offset + k] } else { 0 };
+                out.mem[dr.offset + k] = if vc != 0 { vt } else { vf };
             }
         }
         OpV1::Reduce { dst_reg, src, op: rop } => {
@@ -367,6 +382,7 @@ fn ref_op_single_work(op: OpV1, regions: &[RegionDesc; MAX_REGIONS]) -> u64 {
         OpV1::Fill { dst, .. }
         | OpV1::MapUn { dst, .. }
         | OpV1::MapBin { dst, .. }
+        | OpV1::MapSelect { dst, .. }
         | OpV1::Scan { dst, .. }
         | OpV1::Gather { dst, .. } => 1 + regions[dst as usize].len as u64,
         OpV1::Reduce { src, .. } | OpV1::Compact { src, .. } => 1 + regions[src as usize].len as u64,
@@ -392,6 +408,7 @@ fn ref_op_single_span(op: OpV1, regions: &[RegionDesc; MAX_REGIONS]) -> u64 {
         | OpV1::Fill { .. }
         | OpV1::MapUn { .. }
         | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
         | OpV1::Gather { .. }
         | OpV1::If { .. }
         | OpV1::Repeat { .. } => 1,
@@ -507,6 +524,7 @@ fn ref_op_reg_reads_mask(op: OpV1) -> u32 {
         | OpV1::SetRegionLen { .. }
         | OpV1::MapUn { .. }
         | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
         | OpV1::Reduce { .. }
         | OpV1::Scan { .. }
         | OpV1::Gather { .. }
@@ -541,6 +559,7 @@ fn ref_op_reg_writes_mask(op: OpV1) -> u32 {
         | OpV1::Fill { .. }
         | OpV1::MapUn { .. }
         | OpV1::MapBin { .. }
+        | OpV1::MapSelect { .. }
         | OpV1::Scan { .. }
         | OpV1::Gather { .. }
         | OpV1::Scatter { .. }
@@ -1097,6 +1116,7 @@ fn test_step4_all_opcodes_and_inplace() -> Result<(), String> {
             BinOpV1::LtU,
             BinOpV1::MinS,
             BinOpV1::MaxS,
+            BinOpV1::Q16MulWide,
         ];
         let scalar_pairs = [
             (i64::MIN, -1i64),
@@ -1122,7 +1142,7 @@ fn test_step4_all_opcodes_and_inplace() -> Result<(), String> {
                 return Err("pure scalar UnOp program must have 0/0 masks".into());
             }
 
-            // Observe all 20 BinOpV1s via SetBin directly into regs[2..22]
+            // Observe all 21 BinOpV1s via SetBin directly into regs[2..23]
             let mut p_bin = vec![
                 OpV1::SetConst { dst: 0, val: lhs },
                 OpV1::SetConst { dst: 1, val: rhs },
@@ -1134,7 +1154,7 @@ fn test_step4_all_opcodes_and_inplace() -> Result<(), String> {
             let mut rb = [0i64; MAX_REGS];
             assert_matches_ref("obs-all-setbin", &p_bin, &mut ab, &mut rb)?;
 
-            // Observe all 20 BinOpV1s via SetBinImm directly into regs[2..22]
+            // Observe all 21 BinOpV1s via SetBinImm directly into regs[2..23]
             let mut p_imm = vec![OpV1::SetConst { dst: 0, val: lhs }];
             for (i, &bop) in bin_ops.iter().enumerate() {
                 p_imm.push(OpV1::SetBinImm { dst: (2 + i) as u8, op: bop, a: 0, imm: rhs });
@@ -1293,7 +1313,7 @@ fn test_step4_all_opcodes_and_inplace() -> Result<(), String> {
         }
     }
 
-    println!("  [PASS] v1-3. Step 4 whole-program oracle bit-exact across all 20 OpV1s (including in-place & edge cases).");
+    println!("  [PASS] v1-3. Step 4 whole-program oracle bit-exact across Step 4 opcodes & all 21 BinOpV1s (MapSelect covered in v1-7).");
     Ok(())
 }
 
@@ -1690,6 +1710,7 @@ fn test_step4_rejections_and_peephole() -> Result<(), String> {
         for non_scalar in [
             OpV1::SetRegionLen { dst: 0, region: 0 },
             OpV1::Fill { dst: 0, val_reg: 1 },
+            OpV1::MapSelect { dst: 0, cond: 1, t: 2, f: 3 },
             OpV1::SortBy { key: 0, payload: 1, has_payload: true, tag: 2 },
             OpV1::If { cond_reg: 0, then_len: 0, else_len: 0 },
             OpV1::Repeat { fuel: 1, cond_reg: 0, body_len: 0 },
@@ -1707,6 +1728,9 @@ fn test_step4_rejections_and_peephole() -> Result<(), String> {
             OpV1::SetBinImm { dst: 2, op: BinOpV1::And, a: 0, imm: -1 },
             OpV1::SetBinImm { dst: 2, op: BinOpV1::Or, a: 0, imm: 0 },
             OpV1::SetBinImm { dst: 2, op: BinOpV1::Xor, a: 0, imm: 0 },
+            OpV1::SetBinImm { dst: 2, op: BinOpV1::Q16MulWide, a: 0, imm: 65536 },
+            OpV1::SetBinImm { dst: 2, op: BinOpV1::Q16MulWide, a: 0, imm: 0 },
+            OpV1::SetBinImm { dst: 2, op: BinOpV1::Q16MulWide, a: 0, imm: 32768 },
             OpV1::SetBin { dst: 2, op: BinOpV1::Sub, a: 0, b: 0 },
             OpV1::SetBin { dst: 2, op: BinOpV1::Xor, a: 0, b: 0 },
             OpV1::SetBin { dst: 2, op: BinOpV1::And, a: 0, b: 0 },
@@ -1991,6 +2015,572 @@ fn test_step5_contracts_registers_steps_and_sourcebeat() -> Result<(), String> {
     Ok(())
 }
 
+// ============================================================================
+// Suite 7: Step 6 (`Q16MulWide`, `MapSelect`, & 14-Region Black-Hole Orbit Fit)
+// ============================================================================
+
+fn ref_blackhole_orbit_beat(
+    prev_x: &[i64],
+    prev_y: &[i64],
+    prev_vx: &[i64],
+    prev_vy: &[i64],
+) -> (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>, i64) {
+    const HORIZON_R2: i64 = 32_768; // 0.5
+    const NEAR_R2: i64 = 98_304;    // 1.5
+    const MID_R2: i64 = 294_912;    // 4.5
+    const K_NEAR: i64 = 8_192;      // 0.125
+    const K_MID: i64 = 4_096;       // 0.0625
+    const K_FAR: i64 = 1_024;       // 0.015625
+    const DT: i64 = 16_384;         // 0.25
+
+    let q16 = |a: i64, b: i64| -> i64 { ((a as i128) * (b as i128)).div_euclid(65536i128) as i64 };
+    let n = prev_x.len();
+    let mut out_x = Vec::with_capacity(n);
+    let mut out_y = Vec::with_capacity(n);
+    let mut out_vx = Vec::with_capacity(n);
+    let mut out_vy = Vec::with_capacity(n);
+    let mut post_inside: i64 = 0;
+
+    for i in 0..n {
+        let px = prev_x[i];
+        let py = prev_y[i];
+        let pvx = prev_vx[i];
+        let pvy = prev_vy[i];
+        let r2 = q16(px, px).wrapping_add(q16(py, py));
+        let k = if r2 < NEAR_R2 {
+            K_NEAR
+        } else if r2 < MID_R2 {
+            K_MID
+        } else {
+            K_FAR
+        };
+        let ax = q16(px.wrapping_neg(), k);
+        let ay = q16(py.wrapping_neg(), k);
+        let nvx = if r2 < HORIZON_R2 { 0 } else { pvx.wrapping_add(ax) };
+        let nvy = if r2 < HORIZON_R2 { 0 } else { pvy.wrapping_add(ay) };
+        let nx = px.wrapping_add(q16(nvx, DT));
+        let ny = py.wrapping_add(q16(nvy, DT));
+        let post_r2 = q16(nx, nx).wrapping_add(q16(ny, ny));
+        if post_r2 < HORIZON_R2 {
+            post_inside = post_inside.wrapping_add(1);
+        }
+        out_x.push(nx);
+        out_y.push(ny);
+        out_vx.push(nvx);
+        out_vy.push(nvy);
+    }
+    (out_x, out_y, out_vx, out_vy, post_inside)
+}
+
+fn test_step6_q16_mul_wide_map_select_and_blackhole_orbit() -> Result<(), String> {
+    // 7a. `Q16MulWide` exhaustive 15x15 edge grid + identities + floor rounding + non-assoc & negation witnesses
+    {
+        let edges: [i64; 15] = [
+            0, 1, -1, 128, 256, 32_768, -32_768, 65_536, -65_536, 65_537, -65_537,
+            131_072, 1i64 << 31, i64::MAX, i64::MIN,
+        ];
+        for &a in &edges {
+            if total_q16_mul_wide(a, 65_536) != a || total_q16_mul_wide(65_536, a) != a {
+                return Err(format!("Q16MulWide identity 65536 failed on {a}"));
+            }
+            if total_q16_mul_wide(a, 0) != 0 || total_q16_mul_wide(0, a) != 0 {
+                return Err(format!("Q16MulWide zero absorption failed on {a}"));
+            }
+            for &b in &edges {
+                let got = total_q16_mul_wide(a, b);
+                let exp = ref_eval_bin(BinOpV1::Q16MulWide, a, b);
+                if got != exp {
+                    return Err(format!("Q16MulWide({a}, {b}) mismatch: got={got} exp={exp}"));
+                }
+                if total_q16_mul_wide(b, a) != got {
+                    return Err(format!("Q16MulWide commutativity failed on ({a}, {b})"));
+                }
+            }
+        }
+        // Specific floor-toward--inf & 128-bit wrap spots
+        let exact_checks = [
+            (-1i64, 1i64, -1i64),
+            (-1, 32_768, -1),
+            (-1, 65_536, -1),
+            (-1, 65_537, -2),
+            (1, 32_768, 0),
+            (i64::MIN, i64::MIN, 0),
+            (i64::MIN, i64::MAX, 1i64 << 47),
+            (i64::MAX, i64::MAX, -(1i64 << 48)),
+        ];
+        for &(a, b, exp) in &exact_checks {
+            let got = total_q16_mul_wide(a, b);
+            if got != exp {
+                return Err(format!("Q16MulWide exact check ({a}, {b}) failed: got={got} exp={exp}"));
+            }
+        }
+        // Non-associativity witness & negation non-distribution witness
+        let lhs_assoc = total_q16_mul_wide(total_q16_mul_wide(256, 128), 131_072);
+        let rhs_assoc = total_q16_mul_wide(256, total_q16_mul_wide(128, 131_072));
+        if lhs_assoc != 0 || rhs_assoc != 1 {
+            return Err(format!("Q16MulWide non-assoc witness mismatch: lhs={lhs_assoc} rhs={rhs_assoc}"));
+        }
+        let neg_inside = total_q16_mul_wide(-1, 32_768);
+        let neg_outside = total_q16_mul_wide(1, 32_768).wrapping_neg();
+        if neg_inside != -1 || neg_outside != 0 {
+            return Err(format!("Q16MulWide negation witness mismatch: inside={neg_inside} outside={neg_outside}"));
+        }
+        // Peephole rules for Q16MulWide (65536 -> Copy, 0 -> SetConst(0), 32768 -> unchanged)
+        if simplify_scalar_op(OpV1::SetBinImm { dst: 4, op: BinOpV1::Q16MulWide, a: 2, imm: 65_536 })
+            != (OpV1::SetUn { dst: 4, op: UnOpV1::Copy, src: 2 })
+        {
+            return Err("simplify_scalar_op did not fold Q16MulWide(_, 65536) to Copy".into());
+        }
+        if simplify_scalar_op(OpV1::SetBinImm { dst: 4, op: BinOpV1::Q16MulWide, a: 2, imm: 0 })
+            != (OpV1::SetConst { dst: 4, val: 0 })
+        {
+            return Err("simplify_scalar_op did not fold Q16MulWide(_, 0) to SetConst(0)".into());
+        }
+        let half_op = OpV1::SetBinImm { dst: 4, op: BinOpV1::Q16MulWide, a: 2, imm: 32_768 };
+        if simplify_scalar_op(half_op) != half_op {
+            return Err("simplify_scalar_op unexpectedly rewrote Q16MulWide(_, 32768)".into());
+        }
+    }
+
+    // 7b. `MapSelect`: all 8 in-place aliasing patterns, zero-padded short inputs, masks, non-interference & OOB rejection
+    {
+        // Disjoint with short cond, short t, short f + exact masks & span==1
+        let mut a = Arena::new();
+        a.push_sentinel_gap(2, 0x5511_0000);
+        a.add_region(0, &[1, 0, -5, 0]);                 // short cond (len 4 -> k=4,5 pad 0 -> choose f!)
+        a.add_region(1, &[100, 200, 300]);               // short t (len 3)
+        a.add_region(2, &[10, 20, 30, 40, 50]);          // short f (len 5 -> k=5 pads 0!)
+        a.add_filled(3, 6, -999);                        // dst (len 6)
+        a.add_region(4, &[777, 888, 999]);               // untouched bystander
+        a.push_sentinel_gap(2, 0x5522_0000);
+
+        let p_disj = [OpV1::MapSelect { dst: 3, cond: 0, t: 1, f: 2 }];
+        let mut regs = [0x1234i64; MAX_REGS];
+        let (steps, work, fuel, rm, wm) = assert_matches_ref("mapselect-disjoint-short", &p_disj, &mut a, &mut regs)?;
+        let exp_rm = (1u16 << 0) | (1u16 << 1) | (1u16 << 2);
+        let exp_wm = 1u16 << 3;
+        if steps != 7 || work != 7 || fuel || rm != exp_rm || wm != exp_wm {
+            return Err(format!("MapSelect disjoint cert mismatch: steps={steps} work={work} rm={rm:#x} wm={wm:#x}"));
+        }
+        // k=0: c=1->t[0]=100, k=1: c=0->f[1]=20, k=2: c=-5->t[2]=300, k=3: c=0->f[3]=40, k=4: pad c=0->f[4]=50, k=5: pad c=0->pad f=0
+        if a.slice(3) != [100, 20, 300, 40, 50, 0] || a.slice(4) != [777, 888, 999] {
+            return Err(format!("MapSelect disjoint output mismatch: {:?}", a.slice(3)));
+        }
+
+        // Selected missing true-branch element + in-place `dst == cond` with unequal lengths:
+        // D=C=[1, -1, 0], T=[7], F=[3, 4, 5] -> k=1 has cond=-1 != 0 and missing T[1] -> pads 0 -> [7, 0, 5]!
+        {
+            let mut a_miss_t = Arena::new();
+            a_miss_t.add_region(0, &[1, -1, 0]);
+            a_miss_t.add_region(1, &[7]);
+            a_miss_t.add_region(2, &[3, 4, 5]);
+            let mut r_mt = [0i64; MAX_REGS];
+            assert_matches_ref(
+                "mapselect-inplace-missing-t",
+                &[OpV1::MapSelect { dst: 0, cond: 0, t: 1, f: 2 }],
+                &mut a_miss_t,
+                &mut r_mt,
+            )?;
+            if a_miss_t.slice(0) != [7, 0, 5] {
+                return Err(format!("MapSelect selected missing-t mismatch: {:?}", a_miss_t.slice(0)));
+            }
+        }
+
+        // All 7 non-disjoint in-place aliasing patterns (dst==cond, dst==t, dst==f, pairs, all-4) + empty dst
+        let alias_cases: [(&str, OpV1); 8] = [
+            ("mapselect-dst-eq-cond", OpV1::MapSelect { dst: 0, cond: 0, t: 1, f: 2 }),
+            ("mapselect-dst-eq-t", OpV1::MapSelect { dst: 1, cond: 0, t: 1, f: 2 }),
+            ("mapselect-dst-eq-f", OpV1::MapSelect { dst: 2, cond: 0, t: 1, f: 2 }),
+            ("mapselect-dst-eq-cond-t", OpV1::MapSelect { dst: 0, cond: 0, t: 0, f: 2 }),
+            ("mapselect-dst-eq-cond-f", OpV1::MapSelect { dst: 0, cond: 0, t: 1, f: 0 }),
+            ("mapselect-dst-eq-t-f", OpV1::MapSelect { dst: 1, cond: 0, t: 1, f: 1 }),
+            ("mapselect-all-same", OpV1::MapSelect { dst: 0, cond: 0, t: 0, f: 0 }),
+            ("mapselect-cond-eq-t", OpV1::MapSelect { dst: 3, cond: 0, t: 0, f: 2 }),
+        ];
+        for &(label, op) in &alias_cases {
+            let mut aa = Arena::new();
+            aa.push_sentinel_gap(1, 0x6001);
+            aa.add_region(0, &[0, 7, -3, 0, 9]);
+            aa.add_region(1, &[11, 22, 33, 44, 55]);
+            aa.add_region(2, &[-11, -22, -33, -44, -55]);
+            aa.add_filled(3, 5, 999);
+            aa.push_sentinel_gap(1, 0x6002);
+            let mut r = [0i64; MAX_REGS];
+            let (st, wk, _, _, _) = assert_matches_ref(label, &[op], &mut aa, &mut r)?;
+            if st != 6 || wk != 6 {
+                return Err(format!("{label}: expected steps=work=6, got st={st} wk={wk}"));
+            }
+        }
+        // Empty dst (len=0 -> steps=1, span=1)
+        let mut a_empty = Arena::new();
+        a_empty.add_region(0, &[1, 0]);
+        a_empty.add_region(1, &[10, 20]);
+        a_empty.add_region(2, &[30, 40]);
+        a_empty.add_filled(3, 0, 0);
+        let mut r_empty = [0i64; MAX_REGS];
+        let (se, we, _, _, _) = assert_matches_ref(
+            "mapselect-empty-dst",
+            &[OpV1::MapSelect { dst: 3, cond: 0, t: 1, f: 2 }],
+            &mut a_empty,
+            &mut r_empty,
+        )?;
+        if se != 1 || we != 1 {
+            return Err(format!("MapSelect empty dst expected 1/1, got {se}/{we}"));
+        }
+
+        // Non-interference: mutating bystander region 4 does not change MapSelect output on dst 3
+        let mut ni1 = Arena::new();
+        ni1.add_region(0, &[1, 0, 1]);
+        ni1.add_region(1, &[10, 20, 30]);
+        ni1.add_region(2, &[40, 50, 60]);
+        ni1.add_filled(3, 3, -1);
+        ni1.add_region(4, &[111, 222, 333]);
+        let mut ni2 = Arena::new();
+        ni2.add_region(0, &[1, 0, 1]);
+        ni2.add_region(1, &[10, 20, 30]);
+        ni2.add_region(2, &[40, 50, 60]);
+        ni2.add_filled(3, 3, 9999); // different old dst (MapSelect overwrites dst without reading it!)
+        ni2.add_region(4, &[-999, -888, -777]);
+        let mut rn1 = [0i64; MAX_REGS];
+        let mut rn2 = [55i64; MAX_REGS];
+        assert_matches_ref("mapselect-ni-1", &p_disj, &mut ni1, &mut rn1)?;
+        assert_matches_ref("mapselect-ni-2", &p_disj, &mut ni2, &mut rn2)?;
+        if ni1.slice(3) != ni2.slice(3) || ni1.slice(3) != [10, 50, 30] {
+            return Err("MapSelect non-interference failed".into());
+        }
+
+        // Negative rejections: OOB region indices on dst, cond, t, f -> RejectV1::BadOp with zero mutation
+        let mut ab = Arena::new();
+        ab.add_region(0, &[1, 2]);
+        let mut rb = [7i64; MAX_REGS];
+        for (lbl, bad_op) in [
+            ("mapselect-bad-dst", OpV1::MapSelect { dst: 16, cond: 0, t: 0, f: 0 }),
+            ("mapselect-bad-cond", OpV1::MapSelect { dst: 0, cond: 16, t: 0, f: 0 }),
+            ("mapselect-bad-t", OpV1::MapSelect { dst: 0, cond: 0, t: 16, f: 0 }),
+            ("mapselect-bad-f", OpV1::MapSelect { dst: 0, cond: 0, t: 0, f: 16 }),
+        ] {
+            assert_rejected(lbl, &[bad_op], &ab.regions, &mut ab.mem, &mut rb, RejectV1::BadOp)?;
+        }
+    }
+
+    // 7c. Full 14-Region Black-Hole Symplectic Orbit (`blockc/examples/blackhole_q16.block`)
+    //     + Post-Step Inside-Horizon `Reduce(Add)` Fit Against `MAX_REGIONS = 16`!
+    //
+    // Region allocation (14 active regions <= 16; R14 & R15 remain completely unused spare regions):
+    //   R0..R3  = committed RO inputs: prev_x, prev_y, prev_vx, prev_vy (NEVER written!)
+    //   R4..R7  = private outputs:     out_x,  out_y,  out_vx,  out_vy
+    //   R8..R13 = private scratch:     r2/hmask, k, tmp_a, tmp_b/zero, post_r2/mask, tmp_c
+    //   R14..R15 = unused spare regions (filled with sentinel values, verified untouched)
+    //   Scalar regs: r0 (const broadcast temp), r31 (post-step inside-horizon count via Reduce(Add))
+    {
+        const HORIZON_R2: i64 = 32_768; // 0.5
+        const NEAR_R2: i64 = 98_304;    // 1.5
+        const MID_R2: i64 = 294_912;    // 4.5
+        const K_NEAR: i64 = 8_192;      // 0.125
+        const K_MID: i64 = 4_096;       // 0.0625
+        const K_FAR: i64 = 1_024;       // 0.015625
+        const DT: i64 = 16_384;         // 0.25
+
+        let orbit_prog = [
+            // 1. r2 (R8) = prev_x^2 + prev_y^2
+            OpV1::MapBin { dst: 8, a: 0, b: 0, op: BinOpV1::Q16MulWide },
+            OpV1::MapBin { dst: 9, a: 1, b: 1, op: BinOpV1::Q16MulWide },
+            OpV1::MapBin { dst: 8, a: 8, b: 9, op: BinOpV1::Add },
+            // 2. k_mid_or_far (R10) = if r2 < MID_R2 { K_MID } else { K_FAR }
+            OpV1::SetConst { dst: 0, val: MID_R2 },
+            OpV1::Fill { dst: 9, val_reg: 0 },
+            OpV1::MapBin { dst: 9, a: 8, b: 9, op: BinOpV1::LtS },
+            OpV1::SetConst { dst: 0, val: K_MID },
+            OpV1::Fill { dst: 10, val_reg: 0 },
+            OpV1::SetConst { dst: 0, val: K_FAR },
+            OpV1::Fill { dst: 11, val_reg: 0 },
+            OpV1::MapSelect { dst: 10, cond: 9, t: 10, f: 11 },
+            // 3. k (R9) = if r2 < NEAR_R2 { K_NEAR } else { k_mid_or_far }
+            OpV1::SetConst { dst: 0, val: NEAR_R2 },
+            OpV1::Fill { dst: 9, val_reg: 0 },
+            OpV1::MapBin { dst: 9, a: 8, b: 9, op: BinOpV1::LtS },
+            OpV1::SetConst { dst: 0, val: K_NEAR },
+            OpV1::Fill { dst: 11, val_reg: 0 },
+            OpV1::MapSelect { dst: 9, cond: 9, t: 11, f: 10 },
+            // 4. horizon_mask (R8) = (r2 < HORIZON_R2); zero vector in R11
+            OpV1::SetConst { dst: 0, val: HORIZON_R2 },
+            OpV1::Fill { dst: 10, val_reg: 0 },
+            OpV1::MapBin { dst: 8, a: 8, b: 10, op: BinOpV1::LtS },
+            OpV1::SetConst { dst: 0, val: 0 },
+            OpV1::Fill { dst: 11, val_reg: 0 },
+            // 5. step_vx: out_vx (R6) = if horizon_mask { 0 } else { prev_vx + q16(-prev_x, k) }
+            OpV1::MapUn { dst: 10, src: 0, op: UnOpV1::Neg },
+            OpV1::MapBin { dst: 10, a: 10, b: 9, op: BinOpV1::Q16MulWide },
+            OpV1::MapBin { dst: 10, a: 2, b: 10, op: BinOpV1::Add },
+            OpV1::MapSelect { dst: 6, cond: 8, t: 11, f: 10 },
+            // 6. step_vy: out_vy (R7) = if horizon_mask { 0 } else { prev_vy + q16(-prev_y, k) }
+            OpV1::MapUn { dst: 10, src: 1, op: UnOpV1::Neg },
+            OpV1::MapBin { dst: 10, a: 10, b: 9, op: BinOpV1::Q16MulWide },
+            OpV1::MapBin { dst: 10, a: 3, b: 10, op: BinOpV1::Add },
+            OpV1::MapSelect { dst: 7, cond: 8, t: 11, f: 10 },
+            // 7. step_x / step_y: out_x (R4) = prev_x + q16(out_vx, DT), out_y (R5) = prev_y + q16(out_vy, DT)
+            OpV1::SetConst { dst: 0, val: DT },
+            OpV1::Fill { dst: 10, val_reg: 0 },
+            OpV1::MapBin { dst: 12, a: 6, b: 10, op: BinOpV1::Q16MulWide },
+            OpV1::MapBin { dst: 4, a: 0, b: 12, op: BinOpV1::Add },
+            OpV1::MapBin { dst: 12, a: 7, b: 10, op: BinOpV1::Q16MulWide },
+            OpV1::MapBin { dst: 5, a: 1, b: 12, op: BinOpV1::Add },
+            // 8. Post-step inside-horizon count: r31 = Reduce(Add, (out_x^2 + out_y^2) < HORIZON_R2)
+            OpV1::MapBin { dst: 12, a: 4, b: 4, op: BinOpV1::Q16MulWide },
+            OpV1::MapBin { dst: 13, a: 5, b: 5, op: BinOpV1::Q16MulWide },
+            OpV1::MapBin { dst: 12, a: 12, b: 13, op: BinOpV1::Add },
+            OpV1::SetConst { dst: 0, val: HORIZON_R2 },
+            OpV1::Fill { dst: 13, val_reg: 0 },
+            OpV1::MapBin { dst: 12, a: 12, b: 13, op: BinOpV1::LtS },
+            OpV1::Reduce { dst_reg: 31, src: 12, op: RedOp::Add },
+        ];
+
+        if orbit_prog.len() > MAX_PROG_OPS {
+            return Err("blackhole orbit program exceeded MAX_PROG_OPS".into());
+        }
+
+        // 8 diverse bodies across all 4 regimes (horizon, near, mid, far, negative odd-half rounding,
+        // plus body #7 starting just outside horizon at r2=0.5625 and plunging inside on beat 1!)
+        let mut cur_x: Vec<i64> = vec![
+            16_384,   // 0.25 (inside horizon, r2=0.0625)
+            65_536,   // 1.00 (near, r2=1.0)
+            -65_536,  // -1.00 (near, negative)
+            131_072,  // 2.00 (mid, r2=4.0)
+            -131_072, // -2.00 (mid)
+            196_608,  // 3.00 (far, r2=9.0)
+            -1,       // tiny negative coord exercising floor rounding (-(-1)*k vs -1*k)
+            49_152,   // 0.75 (outside horizon r2=0.5625, diving inward with vx=-2.0 -> inside on beat 1!)
+        ];
+        let mut cur_y: Vec<i64> = vec![
+            0,
+            0,
+            32_768,   // 0.50 (r2=1.25 < NEAR_R2)
+            0,
+            65_536,   // 1.00 (r2=5.0 >= MID_R2 -> far!)
+            65_536,   // 1.00 (r2=10.0 -> far)
+            32_768,   // 0.50 (r2=0.25 -> inside horizon)
+            0,
+        ];
+        let mut cur_vx: Vec<i64> = vec![
+            16_384,
+            0,
+            16_384,
+            -8_192,
+            12_288,
+            -4_096,
+            9_999,
+            -131_072, // -2.0 inward plunge!
+        ];
+        let mut cur_vy: Vec<i64> = vec![
+            -16_384,
+            49_152,
+            -32_768,
+            32_768,
+            -24_576,
+            16_384,
+            -9_999,
+            0,
+        ];
+
+        let mut saw_falling_in = false;
+        for beat in 1..=5 {
+            let nrows = cur_x.len();
+            let mut arena = Arena::new();
+            arena.push_sentinel_gap(2, 0x0B01_0000 + beat);
+            arena.add_region(0, &cur_x);
+            arena.add_region(1, &cur_y);
+            arena.add_region(2, &cur_vx);
+            arena.add_region(3, &cur_vy);
+            for r in 4..14 {
+                arena.add_filled(r, nrows, -7777);
+            }
+            // Spare regions R14 & R15 stay unused (proving 14 <= MAX_REGIONS = 16 with 2 spare!)
+            arena.add_region(14, &[0x1414, 0x1415]);
+            arena.add_region(15, &[0x1515, 0x1516]);
+            arena.push_sentinel_gap(2, 0x0B02_0000 + beat);
+
+            let cert = certify_prog_v1_checked(&orbit_prog, &arena.regions, arena.mem.len())
+                .map_err(|e| format!("blackhole beat {beat} cert failed: {}", fmt_reject(e)))?;
+            // All 4 committed inputs R0..R3 MUST be read-only (never written), and R14..R15 untouched!
+            if (cert.writes_mask & 0x000F) != 0 {
+                return Err(format!("blackhole beat {beat} wrote to RO committed input regions: wm={:#06x}", cert.writes_mask));
+            }
+            if (cert.reads_mask & 0x000F) != 0x000F {
+                return Err(format!("blackhole beat {beat} missing RO input reads: rm={:#06x}", cert.reads_mask));
+            }
+            if ((cert.reads_mask | cert.writes_mask) & 0xC000) != 0 {
+                return Err(format!("blackhole beat {beat} touched spare R14/R15: rm={:#06x} wm={:#06x}", cert.reads_mask, cert.writes_mask));
+            }
+            let active_regions = (cert.reads_mask | cert.writes_mask).count_ones();
+            if active_regions != 14 || active_regions as usize > MAX_REGIONS {
+                return Err(format!("blackhole expected exactly 14 active regions <= 16, got {active_regions}"));
+            }
+            if cert.reg_writes_mask != ((1u32 << 0) | (1u32 << 31)) {
+                return Err(format!("blackhole reg_writes_mask mismatch: {:#010x}", cert.reg_writes_mask));
+            }
+
+            let mut regs = [0i64; MAX_REGS];
+            regs[31] = 9999; // dirty sentinel to verify Reduce(Add) overwrites r31 cleanly
+            let (steps, work, fuel, _, _) =
+                assert_matches_ref(&format!("blackhole-orbit-beat-{beat}"), &orbit_prog, &mut arena, &mut regs)?;
+            if fuel || steps != work {
+                return Err(format!("blackhole beat {beat} unexpected fuel={fuel} steps={steps} work={work}"));
+            }
+
+            // Compare against independent Rust Q16.16 physics reference
+            let (ex, ey, evx, evy, ecount) = ref_blackhole_orbit_beat(&cur_x, &cur_y, &cur_vx, &cur_vy);
+            if arena.slice(4) != ex.as_slice()
+                || arena.slice(5) != ey.as_slice()
+                || arena.slice(6) != evx.as_slice()
+                || arena.slice(7) != evy.as_slice()
+                || regs[31] != ecount
+            {
+                return Err(format!(
+                    "blackhole beat {beat} physics oracle mismatch: got count={} exp count={ecount}",
+                    regs[31]
+                ));
+            }
+            // Committed inputs R0..R3 and spare R14..R15 MUST be 100% preserved
+            if arena.slice(0) != cur_x.as_slice()
+                || arena.slice(1) != cur_y.as_slice()
+                || arena.slice(2) != cur_vx.as_slice()
+                || arena.slice(3) != cur_vy.as_slice()
+                || arena.slice(14) != [0x1414, 0x1415]
+                || arena.slice(15) != [0x1515, 0x1516]
+            {
+                return Err(format!("blackhole beat {beat} mutated RO inputs or spare R14/R15"));
+            }
+            if beat == 1 {
+                // Verify row 7 explicitly crossed the horizon cutoff (36864 -> 3364 < 32768)
+                // and total post-step inside count rose from 2 -> 3!
+                let pre_r2_7 = total_q16_mul_wide(cur_x[7], cur_x[7])
+                    .wrapping_add(total_q16_mul_wide(cur_y[7], cur_y[7]));
+                let post_r2_7 = total_q16_mul_wide(arena.slice(4)[7], arena.slice(4)[7])
+                    .wrapping_add(total_q16_mul_wide(arena.slice(5)[7], arena.slice(5)[7]));
+                if pre_r2_7 != 36_864
+                    || post_r2_7 != 3_364
+                    || arena.slice(6)[7] != -137_216
+                    || arena.slice(4)[7] != 14_848
+                    || ecount != 3
+                {
+                    return Err(format!(
+                        "blackhole beat 1 crossing check failed: pre_r2={pre_r2_7} post_r2={post_r2_7} vx7={} x7={} count={ecount}",
+                        arena.slice(6)[7],
+                        arena.slice(4)[7],
+                    ));
+                }
+                saw_falling_in = true;
+            }
+            // Atomic commit switch to next beat snapshot
+            cur_x = ex;
+            cur_y = ey;
+            cur_vx = evx;
+            cur_vy = evy;
+        }
+        if !saw_falling_in {
+            return Err("blackhole test did not observe post-step horizon crossing".into());
+        }
+
+        // Targeted exact-threshold, negation-before-multiply & 128-bit wide-product rows on `orbit_prog`:
+        //   Row 0: (32768, 32768), v=(0, 0)       -> r2 == HORIZON_R2 (32768) -> NOT inside, vx'=vy'=-4096
+        //   Row 1: (80265, 0), v=(0, 0)           -> floor(80265^2/65536) == NEAR_R2 (98304) -> chooses K_MID (4096)
+        //   Row 2: (98304, 98304), v=(0, 0)       -> r2 == MID_R2 (294912) -> chooses K_FAR (1024)
+        //   Row 3: (1, 65536), v=(0, 0)           -> outside horizon, vx' = q16(-1, 8192) = -1 (NOT 0!)
+        //   Row 4: (2^32, 0), v=(0, 0)            -> wide 128-bit square 2^48 -> far force, x'=2^32-2^24 (legacy wraps to 0!)
+        //   Row 5: (65536, 0), v=(-122880,131072) -> lands exactly on (32768, 32768), post_r2 == HORIZON_R2 -> count += 0!
+        {
+            let bx: [i64; 6] = [32_768, 80_265, 98_304, 1, 1i64 << 32, 65_536];
+            let by: [i64; 6] = [32_768, 0, 98_304, 65_536, 0, 0];
+            let bvx: [i64; 6] = [0, 0, 0, 0, 0, -122_880];
+            let bvy: [i64; 6] = [0, 0, 0, 0, 0, 131_072];
+            let mut ab = Arena::new();
+            ab.add_region(0, &bx);
+            ab.add_region(1, &by);
+            ab.add_region(2, &bvx);
+            ab.add_region(3, &bvy);
+            for r in 4..14 {
+                ab.add_filled(r, 6, -5555);
+            }
+            let mut rb = [0i64; MAX_REGS];
+            rb[31] = 777;
+            assert_matches_ref("blackhole-orbit-thresholds-and-wide", &orbit_prog, &mut ab, &mut rb)?;
+            let (ex, ey, evx, evy, ecount) = ref_blackhole_orbit_beat(&bx, &by, &bvx, &bvy);
+            if ab.slice(4) != ex.as_slice()
+                || ab.slice(5) != ey.as_slice()
+                || ab.slice(6) != evx.as_slice()
+                || ab.slice(7) != evy.as_slice()
+                || rb[31] != ecount
+            {
+                return Err("blackhole threshold/wide-product physics oracle mismatch".into());
+            }
+            // Explicit expected distinctions for every single boundary row!
+            if ab.slice(6)[0] != -4_096 || ab.slice(7)[0] != -4_096 {
+                return Err(format!("horizon equality row 0 failed: vx={} vy={}", ab.slice(6)[0], ab.slice(7)[0]));
+            }
+            if ab.slice(6)[1] != total_q16_mul_wide(-80_265, 4_096) {
+                return Err(format!("NEAR_R2 equality row 1 did not pick K_MID: vx={}", ab.slice(6)[1]));
+            }
+            if ab.slice(6)[2] != total_q16_mul_wide(-98_304, 1_024) {
+                return Err(format!("MID_R2 equality row 2 did not pick K_FAR: vx={}", ab.slice(6)[2]));
+            }
+            if ab.slice(6)[3] != -1 {
+                return Err(format!("negation-before-mul row 3 expected vx=-1, got {}", ab.slice(6)[3]));
+            }
+            if ab.slice(4)[4] != ((1i64 << 32) - (1i64 << 24)) {
+                return Err(format!("wide-product 2^32 row 4 expected x=2^32-2^24, got {}", ab.slice(4)[4]));
+            }
+            if ab.slice(4)[5] != 32_768
+                || ab.slice(5)[5] != 32_768
+                || ab.slice(12) != [1, 0, 0, 0, 0, 0]
+                || rb[31] != 1
+            {
+                return Err(format!(
+                    "post-step horizon-equality row 5 failed: pos=({},{}) post_mask={:?} count={}",
+                    ab.slice(4)[5],
+                    ab.slice(5)[5],
+                    ab.slice(12),
+                    rb[31],
+                ));
+            }
+            // Also verify row 5 solo gives r31 == 0 (exact boundary post_r2 == HORIZON_R2 is outside strict `<`)
+            let mut a5 = Arena::new();
+            a5.add_region(0, &[65_536]);
+            a5.add_region(1, &[0]);
+            a5.add_region(2, &[-122_880]);
+            a5.add_region(3, &[131_072]);
+            for r in 4..14 {
+                a5.add_filled(r, 1, -5555);
+            }
+            let mut r5 = [0i64; MAX_REGS];
+            r5[31] = 777;
+            assert_matches_ref("blackhole-orbit-row5-horizon-eq-solo", &orbit_prog, &mut a5, &mut r5)?;
+            if a5.slice(4) != [32_768] || a5.slice(5) != [32_768] || r5[31] != 0 {
+                return Err(format!(
+                    "solo horizon-equality row 5 failed: pos=({:?},{:?}) count={}",
+                    a5.slice(4),
+                    a5.slice(5),
+                    r5[31],
+                ));
+            }
+        }
+
+        // Zero-body control: nrows = 0 -> r31 MUST be 0 (not dirty 9999), 14 empty regions certified!
+        let mut a0 = Arena::new();
+        for r in 0..14 {
+            a0.add_filled(r, 0, 0);
+        }
+        let mut r0 = [0i64; MAX_REGS];
+        r0[31] = 9999;
+        assert_matches_ref("blackhole-orbit-nrows-0", &orbit_prog, &mut a0, &mut r0)?;
+        if r0[31] != 0 {
+            return Err(format!("blackhole nrows=0 expected r31=0, got {}", r0[31]));
+        }
+    }
+
+    println!("  [PASS] v1-7. Step 6 (`Q16MulWide`, `MapSelect` x8 aliasing, 14-region Black-Hole Orbit x5 beats <= 16 regions) verified.");
+    Ok(())
+}
+
 pub fn run_all_v1_tests() -> Result<(), String> {
     println!("=== [blockc test-v1] Verified IR v1 Runtime & Whole-Program Differential Oracle ===");
     test_step2_sortby()?;
@@ -1999,6 +2589,7 @@ pub fn run_all_v1_tests() -> Result<(), String> {
     test_step4_control_flow_fuel_composition_and_noninterference()?;
     test_step4_rejections_and_peephole()?;
     test_step5_contracts_registers_steps_and_sourcebeat()?;
-    println!("=== [blockc test-v1] ALL 6 IR V1 TEST SUITES PASSED ===");
+    test_step6_q16_mul_wide_map_select_and_blackhole_orbit()?;
+    println!("=== [blockc test-v1] ALL 7 IR V1 TEST SUITES PASSED ===");
     Ok(())
 }

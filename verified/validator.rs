@@ -1509,6 +1509,10 @@ fn bitset_set(bits: &mut [u64; 64], idx: usize)
 // 6. Main Total Validator (`validate_block`, 100% Gate 8 Total)
 // ---------------------------------------------------------------------------
 
+/// Main total validator (`validate_block`, 100% Gate 8 Total).
+/// Proves BOTH soundness (`Ok ==> spec_stream_valid && spec_stream_branches_aligned && ...`)
+/// AND completeness (`1 <= len <= MAX_BLOCK_BYTES && 1 <= max_insns <= MAX_BLOCK_INSNS
+/// && spec_stream_valid && spec_stream_branches_aligned ==> Ok`).
 pub fn validate_block(code: &[u8], max_insns: usize) -> (res: Result<BlockReport, ValidateErr>)
     ensures
         code.len() == 0 ==> res == Err(ValidateErr::Empty),
@@ -1517,6 +1521,10 @@ pub fn validate_block(code: &[u8], max_insns: usize) -> (res: Result<BlockReport
             ==> res == Err(ValidateErr::BudgetZero),
         (code.len() > 0 && code.len() <= MAX_BLOCK_BYTES && max_insns > MAX_BLOCK_INSNS)
             ==> res == Err(ValidateErr::BudgetTooLarge),
+        (1 <= code.len() <= MAX_BLOCK_BYTES
+            && 1 <= max_insns <= MAX_BLOCK_INSNS
+            && spec_stream_valid(code@, 0, max_insns as int)
+            && spec_stream_branches_aligned(code@, 0)) ==> res is Ok,
         res is Ok ==> {
             let r = res->Ok_0;
             &&& r.byte_len == code.len()
@@ -1574,6 +1582,8 @@ pub fn validate_block(code: &[u8], max_insns: usize) -> (res: Result<BlockReport
                 && spec_stream_valid(code@, 0, max_insns as int)
             ),
             uses_avx2 == spec_prefix_uses_avx2(code@, 0, pos as int),
+            (spec_stream_valid(code@, 0, max_insns as int) && !terminated) ==>
+                spec_stream_valid(code@, pos as int, (max_insns - insns) as int),
             forall|j: int| 0 <= j < MAX_BLOCK_BYTES ==>
                 spec_bitset_contains(starts@, j) == spec_prefix_is_start(code@, 0, pos as int, j),
         decreases code.len() - pos,
@@ -1640,6 +1650,7 @@ pub fn validate_block(code: &[u8], max_insns: usize) -> (res: Result<BlockReport
             1 <= max_insns <= MAX_BLOCK_INSNS,
             spec_stream_valid(code@, 0, max_insns as int),
             spec_prefix_branches_aligned(code@, 0, pos2 as int),
+            spec_stream_branches_aligned(code@, 0) ==> spec_stream_branches_aligned(code@, pos2 as int),
             forall|j: int| 0 <= j < MAX_BLOCK_BYTES ==>
                 spec_bitset_contains(starts@, j) == spec_stream_is_start(code@, 0, j),
         decreases code.len() - pos2,

@@ -511,7 +511,7 @@ fn build_kernel_variant(
         .cloned()
         .collect();
     for (cname, rpath) in rlibs {
-        if cname == "slots" || cname == "block_ir" || cname == "block_ir_v1" || cname == "block_emit" || cname == "system_isolation" {
+        if cname == "slots" || cname == "block_ir" || cname == "block_ir_v1" || cname == "block_emit" || cname == "beat_pub" || cname == "block_emit_v1" || cname == "system_isolation" {
             continue; // HAL links compact Layer-0 crates including sha256 + sys_gov (never heavy SysState!)
         }
         hal_args.push("--extern".into());
@@ -783,7 +783,7 @@ fn run_pipeline_inner(
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), floor("build/cost_gate")?),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), floor("build/ecs_graph")?),
     ];
-    let os_verified_crates: [(&str, PathBuf, usize, &[&str]); 13] = [
+    let os_verified_crates: [(&str, PathBuf, usize, &[&str]); 15] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), floor("boot_guards")?, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), floor("ptable")?, &[]),
         ("slots", root.join("verified").join("slots.rs"), floor("slots")?, &[]),
@@ -797,6 +797,8 @@ fn run_pipeline_inner(
         ("block_emit", root.join("verified").join("block_emit.rs"), floor("block_emit")?, &["block_ir", "validator"]),
         ("system_isolation", root.join("verified").join("system_isolation.rs"), floor("system_isolation")?, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
         ("block_ir_v1", root.join("verified").join("block_ir_v1.rs"), floor("block_ir_v1")?, &[]),
+        ("beat_pub", root.join("verified").join("beat_pub.rs"), floor("beat_pub")?, &["cap_pt"]),
+        ("block_emit_v1", root.join("verified").join("block_emit_v1.rs"), floor("block_emit_v1")?, &["block_ir_v1", "sha256", "validator"]),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -1255,8 +1257,82 @@ fn run_pipeline_inner(
     }
     rlibs.insert("block_ir_v1".to_string(), os_ver_out.join("libblock_ir_v1.rlib"));
 
+    // Prove Step 7 crates (`beat_pub`, `block_emit_v1`) in parallel now that Base12 + `block_ir_v1` are ready.
+    let post_v1_entries = &os_verified_crates[13..];
+    let post_v1_results: Vec<(&str, Result<crate::runner::VerusRunResult, String>)> = std::thread::scope(|s| {
+        let mut hs = Vec::with_capacity(post_v1_entries.len());
+        for (cname, src, min_v, deps) in post_v1_entries {
+            let cname = *cname;
+            let src = src.clone();
+            let min_v = *min_v;
+            let imp_list: Vec<(String, PathBuf, Option<PathBuf>)> = deps
+                .iter()
+                .map(|dep| {
+                    (
+                        (*dep).to_string(),
+                        os_ver_out.join(format!("{dep}.vir")),
+                        Some(os_ver_out.join(format!("lib{dep}.rlib"))),
+                    )
+                })
+                .collect();
+            let os_ver_out_c = os_ver_out.clone();
+            let cache_dir_c = cache_dir.clone();
+            let threads_c = if cname == "block_emit_v1" { v1_threads } else { None };
+            hs.push((
+                cname,
+                s.spawn(move || {
+                    prove_verus_crate_ex(
+                        lock,
+                        "core",
+                        cname,
+                        &src,
+                        &os_ver_out_c,
+                        &cache_dir_c,
+                        &imp_list,
+                        true,
+                        true,
+                        min_v,
+                        Duration::from_secs(120),
+                        allow_cache,
+                        true,
+                        threads_c,
+                    )
+                }),
+            ));
+        }
+        hs.into_iter()
+            .map(|(cname, h)| {
+                (
+                    cname,
+                    h.join().unwrap_or_else(|_| Err(format!("core/{cname} worker panicked"))),
+                )
+            })
+            .collect()
+    });
+    for (cname, res) in post_v1_results {
+        let r = res?;
+        run_gated(&mut source_gate, r.ok)?;
+        if r.cache_hit {
+            metrics.verus_cached += 1;
+        } else {
+            metrics.verus_executed += 1;
+        }
+        metrics.total_verified_items += r.verified_count;
+        println!(
+            "  [verified/{cname}] [{}] {} verified, {} errors ({}ms)",
+            if r.cache_hit { "CACHE HIT" } else { "VERIFIED" },
+            r.verified_count,
+            r.error_count,
+            r.elapsed_ms
+        );
+        if !r.ok {
+            return Err(format!("FAIL Verus verified/{cname}:\n{}", r.log));
+        }
+        rlibs.insert(cname.to_string(), os_ver_out.join(format!("lib{cname}.rlib")));
+    }
+
     // Gate 2b (Main Pipeline): Clean positive twin + real Cross-Crate Anti-Vacuity Canary importing
-    // ALL 13 compiled OS `.vir` files. Twin proves imports compile & verify cleanly; canary proves
+    // ALL 15 compiled OS `.vir` files. Twin proves imports compile & verify cleanly; canary proves
     // `assert(false)` is genuinely rejected by Z3 (not a timeout, syntax error, or 0-verified exit).
     {
         let canary_dir = out_dir.join("gate2b-canary");
@@ -1282,6 +1358,8 @@ fn run_pipeline_inner(
                 "extern crate sched;\n",
                 "extern crate sys_gov;\n",
                 "extern crate block_ir_v1;\n",
+                "extern crate beat_pub;\n",
+                "extern crate block_emit_v1;\n",
                 "extern crate system_isolation;\n",
                 "use vstd::prelude::*;\n",
                 "verus! {\n",
@@ -1292,6 +1370,8 @@ fn run_pipeline_inner(
                 "    let _ = sched::MAX_SCHED_DOMAINS;\n",
                 "    let _ = sys_gov::MAX_GOV_DOMAINS;\n",
                 "    let _ = block_ir_v1::MAX_REGIONS;\n",
+                "    let _ = beat_pub::MAX_SNAPSHOT_SLOTS;\n",
+                "    let _ = block_emit_v1::MAX_V1_EMIT_OPS;\n",
                 "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
                 "    assert(true);\n",
                 "}\n",
@@ -1332,6 +1412,8 @@ fn run_pipeline_inner(
                 "extern crate sched;\n",
                 "extern crate sys_gov;\n",
                 "extern crate block_ir_v1;\n",
+                "extern crate beat_pub;\n",
+                "extern crate block_emit_v1;\n",
                 "extern crate system_isolation;\n",
                 "use vstd::prelude::*;\n",
                 "verus! {\n",
@@ -1342,6 +1424,8 @@ fn run_pipeline_inner(
                 "    let _ = sched::MAX_SCHED_DOMAINS;\n",
                 "    let _ = sys_gov::MAX_GOV_DOMAINS;\n",
                 "    let _ = block_ir_v1::MAX_REGIONS;\n",
+                "    let _ = beat_pub::MAX_SNAPSHOT_SLOTS;\n",
+                "    let _ = block_emit_v1::MAX_V1_EMIT_OPS;\n",
                 "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
                 "    assert(false);\n",
                 "}\n",
@@ -1375,7 +1459,7 @@ fn run_pipeline_inner(
             ));
         }
         println!(
-            "  [Gate 2b] Real cross-crate anti-vacuity twin passed ({}ms) & canary (all 13 OS .vir crates imported) genuinely rejected by Z3 ({} errors, {}ms).",
+            "  [Gate 2b] Real cross-crate anti-vacuity twin passed ({}ms) & canary (all 15 OS .vir crates imported) genuinely rejected by Z3 ({} errors, {}ms).",
             rt.elapsed_ms, rc.error_count, rc.elapsed_ms
         );
     }
@@ -1814,11 +1898,14 @@ fn run_blockc_inner(
     }
 
     for (cname, fname) in [
+        ("cap_pt", "cap_pt.rs"),
         ("sha256", "sha256.rs"),
         ("block_ir", "block_ir.rs"),
         ("block_ir_v1", "block_ir_v1.rs"),
         ("validator", "validator.rs"),
         ("block_emit", "block_emit.rs"),
+        ("beat_pub", "beat_pub.rs"),
+        ("block_emit_v1", "block_emit_v1.rs"),
     ] {
         let p = root.join("verified").join(fname);
         let (v, asm_n) = scan_verified_crate_trust(cname, &p, true)?;
@@ -1838,14 +1925,17 @@ fn run_blockc_inner(
     fs::create_dir_all(&host_ver_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&blockc_out_dir).map_err(|e| e.to_string())?;
 
-    println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (block_ir, block_ir_v1, validator, block_emit) ===");
+    println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (cap_pt, block_ir, block_ir_v1, validator, block_emit, beat_pub, block_emit_v1) ===");
     let t_host = Instant::now();
-    let specs: [(&str, usize, &[&str]); 5] = [
+    let specs: [(&str, usize, &[&str]); 8] = [
+        ("cap_pt", floor("cap_pt")?, &[]),
         ("sha256", floor("sha256")?, &[]),
         ("block_ir", floor("block_ir")?, &[]),
         ("block_ir_v1", floor("block_ir_v1")?, &[]),
         ("validator", floor("validator")?, &["sha256"]),
         ("block_emit", floor("block_emit")?, &["block_ir", "validator"]),
+        ("beat_pub", floor("beat_pub")?, &["cap_pt"]),
+        ("block_emit_v1", floor("block_emit_v1")?, &["block_ir_v1", "sha256", "validator"]),
     ];
     for (cname, min_v, deps) in specs {
         let src_path = root.join("verified").join(format!("{cname}.rs"));
@@ -1873,7 +1963,7 @@ fn run_blockc_inner(
             Duration::from_secs(120),
             allow_cache,
             true,
-            if cname == "block_ir_v1" { v1_threads } else { None },
+            if matches!(cname, "block_ir_v1" | "block_emit_v1") { v1_threads } else { None },
         )?;
         let tag = if vr.cache_hit { "CACHE HIT" } else { "VERIFIED" };
         println!(
@@ -1918,6 +2008,10 @@ fn run_blockc_inner(
         .arg(format!("validator={}", host_ver_dir.join("libvalidator.rlib").display()))
         .arg("--extern")
         .arg(format!("block_emit={}", host_ver_dir.join("libblock_emit.rlib").display()))
+        .arg("--extern")
+        .arg(format!("beat_pub={}", host_ver_dir.join("libbeat_pub.rlib").display()))
+        .arg("--extern")
+        .arg(format!("block_emit_v1={}", host_ver_dir.join("libblock_emit_v1.rlib").display()))
         .arg("-L")
         .arg(format!("dependency={}", host_ver_dir.display()))
         .arg("-L")
@@ -2016,6 +2110,16 @@ fn run_seed_check_inner(
             &["block_ir", "validator"],
             floor("block_emit")?,
         ),
+        "beat_pub" => (
+            root.join("verified").join("beat_pub.rs"),
+            &["cap_pt"],
+            floor("beat_pub")?,
+        ),
+        "block_emit_v1" => (
+            root.join("verified").join("block_emit_v1.rs"),
+            &["block_ir_v1", "sha256", "validator"],
+            floor("block_emit_v1")?,
+        ),
         "system_isolation" => (
             root.join("verified").join("system_isolation.rs"),
             &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"],
@@ -2023,7 +2127,7 @@ fn run_seed_check_inner(
         ),
         other => {
             return Err(format!(
-                "seed-check unsupported crate `{other}` (supported: block_ir, block_ir_v1, validator, block_emit, system_isolation)"
+                "seed-check unsupported crate `{other}` (supported: block_ir, block_ir_v1, validator, block_emit, beat_pub, block_emit_v1, system_isolation)"
             ))
         }
     };
@@ -2083,7 +2187,7 @@ fn run_seed_check_inner(
         }
         cmd_args.push("--smt-option".into());
         cmd_args.push(format!("smt.random_seed={seed}"));
-        if crate_name == "block_ir_v1" {
+        if matches!(crate_name, "block_ir_v1" | "block_emit_v1") {
             if let Some(nt) = v1_threads {
                 cmd_args.push("--num-threads".into());
                 cmd_args.push(nt.to_string());

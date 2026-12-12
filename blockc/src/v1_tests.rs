@@ -17,6 +17,15 @@
 //!      - Verifies `simplify_scalar_op` peephole equivalence
 //!   4. Step 6 `Q16MulWide` + `MapSelect` + 14-region Black-Hole Symplectic Orbit fit against `MAX_REGIONS = 16`.
 
+use crate::{AttemptCtxV1, ExecV1Block, RoCtxPage, RoPageBuf};
+use beat_pub::{
+    AttemptCap, AttemptDescriptor, AttemptPageGrant, AttemptReceipt, BeatPublisher,
+    BeginOutcome, PubErr, PublishOutcome, PublisherAuthority, SnapView, KERNEL_RESERVED_TOP_PFN,
+    MAX_ATTEMPT_RO_PAGES, MAX_ATTEMPT_RW_PAGES, MAX_PUB_COLS, MAX_PUB_ROWS, MAX_SNAPSHOT_SLOTS,
+};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use block_emit_v1::{emit_v1_ring3, EmitV1Err, MAX_V1_EMIT_OPS};
 use block_ir_v1::{
     certify_prog_v1, certify_prog_v1_checked, eval_red, exec_prog_v1, op_reg_reads_mask,
     op_reg_writes_mask, red_identity, simplify_scalar_op, total_q16_mul_wide, BinOpV1, OpV1,
@@ -2581,6 +2590,1381 @@ fn test_step6_q16_mul_wide_map_select_and_blackhole_orbit() -> Result<(), String
     Ok(())
 }
 
+// ============================================================================
+// Suite 8: Step 7 (`BeatPublisher`, `AttemptCap`, Narrow Ring-3 IR v1 Silicon)
+// ============================================================================
+
+fn digest_words_to_bytes(words: &[u32; 8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, &w) in words.iter().enumerate() {
+        let be = w.to_be_bytes();
+        out[i * 4..i * 4 + 4].copy_from_slice(&be);
+    }
+    out
+}
+
+/// Helper: execute an emitted Ring-3 IR v1 program on LIVE Windows x64 silicon with REAL
+/// Windows hardware MMU read-only pages (`RoPageBuf` / `VirtualProtect(PAGE_READONLY)`) for
+/// every region bit set in `ro_input_mask`, AND differentially verify every region AND
+/// `scalar_out` bit-for-bit against `block_ir_v1::exec_prog_v1`.
+fn run_v1_silicon_and_verify_parity(
+    label: &str,
+    prog: &[OpV1],
+    ro_input_mask: u16,
+    has_scalar_export: bool,
+    export_scalar_reg: u8,
+    region_init: &[[i64; MAX_PUB_ROWS]; MAX_REGIONS],
+    nrows: usize,
+    init_scalar_sentinel: i64,
+) -> Result<([[i64; MAX_PUB_ROWS]; MAX_REGIONS], i64, usize, usize, [u8; 32]), String> {
+    if nrows > MAX_PUB_ROWS {
+        return Err(format!("[{label}] nrows {nrows} > MAX_PUB_ROWS"));
+    }
+    let eb = emit_v1_ring3(prog, ro_input_mask, has_scalar_export, export_scalar_reg)
+        .map_err(|e| format!("[{label}] emit_v1_ring3 failed: {}", fmt_emit_v1_err(e)))?;
+    if (eb.writes_mask() & ro_input_mask) != 0 {
+        return Err(format!("[{label}] emitted block writes RO region"));
+    }
+    let prog_digest = digest_words_to_bytes(&eb.sha256().words);
+    let exec = ExecV1Block::from_emitted(&eb)?;
+
+    // Run on LIVE x86-64 silicon using page-aligned AttemptCtxV1 + REAL hardware PAGE_READONLY
+    // pages (`RoPageBuf`) for every RO input region + private RW buffers for writable regions.
+    let mut host_regions = *region_init;
+    let mut ro_pages: Vec<(usize, RoPageBuf)> = Vec::new();
+    let mut scalar_out = init_scalar_sentinel;
+    let mut region_ptrs = [0u64; MAX_REGIONS];
+    for r in 0..MAX_REGIONS {
+        if (ro_input_mask & (1u16 << r)) != 0 {
+            let ro_buf = RoPageBuf::from_i64_slice(&region_init[r])?;
+            region_ptrs[r] = ro_buf.as_ptr() as u64;
+            ro_pages.push((r, ro_buf));
+        } else {
+            region_ptrs[r] = host_regions[r].as_mut_ptr() as u64;
+        }
+    }
+    let ctx = AttemptCtxV1 {
+        region_ptrs,
+        scalar_out_ptr: (&mut scalar_out as *mut i64) as u64,
+    };
+    let ro_ctx = RoCtxPage::from_ctx(&ctx)?;
+    unsafe {
+        exec.call_raw(ro_ctx.as_ref(), nrows);
+    }
+
+    // Verify hardware-protected RO input pages remain bit-identical after silicon execution!
+    for (r, ro_buf) in &ro_pages {
+        if ro_buf.as_slice() != &region_init[*r][..] {
+            return Err(format!("[{label}] live x86-64 mutated RO input region {r}!"));
+        }
+    }
+    // Verify tail elements `nrows..MAX_PUB_ROWS` were untouched in every region!
+    for r in 0..MAX_REGIONS {
+        if host_regions[r][nrows..] != region_init[r][nrows..] {
+            return Err(format!("[{label}] live x86-64 wrote past nrows={nrows} in region {r}!"));
+        }
+    }
+
+    // Differentially verify bit-for-bit against verified `block_ir_v1::exec_prog_v1`!
+    let mut a = Arena::new();
+    for r in 0..MAX_REGIONS {
+        a.add_region(r, &region_init[r][..nrows]);
+    }
+    let mut regs = [0x1122_3344_5566_7788i64; MAX_REGS];
+    let res = exec_prog_v1(prog, &a.regions, &mut a.mem, &mut regs);
+    if !res.ok || res.fuel_exhausted {
+        return Err(format!(
+            "[{label}] exec_prog_v1 failed on accepted v1 Ring-3 prog (ok={} fuel={})",
+            res.ok, res.fuel_exhausted
+        ));
+    }
+    for r in 0..MAX_REGIONS {
+        if &host_regions[r][..nrows] != a.slice(r) {
+            return Err(format!(
+                "[{label}] SILICON vs IR v1 mismatch in region {r}: x64={:?} ir={:?}",
+                &host_regions[r][..nrows],
+                a.slice(r)
+            ));
+        }
+    }
+    if has_scalar_export {
+        let ir_scalar = regs[export_scalar_reg as usize];
+        if scalar_out != ir_scalar {
+            return Err(format!(
+                "[{label}] SILICON vs IR v1 scalar_out mismatch: x64={scalar_out} ir={ir_scalar}"
+            ));
+        }
+    } else if scalar_out != init_scalar_sentinel {
+        return Err(format!(
+            "[{label}] SILICON mutated scalar_out when has_scalar_export==false: got {scalar_out}"
+        ));
+    }
+
+    Ok((host_regions, scalar_out, exec.ring3_bytes, exec.insn_count, prog_digest))
+}
+
+fn fmt_emit_v1_err(e: EmitV1Err) -> &'static str {
+    match e {
+        EmitV1Err::EmptyProgram => "EmptyProgram",
+        EmitV1Err::TooManyOps => "TooManyOps",
+        EmitV1Err::UnsupportedOp => "UnsupportedOp",
+        EmitV1Err::InvalidIndex => "InvalidIndex",
+        EmitV1Err::WritesReadOnlyRegion => "WritesReadOnlyRegion",
+        EmitV1Err::UninitializedScalarReg => "UninitializedScalarReg",
+        EmitV1Err::InvalidScalarExport => "InvalidScalarExport",
+        EmitV1Err::BufferOverflow => "BufferOverflow",
+        EmitV1Err::ValidatorRejected => "ValidatorRejected",
+    }
+}
+
+fn make_disjoint_grant(
+    ro_count: usize,
+    rw_count: usize,
+    declared_out_count: usize,
+    pfn_base: u64,
+) -> AttemptPageGrant {
+    let mut ro_pfns = [0u64; MAX_ATTEMPT_RO_PAGES];
+    for i in 0..ro_count {
+        ro_pfns[i] = pfn_base + 10 + (i as u64);
+    }
+    let mut rw_pfns = [0u64; MAX_ATTEMPT_RW_PAGES];
+    for i in 0..rw_count {
+        rw_pfns[i] = pfn_base + 30 + (i as u64);
+    }
+    AttemptPageGrant {
+        dom_id: 0,
+        ctx_pfn: pfn_base,
+        code_pfn: pfn_base + 1,
+        stack_pfn: pfn_base + 2,
+        scalar_out_pfn: pfn_base + 3,
+        ro_in_pfns: ro_pfns,
+        ro_in_count: ro_count,
+        rw_out_pfns: rw_pfns,
+        rw_out_count: rw_count,
+        declared_out_count,
+    }
+}
+
+struct HostSyncedPub {
+    pub_state: BeatPublisher,
+    /// Immutable snapshot storage per slot: installed on commit under the single lock,
+    /// read lock-free across concurrent reader threads via cloned `Arc<SnapView>`, and
+    /// dropped ONLY on verified `recycle_retired_slot(s)`.
+    immutable_slots: [Option<Arc<SnapView>>; MAX_SNAPSHOT_SLOTS],
+}
+
+impl HostSyncedPub {
+    fn new(mut p: BeatPublisher) -> Result<Self, String> {
+        p.acquire_lock().map_err(|_| "HostSyncedPub init lock failed".to_string())?;
+        let v0 = p.read_active().map_err(|_| "HostSyncedPub init read_active failed".to_string())?;
+        p.release_lock().map_err(|_| "HostSyncedPub init release failed".to_string())?;
+        let mut slots: [Option<Arc<SnapView>>; MAX_SNAPSHOT_SLOTS] = [None, None, None, None];
+        slots[v0.slot] = Some(Arc::new(v0));
+        Ok(Self { pub_state: p, immutable_slots: slots })
+    }
+}
+
+fn with_locked_host_pub<R>(
+    mu: &Mutex<HostSyncedPub>,
+    label: &str,
+    f: impl FnOnce(&mut HostSyncedPub) -> Result<R, String>,
+) -> Result<R, String> {
+    let mut g = mu.lock().map_err(|_| format!("{label}: mutex poisoned"))?;
+    g.pub_state.acquire_lock().map_err(|_| format!("{label}: acquire_lock failed"))?;
+    let res = f(&mut g);
+    let rel = g.pub_state.release_lock().map_err(|_| format!("{label}: release_lock failed"));
+    res.and_then(|v| rel.map(|_| v))
+}
+
+fn assert_cap_unmapped(cap: &AttemptCap, pfn_base: u64, label: &str) -> Result<(), String> {
+    for pfn in [pfn_base, pfn_base + 1, pfn_base + 2, pfn_base + 3, pfn_base + 10, pfn_base + 30, 0x10] {
+        let r = cap.ring3_rights_for_pfn(pfn);
+        if r.present || r.user || r.writable || r.executable {
+            return Err(format!("{label}: pfn {pfn:#x} was NOT unmapped!"));
+        }
+    }
+    Ok(())
+}
+
+fn assert_receipt_unmapped(rcpt: &AttemptReceipt, pfn_base: u64, label: &str) -> Result<(), String> {
+    for pfn in [pfn_base, pfn_base + 1, pfn_base + 2, pfn_base + 3, pfn_base + 10, pfn_base + 30, 0x10] {
+        let r = rcpt.ring3_rights_for_pfn(pfn);
+        if r.present || r.user || r.writable || r.executable {
+            return Err(format!("{label}: receipt pfn {pfn:#x} was NOT unmapped!"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ConcurrentTestState {
+    aborted: bool,
+    abort_reason: Option<String>,
+    readers_ready: usize,
+    commit_done: bool,
+    reader_a_unpinned: bool,
+    writer_checked_b: bool,
+}
+
+/// Fault-safe, bounded-timeout multi-thread test coordinator (`Mutex` + `Condvar`).
+/// Unlike `std::sync::Barrier`, any early `Err` or panic in any thread immediately marks
+/// `aborted = true` via `AbortGuard::drop` and broadcasts `notify_all()`, guaranteeing peers
+/// wake cleanly instead of hanging.
+struct FaultSafeSync {
+    state: Mutex<ConcurrentTestState>,
+    cvar: Condvar,
+    timeout: Duration,
+}
+
+struct AbortGuard<'a> {
+    sync: &'a FaultSafeSync,
+    label: &'static str,
+    disarmed: bool,
+}
+
+impl<'a> AbortGuard<'a> {
+    fn new(sync: &'a FaultSafeSync, label: &'static str) -> Self {
+        Self { sync, label, disarmed: false }
+    }
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl<'a> Drop for AbortGuard<'a> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.sync.abort(format!("{} exited early or panicked", self.label));
+        }
+    }
+}
+
+impl FaultSafeSync {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            state: Mutex::new(ConcurrentTestState::default()),
+            cvar: Condvar::new(),
+            timeout,
+        }
+    }
+
+    fn abort(&self, reason: String) {
+        if let Ok(mut g) = self.state.lock() {
+            if !g.aborted {
+                g.aborted = true;
+                g.abort_reason = Some(reason);
+            }
+            self.cvar.notify_all();
+        }
+    }
+
+    fn update(&self, f: impl FnOnce(&mut ConcurrentTestState)) -> Result<(), String> {
+        let mut g = self.state.lock().map_err(|_| "FaultSafeSync mutex poisoned".to_string())?;
+        if g.aborted {
+            return Err(format!(
+                "FaultSafeSync aborted: {}",
+                g.abort_reason.as_deref().unwrap_or("peer error")
+            ));
+        }
+        f(&mut g);
+        self.cvar.notify_all();
+        Ok(())
+    }
+
+    fn wait_until(
+        &self,
+        label: &str,
+        mut pred: impl FnMut(&ConcurrentTestState) -> bool,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + self.timeout;
+        let mut g = self.state.lock().map_err(|_| format!("{label}: sync mutex poisoned"))?;
+        loop {
+            if g.aborted {
+                return Err(format!(
+                    "{label}: peer aborted ({})",
+                    g.abort_reason.as_deref().unwrap_or("unknown")
+                ));
+            }
+            if pred(&g) {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                g.aborted = true;
+                g.abort_reason = Some(format!("{label}: timed out after {:?}", self.timeout));
+                self.cvar.notify_all();
+                return Err(format!("{label}: timed out after {:?}", self.timeout));
+            }
+            let (next_g, _) = self
+                .cvar
+                .wait_timeout(g, deadline - now)
+                .map_err(|_| format!("{label}: condvar poisoned"))?;
+            g = next_g;
+        }
+    }
+}
+
+fn make_desc(
+    beat_id: u64,
+    program_ver: u64,
+    program_digest: [u8; 32],
+    base_version: u64,
+    base_cursor: u64,
+    target_cursor: u64,
+    expected_nrows: usize,
+    grant: AttemptPageGrant,
+) -> AttemptDescriptor {
+    AttemptDescriptor {
+        beat_id,
+        program_ver,
+        program_digest,
+        base_version,
+        base_cursor,
+        target_cursor,
+        expected_nrows,
+        grant,
+    }
+}
+
+fn test_step7_beat_publisher_attempt_cap_and_ring3_silicon() -> Result<(), String> {
+    // ------------------------------------------------------------------------
+    // 8a. Canonical `SourceBeat` integer example (`docs/SOURCE-BEAT-SPEC.md` §2)
+    //     compiled via `emit_v1_ring3`, executed on LIVE Windows x64 silicon with
+    //     hardware `PAGE_READONLY` input pages, and published atomically through
+    //     `PublisherAuthority` -> `Arc<Mutex<HostSyncedPub>>` with REAL concurrent
+    //     multi-threaded readers (`std::thread::scope`) + `AttemptDescriptor` /
+    //     linear `AttemptCap` -> `AttemptReceipt` execution-to-publication binding.
+    //     Regions: r0 = RO prev(x), r1 = next_x, r2 = old_x, r3 = new_x, r4 = scratch lt_flag
+    //     Regs:    reg0 = 7, reg1 = count = Reduce(Add, r4) -> scalar_out port
+    // ------------------------------------------------------------------------
+    let sb_prog = [
+        OpV1::SetConst { dst: 0, val: 7 },
+        OpV1::Fill { dst: 1, val_reg: 0 },                        // write x = 7
+        OpV1::MapUn { dst: 2, src: 0, op: UnOpV1::Copy },         // old_x = prev(x)
+        OpV1::MapUn { dst: 3, src: 1, op: UnOpV1::Copy },         // new_x = curr(x)
+        OpV1::MapBin { dst: 4, a: 2, b: 3, op: BinOpV1::LtS },    // old_x < new_x
+        OpV1::Reduce { dst_reg: 1, src: 4, op: RedOp::Add },      // count = count_rows(...)
+    ];
+    let sb_ro_mask: u16 = 1u16 << 0;
+    let sb_eb = emit_v1_ring3(&sb_prog, sb_ro_mask, true, 1)
+        .map_err(|e| format!("SourceBeat emit_v1_ring3 failed: {}", fmt_emit_v1_err(e)))?;
+    let sb_digest = digest_words_to_bytes(&sb_eb.sha256().words);
+
+    // Pre-fill padding cells outside (nrows=1, ncols=3) with dirty sentinel to verify zero-masking!
+    let mut init_cols = [[0x0BAD_F00Di64; MAX_PUB_ROWS]; MAX_PUB_COLS];
+    init_cols[0][0] = 3; // initial committed x = 3
+    init_cols[1][0] = 0; // old_x = 0
+    init_cols[2][0] = 0; // new_x = 0
+    let mut authority = PublisherAuthority::new()
+        .map_err(|_| "PublisherAuthority::new failed".to_string())?;
+    if authority.auth_gen() < 1 {
+        return Err("PublisherAuthority::auth_gen must be >= 1".into());
+    }
+    let pub1 = authority
+        .create_publisher(100, init_cols, 1, 3, 0)
+        .map_err(|_| "PublisherAuthority::create_publisher(1) failed".to_string())?;
+    if pub1.pub_id() != 1 || pub1.auth_gen() != authority.auth_gen() {
+        return Err(format!(
+            "Expected first (auth_gen={}, pub_id=1), got ({}, {})",
+            authority.auth_gen(),
+            pub1.auth_gen(),
+            pub1.pub_id()
+        ));
+    }
+    let host_pub = Arc::new(Mutex::new(HostSyncedPub::new(pub1)?));
+
+    // Verify padding cells outside (nrows=1, ncols=3) were zeroed at initialization AND
+    // pin TWO concurrent linear non-copyable readers (`pin_v0_a`, `pin_v0_b`) on v0!
+    let (pin_v0_a, arc_v0_a, pin_v0_b, arc_v0_b) = with_locked_host_pub(&host_pub, "init-pins", |h| {
+        let v0 = h.pub_state.read_active().map_err(|_| "read_active v0 failed".to_string())?;
+        for c in 0..MAX_PUB_COLS {
+            for r in 0..MAX_PUB_ROWS {
+                if (c >= 3 || r >= 1) && v0.cols[c][r] != 0 {
+                    return Err(format!("create_publisher leaked padding cell ({c},{r})={}", v0.cols[c][r]));
+                }
+            }
+        }
+        let pa = h.pub_state.pin_active_reader().map_err(|_| "pin_v0_a failed".to_string())?;
+        let pb = h.pub_state.pin_active_reader().map_err(|_| "pin_v0_b failed".to_string())?;
+        if pa.lease_id() == pb.lease_id() || pa.slot() != pb.slot() {
+            return Err("Two concurrent pins on v0 must share slot and have distinct lease_ids".into());
+        }
+        let sa = h.immutable_slots[pa.slot()].clone().ok_or("missing immutable slot v0")?;
+        let sb = h.immutable_slots[pb.slot()].clone().ok_or("missing immutable slot v0")?;
+        Ok((pa, sa, pb, sb))
+    })?;
+
+    // Beat 1 (clean) executed CONCURRENTLY with TWO real OS reader threads pinned to v0,
+    // coordinated with fault-safe bounded-timeout `FaultSafeSync` (zero Barrier hang risk)!
+    let (sb_ring3_bytes, sb_insns) = std::thread::scope(|scope| -> Result<(usize, usize), String> {
+        let sync = Arc::new(FaultSafeSync::new(Duration::from_secs(5)));
+
+        let hp_a = Arc::clone(&host_pub);
+        let sync_a = Arc::clone(&sync);
+        let h_a = scope.spawn(move || -> Result<(), String> {
+            let mut guard = AbortGuard::new(&sync_a, "reader-a");
+            // Concurrently read immutable v0 BEFORE Beat 1 starts and AFTER Beat 1 commits!
+            if arc_v0_a.version != 0 || arc_v0_a.cursor != 100 || arc_v0_a.cols[0][0] != 3 {
+                return Err("Reader thread A saw wrong v0 pre-commit!".into());
+            }
+            sync_a.update(|s| s.readers_ready += 1)?;
+            sync_a.wait_until("reader-a-wait-commit", |s| s.commit_done)?;
+            if arc_v0_a.version != 0 || arc_v0_a.cursor != 100 || arc_v0_a.cols[0][0] != 3 || arc_v0_a.scalar_export != 0 {
+                return Err("Reader thread A saw torn/mutated v0 post-commit!".into());
+            }
+            with_locked_host_pub(&hp_a, "reader-a-unpin", |h| {
+                let pv = h.pub_state.read_pinned(&pin_v0_a).ok_or("pin_v0_a invalid post-commit")?;
+                if pv != *arc_v0_a {
+                    return Err("Reader thread A read_pinned diverged from immutable Arc<SnapView>!".into());
+                }
+                h.pub_state.unpin_reader(pin_v0_a).map_err(|_| "unpin_reader pin_v0_a failed".to_string())
+            })?;
+            drop(arc_v0_a);
+            sync_a.update(|s| s.reader_a_unpinned = true)?;
+            guard.disarm();
+            Ok(())
+        });
+
+        let hp_b = Arc::clone(&host_pub);
+        let sync_b = Arc::clone(&sync);
+        let h_b = scope.spawn(move || -> Result<(), String> {
+            let mut guard = AbortGuard::new(&sync_b, "reader-b");
+            if arc_v0_b.version != 0 || arc_v0_b.cursor != 100 || arc_v0_b.cols[0][0] != 3 {
+                return Err("Reader thread B saw wrong v0 pre-commit!".into());
+            }
+            sync_b.update(|s| s.readers_ready += 1)?;
+            sync_b.wait_until("reader-b-wait-commit", |s| s.commit_done)?;
+            // Wait until writer verifies slot 0 STILL refuses recycling after A unpinned!
+            sync_b.wait_until("reader-b-wait-writer-check", |s| s.writer_checked_b)?;
+            if arc_v0_b.version != 0 || arc_v0_b.cursor != 100 || arc_v0_b.cols[0][0] != 3 || arc_v0_b.scalar_export != 0 {
+                return Err("Reader thread B saw torn/mutated v0 after A unpinned!".into());
+            }
+            with_locked_host_pub(&hp_b, "reader-b-unpin", |h| {
+                let pv = h.pub_state.read_pinned(&pin_v0_b).ok_or("pin_v0_b lost when pin_v0_a unpinned!")?;
+                if pv != *arc_v0_b {
+                    return Err("Reader thread B read_pinned diverged from immutable Arc<SnapView>!".into());
+                }
+                h.pub_state.unpin_reader(pin_v0_b).map_err(|_| "unpin_reader pin_v0_b failed".to_string())
+            })?;
+            drop(arc_v0_b);
+            guard.disarm();
+            Ok(())
+        });
+
+        let mut writer_guard = AbortGuard::new(&sync, "writer");
+        // Ensure BOTH concurrent reader threads have observed pre-commit v0 before Beat 1 starts!
+        sync.wait_until("writer-wait-readers-ready", |s| s.readers_ready == 2)?;
+
+        // Writer thread: run Beat 1 on live Windows x64 silicon (`x = 3 -> 7`) & commit atomically!
+        let pfn1 = KERNEL_RESERVED_TOP_PFN + 0x100;
+        let desc1 = make_desc(1, 1, sb_digest, 0, 100, 101, 1, make_disjoint_grant(1, 4, 3, pfn1));
+        let (mut cap, active_v0) = with_locked_host_pub(&host_pub, "b1-begin", |h| {
+            let cap = match h.pub_state.begin_attempt(&desc1) {
+                Ok(BeginOutcome::Started { cap, base_version, base_cursor }) => {
+                    if base_version != 0 || base_cursor != 100 {
+                        return Err(format!("Beat 1 unexpected base ({base_version}, {base_cursor})"));
+                    }
+                    cap
+                }
+                _ => return Err("Beat 1 begin_attempt did not start".into()),
+            };
+            let active_v0 = h.pub_state.read_active().map_err(|_| "b1 read_active failed".to_string())?;
+            Ok((cap, active_v0))
+        })?;
+
+        // Pending phase MUST be completely unmapped; planned rights MUST satisfy W^X/RO/RW;
+        // calling complete_and_revoke while Pending MUST return Err((cap, CapNotActive)) without losing cap!
+        assert_cap_unmapped(&cap, pfn1, "b1-pending")?;
+        let pr_code = cap.planned_ring3_rights_for_pfn(pfn1 + 1);
+        let pr_ro = cap.planned_ring3_rights_for_pfn(pfn1 + 10);
+        let pr_rw = cap.planned_ring3_rights_for_pfn(pfn1 + 30);
+        let pr_kern = cap.planned_ring3_rights_for_pfn(0x10);
+        if !(pr_code.present && pr_code.user && !pr_code.writable && pr_code.executable)
+            || !(pr_ro.present && pr_ro.user && !pr_ro.writable && !pr_ro.executable)
+            || !(pr_rw.present && pr_rw.user && pr_rw.writable && !pr_rw.executable)
+            || pr_kern.present
+        {
+            return Err("Beat 1 AttemptCap planned_ring3_rights_for_pfn mismatch".into());
+        }
+        cap = match cap.complete_and_revoke(false, false, init_cols, 1, 3, 0) {
+            Err((ret_cap, PubErr::CapNotActive)) => ret_cap,
+            _ => return Err("Pending AttemptCap did not reject complete_and_revoke with (cap, CapNotActive)!".into()),
+        };
+
+        // Active phase: hardware rights are mapped strictly per grant; second start_dispatch rejected!
+        cap.start_dispatch().map_err(|_| "Beat 1 start_dispatch failed".to_string())?;
+        if !matches!(cap.start_dispatch(), Err(PubErr::CapNotPending)) {
+            return Err("Active AttemptCap allowed second start_dispatch!".into());
+        }
+        let r_code = cap.ring3_rights_for_pfn(pfn1 + 1);
+        let r_ro = cap.ring3_rights_for_pfn(pfn1 + 10);
+        let r_rw = cap.ring3_rights_for_pfn(pfn1 + 30);
+        let r_kern = cap.ring3_rights_for_pfn(0x10);
+        if !(r_code.present && r_code.user && !r_code.writable && r_code.executable)
+            || !(r_ro.present && r_ro.user && !r_ro.writable && !r_ro.executable)
+            || !(r_rw.present && r_rw.user && r_rw.writable && !r_rw.executable)
+            || r_kern.present
+        {
+            return Err("Beat 1 Active AttemptCap ring3_rights_for_pfn mismatch".into());
+        }
+
+        let mut regs_in = [[-777i64; MAX_PUB_ROWS]; MAX_REGIONS];
+        regs_in[0][0] = active_v0.cols[0][0]; // RO prev(x) = 3
+        let (out_regs, scalar_out, rb, insns, d1) = run_v1_silicon_and_verify_parity(
+            "sourcebeat-beat1-silicon",
+            &sb_prog,
+            sb_ro_mask,
+            true,
+            1,
+            &regs_in,
+            1,
+            9999,
+        )?;
+        if d1 != sb_digest {
+            return Err("Beat 1 compiled digest mismatch!".into());
+        }
+
+        // Fill padding cells with garbage 0x0DEA_DBEE to verify AttemptReceipt zero-masks padding!
+        let mut cand_cols = [[0x0DEA_DBEEi64; MAX_PUB_ROWS]; MAX_PUB_COLS];
+        cand_cols[0] = out_regs[1]; // next x (row 0 = 7, rows 1.. = dirty -777)
+        cand_cols[1] = out_regs[2]; // old_x
+        cand_cols[2] = out_regs[3]; // new_x
+        // Mismatched clean output shape MUST return Err((cap, InvalidShape)) without losing cap!
+        cap = match cap.complete_and_revoke(false, false, cand_cols, 1, 2, scalar_out) {
+            Err((ret_cap, PubErr::InvalidShape)) => ret_cap,
+            _ => return Err("Clean complete_and_revoke with wrong ncols did not return (cap, InvalidShape)!".into()),
+        };
+        // Consume cap permanently into linear, unmapped AttemptReceipt!
+        let mut rcpt1 = cap
+            .complete_and_revoke(false, false, cand_cols, 1, 3, scalar_out)
+            .map_err(|_| "Beat 1 complete_and_revoke failed".to_string())?;
+        assert_receipt_unmapped(&rcpt1, pfn1, "b1-receipt")?;
+
+        let v0_slot = active_v0.slot;
+        with_locked_host_pub(&host_pub, "b1-pub", |h| {
+            match h.pub_state.publish_or_withhold_attempt(&mut rcpt1) {
+                Ok(PublishOutcome::Published { slot, version: 1, cursor: 101 }) => {
+                    let v1_view = h.pub_state.read_active().map_err(|_| "b1 read_active v1 failed".to_string())?;
+                    if v1_view.cols[0][0] != 7
+                        || v1_view.cols[1][0] != 3
+                        || v1_view.cols[2][0] != 7
+                        || v1_view.scalar_export != 1
+                        || v1_view.cursor != 101
+                    {
+                        return Err("Beat 1 active snapshot mismatch".into());
+                    }
+                    for c in 0..MAX_PUB_COLS {
+                        for r in 0..MAX_PUB_ROWS {
+                            if (c >= 3 || r >= 1) && v1_view.cols[c][r] != 0 {
+                                return Err(format!("Beat 1 leaked padding cell ({c},{r})={}", v1_view.cols[c][r]));
+                            }
+                        }
+                    }
+                    h.immutable_slots[slot] = Some(Arc::new(v1_view));
+                }
+                _ => return Err("Beat 1 publish did not commit (version=1, cursor=101)".into()),
+            }
+            if !rcpt1.is_retired() {
+                return Err("Beat 1 AttemptReceipt not retired after publish!".into());
+            }
+            if !matches!(h.pub_state.recycle_retired_slot(v0_slot), Err(PubErr::SlotInUseOrPinned)) {
+                return Err("recycle_retired_slot succeeded while 2 concurrent reader threads held slot 0!".into());
+            }
+            Ok(())
+        })?;
+
+        // Release both reader threads to verify v0 post-commit; wait for A to unpin, then verify slot 0 STILL blocked!
+        sync.update(|s| s.commit_done = true)?;
+        sync.wait_until("writer-wait-a-unpinned", |s| s.reader_a_unpinned)?;
+        with_locked_host_pub(&host_pub, "b1-recycle-still-blocked", |h| {
+            if !matches!(h.pub_state.recycle_retired_slot(v0_slot), Err(PubErr::SlotInUseOrPinned)) {
+                return Err("recycle_retired_slot succeeded while reader thread B still held slot 0!".into());
+            }
+            Ok(())
+        })?;
+        sync.update(|s| s.writer_checked_b = true)?;
+        writer_guard.disarm();
+
+        let res_a = h_a.join().map_err(|_| "reader thread A panicked".to_string())?;
+        let res_b = h_b.join().map_err(|_| "reader thread B panicked".to_string())?;
+        res_a?;
+        res_b?;
+
+        // Now BOTH concurrent reader threads have unpinned -> slot 0 recycles cleanly!
+        with_locked_host_pub(&host_pub, "b1-recycle-ok", |h| {
+            h.pub_state.recycle_retired_slot(v0_slot).map_err(|_| "recycle_retired_slot after both threads unpinned failed".to_string())?;
+            h.immutable_slots[v0_slot] = None;
+            Ok(())
+        })?;
+        Ok((rb, insns))
+    })?;
+
+    // Beat 2 (clean): x = 7 -> 7 => (x=7, old_x=7, new_x=7, count=0), dirty sentinel 9999 overwritten -> 0!
+    {
+        let desc2 = make_desc(2, 1, sb_digest, 1, 101, 102, 1, make_disjoint_grant(1, 4, 3, KERNEL_RESERVED_TOP_PFN + 0x200));
+        let (mut cap, active_v1) = with_locked_host_pub(&host_pub, "b2-begin", |h| {
+            let cap = match h.pub_state.begin_attempt(&desc2) {
+                Ok(BeginOutcome::Started { cap, .. }) => cap,
+                _ => return Err("Beat 2 begin_attempt failed".into()),
+            };
+            let active_v1 = h.pub_state.read_active().map_err(|_| "b2 read_active failed".to_string())?;
+            Ok((cap, active_v1))
+        })?;
+
+        cap.start_dispatch().map_err(|_| "Beat 2 start_dispatch failed".to_string())?;
+        let mut regs_in = [[-888i64; MAX_PUB_ROWS]; MAX_REGIONS];
+        regs_in[0][0] = active_v1.cols[0][0]; // RO prev(x) = 7
+        let (out_regs, scalar_out, _, _, _) = run_v1_silicon_and_verify_parity(
+            "sourcebeat-beat2-silicon",
+            &sb_prog,
+            sb_ro_mask,
+            true,
+            1,
+            &regs_in,
+            1,
+            9999,
+        )?;
+        let mut cand_cols = [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS];
+        cand_cols[0] = out_regs[1];
+        cand_cols[1] = out_regs[2];
+        cand_cols[2] = out_regs[3];
+        let mut rcpt2 = cap
+            .complete_and_revoke(false, false, cand_cols, 1, 3, scalar_out)
+            .map_err(|_| "Beat 2 complete_and_revoke failed".to_string())?;
+
+        with_locked_host_pub(&host_pub, "b2-pub", |h| {
+            match h.pub_state.publish_or_withhold_attempt(&mut rcpt2) {
+                Ok(PublishOutcome::Published { slot, version: 2, cursor: 102 }) => {
+                    let v2 = h.pub_state.read_active().map_err(|_| "b2 read_active v2 failed".to_string())?;
+                    if v2.cols[0][0] != 7 || v2.cols[1][0] != 7 || v2.cols[2][0] != 7 || v2.scalar_export != 0 || v2.cursor != 102 {
+                        return Err("Beat 2 snapshot mismatch (expected 7, 7, 7, 0 at cursor 102)".into());
+                    }
+                    h.immutable_slots[slot] = Some(Arc::new(v2));
+                }
+                _ => return Err("Beat 2 publish failed".into()),
+            }
+            Ok(())
+        })?;
+    }
+
+    // Zero-row control on live silicon (`nrows = 0`, dirty sentinel 9999 MUST become 0!)
+    {
+        let regs_zero = [[0x5555i64; MAX_PUB_ROWS]; MAX_REGIONS];
+        let (_, s0, _, _, _) = run_v1_silicon_and_verify_parity(
+            "sourcebeat-nrows0-silicon",
+            &sb_prog,
+            sb_ro_mask,
+            true,
+            1,
+            &regs_zero,
+            0,
+            9999,
+        )?;
+        if s0 != 0 {
+            return Err(format!("SourceBeat nrows=0 expected scalar_out=0, got {s0}"));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 8b. REAL mid-attempt prefix execution + interruption + bit-identical retry
+    //     (HIGH #3 fix: runs uninterrupted baseline of `sb_prog_12`, then executes
+    //      REAL 4-op prefix on live silicon stopping before LtS+Reduce, withholds,
+    //      verifies COMPLETE committed `SnapView` unchanged, retries identical full
+    //      6-op bytes on same frozen v2 inputs, compares EVERY declared output
+    //      bit-for-bit against uninterrupted baseline & verifies cursor advances ONCE!)
+    //     + post-commit idempotent ack (idle AND while Beat 4 is active!) + stale rejection
+    // ------------------------------------------------------------------------
+    let mut rcpt_beat3_retired = {
+        let sb_prog_12 = [
+            OpV1::SetConst { dst: 0, val: 12 },
+            OpV1::Fill { dst: 1, val_reg: 0 },                        // step 1: write x = 12
+            OpV1::MapUn { dst: 2, src: 0, op: UnOpV1::Copy },         // step 2: old_x = prev(x)
+            OpV1::MapUn { dst: 3, src: 1, op: UnOpV1::Copy },         // step 3: new_x = curr(x)
+            OpV1::MapBin { dst: 4, a: 2, b: 3, op: BinOpV1::LtS },    // step 4: old_x < new_x
+            OpV1::Reduce { dst_reg: 1, src: 4, op: RedOp::Add },      // step 5: count
+        ];
+        // Step 1: Uninterrupted baseline from frozen v2 (`prev(x) = 7`, `nrows = 1`)
+        let v2_before = with_locked_host_pub(&host_pub, "b3-snap-v2", |h| {
+            h.pub_state.read_active().map_err(|_| "b3 read_active v2 failed".to_string())
+        })?;
+        let mut frozen_in = [[-555i64; MAX_PUB_ROWS]; MAX_REGIONS];
+        frozen_in[0][0] = v2_before.cols[0][0]; // 7
+        let (base_regs, base_scalar, _, _, sb12_digest) = run_v1_silicon_and_verify_parity(
+            "sourcebeat-beat3-uninterrupted-baseline",
+            &sb_prog_12,
+            sb_ro_mask,
+            true,
+            1,
+            &frozen_in,
+            1,
+            -123,
+        )?;
+        if base_regs[1][0] != 12 || base_regs[2][0] != 7 || base_regs[3][0] != 12 || base_scalar != 1 {
+            return Err("Uninterrupted Beat 3 baseline unexpected!".into());
+        }
+
+        // Step 2: Pin v2, start Beat 3, execute REAL 4-op prefix (stops BEFORE LtS + Reduce!)
+        // on live Windows x64 silicon, observe partial candidate outputs, and interrupt!
+        let desc3_a = make_desc(3, 1, sb12_digest, 2, 102, 103, 1, make_disjoint_grant(1, 4, 3, KERNEL_RESERVED_TOP_PFN + 0x300));
+        let (pin_v2, mut cap_int) = with_locked_host_pub(&host_pub, "b3-int-begin", |h| {
+            let pin_v2 = h.pub_state.pin_active_reader().map_err(|_| "pin_v2 failed".to_string())?;
+            let cap_int = match h.pub_state.begin_attempt(&desc3_a) {
+                Ok(BeginOutcome::Started { cap, .. }) => cap,
+                _ => return Err("Beat 3 interrupted begin_attempt failed".into()),
+            };
+            Ok((pin_v2, cap_int))
+        })?;
+
+        cap_int.start_dispatch().map_err(|_| "cap_int start_dispatch failed".to_string())?;
+        let (prefix_regs, prefix_scalar, _, _, _) = run_v1_silicon_and_verify_parity(
+            "sourcebeat-beat3-prefix-interrupted",
+            &sb_prog_12[..4],
+            sb_ro_mask,
+            false,
+            0,
+            &frozen_in,
+            1,
+            -123,
+        )?;
+        // Confirm the REAL prefix mutated candidate columns `(12, 7, 12)` while leaving scalar untouched (`-123`)!
+        if prefix_regs[1][0] != 12 || prefix_regs[2][0] != 7 || prefix_regs[3][0] != 12 || prefix_scalar != -123 {
+            return Err("Real 4-op prefix execution did not produce expected partial candidate state!".into());
+        }
+        let mut partial_cols = [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS];
+        partial_cols[0] = prefix_regs[1];
+        partial_cols[1] = prefix_regs[2];
+        partial_cols[2] = prefix_regs[3];
+        let mut rcpt_int = cap_int
+            .complete_and_revoke(false, true, partial_cols, 1, 3, prefix_scalar)
+            .map_err(|_| "cap_int complete_and_revoke failed".to_string())?;
+
+        // Withhold interrupted attempt -> ENTIRE committed SnapView MUST equal `v2_before` bit-for-bit!
+        let desc3_b = make_desc(3, 1, sb12_digest, 2, 102, 103, 1, make_disjoint_grant(1, 4, 3, KERNEL_RESERVED_TOP_PFN + 0x400));
+        let mut cap_retry = with_locked_host_pub(&host_pub, "b3-int-withhold-and-retry", |h| {
+            match h.pub_state.publish_or_withhold_attempt(&mut rcpt_int) {
+                Ok(PublishOutcome::WithheldInterrupted) => {}
+                _ => return Err("Interrupted Beat 3 was NOT withheld with WithheldInterrupted!".into()),
+            }
+            if !rcpt_int.is_retired() {
+                return Err("Interrupted Beat 3 receipt was not retired!".into());
+            }
+            let after_int = h.pub_state.read_active().map_err(|_| "b3 after_int read_active failed".to_string())?;
+            if after_int != v2_before {
+                return Err("Interrupted Beat 3 mutated committed SnapView or cursor!".into());
+            }
+            // Step 3: Bit-identical retry with IDENTICAL frozen beat_id/digest/base/target_cursor!
+            match h.pub_state.begin_attempt(&desc3_b) {
+                Ok(BeginOutcome::Started { cap, base_version, base_cursor }) => {
+                    if base_version != 2 || base_cursor != 102 {
+                        return Err("Beat 3 retry did not observe unchanged base (2, 102)".into());
+                    }
+                    Ok(cap)
+                }
+                _ => Err("Beat 3 retry begin_attempt failed".into()),
+            }
+        })?;
+
+        // Execute IDENTICAL full 6-op `sb_prog_12` bytes on live silicon from IDENTICAL `frozen_in`!
+        cap_retry.start_dispatch().map_err(|_| "cap_retry start_dispatch failed".to_string())?;
+        let (retry_regs, retry_scalar, _, _, retry_digest) = run_v1_silicon_and_verify_parity(
+            "sourcebeat-beat3-retry-silicon",
+            &sb_prog_12,
+            sb_ro_mask,
+            true,
+            1,
+            &frozen_in,
+            1,
+            -123,
+        )?;
+        if retry_digest != sb12_digest {
+            return Err("Beat 3 retry program digest differed from uninterrupted baseline!".into());
+        }
+        let mut cand_cols = [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS];
+        cand_cols[0] = retry_regs[1];
+        cand_cols[1] = retry_regs[2];
+        cand_cols[2] = retry_regs[3];
+        let mut rcpt_retry = cap_retry
+            .complete_and_revoke(false, false, cand_cols, 1, 3, retry_scalar)
+            .map_err(|_| "cap_retry complete_and_revoke failed".to_string())?;
+
+        with_locked_host_pub(&host_pub, "b3-retry-pub", |h| {
+            match h.pub_state.publish_or_withhold_attempt(&mut rcpt_retry) {
+                Ok(PublishOutcome::Published { slot, version: 3, cursor: 103 }) => {
+                    let v3 = h.pub_state.read_active().map_err(|_| "b3 read_active v3 failed".to_string())?;
+                    // Bit-exact comparison of EVERY declared output vs uninterrupted baseline!
+                    if v3.nrows != 1
+                        || v3.ncols != 3
+                        || v3.cols[0][0] != base_regs[1][0]
+                        || v3.cols[1][0] != base_regs[2][0]
+                        || v3.cols[2][0] != base_regs[3][0]
+                        || v3.scalar_export != base_scalar
+                        || v3.cursor != 103
+                        || v3.version != 3
+                    {
+                        return Err("Beat 3 retry output diverged from uninterrupted baseline or cursor advanced != 1!".into());
+                    }
+                    for c in 0..MAX_PUB_COLS {
+                        for r in 0..MAX_PUB_ROWS {
+                            if (c >= 3 || r >= 1) && v3.cols[c][r] != 0 {
+                                return Err("Beat 3 retry leaked non-zero padding cell!".into());
+                            }
+                        }
+                    }
+                    h.immutable_slots[slot] = Some(Arc::new(v3));
+                }
+                _ => return Err("Beat 3 retry did not commit (version=3, cursor=103)".into()),
+            }
+            // Post-switch ack loss when idle: re-sending beat_id=3 MUST return AlreadyCommitted!
+            match h.pub_state.begin_attempt(&desc3_b) {
+                Ok(BeginOutcome::AlreadyCommitted { version: 3, cursor: 103 }) => {}
+                _ => return Err("Post-commit ack retry (begin_attempt idle) did not return AlreadyCommitted!".into()),
+            }
+            match h.pub_state.publish_or_withhold_attempt(&mut rcpt_retry) {
+                Ok(PublishOutcome::AlreadyCommitted { version: 3, cursor: 103 }) => {}
+                _ => return Err("Post-commit ack retry (publish idle) did not return AlreadyCommitted!".into()),
+            }
+            let desc_stale = make_desc(2, 1, sb12_digest, 3, 103, 104, 1, make_disjoint_grant(1, 4, 3, KERNEL_RESERVED_TOP_PFN + 0x450));
+            if !matches!(h.pub_state.begin_attempt(&desc_stale), Err(PubErr::StaleBeatId)) {
+                return Err("Stale beat_id=2 was not rejected with StaleBeatId!".into());
+            }
+            // Pinned v2 reader still intact across interruption + retry + ack loss!
+            let v2_pin_view = h.pub_state.read_pinned(&pin_v2).ok_or("pin_v2 lost across Beat 3")?;
+            if v2_pin_view != v2_before {
+                return Err("pin_v2 view corrupted across Beat 3!".into());
+            }
+            h.pub_state.unpin_reader(pin_v2).map_err(|_| "unpin_reader pin_v2 failed".to_string())?;
+            Ok(())
+        })?;
+        rcpt_retry
+    };
+
+    // ------------------------------------------------------------------------
+    // 8c. Separate deterministic `Repeat` `fuel_exhausted` withhold test
+    //     (NO `allow_partial`! Identical retry exhausts again & never advances cursor!)
+    //     ALSO verifies Finding #4: while Beat 4 is active, replaying Beat 3's
+    //     `begin_attempt` AND `publish_or_withhold_attempt` returns `AlreadyCommitted`
+    //     WITHOUT disturbing active Beat 4!
+    // ------------------------------------------------------------------------
+    {
+        let exhaust_prog = [
+            OpV1::SetConst { dst: 0, val: 1 },
+            OpV1::SetConst { dst: 1, val: 1 },
+            OpV1::Repeat { fuel: 3, cond_reg: 1, body_len: 2 },
+            OpV1::SetBinImm { dst: 0, a: 0, imm: 10, op: BinOpV1::Add },
+            OpV1::Fill { dst: 0, val_reg: 0 }, // mutates candidate memory during Repeat!
+        ];
+        // Run twice with identical inputs (beat_id = 4, target_cursor = 104): MUST withhold BOTH times!
+        for retry_idx in 0..2u64 {
+            let mut a = Arena::new();
+            a.add_region(0, &[12]);
+            let mut ir_regs = [0i64; MAX_REGS];
+            let res = exec_prog_v1(&exhaust_prog, &a.regions, &mut a.mem, &mut ir_regs);
+            if !res.ok || !res.fuel_exhausted || a.slice(0) != [31] {
+                return Err(format!(
+                    "Repeat exhaustion oracle unexpected (retry={retry_idx} ok={} fuel={} mem={:?})",
+                    res.ok, res.fuel_exhausted, a.slice(0)
+                ));
+            }
+            let desc4 = make_desc(4, 1, [0x44u8; 32], 3, 103, 104, 1, make_disjoint_grant(1, 3, 3, KERNEL_RESERVED_TOP_PFN + 0x500 + retry_idx * 0x100));
+            let mut partial_cand = [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS];
+            partial_cand[0][0] = a.slice(0)[0]; // 31 (partial Repeat output that MUST NOT publish!)
+            with_locked_host_pub(&host_pub, "b4-fuel", |h| {
+                let mut cap = match h.pub_state.begin_attempt(&desc4) {
+                    Ok(BeginOutcome::Started { cap, .. }) => cap,
+                    _ => return Err(format!("Fuel withhold retry={retry_idx} begin_attempt failed")),
+                };
+                // While Beat 4 is active, replay committed Beat 3 -> MUST return AlreadyCommitted!
+                let desc3_replay = make_desc(3, 1, [0x33u8; 32], 3, 103, 103, 1, desc4.grant);
+                match h.pub_state.begin_attempt(&desc3_replay) {
+                    Ok(BeginOutcome::AlreadyCommitted { version: 3, cursor: 103 }) => {}
+                    _ => return Err("Replay begin_attempt(3) while Beat 4 active did NOT return AlreadyCommitted!".into()),
+                }
+                match h.pub_state.publish_or_withhold_attempt(&mut rcpt_beat3_retired) {
+                    Ok(PublishOutcome::AlreadyCommitted { version: 3, cursor: 103 }) => {}
+                    _ => return Err("Replay publish(3) while Beat 4 active did NOT return AlreadyCommitted!".into()),
+                }
+                cap.start_dispatch().map_err(|_| "Fuel cap start_dispatch failed".to_string())?;
+                let mut rcpt = cap
+                    .complete_and_revoke(res.fuel_exhausted, false, partial_cand, 1, 3, ir_regs[0])
+                    .map_err(|_| "Fuel cap complete_and_revoke failed".to_string())?;
+                match h.pub_state.publish_or_withhold_attempt(&mut rcpt) {
+                    Ok(PublishOutcome::WithheldFuelExhausted) => {}
+                    _ => return Err(format!("Repeat fuel exhaustion retry={retry_idx} was NOT withheld!")),
+                }
+                let snap = h.pub_state.read_active().map_err(|_| "b4 read_active failed".to_string())?;
+                if snap.version != 3 || snap.cursor != 103 || snap.cols[0][0] != 12 || snap.scalar_export != 1 {
+                    return Err("Fuel exhaustion leaked partial Repeat state or advanced cursor!".into());
+                }
+                Ok(())
+            })?;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 8d. Adversarial `PublisherAuthority`, `BeatPublisher`, `AttemptCap` & `AttemptReceipt`
+    //     negative controls:
+    //       - Same-authority drop & recreation produces strictly distinct pub_id (HIGH #1)
+    //       - Non-losing `unpin_reader` returns untouched pin on PublisherMismatch & LockNotHeld,
+    //         allowing clean recovery on owning publisher (MEDIUM #6)
+    //       - `declared_out_count = 8` (MAX_PUB_COLS) accepted, `9` rejected (MEDIUM #7)
+    //       - Lock discipline, receipt retirement, base mismatch, cursor regression, page overlap
+    // ------------------------------------------------------------------------
+    {
+        let grant_ok = make_disjoint_grant(1, 3, 3, KERNEL_RESERVED_TOP_PFN + 0x900);
+        let desc_ok = make_desc(5, 1, sb_digest, 3, 103, 104, 1, grant_ok);
+
+        // Lock discipline (unlocked `read_active`, `begin_attempt`, `pin_active_reader`, `recycle_retired_slot`)
+        {
+            let mut g = host_pub.lock().map_err(|_| "adv lock poisoned".to_string())?;
+            if !matches!(g.pub_state.read_active(), Err(PubErr::LockNotHeld))
+                || !matches!(g.pub_state.begin_attempt(&desc_ok), Err(PubErr::LockNotHeld))
+                || !matches!(g.pub_state.pin_active_reader(), Err(PubErr::LockNotHeld))
+                || !matches!(g.pub_state.recycle_retired_slot(0), Err(PubErr::LockNotHeld))
+            {
+                return Err("Unlocked BeatPublisher operation (including read_active) was not rejected with LockNotHeld!".into());
+            }
+        }
+
+        // Same-authority publisher drop & recreation test (HIGH #1):
+        // Mint pub_old (id=2), mint pin_old + rcpt_old, DROP pub_old, recreate pub_new (id=3)
+        // with identical cursor/shape -> pub_new MUST reject old pin & old receipt with PublisherMismatch!
+        let (pin_old, mut rcpt_old, old_id) = {
+            let mut pub_old = authority
+                .create_publisher(500, [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS], 1, 3, 0)
+                .map_err(|_| "pub_old create_publisher failed".to_string())?;
+            let old_id = pub_old.pub_id();
+            pub_old.acquire_lock().map_err(|_| "pub_old lock failed".to_string())?;
+            let pin_old = pub_old.pin_active_reader().map_err(|_| "pub_old pin failed".to_string())?;
+            let desc_old = make_desc(1, 1, sb_digest, 0, 500, 501, 1, grant_ok);
+            let mut cap_old = match pub_old.begin_attempt(&desc_old) {
+                Ok(BeginOutcome::Started { cap, .. }) => cap,
+                _ => return Err("pub_old begin_attempt failed".into()),
+            };
+            cap_old.start_dispatch().map_err(|_| "pub_old start_dispatch failed".to_string())?;
+            let rcpt_old = cap_old
+                .complete_and_revoke(false, false, [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS], 1, 3, 0)
+                .map_err(|_| "pub_old revoke failed".to_string())?;
+            pub_old.release_lock().map_err(|_| "pub_old release failed".to_string())?;
+            (pin_old, rcpt_old, old_id)
+        }; // pub_old dropped here!
+        let mut pub_recreated = authority
+            .create_publisher(500, [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS], 1, 3, 0)
+            .map_err(|_| "pub_recreated create_publisher failed".to_string())?;
+        if pub_recreated.pub_id() <= old_id {
+            return Err("Recreated publisher reused or failed to advance pub_id!".into());
+        }
+        pub_recreated.acquire_lock().map_err(|_| "pub_recreated lock failed".to_string())?;
+        if pub_recreated.read_pinned(&pin_old).is_some() {
+            return Err("Recreated publisher accepted old dropped publisher's ReaderPin!".into());
+        }
+        if !matches!(pub_recreated.unpin_reader(pin_old), Err((_, PubErr::PublisherMismatch))) {
+            return Err("Recreated publisher did not reject old dropped publisher's pin with PublisherMismatch!".into());
+        }
+        if !matches!(pub_recreated.publish_or_withhold_attempt(&mut rcpt_old), Err(PubErr::PublisherMismatch)) {
+            return Err("Recreated publisher did not reject old dropped publisher's receipt with PublisherMismatch!".into());
+        }
+        pub_recreated.release_lock().map_err(|_| "pub_recreated release failed".to_string())?;
+
+        // Non-losing `unpin_reader` recovery test (MEDIUM #6):
+        // Mint pin_pub2 on pub2 -> rejected by pub1 (returns pin!) -> rejected by unlocked pub2
+        // (returns pin!) -> cleanly unpinned on locked pub2!
+        let mut pub2 = authority
+            .create_publisher(600, [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS], 1, 3, 0)
+            .map_err(|_| "pub2 create_publisher failed".to_string())?;
+        pub2.acquire_lock().map_err(|_| "pub2 lock failed".to_string())?;
+        let pin_pub2 = pub2.pin_active_reader().map_err(|_| "pub2 pin failed".to_string())?;
+        let desc_pub2 = make_desc(3, 1, sb_digest, 0, 600, 601, 1, grant_ok);
+        let mut cap_pub2 = match pub2.begin_attempt(&desc_pub2) {
+            Ok(BeginOutcome::Started { cap, .. }) => cap,
+            _ => return Err("pub2 begin_attempt failed".into()),
+        };
+        cap_pub2.start_dispatch().map_err(|_| "pub2 start_dispatch failed".to_string())?;
+        let mut rcpt_pub2 = cap_pub2
+            .complete_and_revoke(false, false, [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS], 1, 3, 0)
+            .map_err(|_| "pub2 revoke failed".to_string())?;
+        pub2.release_lock().map_err(|_| "pub2 release failed".to_string())?;
+
+        let recovered_pin = with_locked_host_pub(&host_pub, "adv-checks", |h| {
+            let p = &mut h.pub_state;
+            if !matches!(p.acquire_lock(), Err(PubErr::LockContended)) {
+                return Err("Double acquire_lock was not rejected with LockContended!".into());
+            }
+            let desc_zero_beat = make_desc(0, 1, sb_digest, 3, 103, 104, 1, grant_ok);
+            if !matches!(p.begin_attempt(&desc_zero_beat), Err(PubErr::InvalidBeatId)) {
+                return Err("beat_id=0 was not rejected with InvalidBeatId!".into());
+            }
+            if !matches!(p.recycle_retired_slot(p.active_slot()), Err(PubErr::SlotInUseOrPinned)) {
+                return Err("Recycling active_slot was not rejected!".into());
+            }
+            // Cross-publisher pin rejected WITHOUT losing pin!
+            if p.read_pinned(&pin_pub2).is_some() {
+                return Err("Publisher 1 accepted read_pinned for Publisher 2's pin!".into());
+            }
+            let recovered_pin = match p.unpin_reader(pin_pub2) {
+                Err((ret_pin, PubErr::PublisherMismatch)) => ret_pin,
+                _ => return Err("Publisher 1 did not return (pin, PublisherMismatch)!".into()),
+            };
+            // Cross-publisher AttemptReceipt MUST fail with PublisherMismatch EVEN for beat_id=3!
+            if !matches!(p.publish_or_withhold_attempt(&mut rcpt_pub2), Err(PubErr::PublisherMismatch)) {
+                return Err("Publisher 1 did not reject Publisher 2's AttemptReceipt with PublisherMismatch!".into());
+            }
+
+            // Grant bounds, pairwise disjointness, and `declared_out_count <= MAX_PUB_COLS` (8 ok, 9 rejected!)
+            let zero_ro = [0u64; MAX_ATTEMPT_RO_PAGES];
+            let zero_rw = [0u64; MAX_ATTEMPT_RW_PAGES];
+            let g_kern = AttemptPageGrant {
+                dom_id: 0, ctx_pfn: 0x50, code_pfn: 0x201, stack_pfn: 0x202, scalar_out_pfn: 0x203,
+                ro_in_pfns: zero_ro, ro_in_count: 0, rw_out_pfns: zero_rw, rw_out_count: 0, declared_out_count: 0,
+            };
+            if !matches!(p.begin_attempt(&make_desc(5, 1, sb_digest, 3, 103, 104, 1, g_kern)), Err(PubErr::InvalidPageBounds)) {
+                return Err("begin_attempt accepted kernel-reserved PFN < 0x100!".into());
+            }
+            let g_wx = AttemptPageGrant {
+                dom_id: 0, ctx_pfn: 0x200, code_pfn: 0x201, stack_pfn: 0x201, scalar_out_pfn: 0x203,
+                ro_in_pfns: zero_ro, ro_in_count: 0, rw_out_pfns: zero_rw, rw_out_count: 0, declared_out_count: 0,
+            };
+            if !matches!(p.begin_attempt(&make_desc(5, 1, sb_digest, 3, 103, 104, 1, g_wx)), Err(PubErr::PageOverlap)) {
+                return Err("begin_attempt accepted overlapping code/stack PFN!".into());
+            }
+            let mut ro_ov = [0u64; MAX_ATTEMPT_RO_PAGES];
+            let mut rw_ov = [0u64; MAX_ATTEMPT_RW_PAGES];
+            ro_ov[0] = 0x300;
+            rw_ov[0] = 0x300;
+            let g_rorw = AttemptPageGrant {
+                dom_id: 0, ctx_pfn: 0x200, code_pfn: 0x201, stack_pfn: 0x202, scalar_out_pfn: 0x203,
+                ro_in_pfns: ro_ov, ro_in_count: 1, rw_out_pfns: rw_ov, rw_out_count: 1, declared_out_count: 1,
+            };
+            if !matches!(p.begin_attempt(&make_desc(5, 1, sb_digest, 3, 103, 104, 1, g_rorw)), Err(PubErr::PageOverlap)) {
+                return Err("begin_attempt accepted overlapping RO/RW PFN!".into());
+            }
+            if !matches!(p.begin_attempt(&make_desc(5, 1, sb_digest, 3, 103, 104, 1, make_disjoint_grant(1, 2, 3, 0x400))), Err(PubErr::InvalidCount)) {
+                return Err("begin_attempt accepted declared_out_count > rw_out_count!".into());
+            }
+            // Boundary test (MEDIUM #7): declared_out_count = 9 (> MAX_PUB_COLS = 8) rejected!
+            if !matches!(p.begin_attempt(&make_desc(5, 1, sb_digest, 3, 103, 104, 1, make_disjoint_grant(1, 9, 9, 0x420))), Err(PubErr::InvalidCount)) {
+                return Err("begin_attempt accepted declared_out_count=9 > MAX_PUB_COLS=8!".into());
+            }
+            // Base mismatch & cursor regression rejected at begin_attempt!
+            if !matches!(p.begin_attempt(&make_desc(5, 1, sb_digest, 99, 103, 104, 1, grant_ok)), Err(PubErr::BaseMismatch)) {
+                return Err("begin_attempt accepted wrong base_version!".into());
+            }
+            if !matches!(p.begin_attempt(&make_desc(5, 1, sb_digest, 3, 103, 99, 1, grant_ok)), Err(PubErr::CursorRegression)) {
+                return Err("begin_attempt accepted target_cursor < base_cursor!".into());
+            }
+            // Boundary test (MEDIUM #7): declared_out_count = 8 (== MAX_PUB_COLS) ACCEPTED!
+            let desc_8 = make_desc(5, 1, sb_digest, 3, 103, 104, 1, make_disjoint_grant(1, 8, 8, 0x440));
+            let mut cap8 = match p.begin_attempt(&desc_8) {
+                Ok(BeginOutcome::Started { cap, .. }) => cap,
+                _ => return Err("begin_attempt rejected valid boundary declared_out_count=8!".into()),
+            };
+            cap8.start_dispatch().map_err(|_| "cap8 start failed".to_string())?;
+            let mut rcpt8 = cap8
+                .complete_and_revoke(false, true, [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS], 1, 8, 0)
+                .map_err(|_| "cap8 revoke failed".to_string())?;
+            // Cleanly cancel attempt 5 via WithheldInterrupted & test retired receipt reuse!
+            match p.publish_or_withhold_attempt(&mut rcpt8) {
+                Ok(PublishOutcome::WithheldInterrupted) => {}
+                _ => return Err("adv attempt 5 cleanup withhold failed".into()),
+            }
+            // Start attempt 6 and try reusing retired `rcpt8` -> MUST reject with ReceiptRetired!
+            let desc_6 = make_desc(6, 1, sb_digest, 3, 103, 104, 1, grant_ok);
+            let mut cap6 = match p.begin_attempt(&desc_6) {
+                Ok(BeginOutcome::Started { cap, .. }) => cap,
+                _ => return Err("adv begin_attempt(6) failed".into()),
+            };
+            if !matches!(p.publish_or_withhold_attempt(&mut rcpt8), Err(PubErr::ReceiptRetired)) {
+                return Err("Reusing retired AttemptReceipt was not rejected with ReceiptRetired!".into());
+            }
+            cap6.start_dispatch().map_err(|_| "cap6 start failed".to_string())?;
+            let mut rcpt6 = cap6
+                .complete_and_revoke(false, true, [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS], 1, 3, 0)
+                .map_err(|_| "cap6 revoke failed".to_string())?;
+            match p.publish_or_withhold_attempt(&mut rcpt6) {
+                Ok(PublishOutcome::WithheldInterrupted) => {}
+                _ => return Err("adv attempt 6 cleanup withhold failed".into()),
+            }
+            Ok(recovered_pin)
+        })?;
+
+        // Recover `recovered_pin` after unlocked `LockNotHeld` rejection and cleanly unpin on owning `pub2`!
+        let recovered_pin = match pub2.unpin_reader(recovered_pin) {
+            Err((ret_pin, PubErr::LockNotHeld)) => ret_pin,
+            _ => return Err("Unlocked pub2.unpin_reader did not return (pin, LockNotHeld)!".into()),
+        };
+        pub2.acquire_lock().map_err(|_| "pub2 relock failed".to_string())?;
+        pub2.unpin_reader(recovered_pin).map_err(|_| "Recovered pin failed to unpin on owning pub2!".to_string())?;
+        pub2.release_lock().map_err(|_| "pub2 final release failed".to_string())?;
+
+        // Independent-authority cross-publisher rejection test (Round 3 HIGH #1):
+        // Two independent `PublisherAuthority::new()` calls mint strictly distinct `auth_gen`
+        // values even though both mint `pub_id == 1` with identical cursor/shape!
+        let mut auth_x = PublisherAuthority::new().map_err(|_| "auth_x new failed".to_string())?;
+        let mut auth_y = PublisherAuthority::new().map_err(|_| "auth_y new failed".to_string())?;
+        if auth_x.auth_gen() == auth_y.auth_gen() || auth_x.auth_gen() == 0 || auth_y.auth_gen() == 0 {
+            return Err(format!(
+                "Independent PublisherAuthority instances collided: auth_x={} auth_y={}",
+                auth_x.auth_gen(),
+                auth_y.auth_gen()
+            ));
+        }
+        let mut pub_x = auth_x
+            .create_publisher(700, [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS], 1, 3, 0)
+            .map_err(|_| "pub_x create_publisher failed".to_string())?;
+        let mut pub_y = auth_y
+            .create_publisher(700, [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS], 1, 3, 0)
+            .map_err(|_| "pub_y create_publisher failed".to_string())?;
+        if pub_x.pub_id() != 1 || pub_y.pub_id() != 1 || pub_x.auth_gen() == pub_y.auth_gen() {
+            return Err("Expected identical pub_id==1 with distinct auth_gen across independent authorities!".into());
+        }
+        pub_x.acquire_lock().map_err(|_| "pub_x lock failed".to_string())?;
+        let pin_x = pub_x.pin_active_reader().map_err(|_| "pub_x pin failed".to_string())?;
+        let desc_x = make_desc(1, 1, sb_digest, 0, 700, 701, 1, grant_ok);
+        let mut cap_x = match pub_x.begin_attempt(&desc_x) {
+            Ok(BeginOutcome::Started { cap, .. }) => cap,
+            _ => return Err("pub_x begin_attempt failed".into()),
+        };
+        cap_x.start_dispatch().map_err(|_| "cap_x start failed".to_string())?;
+        let mut rcpt_x = cap_x
+            .complete_and_revoke(false, false, [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS], 1, 3, 0)
+            .map_err(|_| "cap_x revoke failed".to_string())?;
+        pub_x.release_lock().map_err(|_| "pub_x release failed".to_string())?;
+
+        pub_y.acquire_lock().map_err(|_| "pub_y lock failed".to_string())?;
+        if pub_y.read_pinned(&pin_x).is_some() {
+            return Err("Independent-authority pub_y accepted pub_x's ReaderPin!".into());
+        }
+        let pin_x = match pub_y.unpin_reader(pin_x) {
+            Err((ret_pin, PubErr::PublisherMismatch)) => ret_pin,
+            _ => return Err("Independent-authority pub_y did not return (pin, PublisherMismatch)!".into()),
+        };
+        if !matches!(pub_y.publish_or_withhold_attempt(&mut rcpt_x), Err(PubErr::PublisherMismatch)) {
+            return Err("Independent-authority pub_y did not reject pub_x's AttemptReceipt!".into());
+        }
+        // Ordered `begin_attempt` error-priority tests (Round 3 MEDIUM):
+        // Stage 3 (`InvalidPageBounds`) precedes Stage 4 (`PageOverlap`);
+        // Stage 1 (`InvalidDomain`) precedes Stage 3 (`InvalidPageBounds`);
+        // `InvalidBeatId` precedes `BaseMismatch`.
+        let mut ro_bad_and_dup = [0u64; MAX_ATTEMPT_RO_PAGES];
+        ro_bad_and_dup[0] = 0x50; // invalid kernel-reserved PFN
+        let g_bounds_over_overlap = AttemptPageGrant {
+            dom_id: 0,
+            ctx_pfn: 0x200,
+            code_pfn: 0x200, // ALSO overlaps ctx_pfn!
+            stack_pfn: 0x202,
+            scalar_out_pfn: 0x203,
+            ro_in_pfns: ro_bad_and_dup,
+            ro_in_count: 1,
+            rw_out_pfns: [0u64; MAX_ATTEMPT_RW_PAGES],
+            rw_out_count: 0,
+            declared_out_count: 0,
+        };
+        if !matches!(
+            pub_y.begin_attempt(&make_desc(1, 1, sb_digest, 0, 700, 701, 1, g_bounds_over_overlap)),
+            Err(PubErr::InvalidPageBounds)
+        ) {
+            return Err("begin_attempt did not prioritize InvalidPageBounds ahead of PageOverlap!".into());
+        }
+        let mut g_dom_over_bounds = g_bounds_over_overlap;
+        g_dom_over_bounds.dom_id = 999;
+        if !matches!(
+            pub_y.begin_attempt(&make_desc(1, 1, sb_digest, 0, 700, 701, 1, g_dom_over_bounds)),
+            Err(PubErr::InvalidDomain)
+        ) {
+            return Err("begin_attempt did not prioritize InvalidDomain ahead of InvalidPageBounds!".into());
+        }
+        if !matches!(
+            pub_y.begin_attempt(&make_desc(0, 1, sb_digest, 99, 700, 701, 1, grant_ok)),
+            Err(PubErr::InvalidBeatId)
+        ) {
+            return Err("begin_attempt did not prioritize InvalidBeatId ahead of BaseMismatch!".into());
+        }
+        pub_y.release_lock().map_err(|_| "pub_y release failed".to_string())?;
+
+        // Cleanly unpin recovered `pin_x` on owning `pub_x`
+        pub_x.acquire_lock().map_err(|_| "pub_x relock failed".to_string())?;
+        pub_x.unpin_reader(pin_x).map_err(|_| "pub_x unpin_reader recovered pin_x failed".to_string())?;
+        pub_x.release_lock().map_err(|_| "pub_x final release failed".to_string())?;
+
+        // FaultSafeSync non-hang verification (Round 3 MEDIUM):
+        // An injected early failure in a peer thread wakes the waiter immediately (< 1 s) with Err!
+        let fail_t0 = Instant::now();
+        let sync_fail = Arc::new(FaultSafeSync::new(Duration::from_secs(5)));
+        let sync_fail_peer = Arc::clone(&sync_fail);
+        let peer_res = std::thread::scope(|sc| {
+            let h = sc.spawn(move || -> Result<(), String> {
+                let _g = AbortGuard::new(&sync_fail_peer, "injected-early-fail");
+                Err("injected early reader error".into())
+            });
+            let wait_res = sync_fail.wait_until("wait-after-injected-fail", |s| s.commit_done);
+            let jr = h.join().map_err(|_| "injected peer panicked".to_string())?;
+            Ok::<_, String>((wait_res, jr))
+        })?;
+        if peer_res.0.is_ok() || peer_res.1.is_ok() || fail_t0.elapsed() > Duration::from_secs(1) {
+            return Err(format!(
+                "FaultSafeSync did not wake promptly on early peer failure (elapsed={:?})",
+                fail_t0.elapsed()
+            ));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 8e. Full narrow Ring-3 IR v1 opcode matrix on LIVE Windows x64 silicon
+    //     (all MapUn x4, MapBin x9, MapSelect disjoint + 3 in-place aliases, Fill, Reduce(Add))
+    //     + negative `emit_v1_ring3` rejections
+    // ------------------------------------------------------------------------
+    {
+        let mut init = [[0i64; MAX_PUB_ROWS]; MAX_REGIONS];
+        init[0] = [0, 1, -1, 7, -42, i64::MIN, i64::MAX, 123];
+        init[1] = [0, -1, 1, 7, 13, i64::MAX, i64::MIN, -456];
+        init[2] = [1, 0, -5, 0, 99, 0, i64::MIN, 1]; // cond for MapSelect
+        let ro_012: u16 = (1u16 << 0) | (1u16 << 1) | (1u16 << 2);
+
+        // Program exercising SetConst + Fill + ALL 4 UnOps + ALL 9 BinOps + MapSelect + Reduce(Add)
+        let full_matrix_prog = [
+            OpV1::SetConst { dst: 0, val: -1234567890123i64 },
+            OpV1::Fill { dst: 3, val_reg: 0 },
+            OpV1::MapUn { dst: 4, src: 0, op: UnOpV1::Copy },
+            OpV1::MapUn { dst: 5, src: 0, op: UnOpV1::Neg },
+            OpV1::MapUn { dst: 6, src: 0, op: UnOpV1::BitNot },
+            OpV1::MapUn { dst: 7, src: 0, op: UnOpV1::LogNot },
+            OpV1::MapBin { dst: 8, a: 0, b: 1, op: BinOpV1::Add },
+            OpV1::MapBin { dst: 9, a: 0, b: 1, op: BinOpV1::Sub },
+            OpV1::MapBin { dst: 10, a: 0, b: 1, op: BinOpV1::Mul },
+            OpV1::MapBin { dst: 11, a: 0, b: 1, op: BinOpV1::And },
+            OpV1::MapBin { dst: 12, a: 0, b: 1, op: BinOpV1::Or },
+            OpV1::MapBin { dst: 13, a: 0, b: 1, op: BinOpV1::Xor },
+            OpV1::MapBin { dst: 14, a: 0, b: 1, op: BinOpV1::Eq },
+            OpV1::MapSelect { dst: 15, cond: 2, t: 8, f: 9 },
+            OpV1::Reduce { dst_reg: 5, src: 15, op: RedOp::Add },
+        ];
+        for nrows in [0usize, 1, 7, MAX_PUB_ROWS] {
+            run_v1_silicon_and_verify_parity(
+                &format!("v1-ring3-matrix-a-n{nrows}"),
+                &full_matrix_prog,
+                ro_012,
+                true,
+                5,
+                &init,
+                nrows,
+                -9999,
+            )?;
+        }
+
+        // Second program testing LtS, LtU, in-place MapUn (`dst==src`), in-place MapBin
+        // (`dst==a`, `dst==b`, `dst==a==b`), in-place MapSelect (`dst==cond`, `dst==t`, `dst==f`),
+        // AND max scalar register `31` (`MAX_REGS - 1`) + no scalar export!
+        let cmp_and_inplace_prog = [
+            OpV1::SetConst { dst: 31, val: -19 },
+            OpV1::Fill { dst: 9, val_reg: 31 },
+            OpV1::MapBin { dst: 3, a: 0, b: 1, op: BinOpV1::LtS },
+            OpV1::MapBin { dst: 4, a: 0, b: 1, op: BinOpV1::LtU },
+            OpV1::MapUn { dst: 5, src: 2, op: UnOpV1::Copy },
+            OpV1::MapSelect { dst: 5, cond: 5, t: 3, f: 4 }, // in-place dst==cond
+            OpV1::MapUn { dst: 6, src: 3, op: UnOpV1::Copy },
+            OpV1::MapSelect { dst: 6, cond: 2, t: 6, f: 4 }, // in-place dst==t
+            OpV1::MapUn { dst: 7, src: 4, op: UnOpV1::Copy },
+            OpV1::MapSelect { dst: 7, cond: 2, t: 3, f: 7 }, // in-place dst==f
+            OpV1::MapUn { dst: 5, src: 5, op: UnOpV1::Neg },  // in-place MapUn dst==src
+            OpV1::MapUn { dst: 6, src: 6, op: UnOpV1::BitNot }, // in-place MapUn dst==src
+            OpV1::MapUn { dst: 7, src: 7, op: UnOpV1::LogNot }, // in-place MapUn dst==src
+            OpV1::MapBin { dst: 8, a: 5, b: 6, op: BinOpV1::Add },
+            OpV1::MapBin { dst: 8, a: 8, b: 7, op: BinOpV1::Sub }, // in-place MapBin dst==a
+            OpV1::MapBin { dst: 8, a: 9, b: 8, op: BinOpV1::Sub }, // in-place MapBin dst==b
+            OpV1::MapBin { dst: 8, a: 8, b: 8, op: BinOpV1::Mul }, // in-place MapBin dst==a==b
+            OpV1::Reduce { dst_reg: 31, src: 8, op: RedOp::Add },  // export via max reg 31!
+        ];
+        for nrows in [0usize, 1, 7] {
+            run_v1_silicon_and_verify_parity(
+                &format!("v1-ring3-cmp-inplace-maxreg31-n{nrows}"),
+                &cmp_and_inplace_prog,
+                ro_012,
+                true,
+                31,
+                &init,
+                nrows,
+                4242,
+            )?;
+            run_v1_silicon_and_verify_parity(
+                &format!("v1-ring3-no-export-n{nrows}"),
+                &cmp_and_inplace_prog,
+                ro_012,
+                false,
+                0,
+                &init,
+                nrows,
+                7777,
+            )?;
+        }
+
+        // Exact 32-op worst-case boundary (32x MapSelect) accepted on live silicon,
+        // and 33-op boundary rejected with `TooManyOps`!
+        let max_32_ops = vec![OpV1::MapSelect { dst: 3, cond: 2, t: 0, f: 1 }; MAX_V1_EMIT_OPS];
+        let (_, _, b32, i32_cnt, _) = run_v1_silicon_and_verify_parity(
+            "v1-ring3-32-mapselect-boundary",
+            &max_32_ops,
+            ro_012,
+            false,
+            0,
+            &init,
+            MAX_PUB_ROWS,
+            1111,
+        )?;
+        if b32 > 2338 || i32_cnt > 512 {
+            return Err(format!("32-op worst-case exceeded bounds: {b32}B, {i32_cnt} insns"));
+        }
+        let over_33_ops = vec![OpV1::MapSelect { dst: 3, cond: 2, t: 0, f: 1 }; MAX_V1_EMIT_OPS + 1];
+        if !matches!(emit_v1_ring3(&over_33_ops, ro_012, false, 0), Err(EmitV1Err::TooManyOps)) {
+            return Err("33-op program was not rejected with TooManyOps!".into());
+        }
+
+        // Negative `emit_v1_ring3` rejections
+        if !matches!(emit_v1_ring3(&[], 0, false, 0), Err(EmitV1Err::EmptyProgram)) {
+            return Err("Empty program was not rejected by emit_v1_ring3".into());
+        }
+        if !matches!(
+            emit_v1_ring3(&[OpV1::MapUn { dst: 99, src: 0, op: UnOpV1::Copy }], 0, false, 0),
+            Err(EmitV1Err::InvalidIndex)
+        ) {
+            return Err("Out-of-range region index 99 was not rejected with InvalidIndex".into());
+        }
+        if !matches!(
+            emit_v1_ring3(&[OpV1::MapUn { dst: 0, src: 1, op: UnOpV1::Copy }], 1u16 << 0, false, 0),
+            Err(EmitV1Err::WritesReadOnlyRegion)
+        ) {
+            return Err("Write to RO region was not rejected by emit_v1_ring3".into());
+        }
+        if !matches!(
+            emit_v1_ring3(&[OpV1::Fill { dst: 1, val_reg: 3 }], 0, false, 0),
+            Err(EmitV1Err::UninitializedScalarReg)
+        ) {
+            return Err("Fill from uninitialized scalar reg was not rejected by emit_v1_ring3".into());
+        }
+        if !matches!(
+            emit_v1_ring3(&[OpV1::SetConst { dst: 0, val: 1 }], 0, true, 1),
+            Err(EmitV1Err::InvalidScalarExport)
+        ) {
+            return Err("Export of uninitialized scalar reg was not rejected by emit_v1_ring3".into());
+        }
+        for bad_op in [
+            OpV1::Repeat { fuel: 2, cond_reg: 0, body_len: 0 },
+            OpV1::If { cond_reg: 0, then_len: 0, else_len: 0 },
+            OpV1::SortBy { key: 0, payload: 1, has_payload: false, tag: 2 },
+            OpV1::MapBin { dst: 1, a: 0, b: 0, op: BinOpV1::Q16MulWide },
+            OpV1::MapBin { dst: 1, a: 0, b: 0, op: BinOpV1::DivS },
+            OpV1::Reduce { dst_reg: 0, src: 0, op: RedOp::MinS },
+        ] {
+            if !matches!(emit_v1_ring3(&[bad_op], 0, false, 0), Err(EmitV1Err::UnsupportedOp)) {
+                return Err("Unsupported op outside narrow Ring-3 subset was not rejected!".into());
+            }
+        }
+    }
+
+    println!(
+        "  [PASS] v1-8. Step 7 (BeatPublisher atomic switch/pin/recycle/ack, AttemptCap W^X/single-use, live x86-64 SourceBeat [{sb_ring3_bytes}B, {sb_insns} insns], interrupt+retry, Repeat fuel withhold, full opcode silicon parity) verified."
+    );
+    Ok(())
+}
+
 pub fn run_all_v1_tests() -> Result<(), String> {
     println!("=== [blockc test-v1] Verified IR v1 Runtime & Whole-Program Differential Oracle ===");
     test_step2_sortby()?;
@@ -2590,6 +3974,7 @@ pub fn run_all_v1_tests() -> Result<(), String> {
     test_step4_rejections_and_peephole()?;
     test_step5_contracts_registers_steps_and_sourcebeat()?;
     test_step6_q16_mul_wide_map_select_and_blackhole_orbit()?;
-    println!("=== [blockc test-v1] ALL 7 IR V1 TEST SUITES PASSED ===");
+    test_step7_beat_publisher_attempt_cap_and_ring3_silicon()?;
+    println!("=== [blockc test-v1] ALL 8 IR V1 TEST SUITES PASSED ===");
     Ok(())
 }

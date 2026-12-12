@@ -8,7 +8,9 @@
 //! differentially verifies bit-for-bit against `block_ir::interp_block`, and runs an
 //! honest multi-regime A/B silicon benchmark.
 
+extern crate beat_pub;
 extern crate block_emit;
+extern crate block_emit_v1;
 extern crate block_ir;
 extern crate block_ir_v1;
 extern crate validator;
@@ -53,6 +55,7 @@ mod win_exec {
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
     const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_READONLY: u32 = 0x02;
     const PAGE_READWRITE: u32 = 0x04;
     const PAGE_EXECUTE_READ: u32 = 0x20;
 
@@ -86,6 +89,218 @@ mod win_exec {
     }
 
     pub type BlockFn = unsafe extern "win64" fn(*mut u64, usize);
+    pub type V1BlockFn = unsafe extern "win64" fn(*const AttemptCtxV1, usize);
+
+    /// Hardware MMU read-only 4 KiB page buffer (`VirtualAlloc(RW) -> populate ->
+    /// VirtualProtect(PAGE_READONLY) -> VirtualFree` on Drop) used by the Step 7 host harness
+    /// so live Windows x64 silicon enforces real hardware read-only page faults on RO inputs.
+    pub struct RoPageBuf {
+        ptr: *mut c_void,
+        len: usize,
+    }
+
+    impl RoPageBuf {
+        pub fn from_i64_slice(data: &[i64]) -> Result<Self, String> {
+            let bytes = data.len().saturating_mul(std::mem::size_of::<i64>());
+            if bytes > 4096 {
+                return Err(format!("RoPageBuf slice too large for 4 KiB page: {bytes} bytes"));
+            }
+            unsafe {
+                let mem = VirtualAlloc(
+                    ptr::null_mut(),
+                    4096,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                );
+                if mem.is_null() {
+                    return Err("VirtualAlloc(PAGE_READWRITE) failed for RoPageBuf".into());
+                }
+                if !data.is_empty() {
+                    ptr::copy_nonoverlapping(data.as_ptr(), mem as *mut i64, data.len());
+                }
+                let mut old_prot: u32 = 0;
+                if VirtualProtect(mem, 4096, PAGE_READONLY, &mut old_prot) == 0 {
+                    VirtualFree(mem, 0, MEM_RELEASE);
+                    return Err("VirtualProtect(PAGE_READONLY) failed for RoPageBuf".into());
+                }
+                Ok(Self { ptr: mem, len: data.len() })
+            }
+        }
+
+        pub fn as_ptr(&self) -> *const i64 {
+            self.ptr as *const i64
+        }
+
+        pub fn as_slice(&self) -> &[i64] {
+            unsafe { std::slice::from_raw_parts(self.ptr as *const i64, self.len) }
+        }
+    }
+
+    impl Drop for RoPageBuf {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = VirtualFree(self.ptr, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /// Hardware MMU read-only 4 KiB page holding an `AttemptCtxV1` struct
+    /// (`VirtualAlloc(RW) -> populate -> VirtualProtect(PAGE_READONLY) -> VirtualFree` on Drop)
+    /// so live Windows x64 silicon enforces real hardware read-only page faults on BOTH
+    /// `AttemptCtxV1` (`RCX`) AND every RO input region (`RoPageBuf`).
+    pub struct RoCtxPage {
+        ptr: *mut c_void,
+    }
+
+    impl RoCtxPage {
+        pub fn from_ctx(ctx: &AttemptCtxV1) -> Result<Self, String> {
+            if std::mem::size_of::<AttemptCtxV1>() > 4096 {
+                return Err("AttemptCtxV1 exceeds 4 KiB page size".into());
+            }
+            unsafe {
+                let mem = VirtualAlloc(
+                    ptr::null_mut(),
+                    4096,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                );
+                if mem.is_null() {
+                    return Err("VirtualAlloc(PAGE_READWRITE) failed for RoCtxPage".into());
+                }
+                ptr::copy_nonoverlapping(ctx as *const AttemptCtxV1, mem as *mut AttemptCtxV1, 1);
+                let mut old_prot: u32 = 0;
+                if VirtualProtect(mem, 4096, PAGE_READONLY, &mut old_prot) == 0 {
+                    VirtualFree(mem, 0, MEM_RELEASE);
+                    return Err("VirtualProtect(PAGE_READONLY) failed for RoCtxPage".into());
+                }
+                Ok(Self { ptr: mem })
+            }
+        }
+
+        pub fn as_ref(&self) -> &AttemptCtxV1 {
+            unsafe { &*(self.ptr as *const AttemptCtxV1) }
+        }
+    }
+
+    impl Drop for RoCtxPage {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = VirtualFree(self.ptr, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /// Page-aligned Read-Only `AttemptCtx` passed in `RCX` to compiled Ring-3 IR v1 blocks
+    /// (exact byte layout proven in `verified/block_emit_v1.rs`: `region_ptrs[0..16]` at
+    /// `0..128`, `scalar_out_ptr` at offset `128`).
+    ///
+    /// Host Win64 Trampoline ABI Qualification:
+    ///   - Emitted blocks are verified scalar-only (`!uses_avx2`), leaf routines with zero nested
+    ///     `call` instructions, zero callee-saved register clobbers (volatile `RAX/R8/R9/R10/R11`
+    ///     only), and balanced `sub rsp, 256` / `add rsp, 256` preserving entry `RSP`.
+    ///   - Because the emitted body never invokes Win64 callees or aligned SSE/AVX instructions
+    ///     and never raises unwindable exceptions, it does not register a Windows `.pdata` SEH
+    ///     unwind table or re-align `RSP` by an extra 8 bytes on entry.
+    #[repr(C, align(4096))]
+    pub struct AttemptCtxV1 {
+        pub region_ptrs: [u64; block_ir_v1::MAX_REGIONS],
+        pub scalar_out_ptr: u64,
+    }
+
+    pub struct ExecV1Block {
+        ptr: *mut c_void,
+        func: V1BlockFn,
+        pub ring3_bytes: usize,
+        pub insn_count: usize,
+    }
+
+    impl ExecV1Block {
+        /// Validates `eb` through `validator::validate_block`, verifies exact length, insn count,
+        /// digest, SHA-256, scalar-only (`!uses_avx2`), and trailing Ring-3 `0F 0B` (`ud2`), then
+        /// maps an executable W^X host 4 KiB page swapping the final 2-byte `ud2` for 1-byte `ret`.
+        pub fn from_emitted(eb: &block_emit_v1::EmittedV1Block) -> Result<Self, String> {
+            let bytes = eb.as_bytes();
+            let report = validate_block(bytes, MAX_BLOCK_INSNS)
+                .map_err(|e| format!("validator rejected emitted v1 block: {}", fmt_val_err(e)))?;
+
+            if report.byte_len != eb.len() {
+                return Err(format!("v1 byte_len mismatch: report={} eb={}", report.byte_len, eb.len()));
+            }
+            if report.insn_count != eb.insn_count() {
+                return Err(format!("v1 insn_count mismatch: report={} eb={}", report.insn_count, eb.insn_count()));
+            }
+            if report.digest != eb.digest() {
+                return Err(format!("v1 digest mismatch: report={:#018x} eb={:#018x}", report.digest, eb.digest()));
+            }
+            if !report.sha256.eq_digest(&eb.sha256()) {
+                return Err("v1 sha256 mismatch vs validator report".into());
+            }
+            if report.uses_avx2 {
+                return Err("unexpected AVX2 flag on Ring-3 v1 scalar block".into());
+            }
+            if bytes.len() < 2 || bytes[bytes.len() - 2] != 0x0F || bytes[bytes.len() - 1] != 0x0B {
+                return Err("emitted v1 block does not end with Ring-3 ud2 (0F 0B)".into());
+            }
+            if std::mem::offset_of!(AttemptCtxV1, region_ptrs) != 0
+                || std::mem::offset_of!(AttemptCtxV1, scalar_out_ptr)
+                    != block_emit_v1::ATTEMPT_CTX_SCALAR_OUT_OFF as usize
+            {
+                return Err("AttemptCtxV1 ABI layout mismatch".into());
+            }
+
+            let host_len = bytes.len() - 1;
+            let alloc_size = 4096usize;
+            if host_len > alloc_size {
+                return Err(format!("emitted v1 block too large for 4KB page: {host_len}"));
+            }
+
+            unsafe {
+                let mem = VirtualAlloc(
+                    ptr::null_mut(),
+                    alloc_size,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                );
+                if mem.is_null() {
+                    return Err("VirtualAlloc(PAGE_READWRITE) failed for v1 block".into());
+                }
+                let dst = mem as *mut u8;
+                ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len() - 2);
+                *dst.add(bytes.len() - 2) = 0xC3; // ret
+
+                let mut old_prot: u32 = 0;
+                if VirtualProtect(mem, alloc_size, PAGE_EXECUTE_READ, &mut old_prot) == 0 {
+                    VirtualFree(mem, 0, MEM_RELEASE);
+                    return Err("VirtualProtect(PAGE_EXECUTE_READ) failed for v1 block".into());
+                }
+                if FlushInstructionCache(GetCurrentProcess(), mem, host_len) == 0 {
+                    VirtualFree(mem, 0, MEM_RELEASE);
+                    return Err("FlushInstructionCache failed for v1 block".into());
+                }
+
+                let func: V1BlockFn = std::mem::transmute(mem);
+                Ok(Self {
+                    ptr: mem,
+                    func,
+                    ring3_bytes: bytes.len(),
+                    insn_count: report.insn_count,
+                })
+            }
+        }
+
+        #[inline(always)]
+        pub unsafe fn call_raw(&self, ctx: &AttemptCtxV1, nrows: usize) {
+            (self.func)(ctx as *const AttemptCtxV1, nrows);
+        }
+    }
+
+    impl Drop for ExecV1Block {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = VirtualFree(self.ptr, 0, MEM_RELEASE);
+            }
+        }
+    }
 
     pub struct ExecBlock {
         ptr: *mut c_void,
@@ -194,6 +409,7 @@ mod win_exec {
 compile_error!("blockc host silicon runner targets Windows x86-64");
 
 use win_exec::ExecBlock;
+pub(crate) use win_exec::{AttemptCtxV1, ExecV1Block, RoCtxPage, RoPageBuf};
 
 // ============================================================================
 // Formatting & IR Builders

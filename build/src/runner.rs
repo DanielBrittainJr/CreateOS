@@ -28,6 +28,42 @@ pub struct ProcOutput {
     pub elapsed_ms: u64,
 }
 
+// Keep the existing tree walk for descendants created before job assignment.
+// A restricted host may deny taskkill /T even for our own children. In that
+// case a grandchild can keep the output pipes open long after child.kill().
+// The job is used only for cleanup, never to accept a timed-out result.
+#[cfg(windows)]
+mod timeout_job {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::ptr::null;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *const std::ffi::c_void, name: *const u16) -> RawHandle;
+        fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+        fn TerminateJobObject(job: RawHandle, code: u32) -> i32;
+    }
+
+    pub fn attach(child: &std::process::Child) -> Option<OwnedHandle> {
+        // SAFETY: null selects default attributes and an unnamed job. The
+        // non-null handle is fresh, owned exactly once, and not inherited.
+        unsafe {
+            let raw = CreateJobObjectW(null(), null());
+            if raw.is_null() {
+                return None;
+            }
+            let job = OwnedHandle::from_raw_handle(raw);
+            (AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) != 0)
+                .then_some(job)
+        }
+    }
+
+    pub fn stop(job: &OwnedHandle) {
+        // SAFETY: the borrow keeps this runner's private job open for the call.
+        unsafe { TerminateJobObject(job.as_raw_handle(), 1); }
+    }
+}
+
 fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     {
@@ -81,6 +117,15 @@ pub fn run_command_with_timeout(
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", exe.display()))?;
     let child_pid = child.id();
+    #[cfg(windows)]
+    let job = timeout_job::attach(&child);
+    let stop_tree = || {
+        kill_process_tree(child_pid);
+        #[cfg(windows)]
+        if let Some(job) = &job {
+            timeout_job::stop(job);
+        }
+    };
 
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
@@ -107,7 +152,7 @@ pub fn run_command_with_timeout(
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     timed_out = true;
-                    kill_process_tree(child_pid);
+                    stop_tree();
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -115,7 +160,7 @@ pub fn run_command_with_timeout(
                 thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
-                kill_process_tree(child_pid);
+                stop_tree();
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("try_wait failed: {e}"));

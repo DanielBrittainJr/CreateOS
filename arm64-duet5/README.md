@@ -20,7 +20,19 @@ This branch (`feat/arm64-duet5`) tracks the standalone bare-metal AArch64 (`#![n
 | **V2 (Slice 0)** | Verified on Duet 5 | First bare-metal Rust AArch64 boot, EL2->EL1 handoff, `apps_smmu` (`0x15000000`) probe, live framebuffer discovery (`0xfd617000`), `ramoops` warm-reset return |
 | **V3 (OLED Bring-Up)** | Verified on Duet 5 | Power-cycled `PP3300_DX_EDP` (TLMM north 67 `0x03943000` off 550 ms -> on 550 ms), re-enabled DSI + MDP timing + `EL_ON3` (`0x03d0c000`), verified visible OLED output at `59.98 Hz` |
 | **V4 (MMU + W^X + Normal-NC)** | **Verified on Duet 5** | Full 4 GiB stage-1 identity page tables, `SCTLR_EL1` `M+C+I+WXN`, unmapped 4 KiB stack guard, Normal-NC write-combining framebuffer: **`72.31×` faster full-screen fill (`111.91 ms -> 1.55 ms`, `646 FPS`, `5.36 GB/s`)** and `11.77 µs` worst-case 64×64 dirty-box update |
-| **V5 (GICv3 IRQs + 60 Hz Animation)** | Building locally | GICv3 + `INTID 18` periodic timer interrupts (`WFI`), live 60 Hz tear-free animated rendering synchronized to MDP frame counter (`0x0ae6b8ac`) |
+| **V5 (GICv3 IRQs + 60 Hz Animation)** | **Verified on Duet 5** | ARM GICv3 + `sc7180` custom `INTID 18` 100 Hz timer interrupts (**`933` total IRQs, `0` spurious, `0` missed, `2.40 µs` jitter**) running live alongside **`360/360` tear-free 60 Hz animated OLED frames** (`76.61 µs` worst-case draw, `anim_end_line_max = 6`, `0` missed vblanks, `0` late draws) |
+
+## V5 Measured Real-Silicon Numbers (`19.2 MHz` Hardware Timer)
+Full verbatim log in [`evidence/v5-hardware-log.md`](evidence/v5-hardware-log.md).
+
+| Test | Measured on Real Duet 5 | Meaning |
+|---|---:|---|
+| GICv3 + `sc7180` Timer PPI | `GICD=0x17a00000`, `GICR=0x17a60000`, `timer_intid=18` | Parsed & verified from live FDT (`gic_handoff_ok=1`) |
+| 100 Hz Timer Proof (`20` IRQs) | `191,954..192,000` ticks (`9.9976..10.0000 ms`) | **`2.40 µs` jitter**, `irq_ok=1` |
+| Total Hardware Interrupts | **`933`** (`600` during live animation) | `0` spurious, `0` unexpected, `0` missed, `irq_shutdown_ok=1` |
+| Live 60 Hz Animated Frames | **`360 / 360`** in `5.9971 s` (`60.029 FPS`) | `0` missed vblanks, `0` late draws, finished by **scanline `6`** |
+| Animated Frame Draw Time | `72.50 µs` min / `74.40 µs` avg / **`76.61 µs` max** | `0.460%` of `16.67 ms` 60 Hz budget (`Normal-NC` dirty-rect) |
+| OLED Hold | `408` frames in `6.80000 s` = **`60.000 Hz`** | `v5_result=sequence_complete`, `CREATEOS_DUET5_V5_RETURN` |
 
 ## V4 Measured Real-Silicon Numbers (`19.2 MHz` Hardware Timer)
 Full verbatim log in [`evidence/v4-hardware-log.md`](evidence/v4-hardware-log.md).
@@ -35,11 +47,6 @@ Full verbatim log in [`evidence/v4-hardware-log.md`](evidence/v4-hardware-log.md
 | OLED hold (`vcc.on=3`, `el.on=3`) | `130,560,186` (`0x7c830ba`) | `6.80001 s` | `408` frames = **`60.000 Hz`** (`hold_58_to_62hz=1`) |
 
 ## Directory Layout
-- `v4/src/main.rs` — ARM64 Linux Image header, position-independent EL2->EL1 entry, VBAR_EL1 vectors, Coreboot/FDT checks, `ramoops` writer, PSCI warm reset
-- `v4/src/mmu.rs` — 4 KiB-granule 0..4 GiB identity page table builder + independent full-table auditor (W^X, stack guard, Device-nGnRnE / Normal-WB / Normal-NC)
-- `v4/src/arch.rs` — Cache maintenance (`dc ivac` / `ic iallu` / `tlbi vmalle1` / `dc civac`), `MAIR_EL1=0x44ff00`, `TCR_EL1=0x80a03520`, `SCTLR_EL1` activation & teardown, `AT S1E1R/W` live walk verification
-- `v4/src/bench.rs` — Isolated MMU-off vs Normal-NC full-screen fill and 60-iteration 64×64 dirty-rectangle benchmarks
-- `v4/src/board.rs` — Strict Homestar FDT validator (board-id, sku-id, coreboot table, ramoops layout, PS8640 bridge, ATNA33XC20 OLED, GPIOs 12 & 67)
-- `v4/src/screen.rs` — Safe OLED power-cycle, MDP/DSI timing start, 60 Hz hold measurement, and clean shutdown sequence
-- `v4/checks/` — 29 host unit tests (`mmu_tests.rs`, `bench_tests.rs`, `tests.rs`)
-- `v4/tools/pack.sh` — Reproducible LZ4 + FIT (`mkimage`) + `futility vbutil_kernel` ChromeOS `.kpart` packager
+- `v5/` — Latest verified build: ARM GICv3 + `sc7180` `INTID 18` timer IRQs (`src/irq.rs`), live 60 Hz tear-free animated OLED demo (`src/anim.rs`), MMU + W^X (`src/mmu.rs`, `src/arch.rs`), board/DTB validator (`src/board.rs`), OLED controller (`src/screen.rs`), and 35 host unit tests (`checks/`)
+- `v4/` — Prior verified MMU + W^X + Normal-NC write-combining benchmark (`72.31×` full-screen fill speedup)
+- `evidence/` — Verbatim `console-ramoops-0` real-hardware logs (`v4-hardware-log.md`, `v5-hardware-log.md`)

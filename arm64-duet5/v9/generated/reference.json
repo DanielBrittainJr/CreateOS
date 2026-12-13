@@ -1,0 +1,60 @@
+{
+  "a": {
+    "sha": "cf6d486eedb8af71a0098f0c7742c339b2c73fdfabe5c1d33e55f878ae0ca7d5",
+    "negative": "eb71b3ce856ee79a3eab6308ad7332b9fc8ff8aaf082dcdb4c2d1ad8adf15732",
+    "ir_sha": "f4d2f3cea1b0c61cc76b70d78e45148e6f70c46d09cdc4c48203c990ec8b63c6",
+    "records": 60,
+    "opcodes": {
+      "1": 16,
+      "2": 16,
+      "4": 2,
+      "7": 6,
+      "10": 8,
+      "12": 6,
+      "17": 6
+    },
+    "counts": [
+      1,
+      0,
+      1,
+      0,
+      1,
+      1,
+      1,
+      1
+    ],
+    "count": 6,
+    "mask": 245,
+    "bytes": 92160
+  },
+  "b": {
+    "sha": "bcfc718c5981e907af62eebaa87e6b46028b15da3d339c683915366c002fad6e",
+    "negative": "130ed208d3bc9f3170884b1f6f941f9235543e014d82ec89c385fbb6f7a8627d",
+    "ir_sha": "c1dcf3ec37aec549235c9f87a9896ca281b46dc4dd10935b4adcd1c02d28cb25",
+    "records": 37,
+    "opcodes": {
+      "1": 10,
+      "2": 10,
+      "4": 1,
+      "5": 1,
+      "7": 2,
+      "8": 1,
+      "10": 4,
+      "12": 4,
+      "17": 4
+    },
+    "counts": [
+      9,
+      6,
+      5,
+      4,
+      4,
+      3,
+      3,
+      3
+    ],
+    "count": 37,
+    "mask": 0,
+    "bytes": 69120
+  }
+}

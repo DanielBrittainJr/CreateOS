@@ -1,0 +1,5 @@
+*.initial binary
+*.ir binary
+*.map binary
+*.sha binary
+*.tags binary

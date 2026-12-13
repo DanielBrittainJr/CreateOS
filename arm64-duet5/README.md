@@ -23,7 +23,19 @@ This branch (`feat/arm64-duet5`) tracks the standalone bare-metal AArch64 (`#![n
 | **V5 (GICv3 IRQs + 60 Hz Animation)** | **Verified on Duet 5** | ARM GICv3 + `sc7180` custom `INTID 18` 100 Hz timer interrupts (**`933` total IRQs, `0` spurious, `0` missed, `2.40 µs` jitter**) running live alongside **`360/360` tear-free 60 Hz animated OLED frames** (`76.61 µs` worst-case draw, `anim_end_line_max = 6`, `0` missed vblanks, `0` late draws) |
 | **V6 (8-Core SMP + SGI + `WFI`)** | **Verified on Duet 5** | **All `8/8` Kryo 468 cores online** (`6` Silver `0x51df805e` + `2` big Gold `0x51ff804f`), real `WFI` sleep (`0.47 µs` wake, `0` jitter), `28/28` inter-core SGI round-trips (`1.88–3.02 µs`), **`0.796 ms` 8-core 1080p fill (`10.42 GB/s`, `3.45×` over 1-core)**, `360/360` 8-lane live 60 Hz OLED animation (`2,880` lane updates, `0` missed, `1,041` total IRQs), `7/7` secondaries confirmed `OFF` via `PSCI_AFFINITY_INFO` |
 | **V7 (EL0 User-Space + Syscalls)** | **Verified on Duet 5** | Unprivileged ARM64 `EL0` isolation (`AP` + `PXN` + `UXN` + `AT S1E0`, `cntkctl=0`), **`104.2 ns` min / `177.4 ns` avg `SVC #0` syscalls** (`64/64`), **4/4 real hardware break-out attacks trapped** (`EC=0x24`, `0x24`, `0x20`, `0x00`), **`360/360` live 60 Hz EL0 OLED frames** (`558.7 µs` avg 1 MiB `SYS_PRESENT` incl. readback, `0` missed, `0` late, scanline `<= 66`), `3` live EL0 timer preemptions (`934` total IRQs), `60.000 Hz` hold |
-| **V8 (Multi-Process 8-Core SMP + ASIDs)** | Building locally | Per-process separate `TTBR0_EL1` page tables + hardware ASIDs, cross-process memory fault containment, real IRQ-preemptive multitasking + IPC, and multiple isolated EL0 apps running live across all 8 Kryo 468 cores at 60 Hz |
+| **V8 (Multi-Process 8-Core SMP + ASIDs)** | **Verified on Duet 5** | 3-ASID multi-process W^X MMU (`nG=1` on all process leaves, 10 invalid guards), **6/6 hardware attacks trapped** (incl. bidirectional cross-process `ASID 1 <-> ASID 2` spying with **no TLB flush**), **`127` real 100 Hz timer-preemptive switches** + `64/64` kernel IPC round-trips, **all `8/8` Kryo 468 cores online & verified in EL0 (`0xff`)**, **`360/360` genuinely overlapping Silver (`cpu0`) + big Gold (`cpu6`) 60 Hz OLED frames** (`360` live SGIs, `360` live IPC tokens, `572.3 µs` avg 1 MiB present, `0` missed, `0` late, `1,062` IRQs), `7/7` secondaries `OFF`, `60.000 Hz` hold |
+
+## V8 Measured Real-Silicon Numbers (`19.2 MHz` Hardware Timer)
+Full verbatim log in [`evidence/v8-hardware-log.md`](evidence/v8-hardware-log.md).
+
+| Test | Measured on Real Duet 5 | Meaning |
+|---|---:|---|
+| 3-ASID `AT` + W^X Audit (`nG=1`) | `wx_audit=1`, `at_a0/a1/a2_ok=1`, `at_audit=1` | Kernel (`ASID 0`), Proc A (`ASID 1`), and Proc B (`ASID 2`) verified live with 10 unmapped guard pages |
+| 6/6 Hardware Fault Containment | `faults_contained=6`, `isolation_ok=1`, `sentinels_ok=1` | Kernel read, OLED FB write, W^X exec, `SCTLR_EL1` read, AND bidirectional **`ASID 1 <-> ASID 2` cross-process access trapped with no TLBI** |
+| Preemptive Multitasking + IPC (`cpu0`) | **`127` real timer switches**, **`64/64` IPC round-trips** | Real 100 Hz `INTID 18` IRQs switched full user state + `TTBR0_EL1` (`1.270 s`, exits `0x11` & `0x22`, `sched_ok=1`) |
+| 8-Core Kryo 468 SMP + All-Core EL0 | **`8 / 8` cores online & EL0-verified (`0xff`)** | 6 Silver (`0x51df805e`) + 2 big Gold (`0x51ff804f`), `28/28` SGI pings (`1.93–3.02 µs`), all 8 cores ran real EL0 + `SVC` |
+| Simultaneous Silver + Gold 60 Hz OLED | **`360 / 360` frames** (`overlapping_calls=360`) | Proc A (`cpu0` Silver) + Proc B (`cpu6` Gold, `360` live SGIs & IPC tokens) overlapped on **every frame**; `0` missed, `0` late, scanline `<= 76`, `572.3 µs` avg present |
+| Teardown & Return | `7 / 7` secondaries `EXIT_CLEAN` + `PSCI_AFFINITY_INFO=OFF` | `1,062` total IRQs (`0` missed, `3.33 µs` jitter), `60.000 Hz` OLED hold, `CREATEOS_DUET5_V8_RETURN` in `10.902 s` |
 
 ## V7 Measured Real-Silicon Numbers (`19.2 MHz` Hardware Timer)
 Full verbatim log in [`evidence/v7-hardware-log.md`](evidence/v7-hardware-log.md).
@@ -77,8 +89,9 @@ Full verbatim log in [`evidence/v4-hardware-log.md`](evidence/v4-hardware-log.md
 | OLED hold (`vcc.on=3`, `el.on=3`) | `130,560,186` (`0x7c830ba`) | `6.80001 s` | `408` frames = **`60.000 Hz`** (`hold_58_to_62hz=1`) |
 
 ## Directory Layout
-- `v7/` — Latest verified build: unprivileged ARM64 EL0 runtime & Lower-EL vectors (`src/user_rt.rs`), dual-privilege W^X + `UXNTable` MMU (`src/mmu.rs`, `src/arch.rs`), isolated EL0 assembly apps & rogue probes (`src/user_apps.rs`), kernel-validated 1024×256 window compositor (`src/anim.rs`, `src/tasks.rs`, `src/pace.rs`), and 62 host unit tests (`checks/`)
+- `v8/` — Latest verified build: 3-ASID multi-process W^X MMU (`src/mmu.rs`, `src/arch.rs`), SMP-safe `TPIDR_EL1` EL0 runtime & timer-preemptive scheduler + kernel IPC (`src/user_rt.rs`, `src/sched.rs`, `src/live.rs`), 8-core PSCI SMP & dual-core EL0 dispatcher (`src/smp.rs`, `src/dispatch.rs`), isolated `.user_a_text` / `.user_b_text` apps (`src/user_apps.rs`), dual-window `CREATEOS V8` compositor (`src/anim.rs`), and 83 host unit tests (`checks/`)
+- `v7/` — Prior verified single-core EL0 user-space isolation + `177.4 ns` `SVC` syscalls + 4 hardware-contained rogue probes
 - `v6/` — Prior verified 8-core PSCI SMP (`src/smp.rs`, `src/dispatch.rs`), real `WFI` sleep + GICv3 SGI (`src/irq.rs`), and 8-lane parallel 60 Hz OLED renderer (`10.42 GB/s`, `1,256 FPS`)
 - `v5/` — Prior verified single-core GICv3 `INTID 18` IRQ + live 60 Hz OLED animation build
 - `v4/` — Prior verified MMU + W^X + Normal-NC write-combining benchmark (`72.31×` full-screen fill speedup)
-- `evidence/` — Verbatim `console-ramoops-0` real-hardware logs (`v4-hardware-log.md`, `v5-hardware-log.md`, `v6-hardware-log.md`, `v7-hardware-log.md`)
+- `evidence/` — Verbatim `console-ramoops-0` real-hardware logs (`v4-hardware-log.md`, `v5-hardware-log.md`, `v6-hardware-log.md`, `v7-hardware-log.md`, `v8-hardware-log.md`)

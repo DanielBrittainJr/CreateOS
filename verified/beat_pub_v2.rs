@@ -81,9 +81,11 @@ pub open spec fn geometry(h: PoolGeom) -> bool {
 }
 
 pub open spec fn counts(g: AttemptPageGrantV2) -> bool {
-    &&& g.ro_in_count <= 8 && g.rw_out_count <= 12 && g.ro_in_count + g.rw_out_count <= 16
-    &&& g.declared_out_count <= 8 && g.declared_out_count <= g.rw_out_count
-    &&& g.expected_nrows <= 4096
+    &&& g.ro_in_count <= MAX_RO_RANGES
+        && g.rw_out_count <= MAX_RW_RANGES
+        && g.ro_in_count + g.rw_out_count <= MAX_LOGICAL_REGIONS
+    &&& g.declared_out_count <= MAX_DECLARED_OUT && g.declared_out_count <= g.rw_out_count
+    &&& g.expected_nrows <= MAX_V1L_ROWS
 }
 
 pub open spec fn total(g: AttemptPageGrantV2) -> int { 4 + g.ro_in_count + g.rw_out_count }

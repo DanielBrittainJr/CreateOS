@@ -24,7 +24,7 @@ pub const FLOORS: [(&str, usize); 28] = [
     ("boot_guards", 157),
     ("build/cost_gate", 11),
     ("build/ecs_graph", 30),
-    ("build/release_gate", 37),
+    ("build/release_gate", 39),
     ("cap_pt", 59),
     ("ptable", 62),
     ("sched", 38),

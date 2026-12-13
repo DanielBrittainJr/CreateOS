@@ -1798,8 +1798,8 @@ fn run_pipeline_inner(
             && obs0.serial_diag.contains("V1L CreateEngine reference 3 beats parity+C1 PASS")
             && obs0.serial_diag.contains("V1L FastCut reference 12 beats all keys and empty C1 PASS")
             && obs0.serial_diag.contains("V1L FastCut BaseMismatch unchanged snapshot + owners free=20 leaked=0 PASS")
-            && obs0.serial_diag.contains("V1L CreateEngine draw lens=0 C1=4096 empty reader OK one row BlockBusy PASS")
-            && obs0.serial_diag.contains("V1L hostile six indices fetch=-1 gather=0 table+slots intact PASS")
+            && obs0.serial_diag.contains("V1L CreateEngine one-shot empty-frustum draw lens=0 C1=4096 empty reader OK one row BlockBusy PASS")
+            && obs0.serial_diag.contains("V1L one-shot hostile six indices fetch=-1 gather=0 table+slots intact PASS")
             && ["ce_uniform","ce_clustered","fc_steady"].iter().all(|name|
                 obs0.serial_diag.lines().filter(|line| line.starts_with(&format!("V1L_FLAGSHIP {name} k=3 "))
                     && line.ends_with("parity+C1 PASS")).count() == 1)

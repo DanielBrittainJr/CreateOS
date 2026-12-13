@@ -9,9 +9,10 @@ use boot_guards::{TimerMode, VEC_BEAT_TIMER};
 use ptable::{encode_block_code_pte, encode_leaf_4k, BlockPhase, MemType, PageRights, MAX_PHYS_ADDR};
 use validator::{validate_block, LiveSwapSlot};
 
-use crate::apic::{lapic_eoi_now, lapic_write, DRAINING_IRR};
+use crate::apic::{lapic_eoi_now, lapic_read, lapic_write, DRAINING_IRR};
 use crate::cpu::{
-    cpuid, drain_irr_pulse, fatal_halt, mfence, rdtsc, sfence, wrmsr, HAS_IBRS_IBPB_GLOBAL,
+    cpu_pause, cpuid, drain_irr_pulse, fatal_halt, mfence, rdtsc, sfence, wrmsr,
+    HAS_IBRS_IBPB_GLOBAL,
 };
 use crate::kpti::{kpti_enter_user, RunUserArgs, TrapFrame};
 use crate::paging::{
@@ -165,6 +166,15 @@ unsafe fn run_ring3_with_deadline(
         if cnt == 0 { cnt = 1; }
         if cnt > 0xFFFF_FFFF { cnt = 0xFFFF_FFFF; }
         lapic_write(0x380, cnt as u32);
+    }
+    if preempt_ticks == 1 {
+        let irr_off = 0x200u32 + ((VEC_BEAT_TIMER as u32) >> 5) * 0x10;
+        let irr_bit = 1u32 << ((VEC_BEAT_TIMER as u32) & 31);
+        let mut spins = 0u32;
+        while (lapic_read(irr_off) & irr_bit) == 0 && spins < 1_000_000 {
+            cpu_pause();
+            spins = spins.wrapping_add(1);
+        }
     }
 
     let mut trap = TrapFrame::zeroed();

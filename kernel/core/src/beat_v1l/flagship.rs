@@ -450,7 +450,7 @@ fn check_empty(rt: &KernelRuntime, p: &mut PublisherV2) {
             && p.free_blocks() == 20,
         "FATAL: draw stale reader\n",
     );
-    log_str("V1L CreateEngine draw lens=0 C1=4096 empty reader OK one row BlockBusy PASS\n");
+    log_str("V1L CreateEngine one-shot empty-frustum draw lens=0 C1=4096 empty reader OK one row BlockBusy PASS\n");
 }
 
 // Keep descriptor copies and receipts off the stack during map and dispatch.
@@ -611,7 +611,7 @@ fn series(
             if work == Work::Empty {
                 check_empty(rt, p);
             } else {
-                log_str("V1L hostile six indices fetch=-1 gather=0 table+slots intact PASS\n");
+                log_str("V1L one-shot hostile six indices fetch=-1 gather=0 table+slots intact PASS\n");
             }
             return Series::default();
         }

@@ -29,6 +29,7 @@ pub struct CompiledSourceBeatV1 {
     pub cols: Vec<SourceBeatCol>,
     pub scalar_export: Option<String>,
     pub ro_input_mask: u16,
+    pub original: Option<Vec<Op>>,
     pub whole_ops: Vec<Op>,
     pub chunks: Vec<CompiledV1Chunk>,
     pub program_digest: [u8; 32],
@@ -49,7 +50,7 @@ fn validate_body(lets: &[ResolvedLet], result: &E, span: Span) -> Result<(), Dia
             E::ShiftImm { .. } | E::Binary { op: BinOp::Shl | BinOp::Shr | BinOp::Sar, .. } => {
                 Err(Diagnostic::error("E0402", "Ring-3 v1 does not support shifts", span))
             }
-            E::ColRef(_) => Err(Diagnostic::error("E0230", "legacy physical column in v1 beat", span)),
+            E::ColRef(_) => Err(Diagnostic::error("E0408", "legacy physical column in v1 beat", span)),
             E::Unary { expr, .. } => check(expr, span),
             E::Binary { lhs, rhs, .. } => {
                 check(lhs, span)?;
@@ -142,7 +143,28 @@ pub fn compile_source_beat_v1(
     ast: &ProgramAst,
     beat_name: Option<&str>,
 ) -> Result<CompiledSourceBeatV1, Diagnostic> {
+    compile_with_cache(ast, beat_name, None)
+}
+
+pub fn compile_source_beat_v1_opt(
+    ast: &ProgramAst, beat_name: Option<&str>,
+) -> Result<CompiledSourceBeatV1, Diagnostic> {
+    compile_with_cache(ast, beat_name, Some(&mut crate::rewrite_v1::RewriteCacheSet::default()))
+}
+
+pub fn compile_with_cache(
+    ast: &ProgramAst, beat_name: Option<&str>, cache: Option<&mut crate::rewrite_v1::RewriteCacheSet>,
+) -> Result<CompiledSourceBeatV1, Diagnostic> {
     let p = resolve_source_v1(ast)?;
+    compile_resolved(ast, &p, beat_name, cache)
+}
+
+// Keep validation at the resolver boundary so malformed physical references
+// are rejected even in dead bindings and scalar exports.
+pub fn compile_resolved(
+    ast: &ProgramAst, p: &crate::resolve::ResolvedProgram, beat_name: Option<&str>,
+    cache: Option<&mut crate::rewrite_v1::RewriteCacheSet>,
+) -> Result<CompiledSourceBeatV1, Diagnostic> {
     let beat = match beat_name {
         Some(name) => p.beats.iter().find(|b| b.name == name),
         None if p.beats.len() == 1 => p.beats.first(),
@@ -263,26 +285,53 @@ pub fn compile_source_beat_v1(
         .map_err(|_| Diagnostic::error("E0403", "IR v1 program failed certification", span))?;
     let chunks = partition(&whole_ops, ro_input_mask, beat.scalar_body.is_some(), span)?;
 
+    let mut original = None;
+    let opt = cache.and_then(|cache| {
+        let contract = contract_for(&cols, ro_input_mask, beat.scalar_body.is_some(), MAX_PUB_ROWS);
+        cache.optimize(&whole_ops, &contract, &chunks, cert.work_bound, span)
+    });
+    let (whole_ops, chunks, work_bound, model_parallel_span) = match opt {
+        Some(result) => { original = Some(whole_ops); result }
+        None => (whole_ops, chunks, cert.work_bound, cert.model_parallel_span),
+    };
+
+    let mut result = CompiledSourceBeatV1 {
+        name: beat.name.clone(),
+        cols,
+        scalar_export: beat.scalar_export_name.clone(),
+        ro_input_mask,
+        whole_ops,
+        chunks,
+        program_digest: [0; 32],
+        original,
+        work_bound,
+        model_parallel_span,
+    };
+    result.program_digest = beat_digest(&result);
+    Ok(result)
+}
+
+pub fn beat_digest(p: &CompiledSourceBeatV1) -> [u8;32] {
     // Fixed-width hashes in execution order, including the chunk count and region layout.
     let mut data = b"SourceBeat/v1\0".to_vec();
     data.extend_from_slice(Q16_MODE.as_bytes());
     data.push(0);
-    data.extend_from_slice(beat.name.as_bytes());
+    data.extend_from_slice(p.name.as_bytes());
     data.push(0);
-    data.extend_from_slice(&ro_input_mask.to_be_bytes());
-    data.extend_from_slice(&(chunks.len() as u32).to_be_bytes());
-    for col in &cols {
+    data.extend_from_slice(&p.ro_input_mask.to_be_bytes());
+    data.extend_from_slice(&(p.chunks.len() as u32).to_be_bytes());
+    for col in &p.cols {
         data.extend_from_slice(col.ty.as_str().as_bytes());
         data.push(0);
         data.extend_from_slice(col.name.as_bytes());
         data.extend_from_slice(&[0, col.ro_region.unwrap_or(255), col.out_region]);
     }
     data.push(0);
-    if let Some(name) = &beat.scalar_export_name {
+    if let Some(name) = &p.scalar_export {
         data.extend_from_slice(name.as_bytes());
     }
     data.push(0);
-    for chunk in &chunks {
+    for chunk in &p.chunks {
         for word in chunk.emitted.sha256().words {
             data.extend_from_slice(&word.to_be_bytes());
         }
@@ -291,23 +340,25 @@ pub fn compile_source_beat_v1(
     for (dst, word) in program_digest.chunks_exact_mut(4).zip(sha256::sha256_bytes(&data).words) {
         dst.copy_from_slice(&word.to_be_bytes());
     }
-    Ok(CompiledSourceBeatV1 {
-        name: beat.name.clone(),
-        cols,
-        scalar_export: beat.scalar_export_name.clone(),
-        ro_input_mask,
-        whole_ops,
-        chunks,
-        program_digest,
-        work_bound: cert.work_bound,
-        model_parallel_span: cert.model_parallel_span,
-    })
+    program_digest
+}
+
+pub fn contract_for(cols: &[SourceBeatCol], ro: u16, export: bool, n: usize) -> block_rewrite_v1::RwContract {
+    block_rewrite_v1::RwContract {
+        regions: regions(n),
+        mem_len: MAX_REGIONS * n,
+        nrows: n,
+        ro_input_mask: ro,
+        obs_mask: cols.iter().fold(0, |m, col| m | (1 << col.out_region)),
+        has_obs_reg: export,
+        obs_reg: EXPORT_REG,
+    }
 }
 
 // Greedily take the longest legal suffix so the last chunk includes as much
 // of the scalar's producer chain as possible. The emitter's exact byte and
 // instruction budgets include prologue, epilogue and any final scalar store.
-fn partition(ops: &[Op], ro: u16, export: bool, span: Span) -> Result<Vec<CompiledV1Chunk>, Diagnostic> {
+pub fn partition(ops: &[Op], ro: u16, export: bool, span: Span) -> Result<Vec<CompiledV1Chunk>, Diagnostic> {
     let mut chunks = Vec::new();
     let mut hi = ops.len();
     while hi > 0 {
@@ -466,7 +517,7 @@ impl Lower {
             E::CurrColRef(c) => Ok(Value::borrowed(self.end[*c as usize])),
             E::PrevColRef(c) => Ok(Value::borrowed(self.start[*c as usize].expect("declared input"))),
             E::LocalRef(i) => Ok(self.locals[*i].expect("live binding")),
-            E::ColRef(_) => Err(Diagnostic::error("E0230", "legacy physical column in v1 beat", self.span)),
+            E::ColRef(_) => Err(Diagnostic::error("E0408", "legacy physical column in v1 beat", self.span)),
             E::ShiftImm { .. } => {
                 Err(Diagnostic::error("E0402", "Ring-3 v1 does not support shifts", self.span))
             }

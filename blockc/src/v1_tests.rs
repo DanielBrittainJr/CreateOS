@@ -4589,6 +4589,735 @@ fn test_step8a_q16_silicon_sourcebeat_and_blackhole_e2e() -> Result<(), String> 
     Ok(())
 }
 
+fn controls(base: &CompiledSourceBeatV1, opt: &CompiledSourceBeatV1) -> Result<(), String> {
+    use crate::lower_v1::{contract_for, regions};
+    use block_ir_v1::{BinOpV1 as B, OpV1 as O, UnOpV1 as U};
+    use block_rewrite_v1::{check_rewrite_v1 as check, RwContract, RwErr as E, RwHint, RwHintKind};
+    let mut c = RwContract {
+        regions: regions(4),
+        mem_len: 64,
+        nrows: 4,
+        ro_input_mask: 0,
+        obs_mask: 4,
+        has_obs_reg: false,
+        obs_reg: 31,
+    };
+    let copy = |dst, src| O::MapUn {
+        dst,
+        src,
+        op: U::Copy,
+    };
+    let add = |a, b| O::MapBin {
+        dst: 2,
+        a,
+        b,
+        op: B::Add,
+    };
+    let mul = |dst, a, b| O::MapBin {
+        dst,
+        a,
+        b,
+        op: B::Q16MulWide,
+    };
+    let neg = |dst, src| O::MapUn { dst, src, op: U::Neg };
+    let hint = [RwHint {
+        kind: RwHintKind::CopyFoldBin,
+        orig_idx: 0,
+        opt_idx: 0,
+    }];
+    // Exact one-row witness_contract(), bad() and folded() from the proof.
+    let witness = RwContract {
+        regions: regions(1), mem_len: 16, nrows: 1, ro_input_mask: 1,
+        obs_mask: 4, has_obs_reg: false, obs_reg: 0,
+    };
+    let mismatch = Err(E::ObsRegionMismatch(2));
+    if check(&[copy(2, 0), add(2, 2)], &[add(0, 2)], &[], &witness) != mismatch
+        || block_rewrite_v1::witness_copy_add().is_err()
+    {
+        return Err("concrete rejection or acceptance witness disagrees with Verus".into());
+    }
+    // Both halves allocate every possible node. All registers are private.
+    let constants: Vec<_> = (0..256).map(|val| O::SetConst { dst: 0, val }).collect();
+    if check(&constants[..128], &constants[128..], &[], &witness).is_err() {
+        return Err("48 input slots plus 256 distinct constants must fit".into());
+    }
+    if check(&[copy(2, 0), add(2, 2)], &[add(0, 2)], &hint, &c) != mismatch
+        || check(&[copy(2, 2), add(2, 1)], &[add(2, 1)], &hint, &c).is_err()
+        || check(&[copy(2, 0), add(2, 0)], &[add(0, 0)], &hint, &c).is_err()
+    {
+        return Err("N1 copy alias or positive twins".into());
+    }
+    if check(
+        &[copy(2, 0), copy(0, 3), add(2, 1)],
+        &[copy(0, 3), add(0, 1)],
+        &hint,
+        &c,
+    ) != mismatch
+    {
+        return Err("N2 clobbered source".into());
+    }
+    let orbit = contract_for(&base.cols, base.ro_input_mask, true, 8);
+    let mut wrong = base.whole_ops.clone();
+    for op in &mut wrong[60..] {
+        if let O::MapBin {
+            op: B::Q16MulWide,
+            a,
+            b,
+            ..
+        } = op
+        {
+            if *a == *b && matches!(*a, 4 | 5) {
+                *a -= 4;
+                *b -= 4;
+            }
+        }
+    }
+    if check(&base.whole_ops, &wrong, &hint, &orbit) != Err(E::ObsRegMismatch) {
+        return Err("N3 post-update radius reused the pre-update inputs".into());
+    }
+    let fill = |dst, val| [O::SetConst { dst: 0, val }, O::Fill { dst, val_reg: 0 }];
+    let abc = [fill(0, 256), fill(1, 128), fill(3, 131072)].concat();
+    let tail = |p: &[O], q: &[O]| [p, q].concat();
+    if check(
+        &tail(&abc, &[mul(2, 0, 1), mul(2, 2, 3)]),
+        &tail(&abc, &[mul(2, 1, 3), mul(2, 0, 2)]),
+        &[],
+        &c,
+    ) != mismatch
+    {
+        return Err("N4 wide multiplication reassociated".into());
+    }
+    let xy = [fill(0, 1), fill(1, 32768)].concat();
+    if check(
+        &tail(&xy, &[neg(2, 0), mul(2, 2, 1)]),
+        &tail(&xy, &[mul(2, 0, 1), neg(2, 2)]),
+        &[],
+        &c,
+    ) != mismatch
+    {
+        return Err("N5 negation crossed a rounding step".into());
+    }
+    if check(&[copy(2, 0)], &[], &[], &c) != mismatch {
+        return Err("N6 live output dropped".into());
+    }
+    c.regions[1].len = 2;
+    if check(&[copy(1, 0), copy(2, 1)], &[copy(2, 0)], &[], &c) != Err(E::BadContract) {
+        return Err("N7 nonuniform zero padding".into());
+    }
+    c.regions = regions(4);
+    if check(&fill(2, 1), &fill(2, 1)[1..], &[], &c) != Err(E::RegLocality) {
+        return Err("N8 Fill without adjacent initializer".into());
+    }
+    for (i, _) in opt.whole_ops.iter().enumerate() {
+        let mut corrupt = opt.whole_ops.clone();
+        corrupt.remove(i);
+        if check(&base.whole_ops, &corrupt, &hint, &orbit).is_ok() {
+            return Err(format!("accepted missing live op {i}"));
+        }
+    }
+    for op in [B::Sub, B::LtS, B::LtU] {
+        let f = |a, b| O::MapBin { dst: 2, a, b, op };
+        if check(&[f(0, 1)], &[f(1, 0)], &[], &c) != mismatch {
+            return Err("commuted ordered operands".into());
+        }
+    }
+    for v in [0, 65536] {
+        for op in [mul(2, 0, 1), mul(2, 1, 0)] {
+            let target = if v == 0 {
+                fill(2, 0).to_vec()
+            } else {
+                vec![copy(2, 0)]
+            };
+            if check(&tail(&fill(1, v), &[op]), &target, &[], &c).is_err() {
+                return Err("Q16 identity/zero".into());
+            }
+        }
+    }
+    c.ro_input_mask = 1;
+    if check(&[], &[copy(0, 1)], &[], &c) != Err(E::RoWrite)
+        || check(
+            &[O::MapBin {
+                dst: 2,
+                a: 0,
+                b: 1,
+                op: B::Shl,
+            }],
+            &[],
+            &[],
+            &c,
+        ) != Err(E::UnsupportedOp)
+    {
+        return Err("RO or supported subset guard".into());
+    }
+    c.has_obs_reg = true;
+    if check(&[], &[], &[], &c).is_err()
+        || check(
+            &[],
+            &[O::SetConst { dst: 31, val: 2 }, O::SetConst { dst: 31, val: 2 }],
+            &[],
+            &c,
+        ) != Err(E::RegLocality)
+    {
+        return Err("empty or repeated scalar export".into());
+    }
+    println!(
+        "    N1-N8 rejected, positive twins accepted, {} live deletions rejected",
+        opt.whole_ops.len()
+    );
+    Ok(())
+}
+
+fn algebra_tests() -> Result<(), String> {
+    use block_algebra_v1::{
+        analyze_clamped_z as analyze, eval_countdown_closed as closed, summarize_clamped_z as summary,
+    };
+    let replay = |s: &[i32], mut x: i64, h: i64| {
+        let mut hit = false;
+        for &d in s {
+            x = (x + d as i64).clamp(0, h);
+            hit |= x == 0;
+        }
+        (x, hit)
+    };
+    let mut streams = vec![vec![]];
+    for len in 0..3 {
+        let last = streams.clone();
+        for mut s in last.into_iter().filter(|s| s.len() == len) {
+            for d in -3..=3 {
+                s.push(d);
+                streams.push(s.clone());
+                s.pop();
+            }
+        }
+    }
+    for h in 0..=6i64 {
+        for a in &streams {
+            let t = summary(a, h as u32);
+            for x in 0..=h {
+                if ((x + t.shift).clamp(t.lo, t.hi), x < t.z) != replay(a, x, h) {
+                    return Err(format!("clamped summary {a:?} cap {h} at {x}"));
+                }
+            }
+            for b in streams.iter().take(57) {
+                let (mut value, mut hit, mut comm, mut erase) = (true, true, true, true);
+                for x in 0..=h {
+                    let (u, hu) = replay(a, x, h);
+                    let (v, hv) = replay(b, x, h);
+                    let (uv, huv) = replay(b, u, h);
+                    let (vu, hvu) = replay(a, v, h);
+                    value &= u == v;
+                    hit &= hu == hv;
+                    comm &= (uv, hu || huv) == (vu, hv || hvu);
+                    erase &= u == replay(a, 0, h).0;
+                }
+                if analyze(a, b, h as u32) != (value, hit, comm, erase) {
+                    return Err(format!("algebra comparison {a:?} {b:?} cap {h}"));
+                }
+            }
+        }
+    }
+    // Cold transfer between two different event producers. Only a complete
+    // action (including the zero threshold) may reuse the first producer's table.
+    let mut actions = std::collections::BTreeMap::new();
+    let action_key = |events: &[i32]| {
+        let t = summary(events, 10);
+        (t.cap, t.shift, t.lo, t.hi, t.z)
+    };
+    for (producer, consumer) in [(&[2, 3][..], &[5][..]), (&[4, 6][..], &[10][..])] {
+        let table: Vec<_> = (0..=10).map(|x| replay(producer, x, 10)).collect();
+        actions.insert(action_key(producer), table);
+        let reused = actions.get(&action_key(consumer)).ok_or("clamped action miss")?;
+        if (0..=10).any(|x| reused[x as usize] != replay(consumer, x, 10)) {
+            return Err("clamped transfer disagrees with consumer".into());
+        }
+    }
+    if actions.contains_key(&action_key(&[-10, 10])) {
+        return Err("clamped transfer hid zero hit".into());
+    }
+    let single = summary(&[-3], 10);
+    let x = 15i64;
+    if replay(&[-3], x, 10).0 != 10
+        || (x + single.shift).clamp(single.lo, single.hi) != 7
+        || !matches!(analyze(&[-10, 10], &[10], 10), (true, false, _, true))
+        || replay(&[-10, 10], 9, 10) != (10, true)
+        || replay(&[10], 9, 10) != (10, false)
+        || summary(&[], 10).z != 0
+        || summary(&[0], 10).z != 1
+        || summary(&[1], 0).z != 1
+        || !matches!(analyze(&[2, 3], &[5], 10), (true, true, true, false))
+    {
+        return Err("clamped threshold, cross-stream action or input domain control".into());
+    }
+    for x in (-1..=20).chain([i64::MAX]) {
+        for fuel in 0..=22 {
+            let p = [
+                OpV1::Repeat {
+                    cond_reg: 3,
+                    body_len: 1,
+                    fuel,
+                },
+                OpV1::SetBinImm {
+                    dst: 3,
+                    a: 3,
+                    op: block_ir_v1::BinOpV1::Sub,
+                    imm: 1,
+                },
+            ];
+            let mut regs = [17; 32];
+            regs[3] = x;
+            let mut mem = [23; 16];
+            let r = block_ir_v1::exec_prog_v1(&p, &crate::lower_v1::regions(1), &mut mem, &mut regs);
+            if !r.ok
+                || mem != [23; 16]
+                || regs.iter().enumerate().any(|(i, &v)| i != 3 && v != 17)
+                || (x >= 0
+                    && (closed(x, fuel, false) != Some((regs[3], r.fuel_exhausted))
+                        || closed(x, fuel, true) != Some((regs[3], true))))
+                || (x < 0
+                    && (closed(x, fuel, false).is_some() || regs[3] != -1 - fuel as i64 || !r.fuel_exhausted))
+            {
+                return Err(format!("countdown x={x} fuel={fuel}"));
+            }
+        }
+    }
+    println!("    Clamped values and hits, all four decisions, guarded countdown and frame replay passed");
+    Ok(())
+}
+
+fn four_way(
+    ast: &crate::ast::ProgramAst,
+    base: &CompiledSourceBeatV1,
+    opt: &CompiledSourceBeatV1,
+    input: Table,
+    n: usize,
+    beats: usize,
+) -> Result<(), String> {
+    let c = crate::lower_v1::contract_for(&base.cols, base.ro_input_mask, base.scalar_export.is_some(), n);
+    block_rewrite_v1::check_rewrite_v1(&base.whole_ops, &opt.whole_ops, &[], &c)
+        .map_err(|_| "actual shape rejected")?;
+    let mut a = Runner::new(ast, base)?;
+    let mut b = Runner::new(ast, opt)?;
+    let left = publisher(input, n, base.cols.len(), -7)?;
+    let right = publisher(input, n, base.cols.len(), -7)?;
+    for i in 0..beats {
+        // Both Runner calls check AST, every IR region, and live machine code.
+        let old = active(&left)?.slot;
+        let x = run_v1_chunks_silicon_and_verify_parity(&mut a, &left, false)?;
+        let y = run_v1_chunks_silicon_and_verify_parity(&mut b, &right, false)?;
+        if x.cols != y.cols || x.scalar_export != y.scalar_export {
+            return Err(format!("four-way mismatch beat {i}"));
+        }
+        for host in [&left, &right] {
+            locked(host, |s| {
+                s.recycle_retired_slot(old).map_err(|_| "recycle failed".into())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn pin(p: &CompiledSourceBeatV1, expected: &[(usize, usize, usize, usize, &str)]) -> Result<(), String> {
+    if p.chunks.len() != expected.len() {
+        return Err("chunk count".into());
+    }
+    for (chunk, &(lo, hi, bytes, insns, sha)) in p.chunks.iter().zip(expected) {
+        let e = &chunk.emitted;
+        let digest = e
+            .sha256()
+            .words
+            .iter()
+            .map(|x| format!("{x:08x}"))
+            .collect::<String>();
+        if chunk.range != (lo..hi) || e.len() != bytes || e.insn_count() != insns || sha != digest {
+            return Err(format!("orbit code changed at {lo}..{hi}: {digest}"));
+        }
+    }
+    Ok(())
+}
+
+fn transfer() -> Result<(), String> {
+    use crate::lower_v1::compile_with_cache;
+    let mut cache = crate::rewrite_v1::RewriteCacheSet::default();
+    let programs = [
+        "table orchard { apples:i64 crates:i64 }
+         block pack for each tree in orchard { read tree.apples write tree.crates
+          tree.crates = (tree.apples + 3) * (tree.apples + 3) } beat harvest { run pack }",
+        "table city { homes:i64 people:i64 }
+         block census for each zone in city { read zone.people write zone.homes
+          zone.homes = (zone.people + 17) * (zone.people + 17) } beat measure { run census }",
+    ];
+    for (i, src) in programs.iter().enumerate() {
+        let (ast, base) = source(src)?;
+        let opt = compile_with_cache(&ast, None, Some(&mut cache)).map_err(|d| d.message)?;
+        if cache.exact_hits != 0
+            || cache.pattern_hits != i
+            || cache.rejected != 0
+            || opt.whole_ops.len() >= base.whole_ops.len()
+        {
+            return Err(format!(
+                "cross-app transfer {i} hit={} saved={}",
+                cache.pattern_hits,
+                base.whole_ops.len() as i64 - opt.whole_ops.len() as i64
+            ));
+        }
+        let mut input = [[0; 8]; 8];
+        input[1 - i] = [1, 2, 3, 4, 5, 6, i64::MIN, i64::MAX];
+        input[i] = [-11, -12, -13, -14, -15, -16, -17, -18];
+        four_way(&ast, &base, &opt, input, 8, 1)?;
+    }
+    // An aliasing change alters the alpha key and cannot license a stale operand.
+    crate::rewrite_v1::hostile_transfer()?;
+    println!("    Distinct sources A -> B: cold pattern hit, no exact hit, saved ops and four-way parity");
+    Ok(())
+}
+
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+fn generated(index: usize, rng: &mut u64) -> (String, Option<usize>) {
+    let k = splitmix(rng) % 5000 + 1;
+    let family = index % 16;
+    if family == 0 {
+        let n = [31, 32, 33, 63, 64, 65][(index / 16) % 6];
+        let mut expr = "r.x".to_owned();
+        for _ in 0..n {
+            expr.push_str([" + r.x", " - r.x", " ^ r.x"][splitmix(rng) as usize % 3]);
+        }
+        return (format!("table t {{ x:i64 }} block chain for each r in t {{ update r.x r.x = {expr} }} beat go {{ run chain }}"),Some(n));
+    }
+    if family == 1 {
+        let slots = 14 + (index / 16) % 3;
+        let mut src = "table t { a:i64 b:i64 c:i64 d:i64 e:i64 f:i64 g:i64 h:i64 }".to_string();
+        let mut steps = String::new();
+        for col in ('a'..='h').take(slots - 8) {
+            let op = if splitmix(rng) % 2 == 0 { "~" } else { "-" };
+            src += &format!(" block f_{col} for each r in t {{ update r.{col} r.{col} = {op}r.{col} }}");
+            steps += &format!(" run f_{col}");
+        }
+        return (format!("{src} beat go {{ {steps} }}"), None);
+    }
+    if family == 2 {
+        let ladder = include_str!("../examples/blackhole_q16_count.block").replace(
+            "if r2 < NEAR_R2 {",
+            &format!(
+                "if r2 < 0.625 {{ 1.0 }} else if r2 < 0.875 {{ 0.5 }}
+                else if r2 < 1.125 {{ 0.{k} }} else if r2 < NEAR_R2 {{"
+            ),
+        );
+        return (ladder, None);
+    }
+    if family == 3 {
+        return (
+            format!(
+                "table t {{ x:q16 y:q16 }}
+            block a for each r in t {{read prev(r.x) update r.y r.y = r.y + r.x * r.x }}
+            block b for each r in t {{update r.x r.x = r.x + {k}.0 }}
+            beat go {{run a run b export total = sum_rows(for each r in t {{ r.x * r.x }}) }}"
+            ),
+            None,
+        );
+    }
+    let (ty,expr)=match family {
+        4=>("q16",format!("if r.x < 0.0 {{ if r.y < 1.0 {{ -1.0 }} else {{ r.x * 0.5 }} }} else {{ r.y * 1.0 + {k}.0 }}")),
+        5=>("q16",format!("(r.x * r.y) * {k}.0 - r.x * (r.y * {k}.0)")),
+        6=>("q16",format!("(-r.x * 0.5) - (-(r.x * 0.5)) + r.y * {k}.0")),
+        7=>("q16",format!("r.x * 0 + (r.y * 1.0) * {k}.0")),
+        8=>("i64",format!("clamp(r.x + r.y, {k}, 0)")),
+        9=>("i64",format!("sclamp(r.x - r.y, {k}, -1)")),
+        10=>("i64",format!("(r.x ^ r.y) + ((r.y ^ r.x) * {k})")),
+        11=>("i64",format!("if r.x < r.y {{ (r.x - r.y) * {k} }} else {{ r.y - r.x }}")),
+        12=>("q16",format!("(r.x * r.y) + (r.y * r.x) + {k}.0")),
+        13=>("q16",format!("sclamp(r.x + r.y, {k}.0, 0.0)")),
+        14=>("i64",format!("((r.x & r.y) | (r.y & r.x)) ^ {k}")),
+        _=>("i64",format!("(r.x + {k}) * (r.x + {k}) + r.y")),
+    };
+    let agg = if splitmix(rng) & 1 == 0 {
+        "sum_rows(for each r in t { r.x })"
+    } else {
+        "count_rows(for each r in t { r.x < r.y })"
+    };
+    let mut body = format!("({expr})");
+    for _ in 0..(splitmix(rng) % 4) {
+        let operand = if splitmix(rng) & 1 == 0 { "r.x" } else { "r.y" };
+        let op = ["+", "-", "*"][splitmix(rng) as usize % 3];
+        body = format!("({body} {op} {operand})");
+    }
+    (
+        format!(
+            "table t {{ x:{ty} y:{ty} }} block edit for each r in t {{
+        read r.y update r.x let dead = r.x + r.y r.x = {body}
+        }} beat go {{ run edit export result = {agg} }}"
+        ),
+        None,
+    )
+}
+
+fn differential() -> Result<(), String> {
+    const EDGES: [i64; 13] = [
+        0,
+        1,
+        -1,
+        32768,
+        -32768,
+        65536,
+        -65536,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        1i64 << 32,
+        i64::MIN,
+        i64::MAX,
+    ];
+    let mut cache = crate::rewrite_v1::RewriteCacheSet::default();
+    let mut wins = 0;
+    let mut distinct = std::collections::BTreeSet::new();
+    let mut index = 0;
+    let mut draws = 0;
+    let mut edges = 0;
+    for seed in [
+        0x7a1d053cffa08961u64,
+        0xfedcba9876543210,
+        0x58b,
+        0x4c115f2277640053,
+    ] {
+        let mut rng = seed;
+        for _ in 0..64 {
+            let (src, count) = generated(index, &mut rng);
+            let n = [0, 1, 7, 8][(index + index / 16) % 4];
+            let result = (|| -> Result<(), String> {
+                let (ast, p) = source(&src)?;
+                if count.is_some_and(|l| l != p.whole_ops.len()) {
+                    return Err(format!("expected {count:?}, got {}", p.whole_ops.len()));
+                }
+                let q = crate::lower_v1::compile_with_cache(&ast, None, Some(&mut cache))
+                    .map_err(|d| d.message)?;
+                if q.original.is_some() {
+                    wins += 1;
+                }
+                if index % 16 == 2 && q.original.is_none() {
+                    return Err("ladder was not shared".into());
+                }
+                let mut input = [[0; 8]; 8];
+                for col in &mut input[..p.cols.len()] {
+                    for x in &mut col[..n] {
+                        let v = splitmix(&mut rng);
+                        *x = if draws % 4 == 0 || v & 7 == 0 {
+                            edges += 1;
+                            EDGES[(v >> 8) as usize % EDGES.len()]
+                        } else {
+                            v as i64
+                        };
+                        draws += 1;
+                    }
+                }
+                four_way(&ast, &p, &q, input, n, 1)
+            })();
+            result.map_err(|e| format!("seed {seed:#x} case {index} rows {n}: {e}\n{src}"))?;
+            distinct.insert(src);
+            index += 1;
+        }
+    }
+    if distinct.len() < 200
+        || wins == 0
+        || edges * 4 < draws
+        || cache.rejected > 0
+        || cache.rematerialized == 0
+    {
+        return Err(format!(
+            "coverage or rejected candidates: {} distinct, {wins} wins, {} rejected",
+            distinct.len(),
+            cache.rejected
+        ));
+    }
+    println!("    SplitMix64: {index} cases, {} distinct, {wins} changed, {edges}/{draws} edge inputs, {} rematerializations",distinct.len(),cache.rematerialized);
+    Ok(())
+}
+
+fn reject_physical_columns(ast: &crate::ast::ProgramAst) -> Result<(), String> {
+    use crate::resolve::{resolve_source_v1, ResolvedExpr};
+    // SourceBeat resolution normally constructs only CurrColRef / PrevColRef.
+    // Inject the legacy form at that boundary, one site per compilation.
+    for export in [false, true] {
+        let mut p = resolve_source_v1(ast).map_err(|d| d.message)?;
+        if export {
+            p.beats[0].scalar_body.as_mut().ok_or("missing scalar")?.expr = ResolvedExpr::ColRef(0);
+        } else {
+            let step = p.beats[0].step_block_indices[0];
+            p.blocks[step].ret_expr = ResolvedExpr::ColRef(0);
+        }
+        if !crate::lower_v1::compile_resolved(ast, &p, None, None).is_err_and(|d| d.code == "E0408") {
+            return Err(format!("wrong diagnostic for physical column (export={export})"));
+        }
+    }
+    Ok(())
+}
+
+fn in_place_rewrites() -> Result<(), String> {
+    use crate::lower_v1::{contract_for, partition};
+    use crate::rewrite_v1::RewriteCacheSet;
+    use crate::span::Span;
+    use block_rewrite_v1::check_rewrite_v1;
+    let copy = |dst, src| OpV1::MapUn { dst, src, op: UnOpV1::Copy };
+    let add = |dst, a, b| OpV1::MapBin { dst, a, b, op: BinOpV1::Add };
+    // Use writable physical inputs 0 and 1 directly. Independent source
+    // semantics supply the oracle even though normal lowering uses RO pages.
+    let mut c = contract_for(&[], 0, false, 8);
+    c.obs_mask = 3;
+    let mut input = [[0; MAX_PUB_ROWS]; MAX_REGIONS];
+    input[0] = [i64::MIN, -1, 2, 3, 4, 5, 6, i64::MAX];
+    input[1] = [9, 8, 7, 6, 5, 4, 3, -2];
+    let table = std::collections::HashMap::from([
+        ("x".to_string(), input[0].to_vec()), ("y".to_string(), input[1].to_vec()),
+    ]);
+    for (label, src, orig, count) in [
+        (
+            "swap",
+            "table t { x:i64 y:i64 }
+             block a for each r in t { read prev(r.y) write r.x r.x = r.y }
+             block b for each r in t { read prev(r.x) write r.y r.y = r.x }
+             beat go { run a run b }",
+            vec![copy(2, 0), copy(0, 1), copy(1, 2), copy(3, 2)],
+            3,
+        ),
+        (
+            "live input",
+            "table t { x:i64 y:i64 }
+             block a for each r in t { read prev(r.x) update r.y r.y = r.y + r.x * r.x }
+             block b for each r in t { update r.x r.x = r.x + 7 }
+             beat go { run a run b }",
+            vec![
+                copy(4, 0), OpV1::MapBin { dst: 3, a: 4, b: 4, op: BinOpV1::Mul },
+                add(1, 1, 3), OpV1::SetConst { dst: 0, val: 7 }, OpV1::Fill { dst: 2, val_reg: 0 },
+                add(0, 4, 2), copy(5, 1),
+            ],
+            6,
+        ),
+    ] {
+        let (ast, _) = source(src)?;
+        let expected = ast.eval_beat_v1_table("go", &table, c.nrows)?;
+        let cert = certify_prog_v1_checked(&orig, &c.regions, c.mem_len).map_err(fmt_reject)?;
+        let chunks = partition(&orig, 0, false, Span::default()).map_err(|d| d.message)?;
+        let mut cache = RewriteCacheSet::default();
+        let (opt, _, _, _) = cache.optimize(&orig, &c, &chunks, cert.work_bound, Span::default())
+            .ok_or_else(|| format!("{label} failed to find a cheaper schedule"))?;
+        if opt.len() != count || cache.rejected != 0 || check_rewrite_v1(&orig, &opt, &[], &c).is_err() {
+            return Err(format!("{label} schedule or checker regression"));
+        }
+        for ops in [&orig, &opt] {
+            let (hw, ..) = run_v1_silicon_and_verify_parity(label, ops, 0, false, 31, &input, c.nrows, -7)?;
+            if hw[0] != expected.cols["x"][..] || hw[1] != expected.cols["y"][..] {
+                return Err(format!("{label} AST, IR and silicon disagree"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn test_step8b() -> Result<(), String> {
+    use crate::lower_v1::compile_with_cache;
+    let (ast, base) = source(include_str!("../examples/blackhole_q16_count.block"))?;
+    let mut cache = crate::rewrite_v1::RewriteCacheSet::default();
+    let compile = |cache: &mut crate::rewrite_v1::RewriteCacheSet| {
+        compile_with_cache(&ast, None, Some(cache)).map_err(|d| d.message)
+    };
+    let opt = compile(&mut cache)?;
+    if base.whole_ops.len() != 67 || opt.whole_ops.len() != 41 || opt.chunks.len() != 2 {
+        return Err("orbit failed rewrite gate".into());
+    }
+    if cache.ranking.as_slice() != [((3, 853, 4621, 467), (2, 604, 3260, 305))] {
+        return Err(format!("orbit cost drift: {:?}", cache.ranking));
+    }
+    if compile(&mut cache)?.program_digest != opt.program_digest || cache.exact_hits != 1 {
+        return Err("exact cache hit changed code".into());
+    }
+    pin(
+        &base,
+        &[
+            (
+                0,
+                5,
+                560,
+                100,
+                "ab52606a72a3cf818aeae6b9936ae4cb654d9605e6f36c09ed936ba637ae4d58",
+            ),
+            (
+                5,
+                36,
+                1821,
+                338,
+                "80c5c7bd1351220e4b4843338443e0d5138bdb479f4ebb8cd3332577366ecb27",
+            ),
+            (
+                36,
+                67,
+                2240,
+                415,
+                "d815485adc1194853913842bab7a0804714b35820fe834fc8a41a74ecddfd2c4",
+            ),
+        ],
+    )?;
+    pin(
+        &opt,
+        &[
+            (
+                0,
+                10,
+                741,
+                133,
+                "a3d38237e3955bdbfadef9f8888089c553fbef8e7288352307dab59f624daca6",
+            ),
+            (
+                10,
+                41,
+                2519,
+                471,
+                "fc8815700a1facb7d53596673d4ecc959b2d177ff2b392e2056fb76a8f885b91",
+            ),
+        ],
+    )?;
+    let bodies = crate::run_v1::orbit_inputs();
+    four_way(&ast, &base, &opt, bodies, 8, 5)?;
+    controls(&base, &opt)?;
+    reject_physical_columns(&ast)?;
+    in_place_rewrites()?;
+    algebra_tests()?;
+    transfer()?;
+    differential()?;
+    cache.poison_for_test()?;
+    if compile(&mut cache)?.program_digest != base.program_digest
+        || cache.rejected != 1
+        || cache.exact_hits != 2
+        || !cache.exact_is_empty()
+    {
+        return Err("empty exact entry escaped replay or eviction".into());
+    }
+    if compile(&mut cache)?.program_digest != opt.program_digest {
+        return Err("cache did not recover after eviction".into());
+    }
+    let poison = cache.poison_constant_for_test()?;
+    let c = crate::lower_v1::contract_for(&base.cols, base.ro_input_mask, true, MAX_PUB_ROWS);
+    certify_prog_v1_checked(&poison, &c.regions, c.mem_len).map_err(fmt_reject)?;
+    crate::lower_v1::partition(&poison, c.ro_input_mask, true, Default::default()).map_err(|d| d.message)?;
+    use block_rewrite_v1::{check_rewrite_v1, RwErr};
+    if !matches!(check_rewrite_v1(&base.whole_ops, &poison, &[], &c),
+        Err(RwErr::ObsRegionMismatch(_) | RwErr::ObsRegMismatch))
+        || compile(&mut cache)?.program_digest != base.program_digest
+        || cache.exact_hits != 3
+        || cache.rejected != 2
+        || !cache.exact_is_empty()
+    {
+        return Err("certified but inequivalent cached program escaped replay, fallback or eviction".into());
+    }
+    println!("    E0408 body/export, witness pair, 304 nodes, swap + live input, schedule retry and both poisons passed");
+    println!("  [PASS] v1-10. Orbit 67/3 -> 41/2, five beats, cache replay, N1-N8, algebra and differential suite.");
+    Ok(())
+}
+
 pub fn run_all_v1_tests() -> Result<(), String> {
     println!("=== [blockc test-v1] Verified IR v1 Runtime & Whole-Program Differential Oracle ===");
     test_step2_sortby()?;
@@ -4600,6 +5329,7 @@ pub fn run_all_v1_tests() -> Result<(), String> {
     test_step6_q16_mul_wide_map_select_and_blackhole_orbit()?;
     test_step7_beat_publisher_attempt_cap_and_ring3_silicon()?;
     test_step8a_q16_silicon_sourcebeat_and_blackhole_e2e()?;
-    println!("=== [blockc test-v1] ALL 9 IR V1 TEST SUITES PASSED ===");
+    test_step8b()?;
+    println!("=== [blockc test-v1] ALL 10 IR V1 TEST SUITES PASSED ===");
     Ok(())
 }

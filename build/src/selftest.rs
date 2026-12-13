@@ -28,6 +28,263 @@ use crate::{enforce_cost, run_parallel_batch, Base12Snapshot};
 
 static SELFTEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn unique_patch(src: &str, needle: &str, replacement: &str) -> Result<String, String> {
+    let count = src.matches(needle).count();
+    if count != 1 || needle == replacement {
+        return Err(format!(
+            "Gate 2b needs one changing anchor, got {count} for {needle:?}"
+        ));
+    }
+    Ok(src.replace(needle, replacement))
+}
+
+// The diagnostic must point inside the named function. Neither the crate
+// name nor the generated file name counts as evidence of a proof failure.
+fn function_range(src: &str, name: &str) -> Result<std::ops::Range<usize>, String> {
+    let key = format!("fn {name}(");
+    if src.matches(&key).count() != 1 {
+        return Err(format!("ambiguous function {name}"));
+    }
+    let start = src.find(&key).ok_or("missing function")?;
+    let indent = src[..start]
+        .rsplit('\n')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take_while(|c| c.is_whitespace())
+        .count();
+    let close = format!("\n{}}}", " ".repeat(indent));
+    let end = src[start..]
+        .find(&close)
+        .ok_or_else(|| format!("missing end for {name}"))?;
+    Ok(start..start + end + close.len())
+}
+
+fn diagnostic_in(log: &str, src: &str, target: &str, subject: &str) -> Result<bool, String> {
+    let range = function_range(src, target)?;
+    let line = |offset| 1 + src[..offset].bytes().filter(|&b| b == b'\n').count();
+    let (lo, hi) = (line(range.start), line(range.end));
+    Ok(log.lines().any(|l| {
+        let l = l.trim_start();
+        let Some(location) = l.strip_prefix("-->").or_else(|| l.strip_prefix(":::")) else {
+            return false;
+        };
+        let Some((path, pos)) = location.trim_start().rsplit_once(".rs:") else {
+            return false;
+        };
+        // Match the complete basename, including on Windows drive paths.
+        path.rsplit(['/', '\\']).next() == subject.strip_suffix(".rs")
+            && pos.split(':').next().and_then(|x| x.parse::<usize>().ok())
+                .is_some_and(|n| lo <= n && n <= hi)
+    }))
+}
+
+type Patch = (&'static str, &'static str, &'static str);
+struct Canary {
+    name: &'static str,
+    target: &'static str,
+    diagnostic: &'static str,
+    auxiliary: usize,
+    edits: &'static [Patch],
+}
+
+const CANARIES: [Canary; 4] = [
+    Canary {
+        name: "M1",
+        target: "lemma_step_q16_part1",
+        diagnostic: "precondition not satisfied",
+        auxiliary: 1,
+        edits: &[
+            ("spec_q16_part1", "0xE9u8, 32u8", "0xF9u8, 32u8"),
+            ("emit_q16_part1", "0xE9u8, 32u8", "0xF9u8, 32u8"),
+            ("lemma_step_q16_part1", "0xE9u8, 32u8];", "0xF9u8, 32u8];"),
+            (
+                "lemma_step_q16_part1",
+                "0xE9u8, 32u8, v_shl",
+                "0xF9u8, 32u8, v_shl",
+            ),
+        ],
+    },
+    Canary {
+        name: "M2",
+        target: "lemma_step_q16_part4",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[
+            ("spec_q16_part4", "SCRATCH_A1_OFF", "SCRATCH_A0_OFF"),
+            ("emit_q16_part4", "SCRATCH_A1_OFF", "SCRATCH_A0_OFF"),
+            ("lemma_step_q16_part4", "SCRATCH_A1_OFF", "SCRATCH_A0_OFF"),
+            ("lemma_step_q16_part4", "let c10 = a1.", "let c10 = a0."),
+            ("lemma_step_q16_part4", "0x8Cu8, 34usize", "0x8Cu8, 33usize"),
+            ("lemma_step_q16_part4", "35usize, a1, b0", "35usize, a0, b0"),
+        ],
+    },
+    Canary {
+        name: "M3",
+        target: "lemma_refine_op_q16_mul_wide",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 1,
+        edits: &[
+            (
+                "spec_emit_op",
+                "0x8Bu8, 0x8Cu8, SCRATCH_RCX_OFF",
+                "0x8Bu8, 0x84u8, SCRATCH_RCX_OFF",
+            ),
+            (
+                "emit_op_q16_mul_wide",
+                "0x8Bu8, 0x8Cu8, SCRATCH_RCX_OFF",
+                "0x8Bu8, 0x84u8, SCRATCH_RCX_OFF",
+            ),
+            (
+                "lemma_refine_op_q16_mul_wide",
+                "0x8Bu8, 0x8Cu8, SCRATCH_RCX_OFF",
+                "0x8Bu8, 0x84u8, SCRATCH_RCX_OFF",
+            ),
+            (
+                "lemma_refine_op_q16_mul_wide",
+                "s_loop, 0x8Cu8, 32usize",
+                "s_loop, 0x84u8, 32usize",
+            ),
+        ],
+    },
+    Canary {
+        name: "M4",
+        target: "check_rewrite_v1",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[(
+            "check_rewrite_v1",
+            "if let Err(e)=check_columns(&a,&b,c.obs_mask) {return Err(e);}",
+            "",
+        )],
+    },
+];
+
+fn scoped_mutations(lock: &ToolLock, verified: &Path, imports: &Path, dir: &Path) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    let exe = &lock
+        .verus_core_files
+        .get("verus.exe")
+        .ok_or("missing Verus")?
+        .path;
+    let z3 = &lock.verus_core_files.get("z3.exe").ok_or("missing Z3")?.path;
+    let envs = vec![
+        ("RUSTUP_TOOLCHAIN".into(), lock.toolchain_name.clone()),
+        ("VERUS_Z3_PATH".into(), z3.to_string_lossy().into_owned()),
+    ];
+    let probe = |log: &str| diagnostic_in(log, "// header\nfn probe() {\n}\n", "probe", "subject.rs");
+    if !probe(" --> F:\\proofs\\subject.rs:2:7")?
+        || !probe(" ::: out/subject.rs:3:1")?
+        || probe(" --> dependency.rs:2:7\n ::: not_subject.rs:3:1")?
+        || probe(" --> subject.rs:1:1\n ::: subject.rs:4:1")?
+    {
+        return Err("Gate 2b diagnostic path or function range mismatch".into());
+    }
+    let mut tasks = Vec::new();
+    let mut sources = Vec::new();
+    for m in &CANARIES {
+        let rewrite = m.name == "M4";
+        let krate = if rewrite {
+            "block_rewrite_v1"
+        } else {
+            "block_emit_v1"
+        };
+        let src = fs::read_to_string(verified.join(format!("{krate}.rs")))
+            .map_err(|e| e.to_string())?
+            .replace("\r\n", "\n");
+        let mut mutated = src.clone();
+        for &(func, a, b) in m.edits {
+            let r = function_range(&mutated, func)?;
+            let patch = unique_patch(&mutated[r.clone()], a, b)?;
+            mutated.replace_range(r, &patch);
+        }
+        for (kind, body) in [("twin", &src), ("mutant", &mutated)] {
+            let cwd = dir.join(format!("{}-{kind}", m.name));
+            fs::create_dir(&cwd).map_err(|e| e.to_string())?;
+            fs::write(cwd.join("subject.rs"), body).map_err(|e| e.to_string())?;
+            let mut args = vec![
+                "--sysroot".into(),
+                lock.sysroot_dir.to_string_lossy().into_owned(),
+                "subject.rs".into(),
+                "--crate-name".into(),
+                krate.into(),
+                "--crate-type".into(),
+                "lib".into(),
+                "--triggers-mode".into(),
+                "silent".into(),
+                "--smt-option".into(),
+                "smt.random_seed=0".into(),
+                "-L".into(),
+                format!("dependency={}", imports.display()),
+            ];
+            let deps: &[&str] = if rewrite {
+                &["block_ir_v1"]
+            } else {
+                &["block_ir_v1", "sha256", "validator"]
+            };
+            for dep in deps {
+                args.extend([
+                    "--import".into(),
+                    format!("{dep}={}", imports.join(format!("{dep}.vir")).display()),
+                    "--extern".into(),
+                    format!("{dep}={}", imports.join(format!("lib{dep}.rlib")).display()),
+                ]);
+            }
+            if rewrite {
+                args.push("--verify-root".into());
+            } else {
+                args.extend(["--verify-only-module".into(), "refine_q16".into()]);
+            }
+            args.extend(["--verify-function".into(), m.target.into()]);
+            tasks.push((args, Some(cwd)));
+        }
+        sources.push(mutated);
+    }
+    let (runs, _) = run_parallel_batch(exe, &tasks, &envs, Duration::from_secs(60), 8)?;
+    if runs.len() != 8 {
+        return Err("missing scoped canary output".into());
+    }
+    let mut errors = vec![];
+    for (i, m) in CANARIES.iter().enumerate() {
+        for j in 0..2 {
+            let run = &runs[2 * i + j];
+            let log = format!("{}\n{}", run.stdout, run.stderr);
+            // This Verus counts each inline bit_vector query separately.
+            // Pin those successes too, on both sides of the mutation.
+            let expected = (m.auxiliary + 1 - j, j);
+            let counts = crate::runner::parse_verus_counts(&log);
+            if run.timed_out
+                || counts != Some(expected)
+                || run.exit_code != Some(j as i32)
+                || (j == 1
+                    && (!log.contains(&format!("error: {}", m.diagnostic))
+                        || !diagnostic_in(&log, &sources[i], m.target, "subject.rs")?))
+            {
+                errors.push(format!(
+                    "{} {} expected {expected:?}, timeout={} exit={:?}\n{log}",
+                    m.name, m.target, run.timed_out, run.exit_code
+                ));
+            }
+        }
+        println!(
+            "[9c {}] {} twin {:?}, mutant {:?} (verified, errors), {} auxiliary queries",
+            m.name,
+            m.target,
+            crate::runner::parse_verus_counts(&runs[i * 2].stdout),
+            crate::runner::parse_verus_counts(&runs[i * 2 + 1].stdout),
+            m.auxiliary
+        );
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    println!(
+        "PASS [9c] M1-M4 twins and targeted SMT failures ({}ms)",
+        start.elapsed().as_millis()
+    );
+    Ok(())
+}
+
 fn make_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     let base = std::env::temp_dir();
     let seq = SELFTEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -290,7 +547,13 @@ pub fn run_self_test_ex(
     // 5. Runner Trust Plants (R3 .d undeclared_read, cache tamper/swap, timeout)
     // -----------------------------------------------------------------------
     let tdir = make_temp_dir("createos-v2-selftest")?;
-    let res = run_temp_tests(lock, root, &tdir, base12_rx);
+    let res = std::thread::scope(|scope| {
+        let dir = &tdir;
+        let gate = scope.spawn(move || real_mutations(lock, root, dir, base12_rx));
+        let tests = run_temp_tests(lock, dir);
+        gate.join().map_err(|_| "Gate 2b thread panicked")??;
+        tests
+    });
     let _ = fs::remove_dir_all(&tdir);
     res?;
 
@@ -300,9 +563,7 @@ pub fn run_self_test_ex(
 
 fn run_temp_tests(
     lock: &ToolLock,
-    root: &Path,
     tdir: &Path,
-    base12_rx: Option<Receiver<Arc<Base12Snapshot>>>,
 ) -> Result<(), String> {
     // 5a. Runner cache tamper / foreign key / swapped output / job rename
     {
@@ -958,6 +1219,11 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
     }
 
     // -----------------------------------------------------------------------
+    Ok(())
+}
+
+fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
+    base12_rx: Option<Receiver<Arc<Base12Snapshot>>>) -> Result<(),String> {
     // 9. Gate 2b — Real OS-Crate Anti-Vacuity Canary & Real Spec-Mutation Suite
     // -----------------------------------------------------------------------
     {
@@ -1007,7 +1273,8 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
         } else {
             let ecs_cache = root.join("out").join("ecs-cache");
             let local_out = mut_dir.join("os_out");
-            for (cname, min_v, deps) in base_crates {
+            for (cname, min_v, deps) in base_crates.into_iter()
+                .chain([("block_ir_v1", floor("block_ir_v1")?, &[] as &[&str])]) {
                 let imp: Vec<(String, PathBuf, Option<PathBuf>)> = deps
                     .iter()
                     .map(|d| {
@@ -1089,8 +1356,8 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
             (
                 "mut_real_cap_pt_wx_usercode",
                 "cap_pt.rs",
-                "FrameType::UserCode { dom: d } => {\n                if d == dom {\n                    Rights {\n                        present: true, user: true, writable: false, executable: true,",
-                "FrameType::UserCode { dom: d } => {\n                if d == dom {\n                    Rights {\n                        present: true, user: true, writable: true, executable: true,",
+                "FrameType::UserCode { dom: d } => {\n                if d == dom {\n                    Rights {\n                        present: true, user: true, writable: false, executable: true,\n                        pat_wc: false, pat_uc: false,\n                    }\n                } else {\n                    unmapped_rights()",
+                "FrameType::UserCode { dom: d } => {\n                if d == dom {\n                    Rights {\n                        present: true, user: true, writable: true, executable: true,\n                        pat_wc: false, pat_uc: false,\n                    }\n                } else {\n                    unmapped_rights()",
                 &[],
             ),
             (
@@ -1117,6 +1384,7 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
             let canary_rs_ref = &canary_rs;
             let canary_imp_ref = &canary_imp;
 
+            let scoped = s.spawn(move || scoped_mutations(lock, verified_dir_ref, os_out_ref, mut_dir_ref));
             let h_canary = s.spawn(move || {
                 let rc = prove_verus_crate_ex(
                     lock,
@@ -1149,16 +1417,18 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
                     let orig = fs::read_to_string(verified_dir_ref.join(src_file))
                         .map_err(|e| format!("failed reading verified/{src_file}: {e}"))?;
                     let orig_norm = orig.replace("\r\n", "\n");
-                    if !orig_norm.contains(needle) {
-                        return Err(format!(
-                            "FAIL [Gate 2b mutant {mname}]: anchor not found in verified/{src_file}!"
-                        ));
-                    }
-                    let mutated = orig_norm.replacen(needle, replacement, 1);
+                    let mutated = unique_patch(&orig_norm, needle, replacement)?;
+                    let target = match mname {
+                        "mut_real_boot_guards_rrsba_bit5" => "compute_spec_ctrl_mask",
+                        "mut_real_cap_pt_wx_usercode" => "lemma_global_wx",
+                        "mut_real_sched_drop_torn_barrier" => "can_dispatch",
+                        "mut_real_sched_drop_sha256_distinct" => "readmit_after_live_swap",
+                        _ => return Err("unknown mutant".into()),
+                    };
                     let m_root = mut_dir_ref.join(mname);
                     fs::create_dir(&m_root).map_err(|e| e.to_string())?;
                     let mp = m_root.join(format!("{mname}.rs"));
-                    fs::write(&mp, mutated).map_err(|e| e.to_string())?;
+                    fs::write(&mp, &mutated).map_err(|e| e.to_string())?;
                     let imp: Vec<(String, PathBuf, Option<PathBuf>)> = deps
                         .iter()
                         .map(|d| {
@@ -1185,7 +1455,8 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
                         false,
                         None,
                     )?;
-                    if !is_genuine_smt_rejection_for(&rm, Some(mname), false) {
+                    if !is_genuine_smt_rejection_for(&rm, None, false)
+                        || !diagnostic_in(&rm.log, &mutated, target, &format!("{mname}.rs"))? {
                         return Err(format!(
                             "FAIL [Gate 2b real spec mutant {mname}]: NOT GENUINELY REJECTED BY SMT! ok={} errors={}\n{}",
                             rm.ok, rm.error_count, rm.log
@@ -1202,7 +1473,7 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
                 .into_iter()
                 .map(|h| h.join().unwrap_or_else(|_| Err("Suite 9b mutant thread panicked".into())))
                 .collect();
-            (cr, mrs)
+            (cr.and(scoped.join().unwrap_or_else(|_|Err("Suite 9c panicked".into()))), mrs)
         });
         canary_res?;
         for mr in mut_results {

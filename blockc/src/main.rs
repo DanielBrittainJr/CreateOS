@@ -22,6 +22,8 @@ mod lang_tests;
 mod lexer;
 mod lower;
 mod lower_v1;
+mod rewrite_v1;
+mod bench_v1;
 mod parser;
 mod resolve;
 mod run_v1;
@@ -96,12 +98,57 @@ mod win_exec {
         fn VirtualFree(lp_address: *mut c_void, dw_size: usize, dw_free_type: u32) -> i32;
         fn GetCurrentProcess() -> *mut c_void;
         fn GetCurrentThread() -> *mut c_void;
+        fn GetSystemCpuSetInformation(
+            information: *mut c_void,
+            capacity: u32,
+            returned: *mut u32,
+            process: *mut c_void,
+            flags: u32,
+        ) -> i32;
         fn SetThreadAffinityMask(h_thread: *mut c_void, dw_thread_affinity_mask: usize) -> usize;
         fn FlushInstructionCache(
             h_process: *mut c_void,
             lp_base_address: *const c_void,
             dw_size: usize,
         ) -> i32;
+    }
+
+    // WinNT.h SYSTEM_CPU_SET_INFORMATION, variable-sized records. Use only
+    // group 0 on this single-group host, with no changes to process priority.
+    pub fn pin_benchmark() -> Result<(u8, u8), String> {
+        let mut len = 0u32;
+        // SAFETY: Windows accepts a null buffer on the size query. The second
+        // call receives aligned storage for at least the advertised byte count.
+        let mut buf = unsafe {
+            GetSystemCpuSetInformation(ptr::null_mut(), 0, &mut len, GetCurrentProcess(), 0);
+            if len == 0 { return Err("CPU set size unavailable".into()); }
+            let mut words = vec![0u64; (len as usize).div_ceil(8)];
+            if GetSystemCpuSetInformation(words.as_mut_ptr().cast(), len, &mut len, GetCurrentProcess(), 0) == 0 {
+                return Err("CPU set query failed".into());
+            }
+            words.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>()
+        };
+        buf.truncate(len as usize);
+        let mut rest = buf.as_slice();
+        let mut cpus = Vec::new();
+        while rest.len() >= 8 {
+            let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            if size < 8 || size > rest.len() { return Err("invalid CPU set record".into()); }
+            let (info, tail) = rest.split_at(size);
+            rest = tail;
+            if size >= 20 && info[4..8] == [0; 4] && info[12..14] == [0; 2] {
+                let (id, class, flags) = (info[14], info[18], info[19]);
+                if id < 64 && flags & 9 == 0 && flags & 6 != 2 { cpus.push((class, id)); }
+            }
+        }
+        cpus.sort_by_key(|&(class, id)| std::cmp::Reverse((class, id)));
+        for (class, id) in cpus {
+            // SAFETY: the mask refers to one enumerated logical processor.
+            if unsafe { SetThreadAffinityMask(GetCurrentThread(), 1usize << id) } != 0 {
+                return Ok((id, class));
+            }
+        }
+        Err("no available CPU for the benchmark".into())
     }
 
     pub fn pin_to_pcore0() -> bool {
@@ -1995,6 +2042,7 @@ fn main() {
         "compile" => cli::cmd_compile(rest),
         "run" => cli::cmd_run(rest),
         "run-v1" => cli::cmd_run_v1(rest),
+        "bench-v1" => bench_v1::run(rest),
         "glass" => cli::cmd_glass(rest),
         "trace" => cli::cmd_trace(rest),
         "inspect" => cmd_inspect(),
@@ -2017,7 +2065,7 @@ fn main() {
                 cmd_bench()
             }),
         other => Err(format!(
-            "unknown blockc subcommand `{other}` (expected: verify | test-lang | test-v1 | check | dump | compile | run | run-v1 | glass | trace | inspect | bench | all)"
+            "unknown blockc subcommand `{other}` (expected: verify | test-lang | test-v1 | check | dump | compile | run | run-v1 | bench-v1 | glass | trace | inspect | bench | all)"
         )),
     };
 

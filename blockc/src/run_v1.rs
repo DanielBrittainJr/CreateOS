@@ -74,6 +74,15 @@ pub struct Runner<'a> {
     ctx: RoCtxPage,
 }
 
+pub fn orbit_inputs() -> Table {
+    let mut input = [[0; 8]; 8];
+    input[0] = [16384, 65536, -65536, 131072, -131072, 196608, -1, 49152];
+    input[1] = [0, 0, 32768, 0, 65536, 65536, 32768, 0];
+    input[2] = [16384, 0, 16384, -8192, 12288, -4096, 9999, -131072];
+    input[3] = [-16384, 49152, -32768, 32768, -24576, 16384, -9999, 0];
+    input
+}
+
 impl<'a> Runner<'a> {
     pub fn new(ast: &'a ProgramAst, program: &'a CompiledSourceBeatV1) -> Result<Self, String> {
         let code =
@@ -155,6 +164,46 @@ impl<'a> Runner<'a> {
             _ => return Err("publisher snapshot or cursor mismatch".into()),
         }
         Ok((outcome, view))
+    }
+
+    pub fn time_raw_orbit(&self, input: &Table, expected: &SnapView, count: usize) -> Result<u128, String> {
+        let p = self.program;
+        let code = &self.code;
+        let mut mem = [[0x5a5a_5a5a_5a5a_5a5ai64; MAX_PUB_ROWS]; MAX_REGIONS];
+        let mut scalar = -7i64;
+        let mut pages = Vec::new();
+        let mut ptrs = std::array::from_fn(|r| mem[r].as_mut_ptr() as u64);
+        for (i, col) in p.cols.iter().enumerate() {
+            if let Some(r) = col.ro_region {
+                let page = RoPageBuf::from_i64_slice(&input[i])?;
+                ptrs[r as usize] = page.as_ptr() as u64;
+                pages.push(page);
+            }
+        }
+        let ctx = RoCtxPage::from_ctx(&AttemptCtxV1 {
+            region_ptrs: ptrs,
+            scalar_out_ptr: std::ptr::addr_of_mut!(scalar) as u64,
+        })?;
+        let start = std::time::Instant::now();
+        for _ in 0..count {
+            for block in code {
+                // SAFETY: from_emitted checked bytes, digest and ABI. All disjoint
+                // 8-row buffers, read-only mappings and scalar live through the calls.
+                unsafe {
+                    block.call_raw(ctx.as_ref(), MAX_PUB_ROWS);
+                }
+            }
+        }
+        let elapsed = start.elapsed().as_nanos();
+        if scalar != expected.scalar_export
+            || p.cols
+                .iter()
+                .enumerate()
+                .any(|(i, col)| mem[col.out_region as usize] != expected.cols[i])
+        {
+            return Err("raw timing batch parity".into());
+        }
+        Ok(elapsed)
     }
 
     fn execute(&mut self, base: &SnapView, interrupt: bool) -> Result<(Table, i64), String> {

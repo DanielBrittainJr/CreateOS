@@ -39,7 +39,8 @@ fn parse_cli_flags(sub: &str, args: &[String]) -> Result<CliFlags, String> {
     let mut strict_ports = false;
     let mut strict_pre = false;
     let mut dedup_reads = false;
-    let mut enable_opt = true;
+    let mut enable_opt = sub != "run-v1";
+    let mut opt_seen = false;
     let mut enable_fuse = true;
     let mut rows = 8usize;
     let mut beats = 1usize;
@@ -51,11 +52,16 @@ fn parse_cli_flags(sub: &str, args: &[String]) -> Result<CliFlags, String> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--strict-ports" | "--strict-pre" | "--dedup-reads" | "--no-opt" | "--no-fuse" | "--out"
+            "--strict-ports" | "--strict-pre" | "--dedup-reads" | "--no-fuse" | "--out"
                 if sub == "run-v1" => return Err(format!("unsupported run-v1 flag `{}`", args[i])),
             "--strict-ports" => strict_ports = true,
             "--strict-pre" => strict_pre = true,
             "--dedup-reads" => dedup_reads = true,
+            "--opt" | "--no-opt" if sub == "run-v1" => {
+                if opt_seen { return Err("choose --opt or --no-opt once".into()); }
+                enable_opt = args[i] == "--opt";
+                opt_seen = true;
+            }
             "--no-opt" => enable_opt = false,
             "--no-fuse" => enable_fuse = false,
             "--rows" => {
@@ -390,7 +396,9 @@ pub fn cmd_run_v1(args: &[String]) -> Result<(), String> {
     }
     let src = read_source_bounded(&flags.path)?;
     let ast = parse(&src).map_err(|d| d.render(&flags.path, &src))?;
-    let p = crate::lower_v1::compile_source_beat_v1(&ast, flags.beat.as_deref())
+    let compile = if flags.enable_opt { crate::lower_v1::compile_source_beat_v1_opt }
+        else { crate::lower_v1::compile_source_beat_v1 };
+    let p = compile(&ast, flags.beat.as_deref())
         .map_err(|d| d.render(&flags.path, &src))?;
     let mut cols = [[0i64; MAX_PUB_ROWS]; MAX_PUB_COLS];
     if flags.inits.is_empty() {
@@ -441,6 +449,7 @@ pub fn cmd_run_v1(args: &[String]) -> Result<(), String> {
             chunk.emitted.insn_count(),
             chunk.emitted.has_scalar_export()
         );
+        println!("    SHA-256 {}", chunk.emitted.sha256().words.iter().map(|w| format!("{w:08x}")).collect::<String>());
     }
     let mut retired = active(&host)?.slot;
     for _ in 0..flags.beats {

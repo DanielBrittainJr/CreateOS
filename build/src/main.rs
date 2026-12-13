@@ -27,9 +27,9 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Read-only pinned snapshot of the 12 non-`block_ir_v1` core OS crates handed from
-/// Lane 3 (`prove`) to Lane 4 (`self-test`) via `sync_channel(1)` so Lane 4 starts
-/// Suite 9 immediately without waiting on `block_ir_v1` and NEVER touches `out/ecs-cache`.
+/// Read-only snapshot of Base12 plus the pinned `block_ir_v1` dependency.
+/// The count list covers Base12. The proof lane shares the pinned artifacts
+/// with the seed and self-test lanes so both can read without updating the cache.
 pub struct Base12Snapshot {
     pub dir: PathBuf,
     pub crates: Vec<(String, usize)>,
@@ -511,7 +511,7 @@ fn build_kernel_variant(
         .cloned()
         .collect();
     for (cname, rpath) in rlibs {
-        if cname == "slots" || cname == "block_ir" || cname == "block_ir_v1" || cname == "block_emit" || cname == "beat_pub" || cname == "block_emit_v1" || cname == "system_isolation" {
+        if cname == "slots" || cname == "block_ir" || cname == "block_ir_v1" || cname == "block_emit" || cname == "beat_pub" || cname == "block_emit_v1" || cname == "block_rewrite_v1" || cname == "block_algebra_v1" || cname == "system_isolation" {
             continue; // HAL links compact Layer-0 crates including sha256 + sys_gov (never heavy SysState!)
         }
         hal_args.push("--extern".into());
@@ -768,7 +768,7 @@ fn run_pipeline_inner(
     run_qemu: bool,
     run_gate1: bool,
     allow_cache: bool,
-    base12_tx: Option<SyncSender<Arc<Base12Snapshot>>>,
+    base12_tx: Option<[SyncSender<Arc<Base12Snapshot>>; 2]>,
     session_start: Option<Instant>,
     v1_threads: Option<usize>,
 ) -> Result<(), String> {
@@ -783,7 +783,7 @@ fn run_pipeline_inner(
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), floor("build/cost_gate")?),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), floor("build/ecs_graph")?),
     ];
-    let os_verified_crates: [(&str, PathBuf, usize, &[&str]); 15] = [
+    let os_verified_crates: [(&str, PathBuf, usize, &[&str]); 17] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), floor("boot_guards")?, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), floor("ptable")?, &[]),
         ("slots", root.join("verified").join("slots.rs"), floor("slots")?, &[]),
@@ -798,6 +798,8 @@ fn run_pipeline_inner(
         ("system_isolation", root.join("verified").join("system_isolation.rs"), floor("system_isolation")?, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
         ("block_ir_v1", root.join("verified").join("block_ir_v1.rs"), floor("block_ir_v1")?, &[]),
         ("beat_pub", root.join("verified").join("beat_pub.rs"), floor("beat_pub")?, &["cap_pt"]),
+        ("block_rewrite_v1", root.join("verified").join("block_rewrite_v1.rs"), floor("block_rewrite_v1")?, &["block_ir_v1"]),
+        ("block_algebra_v1", root.join("verified").join("block_algebra_v1.rs"), floor("block_algebra_v1")?, &["block_ir_v1"]),
         ("block_emit_v1", root.join("verified").join("block_emit_v1.rs"), floor("block_emit_v1")?, &["block_ir_v1", "sha256", "validator"]),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
@@ -1181,7 +1183,14 @@ fn run_pipeline_inner(
             }
         }
 
-        // Publish read-only pinned Base12 snapshot to Lane 4 BEFORE waiting for core/block_ir_v1!
+        let joined_v1 = h_v1
+            .join()
+            .unwrap_or_else(|_| Err("core/block_ir_v1 worker panicked".into()));
+        // Suite 9c consumes the verified IR as well as Base12. Pin both before handing off.
+        if !matches!(&joined_v1, Ok((r,_)) if r.ok) {
+            drop(base12_tx);
+            return joined_v1;
+        }
         if base_err.is_none() {
             if let Some(tx) = base12_tx {
                 let seq = BASE12_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1190,8 +1199,8 @@ fn run_pipeline_inner(
                 let snap_res: Result<Arc<Base12Snapshot>, String> = (|| {
                     fs::create_dir(&snap_dir)
                         .map_err(|e| format!("failed creating Base12 dir {}: {e}", snap_dir.display()))?;
-                    let mut pins = Vec::with_capacity(24);
-                    for (cname, _) in &base12_verified {
+                    let mut pins = Vec::with_capacity(26);
+                    for cname in base12_verified.iter().map(|(n,_)| n.as_str()).chain(["block_ir_v1"]) {
                         for fname in [format!("{cname}.vir"), format!("lib{cname}.rlib")] {
                             let src = os_ver_out.join(&fname);
                             let dst = snap_dir.join(&fname);
@@ -1214,7 +1223,7 @@ fn run_pipeline_inner(
                                 st.elapsed().as_millis()
                             );
                         }
-                        let _ = tx.send(snap);
+                        for lane in tx { let _ = lane.send(Arc::clone(&snap)); }
                     }
                     Err(e) => {
                         let _ = fs::remove_dir_all(&snap_dir);
@@ -1227,9 +1236,6 @@ fn run_pipeline_inner(
             drop(base12_tx);
         }
 
-        let joined_v1 = h_v1
-            .join()
-            .unwrap_or_else(|_| Err("core/block_ir_v1 worker panicked".into()));
         if let Some(e) = base_err {
             return Err(e);
         }
@@ -1332,7 +1338,7 @@ fn run_pipeline_inner(
     }
 
     // Gate 2b (Main Pipeline): Clean positive twin + real Cross-Crate Anti-Vacuity Canary importing
-    // ALL 15 compiled OS `.vir` files. Twin proves imports compile & verify cleanly; canary proves
+    // ALL 17 compiled OS `.vir` files. Twin proves imports compile & verify cleanly; canary proves
     // `assert(false)` is genuinely rejected by Z3 (not a timeout, syntax error, or 0-verified exit).
     {
         let canary_dir = out_dir.join("gate2b-canary");
@@ -1359,6 +1365,8 @@ fn run_pipeline_inner(
                 "extern crate sys_gov;\n",
                 "extern crate block_ir_v1;\n",
                 "extern crate beat_pub;\n",
+                "extern crate block_rewrite_v1;\n",
+                "extern crate block_algebra_v1;\n",
                 "extern crate block_emit_v1;\n",
                 "extern crate system_isolation;\n",
                 "use vstd::prelude::*;\n",
@@ -1371,6 +1379,8 @@ fn run_pipeline_inner(
                 "    let _ = sys_gov::MAX_GOV_DOMAINS;\n",
                 "    let _ = block_ir_v1::MAX_REGIONS;\n",
                 "    let _ = beat_pub::MAX_SNAPSHOT_SLOTS;\n",
+                "    let _ = block_rewrite_v1::MAX_RW_OPS;\n",
+                "    let _ = block_algebra_v1::ident(10);\n",
                 "    let _ = block_emit_v1::MAX_V1_EMIT_OPS;\n",
                 "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
                 "    assert(true);\n",
@@ -1413,6 +1423,8 @@ fn run_pipeline_inner(
                 "extern crate sys_gov;\n",
                 "extern crate block_ir_v1;\n",
                 "extern crate beat_pub;\n",
+                "extern crate block_rewrite_v1;\n",
+                "extern crate block_algebra_v1;\n",
                 "extern crate block_emit_v1;\n",
                 "extern crate system_isolation;\n",
                 "use vstd::prelude::*;\n",
@@ -1425,6 +1437,8 @@ fn run_pipeline_inner(
                 "    let _ = sys_gov::MAX_GOV_DOMAINS;\n",
                 "    let _ = block_ir_v1::MAX_REGIONS;\n",
                 "    let _ = beat_pub::MAX_SNAPSHOT_SLOTS;\n",
+                "    let _ = block_rewrite_v1::MAX_RW_OPS;\n",
+                "    let _ = block_algebra_v1::ident(10);\n",
                 "    let _ = block_emit_v1::MAX_V1_EMIT_OPS;\n",
                 "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
                 "    assert(false);\n",
@@ -1459,7 +1473,7 @@ fn run_pipeline_inner(
             ));
         }
         println!(
-            "  [Gate 2b] Real cross-crate anti-vacuity twin passed ({}ms) & canary (all 15 OS .vir crates imported) genuinely rejected by Z3 ({} errors, {}ms).",
+            "  [Gate 2b] Real cross-crate anti-vacuity twin passed ({}ms) & canary (all 17 OS .vir crates imported) genuinely rejected by Z3 ({} errors, {}ms).",
             rt.elapsed_ms, rc.error_count, rc.elapsed_ms
         );
     }
@@ -1905,6 +1919,8 @@ fn run_blockc_inner(
         ("validator", "validator.rs"),
         ("block_emit", "block_emit.rs"),
         ("beat_pub", "beat_pub.rs"),
+        ("block_rewrite_v1", "block_rewrite_v1.rs"),
+        ("block_algebra_v1", "block_algebra_v1.rs"),
         ("block_emit_v1", "block_emit_v1.rs"),
     ] {
         let p = root.join("verified").join(fname);
@@ -1925,9 +1941,9 @@ fn run_blockc_inner(
     fs::create_dir_all(&host_ver_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&blockc_out_dir).map_err(|e| e.to_string())?;
 
-    println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (cap_pt, block_ir, block_ir_v1, validator, block_emit, beat_pub, block_emit_v1) ===");
+    println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (cap_pt, block_ir, block_ir_v1, validator, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1) ===");
     let t_host = Instant::now();
-    let specs: [(&str, usize, &[&str]); 8] = [
+    let specs: [(&str, usize, &[&str]); 10] = [
         ("cap_pt", floor("cap_pt")?, &[]),
         ("sha256", floor("sha256")?, &[]),
         ("block_ir", floor("block_ir")?, &[]),
@@ -1935,6 +1951,8 @@ fn run_blockc_inner(
         ("validator", floor("validator")?, &["sha256"]),
         ("block_emit", floor("block_emit")?, &["block_ir", "validator"]),
         ("beat_pub", floor("beat_pub")?, &["cap_pt"]),
+        ("block_rewrite_v1", floor("block_rewrite_v1")?, &["block_ir_v1"]),
+        ("block_algebra_v1", floor("block_algebra_v1")?, &["block_ir_v1"]),
         ("block_emit_v1", floor("block_emit_v1")?, &["block_ir_v1", "sha256", "validator"]),
     ];
     for (cname, min_v, deps) in specs {
@@ -1963,7 +1981,7 @@ fn run_blockc_inner(
             Duration::from_secs(120),
             allow_cache,
             true,
-            if matches!(cname, "block_ir_v1" | "block_emit_v1") { v1_threads } else { None },
+            if matches!(cname, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1") { v1_threads } else { None },
         )?;
         let tag = if vr.cache_hit { "CACHE HIT" } else { "VERIFIED" };
         println!(
@@ -1978,58 +1996,46 @@ fn run_blockc_inner(
 
     let blockc_src = root.join("blockc").join("src").join("main.rs");
     let blockc_exe = blockc_out_dir.join("blockc.exe");
-    let mut cmd = std::process::Command::new(&lock.rustc_exe()?.path);
-    for var in [
-        "VERUS_Z3_PATH",
-        "VERUS_SINGULAR_PATH",
-        "RUSTC_WRAPPER",
-        "RUSTC_WORKSPACE_WRAPPER",
-        "RUSTFLAGS",
-        "CARGO_ENCODED_RUSTFLAGS",
-        "LINK",
-        "_LINK_",
-    ] {
-        cmd.env_remove(var);
-    }
-    cmd.env("RUSTUP_TOOLCHAIN", &lock.toolchain_name)
-        .arg("--sysroot")
-        .arg(&lock.sysroot_dir)
-        .args([
-            "--edition", "2021",
-            "-C", "overflow-checks=on",
-            "-C", "opt-level=2",
-            "-D", "warnings",
-            "--extern",
-        ])
-        .arg(format!("block_ir={}", host_ver_dir.join("libblock_ir.rlib").display()))
-        .arg("--extern")
-        .arg(format!("block_ir_v1={}", host_ver_dir.join("libblock_ir_v1.rlib").display()))
-        .arg("--extern")
-        .arg(format!("sha256={}", host_ver_dir.join("libsha256.rlib").display()))
-        .arg("--extern")
-        .arg(format!("validator={}", host_ver_dir.join("libvalidator.rlib").display()))
-        .arg("--extern")
-        .arg(format!("block_emit={}", host_ver_dir.join("libblock_emit.rlib").display()))
-        .arg("--extern")
-        .arg(format!("beat_pub={}", host_ver_dir.join("libbeat_pub.rlib").display()))
-        .arg("--extern")
-        .arg(format!("block_emit_v1={}", host_ver_dir.join("libblock_emit_v1.rlib").display()))
-        .arg("-L")
-        .arg(format!("dependency={}", host_ver_dir.display()))
-        .arg("-L")
-        .arg(format!("dependency={}", lock.verus_host_dir.display()))
-        .arg(&blockc_src)
-        .arg("-o")
-        .arg(&blockc_exe);
+    // Cache the host binary with the existing checked depfile and output digest
+    // machinery. The tests and the independent seed proofs always run live.
     let t_rustc = Instant::now();
-    let status = cmd
-        .status()
-        .map_err(|e| format!("failed to spawn rustc for blockc: {e}"))?;
-    let rustc_ms = t_rustc.elapsed().as_millis();
-    if !status.success() {
-        return Err(format!("rustc failed building blockc (status={status})"));
+    let mut flags: Vec<String> = ["--edition", "2021", "-C", "overflow-checks=on",
+        "-C", "opt-level=2", "-D", "warnings"].into_iter().map(String::from).collect();
+    let mut inputs = Vec::new();
+    collect_rs_recursive(&root.join("blockc/src"), &mut inputs)?;
+    inputs.retain(|p| *p != blockc_src);
+    for entry in fs::read_dir(root.join("blockc/examples")).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().is_some_and(|ext| ext == "block") { inputs.push(path); }
     }
-    println!("  [blockc] Built {} ({rustc_ms}ms)", blockc_exe.display());
+    inputs.sort();
+    for (name, _, _) in specs {
+        let lib = host_ver_dir.join(format!("lib{name}.rlib"));
+        flags.extend(["--extern".into(), format!("{name}={}", lib.display())]);
+        inputs.push(lib);
+    }
+    for dir in [&host_ver_dir, &lock.verus_host_dir] {
+        flags.extend(["-L".into(), format!("dependency={}", dir.display())]);
+    }
+    inputs.extend(lock.verus_host_files.values().filter(|f| {
+        f.path.extension().is_some_and(|e| e == "rlib" || e == "dll" || e == "rmeta")
+    }).map(|f| f.path.clone()));
+    if allow_cache {
+        let run = compile_rustc_with_depfile(lock, root, "host-blockc", &blockc_src, &inputs,
+            &flags, &[("blockc.exe".into(), blockc_exe.clone())], &blockc_out_dir.join("blockc.d"),
+            &cache_dir, Duration::from_secs(120))?;
+        if !run.ok {return Err(format!("blockc rustc failed: {:?}\n{}", run.undeclared_reads, run.log));}
+        println!("  [blockc] rustc {}", if run.cache_hit {"CACHE HIT"} else {"compiled"});
+    } else {
+        let mut args = vec!["--sysroot".into(), lock.sysroot_dir.to_string_lossy().into_owned()];
+        args.extend(flags);
+        args.extend([blockc_src.to_string_lossy().into_owned(), "-o".into(), blockc_exe.to_string_lossy().into_owned()]);
+        let run = crate::runner::run_command_with_timeout(&lock.rustc_exe()?.path, &args, None,
+            &[("RUSTUP_TOOLCHAIN", &lock.toolchain_name)], Duration::from_secs(120))?;
+        if run.timed_out || run.exit_code != Some(0) { return Err(format!("blockc rustc failed: {}",run.stderr)); }
+    }
+    let rustc_ms = t_rustc.elapsed().as_millis();
+    println!("  [blockc] {} ({rustc_ms}ms)", blockc_exe.display());
 
     let t_run = Instant::now();
     let mut run_cmd = std::process::Command::new(&blockc_exe);
@@ -2051,7 +2057,7 @@ fn run_blockc_inner(
 }
 
 fn run_seed_check(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), String> {
-    run_seed_check_inner(lock, root, args, true, Some(DEFAULT_V1_THREADS))?;
+    run_seed_check_inner(lock, root, args, true, Some(DEFAULT_V1_THREADS), None)?;
     let dir_errs = lock.verify_dirs_clean();
     if !dir_errs.is_empty() {
         return Err(format!("FAIL Gate 1 exit directory audit:\n{}", dir_errs.join("\n")));
@@ -2065,6 +2071,7 @@ fn run_seed_check_inner(
     args: &[String],
     run_gate1: bool,
     v1_threads: Option<usize>,
+    pinned: Option<&Path>,
 ) -> Result<(), String> {
     if run_gate1 {
         let lock_errs = lock.check_all();
@@ -2117,6 +2124,8 @@ fn run_seed_check_inner(
             &["cap_pt"],
             floor("beat_pub")?,
         ),
+        "block_rewrite_v1" => (root.join("verified").join("block_rewrite_v1.rs"), &["block_ir_v1"], floor("block_rewrite_v1")?),
+        "block_algebra_v1" => (root.join("verified").join("block_algebra_v1.rs"), &["block_ir_v1"], floor("block_algebra_v1")?),
         "block_emit_v1" => (
             root.join("verified").join("block_emit_v1.rs"),
             &["block_ir_v1", "sha256", "validator"],
@@ -2129,12 +2138,12 @@ fn run_seed_check_inner(
         ),
         other => {
             return Err(format!(
-                "seed-check unsupported crate `{other}` (supported: block_ir, block_ir_v1, validator, block_emit, beat_pub, block_emit_v1, system_isolation)"
+                "seed-check unsupported crate `{other}` (supported: block_ir, block_ir_v1, validator, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, system_isolation)"
             ))
         }
     };
 
-    let os_ver_out = root.join("out").join("verified");
+    let os_ver_out = pinned.map(Path::to_path_buf).unwrap_or_else(||root.join("out").join("verified"));
     let verus_exe = lock
         .verus_core_files
         .get("verus.exe")
@@ -2189,7 +2198,7 @@ fn run_seed_check_inner(
         }
         cmd_args.push("--smt-option".into());
         cmd_args.push(format!("smt.random_seed={seed}"));
-        if matches!(crate_name, "block_ir_v1" | "block_emit_v1") {
+        if matches!(crate_name, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1") {
             if let Some(nt) = v1_threads {
                 cmd_args.push("--num-threads".into());
                 cmd_args.push(nt.to_string());
@@ -2266,7 +2275,8 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
     let allow_cache = !args.iter().skip(1).any(|a| a == "--fresh")
         && env::var_os("CREATEOS_FRESH_BUILD").is_none();
     let mut v1_threads: usize = DEFAULT_V1_THREADS;
-    let mut seed_threads: Option<usize> = Some(DEFAULT_SEED_THREADS);
+    // The emitter has multiple large independent proof modules per seed.
+    let mut seed_threads = Some(if crate_name == "block_emit_v1" { 4 } else { DEFAULT_SEED_THREADS });
     let mut ai = 1usize;
     while ai < args.len() {
         match args[ai].as_str() {
@@ -2303,35 +2313,31 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
     }
     let gate1_ms = t_g1.elapsed().as_millis();
 
-    // Zero-dep crates (block_ir, block_ir_v1) overlap 4 lanes in one session:
+    // All supported seed imports are in the pinned Base12 + IR snapshot.
+    // Start dependent seeds when those proofs pass, alongside the remaining jobs.
     //   Lane 1: 5-seed check (private per-seed dirs)
     //   Lane 2: `blockc verify` (mode="host" keys in `out/ecs-cache` + `out/host-verified`, `out/blockc`)
     //   Lane 3: `prove` (mode="core" keys; forks `core/block_ir_v1` immediately, sends read-only `Arc<Base12Snapshot>` to Lane 4)
     //   Lane 4: `self-test` (Suites 1-8 start immediately; Suite 9 consumes pinned read-only Base12, NEVER writes `out/ecs-cache`)
     let seed_has_no_deps = matches!(crate_name, "block_ir" | "block_ir_v1");
     let (base12_tx, base12_rx) = mpsc::sync_channel::<Arc<Base12Snapshot>>(1);
+    let (seed_tx, seed_rx) = mpsc::sync_channel::<Arc<Base12Snapshot>>(1);
 
     let (seed_res, blockc_res, prove_res, st_res): (
         Result<u128, String>,
         Result<u128, String>,
-        Result<(u128, Option<u128>), String>,
+        Result<u128, String>,
         Result<(u128, u128), String>,
     ) = std::thread::scope(|s| {
-        let h_seed = if seed_has_no_deps {
-            Some(s.spawn(move || {
-                let t = Instant::now();
-                run_seed_check_inner(
-                    lock,
-                    root,
-                    &[crate_name.into(), "--seeds".into(), "0,1,2,3,4".into()],
-                    false,
-                    Some(eff_seed_threads),
-                )?;
-                Ok(t.elapsed().as_millis())
-            }))
-        } else {
-            None
-        };
+        let h_seed = s.spawn(move || {
+            let snap = if seed_has_no_deps { None } else {
+                Some(seed_rx.recv().map_err(|_| "proof inputs unavailable")?)
+            };
+            let t = Instant::now();
+            run_seed_check_inner(lock, root, &[crate_name.into(), "--seeds".into(), "0,1,2,3,4".into()],
+                false, Some(eff_seed_threads), snap.as_ref().map(|s| s.dir.as_path()))?;
+            Ok(t.elapsed().as_millis())
+        });
         let h_blockc = s.spawn(move || {
             let t = Instant::now();
             run_blockc_inner(lock, root, &["verify".into()], false, allow_cache, Some(v1_threads))?;
@@ -2346,26 +2352,11 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
                 false,
                 false,
                 allow_cache,
-                Some(base12_tx),
+                Some([base12_tx, seed_tx]),
                 Some(t_all),
                 Some(v1_threads),
             )?;
-            let prove_ms = tp.elapsed().as_millis();
-
-            let late_seed_ms = if !seed_has_no_deps {
-                let ts = Instant::now();
-                run_seed_check_inner(
-                    lock,
-                    root,
-                    &[crate_name.into(), "--seeds".into(), "0,1,2,3,4".into()],
-                    false,
-                    Some(eff_seed_threads),
-                )?;
-                Some(ts.elapsed().as_millis())
-            } else {
-                None
-            };
-            Ok((prove_ms, late_seed_ms))
+            Ok(tp.elapsed().as_millis())
         });
         let h_st = s.spawn(move || {
             let st_start_ms = t_all.elapsed().as_millis();
@@ -2374,10 +2365,7 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
             Ok((st_start_ms, tst.elapsed().as_millis()))
         });
 
-        let sr = match h_seed {
-            Some(h) => h.join().unwrap_or_else(|_| Err("verify-step seed lane panicked".into())),
-            None => Ok(0),
-        };
+        let sr = h_seed.join().unwrap_or_else(|_| Err("verify-step seed lane panicked".into()));
         let br = h_blockc.join().unwrap_or_else(|_| Err("verify-step blockc lane panicked".into()));
         let pr = h_prove.join().unwrap_or_else(|_| Err("verify-step prove lane panicked".into()));
         let str_r = h_st.join().unwrap_or_else(|_| Err("verify-step self-test lane panicked".into()));
@@ -2385,13 +2373,9 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
     });
 
     let blockc_ms = blockc_res?;
-    let (prove_ms, late_seed_ms) = prove_res?;
+    let prove_ms = prove_res?;
     let (st_start_ms, selftest_ms) = st_res?;
-    let seed_ms = if seed_has_no_deps {
-        seed_res?
-    } else {
-        late_seed_ms.unwrap_or(0)
-    };
+    let seed_ms = seed_res?;
 
     // Re-audit all 5 tool directories at session exit before declaring PASS (Fable Inv #6).
     let dir_errs = lock.verify_dirs_clean();

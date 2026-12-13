@@ -7,25 +7,27 @@
 
 use std::sync::OnceLock;
 
-pub const FLOORS: [(&str, usize); 18] = [
+pub const FLOORS: [(&str, usize); 20] = [
     ("beat_pub", 103),
+    ("block_algebra_v1", 30),
     ("block_emit", 334),
     ("block_emit_v1", 336),
     ("block_ir", 213),
     ("block_ir_v1", 426),
-    ("boot_guards", 155),
-    ("build/cost_gate", 8),
+    ("block_rewrite_v1", 50),
+    ("boot_guards", 157),
+    ("build/cost_gate", 11),
     ("build/ecs_graph", 30),
-    ("build/release_gate", 15),
-    ("cap_pt", 53),
+    ("build/release_gate", 35),
+    ("cap_pt", 59),
     ("ptable", 62),
-    ("sched", 35),
-    ("sha256", 30),
+    ("sched", 38),
+    ("sha256", 34),
     ("slots", 7),
-    ("sys_gov", 10),
-    ("system_isolation", 70),
-    ("validator", 88),
-    ("vtd", 130),
+    ("sys_gov", 27),
+    ("system_isolation", 80),
+    ("validator", 89),
+    ("vtd", 152),
 ];
 
 /// Validate strict ascending order (no duplicates) and non-zero floors in O(f).

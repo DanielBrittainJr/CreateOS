@@ -20,6 +20,7 @@ use boot_guards::{
 };
 use cap_pt::PtPool;
 use beat_pub::{AttemptCap, AttemptPhase};
+use beat_pub_v2::{AttemptCapV2, AttemptPhaseV2, PoolGeom, PublisherV2, ReaderPinV2, OWNER_CAND};
 use crate::paging;
 use ptable::{pdpt_index, MAX_PHYS_ADDR};
 pub use sys_gov::GovErr;
@@ -658,6 +659,7 @@ impl PciSealed {
                 self.timer_mode,
                 self.info.features.crystal_tsc_hz,
             );
+            crate::cpu::arm_fatal_display(self.info.gop, rep.tsc_hz, self.info.features.is_hypervisor);
             (
                 TimerReady {
                     info: self.info,
@@ -703,6 +705,7 @@ pub struct KptiDomainsBuilt {
     dom1_cr3: DomainCr3,
     dom2_cr3: DomainCr3,
     v1_cr3: DomainCr3,
+    v1l_cr3: DomainCr3,
     do_verw: u64,
     _sealed: (),
 }
@@ -731,7 +734,7 @@ impl TimerReady {
     /// and yields `KptiDomainsBuilt` for one-shot initial DOM1 block admission.
     pub fn build_kpti_domains(self) -> (KptiDomainsBuilt, KptiDomainsReport) {
         unsafe {
-            let (d1, d2, v1, audited_entries) =
+            let (d1, d2, v1, v1l, audited_entries) =
                 build_and_audit_kpti_domains(self.apic_phys_base, self.info.gop.fb_base.raw());
             if !self.info.features.is_hypervisor && !self.info.features.has_md_clear {
                 fatal_halt("FATAL: bare-metal CPU lacks MD_CLEAR for mandatory VERW scrub\n");
@@ -755,6 +758,7 @@ impl TimerReady {
                     dom1_cr3: rep.dom1_cr3,
                     dom2_cr3: rep.dom2_cr3,
                     v1_cr3: DomainCr3::new(v1),
+                    v1l_cr3: DomainCr3::new(v1l),
                     do_verw,
                     _sealed: (),
                 },
@@ -791,6 +795,10 @@ impl KptiDomainsBuilt {
             dom1_cr3: self.dom1_cr3,
             dom2_cr3: self.dom2_cr3,
             v1_cr3: self.v1_cr3,
+            v1l_cr3: self.v1l_cr3,
+            v1l_owner: [0; 3],
+            v1l_mapped: false,
+            v1l_staged: false,
             v1_owner: None,
             v1_inputs: 0,
             v1_mapped: false,
@@ -1033,6 +1041,150 @@ pub struct V1GrantPfns {
     pub rw: [u64; 12],
 }
 
+static mut V1L_PARITY: [i64; 16 * 4096] = [0; 16 * 4096];
+static V1L_TAKEN: AtomicBool = AtomicBool::new(false);
+
+pub struct V1LArena(&'static mut [i64; 16 * 4096]);
+impl V1LArena {
+    pub fn cells(&mut self) -> &mut [i64] { self.0 }
+}
+
+impl KernelRuntime {
+    pub fn take_v1l_arena(&mut self) -> Option<V1LArena> {
+        if V1L_TAKEN.swap(true, Ordering::AcqRel) { return None; }
+        // No other reference escapes. The kernel never returns this allocation.
+        Some(V1LArena(unsafe { &mut *ptr::addr_of_mut!(V1L_PARITY) }))
+    }
+
+    pub fn v1l_pool_geometry(&self) -> PoolGeom { unsafe { paging::v1l_pool_geometry() } }
+
+    pub fn v1l_install_inputs(&mut self, p: &PublisherV2, init: &[[i64; 8]; 8], n: usize) {
+        let h = self.v1l_pool_geometry();
+        let v = p.read_active();
+        if self.v1l_mapped || p.auth_gen() <= self.v1l_owner[0] || p.attempt_id() != 0
+            || v.version != 0 || v.nblocks != 4 || n == 0 || n > 4096 {
+            crate::cpu::halt_with_fatal("FATAL: V1L publisher generation\n");
+        }
+        for i in 0..4 {
+            if v.blocks[i] as usize != i || v.out[i].base_pfn != h.base_pfn + i as u64 * 8
+                || v.out[i].page_count as usize != (n + 511) / 512 || v.lens[i] as usize != n {
+                crate::cpu::halt_with_fatal("FATAL: V1L initial view\n");
+            }
+        }
+        self.v1l_owner = [p.auth_gen(), p.pub_id(), 0];
+        unsafe { paging::v1l_init(init, n); }
+    }
+
+    pub fn v1l_initial_pin_matches(&self, p: &PublisherV2, pin: &ReaderPinV2,
+                                    init: &[[i64; 8]; 8], n: usize) -> bool {
+        let Some(v) = p.read_pinned(pin) else { return false; };
+        if self.v1l_mapped || p.auth_gen() != self.v1l_owner[0] || v.version != 0
+            || v.nblocks != 4 || n == 0 || n > 4096 { return false; }
+        let h = self.v1l_pool_geometry();
+        for i in 0..4 {
+            let base = h.base_pfn + i as u64 * 8;
+            if v.out[i].base_pfn != base || v.lens[i] as usize != n { return false; }
+            let src = (base << 12) as *const i64;
+            for j in 0..n {
+                let expected = init[i][j & 7].wrapping_add(16 * (j >> 3) as i64);
+                if unsafe { ptr::read_volatile(src.add(j)) } != expected { return false; }
+            }
+        }
+        true
+    }
+
+    pub fn v1l_map_attempt(&mut self, p: &PublisherV2, cap: &AttemptCapV2) {
+        let id = [cap.auth_gen(), cap.pub_id(), cap.attempt_id()];
+        let g = cap.grant();
+        if self.v1l_mapped || cap.phase() != AttemptPhaseV2::Pending
+            || id != [p.auth_gen(), p.pub_id(), p.attempt_id()]
+            || self.v1l_owner[..2] != id[..2] || self.v1l_owner[2] >= id[2]
+            || cap.geom() != self.v1l_pool_geometry() || p.version() != cap.desc().base_version
+            || p.nblocks() as usize != g.ro_in_count {
+            crate::cpu::halt_with_fatal("FATAL: V1L pending cap\n");
+        }
+        for i in 0..g.ro_in_count {
+            if g.ro_in[i] != p.read_active().out[i] || g.expected_nrows != p.read_active().lens[i] as usize {
+                crate::cpu::halt_with_fatal("FATAL: V1L input not active\n");
+            }
+        }
+        for a in g.rw_out.get(..g.rw_out_count).unwrap() {
+            let m = a.base_pfn.wrapping_sub(cap.geom().base_pfn) / 8;
+            if p.block_owner(m as usize) != Some(OWNER_CAND) {
+                crate::cpu::halt_with_fatal("FATAL: V1L candidate ownership\n");
+            }
+        }
+        self.v1l_owner = id;
+        unsafe { paging::v1l_map(cap, self.timer_report.apic_phys_base, self.info.gop.fb_base.raw()); }
+        self.v1l_mapped = true;
+        #[cfg(plant_v1l_freeze_active)]
+        if cap.desc().program_ver == 3 && g.expected_nrows == 4096 && cap.desc().beat_id == 1 {
+            crate::cpu::log_str("V1L_FREEZE: active optimized Orbit n=4096 beat 1\n");
+            crate::cpu::shutdown_or_halt();
+        }
+    }
+
+    fn v1l_active(&self, cap: &AttemptCapV2) {
+        if !self.v1l_mapped || cap.phase() != AttemptPhaseV2::Active
+            || self.v1l_owner != [cap.auth_gen(), cap.pub_id(), cap.attempt_id()] {
+            crate::cpu::halt_with_fatal("FATAL: V1L active cap\n");
+        }
+    }
+
+    pub fn v1l_stage_chunk_sealed(&mut self, cap: &AttemptCapV2, bytes: &[u8], slot: &LiveSwapSlot) {
+        self.v1l_active(cap);
+        if self.v1l_staged || slot.active_uses_avx2() || bytes.is_empty() {
+            crate::cpu::halt_with_fatal("FATAL: V1L stage\n");
+        }
+        unsafe { crate::ring3::stage_code_sealed(paging::v1l_code(), bytes, slot); }
+        self.v1l_staged = true;
+    }
+
+    pub fn v1l_require_scrubbed(&self, cap: &AttemptCapV2) {
+        self.v1l_active(cap);
+        unsafe { paging::v1l_check_scrubbed(); }
+    }
+
+    pub fn v1l_run_chunk(&mut self, cap: &AttemptCapV2, nrows: u64, budget: u64) -> (TrapInfo, TscTicks) {
+        self.v1l_active(cap);
+        if !self.v1l_staged || nrows != cap.grant().expected_nrows as u64 || budget == 0 {
+            crate::cpu::halt_with_fatal("FATAL: V1L dispatch shape\n");
+        }
+        self.v1l_staged = false;
+        unsafe {
+            let (trap, ticks) = crate::ring3::run_v1l_chunk_raw(self.v1l_cr3.raw(), nrows, self.do_verw,
+                budget, self.timer_mode, self.is_x2apic, self.timer_report.tsc_hz, self.timer_report.lapic_hz);
+            (trap, TscTicks::from_raw(ticks))
+        }
+    }
+
+    pub fn v1l_copy_region(&self, cap: &AttemptCapV2, r: usize, dst: &mut [i64]) {
+        self.v1l_active(cap);
+        unsafe { paging::v1l_copy_region(cap, r, dst); }
+    }
+
+    pub fn v1l_region_matches(&self, cap: &AttemptCapV2, r: usize, src: &[i64]) -> bool {
+        self.v1l_active(cap);
+        unsafe { paging::v1l_region_matches(cap, r, src) }
+    }
+
+    pub fn v1l_scalar(&self, cap: &AttemptCapV2) -> i64 {
+        self.v1l_active(cap);
+        unsafe { paging::v1l_scalar() }
+    }
+
+    pub fn v1l_unmap_and_scrub(&mut self, cap: &AttemptCapV2) {
+        self.v1l_active(cap);
+        unsafe { paging::v1l_revoke(self.timer_report.apic_phys_base, self.info.gop.fb_base.raw()); }
+        self.v1l_mapped = false;
+        self.v1l_staged = false;
+    }
+
+    pub fn v1l_force_ibpb_next(&mut self) { unsafe { crate::ring3::v1l_force_ibpb_next(); } }
+    pub fn verw_enabled(&self) -> bool { self.do_verw == 1 }
+    pub fn deadline_enabled(&self) -> bool { self.timer_mode == TimerMode::TscDeadline }
+}
+
 impl KernelRuntime {
     pub fn v1_grant_pfns(&self) -> V1GrantPfns { unsafe { paging::v1_pfns() } }
 
@@ -1155,6 +1307,10 @@ pub struct KernelRuntime {
     dom1_cr3: DomainCr3,
     dom2_cr3: DomainCr3,
     v1_cr3: DomainCr3,
+    v1l_cr3: DomainCr3,
+    v1l_owner: [u64; 3],
+    v1l_mapped: bool,
+    v1l_staged: bool,
     v1_owner: Option<[u64; 3]>,
     v1_inputs: u16,
     v1_mapped: bool,
@@ -1497,6 +1653,13 @@ impl KernelRuntime {
                 self.info.gop.v_res,
                 beat,
             );
+        }
+    }
+
+    pub fn paint_optical_rows(&mut self, rows: &[[u8; 14]; 4]) {
+        let g = &self.info.gop;
+        unsafe {
+            crate::ring3::paint_optical_rows(g.fb_base.raw(), g.fb_size, g.ppsl, g.h_res, g.v_res, rows);
         }
     }
 

@@ -128,7 +128,8 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
     let (mut rt, hostile) = prepare_runtime(kstack_sealed, ks_rep);
     let ticks = rt.timer_report().beat_ticks;
     crate::beat_v1::run_step9_v1_ring3_suite(&mut rt, ticks);
-    finish_boot(rt, hostile)
+    let bars = crate::beat_v1l::run(&mut rt, ticks);
+    finish_boot(rt, hostile, &bars)
 }
 
 // Release all the boot and quarantine temporaries before interpreter recursion.
@@ -341,7 +342,8 @@ fn prepare_runtime(kstack_sealed: KStackSealed, ks_rep: KStackReport)
 }
 
 #[inline(never)]
-fn finish_boot(mut rt: kernel_hal::types::KernelRuntime, hostile: crate::selftest::HostileSuiteReport) -> ! {
+fn finish_boot(mut rt: kernel_hal::types::KernelRuntime, hostile: crate::selftest::HostileSuiteReport,
+    bars: &crate::beat_v1l::Bars) -> ! {
     // Final post-Step-12 exhaustive 4-level Kernel CR3 sweep (VA==PA identity, zero W^X aliasing,
     // ECAM/DMAR/IOAPIC P=0, GDT/IDT/XSAVE/13 VT-d pages S_RO)!
     let final_sweep = rt.audit_final_kernel_cr3();
@@ -382,6 +384,7 @@ fn finish_boot(mut rt: kernel_hal::types::KernelRuntime, hostile: crate::selftes
         let b6: u8 = b0 ^ b1 ^ b2 ^ b3 ^ b4 ^ b5;
         let payload: [u8; 7] = [b0, b1, b2, b3, b4, b5, b6];
         rt.paint_optical_bar(&payload);
+        rt.paint_optical_rows(bars);
         hold_and_cold_reboot(rt.timer_report().tsc_hz);
     }
 

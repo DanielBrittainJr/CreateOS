@@ -4,6 +4,7 @@
 
 use core::arch::asm;
 use core::ptr;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use boot_guards::{
     check_platform_assurance, compute_spec_ctrl_mask, compute_t8_control_regs,
@@ -21,6 +22,18 @@ pub(crate) static mut HAS_IBRS_IBPB_GLOBAL: bool = false;
 static mut SMRR_BASE_GLOBAL: u64 = 0;
 static mut SMRR_END_GLOBAL: u64 = 0;
 static mut SERIAL_DEAD: bool = false;
+
+// Boot publishes this copy once. A fault before initialization (including
+// during the write) must never dereference a partial framebuffer descriptor.
+static DISPLAY_STATE: AtomicU8 = AtomicU8::new(0);
+static mut FATAL_DISPLAY: Option<(crate::types::GopInfo, u64, bool)> = None;
+
+pub(crate) unsafe fn arm_fatal_display(g: crate::types::GopInfo, hz: u64, hypervisor: bool) {
+    if DISPLAY_STATE.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        ptr::write(ptr::addr_of_mut!(FATAL_DISPLAY), Some((g, hz, hypervisor)));
+        DISPLAY_STATE.store(2, Ordering::Release);
+    }
+}
 
 pub(crate) unsafe fn smrr_range() -> Option<(u64, u64)> {
     let base = ptr::read_volatile(ptr::addr_of!(SMRR_BASE_GLOBAL));
@@ -55,9 +68,7 @@ pub fn halt_with_fatal(msg: &str) -> ! {
 
 pub fn panic_halt() -> ! {
     unsafe {
-        serial_str("\nPANIC: kernel panic reached, halting\n");
-        maybe_qemu_shutdown();
-        halt_forever();
+        fatal_halt("\nPANIC: kernel panic reached, halting\n");
     }
 }
 
@@ -81,6 +92,20 @@ pub fn hold_and_cold_reboot(tsc_hz: u64) -> ! {
 
 pub fn rdtsc_now() -> TscTicks {
     TscTicks::from_raw(unsafe { rdtsc() })
+}
+
+pub fn rdtsc_serialized() -> TscTicks {
+    // The existing instruction wrappers are nomem. Keep memory work inside
+    // its sampling window even when the wrappers are inlined.
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    let _ = cpuid(0, 0);
+    let ticks = rdtsc_now();
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    ticks
+}
+
+pub fn has_ibpb() -> bool {
+    unsafe { ptr::read_volatile(ptr::addr_of!(HAS_IBRS_IBPB_GLOBAL)) }
 }
 
 pub fn read_smi_count(is_hypervisor: bool) -> u64 {
@@ -428,6 +453,13 @@ pub(crate) fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
 pub(crate) unsafe fn fatal_halt(msg: &str) -> ! {
     serial_str(msg);
     maybe_qemu_shutdown();
+    if DISPLAY_STATE.load(Ordering::Acquire) == 2 {
+        if let Some((g, hz, false)) = ptr::read(ptr::addr_of!(FATAL_DISPLAY)) {
+            if hz > 0 && hz <= u64::MAX / 9 && crate::ring3::paint_fatal_bar(g, msg) {
+                hold_and_cold_reboot(hz);
+            }
+        }
+    }
     halt_forever();
 }
 

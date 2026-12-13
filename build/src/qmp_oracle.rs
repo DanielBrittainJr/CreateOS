@@ -75,12 +75,6 @@ impl HostQemuObservation {
             .count()
     }
 
-    pub fn has_ring3_pf_cr2(&self, target_cr2: u64) -> bool {
-        self.exceptions
-            .iter()
-            .any(|e| e.cpl == 3 && e.vec == 14 && e.cr2 == Some(target_cr2))
-    }
-
     pub fn count_ring3_external_irq(&self) -> usize {
         self.exceptions
             .iter()
@@ -179,11 +173,11 @@ impl HostQemuObservation {
         // live quarantine strikes, and timer preemption occurred on the virtual CPU!
         // DOM_V1 must never make a missing legacy probe pass.
         let v = self.v1.as_ref().ok_or("missing V1 QMP walk")?.as_ref().map_err(Clone::clone)?;
-        let legacy = self.exceptions.iter().filter(|e| e.cpl == 3 && e.cr3 != v.root);
+        let legacy = self.exceptions.iter().filter(|e| e.cpl == 3 && e.cr3 != v.root && e.cr3 != v.v1l);
         let r3_ud = legacy.clone().filter(|e| e.vec == 6).count();
         let r3_pf = legacy.clone().filter(|e| e.vec == 14).count();
         let r3_gp = legacy.clone().filter(|e| e.vec == 13).count();
-        let r3_irq = legacy.filter(|e| e.vec >= 32).count();
+        let r3_irq = legacy.clone().filter(|e| e.vec >= 32).count();
         if r3_ud < 20 {
             return Err(format!("HOST ORACLE: TCG observed only {r3_ud} Ring-3 #UD exits (expected >=20)"));
         }
@@ -196,10 +190,10 @@ impl HostQemuObservation {
         if r3_irq < 1 {
             return Err("HOST ORACLE: TCG observed 0 Ring-3 external timer preempts".into());
         }
-        if !self.has_ring3_pf_cr2(0x0000_0100_0000_6000) {
+        if !legacy.clone().any(|e| e.vec == 14 && e.cr2 == Some(0x0000_0100_0000_6000)) {
             return Err("HOST ORACLE: TCG did not observe genuine Ring-3 torn-column #PF at 0x10000006000".into());
         }
-        if !self.has_ring3_pf_cr2(0) {
+        if !legacy.clone().any(|e| e.vec == 14 && e.cr2 == Some(0)) {
             return Err("HOST ORACLE: TCG did not observe genuine Ring-3 quarantine null-write #PF at CR2=0".into());
         }
         Ok(())
@@ -216,14 +210,17 @@ const XD: u64 = 1 << 63;
 struct V1Tables {
     active: bool,
     root: u64,
+    v1l: u64,
+    v1l_pages: u64,
+    v1l_active: bool,
     dom1: u64,
     dom2: u64,
 }
 
 // QMP reports GDTR and IDTR, not the address of the kernel's XSAVE
 // buffer. Relocate this exact variant's /map against GDTR, cross-check
-// IDTR and later independently require all three roots in TCG dumps.
-fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, active: bool,
+// IDTR and independently check the expected roots in TCG dumps.
+fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, active: bool, v1l_active: bool,
     writer: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> Result<V1Tables, String> {
     let text = fs::read_to_string(map).map_err(|e| e.to_string())?;
     let symbol = |name: &str| -> Result<u64, String> {
@@ -245,7 +242,8 @@ fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, active: bool,
         if va & !PA != 0 || va < 0x10_0000 { return Err(format!("invalid {name} PA {va:#x}")); }
         Ok(va)
     };
-    let v = V1Tables { active, root: relocate("5V1_PT")?, dom1: relocate("7DOM1_PT")?, dom2: relocate("7DOM2_PT")? };
+    let v = V1Tables { active, root: relocate("5V1_PT")?, dom1: relocate("7DOM1_PT")?, dom2: relocate("7DOM2_PT")?,
+        v1l: relocate("6V1L_PT")?, v1l_pages: relocate("9V1L_PAGES")?, v1l_active };
     let xsave = relocate("KPTI_CLEAN_XSAVE_PAGE")?;
     let pages = relocate("6paging2V1")?;
     if relocate("KPTI_IDT_PAGE")? != obs.idt_base { return Err("IDT relocation mismatch".into()); }
@@ -255,10 +253,11 @@ fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, active: bool,
         Ok(entries)
     };
     let mut used = std::collections::BTreeSet::new();
-    for addr in [obs.gdt_base, obs.idt_base, xsave, obs.cr3, v.dom1, v.dom2, v.root] {
+    for addr in [obs.gdt_base, obs.idt_base, xsave, obs.cr3, v.dom1, v.dom2, v.root, v.v1l] {
         if addr & !PA != 0 || !used.insert(addr) { return Err("aliased root or privileged page".into()); }
     }
     if xp(xsave+0xff8, 1)?[0] != 1 { return Err("XSAVE seal latch missing".into()); }
+    inspect_v1l_tables(&v, pages, &mut used, &mut xp)?;
     let root = xp(v.root, 512)?;
     if root[0] & !(PA|0x20) != 3 || root[0] & PA == 0
         || root.iter().enumerate().any(|(i,&x)| i != 0 && !(i == 2 && active) && x != 0) {
@@ -335,7 +334,9 @@ impl HostQemuObservation {
             if e.vec == 6 && e.rcx == CTX && e.rsp == RSP && e.rdx == 4 && e.ip == BASE+source-2
                 && e.cr3 != v.root { return Err("ambiguous SourceBeat CR3".into()); }
         }
-        if roots != [v.dom1, v.dom2, v.root].into_iter().collect() {
+        let mut expected = std::collections::BTreeSet::from([v.dom1, v.dom2, v.root]);
+        if !active { expected.insert(v.v1l); }
+        if roots != expected || (active && self.exceptions.iter().any(|e| e.cr3 == v.v1l)) {
             return Err(format!("V1 TCG vs QMP root mismatch: {roots:x?} vs {v:x?}"));
         }
         let events: Vec<_> = self.exceptions.iter().filter(|e| e.cr3 == v.root).collect();
@@ -370,6 +371,168 @@ impl HostQemuObservation {
             clean(24, y, 8)?;
         }
         println!("  V1 host CR3={:#x} DOM1={:#x} DOM2={:#x} UD2={ud} active={active}", v.root, v.dom1, v.dom2);
+        Ok(())
+    }
+}
+
+// Walk the captured guest memory, independent of the guest's audit and serial output.
+fn inspect_v1l_tables(
+    v: &V1Tables, v1_pages: u64, used: &mut std::collections::BTreeSet<u64>,
+    xp: &mut impl FnMut(u64, usize) -> Result<Vec<u64>, String>,
+) -> Result<(), String> {
+    let b = v.v1l_pages;
+    let end = b + 228*4096;
+    let pool = b + 4*4096;
+    // Reserve the entire backing allocation even on the Step 9 freeze. Track
+    // the individual active leaves separately so a duplicate cannot hide here.
+    for i in 1..11 {
+        if !used.insert(v.v1l + i*4096) { return Err("aliased V1L table".into()); }
+    }
+    for addr in (b..end).step_by(4096) {
+        if !used.insert(addr) || (v1_pages..v1_pages + 24*4096).contains(&addr)
+            || [v.root, v.dom1, v.dom2].iter().any(|&t| (t..t+11*4096).contains(&addr)) {
+            return Err(format!("aliased V1L page {addr:#x}"));
+        }
+    }
+    let root = xp(v.v1l, 512)?;
+    if root[0] & !0x20 != ((v.v1l + 4096) | 3)
+        || root.iter().enumerate().any(|(i,&e)| i != 0 && !(i == 2 && v.v1l_active) && e != 0) {
+        return Err(format!("V1L PML4 invalid, link={:#x}", root[2]));
+    }
+    if xp(b, 512)?.iter().any(|&e| e != 0xcccc_cccc_cccc_cccc) {
+        return Err("V1L code not scrubbed".into());
+    }
+    if !v.v1l_active {
+        if xp(v.v1l + 10*4096, 512)?.iter().any(|&e| e != 0) {
+            return Err("V1L inactive user PT not cleared".into());
+        }
+        return Ok(());
+    }
+    let mut link = root[2];
+    let mut pt = Vec::new();
+    for level in 8..=10 {
+        let addr = v.v1l + level*4096;
+        if link & !0x20 != (addr | 7) { return Err(format!("V1L bad link {level}: {link:#x}")); }
+        pt = xp(addr, 512)?;
+        if level < 10 && pt[1..].iter().any(|&e| e != 0) {
+            return Err("V1L stray user subtree".into());
+        }
+        link = pt[0];
+    }
+    let mut leaves = std::collections::BTreeSet::new();
+    let mut guards = 0;
+    for (i, &e) in pt.iter().enumerate() {
+        let (rights, want) = match i {
+            0 => (5, b),
+            2 => (XD|7, b+4096),
+            4 => (XD|5, b+8192),
+            6 => (XD|7, b+12288),
+            8..=133 => {
+                let r = (i-8)/9;
+                let k = (i-8)%9;
+                if k == 8 {
+                    if e != 0 { return Err(format!("V1L guard mapped at {i}")); }
+                    guards += 1;
+                    continue;
+                }
+                let start = pt[i-k] & PA;
+                if !(pool..end).contains(&start) || (start-pool)%32768 != 0 {
+                    return Err(format!("V1L block {r} outside pool or misaligned"));
+                }
+                (if r < 4 { XD|5 } else { XD|7 }, start + k as u64 * 4096)
+            }
+            _ if e == 0 => continue,
+            _ => return Err(format!("V1L nonzero unused PT[{i}]")),
+        };
+        if e & !(PA|0x60) != rights || e & PA != want || !leaves.insert(want) {
+            return Err(format!("V1L rights, address or alias PT[{i}]={e:#x}"));
+        }
+    }
+    if leaves.len() != 116 || guards != 14 { return Err("V1L leaf/guard count".into()); }
+    // The 264-byte context occupies 33 qwords. Also check the first trailing word.
+    let ctx = xp(b+8192, 34)?;
+    if ctx[16] != BASE + 0x6000 || ctx[33] != 0 { return Err("V1L scalar pointer or ctx tail".into()); }
+    for r in 0..16 {
+        let ptr = if r < 14 { BASE + (8+9*r as u64)*4096 } else { 0 };
+        let len = if r < 14 { 4096 } else { 0 };
+        if ctx[r] != ptr || ctx[17+r] != len { return Err(format!("V1L ctx region {r}")); }
+    }
+    let init: [[i64; 8]; 4] = [
+        [16384, 65536, -65536, 131072, -131072, 196608, -1, 49152],
+        [0, 0, 32768, 0, 65536, 65536, 32768, 0],
+        [16384, 0, 16384, -8192, 12288, -4096, 9999, -131072],
+        [-16384, 49152, -32768, 32768, -24576, 16384, -9999, 0],
+    ];
+    for r in 0..14 {
+        let addr = pt[8+9*r] & PA;
+        for page in 0..8 {
+            let data = xp(addr + page*4096, 512)?;
+            for (i, &cell) in data.iter().enumerate() {
+                let row = page as usize * 512 + i;
+                let expected = if r < 4 { (init[r][row%8] + 16*(row/8) as i64) as u64 } else { 0 };
+                if cell != expected { return Err(format!("V1L data mismatch r={r} row={row}")); }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl HostQemuObservation {
+    pub fn verify_step10_v1l(&self, orbit: [u64; 3], opt: [u64; 2], k_hv: usize, frozen: bool)
+        -> Result<(), String> {
+        let v = self.v1.as_ref().ok_or("missing V1L QMP walk")?.as_ref().map_err(Clone::clone)?;
+        if v.active || frozen != v.v1l_active || !self.clean_exit || !self.shutdown_event_ok {
+            return Err("V1L freeze/shutdown mismatch".into());
+        }
+        let events: Vec<_> = self.exceptions.iter().filter(|e| e.cr3 == v.v1l).collect();
+        let expected = if frozen { 42 } else { 56 + 2 + 2*k_hv + 8*(2+k_hv) };
+        if events.len() != expected {
+            return Err(format!("V1L {} events, expected {expected}", events.len()));
+        }
+        // Only synchronous exits must preserve entry registers. IRQ 64 can
+        // preempt the prologue, the body, or the epilogue of the second chunk.
+        if let Some(e) = events.iter().find(|e| e.cpl != 3 || e.cs != 0x33
+            || (e.vec != 64 && (e.rcx != CTX || e.rsp != RSP))) {
+            return Err(format!("V1L privilege/context/stack mismatch: {e:x?}"));
+        }
+        let clean = |i: usize, len: u64, rows: u64| -> Result<(), String> {
+            let e = events[i];
+            if e.vec != 6 || e.err != 0 || e.ip != BASE + len - 2 || e.rdx != rows || e.cr2.is_some() {
+                return Err(format!("V1L UD2 #{i} len={len} rows={rows}, got {e:x?}"));
+            }
+            Ok(())
+        };
+        let mut i = 0;
+        for n in [8,512,1024,4096] {
+            for len in orbit.into_iter().cycle().take(6) { clean(i, len, n)?; i += 1; }
+            if frozen && n == 4096 { break; }
+            for len in opt.into_iter().cycle().take(6) { clean(i, len, n)?; i += 1; }
+        }
+        if !frozen {
+            for (err, ip, addr) in [(7, BASE+10, BASE+0x8000), (7, BASE, CTX),
+                (4, BASE+7, 0x100_0001_0000), (6, BASE+7, 0x100_0008_5000)] {
+                let e = events[i];
+                if e.vec != 14 || e.err != err || e.ip != ip || e.cr2 != Some(addr) || e.rdx != 4096 {
+                    return Err(format!("V1L fault #{i}: {e:x?}"));
+                }
+                i += 1;
+            }
+            clean(i, opt[0], 4096)?;
+            let irq = events[i+1];
+            if irq.vec != 64 || irq.err != 0 || !(BASE..BASE+opt[1]).contains(&irq.ip) {
+                return Err(format!("V1L IRQ mismatch {irq:x?}"));
+            }
+            i += 2;
+            for len in opt { clean(i, len, 4096)?; i += 1; }
+            for _ in 0..2+2*k_hv { clean(i, 2, 8)?; i += 1; }
+            for n in [8,512,1024,4096] {
+                for _ in 0..2+k_hv {
+                    for len in opt { clean(i, len, n)?; i += 1; }
+                }
+            }
+        }
+        if i != events.len() { return Err(format!("unconsumed V1L events after {i}")); }
+        println!("  V1L host CR3={:#x} pages={:#x} exact events={i} active={frozen}", v.v1l, v.v1l_pages);
         Ok(())
     }
 }
@@ -656,6 +819,8 @@ pub fn run_qemu_with_host_oracle(
         }
     }
 
+    println!("  QEMU {esp_subdir}: launch to shutdown {}ms (guest_shutdown={shutdown_event_ok})",
+        start.elapsed().as_millis());
     let mut obs = HostQemuObservation {
         shutdown_event_ok,
         clean_exit: false,
@@ -741,9 +906,9 @@ pub fn run_qemu_with_host_oracle(
                 obs.cr2_unmapped = s.contains("Unmapped");
             }
         }
-        if matches!(esp_subdir, "esp" | "esp-v1-active") {
+        if matches!(esp_subdir, "esp" | "esp-v1-active" | "esp-v1l-active") {
             let map = out_dir.join(format!("kernel-{esp_subdir}.map"));
-            obs.v1 = Some(inspect_v1_tables(&obs, &map, esp_subdir == "esp-v1-active",
+            obs.v1 = Some(inspect_v1_tables(&obs, &map, esp_subdir == "esp-v1-active", esp_subdir == "esp-v1l-active",
                 &mut writer, &mut reader));
         }
         let _ = writer.write_all(b"{\"execute\":\"quit\"}\n");

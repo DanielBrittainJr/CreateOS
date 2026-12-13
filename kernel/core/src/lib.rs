@@ -18,6 +18,7 @@ extern crate validator;
 
 pub mod beat;
 mod beat_v1;
+mod beat_v1l;
 mod beat_v1_blobs;
 pub mod boot;
 pub mod selftest;

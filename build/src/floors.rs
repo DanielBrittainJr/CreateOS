@@ -7,8 +7,9 @@
 
 use std::sync::OnceLock;
 
-pub const FLOORS: [(&str, usize); 23] = [
+pub const FLOORS: [(&str, usize); 25] = [
     ("beat_pub", 103),
+    ("beat_pub_v2", 123),
     ("block_algebra_v1", 30),
     ("block_emit", 334),
     ("block_emit_v1", 336),
@@ -29,6 +30,7 @@ pub const FLOORS: [(&str, usize); 23] = [
     ("sys_gov", 27),
     ("system_isolation", 80),
     ("system_isolation_v1", 59),
+    ("system_isolation_v2", 67),
     ("validator", 89),
     ("vtd", 152),
 ];

@@ -211,6 +211,18 @@ unsafe fn run_ring3_with_deadline(
 }
 
 #[inline(never)]
+pub(crate) unsafe fn run_v1l_chunk_raw(
+    cr3: u64, rows: u64, verw: u64, budget: u64, mode: TimerMode, x2: bool,
+    tsc: u64, lapic: u64,
+) -> (TrapInfo, u64) {
+    run_ring3_with_deadline(cr3, crate::paging::V1_CTX_VA, rows, verw, budget, mode, x2, tsc, lapic)
+}
+
+pub(crate) unsafe fn v1l_force_ibpb_next() {
+    ptr::write_volatile(ptr::addr_of_mut!(LAST_USER_CR3), 0);
+}
+
+#[inline(never)]
 pub(crate) unsafe fn run_v1_chunk_raw(
     cr3: u64, rows: u64, verw: u64, budget: u64, mode: TimerMode, x2: bool,
     tsc: u64, lapic: u64,
@@ -410,6 +422,61 @@ pub(crate) unsafe fn paint_gop_heartbeat(
     }
 }
 
+
+pub(crate) unsafe fn paint_optical_rows(
+    fb_base: u64, fb_size: u64, ppsl: u32, h_res: u32, v_res: u32, rows: &[[u8; 14]; 4],
+) {
+    if fb_base == 0 || fb_base >= MAX_PHYS_ADDR || h_res < 640 || v_res < 360 || ppsl < h_res {
+        return;
+    }
+    let need_bytes = (v_res as u64).checked_mul(ppsl as u64).and_then(|p| p.checked_mul(4));
+    if need_bytes.map_or(true, |b| b > fb_size || b > MAX_PHYS_ADDR - fb_base) {
+        return;
+    }
+    let fb = fb_base as *mut u32;
+    let x = h_res as usize * 40 / 1000;
+    let width = h_res as usize * 920 / 1000 / 118;
+    for (i, payload) in rows.iter().enumerate() {
+        let y = 140 + 125 * i;
+        let top = v_res as usize * y / 1000;
+        let bottom = v_res as usize * (y + 105) / 1000;
+        for cell in 0..118 {
+            let on = if cell < 6 { cell & 1 == 0 } else {
+                let bit = cell - 6;
+                payload[bit / 8] & (0x80 >> (bit % 8)) != 0
+            };
+            let left = x + cell * width;
+            for line in top..bottom {
+                for col in left..left + width {
+                    ptr::write_volatile(fb.add(line * ppsl as usize + col), if on { 0xffffff } else { 0 });
+                }
+            }
+        }
+    }
+    sfence();
+}
+
+// Low 16 bits of FNV-1a/32, over all UTF-8 bytes (including newline).
+fn fatal_payload(msg: &str) -> [u8; 7] {
+    let hash = msg.bytes().fold(0x811c_9dc5u32, |h,b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+    let [hi, lo] = (hash as u16).to_be_bytes();
+    let len = msg.len().min(255) as u8;
+    [0xEE, hi, lo, len, 0xFA, 0x11, 0xEE ^ hi ^ lo ^ len ^ 0xFA ^ 0x11]
+}
+
+pub(crate) unsafe fn paint_fatal_bar(g: crate::types::GopInfo, msg: &str) -> bool {
+    let base = g.fb_base.raw();
+    let size = (g.v_res as u64 * g.ppsl as u64).checked_mul(4);
+    if base == 0 || base >= MAX_PHYS_ADDR || base % 4 != 0
+        || g.h_res < 640 || g.v_res < 360 || g.ppsl < g.h_res
+        || g.h_res > u32::MAX / 46 || g.v_res > u32::MAX / 92
+        || size.map_or(true, |b| b > g.fb_size || b > MAX_PHYS_ADDR - base) {
+        return false;
+    }
+    // Cut 8 already fills crimson for non-FF payloads and ends in sfence.
+    paint_optical_telemetry_bar(base, g.fb_size, g.ppsl, g.h_res, g.v_res, &fatal_payload(msg));
+    true
+}
 
 pub(crate) unsafe fn paint_optical_telemetry_bar(
     fb_base: u64,

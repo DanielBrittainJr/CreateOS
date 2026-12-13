@@ -359,11 +359,12 @@ pub fn can_publish(
 }
 
 
-/// Eight named host-side runtime oracle slots (0..=7).
+/// Nine named host-side runtime oracle slots (0..=8).
 ///   0 = Normal Boot QMP + TCG host oracle (bound to exact release `BOOTX64.EFI` Key)
 ///   1..=6 = 6 distinct planted-fault variants (each bound to its own distinct EFI Key)
 ///   7 = frozen active DOM_V1 page tables (distinct EFI Key)
-pub const ORACLE_SLOT_COUNT: usize = 8;
+///   8 = frozen active DOM_V1L n=4096 page tables (distinct EFI Key)
+pub const ORACLE_SLOT_COUNT: usize = 9;
 
 #[derive(Copy, Clone)]
 pub struct NamedOracleSlot {
@@ -389,8 +390,9 @@ impl NamedOracleSlot {
     }
 }
 
-/// Each of the eight slots (0..=7) binds a distinct image digest to its host verdict.
-/// Slot 0 covers release, 1..=6 cover planted faults and 7 covers active DOM_V1 mappings.
+/// Each of the nine slots (0..=8) binds a distinct image digest to its host verdict.
+/// Slot 0 covers release, 1..=6 cover planted faults, and 7 and 8 cover
+/// active DOM_V1 and DOM_V1L mappings respectively.
 pub struct RuntimeOracleSuite {
     pub release_key: Key,
     pub slots: Vec<NamedOracleSlot>,
@@ -590,7 +592,7 @@ impl RuntimeOracleSuite {
 }
 
 /// Authoritative publication decision requiring BOTH source+image Verus gates AND the
-/// independent host-side runtime oracle suite across all eight images (slots 0..=7).
+/// independent host-side runtime oracle suite across all nine images (slots 0..=8).
 pub fn can_publish_with_oracle(
     source: &Gate,
     source_key: Key,

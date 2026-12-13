@@ -20,6 +20,8 @@ pub const MAX_V1L_USER_REGIONS: usize = 20;
 
 pub struct AttemptBindingV1L {
     pub dom: u16,
+    // Each descriptor carries its own arena offset and capacity. nrows
+    // is only the legacy loop count for the locked uniform emitter.
     pub regions: [RegionDesc; 16],
     pub nrows: usize,
     pub ro_input_mask: u16,
@@ -48,13 +50,13 @@ pub open spec fn rw_v2(g: AttemptPageGrantV2, p: u64) -> bool {
 }
 
 pub open spec fn granted_v2(g: AttemptPageGrantV2, p: u64) -> bool {
-    p == g.code_pfn || ro_v2(g, p) || rw_v2(g, p)
+    inside(interval(g,0),p) || ro_v2(g, p) || rw_v2(g, p)
 }
 
 pub open spec fn spec_grant_v2_ft(g: AttemptPageGrantV2, p: u64) -> FrameType {
     let dom = g.dom_id;
     let readers_mask = 1u64 << (dom as u64);
-    if p == g.code_pfn { FrameType::UserCode { dom } }
+    if inside(interval(g,0),p) { FrameType::UserCode { dom } }
     else if ro_v2(g, p) { FrameType::Column { owner: DOM_V1_RO_OWNER, readers_mask } }
     else if p == g.stack_pfn { FrameType::UserStack { dom } }
     else if rw_v2(g, p) { FrameType::Column { owner: dom, readers_mask } }
@@ -90,7 +92,7 @@ proof fn source(g: AttemptPageGrantV2, p: u64) -> (i: int)
     requires granted_v2(g,p),
     ensures 0 <= i < total(g), inside(interval(g,i),p),
 {
-    if p == g.code_pfn { 0 } else if p == g.ctx_pfn { 1 }
+    if inside(interval(g,0),p) { 0 } else if p == g.ctx_pfn { 1 }
     else if p == g.stack_pfn { 2 } else if p == g.scalar_out_pfn { 3 }
     else if contains_page(g.ro_in@,g.ro_in_count as int,p) {
         let k = choose|k: int| 0 <= k < g.ro_in_count && inside(g.ro_in@[k],p);
@@ -112,9 +114,9 @@ proof fn exclusive(g: AttemptPageGrantV2, i: int, j: int, p: u64)
 
 pub proof fn ro_not_code(g: AttemptPageGrantV2, p: u64)
     requires spec_ranges_disjoint(g), ro_v2(g,p),
-    ensures p != g.code_pfn,
+    ensures !inside(interval(g,0),p),
 {
-    if p == g.code_pfn {
+    if inside(interval(g,0),p) {
         if p == g.ctx_pfn { exclusive(g,0,1,p); }
         else {
             let k = choose|k: int| 0 <= k < g.ro_in_count && inside(g.ro_in@[k],p);
@@ -123,7 +125,7 @@ pub proof fn ro_not_code(g: AttemptPageGrantV2, p: u64)
     }
 }
 
-spec fn kind(g: AttemptPageGrantV2, i: int) -> FrameType {
+pub open spec fn kind(g: AttemptPageGrantV2, i: int) -> FrameType {
     let dom = g.dom_id;
     let readers_mask = 1u64 << (dom as u64);
     if i == 0 { FrameType::UserCode { dom } }
@@ -136,7 +138,7 @@ proof fn homogeneous(g: AttemptPageGrantV2, i: int, p: u64)
     requires spec_ranges_disjoint(g), 0 <= i < total(g), inside(interval(g,i),p),
     ensures granted_v2(g,p), spec_grant_v2_ft(g,p) == kind(g,i),
 {
-    if p == g.code_pfn { exclusive(g,i,0,p); }
+    if inside(interval(g,0),p) { exclusive(g,i,0,p); }
     if p == g.ctx_pfn { exclusive(g,i,1,p); }
     if p == g.stack_pfn { exclusive(g,i,2,p); }
     if 4 <= i < 4+g.ro_in_count { assert(inside(g.ro_in@[i-4],p)); }
@@ -251,17 +253,192 @@ pub fn build_attempt_regionlist_v2(cap: &AttemptCapV2) -> (res: Option<RegionLis
 }
 }
 
+// Keep these executable bodies available for cross-crate code generation.
+// The kernel needs no host witness or compiler routines from this crate.
+// The hardware layout is supplied by the HAL. The frame classifier below
+// borrows the grant directly. Only the boot witness materializes a list.
+pub mod v1l_audit {
+use vstd::prelude::*;
+use beat_pub_v2::{AttemptPageGrantV2, PageRange, counts, interval, total, range_at, inside};
+use cap_pt::{FrameType, RegionList, allowed_rights_spec, canonical_pte_spec};
+use cap_pt::{allowed_rights, encode_canonical_pte, audit_pte_for_view};
+
+verus! {
+#[inline]
+pub fn audit_pte_ft(view: cap_pt::View, ft: FrameType, pfn: u64, pte: u64) -> (ok: bool)
+    ensures
+        ok <==> (pte == canonical_pte_spec(pfn, allowed_rights_spec(view, ft))),
+        ok ==> !(allowed_rights_spec(view, ft).writable
+                 && allowed_rights_spec(view, ft).executable),
+{
+    let rights = allowed_rights(view, ft);
+    let expected = encode_canonical_pte(pfn, rights);
+    pte == expected
+}
+
+// Verify the two actual executable calls against one another. No premise
+// about the PTE (including present, reserved, A, D or XD bits) is needed.
+#[inline]
+pub fn audit_pte_agreement(rl: &RegionList, view: cap_pt::View, ft: FrameType,
+                           pfn: u64, pte: u64) -> (same: bool)
+    ensures
+        same <==> ((pte == canonical_pte_spec(pfn, allowed_rights_spec(view, ft)))
+            == (pte == canonical_pte_spec(pfn, allowed_rights_spec(view, rl.ft_at(pfn))))),
+        rl.ft_at(pfn) == ft ==> same,
+{
+    audit_pte_ft(view, ft, pfn, pte) == audit_pte_for_view(rl, view, pfn, pte)
+}
+
+pub struct StaticFrames {
+    // Text, GDT, IDT, entry stack, three IST stacks. All addresses are PFNs.
+    pub kpti: [u64; 7],
+    pub tables: u64,
+}
+
+pub open spec fn slots(g: Option<&AttemptPageGrantV2>) -> int {
+    match g {
+        None => 8,
+        Some(a) => if counts(*a) && a.dom_id == beat_pub_v2::DOM_V1L { 8 + total(*a) } else { 0 },
+    }
+}
+
+#[inline]
+fn slot_count(g: Option<&AttemptPageGrantV2>) -> (n: usize)
+    ensures n == slots(g), n <= 28,
+{
+    match g {
+        None => 8,
+        Some(a) => {
+            if a.dom_id != beat_pub_v2::DOM_V1L || a.ro_in_count > 8 || a.rw_out_count > 12
+                || a.ro_in_count + a.rw_out_count > 16
+                || a.declared_out_count > 8 || a.declared_out_count > a.rw_out_count
+                || a.expected_nrows > 4096 { return 0; }
+            12 + a.ro_in_count + a.rw_out_count
+        },
+    }
+}
+
+pub open spec fn span(s: &StaticFrames, g: Option<&AttemptPageGrantV2>, i: int)
+    -> (PageRange, FrameType)
+{
+    if i < 7 {
+        (PageRange { base_pfn: s.kpti@[i], page_count: 1 },
+         if i == 0 { FrameType::KptiText } else if i < 3 { FrameType::KptiRo }
+         else { FrameType::KptiRw })
+    } else if i == 7 {
+        (PageRange { base_pfn: s.tables, page_count: 11 }, FrameType::PageTable)
+    } else {
+        let a = *(g->Some_0);
+        (interval(a,i-8), super::grant::kind(a,i-8))
+    }
+}
+
+#[inline]
+fn slot(s: &StaticFrames, g: Option<&AttemptPageGrantV2>, i: usize)
+    -> (result: (PageRange, FrameType))
+    requires i < slots(g),
+    ensures result == span(s,g,i as int),
+{
+    if i < 7 {
+        (PageRange { base_pfn: s.kpti[i], page_count: 1 },
+         if i == 0 { FrameType::KptiText } else if i < 3 { FrameType::KptiRo }
+         else { FrameType::KptiRw })
+    } else if i == 7 {
+        (PageRange { base_pfn: s.tables, page_count: 11 }, FrameType::PageTable)
+    } else {
+        let a = g.unwrap();
+        let j = i - 8;
+        let dom = a.dom_id;
+        let readers_mask = 1u64 << (dom as u64);
+        let ft = if j == 0 { FrameType::UserCode { dom } }
+            else if j == 1 || (4 <= j && j < 4 + a.ro_in_count) {
+                FrameType::Column { owner: cap_pt::MAX_DOMAINS, readers_mask }
+            } else if j == 2 { FrameType::UserStack { dom } }
+            else { FrameType::Column { owner: dom, readers_mask } };
+        (range_at(a,j).unwrap(), ft)
+    }
+}
+
+// One more insertion changes precisely the PFNs inside its half-open range.
+// Descending lookup needs no sorted copy. Disjointness is checked separately.
+pub open spec fn prefix(s: &StaticFrames, g: Option<&AttemptPageGrantV2>, n: int, p: u64)
+    -> FrameType
+    decreases n,
+{
+    if n <= 0 { FrameType::Unused }
+    else {
+        let (r, ft) = span(s,g,n-1);
+        if inside(r,p) { ft } else { prefix(s,g,n-1,p) }
+    }
+}
+
+pub open spec fn spec_v1l_ft(s: &StaticFrames, g: Option<&AttemptPageGrantV2>, p: u64)
+    -> FrameType
+{
+    prefix(s,g,slots(g),p)
+}
+
+#[inline]
+pub fn lookup_v1l_ft(s: &StaticFrames, g: Option<&AttemptPageGrantV2>, p: u64) -> (ft: FrameType)
+    ensures ft == spec_v1l_ft(s,g,p),
+{
+    let mut n = slot_count(g);
+    while n > 0
+        invariant n <= slots(g), prefix(s,g,n as int,p) == spec_v1l_ft(s,g,p),
+        decreases n,
+    {
+        n -= 1;
+        let (r, ft) = slot(s,g,n);
+        if p >= r.base_pfn && p - r.base_pfn < r.page_count as u64 { return ft; }
+    }
+    FrameType::Unused
+}
+
+// The maximal boot layout also reserves every spare pool page as Unused.
+// It still participates in overlap rejection, even though it has no rights.
+#[inline]
+pub fn build_v1l_regions(rl: &mut RegionList, s: &StaticFrames,
+                          g: Option<&AttemptPageGrantV2>, spare: PageRange) -> (ok: bool)
+    ensures ok ==> forall|p: u64| #[trigger] final(rl).ft_at(p) == spec_v1l_ft(s,g,p),
+{
+    *rl = RegionList::new();
+    let count = slot_count(g);
+    if count == 0 { return false; }
+    if spare.page_count != 0 {
+        let Some(end) = spare.base_pfn.checked_add(spare.page_count as u64) else { return false; };
+        if !rl.add_region(spare.base_pfn,end,FrameType::Unused) { return false; }
+    }
+    let mut i = 0usize;
+    while i < count
+        invariant i <= count == slots(g),
+            forall|p: u64| #[trigger] rl.ft_at(p) == prefix(s,g,i as int,p),
+        decreases count-i,
+    {
+        let (r, ft) = slot(s,g,i);
+        let Some(end) = r.base_pfn.checked_add(r.page_count as u64) else { return false; };
+        if !rl.add_region(r.base_pfn,end,ft) { return false; }
+        assert forall|p: u64| #[trigger] rl.ft_at(p) == prefix(s,g,i+1,p) by {
+            if inside(r,p) { assert(rl.ft_at(p) == ft); }
+        }
+        i += 1;
+    }
+    true
+}
+}
+}
+
 pub mod bridge {
 use vstd::prelude::*;
 use beat_pub_v2::*;
 use super::AttemptBindingV1L;
 use block_ir_v1::{OpV1, spec_op_reads_mask, spec_op_writes_mask};
+use block_emit_v1::{V1X86State, Val64, spec_v1_x86_step};
 
 verus! {
 pub open spec fn arena(b: AttemptBindingV1L) -> bool {
-    &&& b.dom == DOM_V1L && b.ncols <= 8 && 1 <= b.nrows <= 4096
+    &&& b.dom == DOM_V1L && b.ncols <= 8 && b.nrows <= 4096
     &&& b.ro_input_mask & b.rw_mask == 0
-    &&& block_rewrite_v1::spec_uniform_regions_wf(b.regions@,16*b.nrows,b.nrows)
+    &&& forall|r: int| 0 <= r < 16 ==> #[trigger] b.regions@[r].len <= 4096
     &&& forall|i: int| 0 <= i < b.ncols ==> #[trigger] b.out_regions@[i] < 16
 }
 
@@ -274,12 +451,14 @@ pub open spec fn shape_v1l(b: AttemptBindingV1L, p: Seq<OpV1>) -> bool {
     }
 }
 
-// The uniform IR arena includes unmapped regions. Only mapped regions have
+// The IR arena may include unmapped regions. Only mapped regions have
 // entries in the HAL context. Output columns are the declared RW prefix.
 pub open spec fn binds(b: AttemptBindingV1L, d: AttemptDescriptorV2) -> bool {
     &&& arena(b) && b.dom == d.grant.dom_id && b.nrows == d.grant.expected_nrows
     &&& b.ro_input_mask == d.ro_mask && b.rw_mask == d.rw_mask
     &&& b.ncols == d.grant.declared_out_count && lengths(d)
+    &&& forall|r: int| 0 <= r < 16 && (marked(d.ro_mask,r) || marked(d.rw_mask,r)) ==>
+        #[trigger] b.regions@[r].len == d.grant.region_lens@[r]
     &&& forall|j: int| 0 <= j < b.ncols ==> {
         let r = #[trigger] b.out_regions@[j] as int;
         &&& marked(d.rw_mask,r) && !marked(d.ro_mask,r) && rank(d.rw_mask,r) == j
@@ -347,7 +526,8 @@ pub open spec fn row_instruction(code: Seq<u8>, ip: int) -> bool {
 
 pub proof fn lemma_tail_unobservable(b: AttemptBindingV1L, code: Seq<u8>, x: block_emit_v1::V1X86State,
     a: PageRange, left: Pages, right: Pages)
-    requires arena(b), row_instruction(code,x.ip),
+    requires arena(b), block_rewrite_v1::spec_uniform_regions_wf(b.regions@,16*b.nrows,b.nrows),
+        row_instruction(code,x.ip),
         block_emit_v1::spec_v1_x86_step(code,b.regions@,x).is_some(),
         b.nrows <= a.page_count*512,
         forall|i: int| 0 <= i < b.nrows ==> #[trigger] row(left,a,i) == row(right,a,i),
@@ -362,11 +542,89 @@ pub proof fn lemma_tail_unobservable(b: AttemptBindingV1L, code: Seq<u8>, x: blo
     reveal(block_emit_v1::spec_v1_x86_step);
 }
 
-pub open spec fn represents(d: AttemptDescriptorV2, pages: Pages, mem: Seq<i64>) -> bool {
-    &&& 16*d.grant.expected_nrows <= mem.len()
+// An observation of the model excludes all bytes outside logical regions.
+// The two memories need not agree in *any* of the tails, even on empty tables.
+pub open spec fn same_rows(b: AttemptBindingV1L, x: Seq<i64>, y: Seq<i64>) -> bool {
+    &&& x.len() == y.len()
+    &&& forall|r: int,i: int| 0 <= r < 16 && 0 <= i < b.regions@[r].len ==>
+        #[trigger] x[b.regions@[r].offset + i] == y[b.regions@[r].offset + i]
+}
+
+pub open spec fn same_observation(b: AttemptBindingV1L, x: V1X86State, y: V1X86State) -> bool {
+    &&& (V1X86State { mem: y.mem, ..x }) == y
+    &&& same_rows(b,x.mem,y.mem)
+}
+
+// N5. Model agreement for every instruction including rejected steps.
+// Split only by the first byte to keep solver cases small. The complementary
+// cases also have to prove the property, so this is not an opcode whitelist.
+pub open spec fn step_agrees(b: AttemptBindingV1L, code: Seq<u8>, x: V1X86State, y: V1X86State) -> bool {
+    let a = spec_v1_x86_step(code,b.regions@,x);
+    let c = spec_v1_x86_step(code,b.regions@,y);
+    &&& a.is_some() == c.is_some()
+    &&& a.is_some() ==> same_observation(b,a.unwrap(),c.unwrap())
+}
+
+proof fn indexed_step(b: AttemptBindingV1L, code: Seq<u8>, x: V1X86State, y: V1X86State)
+    requires block_ir_v1::spec_regions_wf(b.regions@,x.mem.len() as int), same_observation(b,x,y),
+        0 <= x.ip < code.len(), code[x.ip] == 0x4b || code[x.ip] == 0x4f,
+    ensures step_agrees(b,code,x,y),
+{
+    let rs = b.regions@;
+    if x.r9 is RegionPtr && x.rax is Int {
+        let r = x.r9->RegionPtr_0 as int;
+        if r < 16 && x.r8 < rs[r].len {
+            let k = rs[r].offset + x.r8;
+            let v = x.rax->Int_0;
+            assert(same_rows(b,x.mem.update(k,v), y.mem.update(k,v)));
+        }
+    }
+    if x.r10 is RegionPtr {
+        let r = x.r10->RegionPtr_0 as int;
+        assert(r < 16 && x.r8 < rs[r].len ==> x.mem[rs[r].offset+x.r8] == y.mem[rs[r].offset+x.r8]);
+    }
+    if x.r11 is RegionPtr {
+        let r = x.r11->RegionPtr_0 as int;
+        assert(r < 16 && x.r8 < rs[r].len ==> x.mem[rs[r].offset+x.r8] == y.mem[rs[r].offset+x.r8]);
+    }
+    reveal(spec_v1_x86_step);
+}
+
+proof fn prefix48_step(b: AttemptBindingV1L, code: Seq<u8>, x: V1X86State, y: V1X86State)
+    requires same_observation(b,x,y), 0 <= x.ip < code.len(), code[x.ip] == 0x48,
+    ensures step_agrees(b,code,x,y),
+{
+    reveal(spec_v1_x86_step);
+}
+
+proof fn prefix49_step(b: AttemptBindingV1L, code: Seq<u8>, x: V1X86State, y: V1X86State)
+    requires same_observation(b,x,y), 0 <= x.ip < code.len(), code[x.ip] == 0x49,
+    ensures step_agrees(b,code,x,y),
+{
+    reveal(spec_v1_x86_step);
+}
+
+pub proof fn lemma_tail_unobservable_v2(b: AttemptBindingV1L, code: Seq<u8>,
+    x: V1X86State, y: V1X86State)
+    requires arena(b), block_ir_v1::spec_regions_wf(b.regions@,x.mem.len() as int), same_observation(b,x,y),
+    ensures step_agrees(b,code,x,y),
+{
+    if 0 <= x.ip < code.len() && (code[x.ip] == 0x4b || code[x.ip] == 0x4f) {
+        indexed_step(b,code,x,y);
+    } else if 0 <= x.ip < code.len() && code[x.ip] == 0x48 {
+        prefix48_step(b,code,x,y);
+    } else if 0 <= x.ip < code.len() && code[x.ip] == 0x49 {
+        prefix49_step(b,code,x,y);
+    } else {
+        reveal(spec_v1_x86_step);
+    }
+}
+
+pub open spec fn represents(b: AttemptBindingV1L, d: AttemptDescriptorV2, pages: Pages, mem: Seq<i64>) -> bool {
+    &&& block_ir_v1::spec_regions_wf(b.regions@,mem.len() as int)
     &&& forall|r: int,i: int| 0 <= r < 16 && (marked(d.ro_mask,r) || marked(d.rw_mask,r))
         && 0 <= i < d.grant.region_lens@[r] ==>
-            #[trigger] row(pages,mapped_range(d,r),i) == mem[r*d.grant.expected_nrows+i]
+            #[trigger] row(pages,mapped_range(d,r),i) == mem[b.regions@[r].offset+i]
 }
 
 pub proof fn lemma_bridge_non_vacuous()
@@ -502,36 +760,79 @@ pub proof fn theorem_f2_payload_equal_v1l(p: Seq<OpV1>, q: Seq<OpV1>, c: RwContr
     assert(x =~= y);
 }
 
+// The snapshot observes only the dynamic prefix, even when the underlying
+// output block retains more pages. No agreement is required on the erased tail.
+pub open spec fn dynamic_payload(b: AttemptBindingV1L, mem: Seq<i64>, lens: [usize; 8]) -> Seq<Seq<i64>> {
+    Seq::new(b.ncols as nat, |j: int| spec_payload_v1l(b,mem)[j].subrange(0,lens@[j] as int))
+}
+
+pub open spec fn published_prefixes(b: AttemptBindingV1L, receipt: AttemptReceiptV2,
+    pages: Pages, mem: Seq<i64>) -> bool {
+    let d = receipt.spec_desc();
+    &&& block_ir_v1::spec_regions_wf(b.regions@,mem.len() as int)
+    &&& forall|j: int,i: int| 0 <= j < b.ncols && 0 <= i < receipt.spec_out_lens()@[j] ==>
+        #[trigger] row(pages,d.grant.rw_out@[j],i) == mem[b.regions@[b.out_regions@[j] as int].offset+i]
+}
+
+// F2 at the HAL boundary. Start with the complete per-region arena
+// *before* C1. A scrub may change every slot outside each dynamic prefix.
+pub proof fn lemma_f2_prefix_preserved(b: AttemptBindingV1L, receipt: AttemptReceiptV2,
+    before: Pages, after: Pages, mem: Seq<i64>)
+    requires binds(b,receipt.spec_desc()), beat_pub_v2::outputs_fit(receipt),
+        represents(b,receipt.spec_desc(),before,mem),
+        forall|j: int,i: int| 0 <= j < b.ncols && 0 <= i < receipt.spec_out_lens()@[j] ==>
+            #[trigger] row(after,receipt.spec_desc().grant.rw_out@[j],i)
+                == row(before,receipt.spec_desc().grant.rw_out@[j],i),
+    ensures published_prefixes(b,receipt,after,mem),
+{
+    let d = receipt.spec_desc();
+    assert forall|j: int,i: int| 0 <= j < b.ncols && 0 <= i < receipt.spec_out_lens()@[j] implies
+        #[trigger] row(after,d.grant.rw_out@[j],i) == mem[b.regions@[b.out_regions@[j] as int].offset+i] by {
+        let r = b.out_regions@[j] as int;
+        assert(len_ok(d,r));
+        beat_pub_v2::lemma_region_of(d.rw_mask,r);
+        assert(receipt.spec_out_lens()@[j] <= beat_pub_v2::output_capacity(d,j));
+        assert(row(before,mapped_range(d,r),i) == mem[b.regions@[r].offset+i]);
+    }
+}
+
 pub proof fn theorem_f2_snapshot_is_payload(p: PublisherV2, q: PublisherV2, receipt: AttemptReceiptV2,
     b: AttemptBindingV1L, pages: Pages, mem_final: Seq<i64>)
     requires spec_published(p,q,receipt), binds(b,receipt.spec_desc()),
         spec_grant_v2_valid(p.spec_geom(),receipt.spec_desc()),
-        represents(receipt.spec_desc(),pages,mem_final),
+        published_prefixes(b,receipt,pages,mem_final),
     ensures q.spec_active().nblocks == b.ncols,
         forall|j: int| 0 <= j < b.ncols ==>
-            projection(pages,#[trigger] q.spec_active().out@[j],b.nrows as nat)
-                == spec_payload_v1l(b,mem_final)[j],
+            projection(pages,#[trigger] q.spec_active().out@[j],q.spec_active().lens@[j] as nat)
+                == dynamic_payload(b,mem_final,receipt.spec_out_lens())[j],
 {
     let d = receipt.spec_desc();
     let g = d.grant;
+    let s = q.spec_active();
     assert forall|j: int| 0 <= j < b.ncols implies
-        projection(pages,#[trigger] q.spec_active().out@[j],b.nrows as nat)
-            == spec_payload_v1l(b,mem_final)[j] by {
+        projection(pages,#[trigger] s.out@[j],s.lens@[j] as nat)
+            == dynamic_payload(b,mem_final,receipt.spec_out_lens())[j] by {
         let r = b.out_regions@[j] as int;
-        let a = q.spec_active().out@[j];
+        let a = s.out@[j];
+        let n = receipt.spec_out_lens()@[j] as int;
         let k = 4+g.ro_in_count+j;
         assert(in_bounds(interval(g,k)));
         assert(shaped(p.spec_geom(),interval(g,k),k));
         assert(len_ok(d,r));
-        assert(a == mapped_range(d,r));
-        let col = spec_region_seq(b.regions@,mem_final,r);
-        assert(b.regions@[r].offset == r*b.nrows);
-        end_le(r,16,b.nrows as int);
-        assert forall|i: int| 0 <= i < b.nrows implies #[trigger] row(pages,a,i) == col[i] by {
-            lemma_row_page_bridge(a,r,b.nrows as int,i);
-            assert(row(pages,mapped_range(d,r),i) == mem_final[r*g.expected_nrows+i]);
+        assert(a == beat_pub_v2::published_prefix(g.rw_out@[j],receipt.spec_out_lens()@[j]));
+        assert(a.base_pfn == mapped_range(d,r).base_pfn);
+        beat_pub_v2::lemma_region_of(d.rw_mask,r);
+        assert(n <= beat_pub_v2::output_capacity(d,j));
+        assert(n <= b.regions@[r].len);
+        assert(a.page_count == beat_pub_v2::pages_for(receipt.spec_out_lens()@[j]));
+        assert(1 <= a.page_count <= g.rw_out@[j].page_count);
+        assert(in_bounds(a));
+        let col = spec_region_seq(b.regions@,mem_final,r).subrange(0,n);
+        assert forall|i: int| 0 <= i < n implies #[trigger] row(pages,a,i) == col[i] by {
+            lemma_row_page_bridge(a,r,n,i);
+            assert(row(pages,mapped_range(d,r),i) == mem_final[b.regions@[r].offset+i]);
         }
-        assert(projection(pages,a,b.nrows as nat) =~= col);
+        assert(projection(pages,a,n as nat) =~= col);
     }
 }
 
@@ -706,7 +1007,7 @@ pub proof fn theorem_f1_walk_confined_v1l(pt: spec_fn(u64, u64) -> u64, cr3: u64
             &&& (w.user ==> granted_v2(g, w.pfn) && rights.present && rights.user)
             &&& (granted_v2(g, w.pfn) ==> {
                 &&& (w.writable ==> rights.writable && rw_v2(g, w.pfn))
-                &&& (w.executable ==> rights.executable && w.pfn == g.code_pfn)
+                &&& (w.executable ==> rights.executable && inside(interval(g,0),w.pfn))
                 &&& cap_pt::allowed_rights_spec(cap_pt::View::Domain { dom: g.dom_id }, rl.ft_at(w.pfn)) == rights
             })
         }
@@ -793,7 +1094,7 @@ pub fn theorem_f1_withhold_v1l(p: &mut PublisherV2, cap: AttemptCapV2, exit: Exi
             &&& final(p).spec_retained() == before.spec_retained()
         },
 {
-    let receipt = cap.complete_and_revoke(exit);
+    let receipt = cap.complete_and_revoke(exit, [0; 8]);
     let out = p.publish_or_withhold_attempt(receipt);
     assert forall|before: PublisherV2| #[trigger] spec_begin_v2(before, *old(p), cap.spec_desc())
         && cap.spec_auth_gen() == old(p).spec_auth_gen() && cap.spec_pub_id() == old(p).spec_pub_id()
@@ -1054,7 +1355,7 @@ pub open spec fn nv_range(r: int, cnt: u16) -> PageRange {
 pub open spec fn nv_descriptor(n: usize, cnt: u16) -> AttemptDescriptorV2 {
     AttemptDescriptorV2 { beat_id: 1, program_ver: 1, program_digest: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
         base_version: 0, ro_mask: 15, rw_mask: 0x3ff0,
-        grant: AttemptPageGrantV2 { dom_id: 5, code_pfn: 0x1000, stack_pfn: 0x1001,
+        grant: AttemptPageGrantV2 { dom_id: 5, code_pfn: 0x0ff9, stack_pfn: 0x1001,
             ctx_pfn: 0x1002, scalar_out_pfn: 0x1003, ro_in_count: 4, rw_out_count: 10,
             declared_out_count: 4, expected_nrows: n,
             region_lens: [n,n,n,n,n,n,n,n,n,n,n,n,n,n,0,0],
@@ -1113,7 +1414,7 @@ pub(super) proof fn nv_arrays(n: usize, cnt: u16)
 }
 
 proof fn nv_grant(n: usize, cnt: u16)
-    requires 1 <= cnt <= 8, 1 <= n <= 512*cnt,
+    requires 1 <= cnt <= 8, 1 <= n <= 512*cnt, cnt == pages_for(n),
     ensures spec_grant_v2_valid(nv_geom(),nv_descriptor(n,cnt)),
         binds(nv_binding(n),nv_descriptor(n,cnt)),
         forall|r: int| 0 <= r < 14 ==> #[trigger] mapped_range(nv_descriptor(n,cnt),r) == nv_range(r,cnt),
@@ -1135,6 +1436,8 @@ proof fn nv_grant(n: usize, cnt: u16)
         if j == 0 {} else if j == 1 {} else if j == 2 {} else {}
         nv_masks(4+j);
     }
+    assert forall|r: int| 0 <= r < 16 && (marked(d.ro_mask,r) || marked(d.rw_mask,r)) implies
+        #[trigger] b.regions@[r].len == g.region_lens@[r] by { nv_masks(r); }
     assert(binds(b,d));
     assert forall|i: int| 4 <= i < total(g) implies #[trigger] interval(g,i) == nv_range(i-4,cnt) by {
         if i < 8 { assert(g.ro_in@[i-4] == nv_range(i-4,cnt)); }
@@ -1151,9 +1454,11 @@ pub proof fn lemma_f2b_premises_satisfiable(n: usize, cnt: u16, mem: Seq<i64>)
     requires (n == 4096 && cnt == 8 || n == 513 && cnt == 2), mem.len() >= 16*n,
     ensures binds(nv_binding(n),nv_descriptor(n,cnt)),
         spec_grant_v2_valid(nv_geom(),nv_descriptor(n,cnt)),
-        represents(nv_descriptor(n,cnt),nv_pages(mem,n),mem),
+        represents(nv_binding(n),nv_descriptor(n,cnt),nv_pages(mem,n),mem),
 {
     nv_grant(n,cnt);
+    lemma_packed_layout_bridge(nv_binding(n).regions@,mem.len() as int,n);
+    assert(block_ir_v1::spec_regions_wf(nv_binding(n).regions@,mem.len() as int));
     let d = nv_descriptor(n,cnt);
     let pages = nv_pages(mem,n);
     assert forall|r: int,i: int| 0 <= r < 16 && (marked(d.ro_mask,r) || marked(d.rw_mask,r))
@@ -1209,7 +1514,7 @@ fn descriptor(n: usize, cnt: u16, ro: u8, rw: u8, version: u64) -> (d: AttemptDe
     lens[15] = 0;
     let d = AttemptDescriptorV2 { beat_id: version+1, program_ver: 1, program_digest: [0; 32],
         base_version: version, ro_mask: 15, rw_mask: 0x3ff0,
-        grant: AttemptPageGrantV2 { dom_id: 5, code_pfn: 0x1000, stack_pfn: 0x1001,
+        grant: AttemptPageGrantV2 { dom_id: 5, code_pfn: 0x0ff9, stack_pfn: 0x1001,
             ctx_pfn: 0x1002, scalar_out_pfn: 0x1003,
             ro_in: ranges::<8>(ro,cnt), ro_in_count: 4, rw_out: ranges::<12>(rw,cnt), rw_out_count: 10,
             declared_out_count: 4, expected_nrows: n, region_lens: lens } };
@@ -1250,7 +1555,7 @@ pub fn witness_spec_published_v1l(n: usize) -> (ok: bool)
     let d = descriptor(n,cnt,0,4,0);
     let mut c = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
     if c.start_dispatch().is_err() { return false; }
-    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: -7 });
+    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: -7 }, [n; 8]);
     let ghost before = p;
     let ghost receipt = r;
     if !matches!(p.publish_or_withhold_attempt(r),PublishOutcomeV2::Published) { return false; }
@@ -1258,6 +1563,9 @@ pub fn witness_spec_published_v1l(n: usize) -> (ok: bool)
         let mem = Seq::new((16*n) as nat, |i: int| i as i64);
         lemma_f2b_premises_satisfiable(n,cnt,mem);
         assert(spec_published(before,p,receipt));
+        let b = nv_binding(n);
+        let pages = nv_pages(mem,n);
+        super::f2::lemma_f2_prefix_preserved(b,receipt,pages,pages,mem);
         super::f2::theorem_f2_snapshot_is_payload(before,p,receipt,nv_binding(n),nv_pages(mem,n),mem);
     }
     true
@@ -1271,6 +1579,12 @@ fn exercise(n: usize, cnt: u16) -> (ok: bool)
     let mut c = match p.begin_attempt_v2(descriptor(n,cnt,0,4,0)) { Ok(v) => v, Err(_) => return false };
     if c.ring3_rights_for_pfn(0x1000).present || p.free_blocks() != 14 { return false; }
     let last = 0x1004 + 13*8 + cnt as u64 - 1;
+    for pfn in 0x0ff9..=0x1000 {
+        let rights = c.planned_ring3_rights_for_pfn(pfn);
+        if !rights.executable || rights.writable || !rights.user || !rights.present { return false; }
+    }
+    if c.planned_ring3_rights_for_pfn(0x0ff8).present
+        || c.planned_ring3_rights_for_pfn(0x1001).executable { return false; }
     let rx = c.planned_ring3_rights_for_pfn(0x1000);
     let ro = c.planned_ring3_rights_for_pfn(0x1004);
     let rw = c.planned_ring3_rights_for_pfn(0x1004+13*8);
@@ -1285,7 +1599,7 @@ fn exercise(n: usize, cnt: u16) -> (ok: bool)
         || !matches!(rl.lookup(last+1),cap_pt::FrameType::Unused) { return false; }
     if c.start_dispatch().is_err() || c.start_dispatch().is_ok()
         || !c.ring3_rights_for_pfn(last).writable { return false; }
-    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: -7 });
+    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: -7 }, [n; 8]);
     if r.ring3_rights_for_pfn(last).present
         || !matches!(p.publish_or_withhold_attempt(r),PublishOutcomeV2::Published)
         || p.version() != 1 || p.cursor() != 1 || p.nblocks() != 4 || p.free_blocks() != 24
@@ -1301,7 +1615,7 @@ fn exercise(n: usize, cnt: u16) -> (ok: bool)
         || p.version() != 1 || p.blocks()[0] != 4 { return false; }
     let mut c = match p.begin_attempt_v2(descriptor(n,cnt,4,8,1)) { Ok(v) => v, Err(_) => return false };
     if c.start_dispatch().is_err() { return false; }
-    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: 9 });
+    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: 9 }, [n; 8]);
     if !matches!(p.publish_or_withhold_attempt(r),PublishOutcomeV2::Published)
         || !matches!(p.pin_active(),Err(PubErrV2::PinBusy)) || p.free_blocks() != 20 { return false; }
     match p.read_pinned(&pin) {
@@ -1313,7 +1627,7 @@ fn exercise(n: usize, cnt: u16) -> (ok: bool)
     if !matches!(p.begin_attempt_v2(collision),Err(PubErrV2::BlockBusy)) { return false; }
     let mut c = match p.begin_attempt_v2(descriptor(n,cnt,8,12,2)) { Ok(v) => v, Err(_) => return false };
     if c.start_dispatch().is_err() { return false; }
-    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: 10 });
+    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: 10 }, [n; 8]);
     if !matches!(p.publish_or_withhold_attempt(r),PublishOutcomeV2::Published)
         || p.version() != 3 || p.blocks()[0] != 12 || p.free_blocks() != 20 { return false; }
     p.unpin(pin).is_ok() && p.free_blocks() == 24 && matches!(p.block_owner(4),Some(OWNER_FREE))
@@ -1337,7 +1651,7 @@ fn full_pool() -> (ok: bool) {
     d.rw_mask = 0xfff0;
     let mut cap = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
     if build_attempt_regionlist_v2(&cap).is_none() || cap.start_dispatch().is_err() { return false; }
-    let r = cap.complete_and_revoke(ExitV2::Clean { nrows: 513, ncols: 8, scalar: 1 });
+    let r = cap.complete_and_revoke(ExitV2::Clean { nrows: 513, ncols: 8, scalar: 1 }, [513; 8]);
     if !matches!(p.publish_or_withhold_attempt(r),PublishOutcomeV2::Published) || p.free_blocks() != 12 {
         return false;
     }
@@ -1347,22 +1661,74 @@ fn full_pool() -> (ok: bool) {
     d.beat_id = 2;
     let mut cap = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
     if p.free_blocks() != 0 || cap.start_dispatch().is_err() { return false; }
-    let r = cap.complete_and_revoke(ExitV2::FuelExhausted);
+    let r = cap.complete_and_revoke(ExitV2::FuelExhausted, [0; 8]);
     if !matches!(p.publish_or_withhold_attempt(r),PublishOutcomeV2::Withheld(WithholdReasonV2::FuelExhausted))
         || p.free_blocks() != 12 || p.unpin(pin1).is_err() || p.free_blocks() != 12
         || !matches!(p.pin_active(),Err(PubErrV2::PinBusy)) { return false; }
     p.unpin(pin2).is_ok() && p.free_blocks() == 20 && p.version() == 1
 }
 
+// Sparse masks deliberately separate ordinals from region IDs. A nonempty
+// RO column must still be checked when the legacy count is zero.
+pub fn witness_heterogeneous_v2() -> (ok: bool) {
+    let mut p = match PublisherV2::new(geom(),[0,1,0,0,0,0,0,0],2,ranges::<8>(0,1),[0,64,0,0,0,0,0,0]) {
+        Ok(v) => v, Err(_) => return false,
+    };
+    let mut d = descriptor(0,1,0,2,0);
+    d.ro_mask = 0x1004;
+    d.rw_mask = 0x8020;
+    d.grant.ro_in_count = 2;
+    d.grant.rw_out_count = 2;
+    d.grant.declared_out_count = 2;
+    d.grant.rw_out[1].page_count = 2;
+    d.grant.region_lens = [0,0,0,0,0,8,0,0,0,0,0,0,64,0,0,513];
+    let c = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
+    if p.abort_attempt(c).is_err() || p.free_blocks() != 26 { return false; }
+    let mut c = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
+    if c.start_dispatch().is_err() { return false; }
+    let c = match p.abort_attempt(c) { Ok(_) => return false, Err(v) => v };
+    if p.free_blocks() != 24 { return false; }
+    let exit = ExitV2::Clean { nrows: 0, ncols: 2, scalar: 7 };
+    let r = c.complete_and_revoke(exit,[0,514,0,0,0,0,0,0]);
+    if !matches!(p.commit_attempt_v2(r),Err(PubErrV2::LenMismatch))
+        || p.version() != 0 || p.free_blocks() != 26 { return false; }
+    let mut c = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
+    if c.start_dispatch().is_err() { return false; }
+    let r = c.complete_and_revoke(exit,[0,5,0,0,0,0,0,0]);
+    if !matches!(p.commit_attempt_v2(r),Ok(PublishOutcomeV2::Published))
+        || p.read_active().lens[0] != 0 || p.read_active().lens[1] != 5 { return false; }
+    d.base_version = 1;
+    d.grant.ro_in = p.out();
+    d.grant.rw_out = ranges::<12>(4,1);
+    d.grant.rw_out[1].page_count = 2;
+    // Both columns remain available together, with no input reinstall.
+    if d.grant.ro_in[1].page_count != 1 { return false; }
+    d.grant.region_lens[12] = 5;
+    let both = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
+    if p.abort_attempt(both).is_err() { return false; }
+    d.grant.region_lens[12] = 6;
+    if !matches!(p.begin_attempt_v2(d),Err(PubErrV2::BlockBusy)) { return false; }
+    d.grant.region_lens[12] = 513;
+    d.grant.ro_in[1].page_count = 2;
+    if !matches!(p.begin_attempt_v2(d),Err(PubErrV2::BlockBusy)) { return false; }
+    d.ro_mask = 4;
+    d.grant.ro_in_count = 1;
+    d.grant.region_lens[12] = 0;
+    let c = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
+    if p.abort_attempt(c).is_err() { return false; }
+    d.grant.region_lens[2] = 1;
+    matches!(p.begin_attempt_v2(d),Err(PubErrV2::BlockBusy)) && p.free_blocks() == 26
+}
+
 pub fn witness_v1l_negatives() -> (ok: bool) {
-    // Both grants fit the physical pool. Neither may expose the unpublished tail.
+    // An over-wide range now fails layout before the ownership check.
     let mut short = match initial(513,2) { Ok(v) => v, Err(_) => return false };
     let too_long = descriptor(514,2,0,4,0);
     let mut wider = descriptor(513,2,0,4,0);
     wider.grant.ro_in[0].page_count = 3;
-    if validate_grant_v2(geom(),&too_long).is_err() || validate_grant_v2(geom(),&wider).is_err()
+    if validate_grant_v2(geom(),&too_long).is_err() || validate_grant_v2(geom(),&wider).is_ok()
         || !matches!(short.begin_attempt_v2(too_long),Err(PubErrV2::BlockBusy))
-        || !matches!(short.begin_attempt_v2(wider),Err(PubErrV2::BlockBusy))
+        || !matches!(short.begin_attempt_v2(wider),Err(PubErrV2::LenMismatch))
         || short.version() != 0 || short.free_blocks() != 24 { return false; }
     let mut p = match initial(4096,8) { Ok(v) => v, Err(_) => return false };
     let d = descriptor(4096,8,0,4,0);
@@ -1407,11 +1773,329 @@ pub fn witness_v1l_negatives() -> (ok: bool) {
     let mut other = match initial(4096,8) { Ok(v) => v, Err(_) => return false };
     let cap = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
     let foreign = match other.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
-    if !matches!(p.publish_or_withhold_attempt(foreign.complete_and_revoke(ExitV2::Fault)),
+    if !matches!(p.publish_or_withhold_attempt(foreign.complete_and_revoke(ExitV2::Fault, [0; 8])),
         PublishOutcomeV2::Rejected) || p.free_blocks() != 14 { return false; }
-    let pending = cap.complete_and_revoke(ExitV2::Clean { nrows: 4096, ncols: 4, scalar: 0 });
+    let pending = cap.complete_and_revoke(ExitV2::Clean { nrows: 4096, ncols: 4, scalar: 0 }, [4096; 8]);
     matches!(p.publish_or_withhold_attempt(pending),PublishOutcomeV2::Withheld(WithholdReasonV2::Fault))
         && p.free_blocks() == 24 && p.version() == 0 && full_pool()
+}
+}
+}
+
+// The HAL owns a single instance. The proof covers every successful transition.
+// Physical sealing, the validator's input slice and scrub readback are HAL witnesses.
+pub mod resident {
+use vstd::prelude::*;
+use beat_pub_v2::{AttemptDescriptorV2, DOM_V1L, V1L_CODE_SLOTS};
+use validator::{BlockReport, LiveSwapSlot};
+use cap_pt::{FrameType, allowed_rights, allowed_rights_spec, canonical_pte_spec,
+             encode_canonical_pte, MAX_PFN_39};
+
+verus! {
+#[derive(Copy, Clone)]
+enum Slot {
+    Empty,
+    Loading,
+    Sealed { report: BlockReport, admitted: Ghost<LiveSwapSlot> },
+}
+
+pub struct V1LCodeCache {
+    slots: [Slot; 8],
+    linked: bool,
+    mapped_chunk: Option<usize>,
+    program_digest: [u8; 32],
+    program_ver: u64,
+    chunk_count: usize,
+}
+
+pub open spec fn matches_admission(r: BlockReport, s: LiveSwapSlot) -> bool {
+    &&& s.spec_version() > 0
+    &&& r.byte_len == s.spec_len()
+    &&& r.insn_count == s.spec_insns()
+    &&& r.digest == s.spec_hash()
+    &&& r.sha256.words@ == s.spec_sha256().words@
+    &&& !r.uses_avx2 && !s.spec_uses_avx2()
+}
+
+// Executable guards are also the three Gate 2b mutation targets.
+#[inline]
+fn can_begin_load(linked: bool, mapped: Option<usize>) -> (ok: bool)
+    ensures ok <==> !linked && mapped.is_none(),
+{
+    !linked && mapped.is_none()
+}
+
+#[inline]
+fn accept_seal(r: &BlockReport, s: &LiveSwapSlot) -> (ok: bool)
+    ensures ok <==> matches_admission(*r,*s),
+{
+    s.active_version() > 0 && r.byte_len == s.active_len()
+        && r.insn_count == s.active_insns() && r.digest == s.active_hash()
+        && r.sha256.eq_digest(&s.active_sha256())
+        && !r.uses_avx2 && !s.active_uses_avx2()
+}
+
+#[inline]
+fn can_map_chunk(slot: &Slot) -> (ok: bool)
+    ensures ok <==> *slot is Sealed,
+{
+    matches!(slot, Slot::Sealed { .. })
+}
+
+#[inline]
+fn same_program(a: &[u8; 32], b: &[u8; 32]) -> (ok: bool)
+    ensures ok <==> a@ == b@,
+{
+    let mut i = 0;
+    while i < 32
+        invariant i <= 32, forall|j:int| 0 <= j < i ==> a@[j] == b@[j],
+        decreases 32-i,
+    {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    assert(a@ =~= b@);
+    true
+}
+
+pub open spec fn code_rights() -> cap_pt::Rights {
+    allowed_rights_spec(cap_pt::View::Domain { dom: DOM_V1L }, FrameType::UserCode { dom: DOM_V1L })
+}
+
+impl V1LCodeCache {
+    #[verifier::type_invariant]
+    spec fn valid(self) -> bool {
+        &&& self.chunk_count <= V1L_CODE_SLOTS
+        &&& forall|i:int| 0 <= i < 8 ==> {
+            let s = #[trigger] self.slots@[i];
+            &&& (self.linked ==> !(s is Loading))
+            &&& match s {
+                Slot::Sealed { report, admitted } => i < self.chunk_count && matches_admission(report, admitted@),
+                _ => true,
+            }
+        }
+        &&& match self.mapped_chunk {
+            None => true,
+            Some(c) => self.linked && c < self.chunk_count && self.slots@[c as int] is Sealed,
+        }
+    }
+
+    pub closed spec fn idle(self) -> bool { !self.linked && self.mapped_chunk.is_none() }
+    pub closed spec fn loading(self, c: int) -> bool { self.slots@[c] is Loading }
+    pub closed spec fn empty(self, c: int) -> bool { self.slots@[c] is Empty }
+    pub closed spec fn sealed(self, c: int) -> bool { self.slots@[c] is Sealed }
+    pub closed spec fn linked(self) -> bool { self.linked }
+    pub closed spec fn mapped(self) -> Option<usize> { self.mapped_chunk }
+    pub closed spec fn count(self) -> usize { self.chunk_count }
+    pub closed spec fn bound(self, d: AttemptDescriptorV2) -> bool {
+        self.program_digest@ == d.program_digest@ && self.program_ver == d.program_ver
+    }
+    pub closed spec fn authenticated(self, c: int) -> bool {
+        match self.slots@[c] {
+            Slot::Sealed {report, admitted} => matches_admission(report, admitted@),
+            _ => false,
+        }
+    }
+
+    // Projection of cache-backed leaves only. Non-code leaves are audited separately.
+    pub closed spec fn cache_leaf(self, i: int) -> Option<usize> {
+        if i == 0 && self.linked { self.mapped_chunk } else { None }
+    }
+
+    // V2a-c. The type invariant is checked at construction and at every update.
+    pub proof fn lemma_resident_wx(tracked s: &V1LCodeCache, c: usize, i: int, j: int, k: usize)
+        ensures
+            c < 8 && s.loading(c as int) ==> s.idle(),
+            s.mapped() == Some(c) ==> s.linked() && c < s.count()
+                && s.sealed(c as int) && s.authenticated(c as int),
+            s.cache_leaf(i) == Some(c) ==> i == 0 && s.mapped() == Some(c),
+            s.cache_leaf(i) == Some(c) && s.cache_leaf(j) == Some(k) ==> i == j && c == k,
+    {
+        use_type_invariant(s);
+    }
+
+    // Boot starts in Loading, never Empty until the first scrub has been witnessed.
+    #[inline]
+    pub fn new() -> (s: Self)
+        ensures s.idle(), forall|i:int| 0 <= i < 8 ==> s.loading(i),
+    {
+        Self { slots: [Slot::Loading; 8], linked: false, mapped_chunk: None,
+            program_digest: [0; 32], program_ver: 0, chunk_count: 0 }
+    }
+
+    #[inline]
+    pub fn configure(&mut self, digest: [u8; 32], version: u64, n: usize) -> (ok: bool)
+        ensures ok ==> old(self).idle() && final(self).idle() && final(self).count() == n,
+            !ok ==> *final(self) == *old(self),
+    {
+        proof { use_type_invariant(&*self); }
+        if !can_begin_load(self.linked, self.mapped_chunk) || self.chunk_count != 0
+            || n == 0 || n > V1L_CODE_SLOTS { return false; }
+        let mut i = 0;
+        while i < 8
+            invariant i <= 8, *self == *old(self),
+            decreases 8-i,
+        {
+            if !matches!(self.slots[i], Slot::Empty) { return false; }
+            i += 1;
+        }
+        self.program_digest = digest;
+        self.program_ver = version;
+        self.chunk_count = n;
+        true
+    }
+
+    #[inline]
+    pub fn begin_load(&mut self, c: usize) -> (ok: bool)
+        ensures ok ==> old(self).idle() && c < old(self).count() && old(self).empty(c as int)
+                     && final(self).idle() && final(self).loading(c as int),
+            !ok ==> *final(self) == *old(self),
+    {
+        proof { use_type_invariant(&*self); }
+        if !can_begin_load(self.linked, self.mapped_chunk) || c >= self.chunk_count
+            || !matches!(self.slots[c], Slot::Empty) { return false; }
+        self.slots[c] = Slot::Loading;
+        true
+    }
+
+    #[inline]
+    pub fn seal(&mut self, c: usize, report: BlockReport, expected: &LiveSwapSlot) -> (ok: bool)
+        ensures ok ==> old(self).idle() && old(self).loading(c as int)
+            && final(self).authenticated(c as int) && matches_admission(report,*expected),
+            !ok ==> *final(self) == *old(self),
+    {
+        proof { use_type_invariant(&*self); }
+        if !can_begin_load(self.linked, self.mapped_chunk) || c >= self.chunk_count
+            || !matches!(self.slots[c], Slot::Loading) || !accept_seal(&report,expected) {
+            return false;
+        }
+        self.slots[c] = Slot::Sealed { report, admitted: Ghost(*expected) };
+        true
+    }
+
+    #[inline]
+    pub fn count_chunks(&self) -> (n: usize) ensures n == self.count(), n <= 8 {
+        proof { use_type_invariant(self); }
+        self.chunk_count
+    }
+
+    #[inline]
+    pub fn report(&self, c: usize) -> (r: Option<BlockReport>)
+        ensures r.is_some() <==> c < 8 && self.sealed(c as int),
+    {
+        if c >= 8 { return None; }
+        match self.slots[c] {
+            Slot::Sealed {report, ..} => Some(report),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn link(&mut self) -> (ok: bool)
+        ensures ok ==> old(self).idle() && final(self).linked() && final(self).mapped().is_none(),
+            !ok ==> *final(self) == *old(self),
+    {
+        proof { use_type_invariant(&*self); }
+        if !can_begin_load(self.linked, self.mapped_chunk) { return false; }
+        let mut i = 0;
+        while i < 8
+            invariant i <= 8, *self == *old(self),
+                forall|j:int| 0 <= j < i ==> !(self.slots@[j] is Loading),
+            decreases 8-i,
+        {
+            if matches!(self.slots[i], Slot::Loading) { return false; }
+            i += 1;
+        }
+        self.linked = true;
+        true
+    }
+
+    // V2d-e. This is the actual leaf word consumed by the HAL, not a model of the encoder.
+    #[inline]
+    pub fn map_chunk(&mut self, c: usize, d: &AttemptDescriptorV2) -> (pte: Option<u64>)
+        ensures match pte {
+            None => *final(self) == *old(self),
+            Some(word) => {
+                &&& old(self).linked() && old(self).bound(*d) && c < old(self).count()
+                &&& old(self).sealed(c as int) && old(self).authenticated(c as int)
+                &&& final(self).cache_leaf(0) == Some(c)
+                &&& d.grant.dom_id == DOM_V1L && d.grant.code_pfn + c < MAX_PFN_39
+                &&& word == canonical_pte_spec((d.grant.code_pfn + c) as u64, code_rights())
+                &&& word & cap_pt::PTE_RW == 0 && word & cap_pt::PTE_P == cap_pt::PTE_P
+            }
+        },
+    {
+        proof { use_type_invariant(&*self); }
+        if !self.linked || c >= V1L_CODE_SLOTS || !can_map_chunk(&self.slots[c])
+            || c >= self.chunk_count || d.program_ver != self.program_ver
+            || !same_program(&d.program_digest, &self.program_digest)
+            || d.grant.dom_id != DOM_V1L || d.grant.code_pfn > MAX_PFN_39 - 8 {
+            return None;
+        }
+        let view = cap_pt::View::Domain { dom: DOM_V1L };
+        let ft = FrameType::UserCode { dom: DOM_V1L };
+        proof { cap_pt::lemma_global_wx(view,ft); }
+        let pte = encode_canonical_pte(d.grant.code_pfn + c as u64, allowed_rights(view, ft));
+        assert(self.authenticated(c as int));
+        assert(self.bound(*d));
+        assert(code_rights().executable && code_rights().present && !code_rights().writable);
+        assert(d.grant.code_pfn + c < MAX_PFN_39);
+        assert(pte == canonical_pte_spec((d.grant.code_pfn + c) as u64, code_rights()));
+        assert(pte & cap_pt::PTE_RW == 0);
+        assert(pte & cap_pt::PTE_P == cap_pt::PTE_P);
+        self.mapped_chunk = Some(c);
+        assert(self.cache_leaf(0) == Some(c));
+        Some(pte)
+    }
+
+    #[inline]
+    pub fn unlink(&mut self)
+        ensures final(self).idle(), final(self).count() == old(self).count(),
+    {
+        proof { use_type_invariant(&*self); }
+        self.mapped_chunk = None;
+        self.linked = false;
+    }
+
+    #[inline]
+    pub fn begin_unload(&mut self) -> (ok: bool)
+        ensures ok ==> old(self).idle() && final(self).idle()
+                && forall|i:int| 0 <= i < 8 ==> final(self).loading(i),
+            !ok ==> *final(self) == *old(self),
+    {
+        proof { use_type_invariant(&*self); }
+        if !can_begin_load(self.linked, self.mapped_chunk) { return false; }
+        self.slots = [Slot::Loading; 8];
+        self.chunk_count = 0;
+        self.program_ver = 0;
+        self.program_digest = [0; 32];
+        true
+    }
+
+    #[inline]
+    pub fn finish_unload(&mut self, scrubbed: &[bool; 8]) -> (ok: bool)
+        ensures ok ==> old(self).idle() && final(self).idle() && final(self).count() == 0
+            && forall|i:int| 0 <= i < 8 ==> old(self).loading(i) && scrubbed@[i] && final(self).empty(i),
+            !ok ==> *final(self) == *old(self),
+    {
+        proof { use_type_invariant(&*self); }
+        if !can_begin_load(self.linked, self.mapped_chunk) || self.chunk_count != 0 { return false; }
+        let mut i = 0;
+        while i < 8
+            invariant i <= 8, *self == *old(self),
+                forall|j:int| 0 <= j < i ==> (#[trigger] self.slots@[j] is Loading),
+                forall|j:int| 0 <= j < i ==> #[trigger] scrubbed@[j],
+            decreases 8-i,
+        {
+            if !matches!(self.slots[i], Slot::Loading) || !scrubbed[i] { return false; }
+            i += 1;
+        }
+        assert forall|j:int| 0 <= j < 8 implies old(self).loading(j) && scrubbed@[j] by {
+            assert(self.slots@[j] is Loading);
+        }
+        self.slots = [Slot::Empty; 8];
+        true
+    }
 }
 }
 }

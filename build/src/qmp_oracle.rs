@@ -34,6 +34,7 @@ pub struct TcgException {
     pub cr2: Option<u64>,
     pub cs: u16,
     pub ip: u64,
+    pub rax: u64,
     pub rcx: u64,
     pub rdx: u64,
     pub rsp: u64,
@@ -213,15 +214,49 @@ struct V1Tables {
     v1l: u64,
     v1l_pages: u64,
     v1l_active: bool,
+    mixed: bool,
+    flagship: bool,
+    cache_fault: bool,
     dom1: u64,
     dom2: u64,
+}
+
+// Walk the live kernel CR3 independently of the guest's seal assertions.
+// Require ordinary supervisor table links all the way to a 4 KiB identity
+// leaf. Only the leaf's hardware A/D bits may vary.
+fn inspect_v1l_seals(cr3: u64, root: u64,
+    xp: &mut impl FnMut(u64, usize) -> Result<Vec<u64>, String>) -> Result<(), String> {
+    let mut leaves = [0u64; 9];
+    for (i, leaf) in leaves.iter_mut().enumerate() {
+        let index = i + 1;
+        let va = root + index as u64 * 4096;
+        let mut table = cr3;
+        for shift in [39, 30, 21] {
+            let link = xp(table + ((va >> shift) & 511) * 8, 1)?[0];
+            if link & !PA != 0x23 || link & PA == 0 {
+                return Err(format!("V1L_PT[{index}] invalid kernel link shift={shift} entry={link:#x}"));
+            }
+            table = link & PA;
+        }
+        *leaf = xp(table + ((va >> 12) & 511) * 8, 1)?[0];
+        if *leaf & !0x60 != (va | XD | 1) {
+            return Err(format!("V1L_PT[{index}] kernel CR3={cr3:#x} VA={va:#x} PTE={:#x} expected identity 4 KiB S_RO XD", *leaf));
+        }
+    }
+    println!("  V1L_PT[1..=9] kernel CR3={cr3:#x} root={root:#x} S_RO XD 4 KiB identity PTEs={leaves:x?}");
+    Ok(())
 }
 
 // QMP reports GDTR and IDTR, not the address of the kernel's XSAVE
 // buffer. Relocate this exact variant's /map against GDTR, cross-check
 // IDTR and independently check the expected roots in TCG dumps.
-fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, active: bool, v1l_active: bool,
+fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, image: &str,
     writer: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> Result<V1Tables, String> {
+    let active = image == "esp-v1-active";
+    let cache_fault = image == "esp-v1l-cache-fault";
+    let mixed = image == "esp-v1l-mixed";
+    let flagship = image == "esp-v1l-flagship";
+    let v1l_active = mixed || flagship || image == "esp-v1l-active";
     let text = fs::read_to_string(map).map_err(|e| e.to_string())?;
     let symbol = |name: &str| -> Result<u64, String> {
         let mut matches = text.lines().filter_map(|line| {
@@ -243,7 +278,7 @@ fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, active: bool, v1l_ac
         Ok(va)
     };
     let v = V1Tables { active, root: relocate("5V1_PT")?, dom1: relocate("7DOM1_PT")?, dom2: relocate("7DOM2_PT")?,
-        v1l: relocate("6V1L_PT")?, v1l_pages: relocate("9V1L_PAGES")?, v1l_active };
+        v1l: relocate("6V1L_PT")?, v1l_pages: relocate("9V1L_PAGES")?, v1l_active, mixed, flagship, cache_fault };
     let xsave = relocate("KPTI_CLEAN_XSAVE_PAGE")?;
     let pages = relocate("6paging2V1")?;
     if relocate("KPTI_IDT_PAGE")? != obs.idt_base { return Err("IDT relocation mismatch".into()); }
@@ -257,7 +292,12 @@ fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, active: bool, v1l_ac
         if addr & !PA != 0 || !used.insert(addr) { return Err("aliased root or privileged page".into()); }
     }
     if xp(xsave+0xff8, 1)?[0] != 1 { return Err("XSAVE seal latch missing".into()); }
-    inspect_v1l_tables(&v, pages, &mut used, &mut xp)?;
+    if obs.cr3 != relocate("6paging4PML4")? {
+        return Err(format!("V1L seal walk needs kernel CR3, got {:#x}", obs.cr3));
+    }
+    inspect_v1l_seals(obs.cr3, v.v1l, &mut xp)?;
+    if v.flagship { inspect_engine(&v, obs.cr3, pages, &mut used, &mut xp)?; }
+    else { inspect_v1l_tables(&v, obs.cr3, pages, &mut used, true, &mut xp)?; }
     let root = xp(v.root, 512)?;
     if root[0] & !(PA|0x20) != 3 || root[0] & PA == 0
         || root.iter().enumerate().any(|(i,&x)| i != 0 && !(i == 2 && active) && x != 0) {
@@ -376,13 +416,224 @@ impl HostQemuObservation {
 }
 
 // Walk the captured guest memory, independent of the guest's audit and serial output.
+const CACHE_SLOTS: u64 = 8;
+// main.rs compares this entire file with a fresh blockc emission before boot.
+// Parse only the named byte array, independently of guest-reported lengths or hashes.
+pub const HOST_BLOBS: &str = include_str!("../../kernel/core/src/beat_v1_blobs.rs");
+pub const HOST_FLAGSHIPS: &str = include_str!("../../kernel/core/src/beat_v1l_flagship_blobs.rs");
+
+fn expected_cache(table: &str, count: usize) -> Result<Vec<Vec<u8>>, String> {
+    let key = format!("pub static {table}_CHUNK_BYTES: [&[u8]; {count}] = [\n");
+    let file = match table {
+        "CREATE_ENGINE" | "FASTCUT" | "HOSTILE" => HOST_FLAGSHIPS,
+        _ => HOST_BLOBS,
+    };
+    let src = file.replace("\r\n", "\n");
+    let (_, tail) = src.split_once(&key).ok_or("missing host chunk table")?;
+    let (body, _) = tail.split_once("\n];").ok_or("unterminated host chunk table")?;
+    let mut chunks = Vec::new();
+    for chunk in body.split("    &[\n").skip(1) {
+        let (raw, rest) = chunk.split_once("    ],").ok_or("unterminated host chunk")?;
+        if !rest.trim().is_empty() { return Err("unexpected host table syntax".into()); }
+        let bytes: Vec<u8> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|val| {
+            let digits = val.strip_prefix("0x").ok_or("bad host chunk byte")?;
+            u8::from_str_radix(digits, 16).map_err(|_| "invalid host hex")
+        }).collect::<Result<_,_>>()?;
+        if !(2..=4096).contains(&bytes.len()) { return Err("bad host chunk length".into()); }
+        chunks.push(bytes);
+    }
+    if chunks.len() != count || count > CACHE_SLOTS as usize {
+        return Err("wrong host chunk count".into());
+    }
+    Ok(chunks)
+}
+
+fn inspect_cache(cr3: u64, base: u64, chunks: &[Vec<u8>], report: bool,
+    xp: &mut impl FnMut(u64, usize) -> Result<Vec<u64>, String>) -> Result<(), String> {
+    use crate::sha256::{sha256_bytes, to_hex};
+    for c in 0..CACHE_SLOTS {
+        let va = base + c*4096;
+        let mut table = cr3;
+        for shift in [39, 30, 21] {
+            let link = xp(table + ((va >> shift) & 511)*8, 1)?[0];
+            if link & !PA != 0x23 || link & PA == 0 {
+                return Err(format!("O2 cache[{c}] bad kernel link {link:#x} shift={shift}"));
+            }
+            table = link & PA;
+        }
+        let leaf = xp(table + ((va >> 12) & 511)*8, 1)?[0];
+        if leaf & !0x60 != (va | XD | 1) {
+            return Err(format!("O2 cache[{c}] expected identity S_RO XD 4 KiB VA={va:#x} PTE={leaf:#x}"));
+        }
+        let page: Vec<u8> = xp(va, 512)?.into_iter().flat_map(u64::to_le_bytes).collect();
+        if let Some(chunk) = chunks.get(c as usize) {
+            let mut expected = [0xcc; 4096];
+            expected[..chunk.len()].copy_from_slice(chunk);
+            let actual = sha256_bytes(&page);
+            let want = sha256_bytes(&expected);
+            if actual != want || page[..] != expected {
+                return Err(format!("O1 cache[{c}] full-page SHA-256/padding mismatch expected={} actual={}",
+                                   to_hex(&want), to_hex(&actual)));
+            }
+            if report { println!("  O1 cache[{c}] PA={va:#x} len={} SHA256(page)={} CC tail OK",
+                     chunk.len(), to_hex(&actual)); }
+        } else if page.iter().any(|&b| b != 0xcc) {
+            return Err(format!("O1/O8 empty cache[{c}] not all CC"));
+        }
+    }
+    if report { println!("  O1/O2/O8 cache base={base:#x} installed={} scrubbed={} 8/8 S_RO XD identity",
+             chunks.len(), CACHE_SLOTS as usize - chunks.len()); }
+    Ok(())
+}
+
+// Walk every reachable branch, including supervisor mappings. Restrict traversal
+// to the eleven owned tables per domain, rejecting large pages and shared subtrees.
+fn no_cache_aliases(v: &V1Tables, report: bool,
+    xp: &mut impl FnMut(u64, usize) -> Result<Vec<u64>, String>) -> Result<(), String> {
+    let cache = v.v1l_pages..v.v1l_pages + CACHE_SLOTS*4096;
+    let mut mapped = None;
+    for root in [v.dom1, v.dom2, v.root, v.v1l] {
+        let mut todo = vec![(root, 39u32, 0u64)];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some((table, shift, prefix)) = todo.pop() {
+            if !(root..root+11*4096).contains(&table) || !seen.insert(table) || cache.contains(&table) {
+                return Err(format!("O3 foreign, aliased or repeated domain table {table:#x}"));
+            }
+            for (i, entry) in xp(table, 512)?.into_iter().enumerate() {
+                if entry & 1 == 0 { continue; }
+                let pa = entry & PA;
+                let va = prefix | ((i as u64) << shift);
+                if shift > 12 {
+                    if entry & 0x80 != 0 { return Err("O3 unexpected domain large page".into()); }
+                    todo.push((pa, shift - 9, va));
+                } else if cache.contains(&pa) {
+                    if !v.v1l_active || root != v.v1l || table != v.v1l+10*4096
+                        || va != BASE || mapped.replace(pa).is_some() {
+                        return Err(format!("O3 cache alias root={root:#x} VA={va:#x} PA={pa:#x} PT[{i}]"));
+                    }
+                }
+            }
+        }
+    }
+    if report { println!("  O3 cache checked against four domain roots, PT[0] PA={mapped:x?}"); }
+    Ok(())
+}
+
+// Independent expected bytes for the resident mixed-table probe. The guest
+// cannot supply a hash, lengths, block numbers or the expected sentinel.
+const MIXED_CODE: [u8; 81] = [
+    0x4c,0x8b,0x49,72, 0x4c,0x8b,0x51,120, 0x4c,0x8b,0x99,128,0,0,0,
+    0x49,0xc7,0xc0,0,2,0,0, 0x48,0xc7,0xc0,55,0,0,0,
+    0x49,0xff,0xc8, 0x4b,0x89,4,0xc1, 0x4b,0x89,4,0xc2,
+    0x4b,0x89,0x84,0xc2,0,0x10,0,0, 0x75,0xeb,
+    0x49,0xc7,0x83,0x58,1,0,0,0,0,0,0, 0x49,0xc7,0x83,0x88,1,0,0,5,0,0,0,
+    0x49,0x8b,0x83,0x88,1,0,0, 0x0f,0x0b,
+];
+
+fn inspect_shortened(pool: u64, phase: &str,
+    xp: &mut impl FnMut(u64, usize) -> Result<Vec<u64>, String>) -> Result<(), String> {
+    for (block, rows, pages) in [(8, 0, 1), (9, 5, 2)] {
+        for page in 0..pages {
+            let addr = pool + (8 * block + page) * 4096;
+            for (i, &word) in xp(addr, 512)?.iter().enumerate() {
+                let slot = page * 512 + i as u64;
+                let want = if slot < rows { 55 } else { 0 };
+                if word != want {
+                    return Err(format!("C1 {phase} block={block} slot={slot} expected={want} got={word}"));
+                }
+            }
+        }
+    }
+    println!("  C1 {phase} prefix 5/5 intact and tails [0,512) + [5,1024) zero (1531/1531 i64)");
+    Ok(())
+}
+
+
+// Derive the entire first uniform beat independently from the workload.
+// Stable sort by key is intentionally different from the guest's counting sort.
+// Keep the physical page tails in this comparison, not just the live slices.
+fn engine_columns() -> Vec<Vec<u64>> {
+    let mut c: Vec<Vec<u64>> = (0..16)
+        .map(|r| vec![0; if matches!(r,10|14) { 512 } else { 4096 }]).collect();
+    let mut ids = Vec::new();
+    let mut draw = 0;
+    for i in 0..4096 {
+        let j = i as i64;
+        let px = (j%16*16+8)*65536;
+        let py = (j/16%16*16+8)*65536;
+        let vx = (j%17-8)*2048;
+        let vy = (j%13-6)*4096;
+        let hp = j%13-1;
+        let x = px+vx;
+        let y = py+vy;
+        let bin = (x/1048576 + 16*(y/1048576)) as usize;
+        for (r,value) in [px,py,vx,vy,hp,x,y,vx*255 >> 8,vy*255 >> 8,(hp-1).max(0)].into_iter().enumerate() {
+            c[r][i] = value as u64;
+        }
+        let visible = hp > 1 && x < 192*65536 && y < 160*65536;
+        if visible { c[12][draw] = i as u64; draw += 1; }
+        c[13][i] = i as u64;
+        c[15][i] = visible as u64;
+        ids.push((bin,i));
+    }
+    ids.sort_unstable();
+    for (rank,(bin,id)) in ids.into_iter().enumerate() {
+        // Each cell in this distribution has exactly 16 entries.
+        c[10][bin] = bin as u64*16;
+        c[11][rank] = id as u64;
+        c[14][bin] = rank as u64+1;
+    }
+    c
+}
+
+// A planted wrong word must be rejected by the same comparison as real RAM.
+// Replay reads from an immutable copy of this stop, never write the guest.
+fn inspect_engine(v: &V1Tables, kernel_cr3: u64, pages: u64,
+    used: &mut std::collections::BTreeSet<u64>,
+    xp: &mut impl FnMut(u64, usize) -> Result<Vec<u64>, String>) -> Result<(), String> {
+    let mut ram = std::collections::BTreeMap::new();
+    let original = used.clone();
+    inspect_v1l_tables(v, kernel_cr3, pages, used, true, &mut |addr,n| {
+        let words = xp(addr,n)?;
+        ram.insert((addr,n),words.clone());
+        Ok(words)
+    })?;
+    let b = v.v1l_pages;
+    let pt = v.v1l + 10*4096;
+    let pool = b + 11*4096;
+    for (addr, word, error) in [
+        (b+5*4096, 0, "O1 cache[5]"),
+        (b+6*4096, 511, "O1/O8 empty cache[6]"),
+        (pt, 8+10*9+1, "V1L guard mapped"),
+        (pt, 8+9*9+7, "V1L rights"),
+        (pt, 8+15*9+8, "V1L guard mapped"),
+        (b+10*4096, 34+12, "V1L active scalar"),
+        (pool+11*32768, 511, "V1L data mismatch r=11"),
+        (pool+12*32768+7*4096, 511, "V1L data mismatch r=12"),
+        (pool+10*32768, 256, "V1L data mismatch r=10"),
+    ] {
+        let mut hit = false;
+        let check = inspect_v1l_tables(v, kernel_cr3, pages, &mut original.clone(), false, &mut |a,n| {
+            let mut vals = ram.get(&(a,n)).ok_or("unexpected replay address")?.clone();
+            if a == addr && n == 512 { vals[word] ^= 1; hit = true; }
+            Ok(vals)
+        });
+        if !hit || !matches!(check, Err(ref msg) if msg.starts_with(error)) {
+            return Err(format!("flagship RAM control {error} escaped or wrong rejection {check:?}"));
+        }
+    }
+    println!("  CreateEngine QMP 16 regions, 118 leaves, 16 guards, 4096/256 capacities, all outputs and scratch, C1 draw[1477..4096] and offsets[256..512] zero. Nine RAM mutations rejected.");
+    Ok(())
+}
+
 fn inspect_v1l_tables(
-    v: &V1Tables, v1_pages: u64, used: &mut std::collections::BTreeSet<u64>,
+    v: &V1Tables, kernel_cr3: u64, v1_pages: u64, used: &mut std::collections::BTreeSet<u64>, report: bool,
     xp: &mut impl FnMut(u64, usize) -> Result<Vec<u64>, String>,
 ) -> Result<(), String> {
     let b = v.v1l_pages;
-    let end = b + 228*4096;
-    let pool = b + 4*4096;
+    let end = b + 235*4096;
+    let stack = b + CACHE_SLOTS*4096;
+    let pool = stack + 3*4096;
     // Reserve the entire backing allocation even on the Step 9 freeze. Track
     // the individual active leaves separately so a duplicate cannot hide here.
     for i in 1..11 {
@@ -395,51 +646,80 @@ fn inspect_v1l_tables(
         }
     }
     let root = xp(v.v1l, 512)?;
-    if root[0] & !0x20 != ((v.v1l + 4096) | 3)
+    if root[0] != ((v.v1l + 4096) | 0x23)
         || root.iter().enumerate().any(|(i,&e)| i != 0 && !(i == 2 && v.v1l_active) && e != 0) {
         return Err(format!("V1L PML4 invalid, link={:#x}", root[2]));
     }
-    if xp(b, 512)?.iter().any(|&e| e != 0xcccc_cccc_cccc_cccc) {
-        return Err("V1L code not scrubbed".into());
-    }
-    if !v.v1l_active {
-        if xp(v.v1l + 10*4096, 512)?.iter().any(|&e| e != 0) {
-            return Err("V1L inactive user PT not cleared".into());
-        }
-        return Ok(());
-    }
+    let chunks = if v.mixed { vec![MIXED_CODE.to_vec()] }
+        else if v.flagship { expected_cache("CREATE_ENGINE",6)? }
+        else if v.v1l_active { expected_cache("OPT", 2)? }
+        else if v.cache_fault { expected_cache("ORBIT", 3)? }
+        else { Vec::new() };
+    inspect_cache(kernel_cr3, b, &chunks, report, xp)?;
+    no_cache_aliases(v, report, xp)?;
+    // The two sealed links remain live even while the root is unlinked.
     let mut link = root[2];
     let mut pt = Vec::new();
     for level in 8..=10 {
         let addr = v.v1l + level*4096;
-        if link & !0x20 != (addr | 7) { return Err(format!("V1L bad link {level}: {link:#x}")); }
+        if (level != 8 || v.v1l_active) && link != (addr | 0x27) {
+            return Err(format!("V1L bad link {level}: {link:#x}"));
+        }
         pt = xp(addr, 512)?;
         if level < 10 && pt[1..].iter().any(|&e| e != 0) {
             return Err("V1L stray user subtree".into());
         }
         link = pt[0];
     }
+    if !v.v1l_active {
+        if let Some((i, &e)) = pt.iter().enumerate().find(|(_, e)| **e != 0) {
+            return Err(format!("O5 inactive V1L PT[{i}]={e:#x} not cleared"));
+        }
+        let scalar = xp(stack + 8192, 512)?;
+        if let Some(i) = scalar.iter().position(|&word| word != 0) {
+            return Err(format!("W9 inactive scalar word {i} nonzero"));
+        }
+        println!("  O5 inactive PML4[2]=0 and 512/512 user entries zero, W9 scalar 4096/4096 bytes zero");
+        if !v.active && !v.cache_fault { inspect_shortened(pool, "published", xp)?; }
+        return Ok(());
+    }
+    // Distinguish an absent region from a mapped empty region. Derive
+    // expected page counts from the host fixture, never from the live PTEs.
+    let (ro, rw, lens): (u16, u16, [usize; 16]) = if v.mixed {
+        (0xff, 0x8200, [8,64,513,0,512,1,4095,4096,0,8,0,0,0,0,0,513])
+    } else if v.flagship {
+        (0x001f, 0xffe0, std::array::from_fn(|r| if matches!(r,10|14) { 256 } else { 4096 }))
+    } else {
+        (15, 0x3ff0, std::array::from_fn(|r| if r < 14 { 4096 } else { 0 }))
+    };
+    let mask = ro | rw;
+    let pages: [usize; 16] = std::array::from_fn(|r| {
+        if mask & (1 << r) == 0 { 0 } else { lens[r].div_ceil(512).max(1) }
+    });
     let mut leaves = std::collections::BTreeSet::new();
     let mut guards = 0;
     for (i, &e) in pt.iter().enumerate() {
         let (rights, want) = match i {
-            0 => (5, b),
-            2 => (XD|7, b+4096),
-            4 => (XD|5, b+8192),
-            6 => (XD|7, b+12288),
-            8..=133 => {
+            0 => (5, if v.flagship { b + 5*4096 } else { b }),
+            2 => (XD|7, stack),
+            4 => (XD|5, stack+4096),
+            6 => (XD|7, stack+8192),
+            8..=151 => {
                 let r = (i-8)/9;
                 let k = (i-8)%9;
-                if k == 8 {
+                if k >= pages[r] {
                     if e != 0 { return Err(format!("V1L guard mapped at {i}")); }
-                    guards += 1;
+                    if k == 8 && pages[r] != 0 { guards += 1; }
                     continue;
                 }
                 let start = pt[i-k] & PA;
                 if !(pool..end).contains(&start) || (start-pool)%32768 != 0 {
                     return Err(format!("V1L block {r} outside pool or misaligned"));
                 }
-                (if r < 4 { XD|5 } else { XD|7 }, start + k as u64 * 4096)
+                let bit = 1u16 << r;
+                let ordinal = (mask & (bit - 1)).count_ones() as u64;
+                if start != pool + ordinal*32768 { return Err(format!("V1L unexpected block r={r}")); }
+                (if ro & bit != 0 { XD|5 } else { XD|7 }, start + k as u64 * 4096)
             }
             _ if e == 0 => continue,
             _ => return Err(format!("V1L nonzero unused PT[{i}]")),
@@ -448,28 +728,53 @@ fn inspect_v1l_tables(
             return Err(format!("V1L rights, address or alias PT[{i}]={e:#x}"));
         }
     }
-    if leaves.len() != 116 || guards != 14 { return Err("V1L leaf/guard count".into()); }
-    // The 264-byte context occupies 33 qwords. Also check the first trailing word.
-    let ctx = xp(b+8192, 34)?;
-    if ctx[16] != BASE + 0x6000 || ctx[33] != 0 { return Err("V1L scalar pointer or ctx tail".into()); }
-    for r in 0..16 {
-        let ptr = if r < 14 { BASE + (8+9*r as u64)*4096 } else { 0 };
-        let len = if r < 14 { 4096 } else { 0 };
-        if ctx[r] != ptr || ctx[17+r] != len { return Err(format!("V1L ctx region {r}")); }
+    if leaves.len() != 4 + pages.iter().sum::<usize>() || guards != mask.count_ones() {
+        return Err("V1L leaf/guard count".into());
     }
+    if report { println!("  O4 V1L 235 frames, {} distinct leaves, PT[0]={:#x}, {guards} guards, PT[152..=169] clear",
+        leaves.len(), pt[0]); }
+    let ctx = xp(stack+4096, 512)?;
+    if ctx[16] != BASE + 0x6000 || ctx[33..].iter().any(|&x| x != 0) {
+        return Err("V1L scalar pointer or ctx tail".into());
+    }
+    let mut expected_scalar = [0u64; 512];
+    for r in 0..16 {
+        let ptr = if pages[r] != 0 { BASE + (8+9*r as u64)*4096 } else { 0 };
+        if ctx[r] != ptr || ctx[17+r] != lens[r] as u64 { return Err(format!("V1L ctx region {r}")); }
+        expected_scalar[34+r] = lens[r] as u64;
+    }
+    if v.mixed {
+        expected_scalar[34+9] = 0;
+        expected_scalar[34+15] = 5;
+        inspect_shortened(pool, "active", xp)?;
+    } else if v.flagship {
+        expected_scalar[0] = 1477; // scalar export and register 0
+        expected_scalar[2] = 1477;
+        expected_scalar[34+12] = 1477;
+    }
+    let scalar = xp(stack+8192, 512)?;
+    if let Some(i) = (0..512).find(|&i| scalar[i] != expected_scalar[i]) {
+        return Err(format!("V1L active scalar mismatch word {i}, want {} got {}", expected_scalar[i], scalar[i]));
+    }
+    let engine = v.flagship.then(engine_columns);
     let init: [[i64; 8]; 4] = [
         [16384, 65536, -65536, 131072, -131072, 196608, -1, 49152],
         [0, 0, 32768, 0, 65536, 65536, 32768, 0],
         [16384, 0, 16384, -8192, 12288, -4096, 9999, -131072],
         [-16384, 49152, -32768, 32768, -24576, 16384, -9999, 0],
     ];
-    for r in 0..14 {
+    for r in 0..16 {
+        if v.mixed && rw & (1 << r) != 0 { continue; } // checked above including live prefix
         let addr = pt[8+9*r] & PA;
-        for page in 0..8 {
-            let data = xp(addr + page*4096, 512)?;
+        for page in 0..pages[r] {
+            let data = xp(addr + page as u64*4096, 512)?;
             for (i, &cell) in data.iter().enumerate() {
-                let row = page as usize * 512 + i;
-                let expected = if r < 4 { (init[r][row%8] + 16*(row/8) as i64) as u64 } else { 0 };
+                let row = page * 512 + i;
+                let expected = if let Some(cols) = &engine { cols[r][row] }
+                    else if row >= lens[r] { 0 }
+                    else if v.mixed { (10000 * (r+1) + row) as u64 }
+                    else if r < 4 { (init[r][row%8] + 16*(row/8) as i64) as u64 }
+                    else { 0 };
                 if cell != expected { return Err(format!("V1L data mismatch r={r} row={row}")); }
             }
         }
@@ -478,14 +783,35 @@ fn inspect_v1l_tables(
 }
 
 impl HostQemuObservation {
-    pub fn verify_step10_v1l(&self, orbit: [u64; 3], opt: [u64; 2], k_hv: usize, frozen: bool)
+    pub fn verify_cache_fault(&self) -> Result<u64, String> {
+        let v = self.v1.as_ref().ok_or("O7 missing QMP walk")?.as_ref().map_err(Clone::clone)?;
+        let pa = v.v1l_pages;
+        if !v.cache_fault || !self.shutdown_event_ok || !self.clean_exit
+            || self.cr0 & (1 << 16) == 0 || self.cr2 != pa
+            || self.ring0_pf_matching(3, Some(pa), None) != Some(pa) {
+            return Err(format!("O7 WP, shutdown or supervisor #PF mismatch expected={pa:#x} CR2={:#x}", self.cr2));
+        }
+        Ok(pa)
+    }
+
+    pub fn verify_step10_v1l(&self, orbit: [u64; 3], opt: [u64; 2], k_hv: usize, checkpoint: &str)
         -> Result<(), String> {
         let v = self.v1.as_ref().ok_or("missing V1L QMP walk")?.as_ref().map_err(Clone::clone)?;
-        if v.active || frozen != v.v1l_active || !self.clean_exit || !self.shutdown_event_ok {
+        let frozen = checkpoint == "opt";
+        if v.active || (frozen || v.mixed || v.flagship) != v.v1l_active
+            || v.mixed != (checkpoint == "mixed") || v.flagship != (checkpoint == "engine")
+            || !self.clean_exit || !self.shutdown_event_ok {
             return Err("V1L freeze/shutdown mismatch".into());
         }
         let events: Vec<_> = self.exceptions.iter().filter(|e| e.cr3 == v.v1l).collect();
-        let expected = if frozen { 42 } else { 56 + 2 + 2*k_hv + 8*(2+k_hv) };
+        let ce = expected_cache("CREATE_ENGINE",6)?;
+        let fc = expected_cache("FASTCUT",6)?;
+        let bad = expected_cache("HOSTILE",2)?;
+        let prior = 56 + 2 + 2*k_hv + 8*(2+k_hv) + 2*(2+k_hv);
+        let expected = if frozen { 42 } else if v.flagship { prior+ce.len() } else {
+            prior + ce.len()*(3+2*(k_hv+1)+1) + bad.len() + fc.len()*(12+k_hv+1)
+                + 5 + usize::from(!v.mixed)
+        };
         if events.len() != expected {
             return Err(format!("V1L {} events, expected {expected}", events.len()));
         }
@@ -525,14 +851,69 @@ impl HostQemuObservation {
             i += 2;
             for len in opt { clean(i, len, 4096)?; i += 1; }
             for _ in 0..2+2*k_hv { clean(i, 2, 8)?; i += 1; }
-            for n in [8,512,1024,4096] {
+            // Original four series, then a separate two-chunk OPT 8 phase series.
+            for n in [8,512,1024,4096,8] {
                 for _ in 0..2+k_hv {
                     for len in opt { clean(i, len, n)?; i += 1; }
                 }
             }
+            let mut beat = |chunks: &[Vec<u8>], rows: u64, export: Option<u64>| -> Result<(),String> {
+                for chunk in chunks {
+                    clean(i,chunk.len() as u64,rows)?;
+                    i += 1;
+                }
+                if let Some(n) = export {
+                    if events[i-1].rax != n {
+                        return Err(format!("V1L flagship export at {} expected {n} got {}",i-1,events[i-1].rax));
+                    }
+                }
+                Ok(())
+            };
+            // The first three reference beats exercise death and compaction.
+            // Each sustained series then warms once before k_hv timed beats.
+            for step in 1..=if v.flagship { 1 } else { 3 } {
+                let draws = (0..4096).filter(|&j| j%16 < 12 && j/16%16 < 10 && j%13 > step+1).count();
+                beat(&ce,4096,Some(draws as u64))?;
+            }
+            if !v.flagship {
+                let live = (0..4096).filter(|&j| j%16 < 12 && j/16%16 < 10 && j%13 >= 3).count();
+                for _ in 0..=k_hv { beat(&ce,4096,Some(live as u64))?; }
+                for _ in 0..=k_hv { beat(&ce,4096,Some(4096))?; }
+                beat(&ce,4096,Some(0))?;
+                beat(&bad,6,None)?;
+                for tick in 0..12i32 {
+                    let active = (0..1024).filter(|&j| (0..4).contains(&(tick - j/64%8))).count();
+                    beat(&fc,1024,Some(active as u64))?;
+                }
+                for tick in 0..=k_hv {
+                    let active = (0..1024).filter(|&i| {
+                        let start = if i < 960 { i/24 } else { i-920 };
+                        (start..start+4).contains(&tick)
+                    }).count();
+                    beat(&fc,1024,Some(active as u64))?;
+                }
+                println!("  V1L TCG CreateEngine 3 reference + uniform/clustered/empty, hostile 2 slots, FastCut 12 reference + sustained. Exact RIP, RDX and all compact exports PASS");
+                // W9 write and sum, fuel, last-output overflow and mixed lengths.
+                // Check actual Ring-3 RAX at each UD2 as well as RIP, context and RDX.
+                for (len, rows, expected_rax) in [(29,8,32),(32,8,528),(21,8,1),(27,8,9),(81,0,5)] {
+                    clean(i, len, rows)?;
+                    if events[i].rax != expected_rax {
+                        return Err(format!("V1L probe #{i} RAX expected {expected_rax}, got {}", events[i].rax));
+                    }
+                    i += 1;
+                }
+                println!("  V1L TCG probe RAX=32/528/1/9/5 and five exact UD2 exits");
+                if !v.mixed {
+                    clean(i, 74, 5)?;
+                    if events[i].rax != 275 { return Err(format!("Beat 2 sum expected 275, got {}", events[i].rax)); }
+                    i += 1;
+                    println!("  V1L Beat 2 RO RDX=5 RAX=275 exact UD2");
+                }
+            }
         }
         if i != events.len() { return Err(format!("unconsumed V1L events after {i}")); }
-        println!("  V1L host CR3={:#x} pages={:#x} exact events={i} active={frozen}", v.v1l, v.v1l_pages);
+        println!("  V1L host CR3={:#x} pages={:#x} exact events={i} active={} mixed={} flagship={}",
+            v.v1l, v.v1l_pages, v.v1l_active, v.mixed, v.flagship);
         Ok(())
     }
 }
@@ -674,6 +1055,7 @@ fn parse_tcg_int_log(log_text: &str) -> Result<Vec<TcgException>, String> {
         let missing = || format!("malformed TCG exception: {line}");
         let field = |key| parse_hex_after(line, key).ok_or_else(missing);
         let (cs, ip) = line.split_once(" IP=").and_then(|(_, v)| v.split_once(':')).ok_or_else(missing)?;
+        let mut rax = None;
         let mut rcx = None;
         let mut rdx = None;
         let mut rsp = None;
@@ -681,6 +1063,7 @@ fn parse_tcg_int_log(log_text: &str) -> Result<Vec<TcgException>, String> {
         // Stop at the next header even if the current dump is truncated.
         while let Some(row) = lines.next_if(|row| !row.contains(" v=")) {
             if row.starts_with("RAX=") {
+                rax = parse_hex_after(row, "RAX=");
                 rcx = parse_hex_after(row, " RCX=");
                 rdx = parse_hex_after(row, " RDX=");
             } else if row.starts_with("RSI=") {
@@ -697,7 +1080,7 @@ fn parse_tcg_int_log(log_text: &str) -> Result<Vec<TcgException>, String> {
             cr2: parse_hex_after(line, " CR2="),
             cs: u16::from_str_radix(cs, 16).map_err(|_| missing())?,
             ip: u64::from_str_radix(ip.split_whitespace().next().ok_or_else(missing)?, 16).map_err(|_| missing())?,
-            rcx: rcx.ok_or_else(missing)?, rdx: rdx.ok_or_else(missing)?,
+            rax: rax.ok_or_else(missing)?, rcx: rcx.ok_or_else(missing)?, rdx: rdx.ok_or_else(missing)?,
             rsp: rsp.ok_or_else(missing)?, cr3: cr3.ok_or_else(missing)?,
         });
     }
@@ -712,8 +1095,8 @@ RSI=0000000000000000 RDI=0000000000000000 RBP=0000000000000000 RSP=0000010000002
 CR0=80010033 CR2=0000010000006000 CR3=000000000dd95000 CR4=00340e6c";
     let parsed = parse_tcg_int_log(dump)?;
     let [e] = parsed.as_slice() else { return Err("TCG fixture count".into()) };
-    if (e.vec, e.err, e.cpl, e.cs, e.ip, e.rcx, e.rdx, e.rsp, e.cr2, e.cr3)
-        != (14, 4, 3, 0x33, BASE+11, BASE+0x6000, CTX, RSP, Some(BASE+0x6000), 0xdd95000)
+    if (e.vec, e.err, e.cpl, e.cs, e.ip, e.rax, e.rcx, e.rdx, e.rsp, e.cr2, e.cr3)
+        != (14, 4, 3, 0x33, BASE+11, 0, BASE+0x6000, CTX, RSP, Some(BASE+0x6000), 0xdd95000)
         || parse_tcg_int_log(&format!("{}\n{dump}", dump.lines().next().unwrap())).is_ok() {
         return Err("TCG register parser fixture failed".into());
     }
@@ -906,10 +1289,9 @@ pub fn run_qemu_with_host_oracle(
                 obs.cr2_unmapped = s.contains("Unmapped");
             }
         }
-        if matches!(esp_subdir, "esp" | "esp-v1-active" | "esp-v1l-active") {
+        if matches!(esp_subdir, "esp" | "esp-v1-active" | "esp-v1l-active" | "esp-v1l-mixed" | "esp-v1l-flagship" | "esp-v1l-cache-fault") {
             let map = out_dir.join(format!("kernel-{esp_subdir}.map"));
-            obs.v1 = Some(inspect_v1_tables(&obs, &map, esp_subdir == "esp-v1-active", esp_subdir == "esp-v1l-active",
-                &mut writer, &mut reader));
+            obs.v1 = Some(inspect_v1_tables(&obs, &map, esp_subdir, &mut writer, &mut reader));
         }
         let _ = writer.write_all(b"{\"execute\":\"quit\"}\n");
     } else {

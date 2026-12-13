@@ -13,6 +13,9 @@ extern crate block_emit;
 extern crate block_emit_v1;
 extern crate block_ir;
 extern crate block_ir_v1;
+extern crate block_ir_v2;
+extern crate block_emit_v2_isa;
+extern crate block_emit_v2_ops;
 extern crate validator;
 extern crate sha256;
 
@@ -31,6 +34,8 @@ mod resolve;
 mod run_v1;
 mod span;
 mod v1_tests;
+mod v2_tests;
+mod v2;
 
 use block_emit::{
     compile_fused_adjacent_x86, emit_block_x86, emit_block_x86_with_plan, fallback_plan,
@@ -378,6 +383,46 @@ mod win_exec {
     pub struct AttemptCtxV1 {
         pub region_ptrs: [u64; block_ir_v1::MAX_REGIONS],
         pub scalar_out_ptr: u64,
+    }
+
+    /// The test caller owns every region and the scalar page through return.
+    /// Only trusted test-generated op streams may be dispatched here.
+    pub unsafe fn execute_v2(chunk: &block_emit_v2_isa::Chunk, ctx: &crate::v2_tests::AttemptCtxV1L)
+        -> Result<(), String>
+    {
+        if chunk.count() != chunk.report().insn_count {
+            return Err("V2 instruction count mismatch".into());
+        }
+        unsafe { execute_v2_bytes(chunk.as_bytes(), &chunk.report(), ctx) }
+    }
+
+    /// As above, only for compiler-owned code and live disjoint host fixtures.
+    pub unsafe fn execute_v2_bytes(bytes: &[u8], expected: &validator::BlockReport,
+        ctx: &crate::v2_tests::AttemptCtxV1L) -> Result<(), String>
+    {
+        let report = validate_block(bytes, 512).map_err(|e| fmt_val_err(e).to_string())?;
+        if report.uses_avx2 || report.byte_len != bytes.len() || report != *expected
+            || !report.sha256.eq_digest(&expected.sha256) || !bytes.ends_with(&[15, 11])
+            || !(2..=4096).contains(&bytes.len()) {
+            return Err("V2 block failed independent validation".into());
+        }
+        let mut arg = DataPage::new()?;
+        arg.replace(std::slice::from_ref(ctx))?;
+        let page = DataPage::new()?;
+        // Same leaf trampoline as V1. Only the exit trap changes in this copy.
+        unsafe {
+            let dst = page.0.cast::<u8>();
+            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len() - 2);
+            dst.add(bytes.len() - 2).write(0xc3);
+            protect_page(page.0, PAGE_EXECUTE_READ)?;
+            if FlushInstructionCache(GetCurrentProcess(), page.0, bytes.len() - 1) == 0 {
+                return Err("V2 FlushInstructionCache failed".into());
+            }
+            let call: unsafe extern "win64" fn(*const crate::v2_tests::AttemptCtxV1L, u64)
+                = std::mem::transmute(page.0);
+            call(arg.0.cast(), 0xfeed_f00d_dead_beef);
+        }
+        Ok(())
     }
 
     pub struct ExecV1Block {
@@ -907,6 +952,22 @@ fn build_workload2() -> (BlockIr, BlockIr) {
 // ============================================================================
 
 fn cmd_verify() -> Result<(), String> {
+    v2_tests::run()?;
+    v2::verify()?;
+    for mode in [false, true] {
+        if !block_ir_v2::lemma_ir_v2_non_vacuous_grid(mode)
+            || !block_ir_v2::lemma_ir_v2_non_vacuous_oob(mode)
+        {
+            return Err(format!("IR V2 grid or invalid target failed, mode={mode}"));
+        }
+    }
+    if !block_ir_v2::lemma_ir_v2_non_vacuous_compact()
+        || !block_ir_v2::lemma_ir_v2_non_vacuous_scan()
+        || !block_ir_v2::lemma_ir_v2_non_vacuous_short_val()
+    {
+        return Err("IR V2 compaction, prefix scan or short value failed".into());
+    }
+    println!("[PASS] IR V2 host witnesses 4096/256/0, uniform and clustered slots, OOB/empty, Compact, Scan, short val");
     println!("=== [blockc verify] Live x86-64 Silicon Differential & Negative Verification ===");
 
     // 1. All 6 ops + Const + ReadCol + wrapping edge stress
@@ -2047,6 +2108,13 @@ fn main() {
         "bench-v1" => bench_v1::run(rest),
         "time-check" => rung3::time_check(rest),
         "emit-kernel-blobs" => kernel_blobs::emit(rest),
+        "emit-kernel-tables" => match rest {
+            [v1, v2] if v1 != v2 => kernel_blobs::emit(std::slice::from_ref(v1))
+                .and_then(|_| v2::emit(std::slice::from_ref(v2))),
+            _ => Err("emit-kernel-tables <v1.rs> <v2.rs> requires two distinct outputs".into()),
+        },
+        "emit-v2-blobs" => v2::emit(rest),
+        "compile-v2" => v2::compile_file(rest),
         "glass" => cli::cmd_glass(rest),
         "trace" => cli::cmd_trace(rest),
         "inspect" => cmd_inspect(),
@@ -2069,7 +2137,7 @@ fn main() {
                 cmd_bench()
             }),
         other => Err(format!(
-            "unknown blockc subcommand `{other}` (expected: verify | test-lang | test-v1 | check | dump | compile | run | run-v1 | bench-v1 | time-check | emit-kernel-blobs | glass | trace | inspect | bench | all)"
+            "unknown blockc subcommand `{other}` (expected: verify | test-lang | test-v1 | check | dump | compile | compile-v2 | run | run-v1 | bench-v1 | time-check | emit-kernel-blobs | emit-v2-blobs | emit-kernel-tables | glass | trace | inspect | bench | all)"
         )),
     };
 

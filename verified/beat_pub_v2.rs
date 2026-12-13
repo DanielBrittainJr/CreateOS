@@ -13,7 +13,10 @@ verus! {
 pub const DOM_V1L: u16 = 5;
 pub const V1L_BLOCK_PAGES: u64 = 8;
 pub const V1L_BLOCKS: usize = 28;
+// code_pfn is the first frame of a single, contiguous executable interval.
+pub const V1L_CODE_SLOTS: usize = 8;
 pub const V1L_SNAP_SLOTS: usize = 2;
+pub const MAX_DECLARED_OUT: usize = 8;
 pub const MAX_RO_RANGES: usize = 8;
 pub const MAX_RW_RANGES: usize = 12;
 pub const MAX_LOGICAL_REGIONS: usize = 16;
@@ -49,6 +52,7 @@ pub struct AttemptPageGrantV2 {
     pub rw_out: [PageRange; 12],
     pub rw_out_count: usize,
     pub declared_out_count: usize,
+    // Legacy loop count echoed at exit. Each mapped capacity is independent.
     pub expected_nrows: usize,
     pub region_lens: [usize; 16],
 }
@@ -79,7 +83,7 @@ pub open spec fn geometry(h: PoolGeom) -> bool {
 pub open spec fn counts(g: AttemptPageGrantV2) -> bool {
     &&& g.ro_in_count <= 8 && g.rw_out_count <= 12 && g.ro_in_count + g.rw_out_count <= 16
     &&& g.declared_out_count <= 8 && g.declared_out_count <= g.rw_out_count
-    &&& 1 <= g.expected_nrows <= 4096
+    &&& g.expected_nrows <= 4096
 }
 
 pub open spec fn total(g: AttemptPageGrantV2) -> int { 4 + g.ro_in_count + g.rw_out_count }
@@ -87,7 +91,8 @@ pub open spec fn total(g: AttemptPageGrantV2) -> int { 4 + g.ro_in_count + g.rw_
 pub open spec fn interval(g: AttemptPageGrantV2, i: int) -> PageRange {
     if i < 4 {
         PageRange { base_pfn: if i == 0 { g.code_pfn } else if i == 1 { g.ctx_pfn }
-            else if i == 2 { g.stack_pfn } else { g.scalar_out_pfn }, page_count: 1 }
+            else if i == 2 { g.stack_pfn } else { g.scalar_out_pfn },
+            page_count: if i == 0 { V1L_CODE_SLOTS as u16 } else { 1 } }
     } else if i < 4 + g.ro_in_count { g.ro_in@[i-4] }
     else { g.rw_out@[i-4-g.ro_in_count] }
 }
@@ -97,7 +102,8 @@ pub fn range_at(g: &AttemptPageGrantV2, i: usize) -> (a: Option<PageRange>)
 {
     if i < 4 {
         Some(PageRange { base_pfn: if i == 0 { g.code_pfn } else if i == 1 { g.ctx_pfn }
-            else if i == 2 { g.stack_pfn } else { g.scalar_out_pfn }, page_count: 1 })
+            else if i == 2 { g.stack_pfn } else { g.scalar_out_pfn },
+            page_count: if i == 0 { V1L_CODE_SLOTS as u16 } else { 1 } })
     } else if i-4 < g.ro_in_count {
         if i-4 < 8 { Some(g.ro_in[i-4]) } else { None }
     } else if i-4-g.ro_in_count < 12 && i-4-g.ro_in_count < g.rw_out_count {
@@ -120,7 +126,7 @@ pub open spec fn aligned(h: PoolGeom, a: PageRange) -> bool {
 }
 
 pub open spec fn shaped(h: PoolGeom, a: PageRange, i: int) -> bool {
-    if i < 4 { a.base_pfn < h.base_pfn || a.base_pfn >= h.base_pfn + 224 }
+    if i < 4 { a.base_pfn + a.page_count <= h.base_pfn || a.base_pfn >= h.base_pfn + 224 }
     else { aligned(h,a) }
 }
 
@@ -155,6 +161,72 @@ pub open spec fn mapped_range(d: AttemptDescriptorV2, r: int) -> PageRange {
     else { d.grant.rw_out@[rank(d.rw_mask,r)] }
 }
 
+pub open spec fn pages_for(n: usize) -> int {
+    if n == 0 { 1 } else { (n + 511) / 512 }
+}
+
+// A published view exposes the canonical prefix. The owner table still
+// reserves the complete pool block indexed by the unchanged base PFN.
+pub open spec fn published_prefix(a: PageRange, n: usize) -> PageRange {
+    PageRange { base_pfn: a.base_pfn, page_count: pages_for(n) as u16 }
+}
+
+fn pages_for_len(n: usize) -> (pages: u16)
+    requires n <= MAX_V1L_ROWS,
+    ensures pages == pages_for(n), 1 <= pages <= 8, n <= pages * 512,
+{
+    if n == 0 { 1 } else { ((n + 511) / 512) as u16 }
+}
+
+// Inverse of rank on the set bits. Sparse RO and RW masks use the same order.
+pub open spec fn spec_region_of(mask: u16, i: int) -> int {
+    choose|r: int| 0 <= r < 16 && marked(mask,r) && rank(mask,r) == i
+}
+
+proof fn rank_order(mask: u16, a: int, b: int)
+    requires 0 <= a < b <= 16, marked(mask,a),
+    ensures rank(mask,a) < rank(mask,b),
+    decreases b-a,
+{
+    if a+1 < b { rank_order(mask,a,b-1); }
+}
+
+pub proof fn lemma_region_of(mask: u16, r: int)
+    requires 0 <= r < 16, marked(mask,r),
+    ensures spec_region_of(mask,rank(mask,r)) == r,
+{
+    let i = rank(mask,r);
+    assert(exists|k: int| 0 <= k < 16 && marked(mask,k) && rank(mask,k) == i);
+    let k = spec_region_of(mask,i);
+    if k < r { rank_order(mask,k,r); }
+    if r < k { rank_order(mask,r,k); }
+}
+
+// Total even for malformed ordinals. Index 16 is never a mapped region.
+pub fn region_of(mask: u16, i: usize) -> (r: usize)
+    ensures r <= 16,
+        i < rank(mask,16) ==> r < 16 && marked(mask,r as int)
+            && rank(mask,r as int) == i && r == spec_region_of(mask,i as int),
+        r == 16 ==> i >= rank(mask,16),
+{
+    let mut r = 0usize;
+    let mut k = 0usize;
+    while r < 16
+        invariant r <= 16, k <= r, k <= i, k == rank(mask,r as int),
+        decreases 16-r,
+    {
+        if (mask >> (r as u16)) & 1 != 0 {
+            if k == i {
+                proof { lemma_region_of(mask,r as int); }
+                return r;
+            }
+            k += 1;
+        }
+        r += 1;
+    }
+    16
+}
+
 pub open spec fn len_ok(d: AttemptDescriptorV2, r: int) -> bool {
     let g = d.grant;
     let lens = g.region_lens@[r];
@@ -162,7 +234,8 @@ pub open spec fn len_ok(d: AttemptDescriptorV2, r: int) -> bool {
         &&& !(marked(d.ro_mask,r) && marked(d.rw_mask,r))
         &&& if marked(d.ro_mask,r) { 0 <= rank(d.ro_mask,r) < g.ro_in_count }
             else { 0 <= rank(d.rw_mask,r) < g.rw_out_count }
-        &&& lens == g.expected_nrows
+        &&& lens <= MAX_V1L_ROWS
+        &&& mapped_range(d,r).page_count == pages_for(lens)
         &&& lens <= mapped_range(d,r).page_count * 512
     } else { lens == 0 }
 }
@@ -235,7 +308,8 @@ fn check_layout(h: PoolGeom, g: &AttemptPageGrantV2) -> (ok: bool)
     {
         let a = range_at(g,i).unwrap();
         if i < 4 {
-            if h.base_pfn <= a.base_pfn && a.base_pfn < h.base_pfn + 224 { return false; }
+            if a.base_pfn < h.base_pfn + 224 && (a.base_pfn >= h.base_pfn
+                || h.base_pfn - a.base_pfn < a.page_count as u64) { return false; }
         } else if block_id(h,a).is_none() { return false; }
         i += 1;
     }
@@ -254,25 +328,17 @@ fn ranges_disjoint(g: &AttemptPageGrantV2) -> (ok: bool)
         decreases n-i,
     {
         let a = range_at(g,i).unwrap();
-        let check_row = |i: usize| -> (ok: bool)
-            requires i < n, n == total(*g), counts(*g), bounded(*g), a == interval(*g,i as int),
-            ensures ok == (forall|y: int| i < y < n ==> apart(a, #[trigger] interval(*g,y))),
+        let mut j = i + 1;
+        while j < n
+            invariant i < j <= n == total(*g), counts(*g), bounded(*g), a == interval(*g,i as int),
+                forall|y: int| i < y < j ==> apart(a, #[trigger] interval(*g,y)),
+            decreases n-j,
         {
-            let mut j = i + 1;
-            let start = j;
-            while j < n
-                invariant i < start, start <= j, n == total(*g), counts(*g), bounded(*g), in_bounds(a),
-                    forall|y: int| start <= y < j ==> apart(a, #[trigger] interval(*g,y)),
-                decreases n-j,
-            {
-                let b = range_at(g,j).unwrap();
-                if !(a.base_pfn + a.page_count as u64 <= b.base_pfn ||
-                    b.base_pfn + b.page_count as u64 <= a.base_pfn) { return false; }
-                j += 1;
-            }
-            true
-        };
-        if !check_row(i) { return false; }
+            let b = range_at(g,j).unwrap();
+            if !(a.base_pfn + a.page_count as u64 <= b.base_pfn ||
+                b.base_pfn + b.page_count as u64 <= a.base_pfn) { return false; }
+            j += 1;
+        }
         i += 1;
     }
     true
@@ -285,7 +351,7 @@ pub fn validate_grant_v2(h: PoolGeom, d: &AttemptDescriptorV2) -> (res: Result<(
     if g.dom_id != DOM_V1L { return Err(PubErrV2::InvalidDomain); }
     if g.ro_in_count > 8 || g.rw_out_count > 12 || g.ro_in_count + g.rw_out_count > 16
         || g.declared_out_count > 8 || g.declared_out_count > g.rw_out_count
-        || g.expected_nrows == 0 || g.expected_nrows > 4096 { return Err(PubErrV2::InvalidCount); }
+        || g.expected_nrows > 4096 { return Err(PubErrV2::InvalidCount); }
     if !check_bounds(g) { return Err(PubErrV2::InvalidPageBounds); }
     if !check_layout(h,g) { return Err(PubErrV2::RangeShape); }
     if !ranges_disjoint(g) { return Err(PubErrV2::PageOverlap); }
@@ -317,7 +383,9 @@ pub fn validate_grant_v2(h: PoolGeom, d: &AttemptDescriptorV2) -> (res: Result<(
                 let v = g.rw_out[rw]; rw += 1; v
             };
             if (lens as u64) > (rg.page_count as u64) * 512 { return Err(PubErrV2::LenMismatch); }
-            if lens != g.expected_nrows { return Err(PubErrV2::LenMismatch); }
+            if lens > MAX_V1L_ROWS { return Err(PubErrV2::LenMismatch); }
+            let pages = if lens == 0 { 1 } else { (lens + 511) / 512 };
+            if rg.page_count as usize != pages { return Err(PubErrV2::LenMismatch); }
         } else if lens != 0 { return Err(PubErrV2::LenMismatch); }
         assert(len_ok(*d,r as int));
         r += 1;
@@ -373,6 +441,7 @@ pub struct AttemptCapV2 {
 pub struct AttemptReceiptV2 {
     auth_gen: u64, pub_id: u64, attempt_id: u64,
     desc: AttemptDescriptorV2, interrupted: bool, fuel_exhausted: bool,
+    out_lens: [usize; 8],
     clean: bool, nrows: usize, ncols: usize, scalar_export: i64, retired: bool,
 }
 
@@ -403,7 +472,7 @@ impl AttemptCapV2 {
 
     pub open spec fn spec_planned_ring3_rights(self, p: u64) -> Rights {
         let g = self.spec_grant();
-        if p == g.code_pfn {
+        if inside(interval(g,0),p) {
             Rights { present: true, user: true, writable: false, executable: true, pat_wc: false, pat_uc: false }
         } else if p == g.ctx_pfn || contains_page(g.ro_in@,g.ro_in_count as int,p) {
             Rights { present: true, user: true, writable: false, executable: false, pat_wc: false, pat_uc: false }
@@ -422,7 +491,7 @@ impl AttemptCapV2 {
     {
         proof { use_type_invariant(self); }
         let g = &self.desc.grant;
-        if p == g.code_pfn { rights(true,false,true) }
+        if p >= g.code_pfn && p - g.code_pfn < V1L_CODE_SLOTS as u64 { rights(true,false,true) }
         else if p == g.ctx_pfn || contains(&g.ro_in,g.ro_in_count,p) { rights(true,false,false) }
         else if p == g.stack_pfn || p == g.scalar_out_pfn || contains(&g.rw_out,g.rw_out_count,p) {
             rights(true,true,false)
@@ -451,10 +520,10 @@ impl AttemptCapV2 {
         Ok(())
     }
 
-    pub fn complete_and_revoke(self, exit: ExitV2) -> (r: AttemptReceiptV2)
+    pub fn complete_and_revoke(self, exit: ExitV2, out_lens: [usize; 8]) -> (r: AttemptReceiptV2)
         ensures r.spec_desc() == self.spec_desc(), r.spec_auth_gen() == self.spec_auth_gen(),
             r.spec_pub_id() == self.spec_pub_id(), r.spec_attempt_id() == self.spec_attempt_id(),
-            !r.spec_retired(), r.spec_interrupted() == (exit == ExitV2::Interrupted),
+            r.spec_out_lens() == out_lens, !r.spec_retired(), r.spec_interrupted() == (exit == ExitV2::Interrupted),
             r.spec_fuel_exhausted() == (exit == ExitV2::FuelExhausted),
             r.spec_clean() == (exit is Clean && self.spec_phase() == AttemptPhaseV2::Active),
             exit is Clean ==> r.spec_nrows() == exit->Clean_nrows && r.spec_ncols() == exit->Clean_ncols
@@ -466,7 +535,7 @@ impl AttemptCapV2 {
         };
         AttemptReceiptV2 { auth_gen: self.auth_gen, pub_id: self.pub_id, attempt_id: self.attempt_id,
             desc: self.desc, interrupted: matches!(exit, ExitV2::Interrupted), fuel_exhausted: matches!(exit, ExitV2::FuelExhausted),
-            clean: active, nrows, ncols, scalar_export, retired: false }
+            clean: active, out_lens, nrows, ncols, scalar_export, retired: false }
     }
 }
 
@@ -483,6 +552,8 @@ impl AttemptReceiptV2 {
     pub fn interrupted(&self) -> (v: bool) ensures v == self.spec_interrupted() { self.interrupted }
     pub closed spec fn spec_fuel_exhausted(self) -> bool { self.fuel_exhausted }
     pub fn fuel_exhausted(&self) -> (v: bool) ensures v == self.spec_fuel_exhausted() { self.fuel_exhausted }
+    pub closed spec fn spec_out_lens(self) -> [usize; 8] { self.out_lens }
+    pub fn out_lens(&self) -> (a: &[usize; 8]) ensures *a == self.spec_out_lens() { &self.out_lens }
     pub closed spec fn spec_nrows(self) -> usize { self.nrows }
     pub fn nrows(&self) -> (v: usize) ensures v == self.spec_nrows() { self.nrows }
     pub closed spec fn spec_ncols(self) -> usize { self.ncols }
@@ -624,7 +695,7 @@ impl SnapViewV2 {
         &&& forall|i: int| 0 <= i < self.nblocks ==> {
             let a = #[trigger] self.out@[i];
             &&& aligned(h,a) && block(h,a) == self.blocks@[i]
-            &&& 1 <= self.lens@[i] <= a.page_count * 512
+            &&& self.lens@[i] <= a.page_count * 512
         }
     }
     pub open spec fn owns(self, m: int) -> bool { listed(self.blocks@,self.nblocks as int,m) }
@@ -703,13 +774,13 @@ fn valid_view(h: PoolGeom, s: &SnapViewV2) -> (ok: bool)
             forall|k: int| 0 <= k < i ==> {
                 let a = #[trigger] s.out@[k];
                 &&& aligned(h,a) && block(h,a) == s.blocks@[k]
-                &&& 1 <= s.lens@[k] <= a.page_count * 512
+                &&& s.lens@[k] <= a.page_count * 512
             },
         decreases s.nblocks-i,
     {
         let a = s.out[i];
         let m = match block_id(h,a) { Some(v) => v, None => return false };
-        if m != s.blocks[i] || s.lens[i] == 0 || s.lens[i] > (a.page_count as u32)*512 { return false; }
+        if m != s.blocks[i] || s.lens[i] > (a.page_count as u32)*512 { return false; }
         let mut j = 0usize;
         while j < i
             invariant j <= i < s.nblocks <= 8, m == s.blocks@[i as int],
@@ -855,6 +926,17 @@ impl PublisherV2 {
     }
 }
 
+// The owner table counts the two snapshots and the entire candidate, including
+// scratch. There is no slack in the 8 + 8 + 12 case.
+pub proof fn lemma_pool_liveness(tracked p: &PublisherV2, need: usize)
+    requires !p.spec_cand_live(), need <= MAX_RW_RANGES,
+    ensures 2 * MAX_DECLARED_OUT + MAX_RW_RANGES <= V1L_BLOCKS,
+        p.spec_free_blocks() == V1L_BLOCKS - p.spec_active().nblocks - p.spec_retained().nblocks,
+        p.spec_free_blocks() >= need,
+{
+    use_type_invariant(p);
+}
+
 pub proof fn lemma_free_capacity(tracked p: &PublisherV2)
     requires !p.spec_cand_live(),
     ensures p.spec_free_blocks() >= 12,
@@ -899,10 +981,11 @@ fn published_range(s: &SnapViewV2, rg: PageRange, n: usize) -> (ok: bool)
     false
 }
 
-pub open spec fn spec_ro_blocks_in_active(p: PublisherV2, g: AttemptPageGrantV2) -> bool {
+pub open spec fn spec_ro_blocks_in_active(p: PublisherV2, d: AttemptDescriptorV2) -> bool {
+    let g = d.grant;
     forall|i: int| 0 <= i < g.ro_in_count ==>
         p.spec_owner()[block(p.spec_geom(),#[trigger] g.ro_in@[i])] == p.spec_active_tag()
-        && published_input(p.spec_active(),g.ro_in@[i],g.expected_nrows)
+        && published_input(p.spec_active(),g.ro_in@[i],g.region_lens@[spec_region_of(d.ro_mask,i)])
 }
 
 // The pool-dependent seventh check follows the six pure layout checks.
@@ -913,9 +996,35 @@ pub open spec fn spec_grant_v2_err(p: PublisherV2, d: AttemptDescriptorV2) -> Op
     else if p.spec_cand_live() { Some(PubErrV2::AttemptAlreadyActive) }
     else if p.spec_active().version != d.base_version { Some(PubErrV2::BaseMismatch) }
     else if p.spec_attempt_id() == u64::MAX || p.spec_active().version == u64::MAX { Some(PubErrV2::VersionOverflow) }
-    else if !spec_ro_blocks_in_active(p,d.grant) || !spec_rw_blocks_were_free(p,d.grant) {
+    else if !spec_ro_blocks_in_active(p,d) || !spec_rw_blocks_were_free(p,d.grant) {
         Some(PubErrV2::BlockBusy)
     } else { None }
+}
+
+// A second alias cannot rescue a nonempty read of an empty column:
+// distinct live entries have distinct blocks. Earlier validation errors
+// retain their priority, including malformed page counts and stale versions.
+pub proof fn lemma_empty_reader_busy(tracked p: &PublisherV2, d: AttemptDescriptorV2, r: int, k: int)
+    requires spec_grant_v2_valid(p.spec_geom(),d), !p.spec_cand_live(),
+        d.base_version == p.spec_active().version, d.base_version < u64::MAX,
+        p.spec_attempt_id() < u64::MAX, 0 <= r < 16, marked(d.ro_mask,r),
+        d.grant.region_lens@[r] > 0, 0 <= k < p.spec_active().nblocks,
+        p.spec_active().out@[k] == mapped_range(d,r), p.spec_active().lens@[k] == 0,
+    ensures spec_grant_v2_err(*p,d) == Some(PubErrV2::BlockBusy),
+{
+    use_type_invariant(p);
+    lemma_region_of(d.ro_mask,r);
+    let s = p.spec_active();
+    let i = rank(d.ro_mask,r);
+    let a = d.grant.ro_in@[i];
+    let n = d.grant.region_lens@[r];
+    assert(len_ok(d,r));
+    if published_input(s,a,n) {
+        let j = choose|j: int| 0 <= j < s.nblocks && s.out@[j] == a && n <= s.lens@[j];
+        assert(s.blocks@[j] == block(p.spec_geom(),a) && s.blocks@[k] == block(p.spec_geom(),a));
+        assert(j == k);
+    }
+    assert(!spec_ro_blocks_in_active(*p,d));
 }
 
 pub closed spec fn candidate_for(p: PublisherV2, d: AttemptDescriptorV2) -> bool {
@@ -930,7 +1039,7 @@ pub open spec fn spec_begin_v2(p: PublisherV2, q: PublisherV2, d: AttemptDescrip
     &&& p.spec_active_tag() == q.spec_active_tag()
     &&& p.spec_active() == q.spec_active() && p.spec_retained() == q.spec_retained()
     &&& spec_grant_v2_valid(p.spec_geom(),d)
-    &&& spec_ro_blocks_in_active(p,d.grant) && spec_rw_blocks_were_free(p,d.grant)
+    &&& spec_ro_blocks_in_active(p,d) && spec_rw_blocks_were_free(p,d.grant)
     &&& forall|i: int| 0 <= i < d.grant.rw_out_count ==>
         q.spec_owner()[block(p.spec_geom(),#[trigger] d.grant.rw_out@[i])] == OWNER_CAND
 }
@@ -990,11 +1099,12 @@ impl PublisherV2 {
                 forall|k: int| 0 <= k < g.ro_in_count ==> aligned(h,#[trigger] g.ro_in@[k]),
                 forall|k: int| 0 <= k < i ==> self.owner@[block(h,#[trigger] g.ro_in@[k])] == b.active,
                 b.current.nblocks <= 8,
-                forall|k: int| 0 <= k < i ==> published_input(b.current,#[trigger] g.ro_in@[k],g.expected_nrows),
+                forall|k: int| 0 <= k < i ==> published_input(b.current,#[trigger] g.ro_in@[k],g.region_lens@[spec_region_of(d.ro_mask,k)]),
             decreases g.ro_in_count-i,
         {
             let m = block_id(h,g.ro_in[i]).unwrap() as usize;
-            if self.owner[m] != b.active || !published_range(&b.current,g.ro_in[i],g.expected_nrows) {
+            let region = region_of(d.ro_mask,i);
+            if self.owner[m] != b.active || !published_range(&b.current,g.ro_in[i],g.region_lens[region]) {
                 return Err(PubErrV2::BlockBusy);
             }
             i += 1;
@@ -1054,7 +1164,7 @@ pub proof fn lemma_no_snap_block_granted_rw(tracked p: &PublisherV2, tracked q: 
 pub proof fn lemma_ro_block_active(tracked p: &PublisherV2, tracked q: &PublisherV2,
     d: AttemptDescriptorV2, i: int)
     requires spec_begin_v2(*p,*q,d), 0 <= i < d.grant.ro_in_count,
-    ensures published_input(p.spec_active(),d.grant.ro_in@[i],d.grant.expected_nrows),
+    ensures published_input(p.spec_active(),d.grant.ro_in@[i],d.grant.region_lens@[spec_region_of(d.ro_mask,i)]),
         q.spec_active().owns(block(p.spec_geom(),d.grant.ro_in@[i])),
         q.spec_owner()[block(p.spec_geom(),d.grant.ro_in@[i])] != OWNER_CAND,
 {
@@ -1139,10 +1249,39 @@ pub enum WithholdReasonV2 { Fault, Interrupted, FuelExhausted, Shape }
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum PublishOutcomeV2 { Rejected, Published, Withheld(WithholdReasonV2) }
 
+pub open spec fn output_capacity(d: AttemptDescriptorV2, i: int) -> usize {
+    d.grant.region_lens@[spec_region_of(d.rw_mask,i)]
+}
+
+pub open spec fn outputs_fit(r: AttemptReceiptV2) -> bool {
+    forall|j: int| 0 <= j < r.spec_desc().grant.declared_out_count ==>
+        #[trigger] r.spec_out_lens()@[j] <= output_capacity(r.spec_desc(),j)
+}
+
+fn check_out_lens(r: &AttemptReceiptV2) -> (ok: bool)
+    requires counts(r.spec_desc().grant), lengths(r.spec_desc()),
+    ensures ok == outputs_fit(*r),
+{
+    let g = &r.desc.grant;
+    let mut j = 0usize;
+    while j < g.declared_out_count
+        invariant *g == r.desc.grant, counts(*g), lengths(r.desc), j <= g.declared_out_count,
+            forall|i: int| 0 <= i < j ==> #[trigger] r.out_lens@[i] <= output_capacity(r.desc,i),
+        decreases g.declared_out_count-j,
+    {
+        let region = region_of(r.desc.rw_mask,j);
+        assert(output_capacity(r.spec_desc(),j as int) == g.region_lens@[region as int]);
+        assert(r.spec_out_lens()@[j as int] == r.out_lens@[j as int]);
+        if r.out_lens[j] > g.region_lens[region] { return false; }
+        j += 1;
+    }
+    true
+}
+
 pub open spec fn publishable(r: AttemptReceiptV2) -> bool {
     let g = r.spec_desc().grant;
     r.spec_clean() && !r.spec_interrupted() && !r.spec_fuel_exhausted()
-        && r.spec_nrows() == g.expected_nrows && r.spec_ncols() == g.declared_out_count
+        && r.spec_nrows() == g.expected_nrows && r.spec_ncols() == g.declared_out_count && outputs_fit(r)
 }
 
 pub open spec fn spec_published(p: PublisherV2, q: PublisherV2, r: AttemptReceiptV2) -> bool {
@@ -1155,12 +1294,46 @@ pub open spec fn spec_published(p: PublisherV2, q: PublisherV2, r: AttemptReceip
     &&& (p.spec_leases(p.spec_active_tag()) > 0 ==> q.spec_retained() == p.spec_active())
     &&& (p.spec_leases((3-p.spec_active_tag()) as u8) > 0 ==> q.spec_retained() == p.spec_retained())
     &&& forall|i: int| 0 <= i < a.nblocks ==> {
-        &&& #[trigger] a.out@[i] == g.rw_out@[i]
-        &&& a.lens@[i] == g.expected_nrows
+        &&& #[trigger] a.out@[i] == published_prefix(g.rw_out@[i],r.spec_out_lens()@[i])
+        &&& a.lens@[i] == r.spec_out_lens()@[i]
         &&& a.blocks@[i] == block(p.spec_geom(),g.rw_out@[i])
     }
     &&& forall|i: int| g.declared_out_count <= i < g.rw_out_count ==>
         q.spec_owner()[block(p.spec_geom(),#[trigger] g.rw_out@[i])] == OWNER_FREE
+}
+
+// Exact policy for every canonical read at a published base. Reading
+// the full compacted length always succeeds at this check. No different
+// snapshot entry can lend rows to a request past that length.
+pub proof fn lemma_compacted_reread(p: PublisherV2, q: PublisherV2, receipt: AttemptReceiptV2,
+    j: int, n: usize)
+    requires spec_published(p,q,receipt), 0 <= j < q.spec_active().nblocks, n <= MAX_V1L_ROWS,
+    ensures ({
+        let a = receipt.spec_desc().grant.rw_out@[j];
+        let len = receipt.spec_out_lens()@[j];
+        let s = q.spec_active();
+        &&& s.out@[j].base_pfn == a.base_pfn && s.out@[j].page_count == pages_for(len)
+        &&& published_input(s,published_prefix(a,len),len)
+        &&& (published_input(s,published_prefix(a,n),n) <==>
+            n <= len && pages_for(n) == pages_for(len))
+    }),
+{
+    let a = receipt.spec_desc().grant.rw_out@[j];
+    let len = receipt.spec_out_lens()@[j];
+    let s = q.spec_active();
+    assert(s.out@[j] == published_prefix(a,len));
+    assert(len <= MAX_V1L_ROWS);
+    assert(published_input(s,published_prefix(a,len),len));
+    let b = published_prefix(a,n);
+    if published_input(s,b,n) {
+        let k = choose|k:int| 0 <= k < s.nblocks && s.out@[k] == b && n <= s.lens@[k];
+        assert(s.blocks@[k] == block(q.spec_geom(),b));
+        assert(s.blocks@[j] == block(q.spec_geom(),a));
+        assert(k == j);
+    } else if n <= len && pages_for(n) == pages_for(len) {
+        assert(s.out@[j] == b);
+        assert(false);
+    }
 }
 
 pub open spec fn spec_withheld(p: PublisherV2, q: PublisherV2) -> bool {
@@ -1209,13 +1382,13 @@ impl PublisherV2 {
     }
 
     fn make_view(&self, r: &AttemptReceiptV2) -> (s: SnapViewV2)
-        requires self.matches_receipt(*r),
+        requires self.matches_receipt(*r), outputs_fit(*r),
         ensures s.valid(self.spec_geom()), s.version == self.spec_active().version+1,
             s.cursor == r.spec_desc().beat_id, s.scalar == r.spec_scalar_export(),
             s.nblocks == r.spec_desc().grant.declared_out_count,
             forall|i: int| 0 <= i < s.nblocks ==> {
-                &&& #[trigger] s.out@[i] == r.spec_desc().grant.rw_out@[i]
-                &&& s.lens@[i] == r.spec_desc().grant.expected_nrows
+                &&& #[trigger] s.out@[i] == published_prefix(r.spec_desc().grant.rw_out@[i],r.spec_out_lens()@[i])
+                &&& s.lens@[i] == r.spec_out_lens()@[i]
                 &&& s.blocks@[i] == self.book.cand.blocks@[i]
             },
     {
@@ -1230,25 +1403,32 @@ impl PublisherV2 {
         s.nblocks = g.declared_out_count as u8;
         let mut i = 0usize;
         while i < g.declared_out_count
-            invariant counts(*g), i <= g.declared_out_count, s.nblocks == g.declared_out_count,
+            invariant *g == r.desc.grant, lengths(r.desc), outputs_fit(*r),
+                counts(*g), i <= g.declared_out_count, s.nblocks == g.declared_out_count,
                 s.version == b.current.version+1, s.cursor == r.desc.beat_id, s.scalar == r.scalar_export,
                 forall|k: int| 0 <= k < i ==> {
-                    &&& s.out@[k] == #[trigger] g.rw_out@[k]
-                    &&& s.lens@[k] == g.expected_nrows
+                    &&& #[trigger] s.out@[k] == published_prefix(g.rw_out@[k],r.out_lens@[k])
+                    &&& s.lens@[k] == r.out_lens@[k]
                     &&& s.blocks@[k] == b.cand.blocks@[k]
                 },
             decreases g.declared_out_count-i,
         {
             let ghost prev = s;
             s.blocks[i] = b.cand.blocks[i];
-            s.out[i] = g.rw_out[i];
-            s.lens[i] = g.expected_nrows as u32;
+            proof {
+                lemma_rw_capacity(r.desc,i as int);
+                assert(r.spec_out_lens()@[i as int] <= output_capacity(r.desc,i as int));
+                assert(r.out_lens@[i as int] <= MAX_V1L_ROWS);
+            }
+            s.out[i] = PageRange { base_pfn: g.rw_out[i].base_pfn,
+                page_count: pages_for_len(r.out_lens[i]) };
+            s.lens[i] = r.out_lens[i] as u32;
             assert forall|k: int| 0 <= k < i+1 implies {
-                &&& s.out@[k] == #[trigger] g.rw_out@[k]
-                &&& s.lens@[k] == g.expected_nrows
+                &&& #[trigger] s.out@[k] == published_prefix(g.rw_out@[k],r.out_lens@[k])
+                &&& s.lens@[k] == r.out_lens@[k]
                 &&& s.blocks@[k] == b.cand.blocks@[k]
             } by {
-                if k < i { assert(prev.out@[k] == g.rw_out@[k]); }
+                if k < i { assert(prev.out@[k] == published_prefix(g.rw_out@[k],r.out_lens@[k])); }
             }
             i += 1;
         }
@@ -1256,20 +1436,60 @@ impl PublisherV2 {
             assert forall|k: int| 0 <= k < s.nblocks implies {
                 let a = #[trigger] s.out@[k];
                 &&& aligned(b.geom,a) && block(b.geom,a) == s.blocks@[k]
-                &&& 1 <= s.lens@[k] <= a.page_count * 512
+                &&& s.lens@[k] <= a.page_count * 512
             } by {
                 assert(aligned(b.geom,g.rw_out@[k]));
-                assert(s.out@[k] == g.rw_out@[k]);
-                assert(s.lens@[k] == g.expected_nrows);
+                assert(s.out@[k] == published_prefix(g.rw_out@[k],r.out_lens@[k]));
+                assert(s.lens@[k] == r.out_lens@[k]);
                 assert(s.blocks@[k] == b.cand.blocks@[k]);
                 assert(block(b.geom,g.rw_out@[k]) == b.cand.blocks@[k]);
                 lemma_rw_capacity(r.desc,k);
+                assert(r.spec_out_lens()@[k] <= output_capacity(r.desc,k));
+            }
+            assert forall|k: int| 0 <= k < s.nblocks implies {
+                &&& #[trigger] s.out@[k] == published_prefix(r.spec_desc().grant.rw_out@[k],r.spec_out_lens()@[k])
+                &&& s.lens@[k] == r.spec_out_lens()@[k]
+                &&& s.blocks@[k] == self.book.cand.blocks@[k]
+            } by {
+                assert(k < i);
+                assert(s.out@[k] == published_prefix(g.rw_out@[k],r.out_lens@[k]));
+                assert(s.lens@[k] == r.out_lens@[k]);
+                assert(s.blocks@[k] == b.cand.blocks@[k]);
             }
             assert forall|k: int| 0 <= k < s.nblocks implies s.blocks@[k] == b.cand.blocks@[k] by {
-                assert(s.out@[k] == g.rw_out@[k]);
+                assert(s.out@[k] == published_prefix(g.rw_out@[k],r.out_lens@[k]));
             }
+            assert(s.valid(b.geom));
         }
         s
+    }
+
+    fn discard_candidate(&mut self)
+        ensures spec_withheld(*old(self),*final(self)),
+    {
+        proof { use_type_invariant(&*self); }
+        let cand = Candidate::empty();
+        *self = Self::from_book(Book { cand, ..self.book });
+        assert forall|m: int| 0 <= m < 28 implies #[trigger] self.owner@[m] ==
+            (if old(self).owner@[m] == OWNER_CAND { OWNER_FREE } else { old(self).owner@[m] }) by {
+            assert(!cand.owns(m));
+        }
+    }
+
+    // Consume only the matching pending token. A refused caller still owns
+    // the token and can finish a dispatched attempt through revoke.
+    pub fn abort_attempt(&mut self, cap: AttemptCapV2) -> (res: Result<(),AttemptCapV2>)
+        ensures res.is_ok() == (cap.spec_phase() == AttemptPhaseV2::Pending
+            && old(self).spec_cand_live() && cap.spec_auth_gen() == old(self).spec_auth_gen()
+            && cap.spec_pub_id() == old(self).spec_pub_id() && cap.spec_attempt_id() == old(self).spec_attempt_id()),
+            res.is_err() ==> *final(self) == *old(self) && res->Err_0 == cap,
+            res.is_ok() ==> spec_withheld(*old(self),*final(self)),
+    {
+        if !matches!(cap.phase, AttemptPhaseV2::Pending) || !self.book.cand.live
+            || cap.auth_gen != self.book.auth_gen || cap.pub_id != self.book.pub_id
+            || cap.attempt_id != self.book.attempt_id { return Err(cap); }
+        self.discard_candidate();
+        Ok(())
     }
 
     pub fn publish_or_withhold_attempt(&mut self, r: AttemptReceiptV2) -> (out: PublishOutcomeV2)
@@ -1280,21 +1500,39 @@ impl PublisherV2 {
             out == PublishOutcomeV2::Published ==> spec_published(*old(self),*final(self),r),
             out is Withheld ==> spec_withheld(*old(self),*final(self)),
     {
+        match self.commit_attempt_v2(r) {
+            Ok(out) => out,
+            Err(_) => PublishOutcomeV2::Withheld(WithholdReasonV2::Shape),
+        }
+    }
+
+    pub fn commit_attempt_v2(&mut self, r: AttemptReceiptV2) -> (res: Result<PublishOutcomeV2,PubErrV2>)
+        ensures final(self).spec_inv(),
+            (res == Ok(PublishOutcomeV2::Rejected)) == !old(self).matches_receipt(r),
+            res == Ok(PublishOutcomeV2::Rejected) ==> *final(self) == *old(self),
+            res.is_err() == (old(self).matches_receipt(r) && r.spec_clean() && !outputs_fit(r)),
+            res.is_err() ==> res == Err(PubErrV2::LenMismatch) && spec_withheld(*old(self),*final(self)),
+            (res == Ok(PublishOutcomeV2::Published)) == (old(self).matches_receipt(r) && publishable(r)),
+            res == Ok(PublishOutcomeV2::Published) ==> spec_published(*old(self),*final(self),r),
+            res.is_ok() && res->Ok_0 is Withheld ==> spec_withheld(*old(self),*final(self)),
+            old(self).matches_receipt(r) && !r.spec_clean() && r.spec_fuel_exhausted() && !r.spec_interrupted()
+                ==> res == Ok(PublishOutcomeV2::Withheld(WithholdReasonV2::FuelExhausted)),
+    {
         proof { use_type_invariant(&*self); }
-        if !self.matches(&r) { return PublishOutcomeV2::Rejected; }
+        if !self.matches(&r) { return Ok(PublishOutcomeV2::Rejected); }
         let b = self.book;
         let g = &r.desc.grant;
         let cand = Candidate::empty();
+        if r.clean && !check_out_lens(&r) {
+            self.discard_candidate();
+            return Err(PubErrV2::LenMismatch);
+        }
         if !r.clean || r.interrupted || r.fuel_exhausted || r.nrows != g.expected_nrows
             || r.ncols != g.declared_out_count {
-            *self = Self::from_book(Book { cand, ..b });
-            assert forall|m: int| 0 <= m < 28 implies #[trigger] self.owner@[m] ==
-                (if old(self).owner@[m] == OWNER_CAND { OWNER_FREE } else { old(self).owner@[m] }) by {
-                assert(!cand.owns(m));
-            }
-            return PublishOutcomeV2::Withheld(if r.interrupted { WithholdReasonV2::Interrupted }
+            self.discard_candidate();
+            return Ok(PublishOutcomeV2::Withheld(if r.interrupted { WithholdReasonV2::Interrupted }
                 else if r.fuel_exhausted { WithholdReasonV2::FuelExhausted }
-                else if !r.clean { WithholdReasonV2::Fault } else { WithholdReasonV2::Shape });
+                else if !r.clean { WithholdReasonV2::Fault } else { WithholdReasonV2::Shape }));
         }
         let current = self.make_view(&r);
         let keep = b.nleases > 0 && b.pinned != b.active;
@@ -1303,7 +1541,7 @@ impl PublisherV2 {
         proof {
             assert forall|m: int| current.owns(m) implies !retained.owns(m) by {
                 let k = choose|k: int| 0 <= k < current.nblocks && current.blocks@[k] == m;
-                assert(current.out@[k] == g.rw_out@[k]);
+                assert(current.out@[k] == published_prefix(g.rw_out@[k],r.spec_out_lens()@[k]));
                 assert(b.cand.owns(m));
             }
         }
@@ -1314,7 +1552,7 @@ impl PublisherV2 {
             assert(b.cand.owns(m));
             if current.owns(m) {
                 let k = choose|k: int| 0 <= k < current.nblocks && current.blocks@[k] == m;
-                assert(current.out@[k] == g.rw_out@[k]);
+                assert(current.out@[k] == published_prefix(g.rw_out@[k],r.spec_out_lens()@[k]));
                 assert(b.cand.blocks@[k] != b.cand.blocks@[i]);
             }
             assert(!cand.owns(m));
@@ -1322,16 +1560,18 @@ impl PublisherV2 {
         // Instantiate both views at the same output index. Do not rely on
         // cross-trigger inference between the candidate and snapshot arrays.
         assert forall|i: int| 0 <= i < current.nblocks implies {
-            &&& #[trigger] current.out@[i] == g.rw_out@[i]
-            &&& current.lens@[i] == g.expected_nrows
+            &&& #[trigger] current.out@[i] == published_prefix(g.rw_out@[i],r.spec_out_lens()@[i])
+            &&& current.lens@[i] == r.spec_out_lens()@[i]
             &&& current.blocks@[i] == block(b.geom,g.rw_out@[i])
         } by {
-            assert(current.out@[i] == g.rw_out@[i]);
+            assert(current.out@[i] == published_prefix(g.rw_out@[i],r.spec_out_lens()@[i]));
             assert(current.blocks@[i] == b.cand.blocks@[i]);
             assert(b.cand.blocks@[i] == block(b.geom,g.rw_out@[i]));
         }
+        assert(outputs_fit(r));
+        assert(publishable(r));
         assert(spec_published(*old(self),*self,r));
-        PublishOutcomeV2::Published
+        Ok(PublishOutcomeV2::Published)
     }
 }
 
@@ -1346,9 +1586,11 @@ proof fn rank_index(mask: u16, r: int, i: int) -> (k: int)
 
 proof fn lemma_rw_capacity(d: AttemptDescriptorV2, i: int)
     requires lengths(d), 0 <= i < d.grant.rw_out_count,
-    ensures d.grant.expected_nrows <= d.grant.rw_out@[i].page_count * 512,
+    ensures output_capacity(d,i) <= d.grant.rw_out@[i].page_count * 512,
+        output_capacity(d,i) <= MAX_V1L_ROWS,
 {
     let k = rank_index(d.rw_mask,16,i);
+    lemma_region_of(d.rw_mask,k);
     assert(len_ok(d,k));
 }
 
@@ -1391,6 +1633,7 @@ pub proof fn lemma_publish_preserves_inv(p: PublisherV2, q: PublisherV2, r: Atte
 }
 }
 
+const _: () = assert!(2 * MAX_DECLARED_OUT + MAX_RW_RANGES <= V1L_BLOCKS);
 const _: () = assert!(core::mem::size_of::<PageRange>() < 1024);
 const _: () = assert!(core::mem::size_of::<PoolGeom>() < 1024);
 const _: () = assert!(core::mem::size_of::<AttemptPageGrantV2>() < 1024);

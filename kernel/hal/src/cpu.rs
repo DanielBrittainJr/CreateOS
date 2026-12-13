@@ -4,7 +4,7 @@
 
 use core::arch::asm;
 use core::ptr;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use boot_guards::{
     check_platform_assurance, compute_spec_ctrl_mask, compute_t8_control_regs,
@@ -102,6 +102,33 @@ pub fn rdtsc_serialized() -> TscTicks {
     let ticks = rdtsc_now();
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     ticks
+}
+
+/// Cache capacities reported by this logical CPU, in KiB (0 = unavailable).
+/// Intel SDM 093 Vol. 1 Table 21-14, CPUID.04H. A VM reports its guest model.
+pub fn cache_sizes_kib() -> (u64, u64) {
+    let (mut l1d, mut l2) = (0, 0);
+    if cpuid(0, 0).0 >= 4 {
+        for subleaf in 0..16 {
+            let (a, b, c, _) = cpuid(4, subleaf);
+            let target = match (a & 31, (a >> 5) & 7) {
+                (0, _) => break,
+                (1, 1) => &mut l1d,
+                (3, 2) => &mut l2,
+                _ => continue,
+            };
+            // All four fields are encoded minus one. Widen before adding.
+            let ways = (b >> 22) as u64 + 1;
+            let partitions = ((b >> 12) & 1023) as u64 + 1;
+            let line = (b & 4095) as u64 + 1;
+            let sets = c as u64 + 1;
+            let bytes = ways.saturating_mul(partitions).saturating_mul(line).saturating_mul(sets);
+            if bytes % 1024 == 0 {
+                *target = bytes / 1024;
+            }
+        }
+    }
+    (l1d, l2)
 }
 
 pub fn has_ibpb() -> bool {
@@ -389,8 +416,47 @@ pub(crate) unsafe fn maybe_qemu_shutdown() {
     }
 }
 
+// Both entries are terminal. Never release this latch, including during
+// serial output, the framebuffer stores, the optical hold or reset.
+static HALT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+unsafe fn enter_fatal() {
+    if HALT_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+        if ptr::read_volatile(ptr::addr_of!(IS_HYPERVISOR_GLOBAL)) {
+            halt_forever();
+        }
+        bare_metal_reboot_cf9();
+    }
+}
+
+// Keep the painter and its locals off the IST and nested paths. Require
+// the exact live kernel root even if the KPTI stub already switched CR3.
+#[inline(never)]
+unsafe fn try_fatal_display(msg: &str, allow_hypervisor: bool) {
+    if DISPLAY_STATE.load(Ordering::Acquire) != 2 {
+        return;
+    }
+    let kernel = ptr::read_volatile(ptr::addr_of!(crate::kpti::KPTI_GDT_PAGE.kernel_cr3));
+    if kernel == 0 || read_cr3() != kernel {
+        return;
+    }
+    if let Some((g, hz, hv)) = ptr::read(ptr::addr_of!(FATAL_DISPLAY)) {
+        if (!hv || allow_hypervisor) && hz > 0 && hz <= u64::MAX / 9
+            && crate::ring3::paint_fatal_bar(g, msg)
+        {
+            hold_and_cold_reboot(hz);
+        }
+    }
+}
+
+// Only the separate QEMU write-protection probe exercises the optical
+// hold under a hypervisor. Ordinary planted faults keep their QMP shutdown.
+const QEMU_CRIMSON_TEST: bool = cfg!(all(plant_wp_fault, qemu_crimson_test));
+
 #[no_mangle]
 pub unsafe extern "efiapi" fn kernel_exception_halt(vec: u64, err: u64, rip: u64, cr2: u64) -> ! {
+    enter_fatal();
     asm!("cli", options(nomem, nostack));
     serial_str("\nFATAL EXCEPTION vec=");
     serial_dec(vec);
@@ -401,8 +467,17 @@ pub unsafe extern "efiapi" fn kernel_exception_halt(vec: u64, err: u64, rip: u64
     serial_str(" cr2=");
     serial_hex(cr2);
     serial_str("\n");
-    maybe_qemu_shutdown();
-    halt_forever();
+    if !QEMU_CRIMSON_TEST {
+        maybe_qemu_shutdown();
+        if ptr::read_volatile(ptr::addr_of!(IS_HYPERVISOR_GLOBAL)) {
+            halt_forever();
+        }
+    }
+    // NMI, double fault and machine check use one-page IST stacks.
+    if !matches!(vec, 2 | 8 | 18) {
+        try_fatal_display("FATAL: kernel exception\n", QEMU_CRIMSON_TEST);
+    }
+    bare_metal_reboot_cf9();
 }
 
 // ---------------------------------------------------------------------------
@@ -451,15 +526,10 @@ pub(crate) fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
 
 #[inline(never)]
 pub(crate) unsafe fn fatal_halt(msg: &str) -> ! {
+    enter_fatal();
     serial_str(msg);
     maybe_qemu_shutdown();
-    if DISPLAY_STATE.load(Ordering::Acquire) == 2 {
-        if let Some((g, hz, false)) = ptr::read(ptr::addr_of!(FATAL_DISPLAY)) {
-            if hz > 0 && hz <= u64::MAX / 9 && crate::ring3::paint_fatal_bar(g, msg) {
-                hold_and_cold_reboot(hz);
-            }
-        }
-    }
+    try_fatal_display(msg, false);
     halt_forever();
 }
 

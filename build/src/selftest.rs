@@ -24,7 +24,7 @@ use crate::runner::{
     run_command_with_timeout, try_restore_cache_ex, VerusRunResult,
 };
 use crate::sha256::{digest_to_key, sha256_bytes, to_hex};
-use crate::{enforce_cost, run_parallel_batch, Base12Snapshot, ProofSnapshot, PUB_V2_DEPS, SYS_V2_DEPS, RW2_DEPS, SYS_V1_DEPS};
+use crate::{ISA_V2_DEPS, OPS_V2_DEPS, enforce_cost, run_parallel_batch, Base12Snapshot, ProofSnapshot, PUB_V2_DEPS, SYS_V2_DEPS, RW2_DEPS, SYS_V1_DEPS};
 
 pub struct SnapshotReceivers {
     pub base12: Receiver<Arc<Base12Snapshot>>,
@@ -97,7 +97,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 16] = [
+const CANARIES: [Canary; 34] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -267,10 +267,11 @@ const CANARIES: [Canary; 16] = [
         krate: "beat_pub_v2",
         deps: PUB_V2_DEPS,
         scope: None,
-        target: "ranges_disjoint",
-        diagnostic: "unable to prove post-condition of closure",
-        auxiliary: 2,
-        edits: &[("ranges_disjoint", "let mut j = i + 1;", "let mut j = i + 2;")],
+        target: "validate_grant_v2",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 1,
+        edits: &[("validate_grant_v2", "if !ranges_disjoint(g) { return Err(PubErrV2::PageOverlap); }",
+            "if !ranges_disjoint(g) { return Ok(()); }")],
     },
     Canary {
         name: "M14",
@@ -302,6 +303,192 @@ const CANARIES: [Canary; 16] = [
         diagnostic: "postcondition not satisfied",
         auxiliary: 1,
         edits: &[("lemma_f2_v1l_non_vacuous", "&& d.0[0][0] == 2", "&& d.0[0][0] == 3")],
+    },
+    Canary {
+        name: "M17",
+        krate: "beat_pub_v2",
+        deps: PUB_V2_DEPS,
+        scope: None,
+        target: "published_range",
+        diagnostic: "assertion failed",
+        auxiliary: 1,
+        edits: &[("published_range", "&& n <= s.lens[k] as usize",
+            "&& (s.lens[k] == 0 || n <= s.lens[k] as usize)")],
+    },
+    Canary {
+        name: "M18",
+        krate: "beat_pub_v2",
+        deps: PUB_V2_DEPS,
+        scope: None,
+        target: "check_out_lens",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 1,
+        edits: &[("check_out_lens", "if r.out_lens[j] > g.region_lens[region] { return false; }",
+            "if r.out_lens[j] > g.region_lens[region] { return true; }")],
+    },
+    Canary {
+        name: "M20",
+        krate: "block_ir_v2",
+        deps: &["block_ir_v1"],
+        scope: None,
+        target: "combine_value",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("combine_value", "    eval_red(op,old_value,v)", "    v")],
+    },
+    Canary {
+        name: "M21",
+        krate: "block_ir_v2",
+        deps: &["block_ir_v1"],
+        scope: None,
+        target: "scatter_value",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("scatter_value", "else { red_identity(op) }", "else if matches!(op,RedOp::MinS) { 0i64 } else { red_identity(op) }")],
+    },
+    Canary {
+        name: "M22",
+        krate: "block_ir_v2",
+        deps: &["block_ir_v1"],
+        scope: None,
+        target: "may_append",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("may_append", "flag != 0 && out_n < cap\n}", "flag != 0\n}")],
+    },
+    Canary {
+        name: "M25",
+        krate: "block_ir_v2",
+        deps: &["block_ir_v1"],
+        scope: None,
+        target: "prior",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("prior", "if valid { previous } else { -1i64 }\n}", "if valid { previous } else { 0i64 }\n}")],
+    },
+    Canary {
+        name: "M26",
+        krate: "block_ir_v2",
+        deps: &["block_ir_v1"],
+        scope: None,
+        target: "scan_word",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("scan_word", "else { red_identity(op) }", "else { 0i64 }")],
+    },
+    Canary {
+        name: "M32",
+        krate: "block_ir_v2",
+        deps: &["block_ir_v1"],
+        scope: None,
+        target: "fill_fetch_tail",
+        diagnostic: "assertion failed",
+        auxiliary: 1,
+        edits: &[("fill_fetch_tail", "while j < p.len", "while j < p.len && false")],
+    },
+    Canary {
+        name: "M19",
+        krate: "block_emit_v2_ops",
+        deps: OPS_V2_DEPS,
+        scope: None,
+        target: "mask_condition",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("mask_condition", "let op=SetB;", "let op=SetL;")],
+    },
+    Canary {
+        name: "M27",
+        krate: "block_emit_v2_ops",
+        deps: OPS_V2_DEPS,
+        scope: None,
+        target: "compact_body",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[
+            ("compact_body", "Short(Eq,p+8)", "Imm(Cmp,A,0)"),
+            ("compact_body", "Short(AboveEq,p+8)", "Imm(Cmp,D,0)"),
+        ],
+    },
+    Canary {
+        name: "M29",
+        krate: "block_emit_v2_ops",
+        deps: OPS_V2_DEPS,
+        scope: None,
+        target: "clamp_code",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("clamp_code", "Cmov(true,to,D),Stack", "Rr(Mov,to,to),Stack")],
+    },
+    Canary {
+        name: "M28",
+        krate: "beat_pub_v2",
+        deps: PUB_V2_DEPS,
+        scope: None,
+        target: "make_view",
+        diagnostic: "assertion failed",
+        auxiliary: 1,
+        edits: &[("make_view", "s.lens[i] = r.out_lens[i] as u32;",
+            "s.lens[i] = g.region_lens[region_of(r.desc.rw_mask,i)] as u32;")],
+    },
+    Canary {
+        name: "N2",
+        krate: "beat_pub_v2",
+        deps: PUB_V2_DEPS,
+        scope: None,
+        target: "abort_attempt",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("abort_attempt", "!matches!(cap.phase, AttemptPhaseV2::Pending) || ", "")],
+    },
+    Canary {
+        name: "M30a",
+        krate: "system_isolation_v2",
+        deps: SYS_V2_DEPS,
+        scope: Some("resident"),
+        target: "can_begin_load",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("can_begin_load", "!linked && mapped.is_none()\n}", "mapped.is_none()\n}")],
+    },
+    Canary {
+        name: "M30b",
+        krate: "system_isolation_v2",
+        deps: SYS_V2_DEPS,
+        scope: Some("resident"),
+        target: "accept_seal",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("accept_seal", "&& r.sha256.eq_digest(&s.active_sha256())", "")],
+    },
+    Canary {
+        name: "M30c",
+        krate: "system_isolation_v2",
+        deps: SYS_V2_DEPS,
+        scope: Some("resident"),
+        target: "can_map_chunk",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("can_map_chunk", "matches!(slot, Slot::Sealed { .. })", "!matches!(slot, Slot::Loading)")],
+    },
+    Canary {
+        name: "M31a",
+        krate: "system_isolation_v2",
+        deps: SYS_V2_DEPS,
+        scope: Some("v1l_audit"),
+        target: "audit_pte_ft",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("audit_pte_ft", "allowed_rights(view, ft)", "allowed_rights(view, FrameType::Unused)")],
+    },
+    Canary {
+        name: "M31b",
+        krate: "system_isolation_v2",
+        deps: SYS_V2_DEPS,
+        scope: Some("v1l_audit"),
+        target: "audit_pte_ft",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("audit_pte_ft", "pte == expected", "(pte & !cap_pt::PTE_XD) == (expected & !cap_pt::PTE_XD)")],
     },
 ];
 
@@ -453,7 +640,7 @@ fn scoped_mutations(
         return Err(errors.join("\n"));
     }
     println!(
-        "PASS [9c] M1-M{} twins and targeted SMT failures ({}ms)", CANARIES.len(),
+        "PASS [9c] M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 twins and targeted SMT failures ({}ms)",
         start.elapsed().as_millis()
     );
     Ok(())
@@ -625,6 +812,26 @@ pub fn run_self_test_ex(
         let img_key = digest_to_key(&sha256_bytes(b"bootx64-efi-v1"));
         let wrong_img_key = digest_to_key(&sha256_bytes(b"bootx64-efi-TAMPERED"));
 
+        // All ten original verdicts together must still fail without the
+        // two additional Oracle 9 checkpoints. Each must have its own digest.
+        let mut suite = release_gate::RuntimeOracleSuite::new(img_key);
+        let key = |i: u8| digest_to_key(&sha256_bytes(&[i]));
+        for i in 0..release_gate::ORACLE_SLOT_COUNT {
+            if !suite.record_named_slot(i, if i == 0 { img_key } else { key(i as u8) }, true) {
+                return Err("FAIL: named oracle control rejected".into());
+            }
+        }
+        if suite.all_verified_for(img_key) || suite.record_v1l_mixed(img_key, true)
+            || suite.record_v1l_mixed(key(8), true) || suite.record_v1l_mixed(key(10), false)
+            || suite.all_verified_for(img_key) || !suite.record_v1l_mixed(key(10), true)
+            || suite.all_verified_for(img_key) || suite.record_v1l_mixed(key(11), true)
+            || suite.record_v1l_flagship(img_key, true) || suite.record_v1l_flagship(key(8), true)
+            || suite.record_v1l_flagship(key(10), true) || suite.record_v1l_flagship(key(11), false)
+            || suite.all_verified_for(img_key) || !suite.record_v1l_flagship(key(11), true)
+            || !suite.all_verified_for(img_key) || suite.record_v1l_flagship(key(12), true) {
+            return Err("FAIL: mixed or flagship V1L freeze verdict or binding".into());
+        }
+        println!("PASS Oracle 9 mixed and flagship freezes required, failed, duplicate and reused digests rejected");
         let mut sg = Gate::new(src_key, 1);
         let mut ig = Gate::new(img_key, 1);
         sg.add_required();
@@ -1439,12 +1646,15 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         ];
         // Base12 is the early handoff. The full Base14 canary also needs these dependencies.
         // and overlapped runs. Only the former needs to produce these artifacts.
-        let v1_crates: [(&str, usize, &[&str]); 8] = [
+        let v1_crates: [(&str, usize, &[&str]); 11] = [
             ("block_ir_v1", floor("block_ir_v1")?, &[]),
+            ("block_ir_v2", floor("block_ir_v2")?, &["block_ir_v1"]),
             ("beat_pub", floor("beat_pub")?, &["cap_pt"]),
             ("block_rewrite_v1", floor("block_rewrite_v1")?, &["block_ir_v1"]),
             ("block_algebra_v1", floor("block_algebra_v1")?, &["block_ir_v1"]),
             ("block_emit_v1", floor("block_emit_v1")?, &["block_ir_v1", "sha256", "validator"]),
+            ("block_emit_v2_isa", floor("block_emit_v2_isa")?, ISA_V2_DEPS),
+            ("block_emit_v2_ops", floor("block_emit_v2_ops")?, OPS_V2_DEPS),
             ("block_q16_v2", floor("block_q16_v2")?, &["block_ir_v1"]),
             ("block_rewrite_v2", floor("block_rewrite_v2")?, RW2_DEPS),
             ("system_isolation_v1", floor("system_isolation_v1")?, SYS_V1_DEPS),
@@ -1488,7 +1698,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                         )
                     })
                     .collect();
-                let threads = matches!(cname, "block_ir_v1" | "block_emit_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2" | "system_isolation_v2")
+                let threads = matches!(cname, "block_ir_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_emit_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2" | "system_isolation_v2")
                     .then_some(crate::DEFAULT_V1_THREADS);
                 let rb = prove_verus_crate_ex(
                     lock,
@@ -1528,6 +1738,9 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "extern crate system_isolation;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate system_isolation_v2;\n",
+                "extern crate block_ir_v2;\n",
+                "extern crate block_emit_v2_isa;\n",
+                "extern crate block_emit_v2_ops;\n",
                 "use vstd::prelude::*;\n",
                 "verus! {\n",
                 "pub proof fn real_os_cross_crate_canary() {\n",
@@ -1539,6 +1752,9 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
                 "    let _ = system_isolation_v2::MAX_V1L_USER_REGIONS;\n",
+                "    let _ = block_ir_v2::MAX_V1L_ROWS;\n",
+                "    let _ = block_emit_v2_isa::BUDGET;\n",
+                "    let _ = block_emit_v2_ops::ACTIVE_OFFSET;\n",
                 "    assert(false);\n",
                 "}\n",
                 "}\n"
@@ -1709,6 +1925,8 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         let wit_src = r#"extern crate system_isolation;
 extern crate system_isolation_v1;
 extern crate system_isolation_v2;
+extern crate block_ir_v2;
+extern crate block_emit_v2_ops;
 extern crate block_q16_v2;
 extern crate block_rewrite_v2;
 extern crate sys_gov;
@@ -1720,10 +1938,19 @@ fn main() {
     assert!(system_isolation_v2::witness::witness_v1l_opt_4096(), "NV1");
     assert!(system_isolation_v2::witness::witness_v1l_n8(), "NV2");
     assert!(system_isolation_v2::witness::witness_v1l_negatives(), "NV3");
+    assert!(system_isolation_v2::witness::witness_heterogeneous_v2(), "sparse RO/RW, abort, dynamic lengths");
     assert!(system_isolation_v2::f2_witness::witness_rewrite_v1l(), "V1L F2a/F2c");
     for n in [513, 4096] {
         assert!(system_isolation_v2::witness::witness_spec_published_v1l(n), "V1L F2b");
     }
+    for mode in [false,true] {
+        assert!(block_ir_v2::lemma_ir_v2_non_vacuous_grid(mode));
+        assert!(block_ir_v2::lemma_ir_v2_non_vacuous_oob(mode));
+    }
+    assert!(block_ir_v2::lemma_ir_v2_non_vacuous_scan());
+    assert!(block_ir_v2::lemma_ir_v2_non_vacuous_short_val());
+    assert!(block_ir_v2::lemma_ir_v2_non_vacuous_compact());
+    assert!(block_emit_v2_ops::s1_witness());
     assert!(block_q16_v2::q16_v2_witness());
     assert!(block_rewrite_v2::witness_copy_add_v2().is_ok());
     assert!(block_rewrite_v2::witness_q16_pow2_to_sar().is_ok());
@@ -1831,6 +2058,10 @@ fn main() {
             "--extern".into(),
             format!("system_isolation={}", os_out.join("libsystem_isolation.rlib").display()),
             "--extern".into(),
+            format!("block_emit_v2_ops={}", os_out.join("libblock_emit_v2_ops.rlib").display()),
+            "--extern".into(),
+            format!("block_ir_v2={}", os_out.join("libblock_ir_v2.rlib").display()),
+            "--extern".into(),
             format!("block_q16_v2={}", os_out.join("libblock_q16_v2.rlib").display()),
             "--extern".into(),
             format!("block_rewrite_v2={}", os_out.join("libblock_rewrite_v2.rlib").display()),
@@ -1880,9 +2111,9 @@ fn main() {
                 wit_run.stdout, wit_run.stderr
             ));
         }
+        println!("PASS IR V2 executable witnesses on core ABI: 4096/256/0 uniform and clustered, OOB and empty, Compact, Scan and short val. Beat 2 reread checked.");
         println!(
-            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Base14 cross-crate assert(false) canary + 4 OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier, sched SHA-256 distinctness) rejected by Verus SMT + M1-M{} twins verified and mutants rejected + SHA-256 NIST + KernelSystemGovernor + 3-domain + v1 F1/F2 + Q16 + rewrite v2 + V1L NV1/NV2/NV3 and F2a/F2c copy-add + F2b (513,4096) witnesses executed at runtime.",
-            CANARIES.len()
+            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Base14 cross-crate assert(false) canary + 4 OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier, sched SHA-256 distinctness) rejected by Verus SMT + M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 twins verified and mutants rejected + S1 branchless Gather / Scatter and rejected cmp-jae control + SHA-256 NIST + KernelSystemGovernor + 3-domain + v1 F1/F2 + Q16 + rewrite v2 + V1L NV1/NV2/NV3 and F2a/F2c copy-add + F2b (513,4096) witnesses executed at runtime."
         );
     }
 

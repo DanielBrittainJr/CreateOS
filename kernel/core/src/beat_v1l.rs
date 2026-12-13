@@ -1,18 +1,18 @@
-//! Step 10B. The two generated programs have the same column ABI.
+//! Step 10B plus a separate Stage 11a-0 OPT 8 phase measurement.
 // Only the publisher owns the snapshot ranges. The arena is a separate IR oracle.
+mod flagship;
 use crate::beat_v1_blobs::*;
 use beat_pub_v2::*;
-use block_ir_v1::{exec_prog_v1, OpV1, RegionDesc};
+use block_ir_v1::{exec_prog_v1, OpV1, RegionDesc, MAX_PROG_OPS};
 use kernel_hal::{
     cpu::{halt_with_fatal, has_ibpb, log_dec, log_hex, log_str, rdtsc_serialized, read_smi_count},
     paging::{
         guard_va, kstack_high_water, kstack_paint, region_va, USER_CODE_VA, USER_STACK_VA,
         V1_CTX_VA,
     },
-    types::{KernelRuntime, V1LArena},
+    types::{KernelRuntime, V1LArena, V1LCacheError},
     KCell,
 };
-use validator::LiveSwapSlot;
 
 const SIZES: [usize; 4] = [8, 512, 1024, 4096];
 const EMPTY: PageRange = PageRange {
@@ -98,19 +98,28 @@ fn check_programs() {
         let mut end = 0;
         for (i, &(lo, hi)) in w.ranges.iter().enumerate() {
             require(
-                lo == end && hi > lo && w.exports[i] == (i + 1 == w.ranges.len()),
+                lo == end
+                    && hi > lo
+                    && (hi - lo) as usize <= MAX_PROG_OPS
+                    && w.exports[i] == (i + 1 == w.ranges.len()),
                 "FATAL: V1L chunk shape\n",
             );
             end = hi;
         }
         require(end as usize == w.ops.len(), "FATAL: V1L missing IR\n");
+        // The reference interpreter may split only straight-line IR. Never
+        // cut through a branch or reset a loop's fuel at a slice boundary.
+        require(
+            !w.ops.iter().any(|op| matches!(op, OpV1::If { .. } | OpV1::Repeat { .. })),
+            "FATAL: V1L parity needs straight-line IR\n",
+        );
     }
 }
 
 fn block(h: PoolGeom, m: usize, n: usize) -> PageRange {
     PageRange {
         base_pfn: h.base_pfn + m as u64 * h.block_pages,
-        page_count: ((n + 511) / 512) as u16,
+        page_count: n.div_ceil(512).max(1) as u16,
     }
 }
 
@@ -125,7 +134,8 @@ fn install(rt: &mut KernelRuntime, slot: &mut Option<PublisherV2>, w: &Program, 
     }
     *slot = PublisherV2::new(h, [0, 1, 2, 3, 0, 0, 0, 0], 4, out, lens).ok();
     let p = slot.as_ref().unwrap();
-    rt.v1l_install_inputs(p, w.init, n);
+    rt.v1l_install_inputs(p, |c, j| w.init[c][j & 7].wrapping_add(16 * (j >> 3) as i64));
+    bind(rt, w);
 }
 
 #[inline(never)]
@@ -133,7 +143,20 @@ fn v1l_begin(
     rt: &mut KernelRuntime,
     p: &mut PublisherV2,
     slot: &mut Option<AttemptCapV2>,
-    w: &Program,
+    key: ProgramKey,
+    n: usize,
+) {
+    prepare_uniform(rt, p, slot, key, n);
+    rt.v1l_map_attempt(p, slot.as_mut().unwrap());
+}
+
+// Release the descriptor temporaries before entering the HAL audit.
+#[inline(never)]
+fn prepare_uniform(
+    rt: &KernelRuntime,
+    p: &mut PublisherV2,
+    slot: &mut Option<AttemptCapV2>,
+    key: ProgramKey,
     n: usize,
 ) {
     let h = rt.v1l_pool_geometry();
@@ -149,20 +172,20 @@ fn v1l_begin(
         }
     }
     require(slot.is_none() && count == 10, "FATAL: V1L allocation\n");
-    let b = h.base_pfn - 4;
+    let b = h.base_pfn - V1L_CODE_SLOTS as u64 - 3;
     let d = AttemptDescriptorV2 {
         beat_id: p.version() + 1,
         base_version: p.version(),
-        program_ver: w.version,
-        program_digest: *w.digest,
+        program_ver: key.0,
+        program_digest: key.1,
         ro_mask: 15,
         rw_mask: 0x3ff0,
         grant: AttemptPageGrantV2 {
             dom_id: DOM_V1L,
             code_pfn: b,
-            stack_pfn: b + 1,
-            ctx_pfn: b + 2,
-            scalar_out_pfn: b + 3,
+            stack_pfn: b + 8,
+            ctx_pfn: b + 9,
+            scalar_out_pfn: b + 10,
             ro_in: p.out(),
             ro_in_count: 4,
             rw_out: rw,
@@ -173,9 +196,6 @@ fn v1l_begin(
         },
     };
     *slot = p.begin_attempt_v2(d).ok();
-    let cap = slot.as_mut().unwrap();
-    rt.v1l_map_attempt(p, cap);
-    require(cap.start_dispatch().is_ok(), "FATAL: V1L start\n");
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -186,7 +206,6 @@ enum Case {
     GuardR,
     GuardW,
     Interrupt,
-    Tamper,
 }
 const WRITE_RO: &[u8] = &[
     0x4c, 0x8b, 0x89, 0, 0, 0, 0, 0x4d, 0x31, 0xc0, 0x4b, 0x89, 4, 0xc1, 0xf, 0xb,
@@ -198,45 +217,106 @@ const GUARD_W: &[u8] = &[
 ];
 const UD2: &[u8] = &[0xf, 0xb];
 
-#[derive(PartialEq)]
-enum Admission {
-    Invalid,
-    WrongDigest,
-    Staged,
+fn probe(case: Case) -> Option<(&'static [u8], u64, u64, u64)> {
+    match case {
+        Case::Ro => Some((WRITE_RO, 7, 10, region_va(0))),
+        Case::Ctx => Some((WRITE_CTX, 7, 0, V1_CTX_VA)),
+        Case::GuardR => Some((GUARD_R, 4, 7, guard_va(0))),
+        Case::GuardW => Some((GUARD_W, 6, 7, guard_va(13))),
+        _ => None,
+    }
+}
+
+type ProgramKey = (u64, [u8; 32]);
+
+#[inline(never)]
+fn bind(rt: &mut KernelRuntime, w: &Program) {
+    rt.v1l_uninstall_program();
+    require(
+        rt.v1l_install_program(w.version, *w.digest, w.chunks, w.sha).is_ok(),
+        "FATAL: V1L program install\n",
+    );
+}
+
+// A single-chunk diagnostic has its own program identity. It must never
+// masquerade as OPT, even when using OPT's input data and grant geometry.
+#[inline(never)]
+fn bind_probe(rt: &mut KernelRuntime, bytes: &[u8]) -> ProgramKey {
+    let sha = sha256::sha256_bytes(bytes).words;
+    let digest = core::array::from_fn(|i| sha[i / 4].to_be_bytes()[i % 4]);
+    rt.v1l_uninstall_program();
+    require(
+        rt.v1l_install_program(4, digest, &[bytes], &[sha]).is_ok(),
+        "FATAL: V1L probe install\n",
+    );
+    (4, digest)
 }
 
 #[inline(never)]
-fn stage(rt: &mut KernelRuntime, cap: &AttemptCapV2, bytes: &[u8], sha: &[u32; 8]) -> Admission {
-    let mut slot = LiveSwapSlot::new();
-    if slot.try_admit_and_swap(bytes, 512, false).is_err() || slot.active_uses_avx2() {
-        return Admission::Invalid;
-    }
-    if slot.active_sha256().words != *sha {
-        return Admission::WrongDigest;
-    }
-    rt.v1l_stage_chunk_sealed(cap, bytes, &slot);
-    Admission::Staged
-}
-
-#[inline(never)]
-fn reject_tamper(rt: &mut KernelRuntime, cap: &AttemptCapV2) {
+fn reject_tamper(rt: &mut KernelRuntime) {
+    rt.v1l_uninstall_program();
     let mut bad = [0u8; OPT_CHUNK_BYTES[0].len()];
-    for (i, b) in bad.iter_mut().enumerate() {
-        *b = OPT.chunks[0][i];
-    }
+    for (i, byte) in bad.iter_mut().enumerate() { *byte = OPT.chunks[0][i]; }
     bad[bad.len() - 2] = 0xc3;
     require(
-        stage(rt, cap, &bad, &OPT.sha[0]) == Admission::Invalid,
+        rt.v1l_install_program(OPT.version, *OPT.digest, &[&bad], &OPT.sha[..1])
+            == Err(V1LCacheError::Invalid),
         "FATAL: V1L RET\n",
     );
-    rt.v1l_require_scrubbed(cap);
-    let mut digest = OPT.sha[0];
-    digest[0] ^= 1;
+    // A bad second digest also exercises rollback of a fully sealed first slot.
+    let mut sha = OPT_CHUNK_SHA;
+    sha[1][0] ^= 1;
     require(
-        stage(rt, cap, OPT.chunks[0], &digest) == Admission::WrongDigest,
+        rt.v1l_install_program(OPT.version, *OPT.digest, OPT.chunks, &sha)
+            == Err(V1LCacheError::WrongSha),
         "FATAL: V1L SHA\n",
     );
-    rt.v1l_require_scrubbed(cap);
+    log_str("V1L N-TAMPER-L RET+SHA rejected, rollback 8 CC/S_RO PASS\n");
+}
+
+#[inline(never)]
+fn cache_controls(rt: &mut KernelRuntime, p: &mut PublisherV2, slot: &mut Option<AttemptCapV2>) {
+    let key = (OPT.version, *OPT.digest);
+    reject_tamper(rt);
+    v1l_begin(rt, p, slot, key, 8);
+    require(
+        rt.v1l_select_chunk(slot.as_ref().unwrap(), 0) == Err(V1LCacheError::Empty),
+        "FATAL: V1L empty dispatch\n",
+    );
+    finish(rt, p, slot, false);
+    log_str("V1L empty dispatch withheld PASS\n");
+
+    bind(rt, &OPT);
+    let mut wrong = key.1;
+    wrong[0] ^= 1;
+    for mismatch in [(key.0 + 1, key.1), (key.0, wrong)] {
+        v1l_begin(rt, p, slot, mismatch, 8);
+        require(
+            rt.v1l_select_chunk(slot.as_ref().unwrap(), 0) == Err(V1LCacheError::Identity),
+            "FATAL: V1L wrong program\n",
+        );
+        finish(rt, p, slot, false);
+    }
+    log_str("V1L digest and version mismatch withheld PASS\n");
+    // Cross one real patrol boundary without a single Ring-3 entry.
+    for i in 0..256 {
+        v1l_begin(rt, p, slot, key, 8);
+        let cap = slot.as_ref().unwrap();
+        if i == 0 {
+            require(
+                rt.v1l_install_program(ORBIT.version, *ORBIT.digest, ORBIT.chunks, ORBIT.sha)
+                    == Err(V1LCacheError::Linked),
+                "FATAL: V1L linked install\n",
+            );
+        }
+        require(
+            rt.v1l_select_chunk(cap, OPT.chunks.len()) == Err(V1LCacheError::OutOfRange),
+            "FATAL: V1L invalid index\n",
+        );
+        finish(rt, p, slot, false);
+    }
+    require(p.version() == 0 && p.free_blocks() == 24, "FATAL: V1L rejected attempts\n");
+    log_str("V1L linked install refused, 256 out-of-range dispatches withheld PASS\n");
 }
 
 #[derive(PartialEq)]
@@ -255,24 +335,11 @@ fn dispatch(
     budget: u64,
     arena: &mut V1LArena,
 ) -> Dispatch {
-    if case == Case::Tamper {
-        reject_tamper(rt, cap);
-        return Dispatch::Expected;
-    }
     let n = cap.grant().expected_nrows;
-    let probe = match case {
-        Case::Ro => Some((WRITE_RO, 7, 10, region_va(0))),
-        Case::Ctx => Some((WRITE_CTX, 7, 0, V1_CTX_VA)),
-        Case::GuardR => Some((GUARD_R, 4, 7, guard_va(0))),
-        Case::GuardW => Some((GUARD_W, 6, 7, guard_va(13))),
-        _ => None,
-    };
+    let probe = probe(case);
     for (i, &normal) in w.chunks.iter().enumerate() {
-        let (bytes, digest) = match probe {
-            Some((b, ..)) => (b, sha256::sha256_bytes(b).words),
-            None => (normal, w.sha[i]),
-        };
-        if stage(rt, cap, bytes, &digest) != Admission::Staged {
+        let bytes = probe.map_or(normal, |(b, ..)| b);
+        if rt.v1l_select_chunk(cap, i).is_err() {
             log_str("V1L admission rejected\n");
             return Dispatch::Unexpected;
         }
@@ -374,9 +441,19 @@ fn parity(rt: &KernelRuntime, cap: &AttemptCapV2, w: &Program, arena: &mut V1LAr
     let mut regs = [0i64; 32];
     for &(lo, hi) in w.ranges {
         let chunk = w.ops.get(lo as usize..hi as usize).unwrap();
-        let res = exec_prog_v1(chunk, &regions, mem, &mut regs);
-        if !res.ok || res.fuel_exhausted {
-            return false;
+        // Bound the locked certifier's and interpreter's recursion on the
+        // guarded stack. One memory image and register file span every part.
+        // Flat ops have additive work. Retain the whole chunk overflow check.
+        let mut work = 0u64;
+        for part in chunk.chunks(16) {
+            let res = exec_prog_v1(part, &regions, mem, &mut regs);
+            if !res.ok || res.fuel_exhausted {
+                return false;
+            }
+            let Some(total) = work.checked_add(res.cert.work_bound) else {
+                return false;
+            };
+            work = total;
         }
     }
     for r in 0..14 {
@@ -399,18 +476,8 @@ fn finish(
     let scalar = rt.v1l_scalar(&cap);
     let before = *p.read_active();
     let outputs: [PageRange; 4] = core::array::from_fn(|i| cap.grant().rw_out[i]);
-    rt.v1l_unmap_and_scrub(&cap);
-    let exit = if clean {
-        ExitV2::Clean {
-            nrows: n,
-            ncols: 4,
-            scalar,
-        }
-    } else {
-        ExitV2::Interrupted
-    };
-    let receipt = cap.complete_and_revoke(exit);
-    let result = p.publish_or_withhold_attempt(receipt);
+    let receipt = rt.v1l_finish(cap, clean);
+    let result = p.commit_attempt_v2(receipt).ok().unwrap();
     let now = p.read_active();
     let valid = if clean {
         result == PublishOutcomeV2::Published
@@ -447,7 +514,11 @@ fn attempt(
     case: Case,
     budget: u64,
 ) -> Option<u64> {
-    v1l_begin(rt, p, slot, w, n);
+    let key = match probe(case) {
+        Some((bytes, ..)) => bind_probe(rt, bytes),
+        None => (w.version, *w.digest),
+    };
+    v1l_begin(rt, p, slot, key, n);
     let cap = slot.as_ref().unwrap();
     let status = dispatch(rt, cap, w, case, budget, arena);
     if status == Dispatch::Timeout {
@@ -516,8 +587,8 @@ fn functional(
         (Case::GuardW, "N-GUARD-W"),
         (Case::Interrupt, "N-INT-L"),
         (Case::Clean, "retry"),
-        (Case::Tamper, "N-TAMPER-L RET+SHA"),
     ] {
+        if case == Case::Interrupt { bind(rt, &OPT); }
         require(
             attempt(rt, p, slot, arena, &OPT, 4096, case, budget).is_some(),
             "FATAL: V1L control timeout\n",
@@ -532,6 +603,265 @@ fn functional(
             log_str(" WithheldInterrupted unchanged\n");
         }
     }
+    install(rt, publisher, &OPT, 8);
+    cache_controls(rt, publisher.as_mut().unwrap(), slot);
+}
+
+// These short programs go through the resident cache, validator and normal
+// deadline path. RCX and RDX are preserved for the host TCG trace.
+const WRITE_REGS: &[u8] = &[
+    0x4c, 0x8b, 0x89, 128, 0, 0, 0, // r9 = ctx.scalar_out_ptr
+    0x4d, 0x31, 0xc0,               // r8 = 0
+    0x49, 0xff, 0xc0,               // ++r8 (1..=32)
+    0x4f, 0x89, 0x44, 0xc1, 8,      // regs[r8-1] = r8
+    0x49, 0x83, 0xf8, 32, 0x75, 0xf2,
+    0x4c, 0x89, 0xc0, 0x0f, 0x0b,   // rax = r8, ud2
+];
+const READ_REGS: &[u8] = &[
+    0x4c, 0x8b, 0x89, 128, 0, 0, 0,
+    0x49, 0xc7, 0xc0, 32, 0, 0, 0,
+    0x48, 0x31, 0xc0,               // sum = 0
+    0x4b, 0x03, 0x44, 0xc1, 8,      // sum += regs[r8-1]
+    0x49, 0xff, 0xc8, 0x75, 0xf6,   // --r8, jnz
+    0x49, 0x89, 1, 0x0f, 0x0b,      // scalar_export = sum, ud2
+];
+const FUEL: &[u8] = &[
+    0x4c, 0x8b, 0x89, 128, 0, 0, 0,
+    0x49, 0xc7, 0x41, 8, 1, 0, 0, 0, // fuel_exhausted = 1
+    0x49, 0x8b, 0x41, 8, 0x0f, 0x0b,
+];
+const OVERSIZE: &[u8] = &[
+    0x4c, 0x8b, 0x89, 128, 0, 0, 0,
+    0x49, 0xc7, 0x81, 0x48, 1, 0, 0, 9, 0, 0, 0, // active_lens[7] = 9 > 8
+    0x49, 0x8b, 0x81, 0x48, 1, 0, 0, 0x0f, 0x0b,
+];
+
+// Both ranges are filled to their *physical* end, including page padding.
+// Use sparse outputs 9 and 15 to separate output ordinal from region ID.
+const SHORTEN: &[u8] = &[
+    0x4c, 0x8b, 0x49, 72,          // r9 = ctx.region_ptrs[9]
+    0x4c, 0x8b, 0x51, 120,         // r10 = ctx.region_ptrs[15]
+    0x4c, 0x8b, 0x99, 128, 0, 0, 0,
+    0x49, 0xc7, 0xc0, 0, 2, 0, 0, // r8 = 512
+    0x48, 0xc7, 0xc0, 55, 0, 0, 0,
+    0x49, 0xff, 0xc8,
+    0x4b, 0x89, 4, 0xc1,
+    0x4b, 0x89, 4, 0xc2,
+    0x4b, 0x89, 0x84, 0xc2, 0, 0x10, 0, 0,
+    0x75, 0xeb,                    // jnz to dec r8
+    0x49, 0xc7, 0x83, 0x58, 1, 0, 0, 0, 0, 0, 0, // active_lens[9] = 0
+    0x49, 0xc7, 0x83, 0x88, 1, 0, 0, 5, 0, 0, 0, // active_lens[15] = 5
+    0x49, 0x8b, 0x83, 0x88, 1, 0, 0, 0x0f, 0x0b,
+];
+
+fn run_probe(rt: &mut KernelRuntime, cap: &AttemptCapV2, i: usize, bytes: &[u8], budget: u64) {
+    require(rt.v1l_select_chunk(cap, i).is_ok(), "FATAL: V1L probe selection\n");
+    let n = cap.grant().expected_nrows as u64;
+    let (t, _) = rt.v1l_run_chunk(cap, n, budget);
+    require(
+        t.vec == 6 && t.err == 0 && t.rip == USER_CODE_VA + bytes.len() as u64 - 2
+            && t.cs == 0x33 && t.rcx == V1_CTX_VA && t.rdx == n && t.user_rsp == USER_STACK_VA + 4088,
+        "FATAL: V1L probe exit\n",
+    );
+}
+
+#[inline(never)]
+fn register_probe(rt: &mut KernelRuntime, p: &mut PublisherV2, slot: &mut Option<AttemptCapV2>, budget: u64) {
+    let chunks = [WRITE_REGS, READ_REGS];
+    let sha = chunks.map(|bytes| sha256::sha256_bytes(bytes).words);
+    let identity: [u8; 64] = core::array::from_fn(|i| sha[i / 32][i / 4 % 8].to_be_bytes()[i % 4]);
+    let hash = sha256::sha256_bytes(&identity).words;
+    let digest = core::array::from_fn(|i| hash[i / 4].to_be_bytes()[i % 4]);
+    rt.v1l_uninstall_program();
+    require(rt.v1l_install_program(5, digest, &chunks, &sha).is_ok(), "FATAL: V1L W9 install\n");
+    v1l_begin(rt, p, slot, (5, digest), 8);
+    let cap = slot.as_ref().unwrap();
+    require(rt.v1l_scalar_state_matches(cap, 0, &[0; 32]), "FATAL: V1L W9 map\n");
+    run_probe(rt, cap, 0, WRITE_REGS, budget);
+    run_probe(rt, cap, 1, READ_REGS, budget);
+    let expected = core::array::from_fn(|i| (i+1) as i64);
+    require(rt.v1l_scalar_state_matches(cap, 528, &expected), "FATAL: V1L W9 sum\n");
+    finish(rt, p, slot, true);
+    require(p.read_active().scalar == 528 && p.version() == 1, "FATAL: V1L W9 receipt\n");
+    log_str("V1L W9 32 registers across 2 chunks scalar=528 PASS\n");
+}
+
+#[inline(never)]
+fn withhold_probe(rt: &mut KernelRuntime, p: &mut PublisherV2, slot: &mut Option<AttemptCapV2>,
+    budget: u64, bytes: &[u8], reason: WithholdReasonV2) {
+    let key = bind_probe(rt, bytes);
+    let old = *p.read_active();
+    v1l_begin(rt, p, slot, key, 8);
+    run_probe(rt, slot.as_ref().unwrap(), 0, bytes, budget);
+    let receipt = rt.v1l_finish(slot.take().unwrap(), true);
+    require(
+        receipt.fuel_exhausted() == (reason == WithholdReasonV2::FuelExhausted)
+            && (reason != WithholdReasonV2::Fault || receipt.out_lens()[3] == 9)
+            && p.commit_attempt_v2(receipt) == Ok(PublishOutcomeV2::Withheld(reason)),
+        "FATAL: V1L probe was not withheld\n",
+    );
+    let now = p.read_active();
+    require(
+        now.version == old.version && now.cursor == old.cursor && now.scalar == old.scalar
+            && now.nblocks == old.nblocks && now.blocks == old.blocks
+            && now.out == old.out && now.lens == old.lens && p.free_blocks() == 24
+            && (0..4).all(|j| rt.v1l_published_matches(p, j, &[0; 8], 1)),
+        "FATAL: V1L withhold changed snapshot\n",
+    );
+}
+
+const MIXED_LENS: [u32; 8] = [8, 64, 513, 0, 512, 1, 4095, 4096];
+
+#[inline(never)]
+fn mixed_install(rt: &mut KernelRuntime, publisher: &mut Option<PublisherV2>) {
+    let h = rt.v1l_pool_geometry();
+    let out = core::array::from_fn(|i| block(h, i, MIXED_LENS[i] as usize));
+    *publisher = PublisherV2::new(h, [0,1,2,3,4,5,6,7], 8, out, MIXED_LENS).ok();
+    rt.v1l_install_inputs(publisher.as_ref().unwrap(), |c, j| (10000 * (c + 1) + j) as i64);
+}
+
+#[inline(never)]
+fn prepare_mixed(rt: &KernelRuntime, p: &mut PublisherV2, slot: &mut Option<AttemptCapV2>, key: ProgramKey) {
+    let h = rt.v1l_pool_geometry();
+    let b = h.base_pfn - 11;
+    let mut rw = [EMPTY; 12];
+    rw[0] = block(h, 8, 8);
+    rw[1] = block(h, 9, 513);
+    let d = AttemptDescriptorV2 {
+        beat_id: 1, base_version: 0, program_ver: key.0, program_digest: key.1,
+        ro_mask: 0xff, rw_mask: 0x8200,
+        grant: AttemptPageGrantV2 {
+            dom_id: DOM_V1L, code_pfn: b, stack_pfn: b+8, ctx_pfn: b+9, scalar_out_pfn: b+10,
+            ro_in: p.out(), ro_in_count: 8, rw_out: rw, rw_out_count: 2, declared_out_count: 2,
+            expected_nrows: 0, region_lens: [8,64,513,0,512,1,4095,4096,0,8,0,0,0,0,0,513],
+        },
+    };
+    require(slot.is_none(), "FATAL: V1L mixed slot\n");
+    *slot = p.begin_attempt_v2(d).ok();
+}
+
+#[inline(never)]
+fn mixed_publish(rt: &mut KernelRuntime, p: &mut PublisherV2, slot: &mut Option<AttemptCapV2>,
+    arena: &mut V1LArena, budget: u64) {
+    let key = bind_probe(rt, SHORTEN);
+    prepare_mixed(rt, p, slot, key);
+    rt.v1l_map_attempt(p, slot.as_mut().unwrap());
+    let cap = slot.as_ref().unwrap();
+    run_probe(rt, cap, 0, SHORTEN, budget);
+    for (c, &n) in MIXED_LENS.iter().enumerate() {
+        let rows = arena.cells().get_mut(..n as usize).unwrap();
+        for (j, cell) in rows.iter_mut().enumerate() { *cell = (10000 * (c+1) + j) as i64; }
+        require(rt.v1l_region_matches(cap, c, rows), "FATAL: V1L mixed inputs\n");
+    }
+    require(rt.v1l_candidate_filled(cap, 0, 55) && rt.v1l_candidate_filled(cap, 1, 55),
+        "FATAL: V1L missing pre-clear sentinel\n");
+    let receipt = rt.v1l_finish(slot.take().unwrap(), true);
+    require(receipt.out_lens()[0] == 0 && receipt.out_lens()[1] == 5
+        && p.commit_attempt_v2(receipt) == Ok(PublishOutcomeV2::Published),
+        "FATAL: V1L shortened receipt\n");
+    let v = p.read_active();
+    require(v.nblocks == 2 && v.version == 1 && v.cursor == 1 && p.free_blocks() == 26
+        && v.blocks[0] == 8 && v.blocks[1] == 9 && v.out[0].page_count == 1 && v.out[1].page_count == 1
+        && v.lens[0] == 0 && v.lens[1] == 5 && rt.v1l_published_matches(p, 0, &[], 1)
+        && rt.v1l_published_matches(p, 1, &[55; 5], 2), "FATAL: V1L C1 tails\n");
+    log_str("V1L C1 mixed 8 RO, sentinel=55 x1536, lens=0/5, zero tails=512/1019 PASS\n");
+}
+
+#[inline(never)]
+fn stale_reader(rt: &KernelRuntime, p: &mut PublisherV2) {
+    let b = rt.v1l_pool_geometry().base_pfn - 11;
+    let mut d = AttemptDescriptorV2 {
+        beat_id: 2, base_version: 1, program_ver: 4, program_digest: [0; 32],
+        ro_mask: 0x8000, rw_mask: 0,
+        grant: AttemptPageGrantV2 {
+            dom_id: DOM_V1L, code_pfn: b, stack_pfn: b+8, ctx_pfn: b+9, scalar_out_pfn: b+10,
+            ro_in: p.out(), ro_in_count: 1, rw_out: [EMPTY; 12], rw_out_count: 0, declared_out_count: 0,
+            expected_nrows: 0, region_lens: [0; 16],
+        },
+    };
+    // A zero-row reader on the same physical page is valid. Only the length changes.
+    let pending = p.begin_attempt_v2(d).ok().unwrap();
+    require(p.abort_attempt(pending).is_ok(), "FATAL: V1L pending abort\n");
+    let id = p.attempt_id();
+    d.grant.region_lens[15] = 1;
+    require(matches!(p.begin_attempt_v2(d), Err(PubErrV2::BlockBusy))
+        && p.attempt_id() == id && p.version() == 1 && p.free_blocks() == 26,
+        "FATAL: V1L stale reader\n");
+    log_str("V1L zero-row reader accepted, one-row reader BlockBusy PASS\n");
+}
+
+// Beat 2 reads the shortened RO column in user mode. Copy each row to
+// a separate scalar register and return their sum to the TCG observer.
+const READ_FIVE: &[u8] = &[
+    0x4c, 0x8b, 0x49, 120, 0x4c, 0x8b, 0x91, 128, 0, 0, 0, 0x48, 0x31, 0xc0,
+    0x4d, 0x8b, 0x41,  0, 0x4d, 0x89, 0x42, 16, 0x4c, 0x01, 0xc0,
+    0x4d, 0x8b, 0x41,  8, 0x4d, 0x89, 0x42, 24, 0x4c, 0x01, 0xc0,
+    0x4d, 0x8b, 0x41, 16, 0x4d, 0x89, 0x42, 32, 0x4c, 0x01, 0xc0,
+    0x4d, 0x8b, 0x41, 24, 0x4d, 0x89, 0x42, 40, 0x4c, 0x01, 0xc0,
+    0x4d, 0x8b, 0x41, 32, 0x4d, 0x89, 0x42, 48, 0x4c, 0x01, 0xc0,
+    0x49, 0x89, 0x02, 0x0f, 0x0b,
+];
+
+#[inline(never)]
+fn prepare_reread(rt: &KernelRuntime, p: &mut PublisherV2, slot: &mut Option<AttemptCapV2>, key: ProgramKey) {
+    let b = rt.v1l_pool_geometry().base_pfn - 11;
+    let mut d = AttemptDescriptorV2 {
+        beat_id: 2, base_version: 1, program_ver: key.0, program_digest: key.1,
+        ro_mask: 0x8000, rw_mask: 0,
+        grant: AttemptPageGrantV2 {
+            dom_id: DOM_V1L, code_pfn: b, stack_pfn: b+8, ctx_pfn: b+9, scalar_out_pfn: b+10,
+            ro_in: [EMPTY; 8], ro_in_count: 1, rw_out: [EMPTY; 12], rw_out_count: 0,
+            declared_out_count: 0, expected_nrows: 5, region_lens: [0; 16],
+        },
+    };
+    let a = p.read_active().out[1];
+    let id = p.attempt_id();
+    for n in [6, 513] {
+        d.grant.region_lens[15] = n;
+        d.grant.ro_in[0] = PageRange { base_pfn: a.base_pfn, page_count: if n == 6 { 1 } else { 2 } };
+        require(matches!(p.begin_attempt_v2(d), Err(PubErrV2::BlockBusy))
+            && p.attempt_id() == id && p.free_blocks() == 26, "FATAL: V1L Beat 2 overread\n");
+    }
+    d.grant.ro_in[0] = a;
+    d.grant.region_lens[15] = 5;
+    *slot = p.begin_attempt_v2(d).ok();
+}
+
+#[inline(never)]
+fn reread(rt: &mut KernelRuntime, p: &mut PublisherV2, slot: &mut Option<AttemptCapV2>, budget: u64) {
+    let pin = p.pin_active().ok().unwrap();
+    let key = bind_probe(rt, READ_FIVE);
+    prepare_reread(rt, p, slot, key);
+    rt.v1l_map_attempt(p, slot.as_mut().unwrap());
+    let cap = slot.as_ref().unwrap();
+    run_probe(rt, cap, 0, READ_FIVE, budget);
+    let mut expected = [0; 32];
+    expected[..5].fill(55);
+    require(rt.v1l_region_matches(cap, 15, &[55; 5]) && rt.v1l_scalar_state_matches(cap, 275, &expected),
+        "FATAL: V1L Beat 2 parity\n");
+    let receipt = rt.v1l_finish(slot.take().unwrap(), true);
+    require(p.commit_attempt_v2(receipt) == Ok(PublishOutcomeV2::Published)
+        && p.version() == 2 && p.read_active().scalar == 275 && p.free_blocks() == 26
+        && p.read_pinned(&pin).unwrap().out[1].page_count == 1
+        && p.unpin(pin).is_ok() && p.free_blocks() == 28, "FATAL: V1L Beat 2 commit\n");
+    log_str("V1L Beat 2 513->5 one page RO parity=5/5 scalar=275 BlockBusy 6/513 PASS\n");
+}
+
+#[inline(never)]
+fn contracts(rt: &mut KernelRuntime, publisher: &mut Option<PublisherV2>,
+    slot: &mut Option<AttemptCapV2>, arena: &mut V1LArena, budget: u64) {
+    install(rt, publisher, &OPT, 8);
+    let p = publisher.as_mut().unwrap();
+    register_probe(rt, p, slot, budget);
+    withhold_probe(rt, p, slot, budget, FUEL, WithholdReasonV2::FuelExhausted);
+    log_str("V1L fuel=1 clean UD2 Withheld(FuelExhausted) unchanged PASS\n");
+    withhold_probe(rt, p, slot, budget, OVERSIZE, WithholdReasonV2::Fault);
+    log_str("V1L C2 length=9 capacity=8 Withheld(Fault) unchanged PASS\n");
+    mixed_install(rt, publisher);
+    let p = publisher.as_mut().unwrap();
+    mixed_publish(rt, p, slot, arena, budget);
+    stale_reader(rt, p);
+    reread(rt, p, slot, budget);
 }
 
 #[derive(Copy, Clone, Default)]
@@ -546,7 +876,14 @@ struct Samples {
     values: [u64; 31],
     oracle: [u64; 31],
 }
-static SAMPLES: KCell<Samples> = KCell::new();
+// The profiler's live arrays and summary must not compete with the page-table
+// audits for the guarded stack. Acquired once for the entire boot suite.
+struct Measurements {
+    timing: Timing,
+    whole: Samples,
+    phases: [[u64; 31]; 4],
+}
+static MEASUREMENTS: KCell<Measurements> = KCell::new();
 
 fn stats(values: &mut [u64; 31], k: usize) -> Stats {
     require(
@@ -609,9 +946,9 @@ fn time_crossings(
     t: &mut Timing,
     budget: u64,
 ) {
-    v1l_begin(rt, p, slot, &OPT, 8);
+    let key = bind_probe(rt, UD2);
+    v1l_begin(rt, p, slot, key, 8);
     let cap = slot.as_ref().unwrap();
-    let digest = sha256::sha256_bytes(UD2).words;
     // Two warmups total. Unforced samples immediately follow the forced series.
     for force in [true, false] {
         let mut warm = if force { 2 } else { 0 };
@@ -619,7 +956,7 @@ fn time_crossings(
         let mut retries = 0;
         while i < t.k {
             require(
-                stage(rt, cap, UD2, &digest) == Admission::Staged,
+                rt.v1l_select_chunk(cap, 0).is_ok(),
                 "FATAL: V1L UD2 stage\n",
             );
             if force {
@@ -749,6 +1086,159 @@ fn timing(
     }
 }
 
+// A-D complete before this pass. Keep the original attempt, dispatch and
+// timing loops free of even a conditional timing hook. As in timing(), force
+// one crossing per attempt, check parity before publishing, and exclude it.
+#[inline(never)]
+fn phase_attempt(
+    rt: &mut KernelRuntime,
+    p: &mut PublisherV2,
+    slot: &mut Option<AttemptCapV2>,
+    arena: &mut V1LArena,
+    budget: u64,
+    fence: u64,
+) -> Option<[u64; 4]> {
+    // Subtract the calibrated back-to-back stamp cost once per interval.
+    let span = |a: u64, b: u64| b.wrapping_sub(a).saturating_sub(fence);
+    let start = stamp();
+    v1l_begin(rt, p, slot, (OPT.version, *OPT.digest), 8);
+    let mapped = stamp();
+    let cap = slot.as_ref().unwrap();
+    let (mut staging, mut execution) = (0u64, 0u64);
+    for (i, &bytes) in OPT.chunks.iter().enumerate() {
+        let before = stamp();
+        if rt.v1l_select_chunk(cap, i).is_err() {
+            finish(rt, p, slot, false);
+            halt_with_fatal("FATAL: V1L phase admission\n");
+        }
+        let staged = stamp();
+        let (trap, _) = rt.v1l_run_chunk(cap, 8, budget);
+        let ran = stamp();
+        staging = staging.saturating_add(span(before, staged));
+        execution = execution.saturating_add(span(staged, ran));
+
+        // Same clean and timer exits as dispatch(Clean). A timeout is only
+        // retryable after withholding, checking the inputs and observing SMI.
+        let end = USER_CODE_VA + bytes.len() as u64;
+        if trap.cs == 0x33 && trap.vec == 64 && (USER_CODE_VA..end).contains(&trap.rip) {
+            let valid = inputs_match(rt, cap, &OPT, arena);
+            finish(rt, p, slot, false);
+            require(valid, "FATAL: V1L timeout changed inputs\n");
+            return None;
+        }
+        if trap.cs != 0x33
+            || trap.rcx != V1_CTX_VA
+            || trap.rdx != 8
+            || trap.user_rsp != USER_STACK_VA + 4088
+            || trap.vec != 6
+            || trap.err != 0
+            || trap.rip != end - 2
+        {
+            finish(rt, p, slot, false);
+            halt_with_fatal("FATAL: V1L phase exit\n");
+        }
+    }
+    let ok = parity(rt, cap, &OPT, arena);
+    let before = stamp();
+    finish(rt, p, slot, ok);
+    let revoked = stamp();
+    require(ok, "FATAL: V1L phase parity\n");
+    Some([
+        span(start, mapped),
+        staging,
+        execution,
+        span(before, revoked),
+    ])
+}
+
+#[inline(never)]
+fn time_phases(
+    rt: &mut KernelRuntime,
+    publisher: &mut Option<PublisherV2>,
+    slot: &mut Option<AttemptCapV2>,
+    arena: &mut V1LArena,
+    samples: &mut [[u64; 31]; 4],
+    t: &Timing,
+    budget: u64,
+) -> [u8; 14] {
+    require(OPT.chunks.len() == 2, "FATAL: V1L phase chunk count\n");
+    install(rt, publisher, &OPT, 8);
+    let p = publisher.as_mut().unwrap();
+    let (mut warm, mut retries, mut k) = (2, 0, 0);
+    while k < t.k {
+        rt.v1l_force_ibpb_next();
+        let smi = read_smi_count(t.hv);
+        let sample = phase_attempt(rt, p, slot, arena, budget, t.fence);
+        if smi != read_smi_count(t.hv) {
+            // Same bound as discard(), with a separate counter for E.
+            retries += 1;
+            if retries > 2 * t.k {
+                break;
+            }
+            continue;
+        }
+        let Some(values) = sample else {
+            halt_with_fatal("FATAL: V1L timeout without SMI\n");
+        };
+        if warm > 0 {
+            warm -= 1;
+            continue;
+        }
+        for (series, value) in samples.iter_mut().zip(values) {
+            series[k] = value;
+        }
+        k += 1;
+    }
+    let mut med = [0; 4];
+    for (i, series) in samples.iter_mut().enumerate() {
+        let point = stats(series, k);
+        med[i] = point.med;
+        log_str("V1L_PHASE ");
+        log_str(["map", "stage", "exec", "revoke"][i]);
+        print_stats(point);
+        log_str(" smi_excl=");
+        log_dec(retries as u64);
+        log_str("\n");
+    }
+    phase_row(med, t.hv, retries != 0, k < t.k)
+}
+
+// E[0] = E5, E[1..9] = four LE u16 floor(median / unit), clamped
+// to 65535. E[9..11] = exact LE u16 stack bytes (filled after the suite).
+// E[11] bits 0..2 = L1d / 16 KiB, 3..7 = L2 / 256 KiB. Zero in either
+// field means missing or not exactly encodable, never a rounded cache size.
+// E[12] bits 0 HV, 1 any phase SMI, 2..5 map/stage/exec/revoke overflow,
+// 6 unit (0 = 16 ticks, 1 = 256), 7 retry limit hit. E[13] = CRC-8/SMBUS.
+fn phase_row(med: [u64; 4], hv: bool, excluded: bool, short: bool) -> [u8; 14] {
+    let mut row = [0; 14];
+    let wide = med.iter().any(|&v| v >> 4 > 65535);
+    row[12] = hv as u8 | ((excluded as u8) << 1) | ((wide as u8) << 6) | ((short as u8) << 7);
+    for (i, ticks) in med.into_iter().enumerate() {
+        let scaled = ticks >> if wide { 8 } else { 4 };
+        if scaled > 65535 {
+            row[12] |= 1 << (2 + i);
+        }
+        put(
+            &mut row,
+            1 + 2 * i,
+            (scaled.min(65535) as u16).to_le_bytes(),
+        );
+    }
+    let (l1d, l2) = kernel_hal::cpu::cache_sizes_kib();
+    if l1d % 16 == 0 && l1d / 16 <= 7 {
+        row[11] = (l1d / 16) as u8;
+    }
+    if l2 % 256 == 0 && l2 / 256 <= 31 {
+        row[11] |= ((l2 / 256) as u8) << 3;
+    }
+    log_str("V1L_CACHE l1d_kib=");
+    log_dec(l1d);
+    log_str(" l2_kib=");
+    log_dec(l2);
+    log_str("\n");
+    row
+}
+
 fn crc8(data: &[u8]) -> u8 {
     let mut crc = 0u8;
     for &byte in data {
@@ -773,14 +1263,14 @@ fn compact(mut v: u64) -> u16 {
     }
 }
 
-pub type Bars = [[u8; 14]; 4];
+pub type Bars = [[u8; 14]; 6];
 fn put<const N: usize>(row: &mut [u8; 14], offset: usize, bytes: [u8; N]) {
     for (i, b) in bytes.into_iter().enumerate() {
         row[offset + i] = b;
     }
 }
 
-fn optical(rt: &KernelRuntime, t: &Timing) -> Bars {
+fn optical(rt: &KernelRuntime, t: &Timing, phase: [u8; 14], flagships: [u8; 14], depth: u16) -> Bars {
     // Reaching this point requires both suites, all four parity sizes, the
     // fault/IRQ controls and the measured watermark to have passed.
     let flags = 0x47fbu16
@@ -794,7 +1284,10 @@ fn optical(rt: &KernelRuntime, t: &Timing) -> Bars {
         mhz > 0 && mhz <= 65535 && crc8(b"123456789") == 0xf4,
         "FATAL: V1L telemetry\n",
     );
-    let mut bars = [[0; 14]; 4];
+    let mut bars = [[0; 14]; 6];
+    bars[4] = phase;
+    bars[5] = flagships;
+    put(&mut bars[4], 9, depth.to_le_bytes());
     put(&mut bars[0], 1, (mhz as u16).to_le_bytes());
     put(&mut bars[0], 3, flags.to_le_bytes());
     for (i, point) in t.points.iter().enumerate() {
@@ -825,9 +1318,9 @@ fn optical(rt: &KernelRuntime, t: &Timing) -> Bars {
     put(&mut bars[3], 11, compact(t.unforced.med).to_le_bytes());
     log_str("V1L_OPTICAL:");
     for (i, bar) in bars.iter_mut().enumerate() {
-        bar[0] = [0xa1, 0xb2, 0xc3, 0xd4][i];
+        bar[0] = [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6][i];
         bar[13] = crc8(bar.get(..13).unwrap());
-        log_str([" A=", " B=", " C=", " D="][i]);
+        log_str([" A=", " B=", " C=", " D=", " E=", " F="][i]);
         for &byte in bar.iter() {
             for digit in [byte >> 4, byte & 15] {
                 log_str(
@@ -855,44 +1348,55 @@ pub fn run(rt: &mut KernelRuntime, ticks: u64) -> Bars {
     );
     let hv = rt.info().features.is_hypervisor;
     let budget = if hv { ticks.saturating_mul(8) } else { ticks };
-    let mut t = Timing {
-        points: [Stats::default(); 5],
-        unforced: Stats::default(),
-        k: if hv { 3 } else { 31 },
-        hv,
-        excluded: 0,
-        fence: u64::MAX,
-    };
-    PUBLISHER.with(|p| {
-        ATTEMPT.with(|slot| {
-            functional(rt, p, slot, &mut arena, budget);
-            SAMPLES.with(|s| {
-                *s = Some(Samples {
-                    values: [0; 31],
-                    oracle: [0; 31],
-                });
-                timing(rt, p, slot, &mut arena, s.as_mut().unwrap(), &mut t, budget);
-            });
-        })
-    });
-    let elapsed = stamp().wrapping_sub(start);
-    let depth = kstack_high_water();
-    log_str("V1L_KSTACK_HWM: ");
-    log_dec(depth);
-    log_str("\nV1L_TCG suite_tsc=");
-    log_dec(elapsed);
-    log_str(" tsc_hz=");
-    log_dec(rt.timer_report().tsc_hz);
-    log_str(" hypervisor=");
-    log_dec(hv as u64);
-    log_str(" smi_excl=");
-    log_dec(t.excluded as u64);
-    log_str("\n");
-    require(
-        depth > 0 && depth <= 12288,
-        "FATAL: V1L guarded stack watermark\n",
-    );
-    let bars = optical(rt, &t);
-    log_str("V1L suite PASS\n");
-    bars
+    MEASUREMENTS.with(|storage| {
+        let m = storage.get_or_insert_with(|| Measurements {
+            timing: Timing {
+                points: [Stats::default(); 5],
+                unforced: Stats::default(),
+                k: if hv { 3 } else { 31 },
+                hv,
+                excluded: 0,
+                fence: u64::MAX,
+            },
+            whole: Samples {
+                values: [0; 31],
+                oracle: [0; 31],
+            },
+            phases: [[0; 31]; 4],
+        });
+        let t = &mut m.timing;
+        let (phase, flagships) = PUBLISHER.with(|p| {
+            ATTEMPT.with(|slot| {
+                functional(rt, p, slot, &mut arena, budget);
+                timing(rt, p, slot, &mut arena, &mut m.whole, t, budget);
+                let phase = time_phases(rt, p, slot, &mut arena, &mut m.phases, t, budget);
+                let flagships = flagship::run(rt, p, slot, &mut arena, &mut m.whole.values, t, budget);
+                // Preserve the existing mixed snapshot for the inactive QMP walk.
+                contracts(rt, p, slot, &mut arena, budget);
+                (phase, flagships)
+            })
+        });
+        rt.v1l_uninstall_program();
+        log_str("V1L explicit uninstall 8 CC/S_RO PASS\n");
+        let elapsed = stamp().wrapping_sub(start);
+        let depth = kstack_high_water();
+        log_str("V1L_KSTACK_HWM: ");
+        log_dec(depth);
+        log_str("\nV1L_TCG suite_tsc=");
+        log_dec(elapsed);
+        log_str(" tsc_hz=");
+        log_dec(rt.timer_report().tsc_hz);
+        log_str(" hypervisor=");
+        log_dec(hv as u64);
+        log_str(" smi_excl=");
+        log_dec(t.excluded as u64);
+        log_str("\n");
+        require(
+            depth > 0 && depth <= 9000,
+            "FATAL: V1L guarded stack watermark\n",
+        );
+        let bars = optical(rt, t, phase, flagships, depth as u16);
+        log_str("V1L suite PASS\n");
+        bars
+    })
 }

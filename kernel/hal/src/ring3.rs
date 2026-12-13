@@ -212,9 +212,12 @@ unsafe fn run_ring3_with_deadline(
 
 #[inline(never)]
 pub(crate) unsafe fn run_v1l_chunk_raw(
-    cr3: u64, rows: u64, verw: u64, budget: u64, mode: TimerMode, x2: bool,
+    cr3: u64, cap: &beat_pub_v2::AttemptCapV2, verw: u64, budget: u64, mode: TimerMode, x2: bool,
     tsc: u64, lapic: u64,
 ) -> (TrapInfo, u64) {
+    // RDX is the compatibility loop count. Per-table capacities live in
+    // the RO context. The scalar page remains mapped across chunk exits.
+    let rows = cap.grant().expected_nrows as u64;
     run_ring3_with_deadline(cr3, crate::paging::V1_CTX_VA, rows, verw, budget, mode, x2, tsc, lapic)
 }
 
@@ -424,7 +427,7 @@ pub(crate) unsafe fn paint_gop_heartbeat(
 
 
 pub(crate) unsafe fn paint_optical_rows(
-    fb_base: u64, fb_size: u64, ppsl: u32, h_res: u32, v_res: u32, rows: &[[u8; 14]; 4],
+    fb_base: u64, fb_size: u64, ppsl: u32, h_res: u32, v_res: u32, rows: &[[u8; 14]; 6],
 ) {
     if fb_base == 0 || fb_base >= MAX_PHYS_ADDR || h_res < 640 || v_res < 360 || ppsl < h_res {
         return;
@@ -437,9 +440,11 @@ pub(crate) unsafe fn paint_optical_rows(
     let x = h_res as usize * 40 / 1000;
     let width = h_res as usize * 920 / 1000 / 118;
     for (i, payload) in rows.iter().enumerate() {
-        let y = 140 + 125 * i;
+        // Keep A..E at their original coordinates. F fits in the reserved
+        // strip between E (ending at 610 per mille) and Cut 8 (starting at 700).
+        let (y,end) = if i == 5 { (625,685) } else { (80 + 110*i,170 + 110*i) };
         let top = v_res as usize * y / 1000;
-        let bottom = v_res as usize * (y + 105) / 1000;
+        let bottom = v_res as usize * end / 1000;
         for cell in 0..118 {
             let on = if cell < 6 { cell & 1 == 0 } else {
                 let bit = cell - 6;

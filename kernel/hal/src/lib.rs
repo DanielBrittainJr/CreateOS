@@ -134,40 +134,89 @@ pub fn run_static_init<F: core::future::Future<Output = ()>>(init: F) {
     });
 }
 
+// Freestanding RAM routines. Volatile accesses keep the loops from being
+// lowered back to calls to these symbols. The caller supplies n valid bytes
+// per range, writable at dst and readable at src, with no concurrent access.
 #[allow(suspicious_runtime_symbol_definitions)]
 #[no_mangle]
-pub unsafe extern "C" fn memset(dst: *mut u8, val: i32, n: usize) -> *mut u8 {
-    let mut i = 0usize;
-    while i < n {
-        ptr::write_volatile(dst.add(i), val as u8);
-        i = i.wrapping_add(1);
+pub unsafe extern "C" fn memset(dst: *mut u8, val: i32, mut n: usize) -> *mut u8 {
+    let b = val as u8;
+    let mut d = dst;
+    while n != 0 && d.addr() & 7 != 0 {
+        ptr::write_volatile(d, b);
+        d = d.add(1);
+        n -= 1;
+    }
+    let word = u64::from_ne_bytes([b; 8]);
+    while n >= 8 {
+        ptr::write_volatile(d.cast::<u64>(), word);
+        d = d.add(8);
+        n -= 8;
+    }
+    while n != 0 {
+        ptr::write_volatile(d, b);
+        d = d.add(1);
+        n -= 1;
     }
     dst
+}
+
+// With at least one aligned unit remaining, advance both cursors together.
+// Backward cursors start one past the range, so decrement before accessing.
+// MaybeUninit preserves aggregate padding without assuming it is initialized.
+#[inline(always)]
+unsafe fn copy_unit<T: Copy>(backward: bool, d: &mut *mut u8, s: &mut *const u8) {
+    let width = core::mem::size_of::<T>();
+    if backward {
+        *d = d.sub(width);
+        *s = s.sub(width);
+    }
+    let value = ptr::read_volatile(s.cast::<MaybeUninit<T>>());
+    ptr::write_volatile(d.cast::<MaybeUninit<T>>(), value);
+    if !backward {
+        *d = d.add(width);
+        *s = s.add(width);
+    }
+}
+
+#[inline(always)]
+unsafe fn copy_volatile(backward: bool, mut d: *mut u8, mut s: *const u8, mut n: usize) {
+    if n == 0 { return; }
+    if backward {
+        d = d.add(n);
+        s = s.add(n);
+    }
+    // Only equal residues can be aligned together. With unequal residues
+    // the final byte loop handles the entire range, including any overlap.
+    if (d.addr() ^ s.addr()) & 7 == 0 {
+        while n != 0 && d.addr() & 7 != 0 {
+            copy_unit::<u8>(backward, &mut d, &mut s);
+            n -= 1;
+        }
+        while n >= 8 {
+            copy_unit::<u64>(backward, &mut d, &mut s);
+            n -= 8;
+        }
+    }
+    while n != 0 {
+        copy_unit::<u8>(backward, &mut d, &mut s);
+        n -= 1;
+    }
 }
 
 #[allow(suspicious_runtime_symbol_definitions)]
 #[no_mangle]
 pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-    // Compiler-generated aggregate copies can include uninitialized padding.
-    let d = dst.cast::<MaybeUninit<u8>>();
-    let s = src.cast::<MaybeUninit<u8>>();
-    let mut i = 0usize;
-    while i < n {
-        ptr::write_volatile(d.add(i), ptr::read(s.add(i)));
-        i = i.wrapping_add(1);
-    }
+    // memcpy requires non-overlapping ranges.
+    copy_volatile(false, dst, src, n);
     dst
 }
 
 #[allow(suspicious_runtime_symbol_definitions)]
 #[no_mangle]
 pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-    let d = dst.cast::<MaybeUninit<u8>>();
-    let s = src.cast::<MaybeUninit<u8>>();
-    for offset in 0..n {
-        let i = if dst as usize > src as usize { n - 1 - offset } else { offset };
-        ptr::write_volatile(d.add(i), ptr::read(s.add(i)));
-    }
+    // Start at the high end when a write could clobber an unread higher byte.
+    copy_volatile(dst.addr() > src.addr(), dst, src, n);
     dst
 }
 

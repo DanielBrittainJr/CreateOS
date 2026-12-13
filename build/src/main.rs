@@ -27,6 +27,10 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const ISA_V2_DEPS: &[&str] = &["sha256", "validator"];
+const OPS_V2_DEPS: &[&str] = &[
+    "sha256", "validator", "block_ir_v1", "block_ir_v2", "block_emit_v1", "block_emit_v2_isa",
+];
 const RW2_DEPS: &[&str] = &["block_ir_v1", "block_rewrite_v1", "block_q16_v2"];
 const SYS_V1_DEPS: &[&str] = &[
     "cap_pt", "sha256", "validator", "beat_pub", "block_ir_v1", "block_emit_v1", "block_rewrite_v1",
@@ -561,7 +565,7 @@ fn build_kernel_variant(
         if !matches!(
             cname.as_str(),
             "boot_guards" | "ptable" | "cap_pt" | "vtd" | "sha256"
-                | "validator" | "sched" | "sys_gov" | "beat_pub" | "beat_pub_v2"
+                | "validator" | "sched" | "sys_gov" | "beat_pub" | "beat_pub_v2" | "system_isolation_v2"
         ) {
             continue;
         }
@@ -775,9 +779,10 @@ fn print_live_map(root: &Path) -> Result<(), String> {
 const DEFAULT_V1_THREADS: usize = 3;
 const DEFAULT_SEED_THREADS: usize = 2;
 
-fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool) -> Result<(), String> {
+fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool,
+    crimson_test: bool) -> Result<(), String> {
     let allow_cache = env::var_os("CREATEOS_FRESH_BUILD").is_none();
-    run_pipeline_inner(lock, root, prove_only, run_qemu, true, allow_cache, None, None, Some(DEFAULT_V1_THREADS))?;
+    run_pipeline_inner(lock, root, prove_only, run_qemu, crimson_test, true, allow_cache, None, None, Some(DEFAULT_V1_THREADS))?;
     let dir_errs = lock.verify_dirs_clean();
     if !dir_errs.is_empty() {
         return Err(format!("FAIL Gate 1 exit directory audit:\n{}", dir_errs.join("\n")));
@@ -820,6 +825,7 @@ fn run_pipeline_inner(
     root: &Path,
     prove_only: bool,
     run_qemu: bool,
+    crimson_test: bool,
     run_gate1: bool,
     allow_cache: bool,
     snapshots: Option<SnapshotSenders>,
@@ -837,7 +843,7 @@ fn run_pipeline_inner(
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), floor("build/cost_gate")?),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), floor("build/ecs_graph")?),
     ];
-    let os_verified_crates: [OsCrate; 22] = [
+    let os_verified_crates: [OsCrate; 25] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), floor("boot_guards")?, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), floor("ptable")?, &[]),
         ("slots", root.join("verified").join("slots.rs"), floor("slots")?, &[]),
@@ -859,6 +865,9 @@ fn run_pipeline_inner(
         ("block_rewrite_v2", root.join("verified/block_rewrite_v2.rs"), floor("block_rewrite_v2")?, RW2_DEPS),
         ("system_isolation_v1", root.join("verified/system_isolation_v1.rs"), floor("system_isolation_v1")?, SYS_V1_DEPS),
         ("beat_pub_v2", root.join("verified/beat_pub_v2.rs"), floor("beat_pub_v2")?, PUB_V2_DEPS),
+        ("block_ir_v2", root.join("verified/block_ir_v2.rs"), floor("block_ir_v2")?, &["block_ir_v1"]),
+        ("block_emit_v2_isa", root.join("verified/block_emit_v2_isa.rs"), floor("block_emit_v2_isa")?, ISA_V2_DEPS),
+        ("block_emit_v2_ops", root.join("verified/block_emit_v2_ops.rs"), floor("block_emit_v2_ops")?, OPS_V2_DEPS),
         ("system_isolation_v2", root.join("verified/system_isolation_v2.rs"), floor("system_isolation_v2")?, SYS_V2_DEPS),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
@@ -927,7 +936,7 @@ fn run_pipeline_inner(
             .map_err(|e| format!("ECS register verified/{name} failed: {e:?}"))?;
         os_job_by_name.insert((*name).to_string(), (jid, out_fid));
         // Keep proof-only crates out of both kernel manifests.
-        if !matches!(*name, "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "system_isolation_v2") {
+        if !matches!(*name, "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_q16_v2" | "block_rewrite_v2") {
             os_job_ids.push(jid);
             os_rlib_fids.push(out_fid);
         }
@@ -1306,7 +1315,7 @@ fn run_pipeline_inner(
                     .collect();
                 let os_ver_out_c = os_ver_out.clone();
                 let cache_dir_c = cache_dir.clone();
-                let threads_c = if matches!(cname, "block_emit_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2" | "system_isolation_v2") { v1_threads } else { None };
+                let threads_c = if matches!(cname, "block_emit_v1" | "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2" | "system_isolation_v2") { v1_threads } else { None };
                 hs.push((
                     cname,
                     s.spawn(move || {
@@ -1360,7 +1369,7 @@ fn run_pipeline_inner(
             counts.push((cname.to_string(), r.verified_count));
             // Only this map flows to build_kernel_variant, including the final
             // EFI depfile inputs. Proof snapshots use counts and os_ver_out.
-            if !matches!(cname, "block_q16_v2" | "block_rewrite_v2" | "system_isolation_v2") {
+            if !matches!(cname, "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_q16_v2" | "block_rewrite_v2") {
                 rlibs.insert(cname.to_string(), os_ver_out.join(format!("lib{cname}.rlib")));
             }
         }
@@ -1371,11 +1380,11 @@ fn run_pipeline_inner(
     if let Some(tx) = snapshots.as_ref().and_then(|s| s.wave2.as_ref()) {
         publish_snapshot("Wave2", &os_ver_out, verified_counts.clone(), &[], std::slice::from_ref(tx), session_start)?;
     }
-    verified_counts.extend(prove_wave(&os_verified_crates[18..21])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[18..23])?);
     if let Some(tx) = &snapshots {
         publish_snapshot("Wave3", &os_ver_out, verified_counts.clone(), &[], &tx.wave3, session_start)?;
     }
-    verified_counts.extend(prove_wave(&os_verified_crates[21..])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[23..])?);
     if let Some(tx) = snapshots {
         publish_snapshot("Base14", &os_ver_out, verified_counts, &[], &[tx.witness], session_start)?;
     }
@@ -1407,6 +1416,9 @@ fn run_pipeline_inner(
                 "extern crate sched;\n",
                 "extern crate sys_gov;\n",
                 "extern crate block_ir_v1;\n",
+                "extern crate block_ir_v2;\n",
+                "extern crate block_emit_v2_isa;\n",
+                "extern crate block_emit_v2_ops;\n",
                 "extern crate beat_pub;\n",
                 "extern crate block_rewrite_v1;\n",
                 "extern crate block_algebra_v1;\n",
@@ -1431,6 +1443,9 @@ fn run_pipeline_inner(
                 "    let _ = block_algebra_v1::ident(10);\n",
                 "    let _ = block_emit_v1::MAX_V1_EMIT_OPS;\n",
                 "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
+                "    let _ = block_ir_v2::MAX_V1L_ROWS;\n",
+                "    let _ = block_emit_v2_isa::BUDGET;\n",
+                "    let _ = block_emit_v2_ops::ACTIVE_OFFSET;\n",
                 "    let _ = block_q16_v2::Q16V2_MAX_SHIFT;\n",
                 "    let _ = block_rewrite_v2::MAX_RW2_OPS;\n",
                 "    let _ = system_isolation_v1::MAX_SYS_V1_ATTEMPTS;\n",
@@ -1475,6 +1490,9 @@ fn run_pipeline_inner(
                 "extern crate sched;\n",
                 "extern crate sys_gov;\n",
                 "extern crate block_ir_v1;\n",
+                "extern crate block_ir_v2;\n",
+                "extern crate block_emit_v2_isa;\n",
+                "extern crate block_emit_v2_ops;\n",
                 "extern crate beat_pub;\n",
                 "extern crate block_rewrite_v1;\n",
                 "extern crate block_algebra_v1;\n",
@@ -1499,6 +1517,9 @@ fn run_pipeline_inner(
                 "    let _ = block_algebra_v1::ident(10);\n",
                 "    let _ = block_emit_v1::MAX_V1_EMIT_OPS;\n",
                 "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
+                "    let _ = block_ir_v2::MAX_V1L_ROWS;\n",
+                "    let _ = block_emit_v2_isa::BUDGET;\n",
+                "    let _ = block_emit_v2_ops::ACTIVE_OFFSET;\n",
                 "    let _ = block_q16_v2::Q16V2_MAX_SHIFT;\n",
                 "    let _ = block_rewrite_v2::MAX_RW2_OPS;\n",
                 "    let _ = system_isolation_v1::MAX_SYS_V1_ATTEMPTS;\n",
@@ -1631,13 +1652,23 @@ fn run_pipeline_inner(
     );
 
     let live = out_dir.join("v1_chunks.rs");
-    run_blockc_inner(lock, root, &["emit-kernel-blobs".into(), live.to_string_lossy().into_owned()],
+    let live_v2 = out_dir.join("v2_chunks.rs");
+    // The two independent emissions share one compiler build and host proof set.
+    run_blockc_inner(lock, root, &["emit-kernel-tables".into(),
+        live.to_string_lossy().into_owned(), live_v2.to_string_lossy().into_owned()],
         false, allow_cache, v1_threads)?;
     let generated = fs::read_to_string(&live).map_err(|e| e.to_string())?;
     let committed = fs::read_to_string(root.join("kernel/core/src/beat_v1_blobs.rs")).map_err(|e| e.to_string())?;
-    let blobs_ok = generated == committed.replace("\r\n", "\n");
+    let blobs_ok = generated == committed.replace("\r\n", "\n")
+        && generated == qmp_oracle::HOST_BLOBS.replace("\r\n", "\n");
     run_gated(&mut source_gate, blobs_ok)?;
     if !blobs_ok { return Err("V1 kernel data differs from live blockc emission".into()); }
+    let generated_v2 = fs::read(&live_v2).map_err(|e| e.to_string())?;
+    let v2_ok = generated_v2 == fs::read(root.join("kernel/core/src/beat_v1l_flagship_blobs.rs"))
+        .map_err(|e| e.to_string())? && generated_v2 == qmp_oracle::HOST_FLAGSHIPS.as_bytes();
+    run_gated(&mut source_gate, v2_ok)?;
+    if !v2_ok { return Err("V2 host or kernel table differs from live blockc emission".into()); }
+    println!("PASS V2 regenerated kernel and host tables identical ({} bytes)", generated_v2.len());
     // Count actual byte literals in each generated slice, independent of the
     // guest's reported RIP or any digest/length supplied in its diagnostics.
     let lens: [u64; 6] = generated.split("    &[\n").skip(1)
@@ -1724,6 +1755,20 @@ fn run_pipeline_inner(
         stack_rep.max_single_frame_bytes
     );
 
+    // Optional capture target only. It never shares the normal ESP or
+    // replaces a digest or verdict in the ten-oracle release suite.
+    if crimson_test {
+        let (probe, _) = build_kernel_variant(lock, root, &out_dir, &rlibs,
+            "esp-crimson-exc-test", &["plant_wp_fault", "qemu_crimson_test"],
+            &cache_dir, &mut metrics)?;
+        let probe_sha = sha256_file_bytes(&probe).map_err(|e| e.to_string())?;
+        if probe_sha == efi_bytes_sha {
+            return Err("crimson probe aliased the normal image".into());
+        }
+        println!("QEMU-only crimson fault probe (not for release): {} sha256={}",
+            probe.display(), to_hex(&probe_sha));
+    }
+
     // -----------------------------------------------------------------------
     // [5/6] Independent Host-Side QEMU QMP + TCG `-d int` Security Oracle Suite
     //       (Daybreak #3 Finding #2: Release verdicts come from host-observed
@@ -1739,6 +1784,26 @@ fn run_pipeline_inner(
             && !obs0.serial_diag.contains("PANIC")
             && obs0.serial_diag.contains("V1 suite PASS")
             && obs0.serial_diag.contains("V1L suite PASS")
+            && obs0.serial_diag.contains("V1L N-TAMPER-L RET+SHA rejected, rollback 8 CC/S_RO PASS")
+            && obs0.serial_diag.contains("V1L empty dispatch withheld PASS")
+            && obs0.serial_diag.contains("V1L digest and version mismatch withheld PASS")
+            && obs0.serial_diag.contains("V1L linked install refused, 256 out-of-range dispatches withheld PASS")
+            && obs0.serial_diag.contains("V1L cache patrol 256 PASS")
+            && obs0.serial_diag.contains("V1L W9 32 registers across 2 chunks scalar=528 PASS")
+            && obs0.serial_diag.contains("V1L fuel=1 clean UD2 Withheld(FuelExhausted) unchanged PASS")
+            && obs0.serial_diag.contains("V1L C2 length=9 capacity=8 Withheld(Fault) unchanged PASS")
+            && obs0.serial_diag.contains("V1L C1 mixed 8 RO, sentinel=55 x1536, lens=0/5, zero tails=512/1019 PASS")
+            && obs0.serial_diag.contains("V1L zero-row reader accepted, one-row reader BlockBusy PASS")
+            && obs0.serial_diag.contains("V1L_FLAGSHIP flags=31 smi_excl=0 ")
+            && obs0.serial_diag.contains("V1L CreateEngine reference 3 beats parity+C1 PASS")
+            && obs0.serial_diag.contains("V1L FastCut reference 12 beats all keys and empty C1 PASS")
+            && obs0.serial_diag.contains("V1L FastCut BaseMismatch unchanged snapshot + owners free=20 leaked=0 PASS")
+            && obs0.serial_diag.contains("V1L CreateEngine draw lens=0 C1=4096 empty reader OK one row BlockBusy PASS")
+            && obs0.serial_diag.contains("V1L hostile six indices fetch=-1 gather=0 table+slots intact PASS")
+            && ["ce_uniform","ce_clustered","fc_steady"].iter().all(|name|
+                obs0.serial_diag.lines().filter(|line| line.starts_with(&format!("V1L_FLAGSHIP {name} k=3 "))
+                    && line.ends_with("parity+C1 PASS")).count() == 1)
+            && obs0.serial_diag.contains("V1L explicit uninstall 8 CC/S_RO PASS")
             && obs0.serial_diag.contains("=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===");
         let hwm = obs0.serial_diag.lines().find_map(|s| s.strip_prefix("V1_KSTACK_HWM: ")?.trim().parse::<u64>().ok());
         let hwm_l = obs0.serial_diag.lines().find_map(|s| s.strip_prefix("V1L_KSTACK_HWM: ")?.trim().parse::<u64>().ok());
@@ -1747,8 +1812,8 @@ fn run_pipeline_inner(
         const K_HV: usize = 3;
         let host_normal_res = obs0.verify_normal_boot_host_oracle().and_then(|_| {
             obs0.verify_step9_v1(&lens, false)?;
-            obs0.verify_step10_v1l(orbit, opt, K_HV, false)?;
-            if !diag_ok || !matches!(hwm, Some(1..=12288)) || !matches!(hwm_l, Some(1..=12288)) {
+            obs0.verify_step10_v1l(orbit, opt, K_HV, "normal")?;
+            if !diag_ok || !matches!(hwm, Some(1..=12288)) || !matches!(hwm_l, Some(1..=9000)) {
                 return Err(format!("incomplete guest suite or invalid V1/V1L watermarks {hwm:?}/{hwm_l:?}"));
             }
             println!("  PASS Step 9 O1-O7, inactive PML4[2]=0, V1_KSTACK_HWM: {}", hwm.unwrap());
@@ -1928,7 +1993,7 @@ fn run_pipeline_inner(
             return Err("FAIL: release accepted without the V1L freeze verdict".into());
         }
         println!("  PASS release blocked with the first 8 verdicts and slot 8 missing.");
-        println!("PASS [Host Oracle #8 — V1 active] 18 distinct leaves, exact flags/guards, GDT/IDT/XSAVE disjoint, ctx and Orbit input verified, V1L inactive (8/9).");
+        println!("PASS [Host Oracle #8 — V1 active] 18 distinct leaves, exact flags/guards, GDT/IDT/XSAVE disjoint, ctx and Orbit input verified, V1L inactive (8/10).");
 
         let (large_efi, _) = build_kernel_variant(lock, root, &out_dir, &rlibs, "esp-v1l-active",
             &["plant_v1l_freeze_active"], &cache_dir, &mut metrics)?;
@@ -1937,13 +2002,60 @@ fn run_pipeline_inner(
         metrics.qemu_runs += 1;
         let walk = large.verify_normal_boot_host_oracle()
             .and_then(|_| large.verify_step9_v1(&lens, false))
-            .and_then(|_| large.verify_step10_v1l(orbit, opt, K_HV, true));
+            .and_then(|_| large.verify_step10_v1l(orbit, opt, K_HV, "opt"));
         if !oracle_suite.record_named_slot(8, large_key, walk.is_ok()) {
             return Err("FAIL: RuntimeOracleSuite rejected V1L freeze digest binding".into());
         }
         run_gated(&mut image_gate, walk.is_ok())?;
         walk.map_err(|e| format!("V1L freeze failed: {e}\n{}", large.serial_diag))?;
-        println!("PASS [Host Oracle #9 — V1L active n=4096] 116 distinct leaves, 14 guards, ctx pointers/lengths, all RO/RW rows and scrubbed code (9/9).");
+        // The mixed and engine checkpoints follow C1 before revocation.
+        // All three active images bind distinct digests into the release decision.
+        let (mixed_efi, _) = build_kernel_variant(lock, root, &out_dir, &rlibs, "esp-v1l-mixed",
+            &["plant_v1l_freeze_mixed"], &cache_dir, &mut metrics)?;
+        let mixed_sha = sha256_file_bytes(&mixed_efi).map_err(|e| e.to_string())?;
+        let mixed = run_qemu_with_host_oracle(lock, &out_dir, "esp-v1l-mixed", "qemu-v1l-mixed", Duration::from_secs(35))?;
+        metrics.qemu_runs += 1;
+        let walk = mixed.verify_normal_boot_host_oracle()
+            .and_then(|_| mixed.verify_step9_v1(&lens, false))
+            .and_then(|_| mixed.verify_step10_v1l(orbit, opt, K_HV, "mixed"));
+        run_gated(&mut image_gate, walk.is_ok())?;
+        walk.map_err(|e| format!("V1L mixed freeze failed: {e}\n{}", mixed.serial_diag))?;
+        if !oracle_suite.record_v1l_mixed(digest_to_key(&mixed_sha), true) {
+            return Err("FAIL: RuntimeOracleSuite rejected V1L mixed digest binding".into());
+        }
+        println!("  V1L mixed freeze sha256={}", to_hex(&mixed_sha));
+        let (engine_efi, _) = build_kernel_variant(lock, root, &out_dir, &rlibs, "esp-v1l-flagship",
+            &["plant_v1l_freeze_flagship"], &cache_dir, &mut metrics)?;
+        let engine_sha = sha256_file_bytes(&engine_efi).map_err(|e| e.to_string())?;
+        let engine = run_qemu_with_host_oracle(lock, &out_dir, "esp-v1l-flagship", "qemu-v1l-flagship", Duration::from_secs(35))?;
+        metrics.qemu_runs += 1;
+        let walk = engine.verify_normal_boot_host_oracle()
+            .and_then(|_| engine.verify_step9_v1(&lens, false))
+            .and_then(|_| engine.verify_step10_v1l(orbit, opt, K_HV, "engine"));
+        run_gated(&mut image_gate, walk.is_ok())?;
+        walk.map_err(|e| format!("V1L flagship freeze failed: {e}\n{}", engine.serial_diag))?;
+        if !oracle_suite.record_v1l_flagship(digest_to_key(&engine_sha), true) {
+            return Err("FAIL: RuntimeOracleSuite rejected flagship digest binding".into());
+        }
+        println!("  V1L flagship freeze sha256={}", to_hex(&engine_sha));
+        println!("PASS [Host Oracle #9 — V1L active n=4096 + mixed + CreateEngine] cache SHA, seals, aliases, guards, context, rows, C1, W9 and 9 identity S_RO upper tables (9/10).");
+        if oracle_suite.all_verified_for(image_key) {
+            return Err("FAIL: release accepted without cache Fault #7".into());
+        }
+        println!("  PASS release blocked with the cache write fault verdict missing.");
+        let (f7_efi, _) = build_kernel_variant(lock, root, &out_dir, &rlibs,
+            "esp-v1l-cache-fault", &["plant_v1l_cache_fault"], &cache_dir, &mut metrics)?;
+        let f7_key = digest_to_key(&sha256_file_bytes(&f7_efi).map_err(|e| e.to_string())?);
+        let obs7 = run_qemu_with_host_oracle(lock, &out_dir, "esp-v1l-cache-fault",
+            "qemu-v1l-cache-fault", Duration::from_secs(35))?;
+        metrics.qemu_runs += 1;
+        let fault = obs7.verify_cache_fault();
+        if !oracle_suite.record_named_slot(9, f7_key, fault.is_ok()) {
+            return Err("FAIL: RuntimeOracleSuite rejected cache fault digest binding".into());
+        }
+        run_gated(&mut image_gate, fault.is_ok())?;
+        let pa = fault.map_err(|e| format!("FAIL [Host Oracle Fault #7]: {e}\n{}", obs7.serial_diag))?;
+        println!("PASS [Host Oracle Fault #7 — resident code] TCG Ring-0 #PF err=0x3 CR2={pa:#x} == cache[0], WP=1, guest_shutdown=true, variant_bound=1 (10/10).");
     } else {
         println!("=== [5/6] QEMU Host-Oracle Suite Skipped (--no-qemu) ===");
     }
@@ -2046,6 +2158,9 @@ fn run_blockc_inner(
         ("sha256", "sha256.rs"),
         ("block_ir", "block_ir.rs"),
         ("block_ir_v1", "block_ir_v1.rs"),
+        ("block_ir_v2", "block_ir_v2.rs"),
+        ("block_emit_v2_isa", "block_emit_v2_isa.rs"),
+        ("block_emit_v2_ops", "block_emit_v2_ops.rs"),
         ("validator", "validator.rs"),
         ("block_emit", "block_emit.rs"),
         ("beat_pub", "beat_pub.rs"),
@@ -2076,19 +2191,22 @@ fn run_blockc_inner(
     fs::create_dir_all(&host_ver_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&blockc_out_dir).map_err(|e| e.to_string())?;
 
-    println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (cap_pt, sha256, block_ir, block_ir_v1, validator, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, block_q16_v2, block_rewrite_v2, system_isolation_v1, beat_pub_v2, system_isolation_v2) ===");
+    println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (cap_pt, sha256, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, validator, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, block_q16_v2, block_rewrite_v2, system_isolation_v1, beat_pub_v2, system_isolation_v2) ===");
     let t_host = Instant::now();
-    let specs: [(&str, usize, &[&str]); 15] = [
+    let specs: [(&str, usize, &[&str]); 18] = [
         ("cap_pt", floor("cap_pt")?, &[]),
         ("sha256", floor("sha256")?, &[]),
         ("block_ir", floor("block_ir")?, &[]),
         ("block_ir_v1", floor("block_ir_v1")?, &[]),
+        ("block_ir_v2", floor("block_ir_v2")?, &["block_ir_v1"]),
         ("validator", floor("validator")?, &["sha256"]),
         ("block_emit", floor("block_emit")?, &["block_ir", "validator"]),
         ("beat_pub", floor("beat_pub")?, &["cap_pt"]),
         ("block_rewrite_v1", floor("block_rewrite_v1")?, &["block_ir_v1"]),
         ("block_algebra_v1", floor("block_algebra_v1")?, &["block_ir_v1"]),
         ("block_emit_v1", floor("block_emit_v1")?, &["block_ir_v1", "sha256", "validator"]),
+        ("block_emit_v2_isa", floor("block_emit_v2_isa")?, ISA_V2_DEPS),
+        ("block_emit_v2_ops", floor("block_emit_v2_ops")?, OPS_V2_DEPS),
         ("block_q16_v2", floor("block_q16_v2")?, &["block_ir_v1"]),
         ("block_rewrite_v2", floor("block_rewrite_v2")?, RW2_DEPS),
         ("system_isolation_v1", floor("system_isolation_v1")?, SYS_V1_DEPS),
@@ -2121,7 +2239,7 @@ fn run_blockc_inner(
             Duration::from_secs(120),
             allow_cache,
             true,
-            if matches!(cname, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2" | "system_isolation_v2") { v1_threads } else { None },
+            if matches!(cname, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1" | "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2" | "system_isolation_v2") { v1_threads } else { None },
         )?;
         let tag = if vr.cache_hit { "CACHE HIT" } else { "VERIFIED" };
         println!(
@@ -2277,6 +2395,9 @@ fn run_seed_check_inner(
             &["block_ir_v1", "sha256", "validator"],
             floor("block_emit_v1")?,
         ),
+        "block_emit_v2_isa" => (root.join("verified/block_emit_v2_isa.rs"), ISA_V2_DEPS, floor("block_emit_v2_isa")?),
+        "block_emit_v2_ops" => (root.join("verified/block_emit_v2_ops.rs"), OPS_V2_DEPS, floor("block_emit_v2_ops")?),
+        "block_ir_v2" => (root.join("verified/block_ir_v2.rs"), &["block_ir_v1"], floor("block_ir_v2")?),
         "block_q16_v2" => (root.join("verified/block_q16_v2.rs"), &["block_ir_v1"], floor("block_q16_v2")?),
         "block_rewrite_v2" => (root.join("verified/block_rewrite_v2.rs"), RW2_DEPS, floor("block_rewrite_v2")?),
         "beat_pub_v2" => (root.join("verified/beat_pub_v2.rs"), PUB_V2_DEPS, floor("beat_pub_v2")?),
@@ -2291,7 +2412,7 @@ fn run_seed_check_inner(
         ),
         other => {
             return Err(format!(
-                "seed-check unsupported crate `{other}` (supported: build/release_gate, block_ir, block_ir_v1, validator, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, system_isolation, system_isolation_v1, block_q16_v2, block_rewrite_v2, beat_pub_v2, system_isolation_v2)"
+                "seed-check unsupported crate `{other}` (supported: build/release_gate, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, validator, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, system_isolation, system_isolation_v1, block_q16_v2, block_rewrite_v2, beat_pub_v2, system_isolation_v2)"
             ))
         }
     };
@@ -2355,7 +2476,7 @@ fn run_seed_check_inner(
         }
         cmd_args.push("--smt-option".into());
         cmd_args.push(format!("smt.random_seed={seed}"));
-        if matches!(crate_name, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2" | "system_isolation_v2") {
+        if matches!(crate_name, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1" | "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2" | "system_isolation_v2") {
             if let Some(nt) = v1_threads {
                 cmd_args.push("--num-threads".into());
                 cmd_args.push(nt.to_string());
@@ -2497,7 +2618,7 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
         let h_seed = s.spawn(move || {
             let snap = match crate_name {
                 "block_ir" | "block_ir_v1" | "build/release_gate" => None,
-                "system_isolation_v2" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
+                "system_isolation_v2" | "block_emit_v2_ops" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
                 _ if needs_wave2 => Some(seed_w2_rx.recv().map_err(|_| "Wave2 proof inputs unavailable")?),
                 _ => Some(seed_rx.recv().map_err(|_| "Base12 proof inputs unavailable")?),
             };
@@ -2517,6 +2638,7 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
                 lock,
                 root,
                 true,
+                false,
                 false,
                 false,
                 allow_cache,
@@ -2580,10 +2702,10 @@ fn print_usage() {
          \x20 self-test\n\
          \x20 prove\n\
          \x20 map\n\
-         \x20 build [--no-qemu]\n\
+         \x20 build [--no-qemu] [--crimson-test]\n\
          \x20 probe-m1b [--no-qemu]\n\
          \x20 spike-ring3 [--no-qemu]\n\
-         \x20 blockc [verify|inspect|bench|all|emit-kernel-blobs <out_rs>]\n\
+         \x20 blockc [verify|inspect|bench|all|emit-kernel-blobs <out_rs>|emit-v2-blobs <out_rs>|emit-kernel-tables <v1_rs> <v2_rs>]\n\
          \x20 seed-check <crate> [--seeds 0,1,2,3,4]\n\
          \x20 verify-step <crate> [--fresh]\n\
          \x20 check-trust <file> [--allow a,b] [--max-asm-lines N] [--ban-std]\n\
@@ -2646,14 +2768,14 @@ fn real_main() -> Result<(), String> {
             if rest.iter().any(|a| a == "--fresh") {
                 env::set_var("CREATEOS_FRESH_BUILD", "1");
             }
-            run_pipeline(&lock, &root, true, false)
+            run_pipeline(&lock, &root, true, false, false)
         }
         "build" => {
             let no_qemu = rest.iter().any(|a| a == "--no-qemu");
             if rest.iter().any(|a| a == "--fresh") {
                 env::set_var("CREATEOS_FRESH_BUILD", "1");
             }
-            run_pipeline(&lock, &root, false, !no_qemu)
+            run_pipeline(&lock, &root, false, !no_qemu, rest.iter().any(|a| a == "--crimson-test"))
         }
         "probe-m1b" => {
             let errs = lock.check_all();

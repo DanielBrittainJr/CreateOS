@@ -359,12 +359,13 @@ pub fn can_publish(
 }
 
 
-/// Nine named host-side runtime oracle slots (0..=8).
+/// Ten named host-side runtime oracle slots (0..=9).
 ///   0 = Normal Boot QMP + TCG host oracle (bound to exact release `BOOTX64.EFI` Key)
 ///   1..=6 = 6 distinct planted-fault variants (each bound to its own distinct EFI Key)
 ///   7 = frozen active DOM_V1 page tables (distinct EFI Key)
-///   8 = frozen active DOM_V1L n=4096 page tables (distinct EFI Key)
-pub const ORACLE_SLOT_COUNT: usize = 9;
+///   8 = OPT, mixed and CreateEngine after C1 (three distinct EFI keys)
+///   9 = supervisor write to a resident code frame (Fault #7)
+pub const ORACLE_SLOT_COUNT: usize = 10;
 
 #[derive(Copy, Clone)]
 pub struct NamedOracleSlot {
@@ -390,21 +391,33 @@ impl NamedOracleSlot {
     }
 }
 
-/// Each of the nine slots (0..=8) binds a distinct image digest to its host verdict.
+/// Each of the ten slots (0..=9) binds a distinct image digest to its host verdict.
 /// Slot 0 covers release, 1..=6 cover planted faults, and 7 and 8 cover
-/// active DOM_V1 and DOM_V1L mappings respectively.
+/// active DOM_V1 and DOM_V1L mappings respectively. Slot 9 covers the cache fault.
+/// Slot 8 requires two further image-bound observations, mixed and flagship.
+/// No image key can be used for more than one verdict.
 pub struct RuntimeOracleSuite {
     pub release_key: Key,
     pub slots: Vec<NamedOracleSlot>,
+    mixed: Option<Key>,
+    flagship: Option<Key>,
 }
 
 impl RuntimeOracleSuite {
+    pub closed spec fn spec_release_key(&self) -> Key { self.release_key }
+    pub closed spec fn spec_slots(&self) -> Seq<NamedOracleSlot> { self.slots@ }
+    pub closed spec fn spec_mixed(&self) -> Option<Key> { self.mixed }
+    pub closed spec fn spec_flagship(&self) -> Option<Key> { self.flagship }
+
     pub closed spec fn wf(&self) -> bool {
         self.slots.len() == ORACLE_SLOT_COUNT
     }
 
     pub closed spec fn slot_verified_at(&self, idx: int) -> bool {
         0 <= idx < ORACLE_SLOT_COUNT
+        && self.mixed.is_some() && self.mixed != Some(self.slots@[idx].artifact_key)
+        && self.flagship.is_some() && self.flagship != Some(self.slots@[idx].artifact_key)
+        && self.flagship != self.mixed
         && self.slots@[idx].populated
         && self.slots@[idx].slot_id == idx as u8
         && self.slots@[idx].host_oracle_passed
@@ -431,7 +444,7 @@ impl RuntimeOracleSuite {
     pub fn new(release_key: Key) -> (s: Self)
         ensures
             s.wf(),
-            s.release_key == release_key,
+            s.spec_release_key() == release_key,
     {
         let mut slots: Vec<NamedOracleSlot> = Vec::with_capacity(ORACLE_SLOT_COUNT);
         let mut i: usize = 0;
@@ -444,12 +457,66 @@ impl RuntimeOracleSuite {
             slots.push(NamedOracleSlot::empty(i as u8));
             i += 1;
         }
-        RuntimeOracleSuite { release_key, slots }
+        RuntimeOracleSuite { release_key, slots, mixed: None, flagship: None }
+    }
+
+    pub fn record_v1l_mixed(&mut self, key: Key, passed: bool) -> (accepted: bool)
+        ensures
+            accepted ==> passed && old(self).spec_mixed().is_none() && final(self).spec_mixed() == Some(key)
+                && key != old(self).spec_release_key() && forall|i: int| 0 <= i < old(self).spec_slots().len()
+                    && old(self).spec_slots()[i].populated ==> old(self).spec_slots()[i].artifact_key != key,
+            !accepted ==> *final(self) == *old(self),
+            final(self).spec_slots() == old(self).spec_slots() && final(self).spec_release_key() == old(self).spec_release_key(),
+    {
+        if !passed || self.mixed.is_some() || key.same(self.release_key)
+            || self.slots.len() != ORACLE_SLOT_COUNT { return false; }
+        let mut i = 0usize;
+        while i < ORACLE_SLOT_COUNT
+            invariant *self == *old(self), self.wf(), i <= ORACLE_SLOT_COUNT,
+                forall|j: int| 0 <= j < i && self.slots@[j].populated ==> self.slots@[j].artifact_key != key,
+            decreases ORACLE_SLOT_COUNT-i,
+        {
+            if self.slots[i].populated && self.slots[i].artifact_key.same(key) { return false; }
+            i += 1;
+        }
+        self.mixed = Some(key);
+        true
+    }
+
+    /// Bind the third walk only after a distinct mixed checkpoint was recorded.
+    pub fn record_v1l_flagship(&mut self, key: Key, passed: bool) -> (accepted: bool)
+        ensures
+            accepted ==> passed && old(self).spec_flagship().is_none()
+                && final(self).spec_flagship() == Some(key)
+                && old(self).spec_mixed().is_some() && old(self).spec_mixed() != Some(key)
+                && key != old(self).spec_release_key() && forall|i: int| 0 <= i < old(self).spec_slots().len()
+                    && old(self).spec_slots()[i].populated ==> old(self).spec_slots()[i].artifact_key != key,
+            !accepted ==> *final(self) == *old(self),
+            final(self).spec_mixed() == old(self).spec_mixed(),
+            final(self).spec_slots() == old(self).spec_slots() && final(self).spec_release_key() == old(self).spec_release_key(),
+    {
+        if !passed || self.flagship.is_some() || key.same(self.release_key)
+            || self.slots.len() != ORACLE_SLOT_COUNT { return false; }
+        match self.mixed {
+            Some(k) => if k.same(key) { return false; },
+            None => return false,
+        }
+        let mut i = 0usize;
+        while i < ORACLE_SLOT_COUNT
+            invariant *self == *old(self), self.wf(), i <= ORACLE_SLOT_COUNT,
+                forall|j: int| 0 <= j < i && self.slots@[j].populated ==> self.slots@[j].artifact_key != key,
+            decreases ORACLE_SLOT_COUNT-i,
+        {
+            if self.slots[i].populated && self.slots[i].artifact_key.same(key) { return false; }
+            i += 1;
+        }
+        self.flagship = Some(key);
+        true
     }
 
     /// Record a named independent host-oracle verdict bound to an exact EFI artifact digest.
     /// Rejects out-of-range slots, duplicate writes, release-key mismatch on slot 0, or
-    /// reuse of the release key or another image's key on slots 1..=7.
+    /// reuse of the release key or another image's key on slots 1..=9.
     pub fn record_named_slot(
         &mut self,
         slot_id: usize,
@@ -458,11 +525,17 @@ impl RuntimeOracleSuite {
     ) -> (accepted: bool)
         ensures
             old(self).wf() ==> final(self).wf(),
-            final(self).release_key == old(self).release_key,
+            final(self).spec_release_key() == old(self).spec_release_key(),
             accepted ==> final(self).wf(),
     {
         if self.slots.len() != ORACLE_SLOT_COUNT || slot_id >= ORACLE_SLOT_COUNT {
             return false;
+        }
+        if let Some(mixed) = self.mixed {
+            if mixed.same(artifact_key) { return false; }
+        }
+        if let Some(k) = self.flagship {
+            if k.same(artifact_key) { return false; }
         }
         if self.slots[slot_id].populated {
             return false;
@@ -531,7 +604,11 @@ impl RuntimeOracleSuite {
             decreases ORACLE_SLOT_COUNT - i,
         {
             let s = self.slots[i];
-            if !s.populated || s.slot_id != i as u8 || !s.host_oracle_passed {
+            let independent = match (self.mixed, self.flagship) {
+                (Some(m), Some(f)) => !m.same(s.artifact_key) && !f.same(s.artifact_key) && !m.same(f),
+                _ => false,
+            };
+            if !independent || !s.populated || s.slot_id != i as u8 || !s.host_oracle_passed {
                 proof { assert(!self.slot_verified_at(i as int)); }
                 return false;
             }
@@ -592,7 +669,7 @@ impl RuntimeOracleSuite {
 }
 
 /// Authoritative publication decision requiring BOTH source+image Verus gates AND the
-/// independent host-side runtime oracle suite across all nine images (slots 0..=8).
+/// independent host-side runtime oracle suite across all ten named slots, including all three slot 8 images.
 pub fn can_publish_with_oracle(
     source: &Gate,
     source_key: Key,

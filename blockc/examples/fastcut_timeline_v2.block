@@ -1,0 +1,66 @@
+// Each clip has four consecutive Q16.16 gain keys. Playhead ticks are
+// integer frame samples. Track pairs share a lane, keeping original clip order.
+v2 FastCut steady {
+    ro starts i64 1024 from starts_next;
+    ro tracks i64 1024 from tracks_next;
+    ro keys q16 4096 from keys_next;
+    ro playhead i64 1 from next_tick;
+    out starts_next i64 1024;
+    out tracks_next i64 1024;
+    out keys_next q16 4096;
+    out next_tick i64 1;
+    out ordered i64 1024;
+    out active_clips i64 1024;
+    out audio q16 64;
+    out opacity q16 64;
+    scratch lane i64 1024;
+    scratch cursors i64 32;
+    scratch ids i64 1024;
+    scratch gain q16 1024;
+
+    chunk {
+        starts_next = copy starts;
+        tracks_next = copy tracks;
+        keys_next = copy keys;
+        next_tick = add playhead 1;
+    }
+    chunk {
+        // Broadcast the playhead. Unsigned < 4 rejects negative local time.
+        ordered = const 0;
+        lane = gather playhead ordered;
+        lane = sub lane starts;
+        ordered = ltu lane 4;
+        ids = iota;
+        active_clips = compact ids ordered %0;
+    }
+    chunk {
+        // Sample key 4*clip + (playhead-start). Silence inactive clips.
+        ids = << ids 2;
+        ids = add ids lane;
+        gain = gather keys ids;
+        gain = mul gain ordered;
+    }
+    chunk {
+        // Add gain to the audio bus and squared gain to the opacity bus.
+        audio = const 0;
+        audio = scatter_add tracks gain;
+        gain = qmul gain gain;
+        opacity = const 0;
+        opacity = scatter_add tracks gain;
+    }
+    chunk {
+        lane = and tracks 31;
+        cursors = const 0;
+        ids = const 1;
+        cursors = scatter_add lane ids;
+        cursors = scan add cursors;
+    }
+    chunk {
+        // Reuse the live mask as write positions, then publish ordered IDs.
+        cursors = scatter_fetch_add lane ids ordered;
+        ids = copy ordered;
+        lane = iota;
+        ordered = scatter ids lane;
+    }
+    export %0;
+}

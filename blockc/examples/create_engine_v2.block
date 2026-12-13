@@ -1,0 +1,65 @@
+// Q16.16 coordinates in a wrapping 256 x 256 world, 16 x 16 cells.
+// The five "from" edges are the entire input contract after the first beat.
+v2 CreateEngine steady {
+    ro px q16 4096 from px_out;
+    ro py q16 4096 from py_out;
+    ro vx q16 4096 from vx_out;
+    ro vy q16 4096 from vy_out;
+    ro hp i64 4096 from hp_out;
+    out px_out q16 4096;
+    out py_out q16 4096;
+    out vx_out q16 4096;
+    out vy_out q16 4096;
+    out hp_out i64 4096;
+    out cell_offsets i64 256;
+    out sorted_slots i64 4096;
+    out draw_list i64 4096;
+    scratch cell_id i64 4096;
+    scratch cell_cursor i64 256;
+    scratch write_pos_or_pred i64 4096;
+
+    chunk {
+        px_out = add px vx;
+        px_out = and px_out 16777215;
+        py_out = add py vy;
+        py_out = and py_out 16777215;
+    }
+    chunk {
+        // Friction 255/256. Decay saturates at zero even for negative HP.
+        vx_out = qmul vx 65280;
+        vy_out = qmul vy 65280;
+        hp_out = max hp 1;
+        hp_out = sub hp_out 1;
+    }
+    chunk {
+        cell_id = >>> px_out 20;
+        write_pos_or_pred = >>> py_out 20;
+        write_pos_or_pred = << write_pos_or_pred 4;
+        cell_id = or cell_id write_pos_or_pred;
+        cell_cursor = const 0;
+        sorted_slots = const 1;
+    }
+    chunk {
+        // Each cell reserves a contiguous interval. Keep its start immutable.
+        cell_cursor = scatter_add cell_id sorted_slots;
+        cell_offsets = scan add cell_cursor;
+        cell_cursor = copy cell_offsets;
+        cell_cursor = scatter_fetch_add cell_id sorted_slots write_pos_or_pred;
+    }
+    chunk {
+        // The last use of each unit's cell precedes its reuse as a unit ID.
+        cell_id = iota;
+        sorted_slots = scatter write_pos_or_pred cell_id;
+        write_pos_or_pred = ltu px_out 12582912;
+        cell_id = ltu py_out 10485760;
+        write_pos_or_pred = and write_pos_or_pred cell_id;
+    }
+    chunk {
+        // Frustum [0,192) x [0,160), alive after decay. Preserve the tail.
+        cell_id = ne hp_out 0;
+        write_pos_or_pred = and write_pos_or_pred cell_id;
+        cell_id = iota;
+        draw_list = compact cell_id write_pos_or_pred %0;
+    }
+    export %0;
+}

@@ -87,3 +87,15 @@ pub(crate) unsafe fn maybe_trigger_xsave_ro_fault() {
         halt_forever();
     }
 }
+
+#[inline(always)]
+pub(crate) unsafe fn maybe_trigger_cache_fault(_pa: u64) {
+    #[cfg(plant_v1l_cache_fault)]
+    {
+        serial_str("PLANT_V1L_CACHE_FAULT: supervisor write to installed cache[0]\n");
+        ptr::write_volatile(_pa as *mut u8, 0xcc);
+        serial_str("PLANT_V1L_CACHE_FAULT: UNEXPECTED_SURVIVAL\n");
+        maybe_qemu_shutdown();
+        halt_forever();
+    }
+}

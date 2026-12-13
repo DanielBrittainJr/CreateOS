@@ -1,0 +1,2 @@
+# The V2 generator and freshness gate compare exact bytes on every checkout.
+beat_v1l_flagship_blobs.rs text eol=lf

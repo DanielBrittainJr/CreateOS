@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 
 extern crate boot_guards;
+extern crate beat_pub;
+extern crate block_ir_v1;
 extern crate kernel_hal;
 extern crate sched;
 extern crate sha256;
@@ -15,5 +17,7 @@ extern crate slots;
 extern crate validator;
 
 pub mod beat;
+mod beat_v1;
+mod beat_v1_blobs;
 pub mod boot;
 pub mod selftest;

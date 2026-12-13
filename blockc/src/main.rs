@@ -24,6 +24,8 @@ mod lower;
 mod lower_v1;
 mod rewrite_v1;
 mod bench_v1;
+mod rung3;
+mod kernel_blobs;
 mod parser;
 mod resolve;
 mod run_v1;
@@ -2043,6 +2045,8 @@ fn main() {
         "run" => cli::cmd_run(rest),
         "run-v1" => cli::cmd_run_v1(rest),
         "bench-v1" => bench_v1::run(rest),
+        "time-check" => rung3::time_check(rest),
+        "emit-kernel-blobs" => kernel_blobs::emit(rest),
         "glass" => cli::cmd_glass(rest),
         "trace" => cli::cmd_trace(rest),
         "inspect" => cmd_inspect(),
@@ -2065,7 +2069,7 @@ fn main() {
                 cmd_bench()
             }),
         other => Err(format!(
-            "unknown blockc subcommand `{other}` (expected: verify | test-lang | test-v1 | check | dump | compile | run | run-v1 | bench-v1 | glass | trace | inspect | bench | all)"
+            "unknown blockc subcommand `{other}` (expected: verify | test-lang | test-v1 | check | dump | compile | run | run-v1 | bench-v1 | time-check | emit-kernel-blobs | glass | trace | inspect | bench | all)"
         )),
     };
 

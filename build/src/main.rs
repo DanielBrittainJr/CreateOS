@@ -27,23 +27,64 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Read-only snapshot of Base12 plus the pinned `block_ir_v1` dependency.
-/// The count list covers Base12. The proof lane shares the pinned artifacts
-/// with the seed and self-test lanes so both can read without updating the cache.
-pub struct Base12Snapshot {
+const RW2_DEPS: &[&str] = &["block_ir_v1", "block_rewrite_v1", "block_q16_v2"];
+const SYS_V1_DEPS: &[&str] = &[
+    "cap_pt", "sha256", "validator", "beat_pub", "block_ir_v1", "block_emit_v1", "block_rewrite_v1",
+];
+type OsCrate = (&'static str, PathBuf, usize, &'static [&'static str]);
+
+/// Each reader holds the pins until its last compiler process has exited.
+pub struct ProofSnapshot {
     pub dir: PathBuf,
     pub crates: Vec<(String, usize)>,
-    _pins: Vec<fs::File>,
+    pins: Vec<fs::File>,
 }
 
-impl Drop for Base12Snapshot {
+// Base12 also carries the IR files, without changing the twelve-count check.
+// Wave 2 includes all dependencies of wave 3, including their transitive imports.
+type Base12Snapshot = ProofSnapshot;
+type Wave2Snapshot = ProofSnapshot;
+
+struct SnapshotSenders {
+    base12: [SyncSender<Arc<Base12Snapshot>>; 2],
+    wave2: [SyncSender<Arc<Wave2Snapshot>>; 2],
+    witness: SyncSender<Arc<ProofSnapshot>>,
+}
+
+impl Drop for ProofSnapshot {
     fn drop(&mut self) {
-        self._pins.clear();
+        self.pins.clear();
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
-static BASE12_SEQ: AtomicU64 = AtomicU64::new(1);
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn publish_snapshot(
+    label: &str, from: &Path, crates: Vec<(String, usize)>, extra: &[&str],
+    lanes: &[SyncSender<Arc<ProofSnapshot>>], start: Option<Instant>,
+) -> Result<(), String> {
+    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir().join(format!("createos-{label}-{}-{seq}", process::id()));
+    fs::create_dir(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    let mut snap = ProofSnapshot { dir, crates, pins: Vec::new() };
+    for name in snap.crates.iter().map(|(n, _)| n.as_str()).chain(extra.iter().copied()) {
+        for file in [format!("{name}.vir"), format!("lib{name}.rlib")] {
+            let dst = snap.dir.join(&file);
+            fs::copy(from.join(&file), &dst).map_err(|e| format!("copying {label} {file}: {e}"))?;
+            snap.pins.push(open_share_read(&dst)?);
+        }
+    }
+    let snap = Arc::new(snap);
+    if let Some(t) = start {
+        println!("  [prove] Published pinned {label} snapshot at {}ms", t.elapsed().as_millis());
+    }
+    for lane in lanes {
+        // A seed lane without imports, or one using the other wave, drops its receiver.
+        let _ = lane.send(Arc::clone(&snap));
+    }
+    Ok(())
+}
 
 fn open_share_read(path: &Path) -> Result<fs::File, String> {
     let mut opts = fs::OpenOptions::new();
@@ -511,8 +552,12 @@ fn build_kernel_variant(
         .cloned()
         .collect();
     for (cname, rpath) in rlibs {
-        if cname == "slots" || cname == "block_ir" || cname == "block_ir_v1" || cname == "block_emit" || cname == "beat_pub" || cname == "block_emit_v1" || cname == "block_rewrite_v1" || cname == "block_algebra_v1" || cname == "system_isolation" {
-            continue; // HAL links compact Layer-0 crates including sha256 + sys_gov (never heavy SysState!)
+        if !matches!(
+            cname.as_str(),
+            "boot_guards" | "ptable" | "cap_pt" | "vtd" | "sha256"
+                | "validator" | "sched" | "sys_gov" | "beat_pub"
+        ) {
+            continue;
         }
         hal_args.push("--extern".into());
         hal_args.push(format!("{cname}={}", rpath.display()));
@@ -569,7 +614,7 @@ fn build_kernel_variant(
         .filter(|p| *p != &core_root)
         .cloned()
         .collect();
-    for cname in ["boot_guards", "slots", "sha256", "cap_pt", "validator", "sched"] {
+    for cname in ["boot_guards", "slots", "sha256", "cap_pt", "validator", "sched", "beat_pub", "block_ir_v1"] {
         if let Some(rpath) = rlibs.get(cname) {
             core_args.push("--extern".into());
             core_args.push(format!("{cname}={}", rpath.display()));
@@ -579,6 +624,9 @@ fn build_kernel_variant(
     core_args.push("--extern".into());
     core_args.push(format!("kernel_hal={}", hal_rlib.display()));
     core_inputs.push(hal_rlib.clone());
+    for cfg in extra_cfgs {
+        core_args.extend(["--cfg".into(), (*cfg).into()]);
+    }
     core_args.push("-L".into());
     core_args.push(format!("dependency={}", lock.verus_core_dir.display()));
     core_args.push("-L".into());
@@ -768,7 +816,7 @@ fn run_pipeline_inner(
     run_qemu: bool,
     run_gate1: bool,
     allow_cache: bool,
-    base12_tx: Option<[SyncSender<Arc<Base12Snapshot>>; 2]>,
+    snapshots: Option<SnapshotSenders>,
     session_start: Option<Instant>,
     v1_threads: Option<usize>,
 ) -> Result<(), String> {
@@ -783,7 +831,7 @@ fn run_pipeline_inner(
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), floor("build/cost_gate")?),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), floor("build/ecs_graph")?),
     ];
-    let os_verified_crates: [(&str, PathBuf, usize, &[&str]); 17] = [
+    let os_verified_crates: [OsCrate; 20] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), floor("boot_guards")?, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), floor("ptable")?, &[]),
         ("slots", root.join("verified").join("slots.rs"), floor("slots")?, &[]),
@@ -801,6 +849,9 @@ fn run_pipeline_inner(
         ("block_rewrite_v1", root.join("verified").join("block_rewrite_v1.rs"), floor("block_rewrite_v1")?, &["block_ir_v1"]),
         ("block_algebra_v1", root.join("verified").join("block_algebra_v1.rs"), floor("block_algebra_v1")?, &["block_ir_v1"]),
         ("block_emit_v1", root.join("verified").join("block_emit_v1.rs"), floor("block_emit_v1")?, &["block_ir_v1", "sha256", "validator"]),
+        ("block_q16_v2", root.join("verified/block_q16_v2.rs"), floor("block_q16_v2")?, &["block_ir_v1"]),
+        ("block_rewrite_v2", root.join("verified/block_rewrite_v2.rs"), floor("block_rewrite_v2")?, RW2_DEPS),
+        ("system_isolation_v1", root.join("verified/system_isolation_v1.rs"), floor("system_isolation_v1")?, SYS_V1_DEPS),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -820,6 +871,10 @@ fn run_pipeline_inner(
     let mut all_source_files: Vec<PathBuf> = Vec::new();
     collect_rs_recursive(&root.join("build").join("verified"), &mut all_source_files)?;
     collect_rs_recursive(&root.join("verified"), &mut all_source_files)?;
+    collect_rs_recursive(&root.join("blockc/src"), &mut all_source_files)?;
+    for name in ["sourcebeat_canonical.block", "blackhole_q16_count.block"] {
+        all_source_files.push(root.join("blockc/examples").join(name));
+    }
     all_source_files.extend(hal_rs_files.iter().cloned());
     all_source_files.extend(core_rs_files.iter().cloned());
     all_source_files.push(kernel_src.clone());
@@ -863,8 +918,11 @@ fn run_pipeline_inner(
             .register_job(job_inputs, out_fid, job_deps)
             .map_err(|e| format!("ECS register verified/{name} failed: {e:?}"))?;
         os_job_by_name.insert((*name).to_string(), (jid, out_fid));
-        os_job_ids.push(jid);
-        os_rlib_fids.push(out_fid);
+        // Keep the isolation proof and both experimental crates out of both kernel manifests.
+        if !matches!(*name, "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2") {
+            os_job_ids.push(jid);
+            os_rlib_fids.push(out_fid);
+        }
     }
     // Layer 1: kernel_hal (depends ONLY on Layer 0 verified rlibs)
     let mut hal_fids = Vec::new();
@@ -1047,6 +1105,7 @@ fn run_pipeline_inner(
     let base12_entries = &os_verified_crates[..12];
 
     let mut rlibs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut verified_counts = Vec::with_capacity(os_verified_crates.len());
     let v1_res: Result<(crate::runner::VerusRunResult, u128), String> = std::thread::scope(|s| {
         let v1_src = v1_entry.1.clone();
         let v1_min = v1_entry.2;
@@ -1121,7 +1180,6 @@ fn run_pipeline_inner(
             }
         }
 
-        let mut base12_verified: Vec<(String, usize)> = Vec::with_capacity(12);
         if base_err.is_none() {
             for (cname, src, min_v, deps) in base12_entries {
                 let imp_list: Vec<(String, PathBuf, Option<PathBuf>)> = deps
@@ -1173,7 +1231,7 @@ fn run_pipeline_inner(
                             break;
                         }
                         rlibs.insert((*cname).to_string(), os_ver_out.join(format!("lib{cname}.rlib")));
-                        base12_verified.push(((*cname).to_string(), r.verified_count));
+                        verified_counts.push(((*cname).to_string(), r.verified_count));
                     }
                     Err(e) => {
                         base_err = Some(e);
@@ -1186,58 +1244,12 @@ fn run_pipeline_inner(
         let joined_v1 = h_v1
             .join()
             .unwrap_or_else(|_| Err("core/block_ir_v1 worker panicked".into()));
-        // Suite 9c consumes the verified IR as well as Base12. Pin both before handing off.
-        if !matches!(&joined_v1, Ok((r,_)) if r.ok) {
-            drop(base12_tx);
-            return joined_v1;
-        }
-        if base_err.is_none() {
-            if let Some(tx) = base12_tx {
-                let seq = BASE12_SEQ.fetch_add(1, Ordering::Relaxed);
-                let snap_dir = std::env::temp_dir()
-                    .join(format!("createos-base12-{}-{seq}", std::process::id()));
-                let snap_res: Result<Arc<Base12Snapshot>, String> = (|| {
-                    fs::create_dir(&snap_dir)
-                        .map_err(|e| format!("failed creating Base12 dir {}: {e}", snap_dir.display()))?;
-                    let mut pins = Vec::with_capacity(26);
-                    for cname in base12_verified.iter().map(|(n,_)| n.as_str()).chain(["block_ir_v1"]) {
-                        for fname in [format!("{cname}.vir"), format!("lib{cname}.rlib")] {
-                            let src = os_ver_out.join(&fname);
-                            let dst = snap_dir.join(&fname);
-                            fs::copy(&src, &dst)
-                                .map_err(|e| format!("failed copying Base12 {fname}: {e}"))?;
-                            pins.push(open_share_read(&dst)?);
-                        }
-                    }
-                    Ok(Arc::new(Base12Snapshot {
-                        dir: snap_dir.clone(),
-                        crates: base12_verified,
-                        _pins: pins,
-                    }))
-                })();
-                match snap_res {
-                    Ok(snap) => {
-                        if let Some(st) = session_start {
-                            println!(
-                                "  [prove->lane4] Published read-only pinned Base12 snapshot at {}ms",
-                                st.elapsed().as_millis()
-                            );
-                        }
-                        for lane in tx { let _ = lane.send(Arc::clone(&snap)); }
-                    }
-                    Err(e) => {
-                        let _ = fs::remove_dir_all(&snap_dir);
-                        base_err = Some(e);
-                    }
-                }
+        if let Some(e) = base_err { return Err(e); }
+        if matches!(&joined_v1, Ok((r, _)) if r.ok) {
+            if let Some(tx) = &snapshots {
+                publish_snapshot("Base12", &os_ver_out, verified_counts.clone(), &["block_ir_v1"],
+                    &tx.base12, session_start)?;
             }
-        } else {
-            // Drop sender immediately on failure so Lane 4 fails fast instead of blocking.
-            drop(base12_tx);
-        }
-
-        if let Some(e) = base_err {
-            return Err(e);
         }
         joined_v1
     });
@@ -1263,82 +1275,101 @@ fn run_pipeline_inner(
     }
     rlibs.insert("block_ir_v1".to_string(), os_ver_out.join("libblock_ir_v1.rlib"));
 
-    // Prove Step 7 crates (`beat_pub`, `block_emit_v1`) in parallel now that Base12 + `block_ir_v1` are ready.
-    let post_v1_entries = &os_verified_crates[13..];
-    let post_v1_results: Vec<(&str, Result<crate::runner::VerusRunResult, String>)> = std::thread::scope(|s| {
-        let mut hs = Vec::with_capacity(post_v1_entries.len());
-        for (cname, src, min_v, deps) in post_v1_entries {
-            let cname = *cname;
-            let src = src.clone();
-            let min_v = *min_v;
-            let imp_list: Vec<(String, PathBuf, Option<PathBuf>)> = deps
-                .iter()
-                .map(|dep| {
+    verified_counts.push(("block_ir_v1".into(), r_v1.verified_count));
+
+    // Join and gate every producer in a wave before exposing its imports.
+    let mut prove_wave = |entries: &[OsCrate]| -> Result<Vec<(String, usize)>, String> {
+        let mut counts = Vec::with_capacity(entries.len());
+        let results: Vec<(&str, Result<crate::runner::VerusRunResult, String>)> = std::thread::scope(|s| {
+            let mut hs = Vec::with_capacity(entries.len());
+            for (cname, src, min_v, deps) in entries {
+                let cname = *cname;
+                let src = src.clone();
+                let min_v = *min_v;
+                let imp_list: Vec<(String, PathBuf, Option<PathBuf>)> = deps
+                    .iter()
+                    .map(|dep| {
+                        (
+                            (*dep).to_string(),
+                            os_ver_out.join(format!("{dep}.vir")),
+                            Some(os_ver_out.join(format!("lib{dep}.rlib"))),
+                        )
+                    })
+                    .collect();
+                let os_ver_out_c = os_ver_out.clone();
+                let cache_dir_c = cache_dir.clone();
+                let threads_c = if matches!(cname, "block_emit_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2") { v1_threads } else { None };
+                hs.push((
+                    cname,
+                    s.spawn(move || {
+                        prove_verus_crate_ex(
+                            lock,
+                            "core",
+                            cname,
+                            &src,
+                            &os_ver_out_c,
+                            &cache_dir_c,
+                            &imp_list,
+                            true,
+                            true,
+                            min_v,
+                            Duration::from_secs(120),
+                            allow_cache,
+                            true,
+                            threads_c,
+                        )
+                    }),
+                ));
+            }
+            hs.into_iter()
+                .map(|(cname, h)| {
                     (
-                        (*dep).to_string(),
-                        os_ver_out.join(format!("{dep}.vir")),
-                        Some(os_ver_out.join(format!("lib{dep}.rlib"))),
+                        cname,
+                        h.join().unwrap_or_else(|_| Err(format!("core/{cname} worker panicked"))),
                     )
                 })
-                .collect();
-            let os_ver_out_c = os_ver_out.clone();
-            let cache_dir_c = cache_dir.clone();
-            let threads_c = if cname == "block_emit_v1" { v1_threads } else { None };
-            hs.push((
-                cname,
-                s.spawn(move || {
-                    prove_verus_crate_ex(
-                        lock,
-                        "core",
-                        cname,
-                        &src,
-                        &os_ver_out_c,
-                        &cache_dir_c,
-                        &imp_list,
-                        true,
-                        true,
-                        min_v,
-                        Duration::from_secs(120),
-                        allow_cache,
-                        true,
-                        threads_c,
-                    )
-                }),
-            ));
+                .collect()
+        });
+        for (cname, res) in results {
+            let r = res?;
+            run_gated(&mut source_gate, r.ok)?;
+            if r.cache_hit {
+                metrics.verus_cached += 1;
+            } else {
+                metrics.verus_executed += 1;
+            }
+            metrics.total_verified_items += r.verified_count;
+            println!(
+                "  [verified/{cname}] [{}] {} verified, {} errors ({}ms)",
+                if r.cache_hit { "CACHE HIT" } else { "VERIFIED" },
+                r.verified_count,
+                r.error_count,
+                r.elapsed_ms
+            );
+            if !r.ok {
+                return Err(format!("FAIL Verus verified/{cname}:\n{}", r.log));
+            }
+            counts.push((cname.to_string(), r.verified_count));
+            // Only this map flows to build_kernel_variant, including the final
+            // EFI depfile inputs. Proof snapshots use counts and os_ver_out.
+            if !matches!(cname, "block_q16_v2" | "block_rewrite_v2") {
+                rlibs.insert(cname.to_string(), os_ver_out.join(format!("lib{cname}.rlib")));
+            }
         }
-        hs.into_iter()
-            .map(|(cname, h)| {
-                (
-                    cname,
-                    h.join().unwrap_or_else(|_| Err(format!("core/{cname} worker panicked"))),
-                )
-            })
-            .collect()
-    });
-    for (cname, res) in post_v1_results {
-        let r = res?;
-        run_gated(&mut source_gate, r.ok)?;
-        if r.cache_hit {
-            metrics.verus_cached += 1;
-        } else {
-            metrics.verus_executed += 1;
-        }
-        metrics.total_verified_items += r.verified_count;
-        println!(
-            "  [verified/{cname}] [{}] {} verified, {} errors ({}ms)",
-            if r.cache_hit { "CACHE HIT" } else { "VERIFIED" },
-            r.verified_count,
-            r.error_count,
-            r.elapsed_ms
-        );
-        if !r.ok {
-            return Err(format!("FAIL Verus verified/{cname}:\n{}", r.log));
-        }
-        rlibs.insert(cname.to_string(), os_ver_out.join(format!("lib{cname}.rlib")));
+        Ok(counts)
+    };
+
+    verified_counts.extend(prove_wave(&os_verified_crates[13..18])?);
+    if let Some(tx) = &snapshots {
+        publish_snapshot("Wave2", &os_ver_out, verified_counts, &[], &tx.wave2, session_start)?;
+    }
+    let wave3 = prove_wave(&os_verified_crates[18..20])?;
+    if let Some(tx) = snapshots {
+        publish_snapshot("Wave3", &os_ver_out, wave3, &[], &[tx.witness], session_start)?;
     }
 
     // Gate 2b (Main Pipeline): Clean positive twin + real Cross-Crate Anti-Vacuity Canary importing
-    // ALL 17 compiled OS `.vir` files. Twin proves imports compile & verify cleanly; canary proves
+    // ALL compiled OS `.vir` files. Twin proves imports compile & verify cleanly; canary proves
     // `assert(false)` is genuinely rejected by Z3 (not a timeout, syntax error, or 0-verified exit).
     {
         let canary_dir = out_dir.join("gate2b-canary");
@@ -1369,6 +1400,9 @@ fn run_pipeline_inner(
                 "extern crate block_algebra_v1;\n",
                 "extern crate block_emit_v1;\n",
                 "extern crate system_isolation;\n",
+                "extern crate block_q16_v2;\n",
+                "extern crate block_rewrite_v2;\n",
+                "extern crate system_isolation_v1;\n",
                 "use vstd::prelude::*;\n",
                 "verus! {\n",
                 "pub proof fn gate2b_real_os_cross_crate_twin() {\n",
@@ -1383,6 +1417,9 @@ fn run_pipeline_inner(
                 "    let _ = block_algebra_v1::ident(10);\n",
                 "    let _ = block_emit_v1::MAX_V1_EMIT_OPS;\n",
                 "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
+                "    let _ = block_q16_v2::Q16V2_MAX_SHIFT;\n",
+                "    let _ = block_rewrite_v2::MAX_RW2_OPS;\n",
+                "    let _ = system_isolation_v1::MAX_SYS_V1_ATTEMPTS;\n",
                 "    assert(true);\n",
                 "}\n",
                 "}\n"
@@ -1427,6 +1464,9 @@ fn run_pipeline_inner(
                 "extern crate block_algebra_v1;\n",
                 "extern crate block_emit_v1;\n",
                 "extern crate system_isolation;\n",
+                "extern crate block_q16_v2;\n",
+                "extern crate block_rewrite_v2;\n",
+                "extern crate system_isolation_v1;\n",
                 "use vstd::prelude::*;\n",
                 "verus! {\n",
                 "pub proof fn gate2b_real_os_cross_crate_canary() {\n",
@@ -1441,6 +1481,9 @@ fn run_pipeline_inner(
                 "    let _ = block_algebra_v1::ident(10);\n",
                 "    let _ = block_emit_v1::MAX_V1_EMIT_OPS;\n",
                 "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
+                "    let _ = block_q16_v2::Q16V2_MAX_SHIFT;\n",
+                "    let _ = block_rewrite_v2::MAX_RW2_OPS;\n",
+                "    let _ = system_isolation_v1::MAX_SYS_V1_ATTEMPTS;\n",
                 "    assert(false);\n",
                 "}\n",
                 "}\n"
@@ -1473,8 +1516,8 @@ fn run_pipeline_inner(
             ));
         }
         println!(
-            "  [Gate 2b] Real cross-crate anti-vacuity twin passed ({}ms) & canary (all 17 OS .vir crates imported) genuinely rejected by Z3 ({} errors, {}ms).",
-            rt.elapsed_ms, rc.error_count, rc.elapsed_ms
+            "  [Gate 2b] Real cross-crate anti-vacuity twin passed ({}ms) & canary (all {} OS .vir crates imported) genuinely rejected by Z3 ({} errors, {}ms).",
+            rt.elapsed_ms, all_os_imports.len(), rc.error_count, rc.elapsed_ms
         );
     }
 
@@ -1567,6 +1610,23 @@ fn run_pipeline_inner(
         hal_rs_files.len()
     );
 
+    let live = out_dir.join("v1_chunks.rs");
+    run_blockc_inner(lock, root, &["emit-kernel-blobs".into(), live.to_string_lossy().into_owned()],
+        false, allow_cache, v1_threads)?;
+    let generated = fs::read_to_string(&live).map_err(|e| e.to_string())?;
+    let committed = fs::read_to_string(root.join("kernel/core/src/beat_v1_blobs.rs")).map_err(|e| e.to_string())?;
+    let blobs_ok = generated == committed.replace("\r\n", "\n");
+    run_gated(&mut source_gate, blobs_ok)?;
+    if !blobs_ok { return Err("V1 kernel data differs from live blockc emission".into()); }
+    // Count actual byte literals in each generated slice, independent of the
+    // guest's reported RIP or any digest/length supplied in its diagnostics.
+    let lens: [u64; 6] = generated.split("    &[\n").skip(1)
+        .map(|s| s.split_once("    ],").map(|(bytes,_)| bytes.matches("0x").count() as u64)
+            .ok_or("incomplete V1 byte slice")).collect::<Result<Vec<_>,_>>()?
+        .try_into().map_err(|_| "expected six V1 byte slices")?;
+    if lens.iter().any(|&n| !(2..=4096).contains(&n)) { return Err("bad V1 lengths".into()); }
+    qmp_oracle::check_tcg_parser()?;
+    println!("PASS V1 blob bytes, IR, SHA-256, lengths {lens:?} and TCG register fixture");
     let (efi_out, map_out) = build_kernel_variant(
         lock,
         root,
@@ -1582,9 +1642,9 @@ fn run_pipeline_inner(
     let efi_hex = to_hex(&efi_bytes_sha);
     let efi_size = fs::metadata(&efi_out).map_err(|e| e.to_string())?.len();
     println!(
-        "Built: {} ({efi_size} bytes, sha256={}..., R3 .d depfile verified)",
+        "Built: {} ({efi_size} bytes, sha256={}, R3 .d depfile verified)",
         efi_out.display(),
-        &efi_hex[..16]
+        efi_hex
     );
 
     // Bind image_gate to the EXACT BOOTX64.EFI SHA-256!
@@ -1595,6 +1655,8 @@ fn run_pipeline_inner(
     // [4/6] M0 Post-Link Binary Gates (Hardened Gate 5, Gate 5b, Gate 6)
     // -----------------------------------------------------------------------
     println!("=== [4/6] M0 Post-Link .efi Binary Gates (Gates 5, 5b & 6) ===");
+    let stack_rep = inspect_efi_stack(&efi_out, 4096)?;
+    gates::print_largest_frames(&stack_rep, &map_out)?;
     let disasm_audit = audit_efi_disasm(lock, &efi_out, 0, true)?;
     let kpti_sz = disasm_audit.kpti_vsize.unwrap_or(0);
     let g5_ok = disasm_audit.simd_hits.is_empty();
@@ -1619,7 +1681,6 @@ fn run_pipeline_inner(
         ));
     }
 
-    let stack_rep = inspect_efi_stack(&efi_out, 4096)?;
     let cxx_ok = check_map_no_cxx_frame_handler(&map_out).is_ok();
     let g6_ok = stack_rep.violations.is_empty() && cxx_ok;
     run_gated(&mut image_gate, g6_ok)?;
@@ -1654,10 +1715,20 @@ fn run_pipeline_inner(
         println!("=== [5/6] QEMU Independent Host-Side QMP + TCG Oracle Suite (Q35 + OVMF + Intel VT-d) ===");
         let obs0 = run_qemu_with_host_oracle(lock, &out_dir, "esp", "qemu-slice6-serial", Duration::from_secs(35))?;
         metrics.qemu_runs += 1;
-        let host_normal_res = obs0.verify_normal_boot_host_oracle();
-        let host_normal_ok = host_normal_res.is_ok();
         let diag_ok = !obs0.serial_diag.contains("FATAL")
+            && !obs0.serial_diag.contains("PANIC")
+            && obs0.serial_diag.contains("V1 suite PASS")
             && obs0.serial_diag.contains("=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===");
+        let hwm = obs0.serial_diag.lines().find_map(|s| s.strip_prefix("V1_KSTACK_HWM: ")?.trim().parse::<u64>().ok());
+        let host_normal_res = obs0.verify_normal_boot_host_oracle().and_then(|_| {
+            obs0.verify_step9_v1(&lens, false)?;
+            if !diag_ok || !matches!(hwm, Some(1..=12288)) {
+                return Err(format!("incomplete guest suite or invalid V1 watermark {hwm:?}"));
+            }
+            println!("  PASS Step 9 O1-O7, inactive PML4[2]=0, V1_KSTACK_HWM: {}", hwm.unwrap());
+            Ok(())
+        });
+        let host_normal_ok = host_normal_res.is_ok();
         if !oracle_suite.record_named_slot(0, image_key, host_normal_ok) {
             return Err("FAIL: RuntimeOracleSuite rejected Normal Boot slot 0 binding".into());
         }
@@ -1814,6 +1885,19 @@ fn run_pipeline_inner(
             return Err(format!("FAIL [Host Oracle Planted Fault #6 XSAVE]: cr0=0x{:x} cr2={:?}", obs6.cr0, f6_cr2));
         }
         println!("PASS [Host Oracle Fault #6 — Sealed S_RO XSAVE] TCG observed Ring-0 #PF err=0x3 cr2=0x{:x} (+0xff8 latch, variant_bound=1).", f6_cr2.unwrap());
+
+        let (active_efi, _) = build_kernel_variant(lock, root, &out_dir, &rlibs, "esp-v1-active",
+            &["plant_v1_freeze_active"], &cache_dir, &mut metrics)?;
+        let active_key = digest_to_key(&sha256_file_bytes(&active_efi).map_err(|e| e.to_string())?);
+        let frozen = run_qemu_with_host_oracle(lock, &out_dir, "esp-v1-active", "qemu-v1-active", Duration::from_secs(35))?;
+        metrics.qemu_runs += 1;
+        let walk = frozen.verify_normal_boot_host_oracle().and_then(|_| frozen.verify_step9_v1(&lens, true));
+        if !oracle_suite.record_named_slot(7, active_key, walk.is_ok()) {
+            return Err("FAIL: RuntimeOracleSuite rejected V1 freeze digest binding".into());
+        }
+        run_gated(&mut image_gate, walk.is_ok())?;
+        walk.map_err(|e| format!("V1 freeze failed: {e}\n{}", frozen.serial_diag))?;
+        println!("PASS [Host Oracle #8 — V1 active] 18 distinct leaves, exact flags/guards, GDT/IDT/XSAVE disjoint, ctx and Orbit input verified (8/8).");
     } else {
         println!("=== [5/6] QEMU Host-Oracle Suite Skipped (--no-qemu) ===");
     }
@@ -1922,6 +2006,8 @@ fn run_blockc_inner(
         ("block_rewrite_v1", "block_rewrite_v1.rs"),
         ("block_algebra_v1", "block_algebra_v1.rs"),
         ("block_emit_v1", "block_emit_v1.rs"),
+        ("block_q16_v2", "block_q16_v2.rs"),
+        ("block_rewrite_v2", "block_rewrite_v2.rs"),
     ] {
         let p = root.join("verified").join(fname);
         let (v, asm_n) = scan_verified_crate_trust(cname, &p, true)?;
@@ -1941,9 +2027,9 @@ fn run_blockc_inner(
     fs::create_dir_all(&host_ver_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&blockc_out_dir).map_err(|e| e.to_string())?;
 
-    println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (cap_pt, block_ir, block_ir_v1, validator, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1) ===");
+    println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (cap_pt, block_ir, block_ir_v1, validator, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, block_q16_v2, block_rewrite_v2) ===");
     let t_host = Instant::now();
-    let specs: [(&str, usize, &[&str]); 10] = [
+    let specs: [(&str, usize, &[&str]); 12] = [
         ("cap_pt", floor("cap_pt")?, &[]),
         ("sha256", floor("sha256")?, &[]),
         ("block_ir", floor("block_ir")?, &[]),
@@ -1954,6 +2040,8 @@ fn run_blockc_inner(
         ("block_rewrite_v1", floor("block_rewrite_v1")?, &["block_ir_v1"]),
         ("block_algebra_v1", floor("block_algebra_v1")?, &["block_ir_v1"]),
         ("block_emit_v1", floor("block_emit_v1")?, &["block_ir_v1", "sha256", "validator"]),
+        ("block_q16_v2", floor("block_q16_v2")?, &["block_ir_v1"]),
+        ("block_rewrite_v2", floor("block_rewrite_v2")?, RW2_DEPS),
     ];
     for (cname, min_v, deps) in specs {
         let src_path = root.join("verified").join(format!("{cname}.rs"));
@@ -1981,7 +2069,7 @@ fn run_blockc_inner(
             Duration::from_secs(120),
             allow_cache,
             true,
-            if matches!(cname, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1") { v1_threads } else { None },
+            if matches!(cname, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2") { v1_threads } else { None },
         )?;
         let tag = if vr.cache_hit { "CACHE HIT" } else { "VERIFIED" };
         println!(
@@ -2131,6 +2219,11 @@ fn run_seed_check_inner(
             &["block_ir_v1", "sha256", "validator"],
             floor("block_emit_v1")?,
         ),
+        "block_q16_v2" => (root.join("verified/block_q16_v2.rs"), &["block_ir_v1"], floor("block_q16_v2")?),
+        "block_rewrite_v2" => (root.join("verified/block_rewrite_v2.rs"), RW2_DEPS, floor("block_rewrite_v2")?),
+        "system_isolation_v1" => (
+            root.join("verified/system_isolation_v1.rs"), SYS_V1_DEPS, floor("system_isolation_v1")?,
+        ),
         "system_isolation" => (
             root.join("verified").join("system_isolation.rs"),
             &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"],
@@ -2138,7 +2231,7 @@ fn run_seed_check_inner(
         ),
         other => {
             return Err(format!(
-                "seed-check unsupported crate `{other}` (supported: block_ir, block_ir_v1, validator, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, system_isolation)"
+                "seed-check unsupported crate `{other}` (supported: block_ir, block_ir_v1, validator, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, system_isolation, system_isolation_v1, block_q16_v2, block_rewrite_v2)"
             ))
         }
     };
@@ -2198,7 +2291,7 @@ fn run_seed_check_inner(
         }
         cmd_args.push("--smt-option".into());
         cmd_args.push(format!("smt.random_seed={seed}"));
-        if matches!(crate_name, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1") {
+        if matches!(crate_name, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2") {
             if let Some(nt) = v1_threads {
                 cmd_args.push("--num-threads".into());
                 cmd_args.push(nt.to_string());
@@ -2313,15 +2406,18 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
     }
     let gate1_ms = t_g1.elapsed().as_millis();
 
-    // All supported seed imports are in the pinned Base12 + IR snapshot.
-    // Start dependent seeds when those proofs pass, alongside the remaining jobs.
-    //   Lane 1: 5-seed check (private per-seed dirs)
-    //   Lane 2: `blockc verify` (mode="host" keys in `out/ecs-cache` + `out/host-verified`, `out/blockc`)
-    //   Lane 3: `prove` (mode="core" keys; forks `core/block_ir_v1` immediately, sends read-only `Arc<Base12Snapshot>` to Lane 4)
-    //   Lane 4: `self-test` (Suites 1-8 start immediately; Suite 9 consumes pinned read-only Base12, NEVER writes `out/ecs-cache`)
-    let seed_has_no_deps = matches!(crate_name, "block_ir" | "block_ir_v1");
-    let (base12_tx, base12_rx) = mpsc::sync_channel::<Arc<Base12Snapshot>>(1);
+    // Dependency-free seeds start immediately. Other lanes wait only for their
+    // proof inputs. The self-test never writes the production proof cache.
+    let (base12_tx, base12_rx) = mpsc::sync_channel(1);
     let (seed_tx, seed_rx) = mpsc::sync_channel::<Arc<Base12Snapshot>>(1);
+    let (selftest_w2_tx, selftest_w2_rx) = mpsc::sync_channel(1);
+    let (seed_w2_tx, seed_w2_rx) = mpsc::sync_channel::<Arc<Wave2Snapshot>>(1);
+    let (witness_tx, witness_rx) = mpsc::sync_channel(1);
+    let senders = SnapshotSenders {
+        base12: [base12_tx, seed_tx],
+        wave2: [selftest_w2_tx, seed_w2_tx],
+        witness: witness_tx,
+    };
 
     let (seed_res, blockc_res, prove_res, st_res): (
         Result<u128, String>,
@@ -2330,8 +2426,10 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
         Result<(u128, u128), String>,
     ) = std::thread::scope(|s| {
         let h_seed = s.spawn(move || {
-            let snap = if seed_has_no_deps { None } else {
-                Some(seed_rx.recv().map_err(|_| "proof inputs unavailable")?)
+            let snap = match crate_name {
+                "block_ir" | "block_ir_v1" => None,
+                "system_isolation_v1" | "block_rewrite_v2" => Some(seed_w2_rx.recv().map_err(|_| "Wave2 proof inputs unavailable")?),
+                _ => Some(seed_rx.recv().map_err(|_| "Base12 proof inputs unavailable")?),
             };
             let t = Instant::now();
             run_seed_check_inner(lock, root, &[crate_name.into(), "--seeds".into(), "0,1,2,3,4".into()],
@@ -2352,7 +2450,7 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
                 false,
                 false,
                 allow_cache,
-                Some([base12_tx, seed_tx]),
+                Some(senders),
                 Some(t_all),
                 Some(v1_threads),
             )?;
@@ -2361,7 +2459,9 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
         let h_st = s.spawn(move || {
             let st_start_ms = t_all.elapsed().as_millis();
             let tst = Instant::now();
-            run_self_test_ex(lock, root, false, Some(base12_rx))?;
+            run_self_test_ex(lock, root, false, Some(selftest::SnapshotReceivers {
+                base12: base12_rx, wave2: selftest_w2_rx, witness: witness_rx,
+            }))?;
             Ok((st_start_ms, tst.elapsed().as_millis()))
         });
 
@@ -2413,7 +2513,7 @@ fn print_usage() {
          \x20 build [--no-qemu]\n\
          \x20 probe-m1b [--no-qemu]\n\
          \x20 spike-ring3 [--no-qemu]\n\
-         \x20 blockc [verify|inspect|bench|all]\n\
+         \x20 blockc [verify|inspect|bench|all|emit-kernel-blobs <out_rs>]\n\
          \x20 seed-check <crate> [--seeds 0,1,2,3,4]\n\
          \x20 verify-step <crate> [--fresh]\n\
          \x20 check-trust <file> [--allow a,b] [--max-asm-lines N] [--ban-std]\n\

@@ -359,10 +359,11 @@ pub fn can_publish(
 }
 
 
-/// Named host-side runtime oracle slot identifiers (Daybreak #3 Finding #2):
+/// Eight named host-side runtime oracle slots (0..=7).
 ///   0 = Normal Boot QMP + TCG host oracle (bound to exact release `BOOTX64.EFI` Key)
 ///   1..=6 = 6 distinct planted-fault variants (each bound to its own distinct EFI Key)
-pub const ORACLE_SLOT_COUNT: usize = 7;
+///   7 = frozen active DOM_V1 page tables (distinct EFI Key)
+pub const ORACLE_SLOT_COUNT: usize = 8;
 
 #[derive(Copy, Clone)]
 pub struct NamedOracleSlot {
@@ -388,8 +389,8 @@ impl NamedOracleSlot {
     }
 }
 
-/// Verus-verified runtime host-oracle suite binding the release image digest + all 6
-/// distinct planted-fault variant digests to their named independent host-oracle verdicts.
+/// Each of the eight slots (0..=7) binds a distinct image digest to its host verdict.
+/// Slot 0 covers release, 1..=6 cover planted faults and 7 covers active DOM_V1 mappings.
 pub struct RuntimeOracleSuite {
     pub release_key: Key,
     pub slots: Vec<NamedOracleSlot>,
@@ -446,7 +447,7 @@ impl RuntimeOracleSuite {
 
     /// Record a named independent host-oracle verdict bound to an exact EFI artifact digest.
     /// Rejects out-of-range slots, duplicate writes, release-key mismatch on slot 0, or
-    /// reusing the release key / another variant's key on planted-fault slots 1..=6.
+    /// reuse of the release key or another image's key on slots 1..=7.
     pub fn record_named_slot(
         &mut self,
         slot_id: usize,
@@ -589,7 +590,7 @@ impl RuntimeOracleSuite {
 }
 
 /// Authoritative publication decision requiring BOTH source+image Verus gates AND the
-/// independent host-side runtime oracle suite across the release image + all 6 distinct variants.
+/// independent host-side runtime oracle suite across all eight images (slots 0..=7).
 pub fn can_publish_with_oracle(
     source: &Gate,
     source_key: Key,

@@ -675,6 +675,7 @@ fn assert_matches_ref(
     arena: &mut Arena,
     regs: &mut [i64; MAX_REGS],
 ) -> Result<(u64, u64, bool, u16, u16), String> {
+    crate::rung3::identity(label, prog, 0, None);
     // Certify BEFORE running the reference oracle so malformed programs are never fed to ref_run_prog
     let cert_checked = certify_prog_v1_checked(prog, &arena.regions, arena.mem.len())
         .map_err(|r| format!("[{label}] certify_prog_v1_checked unexpectedly failed: {}", fmt_reject(r)))?;
@@ -2620,6 +2621,7 @@ fn run_v1_silicon_and_verify_parity(
     if nrows > MAX_PUB_ROWS {
         return Err(format!("[{label}] nrows {nrows} > MAX_PUB_ROWS"));
     }
+    crate::rung3::identity(label, prog, ro_input_mask, has_scalar_export.then_some(export_scalar_reg));
     let eb = emit_v1_ring3(prog, ro_input_mask, has_scalar_export, export_scalar_reg)
         .map_err(|e| format!("[{label}] emit_v1_ring3 failed: {}", fmt_emit_v1_err(e)))?;
     if (eb.writes_mask() & ro_input_mask) != 0 {
@@ -4056,6 +4058,8 @@ fn source(src: &str) -> Result<(crate::ast::ProgramAst, CompiledSourceBeatV1), S
     if lo != p.whole_ops.len() {
         return Err("missing operations".into());
     }
+    let contract = crate::lower_v1::contract_for(&p.cols, p.ro_input_mask, p.scalar_export.is_some(), 8);
+    let _ = crate::rung3::compare("source", &p.whole_ops, &p.whole_ops, &[], &contract);
     Ok((ast, p))
 }
 
@@ -4589,10 +4593,16 @@ fn test_step8a_q16_silicon_sourcebeat_and_blackhole_e2e() -> Result<(), String> 
     Ok(())
 }
 
-fn controls(base: &CompiledSourceBeatV1, opt: &CompiledSourceBeatV1) -> Result<(), String> {
+pub fn controls(base: &CompiledSourceBeatV1, opt: &CompiledSourceBeatV1,
+    mut negative: impl FnMut(&str, &[OpV1], &[OpV1], &block_rewrite_v1::RwContract)) -> Result<(), String> {
     use crate::lower_v1::{contract_for, regions};
     use block_ir_v1::{BinOpV1 as B, OpV1 as O, UnOpV1 as U};
-    use block_rewrite_v1::{check_rewrite_v1 as check, RwContract, RwErr as E, RwHint, RwHintKind};
+    use block_rewrite_v1::{RwContract, RwErr as E, RwHint, RwHintKind};
+    let mut check = |label: &str, p: &[O], q: &[O], hints: &[RwHint], c: &RwContract| {
+        let verdict = crate::rung3::compare(label, p, q, hints, c);
+        if verdict.is_err() { negative(label, p, q, c); }
+        verdict
+    };
     let mut c = RwContract {
         regions: regions(4),
         mem_len: 64,
@@ -4631,23 +4641,23 @@ fn controls(base: &CompiledSourceBeatV1, opt: &CompiledSourceBeatV1) -> Result<(
         obs_mask: 4, has_obs_reg: false, obs_reg: 0,
     };
     let mismatch = Err(E::ObsRegionMismatch(2));
-    if check(&[copy(2, 0), add(2, 2)], &[add(0, 2)], &[], &witness) != mismatch
+    if check("witness", &[copy(2, 0), add(2, 2)], &[add(0, 2)], &[], &witness) != mismatch
         || block_rewrite_v1::witness_copy_add().is_err()
     {
         return Err("concrete rejection or acceptance witness disagrees with Verus".into());
     }
     // Both halves allocate every possible node. All registers are private.
     let constants: Vec<_> = (0..256).map(|val| O::SetConst { dst: 0, val }).collect();
-    if check(&constants[..128], &constants[128..], &[], &witness).is_err() {
+    if check("capacity", &constants[..128], &constants[128..], &[], &witness).is_err() {
         return Err("48 input slots plus 256 distinct constants must fit".into());
     }
-    if check(&[copy(2, 0), add(2, 2)], &[add(0, 2)], &hint, &c) != mismatch
-        || check(&[copy(2, 2), add(2, 1)], &[add(2, 1)], &hint, &c).is_err()
-        || check(&[copy(2, 0), add(2, 0)], &[add(0, 0)], &hint, &c).is_err()
+    if check("N1", &[copy(2, 0), add(2, 2)], &[add(0, 2)], &hint, &c) != mismatch
+        || check("alias-self", &[copy(2, 2), add(2, 1)], &[add(2, 1)], &hint, &c).is_err()
+        || check("alias-double", &[copy(2, 0), add(2, 0)], &[add(0, 0)], &hint, &c).is_err()
     {
         return Err("N1 copy alias or positive twins".into());
     }
-    if check(
+    if check("N2",
         &[copy(2, 0), copy(0, 3), add(2, 1)],
         &[copy(0, 3), add(0, 1)],
         &hint,
@@ -4672,13 +4682,13 @@ fn controls(base: &CompiledSourceBeatV1, opt: &CompiledSourceBeatV1) -> Result<(
             }
         }
     }
-    if check(&base.whole_ops, &wrong, &hint, &orbit) != Err(E::ObsRegMismatch) {
+    if check("N3", &base.whole_ops, &wrong, &hint, &orbit) != Err(E::ObsRegMismatch) {
         return Err("N3 post-update radius reused the pre-update inputs".into());
     }
     let fill = |dst, val| [O::SetConst { dst: 0, val }, O::Fill { dst, val_reg: 0 }];
     let abc = [fill(0, 256), fill(1, 128), fill(3, 131072)].concat();
     let tail = |p: &[O], q: &[O]| [p, q].concat();
-    if check(
+    if check("N4",
         &tail(&abc, &[mul(2, 0, 1), mul(2, 2, 3)]),
         &tail(&abc, &[mul(2, 1, 3), mul(2, 0, 2)]),
         &[],
@@ -4688,7 +4698,7 @@ fn controls(base: &CompiledSourceBeatV1, opt: &CompiledSourceBeatV1) -> Result<(
         return Err("N4 wide multiplication reassociated".into());
     }
     let xy = [fill(0, 1), fill(1, 32768)].concat();
-    if check(
+    if check("N5",
         &tail(&xy, &[neg(2, 0), mul(2, 2, 1)]),
         &tail(&xy, &[mul(2, 0, 1), neg(2, 2)]),
         &[],
@@ -4697,27 +4707,27 @@ fn controls(base: &CompiledSourceBeatV1, opt: &CompiledSourceBeatV1) -> Result<(
     {
         return Err("N5 negation crossed a rounding step".into());
     }
-    if check(&[copy(2, 0)], &[], &[], &c) != mismatch {
+    if check("N6", &[copy(2, 0)], &[], &[], &c) != mismatch {
         return Err("N6 live output dropped".into());
     }
     c.regions[1].len = 2;
-    if check(&[copy(1, 0), copy(2, 1)], &[copy(2, 0)], &[], &c) != Err(E::BadContract) {
+    if check("N7", &[copy(1, 0), copy(2, 1)], &[copy(2, 0)], &[], &c) != Err(E::BadContract) {
         return Err("N7 nonuniform zero padding".into());
     }
     c.regions = regions(4);
-    if check(&fill(2, 1), &fill(2, 1)[1..], &[], &c) != Err(E::RegLocality) {
+    if check("N8", &fill(2, 1), &fill(2, 1)[1..], &[], &c) != Err(E::RegLocality) {
         return Err("N8 Fill without adjacent initializer".into());
     }
     for (i, _) in opt.whole_ops.iter().enumerate() {
         let mut corrupt = opt.whole_ops.clone();
         corrupt.remove(i);
-        if check(&base.whole_ops, &corrupt, &hint, &orbit).is_ok() {
+        if check(&format!("deletion-{i:02}"), &base.whole_ops, &corrupt, &hint, &orbit).is_ok() {
             return Err(format!("accepted missing live op {i}"));
         }
     }
-    for op in [B::Sub, B::LtS, B::LtU] {
+    for (name, op) in [("ordered-sub", B::Sub), ("ordered-lts", B::LtS), ("ordered-ltu", B::LtU)] {
         let f = |a, b| O::MapBin { dst: 2, a, b, op };
-        if check(&[f(0, 1)], &[f(1, 0)], &[], &c) != mismatch {
+        if check(name, &[f(0, 1)], &[f(1, 0)], &[], &c) != mismatch {
             return Err("commuted ordered operands".into());
         }
     }
@@ -4728,14 +4738,14 @@ fn controls(base: &CompiledSourceBeatV1, opt: &CompiledSourceBeatV1) -> Result<(
             } else {
                 vec![copy(2, 0)]
             };
-            if check(&tail(&fill(1, v), &[op]), &target, &[], &c).is_err() {
+            if check("identity", &tail(&fill(1, v), &[op]), &target, &[], &c).is_err() {
                 return Err("Q16 identity/zero".into());
             }
         }
     }
     c.ro_input_mask = 1;
-    if check(&[], &[copy(0, 1)], &[], &c) != Err(E::RoWrite)
-        || check(
+    if check("RO", &[], &[copy(0, 1)], &[], &c) != Err(E::RoWrite)
+        || check("unsupported",
             &[O::MapBin {
                 dst: 2,
                 a: 0,
@@ -4750,8 +4760,8 @@ fn controls(base: &CompiledSourceBeatV1, opt: &CompiledSourceBeatV1) -> Result<(
         return Err("RO or supported subset guard".into());
     }
     c.has_obs_reg = true;
-    if check(&[], &[], &[], &c).is_err()
-        || check(
+    if check("empty", &[], &[], &[], &c).is_err()
+        || check("locality",
             &[],
             &[O::SetConst { dst: 31, val: 2 }, O::SetConst { dst: 31, val: 2 }],
             &[],
@@ -4761,7 +4771,7 @@ fn controls(base: &CompiledSourceBeatV1, opt: &CompiledSourceBeatV1) -> Result<(
         return Err("empty or repeated scalar export".into());
     }
     println!(
-        "    N1-N8 rejected, positive twins accepted, {} live deletions rejected",
+        "    N1-N8 rejected (N7 layout guard), positive twins accepted, {} live deletions rejected",
         opt.whole_ops.len()
     );
     Ok(())
@@ -4893,7 +4903,7 @@ fn four_way(
     beats: usize,
 ) -> Result<(), String> {
     let c = crate::lower_v1::contract_for(&base.cols, base.ro_input_mask, base.scalar_export.is_some(), n);
-    block_rewrite_v1::check_rewrite_v1(&base.whole_ops, &opt.whole_ops, &[], &c)
+    crate::rung3::compare("four-way", &base.whole_ops, &opt.whole_ops, &[], &c)
         .map_err(|_| "actual shape rejected")?;
     let mut a = Runner::new(ast, base)?;
     let mut b = Runner::new(ast, opt)?;
@@ -4937,7 +4947,7 @@ fn pin(p: &CompiledSourceBeatV1, expected: &[(usize, usize, usize, usize, &str)]
 
 fn transfer() -> Result<(), String> {
     use crate::lower_v1::compile_with_cache;
-    let mut cache = crate::rewrite_v1::RewriteCacheSet::default();
+    let mut cache = crate::rewrite_v1::RewriteCacheSet::differential();
     let programs = [
         "table orchard { apples:i64 crates:i64 }
          block pack for each tree in orchard { read tree.apples write tree.crates
@@ -4971,7 +4981,7 @@ fn transfer() -> Result<(), String> {
     Ok(())
 }
 
-fn splitmix(state: &mut u64) -> u64 {
+pub fn splitmix(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e3779b97f4a7c15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -4979,7 +4989,7 @@ fn splitmix(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn generated(index: usize, rng: &mut u64) -> (String, Option<usize>) {
+pub fn generated(index: usize, rng: &mut u64) -> (String, Option<usize>) {
     let k = splitmix(rng) % 5000 + 1;
     let family = index % 16;
     if family == 0 {
@@ -5073,7 +5083,7 @@ fn differential() -> Result<(), String> {
         i64::MIN,
         i64::MAX,
     ];
-    let mut cache = crate::rewrite_v1::RewriteCacheSet::default();
+    let mut cache = crate::rewrite_v1::RewriteCacheSet::differential();
     let mut wins = 0;
     let mut distinct = std::collections::BTreeSet::new();
     let mut index = 0;
@@ -5161,7 +5171,6 @@ fn in_place_rewrites() -> Result<(), String> {
     use crate::lower_v1::{contract_for, partition};
     use crate::rewrite_v1::RewriteCacheSet;
     use crate::span::Span;
-    use block_rewrite_v1::check_rewrite_v1;
     let copy = |dst, src| OpV1::MapUn { dst, src, op: UnOpV1::Copy };
     let add = |dst, a, b| OpV1::MapBin { dst, a, b, op: BinOpV1::Add };
     // Use writable physical inputs 0 and 1 directly. Independent source
@@ -5202,10 +5211,10 @@ fn in_place_rewrites() -> Result<(), String> {
         let expected = ast.eval_beat_v1_table("go", &table, c.nrows)?;
         let cert = certify_prog_v1_checked(&orig, &c.regions, c.mem_len).map_err(fmt_reject)?;
         let chunks = partition(&orig, 0, false, Span::default()).map_err(|d| d.message)?;
-        let mut cache = RewriteCacheSet::default();
+        let mut cache = RewriteCacheSet::differential();
         let (opt, _, _, _) = cache.optimize(&orig, &c, &chunks, cert.work_bound, Span::default())
             .ok_or_else(|| format!("{label} failed to find a cheaper schedule"))?;
-        if opt.len() != count || cache.rejected != 0 || check_rewrite_v1(&orig, &opt, &[], &c).is_err() {
+        if opt.len() != count || cache.rejected != 0 || crate::rung3::compare(label, &orig, &opt, &[], &c).is_err() {
             return Err(format!("{label} schedule or checker regression"));
         }
         for ops in [&orig, &opt] {
@@ -5218,25 +5227,9 @@ fn in_place_rewrites() -> Result<(), String> {
     Ok(())
 }
 
-fn test_step8b() -> Result<(), String> {
-    use crate::lower_v1::compile_with_cache;
-    let (ast, base) = source(include_str!("../examples/blackhole_q16_count.block"))?;
-    let mut cache = crate::rewrite_v1::RewriteCacheSet::default();
-    let compile = |cache: &mut crate::rewrite_v1::RewriteCacheSet| {
-        compile_with_cache(&ast, None, Some(cache)).map_err(|d| d.message)
-    };
-    let opt = compile(&mut cache)?;
-    if base.whole_ops.len() != 67 || opt.whole_ops.len() != 41 || opt.chunks.len() != 2 {
-        return Err("orbit failed rewrite gate".into());
-    }
-    if cache.ranking.as_slice() != [((3, 853, 4621, 467), (2, 604, 3260, 305))] {
-        return Err(format!("orbit cost drift: {:?}", cache.ranking));
-    }
-    if compile(&mut cache)?.program_digest != opt.program_digest || cache.exact_hits != 1 {
-        return Err("exact cache hit changed code".into());
-    }
+pub fn pin_step8b(base: &CompiledSourceBeatV1, opt: &CompiledSourceBeatV1) -> Result<(), String> {
     pin(
-        &base,
+        base,
         &[
             (
                 0,
@@ -5262,7 +5255,7 @@ fn test_step8b() -> Result<(), String> {
         ],
     )?;
     pin(
-        &opt,
+        opt,
         &[
             (
                 0,
@@ -5280,9 +5273,30 @@ fn test_step8b() -> Result<(), String> {
             ),
         ],
     )?;
+    Ok(())
+}
+
+fn test_step8b() -> Result<(), String> {
+    use crate::lower_v1::compile_with_cache;
+    let (ast, base) = source(include_str!("../examples/blackhole_q16_count.block"))?;
+    let mut cache = crate::rewrite_v1::RewriteCacheSet::differential();
+    let compile = |cache: &mut crate::rewrite_v1::RewriteCacheSet| {
+        compile_with_cache(&ast, None, Some(cache)).map_err(|d| d.message)
+    };
+    let opt = compile(&mut cache)?;
+    if base.whole_ops.len() != 67 || opt.whole_ops.len() != 41 || opt.chunks.len() != 2 {
+        return Err("orbit failed rewrite gate".into());
+    }
+    if cache.ranking.as_slice() != [((3, 853, 4621, 467), (2, 604, 3260, 305))] {
+        return Err(format!("orbit cost drift: {:?}", cache.ranking));
+    }
+    if compile(&mut cache)?.program_digest != opt.program_digest || cache.exact_hits != 1 {
+        return Err("exact cache hit changed code".into());
+    }
+    pin_step8b(&base, &opt)?;
     let bodies = crate::run_v1::orbit_inputs();
     four_way(&ast, &base, &opt, bodies, 8, 5)?;
-    controls(&base, &opt)?;
+    controls(&base, &opt, |_,_,_,_| {})?;
     reject_physical_columns(&ast)?;
     in_place_rewrites()?;
     algebra_tests()?;
@@ -5303,8 +5317,8 @@ fn test_step8b() -> Result<(), String> {
     let c = crate::lower_v1::contract_for(&base.cols, base.ro_input_mask, true, MAX_PUB_ROWS);
     certify_prog_v1_checked(&poison, &c.regions, c.mem_len).map_err(fmt_reject)?;
     crate::lower_v1::partition(&poison, c.ro_input_mask, true, Default::default()).map_err(|d| d.message)?;
-    use block_rewrite_v1::{check_rewrite_v1, RwErr};
-    if !matches!(check_rewrite_v1(&base.whole_ops, &poison, &[], &c),
+    use block_rewrite_v1::RwErr;
+    if !matches!(crate::rung3::compare("poison", &base.whole_ops, &poison, &[], &c),
         Err(RwErr::ObsRegionMismatch(_) | RwErr::ObsRegMismatch))
         || compile(&mut cache)?.program_digest != base.program_digest
         || cache.exact_hits != 3
@@ -5330,6 +5344,8 @@ pub fn run_all_v1_tests() -> Result<(), String> {
     test_step7_beat_publisher_attempt_cap_and_ring3_silicon()?;
     test_step8a_q16_silicon_sourcebeat_and_blackhole_e2e()?;
     test_step8b()?;
+    crate::rewrite_v1::negative_f2()?;
+    crate::rung3::verify()?;
     println!("=== [blockc test-v1] ALL 10 IR V1 TEST SUITES PASSED ===");
     Ok(())
 }

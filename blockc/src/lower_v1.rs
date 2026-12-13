@@ -286,10 +286,9 @@ pub fn compile_resolved(
     let chunks = partition(&whole_ops, ro_input_mask, beat.scalar_body.is_some(), span)?;
 
     let mut original = None;
-    let opt = cache.and_then(|cache| {
-        let contract = contract_for(&cols, ro_input_mask, beat.scalar_body.is_some(), MAX_PUB_ROWS);
-        cache.optimize(&whole_ops, &contract, &chunks, cert.work_bound, span)
-    });
+    let contract = contract_for(&cols, ro_input_mask, beat.scalar_body.is_some(), MAX_PUB_ROWS);
+    check_f2(&cols, contract.obs_mask, span)?;
+    let opt = cache.and_then(|cache| cache.optimize(&whole_ops, &contract, &chunks, cert.work_bound, span));
     let (whole_ops, chunks, work_bound, model_parallel_span) = match opt {
         Some(result) => { original = Some(whole_ops); result }
         None => (whole_ops, chunks, cert.work_bound, cert.model_parallel_span),
@@ -341,6 +340,19 @@ pub fn beat_digest(p: &CompiledSourceBeatV1) -> [u8;32] {
         dst.copy_from_slice(&word.to_be_bytes());
     }
     program_digest
+}
+
+// A proof for fewer observations would allow DCE of a published column.
+pub fn check_f2(cols: &[SourceBeatCol], obs_mask: u16, span: Span) -> Result<(), Diagnostic> {
+    let mut declared_mask = 0u16;
+    for col in cols {
+        declared_mask |= 1u16.checked_shl(col.out_region.into())
+            .ok_or_else(|| Diagnostic::error("E0409", "invalid output region", span))?;
+    }
+    if declared_mask & !obs_mask != 0 {
+        return Err(Diagnostic::error("E0409", "F2: rewrite omits a published column", span));
+    }
+    Ok(())
 }
 
 pub fn contract_for(cols: &[SourceBeatCol], ro: u16, export: bool, n: usize) -> block_rewrite_v1::RwContract {

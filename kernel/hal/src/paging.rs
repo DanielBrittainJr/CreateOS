@@ -79,6 +79,34 @@ pub(crate) static mut PT_POOL_USED: usize = 0;
 // Per-domain KPTI page tables (Domain 1 = Healthy slots.rs; Domain 2 = 25 Hostile Attack Sandbox)
 pub(crate) static mut DOM1_PT: DomainPtSet = DomainPtSet::new();
 pub(crate) static mut DOM2_PT: DomainPtSet = DomainPtSet::new();
+static mut V1_PT: DomainPtSet = DomainPtSet::new();
+
+#[repr(C, align(4096))]
+struct V1Pages {
+    code: Page4K,
+    stack: Page4K,
+    ctx: Page4K,
+    ro: [Page4K; 8],
+    scalar: Page4K,
+    rw: [Page4K; 12],
+}
+
+static mut V1: V1Pages = V1Pages {
+    code: Page4K([0; 4096]),
+    stack: Page4K([0; 4096]),
+    ctx: Page4K([0; 4096]),
+    ro: [const { Page4K([0; 4096]) }; 8],
+    scalar: Page4K([0; 4096]),
+    rw: [const { Page4K([0; 4096]) }; 12],
+};
+pub const V1_CTX_VA: u64 = USER_CODE_VA + 0x4000;
+const V1_VIEW: View = View::Domain { dom: 4 };
+
+#[repr(C)]
+struct AttemptCtxV1 {
+    region_ptrs: [u64; 16],
+    scalar_out_ptr: u64,
+}
 
 // Dedicated 4 KiB pages for Kernel Secret + Domain 1 + Domain 2 + Isolated COL_B
 pub(crate) static mut KERNEL_SECRET_PAGE: Page4K = Page4K([0xA5u8; 4096]);
@@ -742,7 +770,8 @@ pub(crate) unsafe fn map_kpti_sup_page(d: *mut DomainPtSet, pa: u64, leaf_pte: u
 }
 
 #[inline(never)]
-unsafe fn populate_domain_region_list(rl: &mut RegionList, lapic_base: u64, dom2_reads_col_a: bool) {
+unsafe fn populate_domain_region_list(rl: &mut RegionList, lapic_base: u64, dom2_reads_col_a: bool,
+    v1_counts: Option<(usize, usize)>) {
     let col_a_readers = if dom2_reads_col_a { 1u64 << 2 } else { 0u64 };
     let entries: [(u64, FrameType); 18] = [
         ((ptr::addr_of!(__kpti_start) as u64) >> 12, FrameType::KptiText),
@@ -787,6 +816,27 @@ unsafe fn populate_domain_region_list(rl: &mut RegionList, lapic_base: u64, dom2
     {
         fatal_halt("FATAL: cap_pt domain PageTable RegionList insert failed\n");
     }
+    let b = ptr::addr_of!(V1.code) as u64 >> 12;
+    let t = ptr::addr_of!(V1_PT.pml4) as u64 >> 12;
+    // For the active V1 view classify exactly the granted prefix of each
+    // pool. Spare frames must not acquire even hypothetical user rights.
+    let (ro, rw) = v1_counts.unwrap_or((8, 12));
+    if b < beat_pub::KERNEL_RESERVED_TOP_PFN || t < beat_pub::KERNEL_RESERVED_TOP_PFN
+        || core::mem::size_of::<V1Pages>() != 24 * 4096
+        || ptr::addr_of!(V1.stack) as u64 != (b+1)<<12
+        || ptr::addr_of!(V1.ctx) as u64 != (b+2)<<12
+        || ptr::addr_of!(V1.ro) as u64 != (b+3)<<12
+        || ptr::addr_of!(V1.scalar) as u64 != (b+11)<<12
+        || ptr::addr_of!(V1.rw) as u64 != (b+12)<<12
+        || ptr::addr_of!(V1_PT.usr_pt) as u64 != (t+10)<<12
+        || !rl.add_region(b, b+1, FrameType::UserCode { dom: 4 })
+        || !rl.add_region(b+1, b+2, FrameType::UserStack { dom: 4 })
+        || !rl.add_region(b+2, b+3+ro as u64, FrameType::Column { owner: MAX_DOMAINS, readers_mask: 1<<4 })
+        || !rl.add_region(b+11, b+12+rw as u64, FrameType::Column { owner: 4, readers_mask: 1<<4 })
+        || !rl.add_region(t, t+11, FrameType::PageTable)
+    {
+        fatal_halt("FATAL: V1 physical layout or RegionList (25/32)\n");
+    }
 }
 
 /// Exhaustive 4-level domain PML4 sweep (ALL 512 entries at every reachable level!), exact
@@ -800,10 +850,19 @@ unsafe fn audit_domain_pml4_exhaustive(
     neg_addrs: &[u64; 4],
     fb_base: u64,
 ) -> u64 {
+    let neg = [neg_addrs[0], neg_addrs[1], neg_addrs[2], neg_addrs[3], 0, 0];
+    audit_domain_pml4_exhaustive_n(pml4_c, view, rl, &neg, fb_base, 11)
+}
+
+#[inline(never)]
+unsafe fn audit_domain_pml4_exhaustive_n(
+    pml4_c: *const PageTable, view: View, rl: &RegionList, neg_addrs: &[u64; 6],
+    fb_base: u64, expected_leaves: usize,
+) -> u64 {
     let mut audited = 0u64;
-    let mut seen_pfns = [0u64; 16];
+    let mut seen_pfns = [0u64; 32];
     let mut seen_cnt = 0usize;
-    let mut table_pfns = [0u64; 16];
+    let mut table_pfns = [0u64; 32];
     let mut table_cnt = 0usize;
     let pml4_pfn = (pml4_c as u64) >> 12;
     if pml4_pfn >= cap_pt::MAX_PFN_39 {
@@ -824,7 +883,7 @@ unsafe fn audit_domain_pml4_exhaustive(
                 fatal_halt("FATAL: cap_pt exhaustive sweep rejected PML4 link\n");
             }
             let pdpt_pfn = (e4 & PHYS_ADDR_MASK_4K) >> 12;
-            if pdpt_pfn >= cap_pt::MAX_PFN_39 || table_cnt >= 16 {
+            if pdpt_pfn >= cap_pt::MAX_PFN_39 || table_cnt >= table_pfns.len() {
                 fatal_halt("FATAL: domain PDPT PFN out of bounds or table overflow\n");
             }
             *table_pfns.as_mut_ptr().add(table_cnt) = pdpt_pfn;
@@ -840,7 +899,7 @@ unsafe fn audit_domain_pml4_exhaustive(
                         fatal_halt("FATAL: cap_pt exhaustive sweep rejected PDPT link\n");
                     }
                     let pd_pfn = (e3 & PHYS_ADDR_MASK_4K) >> 12;
-                    if pd_pfn >= cap_pt::MAX_PFN_39 || table_cnt >= 16 {
+                    if pd_pfn >= cap_pt::MAX_PFN_39 || table_cnt >= table_pfns.len() {
                         fatal_halt("FATAL: domain PD PFN out of bounds or table overflow\n");
                     }
                     *table_pfns.as_mut_ptr().add(table_cnt) = pd_pfn;
@@ -856,7 +915,7 @@ unsafe fn audit_domain_pml4_exhaustive(
                                 fatal_halt("FATAL: cap_pt exhaustive sweep rejected PD link\n");
                             }
                             let pt_pfn = (e2 & PHYS_ADDR_MASK_4K) >> 12;
-                            if pt_pfn >= cap_pt::MAX_PFN_39 || table_cnt >= 16 {
+                            if pt_pfn >= cap_pt::MAX_PFN_39 || table_cnt >= table_pfns.len() {
                                 fatal_halt("FATAL: domain PT PFN out of bounds or table overflow\n");
                             }
                             *table_pfns.as_mut_ptr().add(table_cnt) = pt_pfn;
@@ -879,7 +938,7 @@ unsafe fn audit_domain_pml4_exhaustive(
                                         }
                                         dup = dup.wrapping_add(1);
                                     }
-                                    if seen_cnt >= 16 {
+                                    if seen_cnt >= seen_pfns.len() {
                                         fatal_halt("FATAL: unexpected extra leaf in domain CR3\n");
                                     }
                                     *seen_pfns.as_mut_ptr().add(seen_cnt) = pfn;
@@ -906,8 +965,8 @@ unsafe fn audit_domain_pml4_exhaustive(
         }
         i4 = i4.wrapping_add(1);
     }
-    if seen_cnt != 11 {
-        fatal_halt("FATAL: domain CR3 leaf count != exact 11 (7 KPTI sup + 4 user)\n");
+    if seen_cnt != expected_leaves {
+        fatal_halt("FATAL: domain CR3 leaf count mismatch\n");
     }
     // RT4-01: Verify every traversed intermediate table PFN is a registered FrameType::PageTable
     // AND pairwise distinct (closing intermediate-to-intermediate aliasing and stray-frame links!)
@@ -940,7 +999,7 @@ unsafe fn audit_domain_pml4_exhaustive(
         li = li.wrapping_add(1);
     }
     let mut n = 0usize;
-    while n < 4 {
+    while n < if view == V1_VIEW { 6 } else { 4 } {
         let pa = *neg_addrs.as_ptr().add(n);
         let got = lookup_pte_in_pml4(pml4_c, pa);
         if got != 0 || !audit_pte_for_view(rl, view, pa >> 12, got) {
@@ -958,7 +1017,7 @@ unsafe fn audit_domain_pml4_exhaustive(
 }
 
 #[inline(never)]
-pub(crate) unsafe fn build_and_audit_kpti_domains(lapic_base: u64, fb_base: u64) -> (u64, u64, u64) {
+pub(crate) unsafe fn build_and_audit_kpti_domains(lapic_base: u64, fb_base: u64) -> (u64, u64, u64, u64) {
     let kpti_code_pa = ptr::addr_of!(__kpti_start) as u64;
     let gdt_pa = ptr::addr_of!(KPTI_GDT_PAGE) as u64;
     let idt_pa = ptr::addr_of!(KPTI_IDT_PAGE) as u64;
@@ -981,7 +1040,7 @@ pub(crate) unsafe fn build_and_audit_kpti_domains(lapic_base: u64, fb_base: u64)
     let col_b_pa = ptr::addr_of!(COL_B_PAGE) as u64;
 
     let mut rl = RegionList::new();
-    populate_domain_region_list(&mut rl, lapic_base, false);
+    populate_domain_region_list(&mut rl, lapic_base, false, None);
 
     let sup_pages: [(u64, FrameType); 7] = [
         (kpti_code_pa, FrameType::KptiText),
@@ -1040,9 +1099,15 @@ pub(crate) unsafe fn build_and_audit_kpti_domains(lapic_base: u64, fb_base: u64)
         di = di.wrapping_add(1);
     }
 
+    for (pa, ft) in sup_pages {
+        map_kpti_sup_page(ptr::addr_of_mut!(V1_PT), pa,
+            encode_canonical_pte(pa >> 12, allowed_rights(V1_VIEW, ft)));
+    }
+    v1_revoke(lapic_base, fb_base);
     (
         ptr::addr_of!(DOM1_PT.pml4) as u64,
         ptr::addr_of!(DOM2_PT.pml4) as u64,
+        ptr::addr_of!(V1_PT.pml4) as u64,
         audited,
     )
 }
@@ -1322,6 +1387,7 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(
         assert_kernel_page_sro(ptr::addr_of!(KPTI_CLEAN_XSAVE_PAGE) as u64, "FATAL: KPTI_CLEAN_XSAVE_PAGE not S_RO\n");
         assert_kernel_page_sro(ptr::addr_of!(BLOCK_CODE_PAGE) as u64, "FATAL: BLOCK_CODE_PAGE not S_RO\n");
         assert_kernel_page_sro(ptr::addr_of!(DOM2_CODE_PAGE) as u64, "FATAL: DOM2_CODE_PAGE not S_RO\n");
+        assert_kernel_page_sro(ptr::addr_of!(V1.code) as u64, "FATAL: V1 code not S_RO\n");
     }
 
     KernelPtSweepReport {
@@ -1330,6 +1396,192 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(
         exec_4k,
         kpt_upper_ro,
     }
+}
+
+use beat_pub::{AttemptCap, AttemptPageGrant};
+use crate::types::V1GrantPfns;
+
+pub(crate) unsafe fn v1_pfns() -> V1GrantPfns {
+    let b = ptr::addr_of!(V1.code) as u64 >> 12;
+    V1GrantPfns {
+        code: b, stack: b+1, ctx: b+2, scalar: b+11,
+        ro: core::array::from_fn(|i| b+3+i as u64),
+        rw: core::array::from_fn(|i| b+12+i as u64),
+    }
+}
+
+#[inline(never)]
+pub(crate) unsafe fn v1_check_grant(g: &AttemptPageGrant) {
+    let p = v1_pfns();
+    if g.dom_id != 4 || g.code_pfn != p.code || g.stack_pfn != p.stack
+        || g.ctx_pfn != p.ctx || g.scalar_out_pfn != p.scalar
+        || g.ro_in_count > 8 || g.rw_out_count > 12
+        || g.ro_in_pfns != p.ro || g.rw_out_pfns != p.rw {
+        fatal_halt("FATAL: V1 grant does not name the dedicated pages\n");
+    }
+}
+
+pub(crate) unsafe fn v1_input(i: usize, vals: &[i64; 8]) {
+    if V1_PT.pml4.0[2] != 0 || i >= 8 { fatal_halt("FATAL: V1 input staging\n"); }
+    let page = ptr::addr_of_mut!(V1.ro[i]).cast::<u8>();
+    crate::memset(page, 0, 4096);
+    crate::memcpy(page, vals.as_ptr().cast(), 64);
+}
+
+pub(crate) unsafe fn v1_read(ro: bool, i: usize, row: usize) -> i64 {
+    let page = if ro { ptr::addr_of!(V1.ro[i]) } else { ptr::addr_of!(V1.rw[i]) };
+    ptr::read_volatile(page.cast::<i64>().add(row))
+}
+
+pub(crate) unsafe fn v1_scalar() -> i64 {
+    ptr::read_volatile(ptr::addr_of!(V1.scalar).cast::<i64>())
+}
+
+unsafe fn clear_attempt() {
+    crate::memset(ptr::addr_of_mut!(V1.stack).cast(), 0, 4096);
+    crate::memset(ptr::addr_of_mut!(V1.scalar).cast(), 0, 4096);
+    crate::memset(ptr::addr_of_mut!(V1.rw).cast(), 0, 12 * 4096);
+}
+
+pub(crate) unsafe fn v1_code() -> u64 { ptr::addr_of!(V1.code) as u64 }
+
+pub(crate) unsafe fn v1_check_scrubbed() {
+    let pa = v1_code();
+    assert_kernel_page_sro(pa, "FATAL: V1 code is writable\n");
+    for i in 0..4096 {
+        if ptr::read_volatile((pa as *const u8).add(i)) != 0xcc {
+            fatal_halt("FATAL: V1 residual code\n");
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) unsafe fn v1_revoke(lapic: u64, fb: u64) {
+    // Only the kernel CR3 is live. PGE and PCIDE are off, so the next CR3
+    // load flushes prior user translations before they could be reused.
+    ptr::write_volatile(ptr::addr_of_mut!(V1_PT.pml4.0[2]), 0);
+    crate::memset(ptr::addr_of_mut!(V1_PT.usr_pt).cast(), 0, 4096);
+    clear_attempt();
+    crate::memset(ptr::addr_of_mut!(V1.ctx).cast(), 0, 4096);
+    crate::memset(ptr::addr_of_mut!(V1.ro).cast(), 0, 8 * 4096);
+    let pa = v1_code();
+    let loading = ptable::encode_block_code_pte(pa, ptable::BlockPhase::Loading).unwrap();
+    if !set_4k_pte_and_invlpg(pa, loading) { fatal_halt("FATAL: V1 scrub loading\n"); }
+    crate::memset(pa as *mut u8, 0xcc, 4096);
+    let ro = encode_leaf_4k(pa, PageRights::ReadOnly, MemType::Wb).unwrap();
+    if !set_4k_pte_and_invlpg(pa, ro) { fatal_halt("FATAL: V1 scrub seal\n"); }
+    let _ = crate::cpu::cpuid(0, 0);
+    v1_check_scrubbed();
+    audit_v1(None, lapic, fb);
+}
+
+#[inline(never)]
+pub(crate) unsafe fn v1_map(cap: &AttemptCap, map: &[u8; 16], ro: u16, rw: u16, lapic: u64, fb: u64) {
+    let g = cap.desc().grant;
+    v1_check_grant(&g);
+    if V1_PT.pml4.0[2] != 0 || ro & rw != 0 || ro.count_ones() as usize != g.ro_in_count
+        || rw.count_ones() as usize != g.rw_out_count {
+        fatal_halt("FATAL: invalid V1 masks\n");
+    }
+    clear_attempt();
+    let mut ctx = AttemptCtxV1 { region_ptrs: [0; 16], scalar_out_ptr: USER_CODE_VA + 0x6000 };
+    let mut ri = 0;
+    let mut wi = 0;
+    for r in 0..16 {
+        let (page, idx) = if ro & (1<<r) != 0 {
+            ri += 1;
+            (8, ri-1)
+        } else if rw & (1<<r) != 0 {
+            wi += 1;
+            (17, wi-1)
+        } else { continue };
+        if map[r] != idx { fatal_halt("FATAL: V1 region order\n"); }
+        ctx.region_ptrs[r] = USER_CODE_VA + (page + idx as u64)*4096;
+    }
+    ptr::write_volatile(ptr::addr_of_mut!(V1.ctx).cast::<AttemptCtxV1>(), ctx);
+    let pt = ptr::addr_of_mut!(V1_PT.usr_pt.0).cast::<u64>();
+    for i in 0..512 {
+        if let Some(pfn) = v1_leaf(i, &g) {
+            ptr::write_volatile(pt.add(i), encode_canonical_pte(pfn, cap.planned_ring3_rights_for_pfn(pfn)));
+        }
+    }
+    V1_PT.usr_pd.0[0] = ptr::addr_of!(V1_PT.usr_pt) as u64 | PTE_US_LINK;
+    V1_PT.usr_pdpt.0[0] = ptr::addr_of!(V1_PT.usr_pd) as u64 | PTE_US_LINK;
+    V1_PT.pml4.0[2] = ptr::addr_of!(V1_PT.usr_pdpt) as u64 | PTE_US_LINK;
+    audit_v1(Some(cap), lapic, fb);
+}
+
+fn v1_leaf(i: usize, g: &AttemptPageGrant) -> Option<u64> {
+    match i {
+        0 => Some(g.code_pfn),
+        2 => Some(g.stack_pfn),
+        4 => Some(g.ctx_pfn),
+        6 => Some(g.scalar_out_pfn),
+        8..=15 if i-8 < g.ro_in_count => Some(g.ro_in_pfns[i-8]),
+        17..=28 if i-17 < g.rw_out_count => Some(g.rw_out_pfns[i-17]),
+        _ => None,
+    }
+}
+
+#[inline(never)]
+unsafe fn audit_v1(active: Option<&AttemptCap>, lapic: u64, fb: u64) {
+    let mut rl = RegionList::new();
+    let grant = active.map(|cap| cap.desc().grant);
+    populate_domain_region_list(&mut rl, lapic, false, grant.map(|g| (g.ro_in_count, g.rw_out_count)));
+    let root = ptr::addr_of!(V1_PT.pml4);
+    let neg = [ptr::addr_of!(KERNEL_SECRET_PAGE) as u64, ptr::addr_of!(COL_A_PAGE) as u64,
+        ptr::addr_of!(COL_B_PAGE) as u64, lapic, ptr::addr_of!(DOM2_COL_PAGE) as u64,
+        ptr::addr_of!(KPTI_CLEAN_XSAVE_PAGE) as u64];
+    let expected = grant.map_or(7, |g| 11 + g.ro_in_count + g.rw_out_count);
+    let link = if active.is_some() { ptr::addr_of!(V1_PT.usr_pdpt) as u64 | PTE_US_LINK } else { 0 };
+    if ptr::read_volatile(ptr::addr_of!(V1_PT.pml4.0[2])) != link {
+        fatal_halt("FATAL: V1 root link\n");
+    }
+    for i in 0..512 {
+        let actual = ptr::read_volatile(ptr::addr_of!(V1_PT.usr_pt.0[i]));
+        let want = match (active, grant.as_ref().and_then(|g| v1_leaf(i, g))) {
+            (Some(cap), Some(pfn)) => {
+                let rights = cap.planned_ring3_rights_for_pfn(pfn);
+                if !rights.present || !rights.user || rights != allowed_rights(V1_VIEW, rl.lookup(pfn)) {
+                    fatal_halt("FATAL: V1 AttemptCap / cap_pt disagreement\n");
+                }
+                encode_canonical_pte(pfn, rights)
+            }
+            _ => 0,
+        };
+        if actual != want || (active.is_some() && lookup_pte_in_pml4(root, USER_CODE_VA + (i as u64)*4096) != want) {
+            fatal_halt("FATAL: V1 unexpected leaf or guard\n");
+        }
+    }
+    audit_domain_pml4_exhaustive_n(root, V1_VIEW, &rl, &neg, fb, expected);
+}
+
+// A watermark measures the deepest changed byte, including the caller chain.
+// Never touch the current frame, even if the probe is above its bottom.
+#[inline(never)]
+pub fn kstack_paint() {
+    let probe = 0u8;
+    unsafe {
+        let start = ptr::addr_of_mut!(KSTACK_GUARDED.stack).cast::<u8>();
+        let limit = (ptr::addr_of!(probe) as u64).min(read_rsp()).saturating_sub(256);
+        if limit <= start as u64 || limit >= start as u64 + 16384 {
+            fatal_halt("FATAL: watermark outside guarded stack\n");
+        }
+        for i in 0..(limit - start as u64) as usize {
+            ptr::write_volatile(start.add(i), 0xa5 ^ (i as u8));
+        }
+    }
+}
+
+#[inline(never)]
+pub fn kstack_high_water() -> u64 {
+    unsafe {
+        let start = ptr::addr_of!(KSTACK_GUARDED.stack).cast::<u8>();
+        for i in 0..16384 {
+            if ptr::read_volatile(start.add(i)) != (0xa5 ^ (i as u8)) { return (16384-i) as u64; }
+        }
+    }
+    0
 }
 
 /// Hardware Torn-Column Enforcement (DOM1): unmaps DOM1's `USER_COL_VA` (`PT[4] = 0`) so any
@@ -1397,7 +1649,7 @@ pub(crate) unsafe fn remap_dom2_ro_col_to_dom1_col_a_fast() {
 pub(crate) unsafe fn map_dom2_ro_col_to_dom1_col_a_and_audit(lapic_base: u64, fb_base: u64) {
     remap_dom2_ro_col_to_dom1_col_a_fast();
     let mut rl = RegionList::new();
-    populate_domain_region_list(&mut rl, lapic_base, true);
+    populate_domain_region_list(&mut rl, lapic_base, true, None);
     let neg_addrs: [u64; 4] = [
         ptr::addr_of!(KERNEL_SECRET_PAGE) as u64,
         ptr::addr_of!(DOM1_STACK_PAGE) as u64,

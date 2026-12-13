@@ -25,9 +25,13 @@ static mut LAST_USER_CR3: u64 = 0;
 
 #[inline(never)]
 pub(crate) unsafe fn stage_dom1_code_sealed(bytes: &[u8], slot: &LiveSwapSlot) {
-    let block_phys = ptr::addr_of!(BLOCK_CODE_PAGE) as u64;
+    stage_code_sealed(ptr::addr_of!(BLOCK_CODE_PAGE) as u64, bytes, slot)
+}
+
+#[inline(never)]
+pub(crate) unsafe fn stage_code_sealed(block_phys: u64, bytes: &[u8], slot: &LiveSwapSlot) {
     if bytes.len() != slot.active_len() || bytes.len() > 4096 {
-        fatal_halt("FATAL: DOM1 staging length disagrees with admitted LiveSwapSlot\n");
+        fatal_halt("FATAL: staging length disagrees with admitted LiveSwapSlot\n");
     }
     let pte_loading = match encode_block_code_pte(block_phys, BlockPhase::Loading) {
         Some(v) => v,
@@ -204,6 +208,15 @@ unsafe fn run_ring3_with_deadline(
         },
         deadline_tsc,
     )
+}
+
+#[inline(never)]
+pub(crate) unsafe fn run_v1_chunk_raw(
+    cr3: u64, rows: u64, verw: u64, budget: u64, mode: TimerMode, x2: bool,
+    tsc: u64, lapic: u64,
+) -> (TrapInfo, u64) {
+    // The emitter carries its stack across chunks of a single attempt.
+    run_ring3_with_deadline(cr3, crate::paging::V1_CTX_VA, rows, verw, budget, mode, x2, tsc, lapic)
 }
 
 #[inline(never)]

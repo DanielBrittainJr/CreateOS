@@ -32,6 +32,12 @@ pub struct TcgException {
     pub err: u32,
     pub cpl: u8,
     pub cr2: Option<u64>,
+    pub cs: u16,
+    pub ip: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsp: u64,
+    pub cr3: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +62,7 @@ pub struct HostQemuObservation {
     pub ecam_unmapped: bool,
     pub cr2_unmapped: bool,
     pub exceptions: Vec<TcgException>,
+    v1: Option<Result<V1Tables, String>>,
     /// Secondary diagnostics only (never authoritative without host oracle verification).
     pub serial_diag: String,
 }
@@ -170,10 +177,13 @@ impl HostQemuObservation {
         }
         // Host-observed TCG `-d int` proves genuine Ring-3 execution, hostile traps, torn-col #PF,
         // live quarantine strikes, and timer preemption occurred on the virtual CPU!
-        let r3_ud = self.count_ring3_vec(6);
-        let r3_pf = self.count_ring3_vec(14);
-        let r3_gp = self.count_ring3_vec(13);
-        let r3_irq = self.count_ring3_external_irq();
+        // DOM_V1 must never make a missing legacy probe pass.
+        let v = self.v1.as_ref().ok_or("missing V1 QMP walk")?.as_ref().map_err(Clone::clone)?;
+        let legacy = self.exceptions.iter().filter(|e| e.cpl == 3 && e.cr3 != v.root);
+        let r3_ud = legacy.clone().filter(|e| e.vec == 6).count();
+        let r3_pf = legacy.clone().filter(|e| e.vec == 14).count();
+        let r3_gp = legacy.clone().filter(|e| e.vec == 13).count();
+        let r3_irq = legacy.filter(|e| e.vec >= 32).count();
         if r3_ud < 20 {
             return Err(format!("HOST ORACLE: TCG observed only {r3_ud} Ring-3 #UD exits (expected >=20)"));
         }
@@ -192,6 +202,174 @@ impl HostQemuObservation {
         if !self.has_ring3_pf_cr2(0) {
             return Err("HOST ORACLE: TCG did not observe genuine Ring-3 quarantine null-write #PF at CR2=0".into());
         }
+        Ok(())
+    }
+}
+
+const BASE: u64 = 0x100_0000_0000;
+const CTX: u64 = BASE + 0x4000;
+const RSP: u64 = BASE + 0x2ff8;
+const PA: u64 = 0x0000_007f_ffff_f000;
+const XD: u64 = 1 << 63;
+
+#[derive(Debug, Clone)]
+struct V1Tables {
+    active: bool,
+    root: u64,
+    dom1: u64,
+    dom2: u64,
+}
+
+// QMP reports GDTR and IDTR, not the address of the kernel's XSAVE
+// buffer. Relocate this exact variant's /map against GDTR, cross-check
+// IDTR and later independently require all three roots in TCG dumps.
+fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, active: bool,
+    writer: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> Result<V1Tables, String> {
+    let text = fs::read_to_string(map).map_err(|e| e.to_string())?;
+    let symbol = |name: &str| -> Result<u64, String> {
+        let mut matches = text.lines().filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next()?;
+            let sym = fields.next()?.split('.').next()?;
+            if sym != name && !(sym.starts_with("_R") && sym.ends_with(name)) { return None; }
+            u64::from_str_radix(fields.next()?, 16).ok()
+        });
+        match (matches.next(), matches.next()) {
+            (Some(va), None) => Ok(va),
+            _ => Err(format!("missing/ambiguous kernel map symbol {name}")),
+        }
+    };
+    let gdt = symbol("KPTI_GDT_PAGE")?;
+    let relocate = |name| -> Result<u64, String> {
+        let va = symbol(name)?.wrapping_sub(gdt).wrapping_add(obs.gdt_base);
+        if va & !PA != 0 || va < 0x10_0000 { return Err(format!("invalid {name} PA {va:#x}")); }
+        Ok(va)
+    };
+    let v = V1Tables { active, root: relocate("5V1_PT")?, dom1: relocate("7DOM1_PT")?, dom2: relocate("7DOM2_PT")? };
+    let xsave = relocate("KPTI_CLEAN_XSAVE_PAGE")?;
+    let pages = relocate("6paging2V1")?;
+    if relocate("KPTI_IDT_PAGE")? != obs.idt_base { return Err("IDT relocation mismatch".into()); }
+    let mut xp = |addr: u64, n: usize| -> Result<Vec<u64>, String> {
+        let entries = parse_xp_values(&qmp_hmp(writer, reader, &format!("xp /{n}gx 0x{addr:x}"))?);
+        if entries.len() != n { return Err(format!("short xp at {addr:#x}")); }
+        Ok(entries)
+    };
+    let mut used = std::collections::BTreeSet::new();
+    for addr in [obs.gdt_base, obs.idt_base, xsave, obs.cr3, v.dom1, v.dom2, v.root] {
+        if addr & !PA != 0 || !used.insert(addr) { return Err("aliased root or privileged page".into()); }
+    }
+    if xp(xsave+0xff8, 1)?[0] != 1 { return Err("XSAVE seal latch missing".into()); }
+    let root = xp(v.root, 512)?;
+    if root[0] & !(PA|0x20) != 3 || root[0] & PA == 0
+        || root.iter().enumerate().any(|(i,&x)| i != 0 && !(i == 2 && active) && x != 0) {
+        return Err(format!("V1 PML4 invalid (active={active}, PML4[2]={:#x})", root[2]));
+    }
+    // Both checkpoints are outside execution, after the previous revoke
+    // and before staging any following chunk.
+    if xp(pages, 512)?.iter().any(|&x| x != 0xcccc_cccc_cccc_cccc) {
+        return Err("V1 residual code at shutdown".into());
+    }
+    if !active {
+        if xp(v.root + 10*4096, 512)?.iter().any(|&x| x != 0) {
+            return Err("V1 inactive user PT was not cleared".into());
+        }
+        return Ok(v);
+    }
+    let mut link = root[2];
+    let mut pt = Vec::new();
+    for level in 0..3 {
+        let addr = link & PA;
+        if link & !(PA|0x20) != 7 || addr != v.root + (8+level)*4096 || !used.insert(addr) {
+            return Err(format!("V1 bad user link at {level}: {link:#x}"));
+        }
+        pt = xp(addr, 512)?;
+        if level < 2 && pt[1..].iter().any(|&x| x != 0) { return Err("V1 stray user subtree".into()); }
+        link = pt[0];
+    }
+    let mut leaves = 0;
+    for (i, &pte) in pt.iter().enumerate() {
+        let (rights, frame) = match i {
+            0 => (5, 0),
+            2 => (XD | 7, 1),
+            4 => (XD | 5, 2),
+            6 => (XD | 7, 11),
+            8..=11 => (XD | 5, i-5),
+            17..=26 => (XD | 7, i-5),
+            _ if pte == 0 => continue,
+            _ => return Err(format!("V1 nonzero guard/unused PT[{i}]")),
+        };
+        let addr = pte & PA;
+        if pte & !(PA|0x60) != rights || addr != pages + frame as u64 * 4096 || !used.insert(addr)
+            || (v.root..v.root+11*4096).contains(&addr) {
+            return Err(format!("V1 permissions/PFN mismatch at PT[{i}]={pte:#x}"));
+        }
+        leaves += 1;
+    }
+    let input = [16384i64, 65536, -65536, 131072, -131072, 196608, -1, 49152];
+    if leaves != 18 || xp(pt[8] & PA, 8)? != input.map(|x| x as u64) {
+        return Err("V1 active leaf count or Orbit input mismatch".into());
+    }
+    let ctx = xp(pt[4] & PA, 17)?;
+    for (i,&va) in ctx.iter().enumerate() {
+        let want = match i {
+            0..=3 => BASE + (8+i as u64)*4096,
+            4..=13 => BASE + (17+i as u64-4)*4096,
+            16 => BASE + 0x6000,
+            _ => 0,
+        };
+        if va != want { return Err(format!("V1 ctx[{i}]={va:#x}")); }
+    }
+    Ok(v)
+}
+
+impl HostQemuObservation {
+    pub fn verify_step9_v1(&self, expected_lens: &[u64; 6], active: bool) -> Result<(), String> {
+        let v = self.v1.as_ref().ok_or("missing V1 QMP walk")?.as_ref().map_err(Clone::clone)?;
+        if v.active != active || !self.clean_exit || !self.shutdown_event_ok { return Err("V1 shutdown mismatch".into()); }
+        let [source, a, b, c, x, y] = *expected_lens;
+        // Earlier DOM1 probes also use RCX=CTX and RSP=RSP. Identify the
+        // third root by SourceBeat's row count AND exact UD2 instruction.
+        let mut roots = std::collections::BTreeSet::new();
+        for e in self.exceptions.iter().filter(|e| e.cpl == 3) {
+            roots.insert(e.cr3);
+            if e.vec == 6 && e.rcx == CTX && e.rsp == RSP && e.rdx == 4 && e.ip == BASE+source-2
+                && e.cr3 != v.root { return Err("ambiguous SourceBeat CR3".into()); }
+        }
+        if roots != [v.dom1, v.dom2, v.root].into_iter().collect() {
+            return Err(format!("V1 TCG vs QMP root mismatch: {roots:x?} vs {v:x?}"));
+        }
+        let events: Vec<_> = self.exceptions.iter().filter(|e| e.cr3 == v.root).collect();
+        let ud = events.iter().filter(|e| e.vec == 6).count();
+        if ud != if active { 9 } else { 22 } || events.len() != if active { 9 } else { 25 }
+            || events.iter().any(|e| e.cpl != 3 || e.cs != 0x33 || !matches!(e.vec, 6|14|64) || e.rcx != CTX) {
+            return Err(format!("V1 O6/O7: invalid count, privilege, context or unexpected trap: {events:x?}"));
+        }
+        let clean = |i: usize, len, rows| -> Result<(), String> {
+            let e = events[i];
+            if e.vec != 6 || e.err != 0 || e.ip != BASE+len-2 || e.rsp != RSP || e.rdx != rows {
+                return Err(format!("V1 UD2 #{i} expected len={len} rows={rows}, got {e:x?}"));
+            }
+            Ok(())
+        };
+        for i in 0..3 { clean(i, source, 4)?; }
+        for i in 0..6 { clean(i+3, [a,b,c][i%3], 8)?; }
+        if !active {
+            for i in 0..10 { clean(i+9, [x,y][i%2], 8)?; }
+            for (idx, ip, addr) in [(19, BASE+10, BASE+0x8000), (20, BASE, CTX)] {
+                let e = events[idx];
+                if e.vec != 14 || e.err != 7 || e.ip != ip || e.cr2 != Some(addr) || e.rdx != 8 || e.rsp != RSP {
+                    return Err(format!("V1 write fault #{idx} mismatch: {e:x?}"));
+                }
+            }
+            clean(21, x, 8)?;
+            let irq = events[22];
+            if irq.vec != 64 || irq.err != 0 || irq.rdx != 8 || !(BASE..BASE+y).contains(&irq.ip) {
+                return Err(format!("V1 O5 IRQ mismatch: {irq:x?}"));
+            }
+            clean(23, x, 8)?;
+            clean(24, y, 8)?;
+        }
+        println!("  V1 host CR3={:#x} DOM1={:#x} DOM2={:#x} UD2={ud} active={active}", v.root, v.dom1, v.dom2);
         Ok(())
     }
 }
@@ -325,23 +503,58 @@ fn parse_xp_values(xp_out: &str) -> Vec<u64> {
     vals
 }
 
-fn parse_tcg_int_log(log_text: &str) -> Vec<TcgException> {
+fn parse_tcg_int_log(log_text: &str) -> Result<Vec<TcgException>, String> {
     let mut out = Vec::new();
-    for line in log_text.lines() {
-        // Format: `  244: v=0e e=0004 i=0 cpl=3 IP=... CR2=0000010000006000`
-        if !line.contains(" v=") || !line.contains(" cpl=") {
-            continue;
+    let mut lines = log_text.lines().peekable();
+    while let Some(line) = lines.next() {
+        if !line.contains(" v=") { continue; }
+        let missing = || format!("malformed TCG exception: {line}");
+        let field = |key| parse_hex_after(line, key).ok_or_else(missing);
+        let (cs, ip) = line.split_once(" IP=").and_then(|(_, v)| v.split_once(':')).ok_or_else(missing)?;
+        let mut rcx = None;
+        let mut rdx = None;
+        let mut rsp = None;
+        let mut cr3 = None;
+        // Stop at the next header even if the current dump is truncated.
+        while let Some(row) = lines.next_if(|row| !row.contains(" v=")) {
+            if row.starts_with("RAX=") {
+                rcx = parse_hex_after(row, " RCX=");
+                rdx = parse_hex_after(row, " RDX=");
+            } else if row.starts_with("RSI=") {
+                rsp = parse_hex_after(row, " RSP=");
+            } else if row.starts_with("CR0=") {
+                cr3 = parse_hex_after(row, " CR3=");
+                break;
+            }
         }
-        let vec = match parse_hex_after(line, " v=") {
-            Some(v) if v <= 0xFF => v as u8,
-            _ => continue,
-        };
-        let err = parse_hex_after(line, " e=").unwrap_or(0) as u32;
-        let cpl = parse_hex_after(line, " cpl=").unwrap_or(0) as u8;
-        let cr2 = parse_hex_after(line, " CR2=");
-        out.push(TcgException { vec, err, cpl, cr2 });
+        out.push(TcgException {
+            vec: u8::try_from(field(" v=")?).map_err(|_| missing())?,
+            err: u32::try_from(field(" e=")?).map_err(|_| missing())?,
+            cpl: u8::try_from(field(" cpl=")?).map_err(|_| missing())?,
+            cr2: parse_hex_after(line, " CR2="),
+            cs: u16::from_str_radix(cs, 16).map_err(|_| missing())?,
+            ip: u64::from_str_radix(ip.split_whitespace().next().ok_or_else(missing)?, 16).map_err(|_| missing())?,
+            rcx: rcx.ok_or_else(missing)?, rdx: rdx.ok_or_else(missing)?,
+            rsp: rsp.ok_or_else(missing)?, cr3: cr3.ok_or_else(missing)?,
+        });
     }
-    out
+    Ok(out)
+}
+
+// Excerpt from out/qemu-slice6-serial.int.log (unrelated registers omitted).
+pub fn check_tcg_parser() -> Result<(), String> {
+    let dump = "   238: v=0e e=0004 i=0 cpl=3 IP=0033:000001000000000b pc=000001000000000b SP=002b:0000010000002ff8 CR2=0000010000006000
+RAX=0000000000000000 RBX=0000000000000000 RCX=0000010000006000 RDX=0000010000004000
+RSI=0000000000000000 RDI=0000000000000000 RBP=0000000000000000 RSP=0000010000002ff8
+CR0=80010033 CR2=0000010000006000 CR3=000000000dd95000 CR4=00340e6c";
+    let parsed = parse_tcg_int_log(dump)?;
+    let [e] = parsed.as_slice() else { return Err("TCG fixture count".into()) };
+    if (e.vec, e.err, e.cpl, e.cs, e.ip, e.rcx, e.rdx, e.rsp, e.cr2, e.cr3)
+        != (14, 4, 3, 0x33, BASE+11, BASE+0x6000, CTX, RSP, Some(BASE+0x6000), 0xdd95000)
+        || parse_tcg_int_log(&format!("{}\n{dump}", dump.lines().next().unwrap())).is_ok() {
+        return Err("TCG register parser fixture failed".into());
+    }
+    Ok(())
 }
 
 /// Runs QEMU under the independent host-side QMP + TCG `-d int` oracle.
@@ -464,6 +677,7 @@ pub fn run_qemu_with_host_oracle(
         ecam_unmapped: false,
         cr2_unmapped: false,
         exceptions: Vec::new(),
+        v1: None,
         serial_diag: String::new(),
     };
 
@@ -527,6 +741,11 @@ pub fn run_qemu_with_host_oracle(
                 obs.cr2_unmapped = s.contains("Unmapped");
             }
         }
+        if matches!(esp_subdir, "esp" | "esp-v1-active") {
+            let map = out_dir.join(format!("kernel-{esp_subdir}.map"));
+            obs.v1 = Some(inspect_v1_tables(&obs, &map, esp_subdir == "esp-v1-active",
+                &mut writer, &mut reader));
+        }
         let _ = writer.write_all(b"{\"execute\":\"quit\"}\n");
     } else {
         let _ = child.kill();
@@ -548,7 +767,7 @@ pub fn run_qemu_with_host_oracle(
     }
 
     let int_txt = fs::read_to_string(&int_log).unwrap_or_default();
-    obs.exceptions = parse_tcg_int_log(&int_txt);
+    obs.exceptions = parse_tcg_int_log(&int_txt)?;
     obs.serial_diag = fs::read_to_string(&serial_log).unwrap_or_default();
     Ok(obs)
 }

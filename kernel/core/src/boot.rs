@@ -125,6 +125,16 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
 }
 
 fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> ! {
+    let (mut rt, hostile) = prepare_runtime(kstack_sealed, ks_rep);
+    let ticks = rt.timer_report().beat_ticks;
+    crate::beat_v1::run_step9_v1_ring3_suite(&mut rt, ticks);
+    finish_boot(rt, hostile)
+}
+
+// Release all the boot and quarantine temporaries before interpreter recursion.
+#[inline(never)]
+fn prepare_runtime(kstack_sealed: KStackSealed, ks_rep: KStackReport)
+    -> (kernel_hal::types::KernelRuntime, crate::selftest::HostileSuiteReport) {
     log_str("KSTACK_SWITCH: OK rsp=");
     log_hex(ks_rep.rsp);
     log_str(" base=");
@@ -327,6 +337,11 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
         expected_sum,
     );
 
+    (rt, hostile)
+}
+
+#[inline(never)]
+fn finish_boot(mut rt: kernel_hal::types::KernelRuntime, hostile: crate::selftest::HostileSuiteReport) -> ! {
     // Final post-Step-12 exhaustive 4-level Kernel CR3 sweep (VA==PA identity, zero W^X aliasing,
     // ECAM/DMAR/IOAPIC P=0, GDT/IDT/XSAVE/13 VT-d pages S_RO)!
     let final_sweep = rt.audit_final_kernel_cr3();

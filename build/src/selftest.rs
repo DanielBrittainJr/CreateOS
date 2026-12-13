@@ -20,11 +20,17 @@ use crate::gates::{
 use crate::json_lock::ToolLock;
 use crate::runner::{
     commit_cache_atomic, compile_rustc_with_depfile, compute_recipe_key, is_genuine_smt_rejection,
-    is_genuine_smt_rejection_for, prove_verus_crate, prove_verus_crate_ex,
+    is_genuine_smt_rejection_for, prove_verus_crate_ex,
     run_command_with_timeout, try_restore_cache_ex, VerusRunResult,
 };
 use crate::sha256::{digest_to_key, sha256_bytes, to_hex};
-use crate::{enforce_cost, run_parallel_batch, Base12Snapshot};
+use crate::{enforce_cost, run_parallel_batch, Base12Snapshot, Wave2Snapshot, ProofSnapshot, RW2_DEPS, SYS_V1_DEPS};
+
+pub struct SnapshotReceivers {
+    pub base12: Receiver<Arc<Base12Snapshot>>,
+    pub wave2: Receiver<Arc<Wave2Snapshot>>,
+    pub witness: Receiver<Arc<ProofSnapshot>>,
+}
 
 static SELFTEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -82,15 +88,21 @@ fn diagnostic_in(log: &str, src: &str, target: &str, subject: &str) -> Result<bo
 type Patch = (&'static str, &'static str, &'static str);
 struct Canary {
     name: &'static str,
+    krate: &'static str,
+    deps: &'static [&'static str],
+    scope: Option<&'static str>,
     target: &'static str,
     diagnostic: &'static str,
     auxiliary: usize,
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 4] = [
+const CANARIES: [Canary; 11] = [
     Canary {
         name: "M1",
+        krate: "block_emit_v1",
+        deps: &["block_ir_v1", "sha256", "validator"],
+        scope: Some("refine_q16"),
         target: "lemma_step_q16_part1",
         diagnostic: "precondition not satisfied",
         auxiliary: 1,
@@ -107,6 +119,9 @@ const CANARIES: [Canary; 4] = [
     },
     Canary {
         name: "M2",
+        krate: "block_emit_v1",
+        deps: &["block_ir_v1", "sha256", "validator"],
+        scope: Some("refine_q16"),
         target: "lemma_step_q16_part4",
         diagnostic: "postcondition not satisfied",
         auxiliary: 0,
@@ -121,6 +136,9 @@ const CANARIES: [Canary; 4] = [
     },
     Canary {
         name: "M3",
+        krate: "block_emit_v1",
+        deps: &["block_ir_v1", "sha256", "validator"],
+        scope: Some("refine_q16"),
         target: "lemma_refine_op_q16_mul_wide",
         diagnostic: "postcondition not satisfied",
         auxiliary: 1,
@@ -149,6 +167,9 @@ const CANARIES: [Canary; 4] = [
     },
     Canary {
         name: "M4",
+        krate: "block_rewrite_v1",
+        deps: &["block_ir_v1"],
+        scope: None,
         target: "check_rewrite_v1",
         diagnostic: "postcondition not satisfied",
         auxiliary: 0,
@@ -158,9 +179,84 @@ const CANARIES: [Canary; 4] = [
             "",
         )],
     },
+    Canary {
+        name: "M7",
+        krate: "block_q16_v2",
+        deps: &["block_ir_v1"],
+        scope: None,
+        target: "lemma_q16_mul_pow2_sar",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("lemma_q16_mul_pow2_sar", "(16 - s) as i64", "(15 - s) as i64")],
+    },
+    Canary {
+        name: "M8",
+        krate: "block_q16_v2",
+        deps: &["block_ir_v1"],
+        scope: None,
+        target: "lemma_q16_narrow_product_fits",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("lemma_q16_narrow_product_fits", "3_037_000_499", "3_037_000_500")],
+    },
+    Canary {
+        name: "M5",
+        krate: "system_isolation_v1",
+        deps: SYS_V1_DEPS,
+        scope: Some("f2"),
+        target: "theorem_f2_payload_equal",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("theorem_f2_payload_equal", "spec_obs_covers_declared(c, b, ncols),", "true,")],
+    },
+    Canary {
+        name: "M6",
+        krate: "system_isolation_v1",
+        deps: SYS_V1_DEPS,
+        scope: Some("f1"),
+        target: "commit_attempt_v1",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("commit_attempt_v1", "_ => (false, true, [[0i64; 8]; 8], 0usize, 0usize, 0i64)",
+            "_ => (false, false, [[0i64; 8]; 8], cap.desc().expected_nrows, cap.desc().grant.declared_out_count, 0i64)")],
+    },
+    Canary {
+        name: "M9",
+        krate: "block_rewrite_v2",
+        deps: RW2_DEPS,
+        scope: None,
+        target: "check_rewrite_v2",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("check_rewrite_v2", "if let Err(e)=check_columns(&a,&b,m.obs_mask) {return Err(e);}", "")],
+    },
+    Canary {
+        name: "M10",
+        krate: "block_rewrite_v2",
+        deps: RW2_DEPS,
+        scope: None,
+        target: "intern_sar",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("intern_sar", "16 - s", "15 - s")],
+    },
+    Canary {
+        name: "M11",
+        krate: "system_isolation_v1",
+        deps: SYS_V1_DEPS,
+        scope: Some("f1e_witness"),
+        target: "lemma_f1e_multi_chunk_non_vacuous",
+        diagnostic: "assertion failed",
+        auxiliary: 0,
+        // Restore the old final-halt-only premise, admitting a skipped first chunk.
+        edits: &[("spec_f1e_exit", " && spec_prefixes_halted(chunks, b.regions@, x0, steps)", "")],
+    },
 ];
 
-fn scoped_mutations(lock: &ToolLock, verified: &Path, imports: &Path, dir: &Path) -> Result<(), String> {
+fn scoped_mutations(
+    lock: &ToolLock, verified: &Path, base: &Path, dir: &Path,
+    wave2_rx: Option<Receiver<Arc<Wave2Snapshot>>>, wave2: &mut Option<Arc<Wave2Snapshot>>,
+) -> Result<(), String> {
     let start = std::time::Instant::now();
     let exe = &lock
         .verus_core_files
@@ -180,68 +276,72 @@ fn scoped_mutations(lock: &ToolLock, verified: &Path, imports: &Path, dir: &Path
     {
         return Err("Gate 2b diagnostic path or function range mismatch".into());
     }
-    let mut tasks = Vec::new();
     let mut sources = Vec::new();
-    for m in &CANARIES {
-        let rewrite = m.name == "M4";
-        let krate = if rewrite {
-            "block_rewrite_v1"
-        } else {
-            "block_emit_v1"
-        };
-        let src = fs::read_to_string(verified.join(format!("{krate}.rs")))
-            .map_err(|e| e.to_string())?
-            .replace("\r\n", "\n");
-        let mut mutated = src.clone();
-        for &(func, a, b) in m.edits {
-            let r = function_range(&mutated, func)?;
-            let patch = unique_patch(&mutated[r.clone()], a, b)?;
-            mutated.replace_range(r, &patch);
-        }
-        for (kind, body) in [("twin", &src), ("mutant", &mutated)] {
-            let cwd = dir.join(format!("{}-{kind}", m.name));
-            fs::create_dir(&cwd).map_err(|e| e.to_string())?;
-            fs::write(cwd.join("subject.rs"), body).map_err(|e| e.to_string())?;
-            let mut args = vec![
-                "--sysroot".into(),
-                lock.sysroot_dir.to_string_lossy().into_owned(),
-                "subject.rs".into(),
-                "--crate-name".into(),
-                krate.into(),
-                "--crate-type".into(),
-                "lib".into(),
-                "--triggers-mode".into(),
-                "silent".into(),
-                "--smt-option".into(),
-                "smt.random_seed=0".into(),
-                "-L".into(),
-                format!("dependency={}", imports.display()),
-            ];
-            let deps: &[&str] = if rewrite {
-                &["block_ir_v1"]
-            } else {
-                &["block_ir_v1", "sha256", "validator"]
-            };
-            for dep in deps {
-                args.extend([
-                    "--import".into(),
-                    format!("{dep}={}", imports.join(format!("{dep}.vir")).display()),
-                    "--extern".into(),
-                    format!("{dep}={}", imports.join(format!("lib{dep}.rlib")).display()),
-                ]);
+    let mut runs = Vec::new();
+    let mut run_group = |canaries: &[Canary], imports: &Path| -> Result<(), String> {
+        let mut tasks = Vec::new();
+        for m in canaries {
+            let krate = m.krate;
+            let src = fs::read_to_string(verified.join(format!("{krate}.rs")))
+                .map_err(|e| e.to_string())?
+                .replace("\r\n", "\n");
+            let mut mutated = src.clone();
+            for &(func, a, b) in m.edits {
+                let r = function_range(&mutated, func)?;
+                let patch = unique_patch(&mutated[r.clone()], a, b)?;
+                mutated.replace_range(r, &patch);
             }
-            if rewrite {
-                args.push("--verify-root".into());
-            } else {
-                args.extend(["--verify-only-module".into(), "refine_q16".into()]);
+            for (kind, body) in [("twin", &src), ("mutant", &mutated)] {
+                let cwd = dir.join(format!("{}-{kind}", m.name));
+                fs::create_dir(&cwd).map_err(|e| e.to_string())?;
+                fs::write(cwd.join("subject.rs"), body).map_err(|e| e.to_string())?;
+                let mut args = vec![
+                    "--sysroot".into(),
+                    lock.sysroot_dir.to_string_lossy().into_owned(),
+                    "subject.rs".into(),
+                    "--crate-name".into(),
+                    krate.into(),
+                    "--crate-type".into(),
+                    "lib".into(),
+                    "--triggers-mode".into(),
+                    "silent".into(),
+                    "--smt-option".into(),
+                    "smt.random_seed=0".into(),
+                    "-L".into(),
+                    format!("dependency={}", imports.display()),
+                ];
+                for dep in m.deps {
+                    args.extend([
+                        "--import".into(),
+                        format!("{dep}={}", imports.join(format!("{dep}.vir")).display()),
+                        "--extern".into(),
+                        format!("{dep}={}", imports.join(format!("lib{dep}.rlib")).display()),
+                    ]);
+                }
+                if let Some(scope) = m.scope {
+                    args.extend(["--verify-only-module".into(), scope.into()]);
+                } else {
+                    args.push("--verify-root".into());
+                }
+                args.extend(["--verify-function".into(), m.target.into()]);
+                tasks.push((args, Some(cwd)));
             }
-            args.extend(["--verify-function".into(), m.target.into()]);
-            tasks.push((args, Some(cwd)));
+            sources.push(mutated);
         }
-        sources.push(mutated);
+        let (batch, _) = run_parallel_batch(exe, &tasks, &envs, Duration::from_secs(60), 8)?;
+        runs.extend(batch);
+        Ok(())
+    };
+    // Start M1-M4 and M7-M8 on Base12 + IR, even if wave 2 takes a full cold proof.
+    let split = CANARIES.iter().position(|m| m.krate == "system_isolation_v1")
+        .ok_or("missing wave 3 canaries")?;
+    run_group(&CANARIES[..split], base)?;
+    if let Some(rx) = wave2_rx {
+        *wave2 = Some(rx.recv().map_err(|_| "Wave2 snapshot unavailable")?);
     }
-    let (runs, _) = run_parallel_batch(exe, &tasks, &envs, Duration::from_secs(60), 8)?;
-    if runs.len() != 8 {
+    let imports = wave2.as_ref().map_or(base, |snap| snap.dir.as_path());
+    run_group(&CANARIES[split..], imports)?;
+    if runs.len() != 2 * CANARIES.len() {
         return Err("missing scoped canary output".into());
     }
     let mut errors = vec![];
@@ -279,7 +379,7 @@ fn scoped_mutations(lock: &ToolLock, verified: &Path, imports: &Path, dir: &Path
         return Err(errors.join("\n"));
     }
     println!(
-        "PASS [9c] M1-M4 twins and targeted SMT failures ({}ms)",
+        "PASS [9c] M1-M{} twins and targeted SMT failures ({}ms)", CANARIES.len(),
         start.elapsed().as_millis()
     );
     Ok(())
@@ -302,7 +402,7 @@ pub fn run_self_test_ex(
     lock: &ToolLock,
     root: &Path,
     run_gate1: bool,
-    base12_rx: Option<Receiver<Arc<Base12Snapshot>>>,
+    snapshots: Option<SnapshotReceivers>,
 ) -> Result<(), String> {
     println!("=== CREATEOS v2 BUILD ENGINE SELF-TEST & SCALING SUITE ===");
 
@@ -549,7 +649,7 @@ pub fn run_self_test_ex(
     let tdir = make_temp_dir("createos-v2-selftest")?;
     let res = std::thread::scope(|scope| {
         let dir = &tdir;
-        let gate = scope.spawn(move || real_mutations(lock, root, dir, base12_rx));
+        let gate = scope.spawn(move || real_mutations(lock, root, dir, snapshots));
         let tests = run_temp_tests(lock, dir);
         gate.join().map_err(|_| "Gate 2b thread panicked")??;
         tests
@@ -1147,6 +1247,8 @@ fn run_temp_tests(
             .iter()
             .map(|s| (*s).to_string()),
         );
+        let clean_map = tdir.join("clean.map");
+        clean_args.extend(["-C".into(), format!("link-arg=/map:{}", clean_map.display())]);
         clean_args.push(efi_src.to_string_lossy().into_owned());
         clean_args.push("-o".into());
         clean_args.push(clean_efi.to_string_lossy().into_owned());
@@ -1166,6 +1268,16 @@ fn run_temp_tests(
         }
         let st_ok = inspect_efi_stack(&clean_efi, 4096)?;
         let st_fail = inspect_efi_stack(&clean_efi, 256)?;
+        let map = fs::read_to_string(clean_map).map_err(|e| e.to_string())?;
+        let frames = crate::gates::largest_frames(&st_ok, &map)?;
+        if !matches!(frames.first(), Some((_, bytes, name)) if *bytes >= 512 && name.contains("work")) {
+            return Err(format!("FAIL [Gate 6a]: expected work's 512-byte array in {frames:?}"));
+        }
+        // A nearby symbol is insufficient when the function start is missing.
+        let missing = map.lines().filter(|l| !l.contains("work")).collect::<Vec<_>>().join("\n");
+        if crate::gates::largest_frames(&st_ok, &missing).is_ok() {
+            return Err("FAIL [Gate 6a]: accepted missing function symbol".into());
+        }
         if !st_ok.violations.is_empty() || st_ok.entry_count == 0 || st_fail.violations.is_empty() {
             return Err(format!("FAIL [Gate 6 .pdata]: ok={st_ok:?} fail={st_fail:?}"));
         }
@@ -1223,7 +1335,11 @@ pub fn sneak(p: *const u64) -> u64 { unsafe { *p } }
 }
 
 fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
-    base12_rx: Option<Receiver<Arc<Base12Snapshot>>>) -> Result<(),String> {
+    snapshots: Option<SnapshotReceivers>) -> Result<(),String> {
+    let (base12_rx, wave2_rx, witness_rx) = match snapshots {
+        Some(rx) => (Some(rx.base12), Some(rx.wave2), Some(rx.witness)),
+        None => (None, None, None),
+    };
     // 9. Gate 2b — Real OS-Crate Anti-Vacuity Canary & Real Spec-Mutation Suite
     // -----------------------------------------------------------------------
     {
@@ -1244,6 +1360,18 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
             ("block_ir", floor("block_ir")?, &[]),
             ("block_emit", floor("block_emit")?, &["block_ir", "validator"]),
             ("system_isolation", floor("system_isolation")?, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
+        ];
+        // Keep the twelve-entry baseline and import order identical in standalone
+        // and overlapped runs. Only the former needs to produce these artifacts.
+        let v1_crates: [(&str, usize, &[&str]); 8] = [
+            ("block_ir_v1", floor("block_ir_v1")?, &[]),
+            ("beat_pub", floor("beat_pub")?, &["cap_pt"]),
+            ("block_rewrite_v1", floor("block_rewrite_v1")?, &["block_ir_v1"]),
+            ("block_algebra_v1", floor("block_algebra_v1")?, &["block_ir_v1"]),
+            ("block_emit_v1", floor("block_emit_v1")?, &["block_ir_v1", "sha256", "validator"]),
+            ("block_q16_v2", floor("block_q16_v2")?, &["block_ir_v1"]),
+            ("block_rewrite_v2", floor("block_rewrite_v2")?, RW2_DEPS),
+            ("system_isolation_v1", floor("system_isolation_v1")?, SYS_V1_DEPS),
         ];
 
         // In Lane 4 (`verify-step`), receive read-only pinned Base12 from sole producer Lane 3
@@ -1273,8 +1401,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         } else {
             let ecs_cache = root.join("out").join("ecs-cache");
             let local_out = mut_dir.join("os_out");
-            for (cname, min_v, deps) in base_crates.into_iter()
-                .chain([("block_ir_v1", floor("block_ir_v1")?, &[] as &[&str])]) {
+            for (cname, min_v, deps) in base_crates.into_iter().chain(v1_crates) {
                 let imp: Vec<(String, PathBuf, Option<PathBuf>)> = deps
                     .iter()
                     .map(|d| {
@@ -1285,7 +1412,9 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                         )
                     })
                     .collect();
-                let rb = prove_verus_crate(
+                let threads = matches!(cname, "block_ir_v1" | "block_emit_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2")
+                    .then_some(crate::DEFAULT_V1_THREADS);
+                let rb = prove_verus_crate_ex(
                     lock,
                     "core",
                     cname,
@@ -1297,6 +1426,9 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                     true,
                     min_v,
                     Duration::from_secs(120),
+                    std::env::var_os("CREATEOS_FRESH_BUILD").is_none(),
+                    true,
+                    threads,
                 )?;
                 if !rb.ok {
                     return Err(format!("FAIL [Gate 2b real OS crate {cname}]: {}", rb.log));
@@ -1377,6 +1509,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         ];
 
         // Run Suite 9a (12-crate canary) + all 4 Suite 9b mutants in parallel against read-only `os_out`!
+        let mut wave2 = None;
         let (canary_res, mut_results): (Result<(), String>, Vec<Result<(), String>>) = std::thread::scope(|s| {
             let os_out_ref = &os_out;
             let mut_dir_ref = &mut_dir;
@@ -1384,7 +1517,10 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
             let canary_rs_ref = &canary_rs;
             let canary_imp_ref = &canary_imp;
 
-            let scoped = s.spawn(move || scoped_mutations(lock, verified_dir_ref, os_out_ref, mut_dir_ref));
+            let wave2_guard = &mut wave2;
+            let scoped = s.spawn(move || scoped_mutations(
+                lock, verified_dir_ref, os_out_ref, mut_dir_ref, wave2_rx, wave2_guard,
+            ));
             let h_canary = s.spawn(move || {
                 let rc = prove_verus_crate_ex(
                     lock,
@@ -1479,17 +1615,26 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         for mr in mut_results {
             mr?;
         }
-        // 9c. Runtime execution of the verified 3-domain non-vacuity witness (`system_isolation`):
-        // proves `prove_three_domain_witness_non_vacuous()` returns `true` and runs two beats of
-        // `build_witness_three_domain_system(0x1111)` vs `(0x9999)` with divergent outcomes on Domain 2!
+        // Keep the complete dependency closure pinned while rustc links both witnesses.
+        let wave3 = witness_rx.map(|rx| rx.recv().map_err(|_| "Wave3 witness unavailable")).transpose()?;
+        let os_out = wave2.as_ref().map_or(os_out.as_path(), |s| s.dir.as_path());
+        let witness_out = wave3.as_ref().map_or(os_out, |s| s.dir.as_path());
         let wit_rs = mut_dir.join("witness_exec.rs");
         let wit_exe = mut_dir.join("witness_exec.exe");
         let wit_src = r#"extern crate system_isolation;
+extern crate system_isolation_v1;
+extern crate block_q16_v2;
+extern crate block_rewrite_v2;
 extern crate sys_gov;
 extern crate sha256;
 extern crate validator;
 extern crate sched;
 fn main() {
+    assert!(system_isolation_v1::witness::witness_f1_f2());
+    assert!(block_q16_v2::q16_v2_witness());
+    assert!(block_rewrite_v2::witness_copy_add_v2().is_ok());
+    assert!(block_rewrite_v2::witness_q16_pow2_to_sar().is_ok());
+    assert!(block_rewrite_v2::witness_q16_negpow2_rejects().is_err());
     // Phase 3 Track 2: FIPS 180-4 SHA-256 NIST vector verification at runtime
     assert!(sha256::verify_nist_sha256_vectors());
     // Phase 3 Track 1: KernelSystemGovernor live registration, channel enforcement & SHA-256 swap check
@@ -1593,6 +1738,12 @@ fn main() {
             "--extern".into(),
             format!("system_isolation={}", os_out.join("libsystem_isolation.rlib").display()),
             "--extern".into(),
+            format!("block_q16_v2={}", os_out.join("libblock_q16_v2.rlib").display()),
+            "--extern".into(),
+            format!("block_rewrite_v2={}", witness_out.join("libblock_rewrite_v2.rlib").display()),
+            "--extern".into(),
+            format!("system_isolation_v1={}", witness_out.join("libsystem_isolation_v1.rlib").display()),
+            "--extern".into(),
             format!("sys_gov={}", os_out.join("libsys_gov.rlib").display()),
             "--extern".into(),
             format!("sha256={}", os_out.join("libsha256.rlib").display()),
@@ -1635,7 +1786,8 @@ fn main() {
             ));
         }
         println!(
-            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Cross-crate assert(false) canary (all 12 real OS .vir crates) + 4 REAL OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier, sched SHA-256 distinctness) rejected by Verus SMT + SHA-256 NIST + KernelSystemGovernor + 3-domain witness executed at runtime."
+            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Base12 cross-crate assert(false) canary + 4 OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier, sched SHA-256 distinctness) rejected by Verus SMT + M1-M{} twins verified and mutants rejected + SHA-256 NIST + KernelSystemGovernor + 3-domain + v1 F1/F2 + Q16 and rewrite v2 witnesses executed at runtime.",
+            CANARIES.len()
         );
     }
 

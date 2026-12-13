@@ -17,7 +17,17 @@ enum Order {
     Pressure,
 }
 #[derive(Default)]
+enum Replay {
+    #[default]
+    V1,
+    Differential,
+    Online,
+}
+#[derive(Default)]
 pub struct RewriteCacheSet {
+    replay: Replay,
+    pub online_checks: usize,
+    kernel_layout: bool,
     exact: BTreeMap<Key, Candidate>,
     patterns: BTreeMap<Key, Order>,
     pub ranking: Vec<(Cost, Cost)>,
@@ -285,6 +295,10 @@ impl Graph {
     }
 
     fn emit(&self, c: &RwContract, order: Order) -> Option<(Candidate, usize)> {
+        self.emit_layout(c, order, false)
+    }
+
+    fn emit_layout(&self, c: &RwContract, order: Order, kernel: bool) -> Option<(Candidate, usize)> {
         let list = self.schedule(order);
         let mut uses = vec![0usize; self.nodes.len()];
         for &i in &list {
@@ -308,7 +322,10 @@ impl Graph {
             graph: self,
             home: homes,
             loc: vec![None; self.nodes.len()],
-            free: !(c.ro_input_mask | c.obs_mask),
+            // The kernel grants R0..R13. Borrow an as-yet unwritten output
+            // only when the six private scratch pages are all busy.
+            free: if kernel { 0x3fff & !c.ro_input_mask } else { !(c.ro_input_mask | c.obs_mask) },
+            prefer: !c.obs_mask,
             ops: vec![],
             remat: 0,
             uses,
@@ -333,7 +350,7 @@ impl Graph {
                 alloc.uses[k] -= 1;
                 if alloc.uses[k] == 0 {
                     let r = alloc.loc[k].take()?;
-                    if !bit(c.ro_input_mask | c.obs_mask, r) {
+                    if !bit(c.ro_input_mask, r) && (kernel || !bit(c.obs_mask, r)) {
                         alloc.free |= 1 << r;
                     }
                 }
@@ -375,6 +392,7 @@ struct Allocator<'a> {
     home: Vec<Option<u8>>,
     loc: Vec<Option<u8>>,
     free: u16,
+    prefer: u16,
     ops: Vec<Op>,
     remat: usize,
     uses: Vec<usize>,
@@ -387,6 +405,8 @@ impl Allocator<'_> {
         });
         let r = if let Some(dst) = available {
             dst
+        } else if self.free & self.prefer != 0 {
+            (self.free & self.prefer).trailing_zeros() as u8
         } else if self.free != 0 {
             self.free.trailing_zeros() as u8
         } else {
@@ -501,6 +521,32 @@ fn wins(old: Cost, new: Cost) -> bool {
     new < old && new.0 <= old.0 && new.1 <= old.1 && new.2 <= old.2 && new.3 <= old.3
 }
 
+pub fn negative_f2() -> Result<(), String> {
+    use crate::lower_v1::{check_f2, contract_for, SourceBeatCol};
+    let cols = [2, 3].map(|out_region| SourceBeatCol {
+        name: format!("out{out_region}"), ty: crate::ast::ColType::I64,
+        ro_region: None, out_region,
+    });
+    let p = [
+        Op::MapBin { dst: 2, op: B::Add, a: 0, b: 1 },
+        Op::MapBin { dst: 3, op: B::Sub, a: 0, b: 1 },
+    ];
+    let full = contract_for(&cols, 3, false, 8);
+    let mut weak = RwContract { ..full };
+    weak.obs_mask &= !(1 << 3);
+    let ((ops, hints), _) = Graph::build(&p, &weak)
+        .and_then(|g| g.emit(&weak, Order::FirstUse)).ok_or("N-F2: DCE failed")?;
+    if ops != p[..1] || crate::rung3::compare("weak F2", &p, &ops, &hints, &weak).is_err()
+        || crate::rung3::compare("full F2", &p, &ops, &hints, &full).is_ok()
+        || check_f2(&cols, weak.obs_mask, Span::default()).is_ok()
+        || check_f2(&cols, full.obs_mask | 16, Span::default()).is_err()
+    {
+        return Err("N-F2: missing observation was not distinguished".into());
+    }
+    println!("  [PASS] N-F2: DCE dropped R3, weak checker accepted, full checker and F2 rejected");
+    Ok(())
+}
+
 pub fn hostile_transfer() -> Result<(), String> {
     let base = (3, 853, 4621, 467);
     if wins(base, base)
@@ -526,12 +572,12 @@ pub fn hostile_transfer() -> Result<(), String> {
     };
     let good = [copy, add(2, 1)];
     let bad = [copy, add(2, 2)];
-    if key(&good, &c, true) == key(&bad, &c, true) || check_rewrite_v1(&bad, &[add(0, 2)], &[], &c).is_ok() {
+    if key(&good, &c, true) == key(&bad, &c, true) || crate::rung3::compare("alias transfer", &bad, &[add(0, 2)], &[], &c).is_ok() {
         return Err("alias collision in transfer".into());
     }
     // Inject a well-formed but wrong first candidate into the same order
     // loop as optimize. The pressure schedule must still get a real replay.
-    let mut cache = RewriteCacheSet::default();
+    let mut cache = RewriteCacheSet::differential();
     let graph = Graph::build(&good, &c).ok_or("fallback graph")?;
     let chosen = cache.search(&good, &c, Order::FirstUse, |order| match order {
         Order::FirstUse => Some(((vec![add(0, 2)], vec![]), 0)),
@@ -555,24 +601,40 @@ pub fn hostile_transfer() -> Result<(), String> {
     let export = [copy(2, 0), copy(0, 1), Op::Reduce { dst_reg: c.obs_reg, src: 2, op: RedOp::Add }];
     let ((ops, hints), _) = Graph::build(&export, &c).ok_or("export graph")?
         .emit(&c, Order::FirstUse).ok_or("export preservation")?;
-    check_rewrite_v1(&export, &ops, &hints, &c).map_err(|_| "parallel moves clobbered scalar input")?;
+    crate::rung3::compare("export transfer", &export, &ops, &hints, &c).map_err(|_| "parallel moves clobbered scalar input")?;
     Ok(())
 }
 
 impl RewriteCacheSet {
-    // The theorem is indexed by shape. Replay for every row count the
+    // Explicit host-only modes. Kernel blob generation retains V1 replay.
+    pub fn differential() -> Self {
+        Self { replay: Replay::Differential, ..Self::default() }
+    }
+
+    pub fn online() -> Self {
+        Self { replay: Replay::Online, ..Self::default() }
+    }
+
+    // The v1 theorem is indexed by shape. Replay for every row count the
     // publisher can dispatch, including on an exact cache hit.
     fn validate(&mut self, p: &[Op], c: &RwContract, (ops, hints): &Candidate) -> bool {
-        let ok = check_rewrite_v1(p, ops, hints, c).is_ok()
-            && (0..c.nrows).all(|n| {
-                let shape = RwContract {
-                    regions: crate::lower_v1::regions(n),
-                    nrows: n,
-                    mem_len: 16 * n,
-                    ..*c
-                };
-                check_rewrite_v1(p, ops, hints, &shape).is_ok()
-            });
+        let ok = match self.replay {
+            Replay::Differential => crate::rung3::compare("optimizer replay", p, ops, hints, c).is_ok(),
+            Replay::Online => {
+                self.online_checks += 1;
+                crate::rung3::online(p, ops, c)
+            }
+            Replay::V1 => check_rewrite_v1(p, ops, hints, c).is_ok()
+                && (0..c.nrows).all(|n| {
+                    let shape = RwContract {
+                        regions: crate::lower_v1::regions(n),
+                        nrows: n,
+                        mem_len: 16 * n,
+                        ..*c
+                    };
+                    check_rewrite_v1(p, ops, hints, &shape).is_ok()
+                }),
+        };
         if !ok {
             self.rejected += 1;
         }
@@ -598,6 +660,10 @@ impl RewriteCacheSet {
             }
         }
         None
+    }
+
+    pub fn kernel_layout() -> Self {
+        Self { kernel_layout: true, ..Self::default() }
     }
 
     pub fn optimize(
@@ -629,7 +695,8 @@ impl RewriteCacheSet {
             } else {
                 Order::FirstUse
             };
-            let (order, candidate) = self.search(p, c, first, |o| graph.emit(c, o))?;
+            let kernel = self.kernel_layout;
+            let (order, candidate) = self.search(p, c, first, |o| graph.emit_layout(c, o, kernel))?;
             (candidate, Some(order))
         };
         let (ops, hints) = candidate;

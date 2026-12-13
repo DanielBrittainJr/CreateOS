@@ -1,8 +1,8 @@
 //! Fixed-input Windows call/return measurements. All code and parity checks
 //! run outside the raw interval. The publisher measurement includes its checks.
 use crate::lower_v1::{
-    beat_digest, compile_source_beat_v1, compile_source_beat_v1_opt, CompiledSourceBeatV1 as Program,
-    CompiledV1Chunk, EXPORT_REG,
+    beat_digest, compile_source_beat_v1, compile_source_beat_v1_opt,
+    CompiledSourceBeatV1 as Program, CompiledV1Chunk, EXPORT_REG,
 };
 use crate::run_v1::{publisher, Runner, Table};
 use block_ir_v1::OpV1;
@@ -71,13 +71,18 @@ fn report(name: &str, mut values: Vec<f64>) -> f64 {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    let csv = match args {
-        [] => None,
-        [flag, path] if flag == "--csv" => Some(path),
-        _ => return Err("usage: blockc bench-v1 [--csv PATH]".into()),
-    };
-    let ast =
-        crate::parser::parse(include_str!("../examples/blackhole_q16_count.block")).map_err(|d| d.message)?;
+    let (mut csv, mut emit_dir) = (None, None);
+    for pair in args.chunks(2) {
+        match pair {
+            [flag, path] if flag == "--csv" && csv.is_none() => csv = Some(path),
+            [flag, path] if flag == "--emit-dir" && emit_dir.is_none() => {
+                emit_dir = Some(std::path::Path::new(path))
+            }
+            _ => return Err("usage: blockc bench-v1 [--csv PATH] [--emit-dir DIR]".into()),
+        }
+    }
+    let ast = crate::parser::parse(include_str!("../examples/blackhole_q16_count.block"))
+        .map_err(|d| d.message)?;
     let compile = |opt| {
         (if opt {
             compile_source_beat_v1_opt
@@ -86,7 +91,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         })(&ast, None)
         .map_err(|d| d.message)
     };
-    let mut builds = [compile(false)?, compile(true)?, compile(true)?, compile(false)?];
+    let mut builds = [
+        compile(false)?,
+        compile(true)?,
+        compile(true)?,
+        compile(false)?,
+    ];
     force_three(&mut builds[2])?;
     if builds.each_ref().map(|p| p.chunks.len()) != [3, 2, 3, 3]
         || builds[1].whole_ops != builds[2].whole_ops
@@ -95,9 +105,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err("four builds do not isolate the intended changes".into());
     }
     let input = crate::run_v1::orbit_inputs();
+    if let Some(dir) = emit_dir {
+        crate::v1_tests::pin_step8b(&builds[0], &builds[1])?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
     let mut runners = Vec::new();
     for (i, p) in builds.iter().enumerate() {
-        for c in &p.chunks {
+        for (j, c) in p.chunks.iter().enumerate() {
             // from_emitted compares the validator's SHA-256 and the emitter's.
             let digest = c
                 .emitted
@@ -106,6 +120,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 .iter()
                 .map(|x| format!("{x:08x}"))
                 .collect::<String>();
+            if let Some(dir) = emit_dir.filter(|_| i < 2) {
+                let path = dir.join(format!("V{i}_c{j}.bin"));
+                let mut file = std::fs::File::create_new(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                file.write_all(c.emitted.as_bytes())
+                    .and_then(|_| file.sync_all())
+                    .map_err(|e| e.to_string())?;
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                if bytes != c.emitted.as_bytes()
+                    || sha256::sha256_bytes(&bytes).words != c.emitted.sha256().words
+                {
+                    return Err(format!("{}: Step 8B readback mismatch", path.display()));
+                }
+                println!("Verified {} SHA-256 {digest}", path.display());
+            }
             println!(
                 "V{i} {:?} {} B {} instructions SHA-256 {digest}",
                 c.range,
@@ -117,7 +146,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let (cpu, class) = crate::win_exec::pin_benchmark()?;
     println!("Windows host call/ret, logical CPU {cpu}, efficiency class {class}, {ROWS} rows, {TRIALS} rotations x {CALLS} calls");
-    let expected = runners[0].attempt(&publisher(input, ROWS, 4, -7)?, false)?.1;
+    let expected = runners[0]
+        .attempt(&publisher(input, ROWS, 4, -7)?, false)?
+        .1;
     for i in 0..4 {
         attempts(&mut runners[i], &input, &expected, 16)?;
         runners[i].time_raw_orbit(&input, &expected, 1)?;
@@ -136,12 +167,23 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     let mut med = [0.; 7];
-    for (i, name) in ["V0", "V1", "V2", "V3", "attempt V0", "attempt V1", "attempt V3"]
-        .iter()
-        .enumerate()
+    for (i, name) in [
+        "V0",
+        "V1",
+        "V2",
+        "V3",
+        "attempt V0",
+        "attempt V1",
+        "attempt V3",
+    ]
+    .iter()
+    .enumerate()
     {
         let reps = if i < 4 { CALLS } else { ATTEMPTS };
-        med[i] = report(name, samples.iter().map(|r| r[i] as f64 / reps as f64).collect());
+        med[i] = report(
+            name,
+            samples.iter().map(|r| r[i] as f64 / reps as f64).collect(),
+        );
     }
     for (i, j, name) in [
         (2, 1, "V2-V1 split"),
@@ -159,7 +201,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     report(
         "attempt V3-V0 noise",
-        samples.iter().map(|r| (r[6] as f64 - r[4] as f64) / ATTEMPTS as f64).collect(),
+        samples
+            .iter()
+            .map(|r| (r[6] as f64 - r[4] as f64) / ATTEMPTS as f64)
+            .collect(),
     );
     println!(
         "Raw / attempt median ratio V0 {:.4}% V1 {:.4}%",

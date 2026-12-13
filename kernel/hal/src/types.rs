@@ -19,6 +19,8 @@ use boot_guards::{
     check_boot_cpu_guards, parse_apic_base, BootGuardErr, Rate, TimerMode,
 };
 use cap_pt::PtPool;
+use beat_pub::{AttemptCap, AttemptPhase};
+use crate::paging;
 use ptable::{pdpt_index, MAX_PHYS_ADDR};
 pub use sys_gov::GovErr;
 use validator::{LiveSwapSlot, ValidateErr, BlockReport};
@@ -700,6 +702,7 @@ pub struct KptiDomainsBuilt {
     spec_rep: SpecCtrlReport,
     dom1_cr3: DomainCr3,
     dom2_cr3: DomainCr3,
+    v1_cr3: DomainCr3,
     do_verw: u64,
     _sealed: (),
 }
@@ -728,7 +731,7 @@ impl TimerReady {
     /// and yields `KptiDomainsBuilt` for one-shot initial DOM1 block admission.
     pub fn build_kpti_domains(self) -> (KptiDomainsBuilt, KptiDomainsReport) {
         unsafe {
-            let (d1, d2, audited_entries) =
+            let (d1, d2, v1, audited_entries) =
                 build_and_audit_kpti_domains(self.apic_phys_base, self.info.gop.fb_base.raw());
             if !self.info.features.is_hypervisor && !self.info.features.has_md_clear {
                 fatal_halt("FATAL: bare-metal CPU lacks MD_CLEAR for mandatory VERW scrub\n");
@@ -751,6 +754,7 @@ impl TimerReady {
                     spec_rep: self.spec_rep,
                     dom1_cr3: rep.dom1_cr3,
                     dom2_cr3: rep.dom2_cr3,
+                    v1_cr3: DomainCr3::new(v1),
                     do_verw,
                     _sealed: (),
                 },
@@ -786,6 +790,11 @@ impl KptiDomainsBuilt {
             spec_rep: self.spec_rep,
             dom1_cr3: self.dom1_cr3,
             dom2_cr3: self.dom2_cr3,
+            v1_cr3: self.v1_cr3,
+            v1_owner: None,
+            v1_inputs: 0,
+            v1_mapped: false,
+            v1_staged: false,
             do_verw: self.do_verw,
             avx2_enabled: false,
             _sealed: (),
@@ -1015,6 +1024,125 @@ impl ValidatedDom2Slot {
     }
 }
 
+pub struct V1GrantPfns {
+    pub code: u64,
+    pub stack: u64,
+    pub ctx: u64,
+    pub scalar: u64,
+    pub ro: [u64; 8],
+    pub rw: [u64; 12],
+}
+
+impl KernelRuntime {
+    pub fn v1_grant_pfns(&self) -> V1GrantPfns { unsafe { paging::v1_pfns() } }
+
+    fn v1_claim(&mut self, cap: &AttemptCap) {
+        let id = [cap.auth_gen(), cap.pub_id(), cap.attempt_id()];
+        if cap.phase() != AttemptPhase::Pending || self.v1_mapped
+            || self.v1_owner.get_or_insert(id) != &id {
+            crate::cpu::halt_with_fatal("FATAL: V1 pending cap\n");
+        }
+        unsafe { paging::v1_check_grant(&cap.desc().grant); }
+    }
+
+    fn v1_active(&self, cap: &AttemptCap) {
+        if cap.phase() != AttemptPhase::Active || !self.v1_mapped
+            || self.v1_owner != Some([cap.auth_gen(), cap.pub_id(), cap.attempt_id()]) {
+            crate::cpu::halt_with_fatal("FATAL: V1 active cap\n");
+        }
+    }
+
+    pub fn v1_write_inputs(&mut self, cap: &AttemptCap, ro_idx: usize, vals: &[i64; 8]) {
+        self.v1_claim(cap);
+        if ro_idx >= cap.desc().grant.ro_in_count || self.v1_inputs & (1<<ro_idx) != 0 {
+            crate::cpu::halt_with_fatal("FATAL: V1 duplicate or out-of-range input\n");
+        }
+        unsafe { paging::v1_input(ro_idx, vals); }
+        self.v1_inputs |= 1<<ro_idx;
+    }
+
+    pub fn v1_map_attempt(&mut self, cap: &AttemptCap, region_map: &[u8; 16], ro_mask: u16, rw_mask: u16) {
+        self.v1_claim(cap);
+        if self.v1_inputs.count_ones() != ro_mask.count_ones() {
+            crate::cpu::halt_with_fatal("FATAL: V1 missing input\n");
+        }
+        unsafe {
+            paging::v1_map(cap, region_map, ro_mask, rw_mask, self.timer_report.apic_phys_base,
+                self.info.gop.fb_base.raw());
+        }
+        self.v1_mapped = true;
+        #[cfg(plant_v1_freeze_active)]
+        if cap.desc().program_ver == 3 && cap.desc().beat_id == 1 {
+            unsafe {
+                crate::cpu::serial_str("V1_FREEZE: active optimized Orbit beat 1\n");
+                crate::cpu::maybe_qemu_shutdown();
+                crate::cpu::halt_forever();
+            }
+        }
+    }
+
+    pub fn v1_stage_chunk_sealed(&mut self, cap: &AttemptCap, bytes: &[u8], slot: &LiveSwapSlot) {
+        self.v1_active(cap);
+        if self.v1_staged || slot.active_uses_avx2() || bytes.is_empty() {
+            crate::cpu::halt_with_fatal("FATAL: invalid V1 stage\n");
+        }
+        unsafe { crate::ring3::stage_code_sealed(paging::v1_code(), bytes, slot); }
+        self.v1_staged = true;
+    }
+
+    pub fn v1_run_chunk(&mut self, cap: &AttemptCap, nrows: u64, budget_ticks: u64) -> (TrapInfo, TscTicks) {
+        self.v1_active(cap);
+        if !self.v1_staged || nrows != cap.desc().expected_nrows as u64 || budget_ticks == 0 {
+            crate::cpu::halt_with_fatal("FATAL: V1 dispatch without stage or wrong shape\n");
+        }
+        self.v1_staged = false;
+        unsafe {
+            let (trap, ticks) = crate::ring3::run_v1_chunk_raw(self.v1_cr3.raw(), nrows, self.do_verw,
+                budget_ticks, self.timer_mode, self.is_x2apic, self.timer_report.tsc_hz, self.timer_report.lapic_hz);
+            (trap, TscTicks::from_raw(ticks))
+        }
+    }
+
+    pub fn v1_read_cell(&self, cap: &AttemptCap, ro: bool, index: usize, row: usize) -> i64 {
+        self.v1_active(cap);
+        let g = cap.desc().grant;
+        if row >= 8 || index >= if ro { g.ro_in_count } else { g.rw_out_count } {
+            crate::cpu::halt_with_fatal("FATAL: V1 cell outside grant\n");
+        }
+        unsafe { paging::v1_read(ro, index, row) }
+    }
+
+    pub fn v1_collect(&self, cap: &AttemptCap, out_rw_indices: &[u8; 8], ncols: usize, nrows: usize)
+        -> ([[i64; 8]; 8], i64) {
+        self.v1_active(cap);
+        let d = cap.desc();
+        if ncols != d.grant.declared_out_count || nrows != d.expected_nrows || nrows > 8 || ncols > 8 {
+            crate::cpu::halt_with_fatal("FATAL: V1 collection shape\n");
+        }
+        let mut out = [[0; 8]; 8];
+        for col in 0..ncols {
+            for row in 0..nrows {
+                out[col][row] = self.v1_read_cell(cap, false, out_rw_indices[col] as usize, row);
+            }
+        }
+        (out, unsafe { paging::v1_scalar() })
+    }
+
+    pub fn v1_require_scrubbed(&self, cap: &AttemptCap) {
+        self.v1_active(cap);
+        unsafe { paging::v1_check_scrubbed(); }
+    }
+
+    pub fn v1_unmap_and_scrub(&mut self, cap: &AttemptCap) {
+        self.v1_active(cap);
+        unsafe { paging::v1_revoke(self.timer_report.apic_phys_base, self.info.gop.fb_base.raw()); }
+        self.v1_mapped = false;
+        self.v1_staged = false;
+        self.v1_inputs = 0;
+        self.v1_owner = None;
+    }
+}
+
 /// Phase 7: Fully sealed kernel runtime. Only methods on `KernelRuntime` can execute Ring-3!
 pub struct KernelRuntime {
     info: BootInfo,
@@ -1026,6 +1154,11 @@ pub struct KernelRuntime {
     spec_rep: SpecCtrlReport,
     dom1_cr3: DomainCr3,
     dom2_cr3: DomainCr3,
+    v1_cr3: DomainCr3,
+    v1_owner: Option<[u64; 3]>,
+    v1_inputs: u16,
+    v1_mapped: bool,
+    v1_staged: bool,
     do_verw: u64,
     avx2_enabled: bool,
     _sealed: (),

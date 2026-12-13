@@ -1152,6 +1152,7 @@ pub struct StackGateReport {
     pub entry_count: usize,
     pub max_single_frame_bytes: u32,
     pub violations: Vec<String>,
+    frames: Vec<(u32, u32)>, // (begin RVA, unwind bytes)
 }
 
 pub fn inspect_efi_stack(
@@ -1174,6 +1175,7 @@ pub fn inspect_efi_stack(
 
     let mut entry_count = 0usize;
     let mut max_bytes = 0u32;
+    let mut frames = Vec::new();
     let mut violations = Vec::new();
 
     if exc_rva != 0 && exc_size != 0 {
@@ -1247,6 +1249,7 @@ pub fn inspect_efi_stack(
                 ));
             }
             entry_count += 1;
+            frames.push((beg, sb));
             if sb > max_bytes {
                 max_bytes = sb;
             }
@@ -1266,7 +1269,75 @@ pub fn inspect_efi_stack(
         entry_count,
         max_single_frame_bytes: max_bytes,
         violations,
+        frames,
     })
+}
+
+/// The MSVC map's third field is Rva+Base. Match function starts exactly:
+/// a nearest preceding symbol might belong to a different function entirely.
+fn map_functions(map: &str) -> Result<BTreeMap<u32, &str>, String> {
+    let base = map.lines()
+        .find_map(|l| l.trim().strip_prefix("Preferred load address is "))
+        .and_then(|s| u64::from_str_radix(s.trim(), 16).ok())
+        .ok_or("missing preferred load address in link map")?;
+    let mut names = BTreeMap::new();
+    for line in map.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(addr), Some(symbol), Some(va)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if !addr.contains(':') { continue; }
+        if let Some(rva) = u64::from_str_radix(va, 16).ok()
+            .and_then(|v| v.checked_sub(base)).and_then(|v| u32::try_from(v).ok())
+        {
+            names.entry(rva).or_insert(symbol);
+        }
+    }
+    Ok(names)
+}
+
+// Read simple Rust v0 paths and inherent methods. Preserve the original
+// linker name for generics and other encodings we do not recognize.
+fn rust_frame_name(symbol: &str) -> Option<String> {
+    let (prefix, path) = symbol.strip_prefix("_RNv")?.split_once("Cs")?;
+    if !(prefix.is_empty() || prefix == "Nt" || prefix.starts_with('M')) {
+        return None;
+    }
+    let (_, mut rest) = path.split_once('_')?;
+    let mut parts = Vec::new();
+    while !rest.is_empty() {
+        if let Some(backref) = rest.strip_prefix("NtB") {
+            rest = backref.split_once('_')?.1;
+        }
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let len = rest[..digits].parse::<usize>().ok()?;
+        let body = &rest[digits..];
+        let body = body.strip_prefix('_').unwrap_or(body);
+        let name = body.get(..len)?;
+        if name.is_empty() || !name.is_ascii() { return None; }
+        parts.push(name);
+        rest = &body[len..];
+    }
+    (parts.len() >= 2).then(|| parts.join("::"))
+}
+
+pub fn largest_frames(report: &StackGateReport, map: &str) -> Result<Vec<(u32, u32, String)>, String> {
+    let names = map_functions(map)?;
+    let mut frames = report.frames.clone();
+    frames.sort_unstable_by_key(|&(rva, size)| (std::cmp::Reverse(size), rva));
+    frames.into_iter().take(10).map(|(rva, size)| {
+        let name = names.get(&rva).ok_or_else(|| format!("Gate 6a: no map symbol at RVA 0x{rva:x}"))?;
+        Ok((rva, size, rust_frame_name(name).unwrap_or_else(|| name.to_string())))
+    }).collect()
+}
+
+pub fn print_largest_frames(report: &StackGateReport, map_path: &Path) -> Result<(), String> {
+    let map = fs::read_to_string(map_path).map_err(|e| format!("reading {}: {e}", map_path.display()))?;
+    println!("  [Gate 6a] Top 10 .pdata single stack frames");
+    for (rva, size, name) in largest_frames(report, &map)? {
+        println!("    {size:4} B  RVA 0x{rva:08x}  {name}");
+    }
+    Ok(())
 }
 
 pub fn check_map_no_cxx_frame_handler(map_path: &Path) -> Result<(), String> {

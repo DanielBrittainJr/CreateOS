@@ -29,7 +29,6 @@ pub use crate::patrol::V1L_PATROL_STRIDE;
 // (including scrub checks) enter the diagnostic. Counts continue afterwards.
 const PATROL_SAMPLES: usize = 64;
 static PATROL_TICKS: crate::KCell<[u64; PATROL_SAMPLES]> = crate::KCell::new();
-use ptable::{pdpt_index, MAX_PHYS_ADDR};
 pub use sys_gov::GovErr;
 use validator::{LiveSwapSlot, ValidateErr, BlockReport};
 
@@ -284,6 +283,8 @@ pub struct VtdSealReport {
     pub units: u32,
     pub tes_mask: u32,
     pub deny_all_mask: u32,
+    pub nvme_slpt_units: u32,
+    pub vtd_ro_pages: usize,
     pub ires_mask: u32,
     pub igpu_bios_te: u32,
     pub clflush: bool,
@@ -469,9 +470,6 @@ impl CpuSealed {
             };
             let (t8_rep, spec_rep) = apply_t8_and_spec_ctrl(&self.info.features);
 
-            // Planted Fault #4 hook (no-op unless `--cfg plant_gdt_ro_fault`)
-            faults::maybe_trigger_gdt_ro_fault();
-
             (
                 PagingSealed {
                     info: self.info,
@@ -627,11 +625,39 @@ unsafe fn carve_huge_pool(info: &BootInfo, acpi: &AcpiInfo, lapic: u64) {
     HUGE_ZERO.with(|cell| *cell = Some((base, elapsed, slabs, staging)));
 }
 
+pub(crate) fn nvme_layout() -> (u64,usize) {
+    HUGE_ZERO.with(|cell| {
+        let (base,_,_,staging) = (*cell).unwrap();
+        (base,staging)
+    })
+}
+
+// Reserve two protected chunks in AirlockChecking for the host witness.
+// They are never published as trusted data or recycled under a live device.
+pub(crate) fn nvme_buffers() -> Option<u64> {
+    let (base,n) = nvme_layout();
+    HUGE_POOL.with(|cell| {
+        let pool = cell.as_mut()?;
+        for i in 0..n+2 {
+            let (pa, zone, state) = pool.inspect(i)?;
+            if pa != base + (i+1) as u64 * HUGE_PAGE_BYTES || !matches!(state,ChunkState::Free) {
+                return None;
+            }
+            match zone {
+                PoolZone::DmaStaging if i < n && pool.grant(i,i as u8) => (),
+                PoolZone::ProtectedPool if i >= n && pool.begin_check(i) => (),
+                _ => return None,
+            }
+        }
+        Some(base + (n+1) as u64*HUGE_PAGE_BYTES)
+    })
+}
+
 // The TSC is calibrated in Phase 6, after the Phase 3b zero.
 fn log_huge_pool(hz: u64) {
     use crate::cpu::{log_dec, log_hex, log_str};
     HUGE_ZERO.with(|cell| {
-        let (base, ticks, slabs, staging) = cell.take().unwrap();
+        let (base, ticks, slabs, staging) = (*cell).unwrap();
         log_str("HUGE_POOL: OK base=");
         log_hex(base);
         log_str(" size_mib=");
@@ -756,7 +782,7 @@ impl KStackSealed {
     /// Phase 4: Consumes `KStackSealed`, locks Intel VT-d deny-all DMA + empty `IRE=1` (`CFI=0`,
     /// `FECTL.IM=1` masked beforehand), seals all 13 kernel-owned VT-d pages `S_RO`, and unmaps
     /// DMAR MMIO BEFORE scanning PCIe/ECAM so active firmware DMA is blocked at the IOMMU first.
-    pub fn seal_vtd_and_unmap_dmar(self) -> (VtdLocked, VtdSealReport) {
+    pub fn seal_vtd_and_unmap_dmar(mut self) -> (VtdLocked, VtdSealReport) {
         unsafe {
             carve_huge_pool(&self.info, boot_acpi(), self.apic_phys_base);
             let (units, tes_mask, deny_all_mask, ires_mask, igpu_bios_te, clflush, igpu_slpt) =
@@ -766,12 +792,16 @@ impl KStackSealed {
                     self.info.gop.fb_base.raw(),
                     self.info.gop.fb_size,
                     self.apic_phys_base,
-                    self.info.features.is_hypervisor,
+                    &mut self.pt_pool,
+                self.info.features.crystal_tsc_hz,
+                self.info.features.is_hypervisor,
                 );
             let rep = VtdSealReport {
                 units,
                 tes_mask,
                 deny_all_mask,
+                nvme_slpt_units: crate::nvme::device().is_some() as u32,
+                vtd_ro_pages: crate::iommu::vtd_ro_count(),
                 ires_mask,
                 igpu_bios_te,
                 clflush,
@@ -783,7 +813,6 @@ impl KStackSealed {
                     timer_mode: self.timer_mode,
                     apic_phys_base: self.apic_phys_base,
                     is_x2apic: self.is_x2apic,
-                    pt_pool: self.pt_pool,
                     vtd_report: rep,
                     spec_rep: self.spec_rep,
                     _sealed: (),
@@ -800,34 +829,26 @@ pub struct VtdLocked {
     timer_mode: TimerMode,
     apic_phys_base: u64,
     is_x2apic: bool,
-    pt_pool: PtPool,
     vtd_report: VtdSealReport,
     spec_rep: SpecCtrlReport,
     _sealed: (),
 }
 
 impl VtdLocked {
-    /// Phase 5: Consumes `VtdLocked`, quiesces all 256 PCIe buses + validated NVMe BAR0 (`CC.EN=0`),
+    /// Phase 5: Disables optional PCIe facilities, enables only the sealed NVMe path,
     /// unmaps 256 MiB ECAM, seals all 39 upper Kernel CR3 page-table pages `S_RO`, and executes the
     /// exhaustive 4-level Verus Kernel CR3 sweep covering DMAR unmap + VT-d RO + ECAM unmap + upper KPT RO.
-    pub fn seal_pci_and_unmap_ecam(mut self) -> (PciSealed, PciSealStats, u64, KernelPtSweepReport) {
+    pub fn seal_pci_and_unmap_ecam(self) -> (PciSealed, PciSealStats, u64, KernelPtSweepReport) {
         unsafe {
             let fb_base = self.info.gop.fb_base.raw();
             let fb_size = self.info.gop.fb_size;
-            let fb_gi_seal = if fb_base != 0 && fb_size != 0 && fb_base < MAX_PHYS_ADDR {
-                pdpt_index(fb_base)
-            } else {
-                usize::MAX
-            };
             let stats = seal_pci_and_unmap_ecam(
                 boot_acpi().ecam_base,
-                fb_gi_seal,
                 fb_base,
                 fb_size,
                 self.apic_phys_base,
                 boot_acpi(),
                 boot_pe(),
-                &mut self.pt_pool,
             );
             let upper_ro = seal_upper_kernel_pts_ro();
             if upper_ro != 39 {
@@ -837,6 +858,9 @@ impl VtdLocked {
             // Exhaustive 4-level Verus-proved hardware sweep of live Kernel CR3 AFTER DMAR & ECAM unmap!
             let sweep_rep = sweep_kernel_cr3_exhaustive(boot_pe(), boot_acpi(), false);
 
+            // Keep the same GDT write and #PF checks, with the deny-all
+            // root now visible to QMP at the fault checkpoint too.
+            faults::maybe_trigger_gdt_ro_fault();
             // Planted Fault #5 (DMAR) and #3 (ECAM) hooks (no-ops in normal builds)
             faults::maybe_trigger_dmar_fault(boot_acpi().dmar0_base);
             faults::maybe_trigger_ecam_fault(boot_acpi().ecam_base);
@@ -2136,5 +2160,12 @@ impl KernelRuntime {
                 payload,
             );
         }
+    }
+}
+
+impl KernelRuntime {
+    #[inline(never)]
+    pub fn nvme_stage12_1(&mut self) {
+        unsafe { crate::nvme::run(self.timer_report.tsc_hz, self.info.features.is_hypervisor); }
     }
 }

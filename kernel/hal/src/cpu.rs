@@ -456,6 +456,7 @@ const QEMU_CRIMSON_TEST: bool = cfg!(all(plant_wp_fault, qemu_crimson_test));
 
 #[no_mangle]
 pub unsafe extern "efiapi" fn kernel_exception_halt(vec: u64, err: u64, rip: u64, cr2: u64) -> ! {
+    crate::nvme::emergency_shutdown_nvme_if_live();
     enter_fatal();
     asm!("cli", options(nomem, nostack));
     serial_str("\nFATAL EXCEPTION vec=");
@@ -526,6 +527,7 @@ pub(crate) fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
 
 #[inline(never)]
 pub(crate) unsafe fn fatal_halt(msg: &str) -> ! {
+    crate::nvme::emergency_shutdown_nvme_if_live();
     enter_fatal();
     serial_str(msg);
     maybe_qemu_shutdown();
@@ -534,6 +536,7 @@ pub(crate) unsafe fn fatal_halt(msg: &str) -> ! {
 }
 
 pub(crate) unsafe fn bare_metal_reboot_cf9() -> ! {
+    crate::nvme::emergency_shutdown_nvme_if_live();
     // Latch FULL_RST (bit 3) + SYS_RST (bit 1) before rising RST_CPU (bit 2) so PCIe
     // endpoints (e.g., Intel AX211 after BME/MSI-X teardown) receive a full cold reset.
     let v = inb(0xCF9) & !0x0Eu8;

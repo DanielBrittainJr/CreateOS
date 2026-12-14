@@ -146,7 +146,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 40] = [
+const CANARIES: [Canary; 50] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -599,6 +599,56 @@ const CANARIES: [Canary; 40] = [
         auxiliary: 1,
         edits: &[("register", "if !self.excl.allows(base, HUGE_PAGE_BYTES) { return false; }", "")],
     },
+    Canary {
+        name: "M55a", krate: "nvme_ro", deps: &["huge_pool"], scope: None,
+        target: "build_read_cmd", diagnostic: "constructed value may fail to meet its declared type invariant", auxiliary: 2,
+        edits: &[("build_read_cmd", "header(cid,0x02)", "header(cid,0x01)")],
+    },
+    Canary {
+        name: "M55b", krate: "nvme_ro", deps: &["huge_pool"], scope: None,
+        target: "admin_fields", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("admin_fields", "(opc == 6 &&", "((opc == 6 || opc == 0x80) &&")],
+    },
+    Canary {
+        name: "M56a", krate: "nvme_ro", deps: &["huge_pool"], scope: None,
+        target: "build_read_cmd", diagnostic: "possible arithmetic underflow/overflow", auxiliary: 2,
+        edits: &[("build_read_cmd", "if num_blocks == 0 { return None; }", "")],
+    },
+    Canary {
+        name: "M56b", krate: "nvme_ro", deps: &["huge_pool"], scope: None,
+        target: "check_prps", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("check_prps", "if p+8192 > dma.base+dma.len { return false; }", "")],
+    },
+    Canary {
+        name: "M57", krate: "vtd_nvme", deps: &["vtd","huge_pool"], scope: None,
+        target: "lemma_slpt_index_bijection", diagnostic: "assertion failed", auxiliary: 2,
+        edits: &[("spec_slpt_pa_4k", "(l1 << 12u64) | off", "(l1 << 12u64) & off")],
+    },
+    Canary {
+        name: "M58a", krate: "vtd_nvme", deps: &["vtd","huge_pool"], scope: None,
+        target: "encode_nvme_context_entry", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("encode_nvme_context_entry", "=> Some((lo,hi))", "=> Some((lo | 8u64,hi))")],
+    },
+    Canary {
+        name: "M58b", krate: "vtd_nvme", deps: &["vtd","huge_pool"], scope: None,
+        target: "encode_slpt_leaf_4k_ro", diagnostic: "postcondition not satisfied", auxiliary: 1,
+        edits: &[("encode_slpt_leaf_4k_ro", "let word = pa | 1u64;", "let word = pa | 3u64;")],
+    },
+    Canary {
+        name: "M58c", krate: "vtd_nvme", deps: &["vtd","huge_pool"], scope: None,
+        target: "encode_slpt_link_rw", diagnostic: "postcondition not satisfied", auxiliary: 1,
+        edits: &[("encode_slpt_link_rw", "let word = pa | 3u64;", "let word = pa | 1u64;")],
+    },
+    Canary {
+        name: "M59a", krate: "sha256_stream", deps: &["sha256"], scope: None,
+        target: "absorb", diagnostic: "assertion failed", auxiliary: 0,
+        edits: &[("absorb", "buf[pos] = byte;", "buf[pos] = if pos==63 { byte ^ 1u8 } else { byte };")],
+    },
+    Canary {
+        name: "M59b", krate: "sha256_stream", deps: &["sha256"], scope: None,
+        target: "padding_byte", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("padding_byte", "let bits = (len as u64)*8;", "let bits = (len as u64)*7;")],
+    },
 ];
 
 fn scoped_mutations(
@@ -749,7 +799,7 @@ fn scoped_mutations(
         return Err(errors.join("\n"));
     }
     println!(
-        "PASS [9c] M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 + M53a/M53b + M54a/M54b twins and targeted SMT failures ({}ms)",
+        "PASS [9c] M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 + M53a/M53b + M54a/M54b + M55a/M55b + M56a/M56b + M57 + M58a/M58b/M58c + M59a/M59b twins and targeted SMT failures ({}ms)",
         start.elapsed().as_millis()
     );
     Ok(())
@@ -777,6 +827,18 @@ pub(super) fn soldier_control(
     normal_sha: &[u8; 32],
     raw: &Path,
 ) -> Result<(), String> {
+    crate::qmp_oracle::nvme_oracle::trace_control()?;
+    for (esp,feature) in [
+        ("esp-nvme-fatal","plant_nvme_fatal"),
+        ("esp-nvme-high","nvme_ro_image"),
+        ("esp-nvme-two","nvme_ro_image")
+    ] {
+        let (efi,_) = crate::build_kernel_variant(lock,root,out,rlibs,esp,&[feature],cache,metrics)?;
+        let key=crate::sha256::sha256_file_bytes(&efi).map_err(|e|e.to_string())?;
+        if key==*normal_sha {return Err("NVMe control image aliases release".into());}
+        crate::qmp_oracle::run_qemu_with_host_oracle(lock,out,esp,&format!("qemu-{esp}"),Duration::from_secs(90))?;
+        metrics.qemu_runs+=1;
+    }
     let witness = out.join("huge-pool-cases.exe");
     let args = [
         "--edition=2021".into(),
@@ -784,6 +846,10 @@ pub(super) fn soldier_control(
         "panic=abort".into(),
         "--extern".into(),
         format!("huge_pool={}", rlibs["huge_pool"].display()),
+        "--extern".into(),format!("nvme_ro={}",rlibs["nvme_ro"].display()),
+        "--extern".into(),format!("vtd_nvme={}",rlibs["vtd_nvme"].display()),
+        "--extern".into(),format!("sha256_stream={}",rlibs["sha256_stream"].display()),
+        "-L".into(), format!("dependency={}",out.join("verified").display()),
         "-L".into(),
         format!("dependency={}", lock.verus_core_dir.display()),
         root.join("build/src/huge_pool_cases.rs").display().to_string(),
@@ -1042,7 +1108,7 @@ pub fn run_self_test_ex(
         let img_key = digest_to_key(&sha256_bytes(b"bootx64-efi-v1"));
         let wrong_img_key = digest_to_key(&sha256_bytes(b"bootx64-efi-TAMPERED"));
 
-        // All ten original verdicts together must still fail without the
+        // All named verdicts together must still fail without the
         // two additional Oracle 9 checkpoints. Each must have its own digest.
         let mut suite = release_gate::RuntimeOracleSuite::new(img_key);
         let key = |i: u8| digest_to_key(&sha256_bytes(&[i]));
@@ -1052,13 +1118,13 @@ pub fn run_self_test_ex(
             }
         }
         if suite.all_verified_for(img_key) || suite.record_v1l_mixed(img_key, true)
-            || suite.record_v1l_mixed(key(8), true) || suite.record_v1l_mixed(key(10), false)
-            || suite.all_verified_for(img_key) || !suite.record_v1l_mixed(key(10), true)
-            || suite.all_verified_for(img_key) || suite.record_v1l_mixed(key(11), true)
+            || suite.record_v1l_mixed(key(8), true) || suite.record_v1l_mixed(key(20), false)
+            || suite.all_verified_for(img_key) || !suite.record_v1l_mixed(key(20), true)
+            || suite.all_verified_for(img_key) || suite.record_v1l_mixed(key(21), true)
             || suite.record_v1l_flagship(img_key, true) || suite.record_v1l_flagship(key(8), true)
-            || suite.record_v1l_flagship(key(10), true) || suite.record_v1l_flagship(key(11), false)
-            || suite.all_verified_for(img_key) || !suite.record_v1l_flagship(key(11), true)
-            || !suite.all_verified_for(img_key) || suite.record_v1l_flagship(key(12), true) {
+            || suite.record_v1l_flagship(key(20), true) || suite.record_v1l_flagship(key(21), false)
+            || suite.all_verified_for(img_key) || !suite.record_v1l_flagship(key(21), true)
+            || !suite.all_verified_for(img_key) || suite.record_v1l_flagship(key(22), true) {
             return Err("FAIL: mixed or flagship V1L freeze verdict or binding".into());
         }
         println!("PASS Oracle 9 mixed and flagship freezes required, failed, duplicate and reused digests rejected");
@@ -1094,6 +1160,23 @@ pub fn run_self_test_ex(
         }
         if !can_publish(&sg, src_key, 1, &ig, img_key, 1) {
             return Err("FAIL [Gate can_publish]: clean passed gates were rejected!".into());
+        }
+        for bad in [10usize,11] {
+            let mut negative=release_gate::RuntimeOracleSuite::new(img_key);
+            let mut failing=Gate::new(img_key,1);
+            for i in 0..release_gate::ORACLE_SLOT_COUNT {
+                if !negative.record_named_slot(i,if i==0 {img_key} else {key(i as u8)},i!=bad)
+                    || !failing.add_required() {return Err("slot control setup".into());}
+                let ticket=failing.dispatch(i).ok_or("slot control dispatch")?;
+                if !failing.report(ticket,i!=bad){return Err("slot control report".into());}
+            }
+            if !negative.record_v1l_mixed(key(20),true) || !negative.record_v1l_flagship(key(21),true)
+                || !release_gate::can_publish_with_oracle(&sg,src_key,1,&ig,img_key,1,&suite)
+                || release_gate::can_publish_with_oracle(&sg,src_key,1,&ig,img_key,1,&negative)
+                || can_publish(&sg,src_key,1,&failing,img_key,1) || failing.full_recount()!=1 {
+                return Err(format!("C2 slot {bad} negative control failed"));
+            }
+            println!("PASS [C2] slot {bad} failed, publication refused by both gates");
         }
         if sg.blocking_count() != sg.full_recount() || ig.blocking_count() != ig.full_recount() {
             return Err("FAIL [Gate O(1) blocking != full_recount]".into());
@@ -1858,7 +1941,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         fs::create_dir_all(&mut_dir).map_err(|e| e.to_string())?;
         let verified_dir = root.join("verified");
 
-        let base_crates: [(&str, usize, &[&str]); 22] = [
+        let base_crates: [(&str, usize, &[&str]); 26] = [
             ("boot_guards", floor("boot_guards")?, &[]),
             ("ptable", floor("ptable")?, &[]),
             ("slots", floor("slots")?, &[]),
@@ -1881,6 +1964,10 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
             ("block_emit_v3_sem", floor("block_emit_v3_sem")?, SEM_V3_DEPS),
             ("v1l_cache_audit_v2", floor("v1l_cache_audit_v2")?, CACHE_V2_DEPS),
             ("system_isolation_v2", floor("system_isolation_v2")?, SYS_V2_DEPS),
+            ("huge_pool", floor("huge_pool")?, &[]),
+            ("nvme_ro", floor("nvme_ro")?, &["huge_pool"]),
+            ("vtd_nvme", floor("vtd_nvme")?, &["vtd","huge_pool"]),
+            ("sha256_stream", floor("sha256_stream")?, &["sha256"]),
         ];
         // Base12 is the early handoff. The Base14 canary plus the two extracted crates also needs these dependencies.
         // and overlapped runs. Only the former needs to produce these artifacts.
@@ -2433,7 +2520,7 @@ fn main() {
         print!("{}", wit_run.stdout);
         println!("PASS IR V2 executable witnesses on core ABI: 4096/256/0 uniform and clustered, OOB and empty, Compact, Scan and short val. Beat 2 reread checked.");
         println!(
-            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Base14 cross-crate assert(false) canary + 4 OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier, sched SHA-256 distinctness) rejected by Verus SMT + M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 + M53a/M53b + M54a/M54b twins verified and mutants rejected + M23/M24 byte controls + S1 branchless Gather / Scatter and rejected cmp-jae control + SHA-256 NIST + KernelSystemGovernor + 3-domain + v1 F1/F2 + Q16 + rewrite v2 + V1L NV1/NV2/NV3 and F2a/F2c copy-add + F2b (513,4096) witnesses executed at runtime."
+            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Base14 cross-crate assert(false) canary + 4 OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier, sched SHA-256 distinctness) rejected by Verus SMT + M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 + M53a/M53b + M54a/M54b + M55a/M55b + M56a/M56b + M57 + M58a/M58b/M58c + M59a/M59b twins verified and mutants rejected + M23/M24 byte controls + S1 branchless Gather / Scatter and rejected cmp-jae control + SHA-256 NIST + KernelSystemGovernor + 3-domain + v1 F1/F2 + Q16 + rewrite v2 + V1L NV1/NV2/NV3 and F2a/F2c copy-add + F2b (513,4096) witnesses executed at runtime."
         );
     }
 

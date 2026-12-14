@@ -26,7 +26,9 @@ fn scrub(p: &mut HugePool, i: usize, base: u64) {
     assert!(p.step_scrub(i, 16).is_none());
 }
 
+mod nvme_cases;
 fn main() {
+    nvme_cases::check();
     let mut p = A.lock().unwrap();
     let mut other = B.lock().unwrap();
     let mut ex = ExclusionTable::new();

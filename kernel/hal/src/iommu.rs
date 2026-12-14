@@ -60,7 +60,20 @@ pub struct IgpuSlptReport {
 
 /// Returns all 13 kernel-owned VT-d pages (deny-all root, IRT, iGPU root/ctx/SLPT, IQ0/IQ1/status)
 /// that must be sealed `S_RO` (ReadOnly, XD=1) in Kernel CR3 after VT-d lock.
-pub(crate) unsafe fn vtd_ro_page_addrs() -> [u64; 13] {
+const BASE_PAGES: usize = 13;
+const WITH_NVME: usize = BASE_PAGES + 7;
+pub(crate) fn vtd_ro_count() -> usize {
+    if crate::nvme::device().is_some() { WITH_NVME } else { BASE_PAGES }
+}
+
+static mut VTD_NVME_ROOT: Page4K = Page4K([0;4096]);
+static mut VTD_NVME_CTX: Page4K = Page4K([0;4096]);
+static mut SLPT_L4: Page4K = Page4K([0;4096]);
+static mut SLPT_L3: Page4K = Page4K([0;4096]);
+static mut SLPT_L2: [Page4K;2] = [Page4K([0;4096]),Page4K([0;4096])];
+static mut SLPT_L1: Page4K = Page4K([0;4096]);
+
+pub(crate) unsafe fn vtd_ro_page_addrs() -> [u64; WITH_NVME] {
     let l2_base = ptr::addr_of!(VTD_IGPU_SLPT_L2) as *const Page4K;
     [
         ptr::addr_of!(VTD_ROOT_TABLE) as u64,
@@ -76,6 +89,13 @@ pub(crate) unsafe fn vtd_ro_page_addrs() -> [u64; 13] {
         ptr::addr_of!(VTD_IQ0_PAGE) as u64,
         ptr::addr_of!(VTD_IQ1_PAGE) as u64,
         ptr::addr_of!(VTD_QI_STATUS) as u64,
+        ptr::addr_of!(VTD_NVME_ROOT) as u64,
+        ptr::addr_of!(VTD_NVME_CTX) as u64,
+        ptr::addr_of!(SLPT_L4) as u64,
+        ptr::addr_of!(SLPT_L3) as u64,
+        ptr::addr_of!(SLPT_L2) as u64,
+        ptr::addr_of!(SLPT_L2) as u64 + 4096,
+        ptr::addr_of!(SLPT_L1) as u64,
     ]
 }
 
@@ -474,6 +494,7 @@ unsafe fn seal_one_vtd_unit(
     iq_page: *mut Page4K,
     deny_root_pa: u64,
     igpu_root_pa: u64,
+    nvme_root_pa: u64,
     irt_pa: u64,
     status_pa: u64,
     is_hypervisor: bool,
@@ -515,7 +536,8 @@ unsafe fn seal_one_vtd_unit(
             fatal_halt("FATAL: Intel VT-d BIOS booted non-Legacy RTADDR.TTM under TES=1\n");
         }
     }
-    let active_root_pa = if use_kernel_igpu_slpt { igpu_root_pa } else { deny_root_pa };
+    let active_root_pa = if use_kernel_igpu_slpt { igpu_root_pa }
+        else if nvme_root_pa != 0 { nvme_root_pa } else { deny_root_pa };
 
     // H3: Cleanly tear down any firmware-left IRE and QIE BEFORE register-based CCMD/IOTLB!
     if (init_gsts & VTD_GCMD_IRE) != 0 {
@@ -671,7 +693,7 @@ unsafe fn seal_one_vtd_unit(
         fatal_halt("FATAL: vtd::audit_vtd_sealed_status rejected post-seal GSTS\n");
     }
     let te_ok = (final_gsts & VTD_GCMD_TE) != 0;
-    let deny_all_ok = te_ok && !use_kernel_igpu_slpt;
+    let deny_all_ok = te_ok && !use_kernel_igpu_slpt && nvme_root_pa == 0;
     let ir_ok = (final_gsts & VTD_GCMD_IRE) != 0 && (final_gsts & VTD_GCMD_CFI) == 0;
     (te_ok, deny_all_ok, ir_ok, use_kernel_igpu_slpt, caps.requires_clflush())
 }
@@ -683,15 +705,18 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
     fb_base: u64,
     fb_size: u64,
     apic_phys_base: u64,
+    pool: &mut cap_pt::PtPool,
+    crystal_hz: u64,
     is_hypervisor: bool,
 ) -> (u32, u32, u32, u32, u32, bool, IgpuSlptReport) {
     // Daybreak #3 Finding #1 (1/2): Early pre-VT-d BME-clear + posted-write readback fence
     // + exhaustive ECAM requester-vs-DMAR-device-scope audit BEFORE reprogramming VT-d!
-    let (_early_bme_cleared, dmar0_explicit_all_ecam) = early_clear_pci_bme_with_readback(
+    let (_early_bme_cleared, dmar0_explicit_all_ecam, candidate) = early_clear_pci_bme_with_readback(
         acpi.ecam_base,
         acpi.ecam_end_bus,
         is_hypervisor,
         acpi.dmar0_bus0_scope_mask,
+        fb_base, fb_size, apic_phys_base, acpi, pe, pool, crystal_hz,
     );
 
     // Daybreak #3 Finding #1 (2/2): Fail-closed Verus-proved DMAR requester-coverage admission!
@@ -783,6 +808,25 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
     let (igpu_root_pa, mut igpu_rep) =
         build_and_audit_igpu_slpt(fb_base, fb_size, apic_phys_base, acpi, pe, igpu_agaw_levels);
 
+    let target = if is_hypervisor { acpi.dmar0_base } else { acpi.dmar1_base };
+    let mut nvme_root = 0;
+    if let Some(dev) = candidate {
+        let covered = if is_hypervisor { acpi.dmar0_incl_all || dmar0_explicit_all_ecam }
+                      else { acpi.dmar1_incl_all && acpi.dmar0_igpu_only_scope };
+        if target != 0 && covered {
+            let caps = VtdCaps::from_raw(vtd_r64(target,VTD_REG_CAP),vtd_r64(target,VTD_REG_ECAP));
+            if caps.supports_2m_sl {
+                if let Some(levels) = select_agaw_levels(caps.sagaw) {
+                    if let Some(root) = nvme_tables(dev.id,levels) {
+                        nvme_root = root;
+                        crate::nvme::install_device(dev);
+                    }
+                }
+            }
+        }
+    }
+    let nvme_slpt_units = u32::from(nvme_root != 0);
+    let nvme_mask = nvme_slpt_units << (if is_hypervisor {0} else {1});
     let mut units = 0u32;
     let mut tes_mask = 0u32;
     let mut deny_all_mask = 0u32;
@@ -798,6 +842,7 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
             ptr::addr_of_mut!(VTD_IQ0_PAGE),
             root_pa,
             igpu_root_pa,
+            if nvme_mask & 1 != 0 { nvme_root } else { 0 },
             irt_pa,
             status_pa,
             is_hypervisor,
@@ -820,6 +865,7 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
             ptr::addr_of_mut!(VTD_IQ1_PAGE),
             root_pa,
             igpu_root_pa,
+            if nvme_mask & 2 != 0 { nvme_root } else { 0 },
             irt_pa,
             status_pa,
             is_hypervisor,
@@ -843,10 +889,12 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
     if units == 0
         || acpi.dmar_total_drhds != units
         || igpu_kernel_slpt_units > 1
-        || deny_all_mask == 0
-        || deny_all_mask != expected_deny_mask
+        || nvme_slpt_units > 1
+        || (deny_all_mask | nvme_mask) != expected_deny_mask
+        || deny_all_mask & nvme_mask != 0
+        || tes_mask & nvme_mask != nvme_mask
         || (!is_hypervisor && igpu_kernel_slpt_units != 1)
-        || deny_all_mask.count_ones().wrapping_add(igpu_kernel_slpt_units) != units
+        || deny_all_mask.count_ones() + igpu_kernel_slpt_units + nvme_slpt_units != units
     {
         fatal_halt("FATAL: unsealed, missing, or non-kernel-owned ACPI DMAR DRHD units\n");
     }
@@ -871,10 +919,10 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
         }
     }
 
-    // Seal ALL 13 kernel-owned VT-d tables (deny-all + IRT + iGPU SLPT + IQ0/IQ1/status) as S_RO (ReadOnly, XD=1)!
+    // Seal the base pages plus the complete NVMe tree when installed.
     let ro_vtd_pages = vtd_ro_page_addrs();
     let mut vp = 0usize;
-    while vp < 13 {
+    while vp < vtd_ro_count() {
         let pa = *ro_vtd_pages.as_ptr().add(vp);
         let ro_pte = match encode_leaf_4k(pa, PageRights::ReadOnly, MemType::Wb) {
             Some(v) => v,
@@ -901,3 +949,73 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
     (units, tes_mask, deny_all_mask, ires_mask, 0u32, used_clflush, igpu_rep)
 }
 
+
+// Construct while bus mastering is disabled, then independently reread every
+// word. The tree may straddle a GiB boundary even on the small QEMU profile.
+#[inline(never)]
+unsafe fn nvme_tables(id:vtd_nvme::NvmeBdf, levels:u8) -> Option<u64> {
+    let pages = vtd_ro_page_addrs();
+    let root = pages[BASE_PAGES];
+    let ctx = pages[BASE_PAGES+1];
+    let l4 = pages[BASE_PAGES+2];
+    let l3 = pages[BASE_PAGES+3];
+    let l2 = pages[BASE_PAGES+4];
+    let l1 = pages[BASE_PAGES+6];
+    for &pa in &pages[BASE_PAGES..] { memset(pa as *mut u8,0,4096); }
+    let (base,n) = crate::types::nvme_layout();
+    let last = base+n as u64*0x200000;
+    let start_g = base>>30;
+    let stop_g = last>>30;
+    let top = if levels==4 {l4} else {l3};
+    let r = encode_root_entry_present(ctx)?;
+    let c = vtd_nvme::encode_nvme_context_entry(top,levels)?;
+    let set = |pa:u64,i:u64,v:u64| ptr::write_volatile((pa+i*8) as *mut u64,v);
+    let get = |pa:u64,i:u64| ptr::read_volatile((pa+i*8) as *const u64);
+    let bus=id.bus() as u64;
+    let df=id.devfn() as u64;
+    set(root,2*bus,r.0); set(root,2*bus+1,r.1);
+    set(ctx,2*df,c.0); set(ctx,2*df+1,c.1);
+    if levels==4 { set(l4,0,vtd_nvme::encode_slpt_link_rw(l3)?); }
+    for g in start_g..=stop_g {
+        set(l3,g,vtd_nvme::encode_slpt_link_rw(l2+(g-start_g)*4096)?);
+    }
+    set(l2,(base>>21)&511,vtd_nvme::encode_slpt_link_rw(l1)?);
+    for j in 0..21 {
+        let slot = base+j*4096;
+        let w = match j {
+            1|3|20 => vtd_nvme::encode_slpt_leaf_4k_wo(slot)?,
+            _ => vtd_nvme::encode_slpt_leaf_4k_ro(slot)?,
+        };
+        set(l1,j,w);
+    }
+    for j in 1..=n {
+        let slot = base+j as u64*0x200000;
+        set(l2+((slot>>30)-start_g)*4096,(slot>>21)&511,vtd_nvme::encode_slpt_leaf_2m_wo(slot)?);
+    }
+    for j in 0..256 {
+        let r=(get(root,j*2),get(root,j*2+1));
+        let c=(get(ctx,j*2),get(ctx,j*2+1));
+        if !vtd_nvme::audit_requester_pair(j as u8,id,r,c,ctx,top,levels) {return None;}
+    }
+    for j in 0..512 {
+        let w = get(l4,j);
+        if j==0 && levels==4 {
+            if !vtd_nvme::audit_slpt_link_rw(w,l3) {return None;}
+        } else if w!=0 {return None;}
+        let w = get(l3,j);
+        if start_g<=j && j<=stop_g {
+            if !vtd_nvme::audit_slpt_link_rw(w,l2+(j-start_g)*4096) {return None;}
+        } else if w!=0 {return None;}
+        for bank in 0..2 {
+            let slot = ((start_g+bank)<<30) | (j<<21);
+            let w = get(l2+bank*4096,j);
+            if slot==base {
+                if !vtd_nvme::audit_slpt_link_rw(w,l1) {return None;}
+            } else if !vtd_nvme::audit_leaf(base,n,slot,true,w) {return None;}
+        }
+        if !vtd_nvme::audit_leaf(base,n,base+j*4096,false,get(l1,j)) {return None;}
+    }
+    for &pa in &pages[BASE_PAGES..] { clflush_range(pa,4096); }
+    mfence();
+    Some(root)
+}

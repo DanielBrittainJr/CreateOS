@@ -581,7 +581,7 @@ fn build_kernel_variant(
     for (cname, rpath) in rlibs {
         if !matches!(
             cname.as_str(),
-            "boot_guards" | "ptable" | "cap_pt" | "vtd" | "sha256" | "huge_pool"
+            "boot_guards" | "ptable" | "cap_pt" | "vtd" | "sha256" | "huge_pool" | "vtd_nvme" | "nvme_ro" | "sha256_stream"
                 | "validator" | "sched" | "sys_gov" | "beat_pub" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2"
         ) {
             continue;
@@ -641,7 +641,7 @@ fn build_kernel_variant(
         .filter(|p| *p != &core_root)
         .cloned()
         .collect();
-    for cname in ["huge_pool", "boot_guards", "slots", "sha256", "cap_pt", "validator", "sched", "beat_pub", "beat_pub_v2_geom", "beat_pub_v2", "block_ir_v1"] {
+    for cname in ["huge_pool", "vtd_nvme", "nvme_ro", "sha256_stream", "boot_guards", "slots", "sha256", "cap_pt", "validator", "sched", "beat_pub", "beat_pub_v2_geom", "beat_pub_v2", "block_ir_v1"] {
         if let Some(rpath) = rlibs.get(cname) {
             core_args.push("--extern".into());
             core_args.push(format!("{cname}={}", rpath.display()));
@@ -863,7 +863,7 @@ fn run_pipeline_inner(
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), floor("build/cost_gate")?),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), floor("build/ecs_graph")?),
     ];
-    let os_verified_crates: [OsCrate; 34] = [
+    let os_verified_crates: [OsCrate; 37] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), floor("boot_guards")?, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), floor("ptable")?, &[]),
         ("slots", root.join("verified").join("slots.rs"), floor("slots")?, &[]),
@@ -898,6 +898,9 @@ fn run_pipeline_inner(
         ("block_emit_v3_ctrl", root.join("verified/block_emit_v3_ctrl.rs"), floor("block_emit_v3_ctrl")?, CTRL_V3_DEPS),
         ("block_emit_v3_sem", root.join("verified/block_emit_v3_sem.rs"), floor("block_emit_v3_sem")?, SEM_V3_DEPS),
         ("huge_pool", root.join("verified/huge_pool.rs"), floor("huge_pool")?, &[]),
+        ("sha256_stream", root.join("verified/sha256_stream.rs"), floor("sha256_stream")?, &["sha256"]),
+        ("nvme_ro", root.join("verified/nvme_ro.rs"), floor("nvme_ro")?, &["huge_pool"]),
+        ("vtd_nvme", root.join("verified/vtd_nvme.rs"), floor("vtd_nvme")?, &["vtd", "huge_pool"]),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -1416,10 +1419,11 @@ fn run_pipeline_inner(
     verified_counts.extend(prove_wave(&os_verified_crates[25..28])?);
     verified_counts.extend(prove_wave(&os_verified_crates[28..31])?);
     verified_counts.extend(prove_wave(&os_verified_crates[31..32])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[32..34])?);
     if let Some(tx) = &snapshots {
         publish_snapshot("Wave3", &os_ver_out, verified_counts.clone(), &[], &tx.wave3, session_start)?;
     }
-    verified_counts.extend(prove_wave(&os_verified_crates[32..])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[34..])?);
     if let Some(tx) = snapshots {
         publish_snapshot("Base14", &os_ver_out, verified_counts, &[], &[tx.witness], session_start)?;
     }
@@ -1465,6 +1469,9 @@ fn run_pipeline_inner(
                 "extern crate system_isolation_v1;\n",
                 "extern crate beat_pub_v2_geom;\n",
                 "extern crate huge_pool;\n",
+                "extern crate sha256_stream;\n",
+                "extern crate nvme_ro;\n",
+                "extern crate vtd_nvme;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
                 "extern crate v1l_cache_audit_v2;\n",
@@ -1492,6 +1499,9 @@ fn run_pipeline_inner(
                 "    let _ = system_isolation_v1::MAX_SYS_V1_ATTEMPTS;\n",
                 "    let _ = beat_pub_v2_geom::V1L_BLOCKS;\n",
                 "    huge_pool::lemma_huge_pool_non_vacuous();\n",
+                "    sha256_stream::lemma_stream_canary();\n",
+                "    nvme_ro::lemma_nvme_ro_canary();\n",
+                "    vtd_nvme::lemma_nvme_canary();\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
                 "    let _ = validator_v2::spec_decode_one_insn_v2(Seq::empty(), 0);\n",
                 "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
@@ -1549,6 +1559,9 @@ fn run_pipeline_inner(
                 "extern crate system_isolation_v1;\n",
                 "extern crate beat_pub_v2_geom;\n",
                 "extern crate huge_pool;\n",
+                "extern crate sha256_stream;\n",
+                "extern crate nvme_ro;\n",
+                "extern crate vtd_nvme;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
                 "extern crate v1l_cache_audit_v2;\n",
@@ -1576,6 +1589,9 @@ fn run_pipeline_inner(
                 "    let _ = system_isolation_v1::MAX_SYS_V1_ATTEMPTS;\n",
                 "    let _ = beat_pub_v2_geom::V1L_BLOCKS;\n",
                 "    huge_pool::lemma_huge_pool_non_vacuous();\n",
+                "    sha256_stream::lemma_stream_canary();\n",
+                "    nvme_ro::lemma_nvme_ro_canary();\n",
+                "    vtd_nvme::lemma_nvme_canary();\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
                 "    let _ = validator_v2::spec_decode_one_insn_v2(Seq::empty(), 0);\n",
                 "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
@@ -1768,6 +1784,9 @@ fn run_pipeline_inner(
 
     // Bind image_gate to the EXACT BOOTX64.EFI SHA-256!
     let image_key = digest_to_key(&efi_bytes_sha);
+    // One image ticket per named oracle. Keep structural checks and the
+    // two supplementary Oracle 9 freezes keyed to the same EFI separately.
+    let mut supplemental = Gate::new(image_key,1);
     let mut image_gate = Gate::new(image_key, 1);
 
     // -----------------------------------------------------------------------
@@ -1784,8 +1803,8 @@ fn run_pipeline_inner(
         && kpti_sz <= 4096
         && disasm_audit.kpti_xrstor64_count == 1
         && disasm_audit.text_xsetbv_count == 1;
-    run_gated(&mut image_gate, g5_ok)?;
-    run_gated(&mut image_gate, g5b_ok)?;
+    run_gated(&mut supplemental, g5_ok)?;
+    run_gated(&mut supplemental, g5b_ok)?;
     if !g5_ok {
         return Err(format!(
             "FAIL Gate 5 ({} disallowed SIMD/FP/x87 ops): {:?}",
@@ -1802,7 +1821,7 @@ fn run_pipeline_inner(
 
     let cxx_ok = check_map_no_cxx_frame_handler(&map_out).is_ok();
     let g6_ok = stack_rep.violations.is_empty() && cxx_ok;
-    run_gated(&mut image_gate, g6_ok)?;
+    run_gated(&mut supplemental, g6_ok)?;
     if !g6_ok {
         return Err(format!(
             "FAIL Gate 6: stack_violations={:?} cxx_stripped={cxx_ok}",
@@ -1829,7 +1848,7 @@ fn run_pipeline_inner(
     }
 
     // Optional capture target only. It never shares the normal ESP or
-    // replaces a digest or verdict in the ten-oracle release suite.
+    // replaces a digest or verdict in the release suite.
     if crimson_test {
         let (probe, _) = build_kernel_variant(lock, root, &out_dir, &rlibs,
             "esp-crimson-exc-test", &["plant_wp_fault", "qemu_crimson_test"],
@@ -2080,7 +2099,7 @@ fn run_pipeline_inner(
             return Err("FAIL: release accepted without the V1L freeze verdict".into());
         }
         println!("  PASS release blocked with the first 8 verdicts and slot 8 missing.");
-        println!("PASS [Host Oracle #8 — V1 active] 18 distinct leaves, exact flags/guards, GDT/IDT/XSAVE disjoint, ctx and Orbit input verified, V1L inactive (8/10).");
+        println!("PASS [Host Oracle #8 — V1 active] 18 distinct leaves, exact flags/guards, GDT/IDT/XSAVE disjoint, ctx and Orbit input verified, V1L inactive (8/12).");
 
         let (large_efi, _) = build_kernel_variant(lock, root, &out_dir, &rlibs, "esp-v1l-active",
             &["plant_v1l_freeze_active"], &cache_dir, &mut metrics)?;
@@ -2105,7 +2124,7 @@ fn run_pipeline_inner(
         let walk = mixed.verify_normal_boot_host_oracle()
             .and_then(|_| mixed.verify_step9_v1(&lens, false))
             .and_then(|_| mixed.verify_step10_v1l(orbit, opt, K_HV, "mixed"));
-        run_gated(&mut image_gate, walk.is_ok())?;
+        run_gated(&mut supplemental, walk.is_ok())?;
         walk.map_err(|e| format!("V1L mixed freeze failed: {e}\n{}", mixed.serial_diag))?;
         if !oracle_suite.record_v1l_mixed(digest_to_key(&mixed_sha), true) {
             return Err("FAIL: RuntimeOracleSuite rejected V1L mixed digest binding".into());
@@ -2119,13 +2138,13 @@ fn run_pipeline_inner(
         let walk = engine.verify_normal_boot_host_oracle()
             .and_then(|_| engine.verify_step9_v1(&lens, false))
             .and_then(|_| engine.verify_step10_v1l(orbit, opt, K_HV, "engine"));
-        run_gated(&mut image_gate, walk.is_ok())?;
+        run_gated(&mut supplemental, walk.is_ok())?;
         walk.map_err(|e| format!("V1L flagship freeze failed: {e}\n{}", engine.serial_diag))?;
         if !oracle_suite.record_v1l_flagship(digest_to_key(&engine_sha), true) {
             return Err("FAIL: RuntimeOracleSuite rejected flagship digest binding".into());
         }
         println!("  V1L flagship freeze sha256={}", to_hex(&engine_sha));
-        println!("PASS [Host Oracle #9 — V1L active n=4096 + unified carry/ingress + mixed + CreateEngine] cache SHA, seals, aliases, guards, context, rows, C1, W9 and 9 identity S_RO upper tables (9/10).");
+        println!("PASS [Host Oracle #9 — V1L active n=4096 + unified carry/ingress + mixed + CreateEngine] cache SHA, seals, aliases, guards, context, rows, C1, W9 and 9 identity S_RO upper tables (9/12).");
         if oracle_suite.all_verified_for(image_key) {
             return Err("FAIL: release accepted without cache Fault #7".into());
         }
@@ -2142,7 +2161,41 @@ fn run_pipeline_inner(
         }
         run_gated(&mut image_gate, fault.is_ok())?;
         let pa = fault.map_err(|e| format!("FAIL [Host Oracle Fault #7]: {e}\n{}", obs7.serial_diag))?;
-        println!("PASS [Host Oracle Fault #7 — resident code] TCG Ring-0 #PF err=0x3 CR2={pa:#x} == cache[0], WP=1, guest_shutdown=true, variant_bound=1 (10/10).");
+        println!("PASS [Host Oracle Fault #7 — resident code] TCG Ring-0 #PF err=0x3 CR2={pa:#x} == cache[0], WP=1, guest_shutdown=true, variant_bound=1 (10/12).");
+        for (slot,esp,cfg,tag) in [
+            (10usize,"esp-nvme-ro","nvme_ro_image","Host Oracle #11"),
+            (11usize,"esp-nvme-dma-fault","plant_nvme_dma_escape","Fault #8")
+        ] {
+            if oracle_suite.all_verified_for(image_key) || image_gate.slot_count()!=slot {
+                return Err(format!("invalid gate before {esp}"));
+            }
+            let (efi, map) = build_kernel_variant(
+                lock, root, &out_dir, &rlibs, esp, &[cfg], &cache_dir, &mut metrics,
+            )?;
+            let code = audit_efi_disasm(lock, &efi, 0, true)?;
+            let frames = inspect_efi_stack(&efi, 4096)?;
+            let kpti = code.kpti_vsize.unwrap_or(0);
+            if !code.simd_hits.is_empty() || !code.banned_priv_hits.is_empty()
+                || code.kpti_xrstor64_count != 1 || code.text_xsetbv_count != 1
+                || !(1..=4096).contains(&kpti) || !frames.violations.is_empty()
+                || check_map_no_cxx_frame_handler(&map).is_err()
+            {
+                return Err(format!("FAIL {esp} binary gates"));
+            }
+            println!("  {esp} Gate 5/5b SIMD/x87=0 banned=0 .kpti={kpti}B max .pdata={}B",
+                     frames.max_single_frame_bytes);
+            let digest=sha256_file_bytes(&efi).map_err(|e|e.to_string())?;
+            let result=run_qemu_with_host_oracle(lock,&out_dir,esp,&format!("qemu-{esp}"),Duration::from_secs(90));
+            metrics.qemu_runs+=1;
+            let same=sha256_file_bytes(&efi).map_err(|e|e.to_string())?==digest;
+            let ok=result.is_ok() && same;
+            run_gated(&mut image_gate,ok)?;
+            if !oracle_suite.record_named_slot(slot,digest_to_key(&digest),ok) || !same {
+                return Err(format!("invalid {esp} image binding"));
+            }
+            result?;
+            println!("PASS [{tag}] {esp} slot={slot} image_sha256={} ({}/12)",to_hex(&digest),slot+1);
+        }
     } else {
         println!("=== [5/6] QEMU Host-Oracle Suite Skipped (--no-qemu) ===");
     }
@@ -2181,8 +2234,12 @@ fn run_pipeline_inner(
     let final_efi_key = digest_to_key(
         &sha256_file_bytes(&efi_out).map_err(|e| format!("final hash failed: {e}"))?,
     );
-    let gate_ok = if run_qemu {
-        can_publish_with_oracle(
+    let required_extra = if run_qemu { 5 } else { 3 };
+    let extra_ok = supplemental.slot_count() == required_extra
+        && can_publish(&source_gate, source_key, 1, &supplemental, final_efi_key, 1);
+    println!("  Additional EFI checks={} (blocking={})",supplemental.slot_count(),supplemental.blocking_count());
+    let gate_ok = extra_ok && if run_qemu {
+        image_gate.slot_count() == release_gate::ORACLE_SLOT_COUNT && can_publish_with_oracle(
             &source_gate,
             source_key,
             1,
@@ -2512,6 +2569,9 @@ fn run_seed_check_inner(
         "block_rewrite_v2" => (root.join("verified/block_rewrite_v2.rs"), RW2_DEPS, floor("block_rewrite_v2")?),
         "beat_pub_v2_geom" => (root.join("verified/beat_pub_v2_geom.rs"), GEOM_V2_DEPS, floor("beat_pub_v2_geom")?),
         "huge_pool" => (root.join("verified/huge_pool.rs"), &[], floor("huge_pool")?),
+        "sha256_stream" => (root.join("verified/sha256_stream.rs"), &["sha256"], floor("sha256_stream")?),
+        "nvme_ro" => (root.join("verified/nvme_ro.rs"), &["huge_pool"], floor("nvme_ro")?),
+        "vtd_nvme" => (root.join("verified/vtd_nvme.rs"), &["vtd", "huge_pool"], floor("vtd_nvme")?),
         "beat_pub_v2" => (root.join("verified/beat_pub_v2.rs"), PUB_V2_DEPS, floor("beat_pub_v2")?),
         "v1l_cache_audit_v2" => (root.join("verified/v1l_cache_audit_v2.rs"), CACHE_V2_DEPS, floor("v1l_cache_audit_v2")?),
         "system_isolation_v2" => (root.join("verified/system_isolation_v2.rs"), SYS_V2_DEPS, floor("system_isolation_v2")?),
@@ -2525,7 +2585,7 @@ fn run_seed_check_inner(
         ),
         other => {
             return Err(format!(
-                "seed-check unsupported crate `{other}` (supported: huge_pool, build/release_gate, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, block_ir_v3, block_emit_v3_isa, block_emit_v3_ops, block_emit_v3_ctrl, block_emit_v3_sem, validator, validator_v2, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, system_isolation, system_isolation_v1, block_q16_v2, block_rewrite_v2, beat_pub_v2_geom, beat_pub_v2, v1l_cache_audit_v2, system_isolation_v2)"
+                "seed-check unsupported crate `{other}` (supported: vtd_nvme, nvme_ro, sha256_stream, huge_pool, build/release_gate, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, block_ir_v3, block_emit_v3_isa, block_emit_v3_ops, block_emit_v3_ctrl, block_emit_v3_sem, validator, validator_v2, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, system_isolation, system_isolation_v1, block_q16_v2, block_rewrite_v2, beat_pub_v2_geom, beat_pub_v2, v1l_cache_audit_v2, system_isolation_v2)"
             ))
         }
     };
@@ -2731,7 +2791,7 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
         let h_seed = s.spawn(move || {
             let snap = match crate_name {
                 "block_ir" | "block_ir_v1" | "build/release_gate" | "huge_pool" => None,
-                "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
+                "nvme_ro" | "vtd_nvme" | "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
                 _ if needs_wave2 => Some(seed_w2_rx.recv().map_err(|_| "Wave2 proof inputs unavailable")?),
                 _ => Some(seed_rx.recv().map_err(|_| "Base12 proof inputs unavailable")?),
             };

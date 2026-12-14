@@ -25,6 +25,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::json_lock::ToolLock;
+#[path="nvme_oracle.rs"]
+pub(crate) mod nvme_oracle;
 
 #[derive(Debug, Clone)]
 pub struct TcgException {
@@ -1329,8 +1331,8 @@ pub fn run_qemu_with_host_oracle(
     let rendezvous = if esp_subdir == "esp-v1l-mixed" { Some(allocate_ephemeral_port()?) } else { None };
     command.args([
             "-machine", "q35,kernel-irqchip=split",
-            "-device", "intel-iommu",
-            "-cpu", "max",
+            "-device", if esp_subdir.starts_with("esp-nvme-") { "intel-iommu,aw-bits=48" } else {"intel-iommu"},
+            "-cpu", if esp_subdir.starts_with("esp-nvme-") && esp_subdir!="esp-nvme-high" {"max,phys-bits=36"} else {"max"},
             "-m", "256M",
             "-drive", &format!("if=pflash,format=raw,readonly=on,file={}", lock.ovmf_fd()?.path.display()),
             "-drive", &format!("format=raw,file=fat:rw:{}", esp_dir.display()),
@@ -1345,9 +1347,11 @@ pub fn run_qemu_with_host_oracle(
     if let Some(port) = rendezvous {
         command.args(["-serial",&format!("tcp:127.0.0.1:{port},server=on,wait=off")]);
     }
+    command.stderr(Stdio::null());
+    let fixture=nvme_oracle::Fixture::prepare(out_dir,esp_subdir,&mut command)?;
+    let mut storage_verdict: Result<(),String>=Ok(());
     let mut child = command.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed spawning QEMU oracle: {e}"))?;
 
@@ -1555,6 +1559,9 @@ pub fn run_qemu_with_host_oracle(
             let map = out_dir.join(format!("kernel-{esp_subdir}.map"));
             obs.v1 = Some(inspect_v1_tables(&obs, &map, esp_subdir, None, &mut writer, &mut reader));
         }
+        if let Some(f)=&fixture {
+            storage_verdict=f.frozen(&obs,&mut writer,&mut reader);
+        }
         let _ = writer.write_all(b"{\"execute\":\"quit\"}\n");
     } else {
         let _ = child.kill();
@@ -1578,6 +1585,13 @@ pub fn run_qemu_with_host_oracle(
     let int_txt = fs::read_to_string(&int_log).unwrap_or_default();
     obs.exceptions = parse_tcg_int_log(&int_txt)?;
     obs.serial_diag = fs::read_to_string(&serial_log).unwrap_or_default();
+    if let Some(f)=fixture {
+        storage_verdict.and_then(|_|f.finish(&obs,&int_txt))
+            .map_err(|e|format!("{esp_subdir}: {e}\n{}",obs.serial_diag))?;
+    } else {
+        if !obs.vtd_root_all_zero {return Err(format!("{esp_subdir} missing deny-all root"));}
+        println!("  [QMP] {esp_subdir} vtd_root_all_zero=true");
+    }
     Ok(obs)
 }
 

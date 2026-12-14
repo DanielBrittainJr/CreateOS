@@ -359,13 +359,15 @@ pub fn can_publish(
 }
 
 
-/// Ten named host-side runtime oracle slots (0..=9).
+/// Twelve named host-side runtime oracle slots (0..=11).
 ///   0 = Normal Boot QMP + TCG host oracle (bound to exact release `BOOTX64.EFI` Key)
 ///   1..=6 = 6 distinct planted-fault variants (each bound to its own distinct EFI Key)
 ///   7 = frozen active DOM_V1 page tables (distinct EFI Key)
 ///   8 = OPT, mixed and CreateEngine after C1 (three distinct EFI keys)
 ///   9 = supervisor write to a resident code frame (Fault #7)
-pub const ORACLE_SLOT_COUNT: usize = 10;
+///  10 = read-only NVMe host oracle (#11)
+///  11 = NVMe isolation witness (Fault #8)
+pub const ORACLE_SLOT_COUNT: usize = 12;
 
 #[derive(Copy, Clone)]
 pub struct NamedOracleSlot {

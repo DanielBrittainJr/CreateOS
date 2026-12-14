@@ -17,6 +17,9 @@ extern crate validator;
 extern crate validator_v2;
 extern crate vtd;
 extern crate huge_pool;
+extern crate vtd_nvme;
+extern crate nvme_ro;
+extern crate sha256_stream;
 
 use core::ptr;
 
@@ -31,6 +34,7 @@ mod ring3;
 pub mod types;
 pub mod uefi;
 mod iommu;
+mod nvme;
 
 // The pinned MSVC libcore packages all panic paths in one object. Its bounds
 // diagnostic brings in an SSE formatter even though our panic handler ignores
@@ -61,6 +65,10 @@ pub fn mul_halt() -> ! { cpu::panic_halt() }
 #[track_caller]
 #[cold]
 pub fn shl_halt() -> ! { cpu::panic_halt() }
+#[export_name = "_RNvNtNtCs7uUmbfRqPp3_4core9panicking11panic_const24panic_const_shr_overflow"]
+#[track_caller]
+#[cold]
+pub fn shr_halt() -> ! { cpu::panic_halt() }
 #[export_name = "_RNvNtNtCs7uUmbfRqPp3_4core9panicking11panic_const24panic_const_sub_overflow"]
 #[track_caller]
 #[cold]

@@ -129,6 +129,7 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
     let ticks = rt.timer_report().beat_ticks;
     crate::beat_v1::run_step9_v1_ring3_suite(&mut rt, ticks);
     let bars = crate::beat_v1l::run(&mut rt, ticks);
+    rt.nvme_stage12_1();
     crate::beat_v1l::run_step12_soldiers_10k(&mut rt, ticks);
     finish_boot(rt, hostile, &bars)
 }
@@ -161,6 +162,8 @@ fn prepare_runtime(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     log_dec(vtd_rep.igpu_bios_te as u64);
     log_str(" clflush=");
     log_dec(vtd_rep.clflush as u64);
+    log_str("\nNVME_VTD: units=");
+    log_dec(vtd_rep.nvme_slpt_units as u64);
     log_str("\nVTD_IGPU_SLPT: OK bdf=00:02.0 levels=");
     log_dec(vtd_rep.igpu_slpt.agaw_levels as u64);
     log_str(" fb_2m=");
@@ -346,7 +349,7 @@ fn prepare_runtime(kstack_sealed: KStackSealed, ks_rep: KStackReport)
 fn finish_boot(mut rt: kernel_hal::types::KernelRuntime, hostile: crate::selftest::HostileSuiteReport,
     bars: &crate::beat_v1l::Bars) -> ! {
     // Final post-Step-12 exhaustive 4-level Kernel CR3 sweep (VA==PA identity, zero W^X aliasing,
-    // ECAM/DMAR/IOAPIC P=0, GDT/IDT/XSAVE/13 VT-d pages S_RO)!
+    // ECAM/DMAR/IOAPIC P=0, GDT/IDT/XSAVE/all VT-d pages S_RO)!
     let final_sweep = rt.audit_final_kernel_cr3();
     log_str("KERNEL_PT_SWEEP_FINAL: OK leaves_2m=");
     log_dec(final_sweep.leaves_2m);
@@ -354,7 +357,9 @@ fn finish_boot(mut rt: kernel_hal::types::KernelRuntime, hostile: crate::selftes
     log_dec(final_sweep.leaves_4k);
     log_str(" exec_4k=");
     log_dec(final_sweep.exec_4k);
-    log_str(" va_eq_pa=1 vtd_ro=13 xsave_ro=1 kpt_upper_ro=");
+    log_str(" va_eq_pa=1 vtd_ro=");
+    log_dec(rt.vtd_report().vtd_ro_pages as u64);
+    log_str(" xsave_ro=1 kpt_upper_ro=");
     log_dec(final_sweep.kpt_upper_ro);
     log_str("\n");
 

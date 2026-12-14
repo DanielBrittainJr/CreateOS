@@ -188,6 +188,7 @@ unsafe fn run_ring3_with_deadline(
         do_verw,
         out_trap: ptr::addr_of_mut!(trap),
     };
+    crate::nvme::require_inactive();
     if let Some(ticks) = elapsed {
         // Tightest available interval without modifying the entry trampoline.
         let before = crate::cpu::rdtsc_serialized().raw();

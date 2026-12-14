@@ -1374,7 +1374,7 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(
     assert_kernel_page_sro(ptr::addr_of!(KPTI_IDT_PAGE) as u64, "FATAL: KPTI_IDT_PAGE not S_RO\n");
     let vtd_pages = vtd_ro_page_addrs();
     let mut vp = 0usize;
-    while vp < 13 {
+    while vp < crate::iommu::vtd_ro_count() {
         assert_kernel_page_sro(*vtd_pages.as_ptr().add(vp), "FATAL: VT-d table page not S_RO\n");
         vp = vp.wrapping_add(1);
     }

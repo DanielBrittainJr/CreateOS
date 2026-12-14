@@ -1,6 +1,9 @@
 //! Step 10B plus a separate Stage 11a-0 OPT 8 phase measurement.
 // Only the publisher owns the snapshot ranges. The arena is a separate IR oracle.
 mod flagship;
+pub(super) mod apps;
+mod app_data;
+mod app_bytes;
 mod row_g;
 mod unified;
 #[cfg(plant_v1l_freeze_mixed)]
@@ -1406,6 +1409,7 @@ pub fn run(rt: &mut KernelRuntime, ticks: u64) -> Bars {
                 unified::exercise(rt,p,slot,budget);
                 #[cfg(plant_v1l_freeze_mixed)]
                 typed::exercise(rt,p,slot,budget);
+                apps::exercise(rt,p,slot,budget,t.k);
                 // Preserve the existing mixed snapshot for the inactive QMP walk.
                 contracts(rt, p, slot, &mut arena, budget);
                 (phase, flagships)
@@ -1437,7 +1441,7 @@ pub fn run(rt: &mut KernelRuntime, ticks: u64) -> Bars {
         log_dec(t.excluded as u64);
         log_str("\n");
         require(
-            depth > 0 && depth <= 9000,
+            depth > 0 && depth <= 8600,
             "FATAL: V1L guarded stack watermark\n",
         );
         let bars = optical(rt, t, phase, flagships, depth as u16);

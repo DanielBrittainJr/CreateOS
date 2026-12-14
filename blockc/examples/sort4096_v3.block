@@ -1,0 +1,9 @@
+input keys: u32[4096];
+output sorted: u32[4096];
+output order: u32[4096];
+beat Sort4096 {
+    sorted = keys;
+    order = fill(0);
+    sort_by(sorted, order);
+    export len(sorted);
+}

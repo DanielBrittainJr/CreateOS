@@ -1,0 +1,67 @@
+// A 16 x 16 x 4 grid. Input positions are nonnegative world coordinates.
+const N = 4096;
+table px: i64[N];
+table py: i64[N];
+table pz: i64[N];
+table vx: i64[N];
+table vy: i64[N];
+table vz: i64[N];
+table hp: i64[N];
+input hits: u32[1024];
+input damage: i64[1024];
+output cell_offsets: u32[1024];
+output sorted_slots: u32[N];
+output draw_list: u32[N];
+output depth: u32[N];
+
+beat CreateEngine {
+    {
+        let losses: i64[N] = fill(0);
+        scatter_add(losses, hits, damage);
+        hp = hp - losses;
+        hp = max(hp, 0);
+    }
+    for each unit in px {
+        px = px + vx;
+        py = py + vy;
+        pz = pz + vz;
+        vx = vx;
+        vy = vy;
+        vz = vz;
+    }
+
+    let ids: u32[N] = iota();
+    let cell: u32[N] = u32(pz);
+    cell = cell & 3;
+    cell = cell << 4;
+    draw_list = u32(py);
+    draw_list = draw_list & 15;
+    cell = cell + draw_list;
+    cell = cell << 4;
+    draw_list = u32(px);
+    draw_list = draw_list & 15;
+    cell = cell + draw_list;
+    let cursor: u32[1024] = fill(0);
+    scatter_add(cursor, cell, 1);
+    cell_offsets = scan_add(cursor);
+    cursor = cell_offsets;
+    let slot: i64[N] = fill(-1);
+    scatter_fetch_add(cursor, cell, 1, slot);
+    sorted_slots = fill(0);
+    scatter(sorted_slots, slot, ids);
+
+    // Orthographic frustum in the positive octant.
+    let visible: u32[N] = hp > 0;
+    draw_list = px < 12;
+    visible = visible & draw_list;
+    draw_list = py < 10;
+    visible = visible & draw_list;
+    draw_list = pz < 48;
+    visible = visible & draw_list;
+    cell = u32(pz);
+    depth = compact(cell, visible);
+    draw_list = compact(ids, visible);
+    cell = compact(ids, visible);
+    sort_by(depth, cell, draw_list);
+    export len(draw_list);
+}

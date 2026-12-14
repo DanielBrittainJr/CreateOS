@@ -257,7 +257,7 @@ fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, image: &str, wide: O
     let cache_fault = image == "esp-v1l-cache-fault";
     let mixed = image == "esp-v1l-mixed";
     let flagship = image == "esp-v1l-flagship";
-    let v1l_active = matches!(wide,Some(0|1|4|7|11|15|17..=32|34|36)) || mixed || flagship || image == "esp-v1l-active";
+    let v1l_active = matches!(wide,Some(0|1|4|7|11|15|17..=32|34|36)) || wide.is_some_and(|p|p>=38 && p%2==0) || mixed || flagship || image == "esp-v1l-active";
     let text = fs::read_to_string(map).map_err(|e| e.to_string())?;
     let symbol = |name: &str| -> Result<u64, String> {
         let mut matches = text.lines().filter_map(|line| {
@@ -297,7 +297,10 @@ fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, image: &str, wide: O
         return Err(format!("V1L seal walk needs kernel CR3, got {:#x}", obs.cr3));
     }
     inspect_v1l_seals(obs.cr3, v.v1l, &mut xp)?;
-    if let Some(phase @ 5..=37)=wide {
+    if let Some(phase @ 38..=67)=wide {
+        inspect_v1l_tables(&v,obs.cr3,pages,&mut used,false,&mut xp)?;
+        inspect_app(&v,phase,&mut xp)?;
+    } else if let Some(phase @ 5..=37)=wide {
         inspect_v1l_tables(&v,obs.cr3,pages,&mut used,false,&mut xp)?;
         inspect_typed(&v,phase,&mut xp)?;
     } else if let Some(phase) = wide { inspect_unified(&v,obs.cr3,pages,&mut used,phase,&mut xp)?; }
@@ -737,8 +740,10 @@ fn inspect_v1l_tables(
         || root.iter().enumerate().any(|(i,&e)| i != 0 && !(i == 2 && v.v1l_active) && e != 0) {
         return Err(format!("V1L PML4 invalid, link={:#x}", root[2]));
     }
-    let typed=v.wide.filter(|&p|p>=5).map(typed_phase);
-    let chunks = if let Some((g,step))=typed {
+    let typed=v.wide.filter(|&p|(5..=37).contains(&p)).map(typed_phase);
+    let app=v.wide.filter(|&p|p>=38).map(|p|((p-38)/2) as usize);
+    let chunks = if let Some(g)=app {CASES[g].chunks.iter().map(|b|b.to_vec()).collect()}
+    else if let Some((g,step))=typed {
         if step>=2 {typed_images()?[g].clone()} else {Vec::new()}
     } else if v.wide.is_some() { vec![WIDE_CODE.to_vec()] }
         else if v.mixed { vec![MIXED_CODE.to_vec()] }
@@ -776,7 +781,10 @@ fn inspect_v1l_tables(
     }
     // Distinguish an absent region from a mapped empty region. Derive
     // expected page counts from the host fixture, never from the live PTEs.
-    let (ro, rw, lens): (u32, u32, [usize; 32]) = if let Some((g,_))=typed {
+    let (ro, rw, lens): (u32, u32, [usize; 32]) = if let Some(g)=app {
+        let c=&CASES[g];
+        ((1u32<<c.ro)-1,((1u32<<c.rw)-1)<<16,c.lens.map(usize::from))
+    } else if let Some((g,_))=typed {
         let lengths=std::array::from_fn(|r|reference::layout(g,r).map_or(0,|x|x.1));
         match g {
             0..=2=>(0xf,0x70000,lengths),3..=9=>(0x1f,0xff00_0000,lengths),
@@ -793,14 +801,14 @@ fn inspect_v1l_tables(
     };
     let mask = ro | rw;
     let pages: [usize; 32] = std::array::from_fn(|r| {
-        if mask & (1 << r) == 0 { 0 } else { (lens[r]*typed.map_or(8,|(g,_)|reference::layout(g,r).unwrap().0)).div_ceil(4096).max(1) }
+        if mask & (1 << r) == 0 { 0 } else { (lens[r]*app.map_or_else(||typed.map_or(8,|(g,_)|reference::layout(g,r).unwrap().0),|g|CASES[g].widths[r] as usize)).div_ceil(4096).max(1) }
     });
     if pt[296..512].iter().any(|&e| e != 0) { return Err("V1L unused PT suffix".into()); }
     let mut leaves = std::collections::BTreeSet::new();
     let mut guards = 0;
     for (i, &e) in pt.iter().enumerate() {
         let (rights, want) = match i {
-            0 => (5, if typed.is_some() { b+(chunks.len() as u64-1)*4096 }
+            0 => (5, if typed.is_some()||app.is_some() { b+(chunks.len() as u64-1)*4096 }
                 else if v.flagship { b + 5*4096 } else { b }),
             2 => (XD|7, stack),
             4 => (XD|5, stack+4096),
@@ -819,7 +827,7 @@ fn inspect_v1l_tables(
                 }
                 let bit = 1u32 << r;
                 let ordinal = (mask & (bit - 1)).count_ones() as u64;
-                let block = if typed.is_some() {r as u64} else {v.wide.map_or(ordinal, |phase| wide_block(phase,r))};
+                let block = if let Some(g)=app {app_frame(g,r)}else if typed.is_some() {r as u64} else {v.wide.map_or(ordinal, |phase| wide_block(phase,r))};
                 if start != pool + block*32768 { return Err(format!("V1L unexpected block r={r}")); }
                 (if ro & bit != 0 { XD|5 } else { XD|7 }, start + k as u64 * 4096)
             }
@@ -846,7 +854,7 @@ fn inspect_v1l_tables(
         if ctx[pi] != ptr || ctx[li] != lens[r] as u64 { return Err(format!("V1L ctx region {r}")); }
         expected_scalar[34+r] = lens[r] as u64;
     }
-    if typed.is_some() {return Ok(());} // All typed scalar and data bytes checked by inspect_typed.
+    if typed.is_some()||app.is_some() {return Ok(());} // All typed scalar and data bytes checked by inspect_typed.
     if v.wide.is_some() {
         // Both comparisons succeed for 214 and 4096 in the specified
         // order. The two little-endian byte stores leave the high six zero.
@@ -928,7 +936,7 @@ impl HostQemuObservation {
         let typed=if v.mixed {typed_images()?} else {Vec::new()};
         let expected = if frozen { 42 } else if v.flagship { prior+ce.len() } else {
             prior + ce.len()*(3+2*(k_hv+1)+1) + bad.len() + fc.len()*(12+k_hv+1)
-                + 3 + typed.iter().map(Vec::len).sum::<usize>() + 5 + usize::from(!v.mixed)
+                + 3 + typed.iter().map(Vec::len).sum::<usize>() + (1+k_hv)*CASES.iter().map(|c|c.chunks.len()).sum::<usize>() + 5 + usize::from(!v.mixed)
         };
         if events.len() != expected {
             return Err(format!("V1L {} events, expected {expected}", events.len()));
@@ -1028,7 +1036,11 @@ impl HostQemuObservation {
                     let depth=self.serial_diag.lines().find_map(|line|line.strip_prefix("V1L_KSTACK_HWM: ")?.trim().parse::<u64>().ok())
                         .ok_or("missing typed stack measurement")?;
                     if depth==0 || depth>8600 {return Err(format!("typed stack high water {depth}"));}
-                    println!("  O9 V1L_KSTACK_HWM: {depth}");
+                    let last = self.serial_diag.lines().find_map(|line|
+                        line.strip_prefix("V1L_MIXED_HWM: ")?.trim().parse::<u64>().ok())
+                        .ok_or("missing final mixed stack measurement")?;
+                    if !(depth..=8600).contains(&last) {return Err(format!("mixed stack high water {last}"));}
+                    println!("  O9 V1L_KSTACK_HWM: {last} (mixed freeze, typed={depth})");
                 }
                 if v.mixed && !self.serial_diag.contains("M38 typed grants U8 U32 I64 positive_case 3 expected_rejection 3 PASS") {
                     return Err("missing M38 guest controls".into());
@@ -1040,6 +1052,23 @@ impl HostQemuObservation {
                         if !self.serial_diag.lines().any(|s|s==expected) {return Err(format!("missing {expected}"));}
                         println!("  O9 guest receipt {expected}");
                     }
+                }
+                for g in (0..CASES.len()).filter(|&g|g!=4&&g!=5) {
+                    for _ in 0..=k_hv {
+                        for c in &CASES[g..g+if g==3{3}else{1}] {
+                            for code in c.chunks {clean(i,code.len() as u64,0)?;i+=1;}
+                        }
+                    }
+                }
+                println!("  O9 applications exact CPL=3 UD2 exits={}",(1+k_hv)*CASES.iter().map(|c|c.chunks.len()).sum::<usize>());
+                if v.mixed {
+                    for expected in ["M50 Withheld(FuelExhausted) version=0->0 free=45->45 PASS",
+                        "FastCut expected_revision withheld version=2->2 free=37->37 PASS",
+                        "M51 FastCut pinned across playback ingress withhold edit PASS"] {
+                        if !self.serial_diag.lines().any(|s|s==expected){return Err(format!("missing {expected}"));}
+                        println!("  O9 guest receipt {expected}");
+                    }
+                    for s in self.serial_diag.lines().filter(|s|s.starts_with("V1L_APP")) {println!("  O9 {s}");}
                 }
                 // W9 write and sum, fuel, last-output overflow and mixed lengths.
                 // Check actual Ring-3 RAX at each UD2 as well as RIP, context and RDX.
@@ -1373,7 +1402,7 @@ pub fn run_qemu_with_host_oracle(
             wire.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
             let map = out_dir.join(format!("kernel-{esp_subdir}.map"));
             let mut base = None;
-            for phase in 0..38 {
+            for phase in 0..68 {
                 // OVMF also emits console escapes on COM2 before the kernel starts.
                 let mut tag = [0u8;4];
                 for _ in 0..65536 {
@@ -1598,5 +1627,86 @@ fn inspect_typed(v:&V1Tables,phase:u8,xp:&mut impl FnMut(u64,usize)->Result<Vec<
             if g<=12 {"R2"} else {"So3"},reference::rows(g),s[0],s[1]);
     }
     println!("  O9 typed group={g} {stage} bytes={checked} C1={tail} reference_check PASS");
+    Ok(())
+}
+
+#[path="../../kernel/core/src/beat_v1l/app_data.rs"]
+mod app_data;
+#[path="../../kernel/core/src/beat_v1l/app_bytes.rs"]
+mod app_bytes;
+use app_bytes::CASES;
+pub const APP_TABLE:&str=include_str!("../../kernel/core/src/beat_v1l/app_bytes.rs");
+static REFERENCE:std::sync::OnceLock<Vec<u8>>=std::sync::OnceLock::new();
+fn app_bytes(g:usize,r:usize)->usize{
+    let c=&CASES[g];let w=c.widths[r] as usize;
+    if w==0 {0}else{(c.lens[r] as usize*w).div_ceil(4096).max(1)*4096}
+}
+fn offset(g:usize)->usize{
+    (0..g).map(|j|4096+(0..32).map(|r|app_bytes(j,r)).sum::<usize>()).sum()
+}
+pub fn load_apps(path:&Path)->Result<(),String>{
+    let bytes=fs::read(path).map_err(|e|e.to_string())?;
+    if CASES.len()!=15 || bytes.len()!=offset(15){return Err("V3 RAM extent".into());}
+    for (g,c) in CASES.iter().enumerate(){
+        let p=offset(g);
+        if bytes[p..p+8]!=c.scalar.to_le_bytes()||bytes[p+8]!=c.fuel as u8||c.outputs+c.carry.len()>16{
+            return Err(format!("V3 host handoff {}",c.name));
+        }
+    }
+    println!("PASS V3 regenerated guest and host tables identical, {} bytes reference",bytes.len());
+    REFERENCE.set(bytes).map_err(|_|"duplicate V3 handoff".into())
+}
+fn app_frame(g:usize,r:usize)->u64{
+    if (4..=5).contains(&g) {
+        if r==0{return 19;}
+        if r>=16{return (r+8) as u64;}
+        if g==5&&r>=6{return (r+4) as u64;}
+    }
+    r as u64
+}
+fn inspect_app(v:&V1Tables,phase:u8,xp:&mut impl FnMut(u64,usize)->Result<Vec<u64>,String>)->Result<(),String>{
+    let g=((phase-38)/2) as usize;
+    let c=&CASES[g];let after=phase%2!=0;
+    let pool=v.v1l_pages+11*4096;
+    let bytes=REFERENCE.get().ok_or("no RAM reference")?;
+    let mut pos=offset(g);
+    if !after {
+        let actual:Vec<_>=xp(pool-4096,512)?.into_iter().flat_map(u64::to_le_bytes).collect();
+        if actual!=bytes[pos..pos+4096]{return Err(format!("V3 scalar page {}",c.name));}
+    }
+    pos+=4096;
+    let mut checked=0;let mut h=14695981039346656037u64;
+    for r in 0..32{
+        let n=app_bytes(g,r);
+        if n==0{continue;}
+        let pa=pool+32768*app_frame(g,r);
+        let mut actual=Vec::with_capacity(n);
+        for i in (0..n).step_by(4096){actual.extend(xp(pa+i as u64,512)?.into_iter().flat_map(u64::to_le_bytes));}
+        let mut expected=bytes[pos..pos+n].to_vec();pos+=n;
+        let w=c.widths[r] as usize;let used=w*c.active[r] as usize;
+        if (16..16+c.outputs).contains(&r){
+            if after && !c.fuel && g!=4 {expected[used..].fill(0);}
+            for x in actual[..used].chunks_exact(w){
+                let mut word=[0;8];word[..w].copy_from_slice(x);
+                h=(h^u64::from_le_bytes(word)).wrapping_mul(1099511628211);
+            }
+        }
+        if let Some(i)=actual.iter().zip(&expected).position(|(a,b)|a!=b){
+            return Err(format!("O9 {} after={after} r{r} byte={i} expected={} got={}",c.name,expected[i],actual[i]));
+        }
+        if (3..=5).contains(&g)&&(1..6).contains(&r){
+            let first=offset(3)+4096+(0..r).map(|k|app_bytes(3,k)).sum::<usize>();
+            if pa!=pool+32768*r as u64||bytes[first..first+n]!=actual{return Err("O9 reader carry".into());}
+            println!("  O9 {} after={after} static r{r} PA={pa:#x} SHA256={}",c.name,crate::sha256::to_hex(&crate::sha256::sha256_bytes(&actual)));
+        }
+        checked+=n;
+    }
+    if (3..=5).contains(&g) {
+        let first=offset(3)+4096;
+        let tick:Vec<_>=xp(pool,512)?.into_iter().flat_map(u64::to_le_bytes).collect();
+        if tick!=bytes[first..first+4096]{return Err("O9 pinned tick".into());}
+    }
+    if h!=c.digest||pos!=offset(g+1){return Err("O9 reference digest".into());}
+    println!("  O9 app={} after={after} mapped={} page_bytes={checked} scalar={} fuel={} digest={h:016x} PASS",c.name,c.ro+c.rw,c.scalar,c.fuel);
     Ok(())
 }

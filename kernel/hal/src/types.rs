@@ -1323,6 +1323,10 @@ impl KernelRuntime {
         let (exit, out_lens) = unsafe { paging::v1l_collect(&cap, clean && !self.v1l_staged) };
         #[cfg(plant_v1l_freeze_mixed)]
         if cap.desc().rw_mask == 0x8200 && matches!(exit, beat_pub_v2::ExitV2::Clean { .. }) {
+            let depth = paging::kstack_high_water();
+            crate::cpu::log_str("V1L_MIXED_HWM: ");
+            crate::cpu::log_dec(depth);
+            crate::cpu::log_str("\n");
             crate::cpu::log_str("V1L_FREEZE: mixed after tail clear before revoke\n");
             crate::cpu::shutdown_or_halt();
         }
@@ -1342,6 +1346,38 @@ impl KernelRuntime {
     }
 
     // Independent readback helpers, bounded by the mapped physical interval.
+    // Post-exit observation only. The trusted grant bounds each read.
+    pub fn v1l_prefix_digest(&self,cap:&AttemptCapV2,lens:&[u16;32])->Option<u64>{
+        self.v1l_active(cap);
+        let g=cap.grant();
+        let mut h=14695981039346656037u64;
+        for j in 0..g.declared_out_count {
+            let r=region_of(cap.desc().rw_mask,j);
+            if r>=32 || lens[r]>g.region_lens[r] {return None;}
+            let a=g.rw_out[j];
+            for i in 0..lens[r] as usize {
+                let v=unsafe {paging::read_element(a,i)};
+                h=(h^v as u64).wrapping_mul(1099511628211);
+            }
+        }
+        Some(h)
+    }
+
+    pub fn v1l_reader_matches(&self,p:&PublisherV2,pin:&ReaderPinV2,sample:fn(usize,usize)->i64)->bool {
+        let Some(s)=p.read_pinned(pin) else{return false;};
+        if self.v1l_mapped || self.v1l_owner[..2]!=[p.auth_gen(),p.pub_id()] {return false;}
+        let geom=self.v1l_pool_geometry();
+        for c in 0..s.nblocks as usize{
+            let a=s.out[c];
+            let n=s.lens[c] as usize;
+            if beat_pub_v2::block_id(geom,a)!=Some(s.blocks[c]) || n*a.elem.bytes()>a.page_count as usize*4096 {return false;}
+            for i in 0..n {
+                if unsafe {paging::read_element(a,i)}!=sample(c,i){return false;}
+            }
+        }
+        true
+    }
+
     pub fn v1l_candidate_filled(&self, cap: &AttemptCapV2, j: usize, value: i64) -> bool {
         self.v1l_active(cap);
         if j >= cap.grant().declared_out_count { return false; }

@@ -1,0 +1,46 @@
+// Playback and edits advance the playhead by one frame.
+const N = 1024;
+table tick: i64[1];
+table track: u32[N];
+table enabled: u32[N];
+table gain: q16[N];
+table start: i64[N];
+table z: u32[N];
+carry track;
+carry enabled;
+carry gain;
+input clip: u32[3];
+input new_start: i64[3];
+input new_z: u32[3];
+input expected_revision: i64[1];
+output clip_ids: u32[N];
+output layer: u32[N];
+output buses: q16[2];
+
+beat FastCutEdit {
+    start = start;
+    z = z;
+    scatter(start, clip, new_start);
+    scatter(z, clip, new_z);
+    let now = tick[0];
+    tick = tick + 1;
+    let since: i64[N] = start - now;
+    let live: u32[N] = since <= 0;
+    let recent: u32[N] = since > -4;
+    live = live & recent;
+    live = live & enabled;
+    let ids: u32[N] = iota();
+    clip_ids = compact(ids, live);
+    layer = compact(z, live);
+    let tags: u32[N] = compact(ids, live);
+    sort_by(layer, tags, clip_ids);
+
+    let quiet: q16[N] = fill(0.0);
+    let scaled: q16[N] = gain * 0.5;
+    for each clip_row in gain {
+        scaled = if (live) { scaled } else { quiet };
+    }
+    buses = fill(0.0);
+    scatter_add(buses, track, scaled);
+    export expected_revision[0];
+}

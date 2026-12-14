@@ -2019,7 +2019,60 @@ extern crate sha256;
 extern crate validator;
 extern crate validator_v2;
 extern crate sched;
+extern crate beat_pub_v2;
+
+// Host receipt control. QEMU supplies the actual Ring-3 exhaustion flag
+// and checks the pinned bytes separately during the mixed boot.
+fn publication_controls() {
+    use beat_pub_v2::*;
+    let h = PoolGeom { base_pfn: 0x1004, blocks: 48, block_pages: 8 };
+    let range = |j: u32| PageRange { elem: ElemType::U8, base_pfn: 0x1004 + 8*j, page_count: 1 };
+    let mut p = PublisherV2::new(h, [0;16], 1, [range(0);16], [31;16]).ok().unwrap();
+    let pin = p.pin_active().ok().unwrap();
+    let mut carry = NO_CARRY;
+    carry.count = 1;
+    let mut lengths = [0;32];
+    lengths[0] = 31;
+    let mut d = AttemptDescriptorV2 { carry, beat_id: 1, program_ver: 1, program_digest: [0;32],
+        base_version: 0, ro_mask: 0, rw_mask: 1,
+        grant: AttemptPageGrantV2 { dom_id: 5, code_pfn: 0xff9, stack_pfn: 0x1001,
+            ctx_pfn: 0x1002, scalar_out_pfn: 0x1003, ro_in: [range(0);16], ro_in_count: 0,
+            rw_out: [range(1);16], rw_out_count: 1, declared_out_count: 1,
+            expected_nrows: 0, region_lens: lengths } };
+    let mut cap = p.begin_attempt_v2(d).ok().unwrap();
+    assert!(cap.start_dispatch().is_ok());
+    let r = cap.complete_and_revoke(ExitV2::Clean { nrows: 0, ncols: 1, scalar: 42 }, [31;16]);
+    assert!(p.commit_attempt_v2(r) == Ok(PublishOutcomeV2::Published));
+    assert!(p.read_active().out[1] == range(0));
+    d.base_version = 1;
+    d.carry.entries[0].src_out_idx = 1;
+    d.grant.rw_out[0] = range(2);
+    let ingress = p.begin_ingress_v2(d).ok().unwrap();
+    assert!(p.commit_ingress_v2(ingress));
+    assert!(matches!(p.begin_attempt_v2(d), Err(PubErrV2::BaseMismatch)));
+    assert!(matches!(p.pin_active(), Err(PubErrV2::PinBusy)));
+    let before = *p.read_active();
+    let free = p.free_blocks();
+    assert!(free == 46 && p.version() == 2 && before.out[1] == range(0));
+    d.base_version = 2;
+    d.beat_id = 2;
+    d.grant.rw_out[0] = range(3);
+    let mut cap = p.begin_attempt_v2(d).ok().unwrap();
+    assert!(p.free_blocks() == free-1 && cap.start_dispatch().is_ok());
+    let r = cap.complete_and_revoke(ExitV2::FuelExhausted, [0;16]);
+    assert!(p.commit_attempt_v2(r) == Ok(PublishOutcomeV2::Withheld(WithholdReasonV2::FuelExhausted)));
+    let after = p.read_active();
+    assert!(p.version() == 2 && p.free_blocks() == free && after.cursor == before.cursor
+        && after.blocks == before.blocks && after.out == before.out && after.lens == before.lens
+        && after.nblocks == before.nblocks && after.scalar == before.scalar);
+    println!("M50 host receipt Withheld(FuelExhausted) version=2 free=46 restored PASS");
+    let old = p.read_pinned(&pin).unwrap();
+    assert!(old.version == 0 && old.out[0] == range(0) && old.lens[0] == 31);
+    assert!(p.unpin(pin).is_ok() && p.free_blocks() == free);
+    println!("M51 host pinned frame across carry ingress withhold PASS");
+}
 fn main() {
+    publication_controls();
     m41();
     m42();
     typed_cases();
@@ -2148,6 +2201,8 @@ fn main() {
             "panic=abort".into(),
             "--extern".into(),
             format!("system_isolation={}", os_out.join("libsystem_isolation.rlib").display()),
+            "--extern".into(),
+            format!("beat_pub_v2={}", os_out.join("libbeat_pub_v2.rlib").display()),
             "--extern".into(),
             format!("block_ir_v3={}", os_out.join("libblock_ir_v3.rlib").display()),
             "--extern".into(),

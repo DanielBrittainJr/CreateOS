@@ -1,0 +1,57 @@
+// Exact byte search. 128 independent 32-byte names per tile.
+// Short final names never match padding. Lower scores rank earlier matches first.
+const N = 128;
+input text: u8[4096];
+input query: u8[32];
+input meta: u32[2];
+output matches: u32[N];
+output score: u32[N];
+
+beat FastSearch {
+    let peq: u32[256] = fill(0);
+    let qlen = meta[0];
+    let limit = meta[1];
+    let k: u32 = 0;
+    let bit: u32 = 1;
+    let building = k < qlen;
+    repeat up to 32 while (building) {
+        let ch = u32(query[k]);
+        peq[ch] = peq[ch] | bit;
+        k = k + 1;
+        bit = bit << 1;
+        building = k < qlen;
+    }
+    let wanted = bit >> 1;
+    let ids: u32[N] = iota();
+    let base: u32[N] = ids << 5;
+    let state: u32[N] = fill(0);
+    let best: u32[N] = fill(99);
+    let pos: u32 = 0;
+    let scanning = pos < limit;
+    let n = u32(len(text));
+    repeat up to 32 while (scanning) {
+        for each name in state {
+            let index: u32[N] = base + pos;
+            let byte: u8[N] = gather(text, index);
+            let code: u32[N] = u32(byte);
+            let bits: u32[N] = gather(peq, code);
+            state = state << 1;
+            state = state | 1;
+            state = state & bits;
+            bits = state & wanted;
+            bits = bits != 0;
+            index = index < n;
+            bits = bits & index;
+            code = min(best, pos);
+            best = if (bits) { code } else { best };
+        }
+        pos = pos + 1;
+        scanning = pos < limit;
+    }
+    let live: u32[N] = best < 99;
+    score = compact(best, live);
+    matches = compact(ids, live);
+    let tags: u32[N] = compact(ids, live);
+    sort_by(score, tags, matches);
+    export len(matches);
+}

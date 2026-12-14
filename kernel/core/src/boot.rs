@@ -3,7 +3,7 @@
 //! Every phase consumes the previous linear token so no phase can be skipped or reordered:
 //! `UefiBoot -> ExitedBoot -> CpuSealed -> PagingSealed -> KStackSealed -> VtdLocked -> PciSealed -> TimerReady -> KptiDomainsBuilt -> KernelRuntime`.
 
-use kernel_hal::cpu::{halt_with_fatal, hold_and_cold_reboot, log_dec, log_hex, log_init, log_str, shutdown_or_halt};
+use kernel_hal::cpu::{halt_with_fatal, rdtsc_now, log_dec, log_hex, log_init, log_str, shutdown_or_halt};
 use kernel_hal::types::{KStackReport, KStackSealed, UefiBoot};
 use slots::{expected_smoke_checksum, smoke_block_byte};
 
@@ -384,8 +384,20 @@ fn finish_boot(mut rt: kernel_hal::types::KernelRuntime, hostile: crate::selftes
         let b6: u8 = b0 ^ b1 ^ b2 ^ b3 ^ b4 ^ b5;
         let payload: [u8; 7] = [b0, b1, b2, b3, b4, b5, b6];
         rt.paint_optical_bar(&payload);
-        rt.paint_optical_rows(bars);
-        hold_and_cold_reboot(rt.timer_report().tsc_hz);
+        let hold = rt.timer_report().tsc_hz.saturating_mul(5);
+        let mut second = false;
+        loop {
+            if second {
+                crate::beat_v1l::apps::paint(&mut rt);
+            } else {
+                rt.paint_optical_rows(bars);
+            }
+            let start = rdtsc_now().raw();
+            while rdtsc_now().raw().wrapping_sub(start) < hold {
+                core::hint::spin_loop();
+            }
+            second = !second;
+        }
     }
 
     shutdown_or_halt();

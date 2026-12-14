@@ -914,7 +914,7 @@ fn run_pipeline_inner(
     collect_rs_recursive(&root.join("build").join("verified"), &mut all_source_files)?;
     collect_rs_recursive(&root.join("verified"), &mut all_source_files)?;
     collect_rs_recursive(&root.join("blockc/src"), &mut all_source_files)?;
-    for name in ["sourcebeat_canonical.block", "blackhole_q16_count.block"] {
+    for name in ["sourcebeat_canonical.block", "blackhole_q16_count.block", "create_engine_v3.block", "fastcut_play_v3.block", "fastcut_edit_v3.block", "fast_search_v3.block", "sort4096_v3.block"] {
         all_source_files.push(root.join("blockc/examples").join(name));
     }
     all_source_files.extend(hal_rs_files.iter().cloned());
@@ -1700,10 +1700,18 @@ fn run_pipeline_inner(
 
     let live = out_dir.join("v1_chunks.rs");
     let live_v2 = out_dir.join("v2_chunks.rs");
-    // The two independent emissions share one compiler build and host proof set.
+    let live_v3=out_dir.join("v3_chunks.rs");
+    // All three emissions share the same compiler and host proof set.
     run_blockc_inner(lock, root, &["emit-kernel-tables".into(),
-        live.to_string_lossy().into_owned(), live_v2.to_string_lossy().into_owned()],
+        live.to_string_lossy().into_owned(), live_v2.to_string_lossy().into_owned(),live_v3.to_string_lossy().into_owned()],
         false, allow_cache, v1_threads)?;
+    let data=fs::read_to_string(&live_v3).map_err(|e|e.to_string())?;
+    let file=root.join("kernel/core/src/beat_v1l/app_bytes.rs");
+    let current=fs::read_to_string(file).map_err(|e|e.to_string())?;
+    let ok=data==current.replace("\r\n","\n") && data==qmp_oracle::APP_TABLE.replace("\r\n","\n");
+    run_gated(&mut source_gate,ok)?;
+    if !ok{return Err("V3 data differs from live blockc emission".into());}
+    qmp_oracle::load_apps(&live_v3.with_extension("ram"))?;
     let generated = fs::read_to_string(&live).map_err(|e| e.to_string())?;
     let committed = fs::read_to_string(root.join("kernel/core/src/beat_v1_blobs.rs")).map_err(|e| e.to_string())?;
     let blobs_ok = generated == committed.replace("\r\n", "\n")
@@ -2346,7 +2354,7 @@ fn run_blockc_inner(
     for (name, _, _) in specs {
         // Prove these for the host ABI, but blockc never imports them. Keep
         // edits to proof-only crates out of its rustc depfile and binary key.
-        if matches!(name, "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "system_isolation_v1" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2") {
+        if matches!(name, "system_isolation_v1" | "beat_pub_v2_geom" | "beat_pub_v2" | "v1l_cache_audit_v2" | "system_isolation_v2") {
             continue;
         }
         let lib = host_ver_dir.join(format!("lib{name}.rlib"));
@@ -2789,7 +2797,7 @@ fn print_usage() {
          \x20 build [--no-qemu] [--crimson-test]\n\
          \x20 probe-m1b [--no-qemu]\n\
          \x20 spike-ring3 [--no-qemu]\n\
-         \x20 blockc [verify|inspect|bench|all|emit-kernel-blobs <out_rs>|emit-v2-blobs <out_rs>|emit-kernel-tables <v1_rs> <v2_rs>]\n\
+         \x20 blockc [verify|inspect|bench|all|emit-kernel-blobs <out_rs>|emit-v2-blobs <out_rs>|emit-kernel-tables <v1_rs> <v2_rs> [v3_rs]|check-v3|compile-v3 <file>|emit-v3-blobs <out_rs>]\n\
          \x20 seed-check <crate> [--seeds 0,1,2,3,4]\n\
          \x20 verify-step <crate> [--fresh]\n\
          \x20 check-trust <file> [--allow a,b] [--max-asm-lines N] [--ban-std]\n\
@@ -2847,7 +2855,7 @@ fn real_main() -> Result<(), String> {
                 Err(errs.join("\n"))
             }
         }
-        "self-test" => run_self_test(&lock, &root),
+        "self-test" => run_self_test(&lock, &root).and_then(|_|run_blockc(&lock,&root,&["check-v3".into()])),
         "prove" => {
             if rest.iter().any(|a| a == "--fresh") {
                 env::set_var("CREATEOS_FRESH_BUILD", "1");

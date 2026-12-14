@@ -36,6 +36,7 @@ mod span;
 mod v1_tests;
 mod v2_tests;
 mod v2;
+mod v3;
 
 use block_emit::{
     compile_fused_adjacent_x86, emit_block_x86, emit_block_x86_with_plan, fallback_plan,
@@ -406,6 +407,20 @@ mod win_exec {
             || !(2..=4096).contains(&bytes.len()) {
             return Err("V2 block failed independent validation".into());
         }
+        unsafe { run_fixture(bytes,ctx) }
+    }
+
+    // Caller owns all referenced allocations until return. Only locally
+    // emitted and independently validated fixtures may use this trampoline.
+    pub unsafe fn execute_v3(bytes:&[u8],ctx:&[u64;65])->Result<(),String>{
+        let r=validator_v2::validate_block_v2(bytes,512).map_err(|_|"V3 admission")?;
+        if r.byte_len!=bytes.len() || !bytes.ends_with(&[15,11]) || bytes.len()>4096 {
+            return Err("V3 fixture shape".into());
+        }
+        unsafe { run_fixture(bytes,ctx) }
+    }
+
+    unsafe fn run_fixture<T>(bytes:&[u8],ctx:&T)->Result<(),String>{
         let mut arg = DataPage::new()?;
         arg.replace(std::slice::from_ref(ctx))?;
         let page = DataPage::new()?;
@@ -418,7 +433,7 @@ mod win_exec {
             if FlushInstructionCache(GetCurrentProcess(), page.0, bytes.len() - 1) == 0 {
                 return Err("V2 FlushInstructionCache failed".into());
             }
-            let call: unsafe extern "win64" fn(*const crate::v2_tests::AttemptCtxV1L, u64)
+            let call: unsafe extern "win64" fn(*const T, u64)
                 = std::mem::transmute(page.0);
             call(arg.0.cast(), 0xfeed_f00d_dead_beef);
         }
@@ -954,6 +969,7 @@ fn build_workload2() -> (BlockIr, BlockIr) {
 fn cmd_verify() -> Result<(), String> {
     v2_tests::run()?;
     v2::verify()?;
+    v3::verify(true)?;
     for mode in [false, true] {
         if !block_ir_v2::lemma_ir_v2_non_vacuous_grid(mode)
             || !block_ir_v2::lemma_ir_v2_non_vacuous_oob(mode)
@@ -2109,12 +2125,20 @@ fn main() {
         "time-check" => rung3::time_check(rest),
         "emit-kernel-blobs" => kernel_blobs::emit(rest),
         "emit-kernel-tables" => match rest {
+            [v1,v2,v3] if v1!=v2 && v1!=v3 && v2!=v3 => kernel_blobs::emit(std::slice::from_ref(v1))
+                .and_then(|_|v2::emit(std::slice::from_ref(v2))).and_then(|_|v3::emit(v3)),
             [v1, v2] if v1 != v2 => kernel_blobs::emit(std::slice::from_ref(v1))
                 .and_then(|_| v2::emit(std::slice::from_ref(v2))),
-            _ => Err("emit-kernel-tables <v1.rs> <v2.rs> requires two distinct outputs".into()),
+            _ => Err("emit-kernel-tables <v1.rs> <v2.rs> [v3.rs] requires distinct outputs".into()),
         },
         "emit-v2-blobs" => v2::emit(rest),
         "compile-v2" => v2::compile_file(rest),
+        "compile-v3" => v3::file(rest),
+        "check-v3" => v3::verify(false),
+        "emit-v3-blobs" => match rest {
+            [path] => v3::emit(path),
+            _ => Err("emit-v3-blobs <table.rs>".into()),
+        },
         "glass" => cli::cmd_glass(rest),
         "trace" => cli::cmd_trace(rest),
         "inspect" => cmd_inspect(),
@@ -2137,7 +2161,7 @@ fn main() {
                 cmd_bench()
             }),
         other => Err(format!(
-            "unknown blockc subcommand `{other}` (expected: verify | test-lang | test-v1 | check | dump | compile | compile-v2 | run | run-v1 | bench-v1 | time-check | emit-kernel-blobs | emit-v2-blobs | emit-kernel-tables | glass | trace | inspect | bench | all)"
+            "unknown blockc subcommand `{other}` (expected: verify | test-lang | test-v1 | check | dump | compile | compile-v2 | compile-v3 | check-v3 | emit-v3-blobs | run | run-v1 | bench-v1 | time-check | emit-kernel-blobs | emit-v2-blobs | emit-kernel-tables | glass | trace | inspect | bench | all)"
         )),
     };
 

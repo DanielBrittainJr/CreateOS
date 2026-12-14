@@ -19,6 +19,14 @@ static mut MMAP_SIZE_SAVED: usize = 0;
 static mut MMAP_DESC_SIZE_SAVED: usize = 0;
 static BOOT_ACQUIRED: AtomicBool = AtomicBool::new(false);
 
+// Snapshot once before ExitBootServices. Keep the optional bytes out of
+// the BootInfo copied through each boot stage on the guarded stack.
+static STEP12_CFG: crate::KCell<[u8; 64]> = crate::KCell::new();
+
+pub(crate) fn step12_cfg() -> Option<[u8; 64]> {
+    STEP12_CFG.with(|cfg| *cfg)
+}
+
 #[repr(C)]
 struct UefiMemoryDescriptor {
     ty: u32,
@@ -213,6 +221,7 @@ pub(crate) unsafe fn collect_and_exit_boot(
         crate::cpu::log_str("\n");
         step12_cfg = boot_cfg(bs, li);
     }
+    STEP12_CFG.with(|cfg| *cfg = step12_cfg);
 
     let mut gop_raw: *mut c_void = ptr::null_mut();
     let mut fb_base = 0u64;
@@ -279,7 +288,6 @@ pub(crate) unsafe fn collect_and_exit_boot(
             ppsl,
             pixel_format,
         },
-        step12_cfg,
         ecam_base: PhysAddr::new(acpi.ecam_base),
         dmar0_base: PhysAddr::new(acpi.dmar0_base),
         dmar1_base: PhysAddr::new(acpi.dmar1_base),

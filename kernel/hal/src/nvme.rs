@@ -71,7 +71,8 @@ fn ticks(ms: u64) -> u64 {
 unsafe fn poll(bar: u64, mask: u32, value: u32, ms: u64) -> bool {
     let start = rdtsc();
     let budget = ticks(ms);
-    loop {
+    // Also bound emergency shutdown if the timestamp counter stops advancing.
+    for _ in 0..=budget {
         let s = reg(bar, CSTS);
         if s != u32::MAX && s & mask == value {
             return true;
@@ -81,6 +82,7 @@ unsafe fn poll(bar: u64, mask: u32, value: u32, ms: u64) -> bool {
         }
         cpu_pause();
     }
+    false
 }
 fn arm(bar: u64, hz: u64) {
     BAR.store(bar, SeqCst);
@@ -112,9 +114,9 @@ pub(crate) unsafe fn emergency_shutdown_nvme_if_live() {
     }
 }
 
-// Only the pre-VT-d firmware handoff resets EN after SHST. The final
-// driver shutdown leaves EN asserted, including on physical machines.
-pub(crate) unsafe fn quiesce(d: Device, crystal_hz: u64) -> bool {
+// Leave a firmware-enabled controller in shutdown complete until the
+// driver is ready to take over. An aborted boot must not reset it here.
+pub(crate) unsafe fn quiesce(d: Device, crystal_hz: u64, is_hypervisor: bool) -> bool {
     if live() {
         return false;
     }
@@ -129,12 +131,13 @@ pub(crate) unsafe fn quiesce(d: Device, crystal_hz: u64) -> bool {
             emergency_shutdown_nvme_if_live();
             if live() {
                 log_str("NVME_STAGE12_1: SKIPPED firmware shutdown timeout, Ring 3 inhibited\n");
-                crate::cpu::shutdown_or_halt();
+                if is_hypervisor {
+                    crate::cpu::shutdown_or_halt();
+                }
+                crate::cpu::bare_metal_reboot_cf9();
             }
         }
-        if mmio(d.bar, 0, CC, (cc & !0xc001) as u64).is_none() {
-            return false;
-        }
+        return true;
     }
     let to = ((reg(d.bar, 0) >> 24) as u64).max(1) * 500;
     poll(d.bar, 1, 0, to) && reg(d.bar, CC) & 1 == 0
@@ -383,10 +386,18 @@ unsafe fn nvme_init_ro(dev: Device, hz: u64, m: &mut MediaReport) -> Option<Cont
         nsze: 0,
         pages: 0,
     };
-    if reg(bar, CC) & 1 != 0 || reg(bar, CSTS) & 1 != 0 {
+    arm(bar, hz);
+    let cc = reg(bar, CC);
+    if cc & 1 != 0 {
+        // Reset only the shutdown-complete controller handed off by quiesce.
+        if cc == u32::MAX || reg(bar, CSTS) & 12 != 8 {
+            return None;
+        }
+        mmio(bar, stride, CC, (cc & !0xc001) as u64)?;
+    }
+    if !poll(bar, 1, 0, cap.timeout_ms) || reg(bar, CC) & 1 != 0 {
         return None;
     }
-    arm(bar, hz);
     mfence();
     mmio(bar, stride, 0x24, 0x003f003f)?;
     mmio(bar, stride, 0x28, base)?;
@@ -666,7 +677,7 @@ unsafe fn manifest(
     info: &BootInfo,
     meta: PhysRange,
 ) -> Option<(Pack, PackHeader)> {
-    let cfg = match &info.step12_cfg {
+    let cfg = match &crate::uefi::step12_cfg() {
         Some(b) => {
             log_str("STEP12_CFG: loaded_image present\n");
             let cfg = Step12Cfg::parse(b)?;

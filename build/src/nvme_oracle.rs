@@ -187,12 +187,14 @@ impl Fixture {
             } else if pa == 0 || end > 36 << 30 || pa & 4095 != 0 {
                 return Err("BAR outside PD_LOW".into());
             } else if name == TWO {
-                if d[1] & 4 != 0
-                    || mem(pa + 0x14, 1, "w")?[0] & 1 != 0
-                    || mem(pa + 0x1c, 1, "w")?[0] & 1 != 0
-                {
-                    return Err("two-device quarantine".into());
+                // OVMF enables both controllers. Neither is admitted, so both
+                // must remain in normal shutdown without an intervening reset.
+                let cc = mem(pa + 0x14, 1, "w")?[0];
+                let csts = mem(pa + 0x1c, 1, "w")?[0];
+                if d[1] & 0x507 != 0x402 || cc & 0xc001 != 0x4001 || csts & 0xe != 8 {
+                    return Err(format!("two-device quarantine CC={cc:#x} CSTS={csts:#x}"));
                 }
+                println!("  [QMP] quarantine CC={cc:#x} CSTS={csts:#x} EN=1 SHST=2");
             } else if d[1] & 0x507 != 0x406 {
                 return Err("NVMe PCI command readback".into());
             }
@@ -465,6 +467,17 @@ impl Fixture {
         }
         let name = self.image.as_str();
         if matches!(name, HIGH | TWO) {
+            if name == TWO {
+                let other = self.raw.with_file_name("esp-nvme-two-b.raw");
+                if sha256_bytes(&fs::read(other).map_err(io)?) != self.digest
+                    || trace.matches("pci_nvme_mmio_start_success").count() != 2
+                    || trace.matches("pci_nvme_mmio_shutdown_set").count() != 2
+                    || trace.contains("pci_nvme_mmio_stopped")
+                {
+                    return Err("two-device media changed or unexpected controller transition".into());
+                }
+                println!("  [C17] both writable copies unchanged, two shutdowns, no reset");
+            }
             if !log.contains("NVME_STAGE12_1: SKIPPED")
                 || !log.contains("vtd_ro=13")
                 || !log.contains("NVME_VTD: units=0")

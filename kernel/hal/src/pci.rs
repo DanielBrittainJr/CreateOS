@@ -107,6 +107,15 @@ unsafe fn validate_nvme_bar0(
     Some(raw_bar)
 }
 
+// Type 0 and Type 1 share Interrupt Pin at 0x3d. Always request INTx disable,
+// but a function with no pin can read bit 10 back as zero.
+#[inline(always)]
+unsafe fn command_matches(cfg: u64, rb: u16, mask: u16, expected: u16) -> bool {
+    let has_intx = ptr::read_volatile(cfg.wrapping_add(0x3d) as *const u8) != 0;
+    let intx_bit = if has_intx { 0x0400 } else { 0 };
+    rb & (mask | intx_bit) == (expected | intx_bit)
+}
+
 /// Early pre-VT-d PCIe Bus-Master-Enable (BME) clearing + posted-write readback fence
 /// (Daybreak #3 Finding #1). Runs BEFORE VT-d reprogramming so no non-iGPU PCIe requester can
 /// issue in-flight DMA before or during VT-d root-table installation.
@@ -185,7 +194,7 @@ pub(crate) unsafe fn early_clear_pci_bme_with_readback(
                         ptr::write_volatile((cfg.wrapping_add(0x04)) as *mut u16, new_cmd);
                         // Mandatory posted-write flush readback: guarantees config write reached endpoint
                         let rb = ptr::read_volatile((cfg.wrapping_add(0x04)) as *const u16);
-                        if (rb & 0x0404) != 0x0400 {
+                        if !command_matches(cfg, rb, 0x0004, 0) {
                             fatal_halt(
                                 "FATAL: PCIe device refused early CMD.BME clear before VT-d seal\n",
                             );
@@ -227,7 +236,7 @@ pub(crate) unsafe fn early_clear_pci_bme_with_readback(
                 };
                 let dev = crate::nvme::Device { id, bar, cfg };
                 let cmd = (cfg + 4) as *mut u16;
-                if ptr::read_volatile(cmd) & 0x404 != 0x400 {
+                if !command_matches(cfg, ptr::read_volatile(cmd), 0x0004, 0) {
                     continue;
                 }
                 if !split_range_to_4k(
@@ -254,8 +263,8 @@ pub(crate) unsafe fn early_clear_pci_bme_with_readback(
                     );
                 }
                 ptr::write_volatile(cmd, (ptr::read_volatile(cmd) & !0x105) | 0x402);
-                let quiet = ptr::read_volatile(cmd) & 0x507 == 0x402
-                    && crate::nvme::quiesce(dev, crystal_hz);
+                let quiet = command_matches(cfg, ptr::read_volatile(cmd), 0x0107, 0x0002)
+                    && crate::nvme::quiesce(dev, crystal_hz, is_hypervisor);
                 log_str("NVME_EARLY: cfg=");
                 log_hex(cfg);
                 log_str(" bar=");
@@ -364,7 +373,8 @@ pub(crate) unsafe fn seal_pci_and_unmap_ecam(
                     if had_bme || need_intx_dis {
                         let new_cmd = (cmd & !0x0004u16) | 0x0400u16;
                         ptr::write_volatile((cfg.wrapping_add(0x04)) as *mut u16, new_cmd);
-                        if ptr::read_volatile((cfg + 4) as *const u16) & 0x404 != 0x400 {
+                        let rb = ptr::read_volatile((cfg + 4) as *const u16);
+                        if !command_matches(cfg, rb, 0x0004, 0) {
                             fatal_halt("FATAL: PCI command quarantine readback\n");
                         }
                         if had_bme {
@@ -567,7 +577,7 @@ pub(crate) unsafe fn seal_pci_and_unmap_ecam(
                 log_str(" cmd=");
                 log_hex(rb as u64);
                 log_str("\n");
-                if rb & 0x507 != 0x406 {
+                if !command_matches(cfg, rb, 0x0107, 0x0006) {
                     ready = false;
                     break;
                 }

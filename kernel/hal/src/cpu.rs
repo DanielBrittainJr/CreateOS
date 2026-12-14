@@ -532,7 +532,10 @@ pub(crate) unsafe fn fatal_halt(msg: &str) -> ! {
     serial_str(msg);
     maybe_qemu_shutdown();
     try_fatal_display(msg, false);
-    halt_forever();
+    if ptr::read_volatile(ptr::addr_of!(IS_HYPERVISOR_GLOBAL)) {
+        halt_forever();
+    }
+    bare_metal_reboot_cf9();
 }
 
 pub(crate) unsafe fn bare_metal_reboot_cf9() -> ! {

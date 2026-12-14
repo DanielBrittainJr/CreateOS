@@ -280,12 +280,18 @@ pub fn run_60hz_and_144hz_beats(
 /// Verifies `verified/sched.rs` runtime contracts: DAG cycle rejection, duplicate ID rejection,
 /// beat budget over-subscription rejection, Option-A SMI immunity, `n=3` quarantine, and
 /// `LiveSwapSlot` re-admission recovery.
+#[inline(never)]
 pub fn run_sched_self_test(beat_ticks: u64) {
     let budget = if beat_ticks >= 4000 { beat_ticks } else { 4000 };
-    let mut s = match BeatScheduler::new(budget) {
-        Some(v) => v,
+    match BeatScheduler::new(budget) {
+        Some(ref mut s) => check_sched_contracts(s, budget),
         None => halt_with_fatal("FATAL: BeatScheduler::new failed\n"),
-    };
+    }
+}
+
+// Keep test temporaries out of the frame that owns the full scheduler.
+#[inline(never)]
+fn check_sched_contracts(s: &mut BeatScheduler, budget: u64) {
     // 1. Cycle / forward-dependency rejection at slot 0 (deps_mask = 1<<0 is self/forward!)
     let dag_rej = match s.register_domain(99, 1000, 1u16 << 0) {
         Err(SchedErr::InvalidDependency) => true,

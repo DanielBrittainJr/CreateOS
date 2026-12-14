@@ -217,7 +217,6 @@ pub struct BootInfo {
     pub image_base: PhysAddr,
     pub image_size: u64,
     pub gop: GopInfo,
-    pub step12_cfg: Option<[u8;64]>,
     pub ecam_base: PhysAddr,
     pub dmar0_base: PhysAddr,
     pub dmar1_base: PhysAddr,

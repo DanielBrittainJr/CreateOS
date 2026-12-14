@@ -1317,6 +1317,15 @@ pub fn run_qemu_with_host_oracle(
     log_stem: &str,
     timeout: Duration,
 ) -> Result<HostQemuObservation, String> {
+    run_observer(lock,out_dir,esp_subdir,log_stem,timeout,false)
+}
+
+pub(crate) fn run_console(lock:&ToolLock,out_dir:&Path,esp:&str,stem:&str)->Result<(),String> {
+    run_observer(lock,out_dir,esp,stem,Duration::from_secs(70),true).map(|_|())
+}
+
+fn run_observer(lock:&ToolLock, out_dir:&Path, esp_subdir:&str, log_stem:&str,
+    timeout:Duration, console:bool)->Result<HostQemuObservation,String> {
     let esp_dir = out_dir.join(esp_subdir);
     let serial_log = out_dir.join(format!("{log_stem}.log"));
     let int_log = out_dir.join(format!("{log_stem}.int.log"));
@@ -1475,6 +1484,19 @@ pub fn run_qemu_with_host_oracle(
     obs.gdt_base = 0;
     obs.idt_base = 0;
 
+    let mut sent=0;
+    if console {
+        let path=out_dir.join(format!("{log_stem}.ppm"));
+        let mut device=ConsoleProbe{tx:&mut writer,rx:&mut reader,log:&serial_log,sent:0,cursor:0};
+        match device.exercise(&path) {
+            Ok(n)=>sent=n,
+            Err(e)=>{
+                let _=child.kill();
+                let _=child.wait();
+                return Err(e);
+            }
+        }
+    }
     // 2) Wait for genuine QEMU SHUTDOWN event (guest-shutdown)
     let mut shutdown_event_ok = false;
     while start.elapsed() < timeout {
@@ -1592,6 +1614,7 @@ pub fn run_qemu_with_host_oracle(
         if !obs.vtd_root_all_zero {return Err(format!("{esp_subdir} missing deny-all root"));}
         println!("  [QMP] {esp_subdir} vtd_root_all_zero=true");
     }
+    if console { finish_console(&obs,sent)?; }
     Ok(obs)
 }
 
@@ -1835,5 +1858,327 @@ fn inspect_app(v:&V1Tables,phase:u8,xp:&mut impl FnMut(u64,usize)->Result<Vec<u6
     }
     if h!=c.digest||pos!=offset(g+1){return Err("O9 reference digest".into());}
     println!("  O9 app={} after={after} mapped={} page_bytes={checked} scalar={} fuel={} digest={h:016x} PASS",c.name,c.ro+c.rw,c.scalar,c.fuel);
+    Ok(())
+}
+
+// Oracle 13. The script shares the existing Q35 image, QMP transport and
+// shutdown observer. Only the host builds expected rows and reads the GOP.
+#[path = "../../kernel/core/src/console_font.rs"]
+mod console_font;
+
+fn number(line: &str, name: &str) -> Result<u64, String> {
+    let mut values = line
+        .split_ascii_whitespace()
+        .filter_map(|w| w.strip_prefix(name).and_then(|v| v.strip_prefix('=')));
+    let value = values.next().ok_or_else(|| format!("missing {name}: {line}"))?;
+    if values.next().is_some() {
+        return Err(format!("duplicate {name}"));
+    }
+    value.parse().map_err(|_| format!("bad {name}: {value}"))
+}
+fn console_hwm(line: &str) -> Result<u64, String> {
+    let h = number(line, "STEP13_KSTACK_HWM")?;
+    if !(1..=8600).contains(&h) {
+        return Err(format!("STEP13_KSTACK_HWM={h} out of budget"));
+    }
+    Ok(h)
+}
+pub(crate) fn check_console_control() -> Result<(), String> {
+    let p = "CONSOLE_REBOOT_CLEAN restore=ok keys=71 ring_dropped=0";
+    if console_hwm(&format!("{p} STEP13_KSTACK_HWM=8600")) != Ok(8600)
+        || console_hwm(&format!("{p} STEP13_KSTACK_HWM=8601")).is_ok()
+        || console_hwm(p).is_ok()
+    {
+        return Err("N12 stack negative control failed".into());
+    }
+    println!("PASS [N12] 8600 accepted, 8601 and missing STEP13_KSTACK_HWM rejected");
+    Ok(())
+}
+
+struct ConsoleProbe<'a> {
+    tx: &'a mut TcpStream,
+    rx: &'a mut BufReader<TcpStream>,
+    log: &'a Path,
+    sent: u64,
+    cursor: usize,
+}
+
+impl ConsoleProbe<'_> {
+    fn hmp(&mut self, s: &str) -> Result<String, String> {
+        qmp_hmp(self.tx, self.rx, s)
+    }
+    fn action(&mut self, s: &str) -> Result<(), String> {
+        let response = self.hmp(s)?;
+        if !response.trim().is_empty() {
+            return Err(format!("HMP {s}: {response}"));
+        }
+        Ok(())
+    }
+    fn wait(&mut self, tag: &str, limit: u64) -> Result<String, String> {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(limit) {
+            let raw = fs::read(self.log).unwrap_or_default();
+            let tail = raw.get(self.cursor..).ok_or("console log truncated")?;
+            let Some(eol) = tail.iter().rposition(|&b| b == b'\n') else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let text = String::from_utf8_lossy(&tail[..=eol]);
+            for l in text.split_inclusive('\n') {
+                self.cursor += l.len();
+                if l.contains("FATAL") || l.contains("PANIC") {
+                    return Err(l.into());
+                }
+                if l.starts_with("COMMAND_UNKNOWN") {
+                    return Err(format!("input receipt: unknown command before {tag}"));
+                }
+                if l.starts_with(tag) {
+                    return Ok(l.trim_end().to_string());
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Err(format!("console missing {tag}"))
+    }
+    fn key(&mut self, q: &str) -> Result<(), String> {
+        self.action(&format!("sendkey {q} 40"))?;
+        self.sent += 1;
+        thread::sleep(Duration::from_millis(120));
+        Ok(())
+    }
+    fn command(&mut self, s: &str) -> Result<(), String> {
+        for b in s.bytes() {
+            if b == b' ' {
+                self.key("spc")?;
+            } else {
+                self.key(&(b as char).to_string())?;
+            }
+        }
+        self.key("ret")
+    }
+    fn pixels(&mut self, n: usize, skip: usize) -> Result<(), String> {
+        let rows = if skip == 0 { 38 } else { 1 };
+        let mut expected = vec![0x09131fu32; 1280 * 20 * rows];
+        for r in 0..rows {
+            let mut text = |col: usize, s: &str, ink: u32| {
+                for (j, b) in s.bytes().enumerate() {
+                    for (y, bits) in console_font::FONT_8X16[b as usize].iter().enumerate() {
+                        for x in 0..8 {
+                            if bits & (0x80 >> x) != 0 {
+                                expected[(20 * r + 2 + y) * 1280 + (col + j) * 10 + 1 + x] = ink;
+                            }
+                        }
+                    }
+                }
+            };
+            if r == 37 {
+                text(2, "createos> ", 0x52dfda);
+                text(106, &format!("SCROLL  {n} ROWS"), 0x86a5c1);
+                for y in 740..760 {
+                    expected[y * 1280 + 120..y * 1280 + 130].fill(0x52dfda);
+                }
+            } else {
+                text(2, &format!("row {} / {n}", n - 37 + r + skip), 0x86a5c1);
+                text(20, "|", 0x86a5c1);
+                text(24, "scroll", 0x52dfda);
+            }
+        }
+        for (i, chunk) in expected.chunks(8192).enumerate() {
+            let base = 0x80000000usize + 40 * 1280 * 4 + i * 32768;
+            let values = parse_xp_values(&self.hmp(&format!("xp /{}gx {base:#x}", chunk.len() / 2))?);
+            if values.len() * 2 != chunk.len() {
+                return Err("incomplete console xp read".into());
+            }
+            for (j, pixel) in chunk.iter().enumerate() {
+                let got = (values[j / 2] >> (32 * (j % 2))) as u32;
+                if got != *pixel {
+                    let k = i * 8192 + j;
+                    return Err(format!("console pixel mismatch scroll={n} skip={skip} x={} y={} actual={got:#x} expected={pixel:#x}",k%1280,40+k/1280));
+                }
+            }
+        }
+        println!(
+            "  PASS [QMP xp] scroll={n} skip={skip} pixels={} independent glyph comparison",
+            expected.len()
+        );
+        Ok(())
+    }
+    fn idle_mappings(&mut self) -> Result<(), String> {
+        // As in the existing host oracle, ask QEMU to translate in the
+        // active guest context. Check a known present address as a control.
+        self.action("stop")?;
+        let regs = self.hmp("info registers")?;
+        let cr3 = parse_hex_after(&regs, "CR3=")
+            .filter(|v| *v != 0)
+            .ok_or("idle CR3")?;
+        let fb = self.hmp("gva2gpa 0x80000000")?;
+        if parse_hex_after(&fb, "0x") != Some(0x80000000) {
+            return Err(format!("N17 GOP control {fb}"));
+        }
+        for (name, address) in [
+            ("IOAPIC", 0xfec00000u64),
+            ("ECAM", 0xe0000000),
+            ("DMAR", 0xfed90000),
+        ] {
+            if !self.hmp(&format!("gva2gpa {address:#x}"))?.contains("Unmapped") {
+                return Err(format!("N17 {name} mapped at prompt"));
+            }
+        }
+        println!("  PASS [N17] idle CR3={cr3:#x} GOP present IOAPIC ECAM DMAR unmapped");
+        self.action("cont")
+    }
+
+    fn exercise(&mut self, shot: &Path) -> Result<u64, String> {
+        self.wait("STEP12_SOLDIERS: PASS", 25)?;
+        let start = Instant::now();
+        loop {
+            self.action("sendkey shift 40")?;
+            thread::sleep(Duration::from_millis(250));
+            if fs::read_to_string(self.log)
+                .unwrap_or_default()
+                .contains("STEP13_CONSOLE_INTERACTIVE")
+            {
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err("console failed to arm".into());
+            }
+        }
+        self.wait("STEP13_CONSOLE_READY kbd=polled mode=ready ccb_irq1=0 ccb_irq12=0 aux_dis=1 xlat=1 cols=128 rows=38 pitch=1280 fmt=1",2)?;
+        self.wait("STEP13_CONSOLE_INTERACTIVE", 2)?;
+        self.command("info")?;
+        let info = self.wait("INFO mode=ready ", 3)?;
+        if number(&info, "hugepool_free_before")?.checked_sub(2)
+            != Some(number(&info, "hugepool_free_after")?)
+        {
+            return Err(format!("pool accounting {info}"));
+        }
+        let releases = number(&info, "released")?;
+        let keys = number(&info, "key_makes")?;
+        if releases != 4 || keys != self.sent {
+            return Err(format!(
+                "input receipt: info keys={keys}/{} released={releases}/4",
+                self.sent
+            ));
+        }
+        self.wait("STEP13_PROMPT", 2)?;
+        for (cmd, n) in [("scroll", 200), ("scroll 38", 38)] {
+            self.command(cmd)?;
+            let line = self.wait("SCROLL ", 3)?;
+            if number(&line, "n")? != n || number(&line, "presents")? != 1 || number(&line, "copies")? != 0
+            {
+                return Err(format!("bad scroll receipt {line}"));
+            }
+            self.wait("STEP13_PROMPT", 2)?;
+            println!("  {line}");
+            self.pixels(n as usize, 0)?;
+        }
+        for i in 0..2 {
+            self.command("soldiers")?;
+            self.wait("STEP12_SOLDIERS: PASS", 4)?;
+            let line = self.wait("SOLDIERS10K cached=0 digest16=0x5351 ", 2)?;
+            if number(&line, "kstack")? > 8600 {
+                return Err(line);
+            }
+            println!("  {line}");
+            self.wait("STEP13_PROMPT", 2)?;
+            // W4 makes both large bursts fully dirty. A two-line append
+            // moves *clean* rows, which distinguishes raw spans from plan.
+            if i == 0 {
+                self.pixels(38, 2)?;
+            }
+        }
+        self.command("edit")?;
+        self.wait("EDIT_NORMAL key=28 ", 2)?;
+        for (index, (key, mode, code, col, len)) in [
+            ("i", "INSERT", 23, 0, 0),
+            ("h", "INSERT", 35, 1, 1),
+            ("e", "INSERT", 18, 2, 2),
+            ("l", "INSERT", 38, 3, 3),
+            ("l", "INSERT", 38, 4, 4),
+            ("o", "INSERT", 24, 5, 5),
+            ("backspace", "INSERT", 14, 4, 4),
+            ("shift-1", "INSERT", 2, 5, 5),
+            ("esc", "NORMAL", 1, 5, 5),
+            ("h", "NORMAL", 35, 4, 5),
+            ("left", "NORMAL", 75, 3, 5),
+            ("right", "NORMAL", 77, 4, 5),
+            ("l", "NORMAL", 38, 5, 5),
+            ("esc", "NORMAL", 1, 5, 5),
+            ("esc", "NORMAL", 1, 5, 5),
+            ("esc", "NORMAL", 1, 5, 5),
+            ("shift-semicolon", "COLON", 39, 5, 5),
+            ("q", "QUIT", 16, 5, 5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if matches!(index, 2 | 5 | 7 | 11 | 14) {
+                self.action("mouse_move 4 -3")?;
+            }
+            self.key(key)?;
+            let line = self.wait("EDIT_", 2)?;
+            if line != format!("EDIT_{mode} key={code} row=0 col={col} line0_len={len}") {
+                return Err(format!("editor {key}: {line}"));
+            }
+        }
+        self.key("ret")?;
+        let line = self.wait("EDIT_EXIT_OK ", 2)?;
+        if line != "EDIT_EXIT_OK line0=\"hell!\"" {
+            return Err(line);
+        }
+        self.wait("STEP13_PROMPT", 2)?;
+        println!("  PASS [N15 N16] Esc x3 stayed in editor, 5 mouse movements, {line}");
+        self.idle_mappings()?;
+        let file = shot.to_str().ok_or("invalid screenshot path")?.replace('\\', "/");
+        self.action(&format!("screendump \"{file}\""))?;
+        let screen = fs::read(shot).map_err(|e| e.to_string())?;
+        if !screen.starts_with(b"P6\n1280 800\n255\n") || screen.len() != 16 + 1280 * 800 * 3 {
+            return Err(format!("bad QMP screenshot {} bytes", screen.len()));
+        }
+        println!("  QMP screendump {file}");
+        self.command("reboot")?;
+        Ok(self.sent)
+    }
+}
+
+fn finish_console(obs: &HostQemuObservation, sent: u64) -> Result<(), String> {
+    if !obs.shutdown_event_ok
+        || !obs.clean_exit
+        || obs.serial_diag.contains("FATAL")
+        || obs.serial_diag.contains("PANIC")
+    {
+        return Err("console did not shut down cleanly".into());
+    }
+    let mut lines = obs.serial_diag.lines();
+    let info = lines.find(|l| l.starts_with("INFO ")).ok_or("missing info")?;
+    let before = number(info, "hugepool_free_before")?;
+    let scroll = lines
+        .find(|l| l.starts_with("SCROLL n=200 "))
+        .ok_or("missing scroll")?;
+    let line = lines
+        .find(|l| l.starts_with("CONSOLE_REBOOT_CLEAN restore=ok "))
+        .ok_or("missing clean reboot")?;
+    console_hwm(line)?;
+    if number(line, "keys")? != sent || number(line, "ring_dropped")? != 0 {
+        return Err(format!("console keys expected {sent}: {line}"));
+    }
+    let pool = lines
+        .find(|l| l.starts_with("STEP13_POOL_RETURN "))
+        .ok_or("missing pool return")?;
+    if number(pool, "before")? != before
+        || number(pool, "free")? != before
+        || !lines.any(|l| l.starts_with("KERNEL_PT_SWEEP_FINAL: OK "))
+    {
+        return Err("missing pool reclaim or final sweep".into());
+    }
+    println!("  {line}\n  {pool} final_sweep=ok guest_shutdown=true");
+    let p95 = number(line, "p95")?;
+    let total = number(scroll, "total_us")?;
+    if p95 > 500 || total > 5000 {
+        return Err(format!(
+            "console time gate typing p95={p95}/500 scroll={total}/5000 us"
+        ));
+    }
     Ok(())
 }

@@ -37,6 +37,7 @@ pub mod uefi;
 mod iommu;
 mod nvme;
 mod fb;
+pub mod kbd;
 
 // The pinned MSVC libcore packages all panic paths in one object. Its bounds
 // diagnostic brings in an SSE formatter even though our panic handler ignores

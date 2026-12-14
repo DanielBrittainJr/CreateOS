@@ -131,7 +131,8 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
     let bars = crate::beat_v1l::run(&mut rt, ticks);
     rt.nvme_stage12();
     let soldiers = crate::beat_v1l::run_step12_soldiers_10k(&mut rt, ticks);
-    finish_boot(&mut rt, hostile, &bars, soldiers)
+    let reboot = crate::console::run(&mut rt);
+    finish_boot(&mut rt, hostile, &bars, soldiers, reboot)
 }
 
 // Release all the boot and quarantine temporaries before interpreter recursion.
@@ -347,7 +348,7 @@ fn prepare_runtime(kstack_sealed: KStackSealed, ks_rep: KStackReport)
 
 #[inline(never)]
 fn finish_boot(rt: &mut kernel_hal::types::KernelRuntime, hostile: crate::selftest::HostileSuiteReport,
-    bars: &crate::beat_v1l::Bars, soldiers: (u64,u64,u64,u16)) -> ! {
+    bars: &crate::beat_v1l::Bars, soldiers: (u64,u64,u64,u16), reboot: bool) -> ! {
     // Final post-Step-12 exhaustive 4-level Kernel CR3 sweep (VA==PA identity, zero W^X aliasing,
     // ECAM/DMAR/IOAPIC P=0, GDT/IDT/XSAVE/all VT-d pages S_RO)!
     let final_sweep = rt.audit_final_kernel_cr3();
@@ -367,6 +368,10 @@ fn finish_boot(rt: &mut kernel_hal::types::KernelRuntime, hostile: crate::selfte
     log_dec(rt.spurious_irq_count());
     log_str("\n=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===\n");
 
+    if reboot {
+        if rt.info().features.is_hypervisor { shutdown_or_halt(); }
+        hold_and_cold_reboot(rt.timer_report().tsc_hz);
+    }
     let third = media_rows(rt, soldiers);
     // Step 13: Bare-metal optical telemetry bar + clean CF9 cold reboot (or QEMU shutdown)
     if !rt.info().features.is_hypervisor {

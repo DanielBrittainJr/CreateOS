@@ -23,4 +23,6 @@ mod beat_v1_blobs;
 #[allow(dead_code)]
 mod beat_v1l_flagship_blobs;
 pub mod boot;
+mod console;
+mod console_font;
 pub mod selftest;

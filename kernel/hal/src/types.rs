@@ -2207,3 +2207,118 @@ pub struct MediaReport {
     pub kat: bool,
     pub complete: bool,
 }
+
+// The backing allocations are uniquely pinned for the lifetime of this call.
+// Only byte/integer scratch is zero-initialized. Construct the opaque verified
+// values in their own fields before forming the first typed reference.
+#[repr(C, align(64))]
+pub struct ConsoleMemory {
+    pub band: [u32; 3840 * 40],
+    pub meta: term_grid::GridMeta,
+    pub tracker: term_dirty::DirtyTracker,
+    pub spans: [term_dirty::DirtySpan; 256],
+    pub plan: [term_dirty::DirtySpan; 256],
+    pub sync: term_fb::FbSync,
+    pub keys: crate::kbd::Keyboard,
+    pub command: [u8; 192],
+    pub lines: [[u8; 192]; 58],
+    pub history: [[u8; 128]; 8],
+    pub history_len: usize,
+    pub lengths: [u16; 58],
+    pub previous: [u8; 192],
+    pub samples: [u64; 256],
+    pub sorted: [u64; 256],
+    pub hud: [u8; 192],
+    pub before: usize,
+    pub after: usize,
+}
+
+const _: () = assert!(core::mem::size_of::<ConsoleMemory>() <= HUGE_PAGE_BYTES as usize);
+const _: () =
+    assert!(core::mem::size_of::<term_grid::Cell>() * term_grid::GRID_CAP * 2 == HUGE_PAGE_BYTES as usize);
+
+fn protected_free() -> usize {
+    HUGE_POOL.with(|cell| {
+        let p = cell.as_ref().unwrap();
+        (0..MAX_POOL_CHUNKS)
+            .filter(|&i| matches!(p.inspect(i), Some((_, PoolZone::ProtectedPool, ChunkState::Free))))
+            .count()
+    })
+}
+
+fn slab_base(data: &HugeData) -> u64 {
+    HUGE_POOL.with(|cell| cell.as_ref().unwrap().pinned_range(&data.pin).unwrap().base)
+}
+
+impl KernelRuntime {
+    // Pins never escape and the pool cell is free during the entire callback.
+    #[inline(never)]
+    pub fn with_console(
+        &mut self,
+        session: fn(&mut Self, &mut ConsoleMemory, &mut [term_grid::Cell], &mut [term_grid::Cell]) -> bool,
+    ) -> bool {
+        crate::nvme::require_inactive();
+        let before = protected_free();
+        if before < 2 {
+            crate::cpu::log_str("STEP13_CONSOLE_SKIP pool\n");
+            return false;
+        }
+        let g = self.info().gop;
+        if crate::fb::bytes(&g).is_none() || g.h_res < 400 || g.v_res < 240 || g.ppsl > 8192 {
+            crate::cpu::log_str("STEP13_CONSOLE_SKIP dimensions\n");
+            return false;
+        }
+        let words = HUGE_PAGE_BYTES as usize / 8;
+        let a = self.huge_stage(words, |_| {});
+        let b = self.huge_stage(words, |_| {});
+        let after = protected_free();
+        // SAFETY: fresh, zeroed, 2 MiB aligned ProtectedPool ranges. Neither
+        // pin nor index is available to session. Cell contains integers only.
+        let result = unsafe {
+            let m = slab_base(&b) as *mut ConsoleMemory;
+            if init_console(m, g, before, after) {
+                let cells = core::slice::from_raw_parts_mut(
+                    slab_base(&a) as *mut term_grid::Cell,
+                    2 * term_grid::GRID_CAP,
+                );
+                let (live, committed) = cells.split_at_mut(term_grid::GRID_CAP);
+                session(self, &mut *m, live, committed)
+            } else {
+                crate::cpu::log_str("STEP13_CONSOLE_SKIP fit\n");
+                false
+            }
+        };
+        self.huge_release(b);
+        self.huge_release(a);
+        crate::cpu::log_str("STEP13_POOL_RETURN before=");
+        crate::cpu::log_dec(before as u64);
+        crate::cpu::log_str(" free=");
+        crate::cpu::log_dec(protected_free() as u64);
+        crate::cpu::log_str("\n");
+        result
+    }
+
+    pub fn blit_hud_glyph(&self, band: &[u32], x: usize, y: usize) {
+        crate::fb::blit_hud_glyph(&self.info().gop, band, x, y);
+    }
+
+    pub fn blit_band(&self, pixels: &[u32], y0: u32, y1: u32) -> bool {
+        crate::fb::blit_band(&self.info().gop, pixels, y0, y1)
+    }
+}
+
+// Release constructor temporaries before calling the command loop.
+#[inline(never)]
+unsafe fn init_console(m: *mut ConsoleMemory, g: GopInfo, before: usize, after: usize) -> bool {
+    ptr::addr_of_mut!((*m).meta).write(term_grid::GridMeta::new());
+    ptr::addr_of_mut!((*m).tracker).write(term_dirty::DirtyTracker::new());
+    ptr::addr_of_mut!((*m).keys).write(crate::kbd::Keyboard::empty());
+    ptr::addr_of_mut!((*m).before).write(before);
+    ptr::addr_of_mut!((*m).after).write(after);
+    if let Some(sync) = term_fb::FbSync::init(g.h_res, g.v_res, g.ppsl, 10, 20, 40, 58, 192) {
+        ptr::addr_of_mut!((*m).sync).write(sync);
+        true
+    } else {
+        false
+    }
+}

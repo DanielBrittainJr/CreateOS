@@ -1,0 +1,267 @@
+//! BSP-only i8042 adapter. The verified machines own the write sequence.
+use crate::cpu::{inb, outb, pause_spin, rdtsc_serialized, read_smi_count};
+use kbd_ps2::{
+    I8042Init, I8042Restore, IoCmd, KeyAction, KeyEvent, KeyRing, RestoreStage, ScancodeState, Stage, CAP,
+    MAX_DRAIN, MAX_IBF_SPINS,
+};
+
+pub const POLL_PERIOD_US: u64 = 1_000;
+const STATUS: u16 = 0x64;
+const DATA: u16 = 0x60;
+fn now() -> u64 {
+    rdtsc_serialized().raw()
+}
+fn status() -> u8 {
+    unsafe { inb(STATUS) }
+}
+fn read() -> u8 {
+    unsafe { inb(DATA) }
+}
+
+// ReadData acknowledges the single sample passed to step.
+fn issue(cmd: IoCmd) {
+    match cmd {
+        IoCmd::WriteCmd(c) => unsafe { outb(STATUS, c) },
+        IoCmd::WriteData(v) => unsafe { outb(DATA, v) },
+        IoCmd::Wait => pause_spin(),
+        _ => {}
+    }
+}
+
+pub struct Keyboard {
+    state: ScancodeState,
+    ring: KeyRing,
+    timestamps: [u64; CAP],
+    smi: [u64; CAP],
+    hv: bool,
+    head: usize,
+    tail: usize,
+    held: [u64; 4],
+    prefix: u8,
+    stage: Stage,
+    orig: u8,
+    timeout: u64,
+    ccb: u8,
+    pub reboot: bool,
+    pub bus_ff: u64,
+    pub aux_discarded: u64,
+    pub err_discarded: u64,
+    pub key_makes: u64,
+    pub released: u64,
+    pub mod_makes: u64,
+    pub ring_dropped: u64,
+    pub smi_delta: u64,
+    #[cfg(plant_kbd_drop)]
+    clean: u64,
+}
+
+impl Keyboard {
+    pub(crate) fn empty() -> Self {
+        Self {
+            state: ScancodeState::new(),
+            ring: KeyRing::new(),
+            timestamps: [0; CAP],
+            smi: [0; CAP],
+            hv: true,
+            head: 0,
+            tail: 0,
+            held: [0; 4],
+            prefix: 0,
+            stage: Stage::Probe,
+            orig: 0,
+            timeout: 0,
+            ccb: 0,
+            reboot: false,
+            bus_ff: 0,
+            aux_discarded: 0,
+            err_discarded: 0,
+            key_makes: 0,
+            released: 0,
+            mod_makes: 0,
+            ring_dropped: 0,
+            smi_delta: 0,
+            #[cfg(plant_kbd_drop)]
+            clean: 0,
+        }
+    }
+
+    pub fn start(&mut self, hz: u64, hv: bool) {
+        if self.stage != Stage::Probe {
+            return;
+        }
+        self.hv = hv;
+        self.timeout = hz / 50;
+        let before = read_smi_count(hv);
+        for _ in 0..1_000 {
+            let _ = status();
+        }
+        self.smi_delta = read_smi_count(hv).wrapping_sub(before);
+        let mut init = I8042Init::new();
+        let mut since = now();
+        let (mut count, mut spins) = (0u32, 0u32);
+        loop {
+            let old = init.stage();
+            let s = status();
+            let hit = now().wrapping_sub(since) >= self.timeout;
+            // Never consume a byte after a bound, or on a floating bus.
+            let take = matches!(old, Stage::DrainPre | Stage::DrainPost | Stage::ReadCfgWait)
+                && !hit
+                && spins < MAX_IBF_SPINS
+                && count < MAX_DRAIN
+                && s != 0xff
+                && s & 1 != 0;
+            let d = if take { read() } else { 0 };
+            let sampled = if s == 0xff && old != Stage::Probe {
+                s & !1
+            } else {
+                s
+            };
+            let cmd = init.step(sampled, d, hit);
+            if let IoCmd::WriteData(v) = cmd {
+                self.ccb = v;
+            }
+            issue(cmd);
+            if cmd == IoCmd::Done {
+                break;
+            }
+            if init.stage() != old {
+                since = now();
+                count = 0;
+                spins = 0;
+            } else if cmd == IoCmd::ReadData {
+                count += 1;
+            } else {
+                spins += 1;
+            }
+        }
+        self.stage = init.stage();
+        self.orig = init.saved();
+    }
+
+    pub fn mode(&self) -> &'static str {
+        match self.stage {
+            Stage::Ready => "ready",
+            Stage::PollOnly => "pollonly",
+            _ => "absent",
+        }
+    }
+    pub fn config(&self) -> u8 {
+        self.ccb
+    }
+
+    pub fn restore(&mut self) -> &'static str {
+        if self.stage != Stage::Ready {
+            return "skip";
+        }
+        let mut r = I8042Restore::new(self.orig);
+        let mut since = now();
+        loop {
+            let old = r.stage();
+            let s = status();
+            let cmd = r.step(s, 0, now().wrapping_sub(since) >= self.timeout);
+            issue(cmd);
+            if r.stage() != old {
+                since = now();
+            }
+            match r.stage() {
+                RestoreStage::Complete => return "ok",
+                RestoreStage::Timeout => return "timeout",
+                _ => {}
+            }
+        }
+    }
+
+    // Return true only for a fresh make, including a modifier. This shadow
+    // tracks releases for idle timing only. The decoder alone chooses actions.
+    pub fn poll(&mut self) -> bool {
+        if self.stage == Stage::Absent {
+            return false;
+        }
+        let mut fresh = false;
+        for _ in 0..16 {
+            let s = status();
+            if s == 0xff {
+                self.bus_ff += 1;
+                break;
+            }
+            if s & 1 == 0 {
+                break;
+            }
+            let t = now();
+            let d = read();
+            let smi = read_smi_count(self.hv);
+            #[cfg(plant_kbd_drop)]
+            if s & 0xe0 == 0 {
+                self.clean += 1;
+                if self.clean % 8 == 0 {
+                    continue;
+                }
+            }
+            let action = self.state.feed_byte(s, d);
+            if s & 32 != 0 {
+                self.aux_discarded += 1;
+                continue;
+            }
+            if s & 192 != 0 {
+                self.err_discarded += 1;
+                self.prefix = 0;
+                continue;
+            }
+            if self.prefix >= 2 {
+                self.prefix = if self.prefix == 6 { 0 } else { self.prefix + 1 };
+                continue;
+            }
+            let ext = self.prefix == 1;
+            if !ext && (d == 0xe0 || d == 0xe1) {
+                self.prefix = if d == 0xe0 { 1 } else { 2 };
+                continue;
+            }
+            self.prefix = 0;
+            let id = (d & 127) as usize + (ext as usize) * 128;
+            let word = &mut self.held[id / 64];
+            let bit = 1u64 << (id % 64);
+            if d >= 128 {
+                if *word & bit != 0 && !matches!(d & 127, 0x2a | 0x36 | 0x1d | 0x38 | 0x3a) {
+                    self.released += 1;
+                }
+                *word &= !bit;
+                continue;
+            }
+            let first = *word & bit == 0;
+            *word |= bit;
+            match action {
+                KeyAction::Key(ev) => {
+                    fresh |= first;
+                    self.key_makes += 1;
+                    if self.ring.push(ev) {
+                        self.timestamps[self.tail] = t;
+                        self.smi[self.tail] = smi;
+                        self.tail = (self.tail + 1) % CAP;
+                    } else {
+                        self.ring_dropped += 1;
+                    }
+                }
+                KeyAction::Reboot => {
+                    self.key_makes += 1;
+                    self.reboot = true;
+                    break;
+                }
+                KeyAction::Ignored => {
+                    if matches!(d, 0x1d | 0x38) || (!ext && matches!(d, 0x2a | 0x36 | 0x3a)) {
+                        self.mod_makes += 1;
+                        fresh |= first;
+                    }
+                }
+            }
+        }
+        fresh
+    }
+
+    pub fn pop(&mut self) -> Option<(KeyEvent, u64, u64)> {
+        let event = self.ring.pop()?;
+        let stamp = self.timestamps[self.head];
+        let smi = self.smi[self.head];
+        self.head = (self.head + 1) % CAP;
+        Some((event, stamp, smi))
+    }
+}

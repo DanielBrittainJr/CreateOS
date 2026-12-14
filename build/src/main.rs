@@ -581,7 +581,7 @@ fn build_kernel_variant(
     for (cname, rpath) in rlibs {
         if !matches!(
             cname.as_str(),
-            "boot_guards" | "ptable" | "cap_pt" | "vtd" | "sha256" | "huge_pool" | "vtd_nvme" | "nvme_ro" | "sha256_stream" | "airlock_pack"
+            "kbd_ps2" | "term_grid" | "term_dirty" | "term_fb" | "boot_guards" | "ptable" | "cap_pt" | "vtd" | "sha256" | "huge_pool" | "vtd_nvme" | "nvme_ro" | "sha256_stream" | "airlock_pack"
                 | "validator" | "sched" | "sys_gov" | "beat_pub" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2"
         ) {
             continue;
@@ -641,7 +641,7 @@ fn build_kernel_variant(
         .filter(|p| *p != &core_root)
         .cloned()
         .collect();
-    for cname in ["huge_pool", "vtd_nvme", "nvme_ro", "sha256_stream", "airlock_pack", "boot_guards", "slots", "sha256", "cap_pt", "validator", "sched", "beat_pub", "beat_pub_v2_geom", "beat_pub_v2", "block_ir_v1"] {
+    for cname in ["kbd_ps2", "term_grid", "term_dirty", "term_fb", "huge_pool", "vtd_nvme", "nvme_ro", "sha256_stream", "airlock_pack", "boot_guards", "slots", "sha256", "cap_pt", "validator", "sched", "beat_pub", "beat_pub_v2_geom", "beat_pub_v2", "block_ir_v1"] {
         if let Some(rpath) = rlibs.get(cname) {
             core_args.push("--extern".into());
             core_args.push(format!("{cname}={}", rpath.display()));
@@ -973,8 +973,7 @@ fn run_pipeline_inner(
             .map_err(|e| format!("ECS register verified/{name} failed: {e:?}"))?;
         os_job_by_name.insert((*name).to_string(), (jid, out_fid));
         // Keep proof-only crates out of both kernel manifests.
-        if !matches!(*name, "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_q16_v2" | "block_rewrite_v2"
-            | "term_grid" | "term_dirty" | "term_fb" | "kbd_ps2") {
+        if !matches!(*name, "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_q16_v2" | "block_rewrite_v2") {
             os_job_ids.push(jid);
             os_rlib_fids.push(out_fid);
         }
@@ -1407,8 +1406,7 @@ fn run_pipeline_inner(
             counts.push((cname.to_string(), r.verified_count));
             // Only this map flows to build_kernel_variant, including the final
             // EFI depfile inputs. Proof snapshots use counts and os_ver_out.
-            if !matches!(cname, "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_q16_v2" | "block_rewrite_v2"
-                | "term_grid" | "term_dirty" | "term_fb" | "kbd_ps2") {
+            if !matches!(cname, "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_q16_v2" | "block_rewrite_v2") {
                 rlibs.insert(cname.to_string(), os_ver_out.join(format!("lib{cname}.rlib")));
             }
         }
@@ -1739,8 +1737,9 @@ fn run_pipeline_inner(
             entry_no_unsafe_v.len()
         ));
     }
+    console_sources(core_rs_files.iter().chain(&hal_rs_files).chain(std::iter::once(&kernel_src)).cloned())?;
     const MAX_ASM_LINES: usize = 305;
-    let k_trust_ok = hal_violations.is_empty() && hal_asm_total <= MAX_ASM_LINES;
+    let k_trust_ok = hal_violations.is_empty() && hal_asm_total <= MAX_ASM_LINES && hal_asm_total == 299;
     run_gated(&mut source_gate, k_trust_ok)?;
     if !k_trust_ok {
         return Err(format!(
@@ -2227,6 +2226,41 @@ fn run_pipeline_inner(
             result?;
             println!("PASS [{tag}] {esp} slot={slot} image_sha256={} ({}/12)",to_hex(&digest),slot+1);
         }
+
+        qmp_oracle::check_console_control()?;
+        let mut images=vec![efi_bytes_sha];
+        for (name,esp,cfg,reason) in [
+            ("N13","esp-console-stale","plant_console_scroll_stale","console pixel mismatch scroll=38 skip=2 "),
+            ("N14","esp-console-drop","plant_kbd_drop","input receipt: "),
+        ] {
+            let (efi,map)=build_kernel_variant(lock,root,&out_dir,&rlibs,esp,&[cfg],&cache_dir,&mut metrics)?;
+            let digest=sha256_file_bytes(&efi).map_err(|e|e.to_string())?;
+            let code=audit_efi_disasm(lock,&efi,0,true)?;
+            let frames=inspect_efi_stack(&efi,4096)?;
+            if images.contains(&digest) || !code.simd_hits.is_empty() || !code.banned_priv_hits.is_empty()
+                || code.kpti_xrstor64_count!=1 || code.text_xsetbv_count!=1 ||
+                !(1..=4096).contains(&code.kpti_vsize.unwrap_or(0)) || !frames.violations.is_empty()
+                || check_map_no_cxx_frame_handler(&map).is_err() {
+                return Err(format!("{name} binary gate or image identity"));
+            }
+            images.push(digest);
+            let test=qmp_oracle::run_console(lock,&out_dir,esp,&format!("qemu-{esp}"));
+            metrics.qemu_runs+=1;
+            let rejection=test.err().unwrap_or_default();
+            let same=sha256_file_bytes(&efi).map_err(|e|e.to_string())?==digest;
+            let ok=same && rejection.starts_with(reason);
+            run_gated(&mut supplemental,ok)?;
+            if !ok {return Err(format!("{name} missing targeted refusal: {rejection}"));}
+            println!("PASS [{name}] image_sha256={} max_frame={} refused: {rejection}",
+                to_hex(&digest),frames.max_single_frame_bytes);
+        }
+        let live=qmp_oracle::run_console(lock,&out_dir,"esp","qemu-console");
+        metrics.qemu_runs+=1;
+        let same=sha256_file_bytes(&efi_out).map_err(|e|e.to_string())?==efi_bytes_sha;
+        run_gated(&mut supplemental,live.is_ok() && same)?;
+        live?;
+        if !same {return Err("Oracle 13 release image drift".into());}
+        println!("PASS [Host Oracle #13] release image_sha256={}",to_hex(&efi_bytes_sha));
     } else {
         println!("=== [5/6] QEMU Host-Oracle Suite Skipped (--no-qemu) ===");
     }
@@ -2265,7 +2299,7 @@ fn run_pipeline_inner(
     let final_efi_key = digest_to_key(
         &sha256_file_bytes(&efi_out).map_err(|e| format!("final hash failed: {e}"))?,
     );
-    let required_extra = if run_qemu { 5 } else { 3 };
+    let required_extra = if run_qemu { 8 } else { 3 };
     let extra_ok = supplemental.slot_count() == required_extra
         && can_publish(&source_gate, source_key, 1, &supplemental, final_efi_key, 1);
     println!("  Additional EFI checks={} (blocking={})",supplemental.slot_count(),supplemental.blocking_count());
@@ -2911,6 +2945,7 @@ fn print_usage() {
          \x20 self-test\n\
          \x20 prove\n\
          \x20 map\n\
+         \x20 console-check\n\
          \x20 build [--no-qemu] [--crimson-test]\n\
          \x20 probe-m1b [--no-qemu]\n\
          \x20 spike-ring3 [--no-qemu]\n\
@@ -2962,6 +2997,21 @@ fn real_main() -> Result<(), String> {
     let lock = ToolLock::load(&lock_path, &canon_lock_path)?;
 
     match cmd {
+        "console-check" => {
+            let errors=lock.check_all();
+            if !errors.is_empty() {return Err(errors.join("\n"));}
+            let out=root.join("out");
+            let path=out.join("esp/EFI/BOOT/BOOTX64.EFI");
+            let before=sha256_file_bytes(&path).map_err(|e|e.to_string())?;
+            println!("Oracle 13 standalone image_sha256={}",to_hex(&before));
+            qmp_oracle::check_console_control()?;
+            qmp_oracle::run_console(&lock,&out,"esp","qemu-console")?;
+            if sha256_file_bytes(&path).map_err(|e|e.to_string())?!=before {
+                return Err("release image changed".into());
+            }
+            println!("PASS [Host Oracle #13] standalone");
+            Ok(())
+        }
         "map" => print_live_map(&root),
         "check-lock" => {
             let errs = lock.check_all();
@@ -3113,4 +3163,66 @@ fn main() {
         eprintln!("ERROR: {e}");
         process::exit(1);
     }
+}
+
+// Syntactic ratchet over the same source set as Rule E8. Restrict every
+// byte-port caller outside kbd.rs to the existing literal or COM ports.
+fn console_sources(files: impl Iterator<Item = PathBuf>) -> Result<(), String> {
+    let mut pair = false;
+    let mut fallback = 0;
+    for file in files {
+        let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        let clean: String = text
+            .lines()
+            .map(|s| s.split("//").next().unwrap())
+            .flat_map(str::chars)
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let short = file.file_name().and_then(|p| p.to_str()).unwrap_or("");
+        if clean.contains("pack_dirty") || clean.contains("plan_frame") {
+            let bad = || format!("console pack/plan source gate {}", file.display());
+            if !file.ends_with("core/src/console.rs")
+                || pair
+                || clean.matches("pack_dirty").count() != 1
+                || clean.matches("plan_frame").count() != 1
+            {
+                return Err(bad());
+            }
+            let body = clean
+                .split_once("fnpresent(")
+                .ok_or_else(bad)?
+                .1
+                .split("fn")
+                .next()
+                .unwrap();
+            if !body.replace(",)",")").contains("m.tracker.pack_dirty(self.live,self.committed,&mutm.spans);letstats=m.sync.plan_frame(&m.meta,&m.spans,&mutm.plan);") {
+                return Err(bad());
+            }
+            pair = true;
+        }
+        if file.ends_with("hal/src/kbd.rs") {
+            continue;
+        }
+        for op in ["inb(", "outb(", "outw("] {
+            for call in clean.split(op).skip(1) {
+                let port = call.split([',', ')']).next().unwrap();
+                match (short, port) {
+                    ("cpu.rs", "0x64") if op == "outb(" && call.starts_with("0x64,0xFE);") => fallback += 1,
+                    (
+                        "cpu.rs",
+                        "port:u16" | "0x604" | "0xCF9" | "COM1" | "COM1+0" | "COM1+1" | "COM1+2" | "COM1+3"
+                        | "COM1+4" | "COM1+5" | "COM1+7",
+                    )
+                    | ("apic.rs", "0xA1" | "0x21" | "0x61" | "0x43" | "0x42")
+                    | ("types.rs", "0x2fb" | "0x2fd" | "0x2f8") => {}
+                    _ => return Err(format!("unexpected port {port} in {}", file.display())),
+                }
+            }
+        }
+    }
+    if !pair || fallback != 1 {
+        return Err("missing console pair or CPU reboot fallback".into());
+    }
+    println!("PASS [C1 C3] i8042 byte ports confined to kbd + existing reset, one ordered pack/plan pair in present");
+    Ok(())
 }

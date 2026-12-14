@@ -227,3 +227,53 @@ pub(crate) unsafe fn draw(
         rdtsc_serialized().raw().wrapping_sub(blit),
     ))
 }
+
+// Packed, write-back scratch. Do not transfer pitch padding or ever
+// form a reference into WC memory. The caller fences the whole frame.
+#[inline(never)]
+pub(crate) fn blit_band(g: &GopInfo, pixels: &[u32], y0: u32, y1: u32) -> bool {
+    if bytes(g).is_none() || y0 >= y1 || y1 > g.v_res || y1 - y0 > 40 {
+        return false;
+    }
+    let width = g.h_res as usize;
+    let count = (y1 - y0) as usize * width;
+    if pixels.len() < count {
+        return false;
+    }
+    let pitch = g.ppsl as usize;
+    // bytes() checks pitch * v_res * 4 <= fb_size and aperture end.
+    unsafe {
+        let dst = (g.fb_base.raw() as *mut u32).add(y0 as usize * pitch);
+        if pitch == width {
+            crate::memcpy(dst.cast(), pixels.as_ptr().cast(), count * 4);
+        } else {
+            for line in 0..(y1 - y0) as usize {
+                crate::memcpy(
+                    dst.add(line * pitch).cast(),
+                    pixels.as_ptr().add(line * width).cast(),
+                    width * 4,
+                );
+            }
+        }
+    }
+    true
+}
+
+// The HUD has fixed cell positions and colors. Replace all 8x16 pixels
+// of each changed glyph (including background) directly from band scratch.
+pub(crate) fn blit_hud_glyph(g: &GopInfo, band: &[u32], x: usize, y: usize) {
+    let w = g.h_res as usize;
+    if bytes(g).is_none() || x > w - 8 || y > 24 || band.len() < w * 40 {
+        return;
+    }
+    unsafe {
+        let dst = g.fb_base.raw() as *mut u32;
+        for r in y..y + 16 {
+            crate::memcpy(
+                dst.add(r * g.ppsl as usize + x).cast(),
+                band.as_ptr().add(r * w + x).cast(),
+                32,
+            );
+        }
+    }
+}

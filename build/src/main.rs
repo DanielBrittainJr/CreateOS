@@ -32,6 +32,14 @@ const ISA_V3_DEPS: &[&str] = &["sha256", "validator", "validator_v2"];
 const OPS_V3_DEPS: &[&str] = &[
     "block_ir_v1", "sha256", "validator", "validator_v2", "block_ir_v3", "block_emit_v3_isa",
 ];
+const CTRL_V3_DEPS: &[&str] = &[
+    "block_ir_v1", "sha256", "validator", "validator_v2", "block_ir_v3", "block_emit_v3_isa",
+    "block_emit_v3_ops",
+];
+const SEM_V3_DEPS: &[&str] = &[
+    "block_ir_v1", "sha256", "validator", "validator_v2", "block_ir_v3", "block_emit_v3_isa",
+    "block_emit_v3_ops", "block_emit_v3_ctrl",
+];
 const ISA_V2_DEPS: &[&str] = &["sha256", "validator"];
 const OPS_V2_DEPS: &[&str] = &[
     "sha256", "validator", "block_ir_v1", "block_ir_v2", "block_emit_v1", "block_emit_v2_isa",
@@ -852,7 +860,7 @@ fn run_pipeline_inner(
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), floor("build/cost_gate")?),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), floor("build/ecs_graph")?),
     ];
-    let os_verified_crates: [OsCrate; 31] = [
+    let os_verified_crates: [OsCrate; 33] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), floor("boot_guards")?, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), floor("ptable")?, &[]),
         ("slots", root.join("verified").join("slots.rs"), floor("slots")?, &[]),
@@ -884,6 +892,8 @@ fn run_pipeline_inner(
         ("block_emit_v3_ops", root.join("verified/block_emit_v3_ops.rs"), floor("block_emit_v3_ops")?, OPS_V3_DEPS),
         ("block_emit_v2_ops", root.join("verified/block_emit_v2_ops.rs"), floor("block_emit_v2_ops")?, OPS_V2_DEPS),
         ("system_isolation_v2", root.join("verified/system_isolation_v2.rs"), floor("system_isolation_v2")?, SYS_V2_DEPS),
+        ("block_emit_v3_ctrl", root.join("verified/block_emit_v3_ctrl.rs"), floor("block_emit_v3_ctrl")?, CTRL_V3_DEPS),
+        ("block_emit_v3_sem", root.join("verified/block_emit_v3_sem.rs"), floor("block_emit_v3_sem")?, SEM_V3_DEPS),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -951,7 +961,7 @@ fn run_pipeline_inner(
             .map_err(|e| format!("ECS register verified/{name} failed: {e:?}"))?;
         os_job_by_name.insert((*name).to_string(), (jid, out_fid));
         // Keep proof-only crates out of both kernel manifests.
-        if !matches!(*name, "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_q16_v2" | "block_rewrite_v2") {
+        if !matches!(*name, "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_q16_v2" | "block_rewrite_v2") {
             os_job_ids.push(jid);
             os_rlib_fids.push(out_fid);
         }
@@ -1330,7 +1340,7 @@ fn run_pipeline_inner(
                     .collect();
                 let os_ver_out_c = os_ver_out.clone();
                 let cache_dir_c = cache_dir.clone();
-                let threads_c = if matches!(cname, "block_emit_v1" | "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2") { v1_threads } else { None };
+                let threads_c = if matches!(cname, "block_emit_v1" | "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2") { v1_threads } else { None };
                 hs.push((
                     cname,
                     s.spawn(move || {
@@ -1384,7 +1394,7 @@ fn run_pipeline_inner(
             counts.push((cname.to_string(), r.verified_count));
             // Only this map flows to build_kernel_variant, including the final
             // EFI depfile inputs. Proof snapshots use counts and os_ver_out.
-            if !matches!(cname, "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_q16_v2" | "block_rewrite_v2") {
+            if !matches!(cname, "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_q16_v2" | "block_rewrite_v2") {
                 rlibs.insert(cname.to_string(), os_ver_out.join(format!("lib{cname}.rlib")));
             }
         }
@@ -1400,10 +1410,12 @@ fn run_pipeline_inner(
     verified_counts.extend(prove_wave(&os_verified_crates[19..25])?);
     // Cache and audit import the publisher and validator_v2. Isolation and its mutants import both.
     verified_counts.extend(prove_wave(&os_verified_crates[25..28])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[28..31])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[31..32])?);
     if let Some(tx) = &snapshots {
         publish_snapshot("Wave3", &os_ver_out, verified_counts.clone(), &[], &tx.wave3, session_start)?;
     }
-    verified_counts.extend(prove_wave(&os_verified_crates[28..])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[32..])?);
     if let Some(tx) = snapshots {
         publish_snapshot("Base14", &os_ver_out, verified_counts, &[], &[tx.witness], session_start)?;
     }
@@ -1438,7 +1450,7 @@ fn run_pipeline_inner(
                 "extern crate block_ir_v2;\n",
                 "extern crate block_emit_v2_isa;\n",
                 "extern crate block_emit_v2_ops;\n",
-                "extern crate block_ir_v3;\nextern crate block_emit_v3_isa;\nextern crate block_emit_v3_ops;\n",
+                "extern crate block_ir_v3;\nextern crate block_emit_v3_isa;\nextern crate block_emit_v3_ops;\nextern crate block_emit_v3_ctrl;\nextern crate block_emit_v3_sem;\n",
                 "extern crate beat_pub;\n",
                 "extern crate block_rewrite_v1;\n",
                 "extern crate block_algebra_v1;\n",
@@ -1469,7 +1481,7 @@ fn run_pipeline_inner(
                 "    let _ = block_ir_v2::MAX_V1L_ROWS;\n",
                 "    let _ = block_emit_v2_isa::BUDGET;\n",
                 "    let _ = block_emit_v2_ops::ACTIVE_OFFSET;\n",
-                "    let _ = block_ir_v3::WORDS; let _ = block_emit_v3_isa::BUDGET; let _ = block_emit_v3_ops::ACTIVE_OFFSET;\n",
+                "    let _ = block_ir_v3::WORDS; let _ = block_emit_v3_isa::BUDGET; let _ = block_emit_v3_ops::ACTIVE_OFFSET; let _ = block_emit_v3_ctrl::append; let _ = block_emit_v3_sem::SLOTS;\n",
                 "    let _ = block_q16_v2::Q16V2_MAX_SHIFT;\n",
                 "    let _ = block_rewrite_v2::MAX_RW2_OPS;\n",
                 "    let _ = system_isolation_v1::MAX_SYS_V1_ATTEMPTS;\n",
@@ -1520,7 +1532,7 @@ fn run_pipeline_inner(
                 "extern crate block_ir_v2;\n",
                 "extern crate block_emit_v2_isa;\n",
                 "extern crate block_emit_v2_ops;\n",
-                "extern crate block_ir_v3;\nextern crate block_emit_v3_isa;\nextern crate block_emit_v3_ops;\n",
+                "extern crate block_ir_v3;\nextern crate block_emit_v3_isa;\nextern crate block_emit_v3_ops;\nextern crate block_emit_v3_ctrl;\nextern crate block_emit_v3_sem;\n",
                 "extern crate beat_pub;\n",
                 "extern crate block_rewrite_v1;\n",
                 "extern crate block_algebra_v1;\n",
@@ -1551,7 +1563,7 @@ fn run_pipeline_inner(
                 "    let _ = block_ir_v2::MAX_V1L_ROWS;\n",
                 "    let _ = block_emit_v2_isa::BUDGET;\n",
                 "    let _ = block_emit_v2_ops::ACTIVE_OFFSET;\n",
-                "    let _ = block_ir_v3::WORDS; let _ = block_emit_v3_isa::BUDGET; let _ = block_emit_v3_ops::ACTIVE_OFFSET;\n",
+                "    let _ = block_ir_v3::WORDS; let _ = block_emit_v3_isa::BUDGET; let _ = block_emit_v3_ops::ACTIVE_OFFSET; let _ = block_emit_v3_ctrl::append; let _ = block_emit_v3_sem::SLOTS;\n",
                 "    let _ = block_q16_v2::Q16V2_MAX_SHIFT;\n",
                 "    let _ = block_rewrite_v2::MAX_RW2_OPS;\n",
                 "    let _ = system_isolation_v1::MAX_SYS_V1_ATTEMPTS;\n",
@@ -2210,6 +2222,8 @@ fn run_blockc_inner(
         ("block_ir_v3", "block_ir_v3.rs"),
         ("block_emit_v3_isa", "block_emit_v3_isa.rs"),
         ("block_emit_v3_ops", "block_emit_v3_ops.rs"),
+        ("block_emit_v3_ctrl", "block_emit_v3_ctrl.rs"),
+        ("block_emit_v3_sem", "block_emit_v3_sem.rs"),
         ("block_emit_v2_isa", "block_emit_v2_isa.rs"),
         ("block_emit_v2_ops", "block_emit_v2_ops.rs"),
         ("validator", "validator.rs"),
@@ -2245,9 +2259,9 @@ fn run_blockc_inner(
     fs::create_dir_all(&host_ver_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&blockc_out_dir).map_err(|e| e.to_string())?;
 
-    println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (cap_pt, sha256, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, block_ir_v3, block_emit_v3_isa, block_emit_v3_ops, validator, validator_v2, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, block_q16_v2, block_rewrite_v2, system_isolation_v1, beat_pub_v2_geom, beat_pub_v2, v1l_cache_audit_v2, system_isolation_v2) ===");
+    println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (cap_pt, sha256, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, block_ir_v3, block_emit_v3_isa, block_emit_v3_ops, block_emit_v3_ctrl, block_emit_v3_sem, validator, validator_v2, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, block_q16_v2, block_rewrite_v2, system_isolation_v1, beat_pub_v2_geom, beat_pub_v2, v1l_cache_audit_v2, system_isolation_v2) ===");
     let t_host = Instant::now();
-    let specs: [(&str, usize, &[&str]); 24] = [
+    let specs: [(&str, usize, &[&str]); 26] = [
         ("cap_pt", floor("cap_pt")?, &[]),
         ("sha256", floor("sha256")?, &[]),
         ("block_ir", floor("block_ir")?, &[]),
@@ -2258,6 +2272,8 @@ fn run_blockc_inner(
         ("block_ir_v3", floor("block_ir_v3")?, &["block_ir_v1"]),
         ("block_emit_v3_isa", floor("block_emit_v3_isa")?, ISA_V3_DEPS),
         ("block_emit_v3_ops", floor("block_emit_v3_ops")?, OPS_V3_DEPS),
+        ("block_emit_v3_ctrl", floor("block_emit_v3_ctrl")?, CTRL_V3_DEPS),
+        ("block_emit_v3_sem", floor("block_emit_v3_sem")?, SEM_V3_DEPS),
         ("block_emit", floor("block_emit")?, &["block_ir", "validator"]),
         ("beat_pub", floor("beat_pub")?, &["cap_pt"]),
         ("block_rewrite_v1", floor("block_rewrite_v1")?, &["block_ir_v1"]),
@@ -2299,7 +2315,7 @@ fn run_blockc_inner(
             Duration::from_secs(120),
             allow_cache,
             true,
-            if matches!(cname, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1" | "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2") { v1_threads } else { None },
+            if matches!(cname, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1" | "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2") { v1_threads } else { None },
         )?;
         let tag = if vr.cache_hit { "CACHE HIT" } else { "VERIFIED" };
         println!(
@@ -2330,7 +2346,7 @@ fn run_blockc_inner(
     for (name, _, _) in specs {
         // Prove these for the host ABI, but blockc never imports them. Keep
         // edits to proof-only crates out of its rustc depfile and binary key.
-        if matches!(name, "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "system_isolation_v1" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2") {
+        if matches!(name, "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "system_isolation_v1" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2") {
             continue;
         }
         let lib = host_ver_dir.join(format!("lib{name}.rlib"));
@@ -2462,6 +2478,8 @@ fn run_seed_check_inner(
         "block_ir_v3" => (root.join("verified/block_ir_v3.rs"), &["block_ir_v1"], floor("block_ir_v3")?),
         "block_emit_v3_isa" => (root.join("verified/block_emit_v3_isa.rs"), ISA_V3_DEPS, floor("block_emit_v3_isa")?),
         "block_emit_v3_ops" => (root.join("verified/block_emit_v3_ops.rs"), OPS_V3_DEPS, floor("block_emit_v3_ops")?),
+        "block_emit_v3_ctrl" => (root.join("verified/block_emit_v3_ctrl.rs"), CTRL_V3_DEPS, floor("block_emit_v3_ctrl")?),
+        "block_emit_v3_sem" => (root.join("verified/block_emit_v3_sem.rs"), SEM_V3_DEPS, floor("block_emit_v3_sem")?),
         "block_q16_v2" => (root.join("verified/block_q16_v2.rs"), &["block_ir_v1"], floor("block_q16_v2")?),
         "block_rewrite_v2" => (root.join("verified/block_rewrite_v2.rs"), RW2_DEPS, floor("block_rewrite_v2")?),
         "beat_pub_v2_geom" => (root.join("verified/beat_pub_v2_geom.rs"), GEOM_V2_DEPS, floor("beat_pub_v2_geom")?),
@@ -2478,7 +2496,7 @@ fn run_seed_check_inner(
         ),
         other => {
             return Err(format!(
-                "seed-check unsupported crate `{other}` (supported: build/release_gate, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, block_ir_v3, block_emit_v3_isa, block_emit_v3_ops, validator, validator_v2, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, system_isolation, system_isolation_v1, block_q16_v2, block_rewrite_v2, beat_pub_v2_geom, beat_pub_v2, v1l_cache_audit_v2, system_isolation_v2)"
+                "seed-check unsupported crate `{other}` (supported: build/release_gate, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, block_ir_v3, block_emit_v3_isa, block_emit_v3_ops, block_emit_v3_ctrl, block_emit_v3_sem, validator, validator_v2, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, system_isolation, system_isolation_v1, block_q16_v2, block_rewrite_v2, beat_pub_v2_geom, beat_pub_v2, v1l_cache_audit_v2, system_isolation_v2)"
             ))
         }
     };
@@ -2542,7 +2560,7 @@ fn run_seed_check_inner(
         }
         cmd_args.push("--smt-option".into());
         cmd_args.push(format!("smt.random_seed={seed}"));
-        if matches!(crate_name, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1" | "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2") {
+        if matches!(crate_name, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1" | "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2") {
             if let Some(nt) = v1_threads {
                 cmd_args.push("--num-threads".into());
                 cmd_args.push(nt.to_string());
@@ -2684,7 +2702,7 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
         let h_seed = s.spawn(move || {
             let snap = match crate_name {
                 "block_ir" | "block_ir_v1" | "build/release_gate" => None,
-                "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
+                "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
                 _ if needs_wave2 => Some(seed_w2_rx.recv().map_err(|_| "Wave2 proof inputs unavailable")?),
                 _ => Some(seed_rx.recv().map_err(|_| "Base12 proof inputs unavailable")?),
             };

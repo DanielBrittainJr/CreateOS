@@ -24,28 +24,28 @@ pub const LENGTH_OFFSET:u32 = 136;
 pub const REG_OFFSET:u32 = 16;
 pub const ACTIVE_OFFSET:u32 = 272;
 
-const A:u8=0;
-const C:u8=1;
-const D:u8=2;
-const BX:u8=3;
-const SP:u8=4;
-const BP:u8=5;
-const SI:u8=6;
-const DI:u8=7;
-const X:u8=8;
-const Y:u8=9;
-const LIMIT:u8=10;
-const TABLE:u8=11;
-const I:u8=12;
-const N:u8=13;
-const V:u8=14;
-const PAGE:u8=15;
+pub const A:u8=0;
+pub const C:u8=1;
+pub const D:u8=2;
+pub const BX:u8=3;
+pub const SP:u8=4;
+pub const BP:u8=5;
+pub const SI:u8=6;
+pub const DI:u8=7;
+pub const X:u8=8;
+pub const Y:u8=9;
+pub const LIMIT:u8=10;
+pub const TABLE:u8=11;
+pub const I:u8=12;
+pub const N:u8=13;
+pub const V:u8=14;
+pub const PAGE:u8=15;
 // The vector of typed instructions is bounded even when an unsupported
 // operation or an overflowing expansion is presented. Fail closed at finish.
-struct Tape {
-    ins:[MachInst;512],
-    n:usize,
-    bad:bool,
+pub struct Tape {
+    pub ins:[MachInst;512],
+    pub n:usize,
+    pub bad:bool,
 }
 spec fn patch(s:Seq<MachInst>,at:usize) -> Seq<MachInst> {
     match s[at as int] {
@@ -54,16 +54,17 @@ spec fn patch(s:Seq<MachInst>,at:usize) -> Seq<MachInst> {
     }
 }
 impl Tape {
-    spec fn trace(&self) -> Seq<MachInst> { self.ins@.take(self.n as int) }
+    pub open spec fn trace(&self) -> Seq<MachInst> { self.ins@.take(self.n as int) }
 
-    fn new() -> (b:Self) ensures b.n==0, !b.bad, {
+    pub fn new() -> (b:Self) ensures b.n==0, !b.bad, {
         Tape{ins:[Ud2;512],n:0,bad:false}
     }
-    fn pos(&self) -> (n:usize) ensures n<=512, !self.bad && self.n<=512 ==> n==self.trace().len(), {
+    pub fn pos(&self) -> (n:usize) ensures n<=512, !self.bad && self.n<=512 ==> n==self.trace().len(), {
         if self.n>512 {512} else {self.n}
     }
-    fn put(&mut self,xs:&[MachInst])
+    pub fn put(&mut self,xs:&[MachInst])
         ensures old(self).bad ==> final(self).bad,
+            !old(self).bad && old(self).n+xs.len()<=512 ==> !final(self).bad,
             !final(self).bad ==> old(self).n<=512 && final(self).n==old(self).n+xs.len() && final(self).n<=512 &&
                 final(self).ins@.take(final(self).n as int) == old(self).ins@.take(old(self).n as int)+xs@,
     {
@@ -86,7 +87,7 @@ impl Tape {
         }
         assert(self.ins@.take(self.n as int) =~= old(self).ins@.take(p as int)+xs@);
     }
-    fn add1(&mut self,x0:MachInst)
+    pub fn add1(&mut self,x0:MachInst)
         ensures !final(self).bad ==> (!old(self).bad && old(self).n<=512 && final(self).n<=512
             && final(self).trace()==old(self).trace()+seq![x0]),
     { self.put(&[x0]); }
@@ -136,7 +137,7 @@ impl Tape {
             assert(self.trace() =~= patch(old(self).trace(),at));
         }
     }
-    fn finish(&self) -> (out:Option<Chunk>)
+    pub fn finish(&self) -> (out:Option<Chunk>)
         ensures out.is_some() ==> !self.bad && self.n<=512 && out.unwrap().image(self.trace()),
     {
         if self.bad || self.n>512 {return None;}
@@ -164,7 +165,7 @@ fn prologue(b:&mut Tape)
 spec fn sreg(load:bool,d:u8,r:u8) -> MachInst {
     Mem(!load,d,PAGE,(16+8*r) as u32)
 }
-fn reg(load:bool,d:u8,r:u8) -> (v:MachInst)
+pub fn reg(load:bool,d:u8,r:u8) -> (v:MachInst)
     ensures v==Mem(!load,d,PAGE,(16+8*r) as u32),
 { Mem(!load,d,PAGE,REG_OFFSET+8*(r as u32)) }
 #[verifier::opaque]
@@ -464,19 +465,19 @@ pub proof fn lemma_ctx(r:u8)
         r>=16 ==> ptr_off(r)==264+8*(r-16) && len_off(r)==392+8*(r-16),
         ptr_off(r)+8<=len_off(r), len_off(r)+8<=520,
 {}
-fn ptr(r:u8) -> (v:u32) ensures v==ptr_off(r)
+pub fn ptr(r:u8) -> (v:u32) ensures v==ptr_off(r)
 { if r<16 {8*(r as u32)} else {136+8*(r as u32)} }
-fn len(r:u8) -> (v:u32) ensures v==len_off(r)
+pub fn len(r:u8) -> (v:u32) ensures v==len_off(r)
 { if r<16 {136+8*(r as u32)} else {264+8*(r as u32)} }
-spec fn active_off(r:u8) -> u32 { (272+8*r) as u32 }
-fn active(r:u8) -> (v:u32) ensures v==active_off(r)
+pub open spec fn active_off(r:u8) -> u32 { (272+8*r) as u32 }
+pub fn active(r:u8) -> (v:u32) ensures v==active_off(r)
 { ACTIVE_OFFSET + 8*(r as u32) }
-spec fn access(l:&LayoutV3,r:u8,store:bool,v:u8,b:u8,x:u8) -> MachInst {
+pub open spec fn access(l:&LayoutV3,r:u8,store:bool,v:u8,b:u8,x:u8) -> MachInst {
     match block_ir_v3::spec_ty(l,r) {
         I64=>At(store,v,b,x), U32=>Dword(store,v,b,x), U8=>Byte(store,v,b,x),
     }
 }
-fn at(l:&LayoutV3,r:u8,store:bool,v:u8,b:u8,x:u8) -> (a:MachInst)
+pub fn at(l:&LayoutV3,r:u8,store:bool,v:u8,b:u8,x:u8) -> (a:MachInst)
     ensures a==access(l,r,store,v,b,x),
 {
     match block_ir_v3::ty(l,r) {
@@ -966,7 +967,7 @@ fn vector(b:&mut Tape,l:&LayoutV3,k:Kernel,r:u8,rev:bool)
 }
 
 #[verifier::opaque]
-spec fn t_lower(tape:Seq<MachInst>,l:&LayoutV3,k:Kernel) -> Seq<MachInst> {
+pub closed spec fn t_lower(tape:Seq<MachInst>,l:&LayoutV3,k:Kernel) -> Seq<MachInst> {
     let tape=match k {
         Assign(true,r,_,_,_,_) | Compare(r,_,_,_) | Read(r,_,_) | Filter(_,r,_,_) | Fold(_,r,_) | Write(_,r,_,_,_)=>{
             let tape=t_vector(tape,l,k,r,false);
@@ -983,7 +984,7 @@ spec fn t_lower(tape:Seq<MachInst>,l:&LayoutV3,k:Kernel) -> Seq<MachInst> {
     };
     tape
 }
-fn lower(b:&mut Tape,l:&LayoutV3,k:Kernel)
+pub fn lower(b:&mut Tape,l:&LayoutV3,k:Kernel)
     ensures !final(b).bad && final(b).n<=512 ==> (!old(b).bad && old(b).n<=512
         && final(b).trace()==t_lower(old(b).trace(),l,k)),
 {
@@ -1320,6 +1321,21 @@ proof fn compose(l:&LayoutV3,m:Seq<i64>,k:Kernel,n:int)
 
 // The byte image selects a row model, as in F4. No statement here says
 // that arbitrary x86 bytes execute like the mathematical fold.
+pub closed spec fn row_step(l:&LayoutV3,m:Seq<i64>,o:OpV3) -> Option<Seq<i64>> {
+    let k=spec_decode(o);
+    if m.len()!=block_ir_v3::WORDS || !block_ir_v3::spec_op_wf_v3(l,o) {None} else {
+        let (a,v)=fold_rows(l,m,k,spec_trips(l,m,k) as int);
+        Some(block_ir_v3::apply(a,spec_finish(k,v)))
+    }
+}
+pub proof fn lemma_packed_row(l:&LayoutV3,m:Seq<i64>,o:OpV3)
+    ensures row_step(l,m,o)==spec_step_v3(l,m,o),
+{
+    reveal(row_step);
+    let k=spec_decode(o);
+    compose(l,m,k,spec_trips(l,m,k) as int);
+}
+
 pub closed spec fn execute_chunk(c:Chunk,l:&LayoutV3,m:Seq<i64>,k:Kernel) -> Option<Seq<i64>> {
     if !c.image(machine(l,k)) {None} else {
         let (a,v)=fold_rows(l,m,k,spec_trips(l,m,k) as int);

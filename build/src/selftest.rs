@@ -24,7 +24,7 @@ use crate::runner::{
     run_command_with_timeout, try_restore_cache_ex, VerusRunResult,
 };
 use crate::sha256::{digest_to_key, sha256_bytes, to_hex};
-use crate::{ISA_V3_DEPS, OPS_V3_DEPS, VALIDATOR_V2_DEPS, ISA_V2_DEPS, OPS_V2_DEPS, enforce_cost, run_parallel_batch, Base12Snapshot, ProofSnapshot, GEOM_V2_DEPS, CACHE_V2_DEPS, PUB_V2_DEPS, SYS_V2_DEPS, RW2_DEPS, SYS_V1_DEPS};
+use crate::{ISA_V3_DEPS, OPS_V3_DEPS, CTRL_V3_DEPS, SEM_V3_DEPS, VALIDATOR_V2_DEPS, ISA_V2_DEPS, OPS_V2_DEPS, enforce_cost, run_parallel_batch, Base12Snapshot, ProofSnapshot, GEOM_V2_DEPS, CACHE_V2_DEPS, PUB_V2_DEPS, SYS_V2_DEPS, RW2_DEPS, SYS_V1_DEPS};
 
 // Reuse the oracle's chunk reader. Only parse literal u8 fixtures from
 // the kernel, so the witness never executes kernel source as host Rust.
@@ -34,6 +34,8 @@ fn validator_cases(root: &Path) -> Result<String, String> {
     src.push_str(include_str!("typed_reference.rs"));
     src.push_str("\n}\n");
     src.push_str(include_str!("typed_cases.rs"));
+    src.push_str(include_str!("control_cases.rs"));
+    src.push_str(include_str!("control_check.rs"));
     src.push_str("\nconst RESIDENT:&[&[&[u8]]]=&[\n");
     for group in crate::qmp_oracle::typed_images()? {
         src.push_str("&[\n");
@@ -1695,7 +1697,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         fs::create_dir_all(&mut_dir).map_err(|e| e.to_string())?;
         let verified_dir = root.join("verified");
 
-        let base_crates: [(&str, usize, &[&str]); 20] = [
+        let base_crates: [(&str, usize, &[&str]); 22] = [
             ("boot_guards", floor("boot_guards")?, &[]),
             ("ptable", floor("ptable")?, &[]),
             ("slots", floor("slots")?, &[]),
@@ -1714,6 +1716,8 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
             ("block_ir_v3", floor("block_ir_v3")?, &["block_ir_v1"]),
             ("block_emit_v3_isa", floor("block_emit_v3_isa")?, ISA_V3_DEPS),
             ("block_emit_v3_ops", floor("block_emit_v3_ops")?, OPS_V3_DEPS),
+            ("block_emit_v3_ctrl", floor("block_emit_v3_ctrl")?, CTRL_V3_DEPS),
+            ("block_emit_v3_sem", floor("block_emit_v3_sem")?, SEM_V3_DEPS),
             ("v1l_cache_audit_v2", floor("v1l_cache_audit_v2")?, CACHE_V2_DEPS),
             ("system_isolation_v2", floor("system_isolation_v2")?, SYS_V2_DEPS),
         ];
@@ -1771,7 +1775,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                         )
                     })
                     .collect();
-                let threads = matches!(cname, "block_ir_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2")
+                let threads = matches!(cname, "block_ir_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_emit_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2")
                     .then_some(crate::DEFAULT_V1_THREADS);
                 let rb = prove_verus_crate_ex(
                     lock,
@@ -1817,7 +1821,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "extern crate block_ir_v2;\n",
                 "extern crate block_emit_v2_isa;\n",
                 "extern crate block_emit_v2_ops;\n",
-                "extern crate block_ir_v3;\nextern crate block_emit_v3_isa;\nextern crate block_emit_v3_ops;\n",
+                "extern crate block_ir_v3;\nextern crate block_emit_v3_isa;\nextern crate block_emit_v3_ops;\nextern crate block_emit_v3_ctrl;\nextern crate block_emit_v3_sem;\n",
                 "use vstd::prelude::*;\n",
                 "verus! {\n",
                 "pub proof fn real_os_cross_crate_canary() {\n",
@@ -1835,7 +1839,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "    let _ = block_ir_v2::MAX_V1L_ROWS;\n",
                 "    let _ = block_emit_v2_isa::BUDGET;\n",
                 "    let _ = block_emit_v2_ops::ACTIVE_OFFSET;\n",
-                "    let _ = block_ir_v3::WORDS; let _ = block_emit_v3_isa::BUDGET; let _ = block_emit_v3_ops::ACTIVE_OFFSET;\n",
+                "    let _ = block_ir_v3::WORDS; let _ = block_emit_v3_isa::BUDGET; let _ = block_emit_v3_ops::ACTIVE_OFFSET; let _ = block_emit_v3_ctrl::append; let _ = block_emit_v3_sem::SLOTS;\n",
                 "    assert(false);\n",
                 "}\n",
                 "}\n"
@@ -2019,6 +2023,8 @@ fn main() {
     m41();
     m42();
     typed_cases();
+    for g in 10..=20 {assert_eq!(run_ctrl(g),RESIDENT[g][0]);}
+    control_checks();
     assert!(system_isolation_v1::witness::witness_f1_f2());
     assert!(system_isolation_v2::witness::witness_v1l_opt_4096(), "NV1");
     assert!(system_isolation_v2::witness::witness_v1l_n8(), "NV2");
@@ -2149,6 +2155,10 @@ fn main() {
             "--extern".into(),
             format!("block_emit_v3_ops={}", os_out.join("libblock_emit_v3_ops.rlib").display()),
             "--extern".into(),
+            format!("block_emit_v3_ctrl={}", os_out.join("libblock_emit_v3_ctrl.rlib").display()),
+            "--extern".into(),
+            format!("block_emit_v3_sem={}", os_out.join("libblock_emit_v3_sem.rlib").display()),
+            "--extern".into(),
             format!("block_emit_v2_ops={}", os_out.join("libblock_emit_v2_ops.rlib").display()),
             "--extern".into(),
             format!("block_ir_v2={}", os_out.join("libblock_ir_v2.rlib").display()),
@@ -2207,7 +2217,7 @@ fn main() {
         print!("{}", wit_run.stdout);
         println!("PASS IR V2 executable witnesses on core ABI: 4096/256/0 uniform and clustered, OOB and empty, Compact, Scan and short val. Beat 2 reread checked.");
         println!(
-            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Base14 cross-crate assert(false) canary + 4 OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier, sched SHA-256 distinctness) rejected by Verus SMT + M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 twins verified and mutants rejected + S1 branchless Gather / Scatter and rejected cmp-jae control + SHA-256 NIST + KernelSystemGovernor + 3-domain + v1 F1/F2 + Q16 + rewrite v2 + V1L NV1/NV2/NV3 and F2a/F2c copy-add + F2b (513,4096) witnesses executed at runtime."
+            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Base14 cross-crate assert(false) canary + 4 OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier, sched SHA-256 distinctness) rejected by Verus SMT + M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 twins verified and mutants rejected + M23/M24 byte controls + S1 branchless Gather / Scatter and rejected cmp-jae control + SHA-256 NIST + KernelSystemGovernor + 3-domain + v1 F1/F2 + Q16 + rewrite v2 + V1L NV1/NV2/NV3 and F2a/F2c copy-add + F2b (513,4096) witnesses executed at runtime."
         );
     }
 

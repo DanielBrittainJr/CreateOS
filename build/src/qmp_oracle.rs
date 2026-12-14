@@ -257,7 +257,7 @@ fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, image: &str, wide: O
     let cache_fault = image == "esp-v1l-cache-fault";
     let mixed = image == "esp-v1l-mixed";
     let flagship = image == "esp-v1l-flagship";
-    let v1l_active = matches!(wide,Some(0|1|4|7|11|15|17..=23)) || mixed || flagship || image == "esp-v1l-active";
+    let v1l_active = matches!(wide,Some(0|1|4|7|11|15|17..=32|34|36)) || mixed || flagship || image == "esp-v1l-active";
     let text = fs::read_to_string(map).map_err(|e| e.to_string())?;
     let symbol = |name: &str| -> Result<u64, String> {
         let mut matches = text.lines().filter_map(|line| {
@@ -297,7 +297,7 @@ fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, image: &str, wide: O
         return Err(format!("V1L seal walk needs kernel CR3, got {:#x}", obs.cr3));
     }
     inspect_v1l_seals(obs.cr3, v.v1l, &mut xp)?;
-    if let Some(phase @ 5..=23)=wide {
+    if let Some(phase @ 5..=37)=wide {
         inspect_v1l_tables(&v,obs.cr3,pages,&mut used,false,&mut xp)?;
         inspect_typed(&v,phase,&mut xp)?;
     } else if let Some(phase) = wide { inspect_unified(&v,obs.cr3,pages,&mut used,phase,&mut xp)?; }
@@ -631,7 +631,7 @@ fn inspect_engine(v: &V1Tables, kernel_cr3: u64, pages: u64,
     Ok(())
 }
 
-// Oracle #9. The mixed boot first stops five times for the unified snapshot, then 19 times for typed data.
+// Oracle #9. The mixed boot first stops five times for the unified snapshot, then 33 times for typed data and control programs.
 // Expected allocation and byte contents come from the host fixture.
 pub(crate) const WIDE_CODE: [u8; 74] = [
     0x4c,0x8b,0x89,0x80,1,0,0, 0x49,0xc7,0x41,80,55,0,0,0,
@@ -778,7 +778,10 @@ fn inspect_v1l_tables(
     // expected page counts from the host fixture, never from the live PTEs.
     let (ro, rw, lens): (u32, u32, [usize; 32]) = if let Some((g,_))=typed {
         let lengths=std::array::from_fn(|r|reference::layout(g,r).map_or(0,|x|x.1));
-        if g<3 {(0xf,0x70000,lengths)} else {(0x1f,0xff00_0000,lengths)}
+        match g {
+            0..=2=>(0xf,0x70000,lengths),3..=9=>(0x1f,0xff00_0000,lengths),
+            10..=12=>(1,0x10000,lengths),13..=17=>(3,0x70000,lengths),_=>(7,0x70000,lengths)
+        }
     } else if let Some(phase) = v.wide {
         (0xffff, 0xffff0000, std::array::from_fn(|r| if phase == 4 && r == 0 { 5 } else { 4096 }))
     } else if v.mixed {
@@ -1029,6 +1032,14 @@ impl HostQemuObservation {
                 }
                 if v.mixed && !self.serial_diag.contains("M38 typed grants U8 U32 I64 positive_case 3 expected_rejection 3 PASS") {
                     return Err("missing M38 guest controls".into());
+                }
+                if v.mixed {
+                    for expected in ["R2 passes=2 fuel=3 post=100 Published PASS",
+                        "R2 passes=3 fuel=3 post=100 Published PASS",
+                        "R2 passes=4 fuel=3 post=101 Withheld(FuelExhausted) version=0->0 free=47->47 PASS"] {
+                        if !self.serial_diag.lines().any(|s|s==expected) {return Err(format!("missing {expected}"));}
+                        println!("  O9 guest receipt {expected}");
+                    }
                 }
                 // W9 write and sum, fuel, last-output overflow and mixed lengths.
                 // Check actual Ring-3 RAX at each UD2 as well as RIP, context and RDX.
@@ -1362,7 +1373,7 @@ pub fn run_qemu_with_host_oracle(
             wire.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
             let map = out_dir.join(format!("kernel-{esp_subdir}.map"));
             let mut base = None;
-            for phase in 0..24 {
+            for phase in 0..38 {
                 // OVMF also emits console escapes on COM2 before the kernel starts.
                 let mut tag = [0u8;4];
                 for _ in 0..65536 {
@@ -1526,14 +1537,15 @@ pub(crate) fn typed_images() -> Result<Vec<Vec<Vec<u8>>>,String> {
             groups.last_mut().ok_or("missing typed group")?.push(b);
         }
     }
-    if groups.len()!=10 || groups.iter().enumerate().any(|(i,v)|v.len()!=if i<3 {6} else {8}) {
+    if groups.len()!=21 || groups.iter().enumerate().any(|(i,v)|v.len()!=if i<3 {6} else if i<10 {8} else {1}) {
         return Err("typed image count".into());
     }
     Ok(groups)
 }
 
 fn typed_phase(p:u8) -> (usize,u8) {
-    if p<17 {((p as usize-5)/4,(p-5)%4)} else {(3+(p-17) as usize,2)}
+    if p<17 {((p as usize-5)/4,(p-5)%4)} else if p<32 {((p-14) as usize,2)}
+    else {(18+((p-32)/2) as usize,2+p%2)}
 }
 
 fn reference_check(bytes:&[u8],expected:&[u8],used:usize) -> Result<(),String> {
@@ -1544,7 +1556,7 @@ fn reference_check(bytes:&[u8],expected:&[u8],used:usize) -> Result<(),String> {
     Ok(())
 }
 
-// In the mixed image checkpoints 5..23 extend the original five stops.
+// In the mixed image checkpoints 5..37 extend the original five stops.
 // Read guest RAM independently even while the user page tables are detached.
 fn inspect_typed(v:&V1Tables,phase:u8,xp:&mut impl FnMut(u64,usize)->Result<Vec<u64>,String>)
     -> Result<(),String>
@@ -1558,12 +1570,15 @@ fn inspect_typed(v:&V1Tables,phase:u8,xp:&mut impl FnMut(u64,usize)->Result<Vec<
     for r in 0..32 {
         let Some((w,n))=reference::layout(g,r) else {continue;};
         if step<2 && r>=3 || step==3 && r<16 {continue;}
-        let data=xp(pool+r as u64*32768,512)?.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>();
+        let mut data=Vec::new();
+        for pg in 0..(w*n).div_ceil(4096).max(1) {
+            data.extend(xp(pool+r as u64*32768+pg as u64*4096,512)?.into_iter().flat_map(u64::to_le_bytes));
+        }
         let expected=if step==0 {vec![0xaa;4096]} else {reference::page(g,r,step==3)};
-        let used=if step==3 {w*reference::SHORT[g][r-16]} else {w*n};
+        let used=if g>=10 {w*reference::rows(g)} else if step==3 {w*reference::SHORT[g][r-16]} else {w*n};
         reference_check(&data,&expected,used).map_err(|e|format!("{e} {stage} group={g} r={r}"))?;
         if step==1 || step==3 {
-            tail+=4096-used;
+            tail+=data.len()-used;
             if used%8!=0 {
                 let mut negative_case=data.clone();
                 negative_case[used..used.next_multiple_of(8)].fill(0xaa);
@@ -1576,6 +1591,11 @@ fn inspect_typed(v:&V1Tables,phase:u8,xp:&mut impl FnMut(u64,usize)->Result<Vec<
     }
     if step==2 && xp(base+10*4096,512)?!=reference::scalar(g) {
         return Err(format!("O9 group={g} scalar RAM mismatch"));
+    }
+    if g>=10 {
+        let s=reference::ctrl_scalar(g);
+        println!("  O9 {} group={g} n={} {stage} scalar={} flag={} page_bytes={checked} tail={tail} PASS",
+            if g<=12 {"R2"} else {"So3"},reference::rows(g),s[0],s[1]);
     }
     println!("  O9 typed group={g} {stage} bytes={checked} C1={tail} reference_check PASS");
     Ok(())

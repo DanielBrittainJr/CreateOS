@@ -86,8 +86,8 @@ fn wrong_type(p:&mut PublisherV2,d:&AttemptDescriptorV2,i:usize,t:ElemType) {
 fn prepare(rt:&KernelRuntime,p:&mut PublisherV2,slot:&mut Option<AttemptCapV2>,g:usize,key:ProgramKey) {
     let h=rt.v1l_pool_geometry();
     let v=p.read_active();
-    let count=if g<3 {3} else {8};
-    let first=if g<3 {16} else {24};
+    let count=if g<3 {3} else if g<10 {8} else if g<13 {1} else {3};
+    let first=if (3..10).contains(&g) {24} else {16};
     let mut d=ingress(h,v.version,first,count,|_|0);
     d.beat_id=v.cursor+1;
     d.program_ver=key.0;
@@ -98,9 +98,9 @@ fn prepare(rt:&KernelRuntime,p:&mut PublisherV2,slot:&mut Option<AttemptCapV2>,g
     d.grant.ro_in_count=v.nblocks as usize;
     for i in 0..v.nblocks as usize {d.grant.region_lens[i]=v.lens[i] as u16;}
     for i in 0..count {
-        let (t,n)=destination(g,i);
+        let (t,n)=if g<10 {destination(g,i)} else {(cols(g)[i],if g>=18 {5} else {rows(g)})};
         d.grant.rw_out[i].elem=t;
-        d.grant.rw_out[i].page_count=1;
+        d.grant.rw_out[i].page_count=(n*t.bytes()).div_ceil(4096).max(1) as u16;
         d.grant.region_lens[first+i]=n as u16;
     }
     if g==3 {
@@ -128,7 +128,7 @@ fn retire(rt:&mut KernelRuntime,p:&mut PublisherV2,slot:&mut Option<AttemptCapV2
 pub(super) fn exercise(rt:&mut KernelRuntime,owner:&mut Option<PublisherV2>,
     slot:&mut Option<AttemptCapV2>,budget:u64) {
     for (g,&chunks) in GROUPS.iter().enumerate() {
-        let phase=if g<3 {5+4*g as u8} else {17+(g-3) as u8};
+        let phase=if g<3 {5+4*g as u8} else if g<18 {14+g as u8} else {32+2*(g-18) as u8};
         new_empty(owner,rt.v1l_pool_geometry());
         let p=owner.as_mut().unwrap();
         if g<3 {
@@ -136,7 +136,9 @@ pub(super) fn exercise(rt:&mut KernelRuntime,owner:&mut Option<PublisherV2>,
             rt.v1l_checkpoint(phase);
             release(rt,p);
         }
-        seed(rt,p,g);
+        if g<10 {seed(rt,p,g);} else {seed_control(rt,p,g);}
+        let version=p.version();
+        let free=p.free_blocks();
         if g<3 {rt.v1l_checkpoint(phase+1);}
         let key=install(rt,chunks);
         prepare(rt,p,slot,g,key);
@@ -145,7 +147,8 @@ pub(super) fn exercise(rt:&mut KernelRuntime,owner:&mut Option<PublisherV2>,
             run_probe(rt,slot.as_ref().unwrap(),i,bytes,budget);
         }
         rt.v1l_checkpoint(if g<3 {phase+2} else {phase});
-        retire(rt,p,slot,g);
+        if g<10 {retire(rt,p,slot,g);} else {retire_control(rt,p,slot,g,version,free);}
+        if g>=18 {rt.v1l_checkpoint(phase+1);}
         if g<3 {rt.v1l_checkpoint(phase+3);}
         rt.v1l_uninstall_program();
     }
@@ -156,4 +159,74 @@ pub(super) fn exercise(rt:&mut KernelRuntime,owner:&mut Option<PublisherV2>,
     require(depth<=8600,"FATAL: typed stack threshold\n");
     log_str("V1L M38 typed grants U8 U32 I64 positive_case 3 expected_rejection 3 PASS\n");
     log_str("V1L M46 M47 M48 typed exits and publication PASS\n");
+}
+
+// The mixed boot alone binds these columns. No host compiler code is linked.
+fn rows(g:usize)->usize {
+    match g {10..=12=>3,13|14=>5,15..=17=>4096,_=>g-18}
+}
+fn cols(g:usize)->[ElemType;3] {
+    match g {
+        10..=12|14=>[I64,I64,I64],15=>[U32,I64,U32],16=>[I64,U32,U32],
+        17=>[U32,U32,I64],_=>[U32,U32,U8],
+    }
+}
+fn input(g:usize,c:usize,i:usize)->i64 {
+    if g<13 {return [g as i64-8,11,22][i];}
+    if c==2 {return 1;}
+    if c==1 {
+        return match g {
+            15|16=>0xff00_0000+i as i64,14|17=>i64::MIN+(i*97) as i64,_=>211-(23*i) as i64,
+        };
+    }
+    match g {
+        13=>[u32::MAX as i64,1,1<<31,0,i32::MAX as i64][i],
+        14=>[i64::MAX,0,i64::MIN,1,-1][i],
+        15=>1<<31,16=>(4095-i) as i64,17=>(i%37) as i64,_=>[9,2][i],
+    }
+}
+#[inline(never)]
+fn seed_control(rt:&mut KernelRuntime,p:&mut PublisherV2,g:usize) {
+    let count=if g<13 {1} else if g<18 {2} else {3};
+    let n=rows(g);
+    let mut d=ingress(rt.v1l_pool_geometry(),0,0,count,|_|n);
+    let t=cols(g);
+    for i in 0..count {
+        let a=&mut d.grant.rw_out[i];
+        a.elem=[t[0],t[2],U8][i];
+        a.page_count=(a.elem.bytes()*n).div_ceil(4096).max(1) as u16;
+    }
+    rt.v1l_install_inputs(p,d,|c,i|input(g,c,i));
+}
+
+#[inline(never)]
+fn retire_control(rt:&mut KernelRuntime,p:&mut PublisherV2,slot:&mut Option<AttemptCapV2>,
+    g:usize,version:u64,free:usize) {
+    let post=rt.v1l_scalar(slot.as_ref().unwrap());
+    require(post==if g==12 {101} else if g<12 {100} else {0},"FATAL: control scalar\n");
+    let receipt=rt.v1l_finish(slot.take().unwrap(),true);
+    require(receipt.fuel_exhausted()==(g==12),"FATAL: R2 fuel receipt\n");
+    let outcome=p.commit_attempt_v2(receipt);
+    if g==12 {
+        require(outcome==Ok(PublishOutcomeV2::Withheld(WithholdReasonV2::FuelExhausted))
+            && p.version()==version && p.free_blocks()==free && p.nblocks()==1,
+            "FATAL: R2 rollback\n");
+        log_str("R2 passes=4 fuel=3 post="); log_dec(post as u64);
+        log_str(" Withheld(FuelExhausted) version=");
+        log_dec(version); log_str("->"); log_dec(p.version());
+        log_str(" free="); log_dec(free as u64); log_str("->"); log_dec(p.free_blocks() as u64);
+        log_str(" PASS\n");
+    } else {
+        let v=p.read_active();
+        require(outcome==Ok(PublishOutcomeV2::Published) && v.version==version+1
+            && v.nblocks==if g<13 {1} else {3}, "FATAL: control publish\n");
+        for i in 0..v.nblocks as usize {
+            require(v.out[i].elem==cols(g)[i] && v.lens[i] as usize==rows(g),"FATAL: control shape\n");
+        }
+        if g<13 {
+            require(v.scalar==100,"FATAL: R2 scalar\n");
+            log_str("R2 passes="); log_dec((g-8) as u64);
+            log_str(" fuel=3 post="); log_dec(post as u64); log_str(" Published PASS\n");
+        }
+    }
 }

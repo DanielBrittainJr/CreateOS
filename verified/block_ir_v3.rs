@@ -30,12 +30,12 @@ use Source::*;
 pub enum Calc { One(UnOpV1), Two(BinOpV1), Choose }
 use Calc::*;
 
-#[derive(Clone,Copy,PartialEq,Eq)]
-pub struct Repeat { pub cond_reg:u8, pub fuel:u32, pub body_len:u16 }
+#[derive(Clone,Copy)]
+pub struct Repeat<'a> { pub cond_reg:u8, pub fuel:u32, pub body:&'a [OpV3] }
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub struct SortBy { pub key:u8, pub tag:u8, pub payload:Option<u8> }
-#[derive(Clone,Copy,PartialEq,Eq)]
-pub enum Statement { Straight(OpV3), Loop(Repeat), Sort(SortBy) }
+#[derive(Clone,Copy)]
+pub enum Statement<'a> { Straight(OpV3), Loop(Repeat<'a>), Sort(SortBy) }
 
 // Straight-line syntax and canonical row operations. All three derived forms
 // lower to the same source operands as their general counterparts.
@@ -271,7 +271,7 @@ pub fn check(l:&LayoutV3,o:OpV3) -> (ok:bool)
 pub open spec fn control_wf(l:&LayoutV3,o:Statement) -> bool {
     match o {
         Statement::Straight(k)=>spec_op_wf_v3(l,k),
-        Statement::Loop(t)=>t.cond_reg<32 && t.body_len>0,
+        Statement::Loop(t)=>t.cond_reg<32 && t.body@.len()>0 && (forall|i:int| 0<=i<t.body@.len() ==> spec_op_wf_v3(l,#[trigger] t.body@[i])),
         Statement::Sort(t)=>l.ro & l.rw==0 && spec_writable(l,t.key) && spec_index_ok(l,t.key)
             && spec_writable(l,t.tag) && spec_index_ok(l,t.tag) && t.key!=t.tag
             && match t.payload {None=>true,Some(x)=>x!=t.key && x!=t.tag && spec_writable(l,x)},
@@ -597,4 +597,462 @@ pub proof fn lemma_widen(v:i64)
     ensures 0<=spec_norm(U8,v)<=255, 0<=spec_norm(U32,v)<=4294967295,
         spec_norm(U8,v)==v as u8 as i64, spec_norm(U32,v)==v as u32 as i64,
 {}
+
+// Reference semantics uses the frozen constructive insertion permutation.
+// This is deliberately independent of the emitted bottom-up heap.
+use block_ir_v1::{spec_stable_sort_perm, spec_insert_sorted_perm,
+    lemma_stable_sort_perm_valid, spec_is_perm, spec_kt_orig_lt};
+
+pub fn sort_wf(l:&LayoutV3,t:SortBy) -> (ok:bool)
+    ensures ok==control_wf(l,Statement::Sort(t)),
+{
+    l.ro & l.rw==0 && writable(l,t.key) && index_ok(l,t.key)
+        && writable(l,t.tag) && index_ok(l,t.tag) && t.key!=t.tag
+        && match t.payload {None=>true,Some(x)=>x!=t.key && x!=t.tag && writable(l,x)}
+}
+
+spec fn indices(p:Seq<usize>,n:int) -> Seq<int> {
+    Seq::new(n as nat,|j:int|p[j] as int)
+}
+
+// Advance over the prefix preceding x in the frozen insertion definition.
+proof fn advance(keys:Seq<i64>,q:Seq<int>,x:int,j:int)
+    requires 0<=j<q.len(), spec_insert_sorted_perm(keys,0,q,x)==q.take(j)+spec_insert_sorted_perm(keys,0,q.skip(j),x),
+        !spec_kt_orig_lt(keys,0,x,q[j]),
+    ensures spec_insert_sorted_perm(keys,0,q,x)==q.take(j+1)+spec_insert_sorted_perm(keys,0,q.skip(j+1),x),
+{
+    assert(q.skip(j)[0]==q[j]);
+    assert(q.skip(j).skip(1) =~= q.skip(j+1));
+    assert(q.take(j+1) =~= q.take(j)+seq![q[j]]);
+    assert(spec_insert_sorted_perm(keys,0,q.skip(j),x)==seq![q[j]]+spec_insert_sorted_perm(keys,0,q.skip(j+1),x));
+    assert(spec_insert_sorted_perm(keys,0,q,x) =~= q.take(j+1)+spec_insert_sorted_perm(keys,0,q.skip(j+1),x));
+}
+
+fn insert_index(keys:&[i64;4096],p:&mut [usize;4096],x:usize)
+    requires x<4096, indices(old(p)@,x as int)==spec_stable_sort_perm(keys@,0,x as int),
+    ensures indices(final(p)@,x+1)==spec_stable_sort_perm(keys@,0,x+1),
+{
+    let ghost q=indices(old(p)@,x as int);
+    let ghost target=spec_insert_sorted_perm(keys@,0,q,x as int);
+    proof {
+        lemma_stable_sort_perm_valid(keys@,0,x as int);
+        reveal(spec_is_perm);
+        assert(q.skip(0) =~= q);
+        assert(q.take(0)+target =~= target);
+    }
+    let mut j=0usize;
+    let mut found=false;
+    while j<x && !found
+        invariant found ==> j<x && spec_kt_orig_lt(keys@,0,x as int,q[j as int]),
+            target==spec_insert_sorted_perm(keys@,0,q,x as int), j<=x<4096, p@==old(p)@, q==indices(p@,x as int),
+            forall |h:int| 0<=h<x ==> 0<=#[trigger] q[h]<x,
+            target==q.take(j as int)+spec_insert_sorted_perm(keys@,0,q.skip(j as int),x as int),
+        decreases x-j, if found {0int} else {1int},
+    {
+        assert(q[j as int]==p@[j as int]);
+        let y=p[j];
+        if keys[x]<keys[y] || (keys[x]==keys[y] && x<y) {
+            assert(spec_kt_orig_lt(keys@,0,x as int,q[j as int]));
+            found=true;
+        } else {
+            proof {advance(keys@,q,x as int,j as int);}
+            j+=1;
+        }
+    }
+    proof {
+        if j<x {
+            assert(q.skip(j as int)[0]==q[j as int]);
+            assert(spec_kt_orig_lt(keys@,0,x as int,q.skip(j as int)[0]));
+        }
+        assert(spec_insert_sorted_perm(keys@,0,q.skip(j as int),x as int) =~= seq![x as int]+q.skip(j as int));
+        assert(target =~= q.take(j as int)+seq![x as int]+q.skip(j as int));
+    }
+    let mut k=x;
+    while k>j
+        invariant j<=k<=x<4096, q==indices(old(p)@,x as int),
+            forall|h:int| 0<=h<k ==> #[trigger] p@[h]==q[h],
+            forall|h:int| k<h<=x ==> #[trigger] p@[h]==q[h-1],
+        decreases k-j,
+    {
+        p[k]=p[k-1]; k-=1;
+    }
+    p[j]=x;
+    assert(indices(p@,x+1) =~= target);
+    assert(spec_stable_sort_perm(keys@,0,x+1)==target);
+}
+
+pub open spec fn column(l:&LayoutV3,m:Seq<i64>,r:u8) -> Seq<i64> {
+    Seq::new(4096,|i:int|spec_norm(spec_ty(l,r),spec_word(m,spec_addr(r,i as i64))))
+}
+fn snapshot(l:&LayoutV3,m:&[i64],r:u8,n:usize,out:&mut [i64;4096])
+    requires n<=4096,
+    ensures forall|i:int| 0<=i<n ==> #[trigger] final(out)@[i]==column(l,m@,r)[i],
+{
+    let mut j=0usize;
+    while j<n
+        invariant j<=n<=4096, forall|i:int| 0<=i<j ==> #[trigger] out@[i]==column(l,m@,r)[i],
+        decreases n-j,
+    {
+        out[j]=norm(ty(l,r),word(m,addr(r,j as i64))); j+=1;
+    }
+}
+
+pub open spec fn reorder(m:Seq<i64>,r:u8,q:Seq<int>,values:Seq<i64>,tag:bool) -> Seq<i64> {
+    Seq::new(m.len(),|i:int| {
+        let j=i-4096*r;
+        if 0<=j<q.len() {if tag {q[j] as i64} else {values[q[j]]}} else {m[i]}
+    })
+}
+
+fn scatter_column(m:&mut [i64],r:u8,p:&[usize;4096],n:usize,a:&[i64;4096],tag:bool)
+    requires old(m).len()==WORDS, r<32,n<=4096,
+        forall|j:int| 0<=j<n ==> #[trigger] p@[j]<n,
+    ensures final(m)@==reorder(old(m)@,r,indices(p@,n as int),a@,tag),
+{
+    let mut j=0usize;
+    let base=4096*r as usize;
+    let ghost result=reorder(old(m)@,r,indices(p@,n as int),a@,tag);
+    while j<n
+        invariant j<=n<=4096,base==4096*r,r<32,m.len()==WORDS, old(m).len()==WORDS,
+            result==reorder(old(m)@,r,indices(p@,n as int),a@,tag),
+            forall|h:int| 0<=h<n ==> #[trigger] p@[h]<n,
+            forall|i:int| 0<=i<WORDS ==> #[trigger] m@[i]==
+                if base<=i<base+j {result[i]} else {old(m)@[i]},
+        decreases n-j,
+    {
+        let idx=p[j];
+        let v=if tag {idx as i64} else {a[idx]};
+        assert(result[base+j]==v);
+        m[base+j]=v; j+=1;
+    }
+    assert(m@ =~= result);
+}
+
+pub open spec fn same_len(l:&LayoutV3,m:Seq<i64>,r:u8,n:usize) -> bool {
+    spec_word(m,(ACTIVE+r) as usize)==n && spec_bound(l,m,r)==n
+}
+fn length_is(l:&LayoutV3,m:&[i64],r:u8,n:usize) -> (ok:bool)
+    ensures ok==same_len(l,m@,r,n),
+{ word(m,ACTIVE+r as usize)==n as i64 && bound(l,m,r)==n }
+
+pub open spec fn sort_shape(l:&LayoutV3,m:Seq<i64>,s:SortBy,n:usize) -> bool {
+    control_wf(l,Statement::Sort(s)) && m.len()==WORDS && n<=4096 &&
+    same_len(l,m,s.key,n) && same_len(l,m,s.tag,n) &&
+    match s.payload {None=>true,Some(r)=>same_len(l,m,r,n)}
+}
+
+// Same three disjoint ranges and original-index permutation as v1
+// spec_sortby_mem, on width-normalized input. Other words are preserved.
+pub open spec fn spec_sortby_mem(l:&LayoutV3,m:Seq<i64>,s:SortBy,n:usize) -> Seq<i64> {
+    let a=column(l,m,s.key);
+    let p=spec_stable_sort_perm(a,0,n as int);
+    let keys=reorder(m,s.key,p,a,false);
+    let tags=reorder(keys,s.tag,p,a,true);
+    match s.payload {None=>tags,Some(r)=>reorder(tags,r,p,column(l,m,r),false)}
+}
+
+pub fn eval_sort(l:&LayoutV3,m:&mut [i64],s:SortBy) -> (ok:bool)
+    ensures ({
+        let n=spec_bound(l,old(m)@,s.key);
+        &&& ok==sort_shape(l,old(m)@,s,n)
+        &&& ok ==> final(m)@==spec_sortby_mem(l,old(m)@,s,n)
+        &&& !ok ==> final(m)@==old(m)@
+    }),
+{
+    let n=bound(l,m,s.key);
+    if !sort_wf(l,s) || m.len()!=WORDS || !length_is(l,m,s.key,n) ||
+        !length_is(l,m,s.tag,n) {return false;}
+    if let Some(r)=s.payload {if !length_is(l,m,r,n) {return false;}}
+    let mut a=[0i64;4096];
+    let mut payload=[0i64;4096];
+    snapshot(l,m,s.key,4096,&mut a);
+    assert(a@ =~= column(l,m@,s.key));
+    if let Some(r)=s.payload {
+        snapshot(l,m,r,4096,&mut payload);
+        assert(payload@ =~= column(l,m@,r));
+    }
+    let mut p=[0usize;4096];
+    let mut x=0usize;
+    assert(indices(p@,0) =~= spec_stable_sort_perm(a@,0,0));
+    while x<n
+        invariant x<=n<=4096, indices(p@,x as int)==spec_stable_sort_perm(a@,0,x as int),
+        decreases n-x,
+    {
+        insert_index(&a,&mut p,x);
+        x+=1;
+    }
+    proof {
+        lemma_stable_sort_perm_valid(a@,0,n as int);
+        reveal(spec_is_perm);
+        assert forall|j:int| 0<=j<n implies #[trigger] p@[j]<n by {
+            assert(spec_stable_sort_perm(a@,0,n as int)[j]==p@[j]);
+        }
+    }
+    scatter_column(m,s.key,&p,n,&a,false);
+    scatter_column(m,s.tag,&p,n,&a,true);
+    if let Some(r)=s.payload {scatter_column(m,r,&p,n,&payload,false);}
+    true
+}
+
+
+pub fn statement_wf(l:&LayoutV3,s:Statement) -> (ok:bool)
+    ensures ok==control_wf(l,s),
+{
+    match s {
+        Statement::Straight(o)=>check(l,o),
+        Statement::Sort(t)=>sort_wf(l,t),
+        Statement::Loop(t)=>{
+            if t.cond_reg>=32 || t.body.len()==0 {return false;}
+            let mut j=0usize;
+            while j<t.body.len()
+                invariant s==Statement::Loop(t),j<=t.body.len(),forall|i:int| 0<=i<j ==> spec_op_wf_v3(l,#[trigger] t.body@[i]),
+                decreases t.body.len()-j,
+            {
+                if !check(l,t.body[j]) {
+                    assert(!spec_op_wf_v3(l,t.body@[j as int]));
+                    assert(!control_wf(l,Statement::Loop(t)));
+                    return false;
+                }
+                j+=1;
+            }
+            true
+        }
+    }
+}
+
+pub open spec fn body_prefix(l:&LayoutV3,m:Seq<i64>,body:Seq<OpV3>,j:int) -> Seq<i64>
+    decreases j,
+{
+    if j<=0 {m} else {
+        let pre=body_prefix(l,m,body,j-1);
+        spec_step_v3(l,pre,body[j-1]).unwrap()
+    }
+}
+
+fn eval_body(l:&LayoutV3,m:&mut [i64],body:&[OpV3])
+    requires old(m).len()==WORDS,forall|j:int| 0<=j<body.len() ==> spec_op_wf_v3(l,#[trigger] body@[j]),
+    ensures final(m)@==body_prefix(l,old(m)@,body@,body.len() as int),final(m).len()==WORDS,
+{
+    let mut j=0usize;
+    while j<body.len()
+        invariant j<=body.len(), m.len()==WORDS, m@==body_prefix(l,old(m)@,body@,j as int),
+            forall|i:int| 0<=i<body.len() ==> spec_op_wf_v3(l,#[trigger] body@[i]),
+        decreases body.len()-j,
+    {
+        let ok=eval_v3(l,m,body[j]);
+        assert(ok);
+        assert(m@==body_prefix(l,old(m)@,body@,j+1));
+        j+=1;
+    }
+}
+
+// A stopped prefix is a fixed point. The last head test still occurs
+// after exactly fuel passes, even at zero initial fuel.
+pub open spec fn laps(l:&LayoutV3,m:Seq<i64>,t:Repeat,k:int) -> Seq<i64>
+    decreases k,
+{
+    if k<=0 {m} else {
+        let pre=laps(l,m,t,k-1);
+        if spec_reg(pre,t.cond_reg)==0 {pre}
+        else {body_prefix(l,pre,t.body@,t.body@.len() as int)}
+    }
+}
+proof fn stopped(l:&LayoutV3,m:Seq<i64>,t:Repeat,k:int,n:int)
+    requires 0<=k<=n, spec_reg(laps(l,m,t,k),t.cond_reg)==0,
+    ensures laps(l,m,t,n)==laps(l,m,t,k),
+    decreases n-k,
+{
+    if n>k {stopped(l,m,t,k,n-1);}
+}
+
+pub type State=(Seq<i64>,bool);
+pub open spec fn spec_repeat(l:&LayoutV3,st:State,t:Repeat) -> State {
+    let a=laps(l,st.0,t,t.fuel as int);
+    (a,st.1 || spec_reg(a,t.cond_reg)!=0)
+}
+
+fn eval_repeat(l:&LayoutV3,m:&mut [i64],flag:bool,t:Repeat) -> (out:bool)
+    requires old(m).len()==WORDS,control_wf(l,Statement::Loop(t)),
+    ensures (final(m)@,out)==spec_repeat(l,(old(m)@,flag),t),flag ==> out,
+{
+    let mut remaining=t.fuel;
+    loop
+        invariant remaining<=t.fuel, m.len()==WORDS, control_wf(l,Statement::Loop(t)),
+            m@==laps(l,old(m)@,t,t.fuel-remaining),
+        decreases remaining,
+    {
+        if reg(m,t.cond_reg)==0 {
+            proof {stopped(l,old(m)@,t,t.fuel-remaining,t.fuel as int);}
+            return flag;
+        }
+        if remaining==0 {return true;}
+        remaining-=1;
+        eval_body(l,m,t.body);
+        assert(m@==laps(l,old(m)@,t,t.fuel-remaining));
+    }
+}
+
+pub open spec fn spec_statement_v3(l:&LayoutV3,st:State,s:Statement) -> Option<State> {
+    if st.0.len()!=WORDS || !control_wf(l,s) {None} else {
+        match s {
+            Statement::Straight(o)=>Some((spec_step_v3(l,st.0,o).unwrap(),st.1)),
+            Statement::Loop(t)=>Some(spec_repeat(l,st,t)),
+            Statement::Sort(t)=>{
+                let n=spec_bound(l,st.0,t.key);
+                if sort_shape(l,st.0,t,n) {Some((spec_sortby_mem(l,st.0,t,n),st.1))} else {None}
+            }
+        }
+    }
+}
+pub proof fn lemma_sticky(l:&LayoutV3,st:State,s:Statement,next:State)
+    requires spec_statement_v3(l,st,s)==Some(next),
+    ensures st.1 ==> next.1, next.1!=st.1 ==> matches!(s,Statement::Loop(_)),
+{}
+
+pub fn eval_statement(l:&LayoutV3,m:&mut [i64],flag:bool,s:Statement) -> (out:Option<bool>)
+    ensures out.is_some()==spec_statement_v3(l,(old(m)@,flag),s).is_some(),
+        out.is_some() ==> Some((final(m)@,out.unwrap()))==spec_statement_v3(l,(old(m)@,flag),s),
+        out.is_none() ==> final(m)@==old(m)@,
+{
+    if m.len()!=WORDS || !statement_wf(l,s) {return None;}
+    match s {
+        Statement::Straight(o)=>{let ok=eval_v3(l,m,o);assert(ok);Some(flag)},
+        Statement::Loop(t)=>Some(eval_repeat(l,m,flag,t)),
+        Statement::Sort(t)=>if eval_sort(l,m,t) {Some(flag)} else {None},
+    }
+}
+
+pub open spec fn spec_program_v3(l:&LayoutV3,st:State,p:Seq<Statement>,n:int) -> Option<State>
+    decreases n,
+{
+    if n<=0 {Some(st)} else {
+        match spec_program_v3(l,st,p,n-1) {
+            Some(pre)=>spec_statement_v3(l,pre,p[n-1]),
+            None=>None,
+        }
+    }
+}
+proof fn failed(l:&LayoutV3,st:State,p:Seq<Statement>,j:int,n:int)
+    requires 0<=j<=n, spec_program_v3(l,st,p,j).is_none(),
+    ensures spec_program_v3(l,st,p,n).is_none(),
+    decreases n-j,
+{ if j<n {failed(l,st,p,j,n-1);} }
+
+// None invalidates the entire attempt. The arena may contain a valid prefix.
+pub fn eval_program_v3(l:&LayoutV3,m:&mut [i64],initial:bool,p:&[Statement]) -> (out:Option<bool>)
+    ensures ({
+        let expected=spec_program_v3(l,(old(m)@,initial),p@,p.len() as int);
+        &&& out.is_some()==expected.is_some()
+        &&& out.is_some() ==> Some((final(m)@,out.unwrap()))==expected
+        &&& initial && out.is_some() ==> out.unwrap()
+    }),
+{
+    let mut flag=initial;
+    let mut i=0usize;
+    while i<p.len()
+        invariant i<=p.len(), initial ==> flag,
+            Some((m@,flag))==spec_program_v3(l,(old(m)@,initial),p@,i as int),
+        decreases p.len()-i,
+    {
+        let ghost before=(m@,flag);
+        let f=eval_statement(l,m,flag,p[i]);
+        if let Some(next)=f {
+            proof {lemma_sticky(l,before,p@[i as int],(m@,next));}
+            flag=next;
+        } else {
+            proof {failed(l,(old(m)@,initial),p@,i+1,p.len() as int);}
+            return None;
+        }
+        i+=1;
+    }
+    Some(flag)
+}
+
+
+// Compare with the frozen v1 memory function at the actual arena offsets.
+// Only live key/payload words are normalized, leaving every tail unchanged.
+use block_ir_v1::{RegionDesc,spec_at};
+
+proof fn insert_offset(keys:Seq<i64>,raw:Seq<i64>,base:int,q:Seq<int>,x:int)
+    requires 0<=x<keys.len(),0<=base,base+x<raw.len(),
+        forall|j:int| 0<=j<=x ==> #[trigger] spec_at(raw,base,j)==keys[j],
+        forall|j:int| 0<=j<q.len() ==> 0<=#[trigger] q[j]<x,
+    ensures spec_insert_sorted_perm(keys,0,q,x)==spec_insert_sorted_perm(raw,base,q,x),
+    decreases q.len(),
+{
+    if q.len()>0 {
+        assert(spec_at(raw,base,x)==keys[x]);
+        assert(spec_at(raw,base,q[0])==keys[q[0]]);
+        assert(spec_kt_orig_lt(raw,base,x,q[0])==spec_kt_orig_lt(keys,0,x,q[0]));
+        assert forall|j:int| 0<=j<q.skip(1).len() implies 0<=#[trigger] q.skip(1)[j]<x by {
+            assert(q.skip(1)[j]==q[j+1]);
+        }
+        insert_offset(keys,raw,base,q.skip(1),x);
+    }
+}
+proof fn permutation_offset(keys:Seq<i64>,raw:Seq<i64>,base:int,n:int)
+    requires 0<=n<=keys.len(),0<=base,base+n<=raw.len(),
+        forall|j:int| 0<=j<n ==> #[trigger] spec_at(raw,base,j)==keys[j],
+    ensures spec_stable_sort_perm(keys,0,n)==spec_stable_sort_perm(raw,base,n),
+    decreases n,
+{
+    if n>0 {
+        permutation_offset(keys,raw,base,n-1);
+        lemma_stable_sort_perm_valid(keys,0,n-1);
+        reveal(spec_is_perm);
+        insert_offset(keys,raw,base,spec_stable_sort_perm(keys,0,n-1),n-1);
+    }
+}
+pub open spec fn region(r:u8,n:usize) -> RegionDesc {
+    RegionDesc{offset:(4096*r) as usize,len:n}
+}
+pub open spec fn logical_input(l:&LayoutV3,m:Seq<i64>,s:SortBy,n:usize) -> Seq<i64> {
+    Seq::new(m.len(),|i:int| {
+        let j=i-4096*s.key;
+        if 0<=j<n {column(l,m,s.key)[j]}
+        else if let Some(r)=s.payload {
+            let k=i-4096*r;
+            if 0<=k<n {column(l,m,r)[k]} else {m[i]}
+        } else {m[i]}
+    })
+}
+pub proof fn lemma_frozen_sort(l:&LayoutV3,m:Seq<i64>,s:SortBy,n:usize)
+    requires sort_shape(l,m,s,n),
+    ensures ({
+        let r=match s.payload {Some(r)=>r,None=>s.key};
+        spec_sortby_mem(l,m,s,n)==block_ir_v1::spec_sortby_mem(logical_input(l,m,s,n),
+            region(s.key,n),region(r,n),region(s.tag,n),s.payload.is_some())
+    }),
+{
+    let a=column(l,m,s.key);
+    let b=logical_input(l,m,s,n);
+    let k=4096*s.key;
+    let r=match s.payload {Some(r)=>r,None=>s.key};
+    let v=4096*r;
+    let t=4096*s.tag;
+    assert(0<=k && k+n<=m.len());
+    assert(k+n<=t || t+n<=k);
+    assert forall|j:int| 0<=j<n implies #[trigger] spec_at(b,k,j)==a[j] by {}
+    if s.payload.is_some() {
+        assert(v+n<=k || k+n<=v);
+        assert(v+n<=t || t+n<=v);
+        assert forall|j:int| 0<=j<n implies #[trigger] spec_at(b,v,j)==column(l,m,r)[j] by {}
+    }
+    permutation_offset(a,b,k,n as int);
+    lemma_stable_sort_perm_valid(a,0,n as int);
+    reveal(spec_is_perm);
+    let q=spec_stable_sort_perm(a,0,n as int);
+    let expected=block_ir_v1::spec_sortby_mem(b,region(s.key,n),region(r,n),region(s.tag,n),s.payload.is_some());
+    assert forall|i:int| 0<=i<m.len() implies #[trigger] expected[i]==spec_sortby_mem(l,m,s,n)[i] by {
+        if k<=i<k+n {
+            assert(spec_at(b,k,q[i-k])==a[q[i-k]]);
+        } else if t<=i<t+n {
+            assert(expected[i]==q[i-t] as i64);
+        } else if s.payload.is_some() && v<=i<v+n {
+            assert(spec_at(b,v,q[i-v])==column(l,m,r)[q[i-v]]);
+        } else {assert(b[i]==m[i]);}
+    }
+    assert(expected =~= spec_sortby_mem(l,m,s,n));
+}
+
 }

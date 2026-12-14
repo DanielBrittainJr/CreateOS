@@ -198,6 +198,7 @@ pub(crate) unsafe fn collect_and_exit_boot(
     let bs = &*st.boot_services;
     let _ = (bs.set_watchdog_timer)(0, 0, 0, ptr::null());
 
+    let mut step12_cfg = None;
     let mut loaded_raw: *mut c_void = ptr::null_mut();
     let mut image_base = 0u64;
     let mut image_size = 0u64;
@@ -207,6 +208,10 @@ pub(crate) unsafe fn collect_and_exit_boot(
         let li = &*(loaded_raw as *const LoadedImage);
         image_base = li.image_base as u64;
         image_size = li.image_size;
+        crate::cpu::log_str("UEFI_LOADED_DEVICE: ");
+        crate::cpu::log_hex(li.device_handle as u64);
+        crate::cpu::log_str("\n");
+        step12_cfg = boot_cfg(bs, li);
     }
 
     let mut gop_raw: *mut c_void = ptr::null_mut();
@@ -215,6 +220,7 @@ pub(crate) unsafe fn collect_and_exit_boot(
     let mut h_res = 0u32;
     let mut v_res = 0u32;
     let mut ppsl = 0u32;
+    let mut pixel_format = u32::MAX;
     if (bs.locate_protocol)(&GOP_GUID, ptr::null_mut(), &mut gop_raw) == 0 && !gop_raw.is_null() {
         let gop = &*(gop_raw as *const Gop);
         let mode = &*gop.mode;
@@ -224,6 +230,7 @@ pub(crate) unsafe fn collect_and_exit_boot(
         h_res = info.h_res;
         v_res = info.v_res;
         ppsl = info.ppsl;
+        pixel_format = info.pixel_format;
     }
 
     let acpi = find_acpi_info(st);
@@ -270,7 +277,9 @@ pub(crate) unsafe fn collect_and_exit_boot(
             h_res,
             v_res,
             ppsl,
+            pixel_format,
         },
+        step12_cfg,
         ecam_base: PhysAddr::new(acpi.ecam_base),
         dmar0_base: PhysAddr::new(acpi.dmar0_base),
         dmar1_base: PhysAddr::new(acpi.dmar1_base),
@@ -302,6 +311,70 @@ unsafe fn guid_eq(a: &Guid, b: &Guid) -> bool {
         i = i.wrapping_add(1);
     }
     true
+}
+
+// UEFI 2.10 sections 13.4 and 13.5. Only the prefixes we call.
+const SIMPLE_FILE_SYSTEM_GUID: Guid = Guid {
+    d1: 0x964e5b22,
+    d2: 0x6459,
+    d3: 0x11d2,
+    d4: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+};
+
+#[repr(C)]
+struct FileSystem {
+    revision: u64,
+    open_volume: extern "efiapi" fn(*mut FileSystem, *mut *mut File) -> usize,
+}
+#[repr(C)]
+struct File {
+    revision: u64,
+    open: extern "efiapi" fn(*mut File, *mut *mut File, *const u16, u64, u64) -> usize,
+    close: extern "efiapi" fn(*mut File) -> usize,
+    _delete: *const c_void,
+    read: extern "efiapi" fn(*mut File, *mut usize, *mut u8) -> usize,
+}
+const _: () = assert!(offset_of!(File, read) == 32 && offset_of!(LoadedImage, device_handle) == 24);
+
+#[inline(never)]
+unsafe fn boot_cfg(bs: &BootServices, li: &LoadedImage) -> Option<[u8; 64]> {
+    let mut raw = ptr::null_mut();
+    if li.device_handle.is_null()
+        || (bs.handle_protocol)(li.device_handle, &SIMPLE_FILE_SYSTEM_GUID, &mut raw) != 0
+        || raw.is_null()
+    {
+        return None;
+    }
+    let fs = raw as *mut FileSystem;
+    crate::cpu::log_str("UEFI_SFS_OPEN_VOLUME: ");
+    crate::cpu::log_hex(li.device_handle as u64);
+    crate::cpu::log_str("\n");
+    let mut root = ptr::null_mut();
+    if ((*fs).open_volume)(fs, &mut root) != 0 || root.is_null() {
+        return None;
+    }
+    let path = b"\\EFI\\BOOT\\step12.cfg\0".map(|c| c as u16);
+    let mut file = ptr::null_mut();
+    let mut result = None;
+    if ((*root).open)(root, &mut file, path.as_ptr(), 1, 0) == 0 && !file.is_null() {
+        let mut bytes = [0u8; 64];
+        let mut n = 64;
+        let mut extra = 1;
+        let mut tail = 0u8;
+        let read = (*file).read;
+        let ok = read(file, &mut n, bytes.as_mut_ptr()) == 0;
+        let exact = ok && n == 64 && read(file, &mut extra, &mut tail) == 0 && extra == 0;
+        let closed = ((*file).close)(file) == 0;
+        if closed && ok {
+            // A present but truncated/oversize hint must fail validation even on QEMU.
+            result = Some(if exact { bytes } else { [0; 64] });
+        }
+    }
+    if ((*root).close)(root) != 0 {
+        return None;
+    }
+    crate::cpu::log_str("UEFI_SFS_CLOSED\n");
+    result
 }
 
 const GOP_GUID: Guid = Guid {

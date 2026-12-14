@@ -129,9 +129,9 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
     let ticks = rt.timer_report().beat_ticks;
     crate::beat_v1::run_step9_v1_ring3_suite(&mut rt, ticks);
     let bars = crate::beat_v1l::run(&mut rt, ticks);
-    rt.nvme_stage12_1();
-    crate::beat_v1l::run_step12_soldiers_10k(&mut rt, ticks);
-    finish_boot(rt, hostile, &bars)
+    rt.nvme_stage12();
+    let soldiers = crate::beat_v1l::run_step12_soldiers_10k(&mut rt, ticks);
+    finish_boot(rt, hostile, &bars, soldiers)
 }
 
 // Release all the boot and quarantine temporaries before interpreter recursion.
@@ -347,7 +347,7 @@ fn prepare_runtime(kstack_sealed: KStackSealed, ks_rep: KStackReport)
 
 #[inline(never)]
 fn finish_boot(mut rt: kernel_hal::types::KernelRuntime, hostile: crate::selftest::HostileSuiteReport,
-    bars: &crate::beat_v1l::Bars) -> ! {
+    bars: &crate::beat_v1l::Bars, soldiers: (u64,u64,u64,u16)) -> ! {
     // Final post-Step-12 exhaustive 4-level Kernel CR3 sweep (VA==PA identity, zero W^X aliasing,
     // ECAM/DMAR/IOAPIC P=0, GDT/IDT/XSAVE/all VT-d pages S_RO)!
     let final_sweep = rt.audit_final_kernel_cr3();
@@ -367,6 +367,7 @@ fn finish_boot(mut rt: kernel_hal::types::KernelRuntime, hostile: crate::selftes
     log_dec(rt.spurious_irq_count());
     log_str("\n=== SLICE6 VALIDATOR KEDIT AVX2 KERNEL COMPLETE ===\n");
 
+    let third = media_rows(&rt, soldiers);
     // Step 13: Bare-metal optical telemetry bar + clean CF9 cold reboot (or QEMU shutdown)
     if !rt.info().features.is_hypervisor {
         let f = rt.info().features;
@@ -391,20 +392,110 @@ fn finish_boot(mut rt: kernel_hal::types::KernelRuntime, hostile: crate::selftes
         let payload: [u8; 7] = [b0, b1, b2, b3, b4, b5, b6];
         rt.paint_optical_bar(&payload);
         let hold = rt.timer_report().tsc_hz.saturating_mul(5);
+        let rotation = rdtsc_now().raw();
         for phase in 0..5u8 {
-            if (phase & 1) != 0 {
-                crate::beat_v1l::apps::paint(&mut rt);
-            } else {
-                rt.paint_optical_rows(bars);
+            match phase % 3 {
+                0 => rt.paint_optical_rows(bars),
+                1 => crate::beat_v1l::apps::paint(&mut rt),
+                _ => rt.paint_optical_rows(&third),
             }
-            let start = rdtsc_now().raw();
-            while rdtsc_now().raw().wrapping_sub(start) < hold {
+            let deadline = hold.saturating_mul(phase as u64 + 1);
+            while rdtsc_now().raw().wrapping_sub(rotation) < deadline {
                 core::hint::spin_loop();
             }
         }
-        crate::beat_v1l::apps::paint(&mut rt);
+        rt.paint_optical_rows(&third);
         hold_and_cold_reboot(rt.timer_report().tsc_hz);
     }
 
     shutdown_or_halt();
+}
+
+// Payloads are little endian. Clamped u32 timings, exact low 64 SMART bits.
+#[inline(never)]
+fn media_rows(
+    rt: &kernel_hal::types::KernelRuntime,
+    soldiers: (u64, u64, u64, u16),
+) -> crate::beat_v1l::Bars {
+    const STEP12_TAGS: [u8; 7] = [0x90, 0x93, 0x95, 0x96, 0x99, 0x9a, 0x9c];
+    let m = rt.media_report();
+    let (work, total, hwm, fold) = soldiers;
+    let v = rt.vtd_report();
+    let wo = v.nvme_slpt_units == 1 && v.vtd_ro_pages == 20;
+    let mut mask = 0u32;
+    for (i, b) in [
+        m.mib > 0,
+        wo,
+        m.identified,
+        m.manifest_ok,
+        m.kat,
+        m.complete,
+        m.shutdown_ok,
+        true,
+        hwm > 0 && hwm <= 8600,
+        m.rejected == 0 && m.frames > 0,
+    ]
+    .iter()
+    .enumerate()
+    {
+        mask |= (*b as u32) << i;
+    }
+    // Reaching here means all three soldier reference checks succeeded.
+    let mut rows = [[0u8; 14]; 7];
+    let layouts = [
+        [
+            (m.mib, 2),
+            (m.base >> 21, 2),
+            (m.zero_us, 4),
+            (m.bdf as u64, 2),
+            (m.lba as u64, 2),
+        ],
+        [
+            (m.mdts_kib as u64, 2),
+            (v.vtd_ro_pages as u64, 1),
+            (wo as u64, 1),
+            (m.nvme_mbps, 4),
+            (m.sha_mbps, 4),
+        ],
+        [(work, 4), (total - work, 4), (total, 4), (0, 0), (0, 0)],
+        [
+            (m.frames as u64, 2),
+            (m.decode_us, 4),
+            (m.sha_us, 4),
+            (fold as u64, 2),
+            (0, 0),
+        ],
+        [
+            (m.blit_us, 4),
+            (m.frame_max_us, 4),
+            (rt.info().gop.pixel_format as u64, 1),
+            (m.shutdown_ok as u64, 1),
+            (m.rejected as u64, 2),
+        ],
+        [(m.unsafe_shdn, 8), (mask as u64, 4), (0, 0), (0, 0), (0, 0)],
+        [(m.pwr_cyc, 8), (hwm, 2), (1, 1), (0, 1), (0, 0)],
+    ];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row[0] = STEP12_TAGS[i];
+        let mut j = 1;
+        for (val, len) in layouts[i] {
+            let n = if len == 8 {
+                val
+            } else {
+                val.min((1u64 << (len * 8)) - 1)
+            };
+            for k in 0..len {
+                row[j] = (n >> (k * 8)) as u8;
+                j += 1;
+            }
+        }
+        row[13] = crate::beat_v1l::crc8(row.get(..13).unwrap());
+        log_str("STEP12_OPTICAL:");
+        for b in row {
+            log_str(" ");
+            log_dec(*b as u64);
+        }
+        log_str("\n");
+    }
+    rows
 }

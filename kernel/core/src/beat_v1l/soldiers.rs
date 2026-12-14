@@ -136,7 +136,18 @@ fn tile(
 }
 
 #[inline(never)]
-fn initial(rt: &KernelRuntime) -> HugeData {
+fn initial(rt: &mut KernelRuntime) -> HugeData {
+    if let Some(data) = rt.take_media_input() {
+        // A self-consistent pack cannot change this benchmark's inputs.
+        if rt.huge_read(&data, |src| {
+            src.len() == INPUT_WORDS
+                && (0..12).all(|c| (0..length(c, ROWS)).all(|i| src[offset(c, i)] == input(c, i)))
+        }) {
+            log_str("STEP12_INPUT: pack reference_match=1\n");
+            return data;
+        }
+        rt.huge_release(data);
+    }
     rt.huge_stage(INPUT_WORDS, |dst| {
         for c in 0..12 {
             for i in 0..length(c, ROWS) {
@@ -147,7 +158,7 @@ fn initial(rt: &KernelRuntime) -> HugeData {
 }
 
 #[inline(never)]
-pub(crate) fn run_step12_soldiers_10k(rt: &mut KernelRuntime, ticks: u64) {
+pub(crate) fn run_step12_soldiers_10k(rt: &mut KernelRuntime, ticks: u64) -> (u64, u64, u64, u16) {
     kstack_paint();
     let hz = rt.timer_report().tsc_hz;
     let budget = if rt.info().features.is_hypervisor {
@@ -167,6 +178,7 @@ pub(crate) fn run_step12_soldiers_10k(rt: &mut KernelRuntime, ticks: u64) {
     let mut total = stamp().wrapping_sub(start);
     let mut compute = 0;
     let mut verify = 0;
+    let mut fold = 0u16;
     let mut first = 0;
     for (i, part) in frame.iter_mut().enumerate() {
         let before = stamp();
@@ -185,6 +197,9 @@ pub(crate) fn run_step12_soldiers_10k(rt: &mut KernelRuntime, ticks: u64) {
             log_hex(((actual[0] as u64) << 32) | actual[1] as u64);
             log_str("\n");
             halt_with_fatal("FATAL: STEP12 soldier digest mismatch\n");
+        }
+        for word in actual {
+            fold ^= (word ^ (word >> 16)) as u16;
         }
         first += n;
         log_str("STEP12_TILE: PASS tile=");
@@ -238,4 +253,5 @@ pub(crate) fn run_step12_soldiers_10k(rt: &mut KernelRuntime, ticks: u64) {
     log_str(" scrub_us=");
     log_dec(micros(scrub, hz));
     log_str("\n");
+    (work, us, depth, fold)
 }

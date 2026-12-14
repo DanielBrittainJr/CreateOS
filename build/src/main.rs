@@ -581,7 +581,7 @@ fn build_kernel_variant(
     for (cname, rpath) in rlibs {
         if !matches!(
             cname.as_str(),
-            "boot_guards" | "ptable" | "cap_pt" | "vtd" | "sha256" | "huge_pool" | "vtd_nvme" | "nvme_ro" | "sha256_stream"
+            "boot_guards" | "ptable" | "cap_pt" | "vtd" | "sha256" | "huge_pool" | "vtd_nvme" | "nvme_ro" | "sha256_stream" | "airlock_pack"
                 | "validator" | "sched" | "sys_gov" | "beat_pub" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2"
         ) {
             continue;
@@ -641,7 +641,7 @@ fn build_kernel_variant(
         .filter(|p| *p != &core_root)
         .cloned()
         .collect();
-    for cname in ["huge_pool", "vtd_nvme", "nvme_ro", "sha256_stream", "boot_guards", "slots", "sha256", "cap_pt", "validator", "sched", "beat_pub", "beat_pub_v2_geom", "beat_pub_v2", "block_ir_v1"] {
+    for cname in ["huge_pool", "vtd_nvme", "nvme_ro", "sha256_stream", "airlock_pack", "boot_guards", "slots", "sha256", "cap_pt", "validator", "sched", "beat_pub", "beat_pub_v2_geom", "beat_pub_v2", "block_ir_v1"] {
         if let Some(rpath) = rlibs.get(cname) {
             core_args.push("--extern".into());
             core_args.push(format!("{cname}={}", rpath.display()));
@@ -863,7 +863,7 @@ fn run_pipeline_inner(
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), floor("build/cost_gate")?),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), floor("build/ecs_graph")?),
     ];
-    let os_verified_crates: [OsCrate; 37] = [
+    let os_verified_crates: [OsCrate; 38] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), floor("boot_guards")?, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), floor("ptable")?, &[]),
         ("slots", root.join("verified").join("slots.rs"), floor("slots")?, &[]),
@@ -899,6 +899,7 @@ fn run_pipeline_inner(
         ("block_emit_v3_sem", root.join("verified/block_emit_v3_sem.rs"), floor("block_emit_v3_sem")?, SEM_V3_DEPS),
         ("huge_pool", root.join("verified/huge_pool.rs"), floor("huge_pool")?, &[]),
         ("sha256_stream", root.join("verified/sha256_stream.rs"), floor("sha256_stream")?, &["sha256"]),
+        ("airlock_pack", root.join("verified/airlock_pack.rs"), floor("airlock_pack")?, &["sha256","sha256_stream","huge_pool"]),
         ("nvme_ro", root.join("verified/nvme_ro.rs"), floor("nvme_ro")?, &["huge_pool"]),
         ("vtd_nvme", root.join("verified/vtd_nvme.rs"), floor("vtd_nvme")?, &["vtd", "huge_pool"]),
     ];
@@ -1470,6 +1471,7 @@ fn run_pipeline_inner(
                 "extern crate beat_pub_v2_geom;\n",
                 "extern crate huge_pool;\n",
                 "extern crate sha256_stream;\n",
+                "extern crate airlock_pack;\n",
                 "extern crate nvme_ro;\n",
                 "extern crate vtd_nvme;\n",
                 "extern crate beat_pub_v2;\n",
@@ -1500,6 +1502,7 @@ fn run_pipeline_inner(
                 "    let _ = beat_pub_v2_geom::V1L_BLOCKS;\n",
                 "    huge_pool::lemma_huge_pool_non_vacuous();\n",
                 "    sha256_stream::lemma_stream_canary();\n",
+                "    airlock_pack::lemma_pack_canary();\n",
                 "    nvme_ro::lemma_nvme_ro_canary();\n",
                 "    vtd_nvme::lemma_nvme_canary();\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
@@ -1560,6 +1563,7 @@ fn run_pipeline_inner(
                 "extern crate beat_pub_v2_geom;\n",
                 "extern crate huge_pool;\n",
                 "extern crate sha256_stream;\n",
+                "extern crate airlock_pack;\n",
                 "extern crate nvme_ro;\n",
                 "extern crate vtd_nvme;\n",
                 "extern crate beat_pub_v2;\n",
@@ -1590,6 +1594,7 @@ fn run_pipeline_inner(
                 "    let _ = beat_pub_v2_geom::V1L_BLOCKS;\n",
                 "    huge_pool::lemma_huge_pool_non_vacuous();\n",
                 "    sha256_stream::lemma_stream_canary();\n",
+                "    airlock_pack::lemma_pack_canary();\n",
                 "    nvme_ro::lemma_nvme_ro_canary();\n",
                 "    vtd_nvme::lemma_nvme_canary();\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
@@ -2570,6 +2575,7 @@ fn run_seed_check_inner(
         "beat_pub_v2_geom" => (root.join("verified/beat_pub_v2_geom.rs"), GEOM_V2_DEPS, floor("beat_pub_v2_geom")?),
         "huge_pool" => (root.join("verified/huge_pool.rs"), &[], floor("huge_pool")?),
         "sha256_stream" => (root.join("verified/sha256_stream.rs"), &["sha256"], floor("sha256_stream")?),
+        "airlock_pack" => (root.join("verified/airlock_pack.rs"), &["sha256","sha256_stream","huge_pool"], floor("airlock_pack")?),
         "nvme_ro" => (root.join("verified/nvme_ro.rs"), &["huge_pool"], floor("nvme_ro")?),
         "vtd_nvme" => (root.join("verified/vtd_nvme.rs"), &["vtd", "huge_pool"], floor("vtd_nvme")?),
         "beat_pub_v2" => (root.join("verified/beat_pub_v2.rs"), PUB_V2_DEPS, floor("beat_pub_v2")?),
@@ -2585,7 +2591,7 @@ fn run_seed_check_inner(
         ),
         other => {
             return Err(format!(
-                "seed-check unsupported crate `{other}` (supported: vtd_nvme, nvme_ro, sha256_stream, huge_pool, build/release_gate, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, block_ir_v3, block_emit_v3_isa, block_emit_v3_ops, block_emit_v3_ctrl, block_emit_v3_sem, validator, validator_v2, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, system_isolation, system_isolation_v1, block_q16_v2, block_rewrite_v2, beat_pub_v2_geom, beat_pub_v2, v1l_cache_audit_v2, system_isolation_v2)"
+                "seed-check unsupported crate `{other}` (supported: airlock_pack, vtd_nvme, nvme_ro, sha256_stream, huge_pool, build/release_gate, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, block_ir_v3, block_emit_v3_isa, block_emit_v3_ops, block_emit_v3_ctrl, block_emit_v3_sem, validator, validator_v2, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, system_isolation, system_isolation_v1, block_q16_v2, block_rewrite_v2, beat_pub_v2_geom, beat_pub_v2, v1l_cache_audit_v2, system_isolation_v2)"
             ))
         }
     };
@@ -2791,7 +2797,7 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
         let h_seed = s.spawn(move || {
             let snap = match crate_name {
                 "block_ir" | "block_ir_v1" | "build/release_gate" | "huge_pool" => None,
-                "nvme_ro" | "vtd_nvme" | "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
+                "airlock_pack" | "nvme_ro" | "vtd_nvme" | "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
                 _ if needs_wave2 => Some(seed_w2_rx.recv().map_err(|_| "Wave2 proof inputs unavailable")?),
                 _ => Some(seed_rx.recv().map_err(|_| "Base12 proof inputs unavailable")?),
             };

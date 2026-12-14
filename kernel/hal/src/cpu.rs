@@ -434,7 +434,7 @@ unsafe fn enter_fatal() {
 // the exact live kernel root even if the KPTI stub already switched CR3.
 #[inline(never)]
 unsafe fn try_fatal_display(msg: &str, allow_hypervisor: bool) {
-    if DISPLAY_STATE.load(Ordering::Acquire) != 2 {
+    if crate::nvme::live() || DISPLAY_STATE.load(Ordering::Acquire) != 2 {
         return;
     }
     let kernel = ptr::read_volatile(ptr::addr_of!(crate::kpti::KPTI_GDT_PAGE.kernel_cr3));

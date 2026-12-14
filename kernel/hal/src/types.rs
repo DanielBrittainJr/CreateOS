@@ -196,6 +196,7 @@ pub struct GopInfo {
     pub h_res: u32,
     pub v_res: u32,
     pub ppsl: u32,
+    pub pixel_format: u32,
 }
 
 #[derive(Copy, Clone)]
@@ -216,6 +217,7 @@ pub struct BootInfo {
     pub image_base: PhysAddr,
     pub image_size: u64,
     pub gop: GopInfo,
+    pub step12_cfg: Option<[u8;64]>,
     pub ecam_base: PhysAddr,
     pub dmar0_base: PhysAddr,
     pub dmar1_base: PhysAddr,
@@ -632,25 +634,24 @@ pub(crate) fn nvme_layout() -> (u64,usize) {
     })
 }
 
-// Reserve two protected chunks in AirlockChecking for the host witness.
-// They are never published as trusted data or recycled under a live device.
-pub(crate) fn nvme_buffers() -> Option<u64> {
-    let (base,n) = nvme_layout();
-    HUGE_POOL.with(|cell| {
-        let pool = cell.as_mut()?;
-        for i in 0..n+2 {
-            let (pa, zone, state) = pool.inspect(i)?;
-            if pa != base + (i+1) as u64 * HUGE_PAGE_BYTES || !matches!(state,ChunkState::Free) {
-                return None;
-            }
-            match zone {
-                PoolZone::DmaStaging if i < n && pool.grant(i,i as u8) => (),
-                PoolZone::ProtectedPool if i >= n && pool.begin_check(i) => (),
-                _ => return None,
-            }
-        }
-        Some(base + (n+1) as u64*HUGE_PAGE_BYTES)
+// Single owner through the last DMA and the physical scrub of private scratch.
+pub(crate) fn with_media<R>(f: impl FnOnce(&mut HugePool) -> Option<R>) -> Option<R> {
+    HUGE_POOL.with(|cell| f(cell.as_mut()?))
+}
+pub(crate) fn pool_metrics(hz: u64) -> (u64, u64, u64) {
+    HUGE_ZERO.with(|cell| {
+        let (base, ticks, slabs, _) = (*cell).unwrap();
+        (
+            base,
+            slabs as u64 * 2,
+            ticks.saturating_mul(1_000_000) / hz.max(1),
+        )
     })
+}
+
+static MEDIA_INPUT: crate::KCell<HugeData> = crate::KCell::new();
+pub(crate) fn save_input(index: usize, pin: PoolPin) {
+    MEDIA_INPUT.with(|slot| *slot = Some(HugeData { index, pin }));
 }
 
 // The TSC is calibrated in Phase 6, after the Phase 3b zero.
@@ -2143,6 +2144,7 @@ impl KernelRuntime {
     }
 
     pub fn paint_optical_rows(&mut self, rows: &[[u8; 14]; 7]) {
+        crate::nvme::require_inactive();
         let g = &self.info.gop;
         unsafe {
             crate::ring3::paint_optical_rows(g.fb_base.raw(), g.fb_size, g.ppsl, g.h_res, g.v_res, rows);
@@ -2150,6 +2152,7 @@ impl KernelRuntime {
     }
 
     pub fn paint_optical_bar(&mut self, payload: &[u8; 7]) {
+        crate::nvme::require_inactive();
         unsafe {
             paint_optical_telemetry_bar(
                 self.info.gop.fb_base.raw(),
@@ -2165,7 +2168,43 @@ impl KernelRuntime {
 
 impl KernelRuntime {
     #[inline(never)]
-    pub fn nvme_stage12_1(&mut self) {
-        unsafe { crate::nvme::run(self.timer_report.tsc_hz, self.info.features.is_hypervisor); }
+    pub fn nvme_stage12(&mut self) {
+        unsafe {
+            crate::nvme::run(self.timer_report.tsc_hz, &self.info);
+        }
+        crate::nvme::require_inactive();
     }
+    pub fn take_media_input(&mut self) -> Option<HugeData> {
+        crate::nvme::require_inactive();
+        MEDIA_INPUT.with(|slot| slot.take())
+    }
+    pub fn media_report(&self) -> MediaReport {
+        crate::nvme::require_inactive();
+        crate::nvme::report()
+    }
+}
+
+#[derive(Copy, Clone, Default)]
+pub struct MediaReport {
+    pub base: u64,
+    pub mib: u64,
+    pub zero_us: u64,
+    pub bdf: u16,
+    pub lba: u32,
+    pub mdts_kib: u32,
+    pub unsafe_shdn: u64,
+    pub pwr_cyc: u64,
+    pub nvme_mbps: u64,
+    pub sha_mbps: u64,
+    pub frames: usize,
+    pub rejected: usize,
+    pub decode_us: u64,
+    pub sha_us: u64,
+    pub blit_us: u64,
+    pub frame_max_us: u64,
+    pub identified: bool,
+    pub manifest_ok: bool,
+    pub shutdown_ok: bool,
+    pub kat: bool,
+    pub complete: bool,
 }

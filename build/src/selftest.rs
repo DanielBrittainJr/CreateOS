@@ -146,7 +146,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 50] = [
+const CANARIES: [Canary; 52] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -649,6 +649,16 @@ const CANARIES: [Canary; 50] = [
         target: "padding_byte", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("padding_byte", "let bits = (len as u64)*8;", "let bits = (len as u64)*7;")],
     },
+    Canary {
+        name: "M60a", krate: "airlock_pack", deps: &["sha256","sha256_stream","huge_pool"], scope: None,
+        target: "finish_and_publish", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("finish_and_publish", "digest.eq_digest(&self.expected.sha256)", "true")],
+    },
+    Canary {
+        name: "M60b", krate: "airlock_pack", deps: &["sha256","sha256_stream","huge_pool"], scope: None,
+        target: "validate_tile_entry", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("validate_tile_entry", "prev_end <= tile.byte_offset", "true")],
+    },
 ];
 
 fn scoped_mutations(
@@ -799,7 +809,7 @@ fn scoped_mutations(
         return Err(errors.join("\n"));
     }
     println!(
-        "PASS [9c] M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 + M53a/M53b + M54a/M54b + M55a/M55b + M56a/M56b + M57 + M58a/M58b/M58c + M59a/M59b twins and targeted SMT failures ({}ms)",
+        "PASS [9c] M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 + M53a/M53b + M54a/M54b + M55a/M55b + M56a/M56b + M57 + M58a/M58b/M58c + M59a/M59b + M60a/M60b twins and targeted SMT failures ({}ms)",
         start.elapsed().as_millis()
     );
     Ok(())
@@ -814,6 +824,9 @@ fn make_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+#[path="airlock_composition.rs"]
+mod airlock_composition;
+
 // The same guest check runs in both images. Make a private source copy
 // and change exactly one input after generation. No fault selector, new
 // branch or special result case in the production kernel.
@@ -827,17 +840,45 @@ pub(super) fn soldier_control(
     normal_sha: &[u8; 32],
     raw: &Path,
 ) -> Result<(), String> {
+    airlock_composition::check(lock, root, out)?;
+    let uefi =
+        fs::read_to_string(root.join("kernel/hal/src/uefi.rs")).map_err(|e| e.to_string())?;
+    let src = uefi.split_whitespace().collect::<String>();
+    if src.matches("SIMPLE_FILE_SYSTEM_GUID").count() != 2
+        || !src.contains("(bs.handle_protocol)(li.device_handle,&SIMPLE_FILE_SYSTEM_GUID,&mutraw)")
+        || src.matches(".open_volume)").count() != 1
+        || src.matches("(bs.locate_protocol)").count() != 1
+        || !src.contains("(bs.locate_protocol)(&GOP_GUID,")
+        || !matches!((src.find("step12_cfg=boot_cfg(bs,li)"),src.find("(bs.get_memory_map)")),
+            (Some(a),Some(b)) if a<b)
+    {
+        return Err("C15 SimpleFileSystem selection/order".into());
+    }
+    println!("PASS [C15 source] only LoadedImage.device_handle, LocateProtocol(SFS)=0, before GetMemoryMap");
     crate::qmp_oracle::nvme_oracle::trace_control()?;
-    for (esp,feature) in [
-        ("esp-nvme-fatal","plant_nvme_fatal"),
-        ("esp-nvme-high","nvme_ro_image"),
-        ("esp-nvme-two","nvme_ro_image")
+    for (esp, feature) in [
+        ("esp-nvme-fatal", "plant_nvme_fatal"),
+        ("esp-nvme-high", "nvme_ro_image"),
+        ("esp-nvme-two", "nvme_ro_image"),
+        ("esp-nvme-m60", "nvme_ro_image"),
+        ("esp-nvme-hint", "nvme_ro_image"),
+        ("esp-nvme-bad", "nvme_ro_image"),
+        ("esp-nvme-stale", "nvme_ro_image"),
     ] {
-        let (efi,_) = crate::build_kernel_variant(lock,root,out,rlibs,esp,&[feature],cache,metrics)?;
-        let key=crate::sha256::sha256_file_bytes(&efi).map_err(|e|e.to_string())?;
-        if key==*normal_sha {return Err("NVMe control image aliases release".into());}
-        crate::qmp_oracle::run_qemu_with_host_oracle(lock,out,esp,&format!("qemu-{esp}"),Duration::from_secs(90))?;
-        metrics.qemu_runs+=1;
+        let (efi, _) =
+            crate::build_kernel_variant(lock, root, out, rlibs, esp, &[feature], cache, metrics)?;
+        let key = crate::sha256::sha256_file_bytes(&efi).map_err(|e| e.to_string())?;
+        if key == *normal_sha {
+            return Err("NVMe control image aliases release".into());
+        }
+        crate::qmp_oracle::run_qemu_with_host_oracle(
+            lock,
+            out,
+            esp,
+            &format!("qemu-{esp}"),
+            Duration::from_secs(90),
+        )?;
+        metrics.qemu_runs += 1;
     }
     let witness = out.join("huge-pool-cases.exe");
     let args = [
@@ -849,6 +890,7 @@ pub(super) fn soldier_control(
         "--extern".into(),format!("nvme_ro={}",rlibs["nvme_ro"].display()),
         "--extern".into(),format!("vtd_nvme={}",rlibs["vtd_nvme"].display()),
         "--extern".into(),format!("sha256_stream={}",rlibs["sha256_stream"].display()),
+        "--extern".into(),format!("airlock_pack={}",rlibs["airlock_pack"].display()),
         "-L".into(), format!("dependency={}",out.join("verified").display()),
         "-L".into(),
         format!("dependency={}", lock.verus_core_dir.display()),
@@ -1941,7 +1983,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         fs::create_dir_all(&mut_dir).map_err(|e| e.to_string())?;
         let verified_dir = root.join("verified");
 
-        let base_crates: [(&str, usize, &[&str]); 26] = [
+        let base_crates: [(&str, usize, &[&str]); 27] = [
             ("boot_guards", floor("boot_guards")?, &[]),
             ("ptable", floor("ptable")?, &[]),
             ("slots", floor("slots")?, &[]),
@@ -1968,6 +2010,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
             ("nvme_ro", floor("nvme_ro")?, &["huge_pool"]),
             ("vtd_nvme", floor("vtd_nvme")?, &["vtd","huge_pool"]),
             ("sha256_stream", floor("sha256_stream")?, &["sha256"]),
+            ("airlock_pack", floor("airlock_pack")?, &["sha256","sha256_stream","huge_pool"]),
         ];
         // Base12 is the early handoff. The Base14 canary plus the two extracted crates also needs these dependencies.
         // and overlapped runs. Only the former needs to produce these artifacts.
@@ -2061,6 +2104,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "extern crate sched;\n",
                 "extern crate sys_gov;\n",
                 "extern crate system_isolation;\n",
+                "extern crate airlock_pack;\n",
                 "extern crate beat_pub_v2_geom;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
@@ -2073,6 +2117,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "use vstd::prelude::*;\n",
                 "verus! {\n",
                 "pub proof fn real_os_cross_crate_canary() {\n",
+                "    airlock_pack::lemma_pack_canary();\n",
                 "    let _ = boot_guards::SPEC_CTRL_RRSBA_DIS_S;\n",
                 "    let _ = cap_pt::PTE_XD;\n",
                 "    let _ = sha256::MAX_SHA256_MSG_LEN;\n",
@@ -2520,7 +2565,7 @@ fn main() {
         print!("{}", wit_run.stdout);
         println!("PASS IR V2 executable witnesses on core ABI: 4096/256/0 uniform and clustered, OOB and empty, Compact, Scan and short val. Beat 2 reread checked.");
         println!(
-            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Base14 cross-crate assert(false) canary + 4 OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier, sched SHA-256 distinctness) rejected by Verus SMT + M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 + M53a/M53b + M54a/M54b + M55a/M55b + M56a/M56b + M57 + M58a/M58b/M58c + M59a/M59b twins verified and mutants rejected + M23/M24 byte controls + S1 branchless Gather / Scatter and rejected cmp-jae control + SHA-256 NIST + KernelSystemGovernor + 3-domain + v1 F1/F2 + Q16 + rewrite v2 + V1L NV1/NV2/NV3 and F2a/F2c copy-add + F2b (513,4096) witnesses executed at runtime."
+            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Base14 cross-crate assert(false) canary + 4 OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier, sched SHA-256 distinctness) rejected by Verus SMT + M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 + M53a/M53b + M54a/M54b + M55a/M55b + M56a/M56b + M57 + M58a/M58b/M58c + M59a/M59b + M60a/M60b twins verified and mutants rejected + M23/M24 byte controls + S1 branchless Gather / Scatter and rejected cmp-jae control + SHA-256 NIST + KernelSystemGovernor + 3-domain + v1 F1/F2 + Q16 + rewrite v2 + V1L NV1/NV2/NV3 and F2a/F2c copy-add + F2b (513,4096) witnesses executed at runtime."
         );
     }
 

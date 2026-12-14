@@ -1,9 +1,14 @@
 //! Single boot-owner, polling-only driver. The emergency path uses only
 //! atomics and MMIO, so an exception cannot re-enter a borrowed KCell.
 use crate::cpu::{cpu_pause, log_dec, log_hex, log_str, mfence, rdtsc, serial_byte};
+use crate::types::{BootInfo, MediaReport};
+use airlock_pack::{
+    read_address, validate_cfg_lba, validate_tile_entry, AirlockSession, PackHeader, Step12Cfg,
+    TileEntry,
+};
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use huge_pool::PhysRange;
+use huge_pool::{ChunkState, HugePool, PhysRange, PoolZone};
 use nvme_ro::*;
 use sha256::Sha256Digest;
 use sha256_stream::Sha256Hasher;
@@ -362,7 +367,7 @@ impl Controller {
 
 static mut IDENTIFY: [u8; 4096] = [0; 4096];
 #[inline(never)]
-unsafe fn nvme_init_ro(dev: Device, hz: u64) -> Option<Controller> {
+unsafe fn nvme_init_ro(dev: Device, hz: u64, m: &mut MediaReport) -> Option<Controller> {
     let bar = dev.bar;
     let cap = parse_nvme_cap(read_volatile(bar as *const u64))?;
     let (base, n) = crate::types::nvme_layout();
@@ -414,11 +419,17 @@ unsafe fn nvme_init_ro(dev: Device, hz: u64) -> Option<Controller> {
         *fmt.add(2),
     )?;
     c.nsze = core::ptr::read_unaligned(ns as *const u64);
-    if c.bytes == 0 || c.nsze < 4194304 / c.bytes as u64 {
+    if c.bytes == 0 || c.nsze < 4096 / c.bytes as u64 {
         return None;
     }
     c.admin_cmd(AdminCommand::SmartHealth)?;
     let smart = c.snapshot(512);
+    m.bdf = ((dev.id.bus() as u16) << 8) | dev.id.devfn() as u16;
+    m.lba = c.bytes;
+    m.mdts_kib = c.pages as u32 * 4;
+    m.unsafe_shdn = core::ptr::read_unaligned(smart.add(144) as *const u64);
+    m.pwr_cyc = core::ptr::read_unaligned(smart.add(112) as *const u64);
+    m.identified = true;
     log_str("NVME_IDENTIFY: nsze=");
     log_dec(c.nsze);
     log_str(" lba_bytes=");
@@ -428,9 +439,9 @@ unsafe fn nvme_init_ro(dev: Device, hz: u64) -> Option<Controller> {
     log_str(" rtd3e_us=");
     log_dec(rtd3e as u64);
     log_str(" unsafe_shdn=");
-    log_dec(core::ptr::read_unaligned(smart.add(144) as *const u64));
+    log_dec(m.unsafe_shdn);
     log_str(" pwr_cyc=");
-    log_dec(core::ptr::read_unaligned(smart.add(112) as *const u64));
+    log_dec(m.pwr_cyc);
     log_str("\n");
     c.admin_cmd(AdminCommand::CreateIoCq)?;
     c.admin_cmd(AdminCommand::CreateIoSq)?;
@@ -525,77 +536,437 @@ unsafe fn known_answers() -> Option<()> {
     }
     Some(())
 }
+
+static METRICS: crate::KCell<MediaReport> = crate::KCell::new();
+pub(crate) fn report() -> MediaReport {
+    METRICS.with(|r| (*r).unwrap_or_default())
+}
+
+fn now() -> u64 {
+    crate::cpu::rdtsc_serialized().raw()
+}
+fn us(cycles: u64, hz: u64) -> u64 {
+    cycles.saturating_mul(1_000_000) / hz.max(1)
+}
+
+#[derive(Clone, Copy)]
+struct Pack {
+    start: u64,
+    size: u64,
+}
+impl Pack {
+    // Every normal I/O passes this bounds check, including rounded tail reads.
+    // The only other post is the separately built DMA fault plant.
+    #[inline(never)]
+    unsafe fn copy(
+        &self,
+        c: &mut Controller,
+        offset: u64,
+        dst: PhysRange,
+        bytes: u64,
+    ) -> Option<()> {
+        let size = (c.pages as u64 * 4096).min(1048576);
+        if size == 0 || bytes == 0 || bytes > dst.len || bytes % 4096 != 0 {
+            return None;
+        }
+        let mut off = 0;
+        while off < bytes {
+            let count = (bytes - off).div_ceil(size).min(c.chunks as u64);
+            for cid in 0..count {
+                let pos = off + cid * size;
+                let len = size.min(bytes - pos) as u32;
+                let addr = read_address(self.start, self.size, offset.checked_add(pos)?, len)?;
+                c.post(cid as u16, addr, len)?;
+            }
+            for _ in 0..count {
+                let cid = c.wait(1)?;
+                if cid as u64 >= count {
+                    return None;
+                }
+                let pos = off + cid as u64 * size;
+                let len = size.min(bytes - pos);
+                let win = c.window(cid)?;
+                let mut j = 0;
+                while j < len {
+                    let step = (len - j).min(65536);
+                    crate::memcpy(
+                        (dst.base + pos + j) as *mut u8,
+                        (win.base + j) as *const u8,
+                        step as usize,
+                    );
+                    j += step;
+                }
+            }
+            off += (count * size).min(bytes - off);
+        }
+        Some(())
+    }
+}
+
+unsafe fn hash(base: u64, len: u64) -> Option<Sha256Digest> {
+    let mut h = Sha256Hasher::new();
+    let mut j = 0;
+    while j < len {
+        let step = (len - j).min(65536);
+        if !h.update_chunk(core::slice::from_raw_parts(
+            (base + j) as *const u8,
+            step as usize,
+        )) {
+            return None;
+        }
+        j += step;
+    }
+    Some(h.finalize())
+}
+
+fn reserve(pool: &mut HugePool, i: usize, n: usize) -> Option<PhysRange> {
+    let mut first = 0;
+    for j in 0..n {
+        let (base, PoolZone::ProtectedPool, ChunkState::Free) = pool.inspect(i + j)? else {
+            return None;
+        };
+        if j == 0 {
+            first = base;
+        }
+        if base != first + j as u64 * CHUNK || !pool.begin_check(i + j) {
+            return None;
+        }
+    }
+    Some(PhysRange {
+        base: first,
+        len: n as u64 * CHUNK,
+    })
+}
+
+unsafe fn scrub(pool: &mut HugePool, i: usize) -> Option<()> {
+    let (base, PoolZone::ProtectedPool, ChunkState::Scrubbing { done_4k: 0 }) = pool.inspect(i)?
+    else {
+        return None;
+    };
+    let mut total = 0;
+    while let Some((pa, n)) = pool.step_scrub(i, 16) {
+        if n == 0 || n > 16 || pa != base + total {
+            return None;
+        }
+        crate::memset(pa as *mut u8, 0, n as usize * 4096);
+        total += n as u64 * 4096;
+    }
+    if total == CHUNK && matches!(pool.inspect(i)?.2, ChunkState::Free) {
+        Some(())
+    } else {
+        None
+    }
+}
+
+// Check all records before acting on the first one. Later reads of the manifest
+// use the same private, DMA-inaccessible copy, never a second device snapshot.
 #[inline(never)]
-unsafe fn read_image(c: &mut Controller, dst: u64) -> Option<u64> {
-    let size = (c.pages as u32 * 4096).min(1048576);
-    if size == 0 {
+unsafe fn manifest(
+    c: &mut Controller,
+    info: &BootInfo,
+    meta: PhysRange,
+) -> Option<(Pack, PackHeader)> {
+    let cfg = match &info.step12_cfg {
+        Some(b) => {
+            log_str("STEP12_CFG: loaded_image present\n");
+            let cfg = Step12Cfg::parse(b)?;
+            let _lbas = validate_cfg_lba(&cfg, c.bytes as u64, c.nsze)?;
+            Some(cfg)
+        }
+        None if info.features.is_hypervisor => {
+            log_str("STEP12_CFG: missing virtual LBA0\n");
+            None
+        }
+        None => {
+            log_str("STEP12_CFG: missing pack skipped\n");
+            return None;
+        }
+    };
+    let mut pack = match cfg {
+        Some(h) => Pack {
+            start: h.byte_offset,
+            size: h.pack_bytes,
+        },
+        None => Pack {
+            start: 0,
+            size: 4096,
+        },
+    };
+    pack.copy(c, 0, meta, 4096)?;
+    let head = PackHeader::parse(&*(meta.base as *const [u8; 64]))?;
+    let digest = hash(meta.base, 64)?;
+    if let Some(cfg) = cfg {
+        if pack.size != head.total_pack_bytes || !digest.eq_digest(&cfg.expected_header_sha256) {
+            return None;
+        }
+    } else {
+        if head.total_pack_bytes.checked_div(c.bytes as u64)? > c.nsze {
+            return None;
+        }
+        pack.size = head.total_pack_bytes;
+    }
+    let len = head.tile_count as u64 * 64;
+    let end = (64 + len).div_ceil(4096) * 4096;
+    if end > 4096 {
+        pack.copy(
+            c,
+            4096,
+            PhysRange {
+                base: meta.base + 4096,
+                len: meta.len - 4096,
+            },
+            end - 4096,
+        )?;
+    }
+    if !hash(meta.base + 64, len)?.eq_digest(&head.manifest_sha256) {
         return None;
     }
-    let mut off = 0u64;
-    let start = rdtsc();
-    while off < 4194304 {
-        let count = (c.chunks as u64).min((4194304 - off) / size as u64);
-        if count == 0 {
-            return None;
-        }
-        for cid in 0..count {
-            c.post(cid as u16, off + cid * size as u64, size)?;
-        }
-        for _ in 0..count {
-            let cid = c.wait(1)?;
-            if cid as u64 >= count {
-                return None;
-            }
-            let dma = c.window(cid)?.base as *const u64;
-            let target = (dst + off + cid as u64 * size as u64) as *mut u64;
-            for i in 0..size as usize / 8 {
-                write_volatile(target.add(i), read_volatile(dma.add(i)));
-            }
-        }
-        off += count * size as u64;
+    let mut prev = end;
+    for i in 0..head.tile_count {
+        let t = entry(&head, meta, i, prev)?;
+        prev = t.byte_offset + t.byte_len as u64;
     }
-    Some(rdtsc().wrapping_sub(start))
-}
-fn rate(cycles: u64, hz: u64) -> u64 {
-    (4194304 * hz.min(100_000_000_000) / cycles.max(1)) / 1_000_000
-}
-#[inline(never)]
-unsafe fn hash_image(dst: u64, read_ticks: u64, hz: u64) -> Option<()> {
-    let start = rdtsc();
-    let mut h = Sha256Hasher::new();
-    for i in 0..64 {
-        let p = (dst + i * 65536) as *const u8;
-        if !h.update_chunk(core::slice::from_raw_parts(p, 65536)) {
-            return None;
-        }
-    }
-    let d = h.finalize();
-    let sha_ticks = rdtsc().wrapping_sub(start);
-    log_str("NVME_DATA: protected=");
-    log_hex(dst);
-    log_str(" nvme_read_sha256=");
-    digest(&d);
-    log_str(" nvme_mbps=");
-    log_dec(rate(read_ticks, hz));
-    log_str(" sha256_mbps=");
-    log_dec(rate(sha_ticks, hz));
-    log_str(" read_copy_ticks=");
-    log_dec(read_ticks);
-    log_str(" hash_ticks=");
-    log_dec(sha_ticks);
-    log_str(" hz=");
-    log_dec(hz);
+    log_str("AIRLOCK_MANIFEST: CREATEOS12 sha256=1 tiles=");
+    log_dec(head.tile_count as u64);
+    log_str(" start=");
+    log_dec(pack.start);
+    log_str(" bytes=");
+    log_dec(pack.size);
     log_str("\n");
-    known_answers()
+    Some((pack, head))
+}
+
+unsafe fn entry(head: &PackHeader, meta: PhysRange, i: u32, prev: u64) -> Option<TileEntry> {
+    if i >= head.tile_count || (i as u64 + 2) * 64 > meta.len {
+        return None;
+    }
+    validate_tile_entry(
+        head,
+        &*((meta.base + 64 + i as u64 * 64) as *const [u8; 64]),
+        prev,
+    )
 }
 
 #[inline(never)]
-unsafe fn transaction(d: Device, hz: u64, hv: bool) -> Option<()> {
-    let dst = crate::types::nvme_buffers()?;
-    let mut c = nvme_init_ro(d, hz)?;
+unsafe fn benchmark(
+    c: &mut Controller,
+    pack: Pack,
+    dst: PhysRange,
+    hz: u64,
+    m: &mut MediaReport,
+) -> Option<()> {
+    let bytes = pack.size.min(dst.len);
+    let start = now();
+    pack.copy(c, 0, dst, bytes)?;
+    let middle = now();
+    let d = hash(dst.base, bytes)?;
+    let sha = now().wrapping_sub(middle);
+    let read = middle.wrapping_sub(start);
+    let rate = |ticks: u64| bytes.saturating_mul(hz) / ticks.max(1) / 1_000_000;
+    m.nvme_mbps = rate(read);
+    m.sha_mbps = rate(sha);
+    log_str("NVME_DATA: protected=");
+    log_hex(dst.base);
+    log_str(" nvme_read_sha256=");
+    digest(&d);
+    log_str(" nvme_mbps=");
+    log_dec(m.nvme_mbps);
+    log_str(" sha256_mbps=");
+    log_dec(m.sha_mbps);
+    log_str(" read_copy_ticks=");
+    log_dec(read);
+    log_str(" hash_ticks=");
+    log_dec(sha);
+    log_str(" hz=");
+    log_dec(hz);
+    log_str(" bytes=");
+    log_dec(bytes);
+    log_str("\n");
+    known_answers()?;
+    m.kat = true;
+    Some(())
+}
+
+#[inline(never)]
+unsafe fn verify(pool: &mut HugePool, idx: usize, t: TileEntry, dst: PhysRange) -> Option<bool> {
+    let mut session = AirlockSession::new(t, idx)?;
+    let mut j = 0;
+    while j < t.byte_len {
+        let len = (t.byte_len - j).min(65536);
+        let slice = core::slice::from_raw_parts((dst.base + j as u64) as *const u8, len as usize);
+        if !session.feed_step(slice) {
+            return None;
+        }
+        j += len;
+    }
+    session.finish_and_publish(pool)
+}
+
+fn median(a: &mut [u64]) -> u64 {
+    if a.is_empty() {
+        return 0;
+    }
+    for i in 1..a.len() {
+        let x = a[i];
+        let mut j = i;
+        while j > 0 && a[j - 1] > x {
+            a[j] = a[j - 1];
+            j -= 1;
+        }
+        a[j] = x;
+    }
+    let lo = a[(a.len() - 1) / 2];
+    lo + (a[a.len() / 2] - lo) / 2
+}
+
+#[inline(never)]
+unsafe fn playback(
+    c: &mut Controller,
+    pool: &mut HugePool,
+    info: &BootInfo,
+    hz: u64,
+    pack: Pack,
+    head: PackHeader,
+    meta: PhysRange,
+    m: &mut MediaReport,
+) -> Option<()> {
+    let g = &info.gop;
+    let n = c.chunks as usize;
+    let back = match crate::fb::bytes(g) {
+        Some(bytes) => Some(reserve(pool, n + 5, bytes.div_ceil(CHUNK) as usize)?),
+        None => None,
+    };
+    // Disjoint from the largest possible manifest (64 + 1024*64).
+    let samples = (meta.base + 131072) as *mut u64;
+    // The complete manifest was checked in order above. Defer the table
+    // until playback has finished. Keep it pinned across shutdown.
+    let first = entry(&head, meta, 0, 0)?;
+    let skip = u32::from(first.kind == 3);
+    let mut prev = if skip == 1 {
+        first.byte_offset + first.byte_len as u64
+    } else {
+        0
+    };
+    let mut table = false;
+    for i in (skip..head.tile_count).chain(0..skip) {
+        let t = entry(&head, meta, i, if i == 0 { 0 } else { prev })?;
+        prev = t.byte_offset + t.byte_len as u64;
+        let input = t.kind == 3 && i == 0;
+        if !input && t.kind != 1 {
+            continue;
+        }
+        let idx = if input { n + 4 } else { n + 3 };
+        let start = now();
+        let dst = reserve(pool, idx, 1)?;
+        let rounded = (t.byte_len as u64).div_ceil(4096) * 4096;
+        pack.copy(c, t.byte_offset, dst, rounded)?;
+        let before = now();
+        let ok = verify(pool, idx, t, dst)?;
+        let sha = now().wrapping_sub(before);
+        if !ok {
+            scrub(pool, idx)?;
+            for j in 0..CHUNK / 8 {
+                if read_volatile((dst.base + 8 * j) as *const u64) != 0 {
+                    return None;
+                }
+            }
+            m.rejected += 1;
+            log_str("AIRLOCK_TILE_REJECT: tile=");
+            log_dec(i as u64);
+            log_str(" scrubbed=2097152 published=0 painted=0\n");
+            continue;
+        }
+        let pin = pool.pin(idx)?;
+        let src = pool.pinned_range(&pin)?;
+        if src.base != dst.base || src.len != t.byte_len as u64 {
+            return None;
+        }
+        log_str("AIRLOCK_PUBLISHED: tile=");
+        log_dec(i as u64);
+        log_str(" PublishedRO bytes=");
+        log_dec(src.len);
+        log_str("\n");
+        if input {
+            crate::types::save_input(idx, pin);
+            table = true;
+            continue;
+        }
+        let draw = back.and_then(|buffer| crate::fb::draw(g, m, &t, src, buffer));
+        if pool.unpin(pin).is_err() || !pool.begin_reclaim(idx) {
+            return None;
+        }
+        scrub(pool, idx)?;
+        let elapsed = now().wrapping_sub(start);
+        if let Some((decode, blit)) = draw {
+            *samples.add(m.frames) = decode;
+            *samples.add(1024 + m.frames) = sha;
+            *samples.add(2048 + m.frames) = blit;
+            m.frames += 1;
+            m.blit_us = us(blit, hz);
+            m.frame_max_us = m.frame_max_us.max(us(elapsed, hz));
+            log_str("AIRLOCK_PAINT: tile=");
+            log_dec(i as u64);
+            log_str(" rgb565 wc=1\n");
+            if !info.features.is_hypervisor {
+                while now().wrapping_sub(start) < hz / 30 {
+                    cpu_pause();
+                }
+            }
+        }
+    }
+    m.complete = table && m.rejected == 0 && m.frames + 1 == head.tile_count as usize;
+    Some(())
+}
+
+// Keep sorting and summary work outside the controller-live interval.
+unsafe fn summarize(m: &mut MediaReport, hz: u64) {
+    if m.frames == 0 {
+        return;
+    }
+    let (_, n) = crate::types::nvme_layout();
+    let Some(meta) = crate::types::with_media(|p| {
+        let (base, PoolZone::ProtectedPool, ChunkState::AirlockChecking { .. }) =
+            p.inspect(n + 2)?
+        else {
+            return None;
+        };
+        Some(base)
+    }) else {
+        return;
+    };
+    let samples = (meta + 131072) as *mut u64;
+    let med = |j| {
+        us(
+            median(core::slice::from_raw_parts_mut(samples.add(j), m.frames)),
+            hz,
+        )
+    };
+    m.decode_us = med(0);
+    m.sha_us = med(1024);
+    m.blit_us = med(2048);
+}
+
+#[inline(never)]
+unsafe fn transaction(
+    d: Device,
+    hz: u64,
+    info: &BootInfo,
+    pool: &mut HugePool,
+    m: &mut MediaReport,
+) -> Option<()> {
+    let mut c = nvme_init_ro(d, hz, m)?;
+    let n = c.chunks as usize;
+    for i in 0..n {
+        let (base, PoolZone::DmaStaging, _) = pool.inspect(i)? else {
+            return None;
+        };
+        if base != c.window(i as u16)?.base || !pool.grant(i, i as u8) {
+            return None;
+        }
+    }
     #[cfg(plant_nvme_dma_escape)]
     {
-        if !hv || d.id.bus() != 0 || d.id.devfn() != 0x20 {
+        if !info.features.is_hypervisor || d.id.bus() != 0 || d.id.devfn() != 0x20 {
             return None;
         }
         c.post(0, 0, 512)?;
@@ -605,34 +976,93 @@ unsafe fn transaction(d: Device, hz: u64, hv: bool) -> Option<()> {
     }
     #[cfg(not(plant_nvme_dma_escape))]
     {
-        let _ = hv;
-        let elapsed = read_image(&mut c, dst)?;
-        if !shutdown_nvme_clean() {
-            return None;
-        }
-        hash_image(dst, elapsed, hz)
+        let meta = reserve(pool, n + 2, 1)?;
+        let (pack, head) = manifest(&mut c, info, meta)?;
+        m.manifest_ok = true;
+        // Keep the protected benchmark prefix available for the QMP witness.
+        let prefix = reserve(pool, n, 2)?;
+        benchmark(&mut c, pack, prefix, hz, m)?;
+        playback(&mut c, pool, info, hz, pack, head, meta, m)
     }
 }
+
 #[inline(never)]
-pub(crate) unsafe fn run(hz: u64, hv: bool) {
+pub(crate) unsafe fn run(hz: u64, info: &BootInfo) {
     #[cfg(nvme_ro_image)]
     log_str("NVME_IMAGE: read-only storage\n");
-    let ok = READY.load(SeqCst) && device().and_then(|d| transaction(d, hz, hv)).is_some();
+    let mut m = MediaReport::default();
+    (m.base, m.mib, m.zero_us) = crate::types::pool_metrics(hz);
+    let ok = READY.load(SeqCst)
+        && device()
+            .and_then(|d| crate::types::with_media(|pool| transaction(d, hz, info, pool, &mut m)))
+            .is_some();
+    let active = live();
     let stopped = shutdown_nvme_clean();
-    if ok && stopped {
-        log_str("NVME_STAGE12_1: PASS nvme_shutdown_ok=1 vtd_wo_active=1\n");
-    } else {
-        log_str("NVME_STAGE12_1: SKIPPED\n");
-    }
+    m.shutdown_ok = active && stopped;
     if live() {
         emergency_shutdown_nvme_if_live();
         if live() {
             log_str("NVME_SHUTDOWN_TIMEOUT: Ring 3 inhibited\n");
-            if hv {
+            if info.features.is_hypervisor {
                 crate::cpu::shutdown_or_halt();
             } else {
                 crate::cpu::bare_metal_reboot_cf9();
             }
         }
     }
+    summarize(&mut m, hz);
+    if ok && m.shutdown_ok {
+        log_str("NVME_STAGE12_1: PASS nvme_shutdown_ok=1 vtd_wo_active=1\n");
+    } else {
+        log_str("NVME_STAGE12_1: SKIPPED\n");
+    }
+    if active {
+        log_str("NVME_VIDEO: frames=");
+        log_dec(m.frames as u64);
+        log_str(" rejected=");
+        log_dec(m.rejected as u64);
+        log_str(" decode_med_us=");
+        log_dec(m.decode_us);
+        log_str(" sha_med_us=");
+        log_dec(m.sha_us);
+        log_str(" blit_med_us=");
+        log_dec(m.blit_us);
+        log_str(" frame_max_us=");
+        log_dec(m.frame_max_us);
+        log_str(" pixel_format=");
+        log_dec(info.gop.pixel_format as u64);
+        log_str(" fb=");
+        log_hex(info.gop.fb_base.raw());
+        log_str(" width=");
+        log_dec(info.gop.h_res as u64);
+        log_str(" height=");
+        log_dec(info.gop.v_res as u64);
+        log_str(" stride=");
+        log_dec(info.gop.ppsl as u64);
+        log_str(" nvme_shutdown_ok=");
+        log_dec(m.shutdown_ok as u64);
+        log_str("\n");
+        let (_, n) = crate::types::nvme_layout();
+        // Never recycle DMA buffers while the controller is live. The two
+        // benchmark slabs are intentionally retained for the stopped guest.
+        let cleaned = crate::types::with_media(|pool| {
+            for i in n + 2..huge_pool::MAX_POOL_CHUNKS {
+                let Some((_, _, state)) = pool.inspect(i) else {
+                    break;
+                };
+                if matches!(state, ChunkState::AirlockChecking { .. }) {
+                    if !pool.retire(i) {
+                        return None;
+                    }
+                    scrub(pool, i)?;
+                }
+            }
+            Some(())
+        });
+        if cleaned.is_none() {
+            m.complete = false;
+            log_str("NVME_CLEANUP: incomplete\n");
+        }
+    }
+    METRICS.with(|slot| *slot = Some(m));
 }

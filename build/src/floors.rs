@@ -7,7 +7,8 @@
 
 use std::sync::OnceLock;
 
-pub const FLOORS: [(&str, usize); 40] = [
+pub const FLOORS: [(&str, usize); 41] = [
+    ("airlock_pack", 21),
     ("beat_pub", 103),
     ("beat_pub_v2", 122),
     ("beat_pub_v2_geom", 46),

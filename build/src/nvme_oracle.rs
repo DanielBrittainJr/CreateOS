@@ -10,6 +10,9 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[path = "pack_fixture.rs"]
+mod pack_fixture;
+
 type Check<T = ()> = Result<T, String>;
 const M: u64 = 1 << 20;
 const ECAM: u64 = 0xe0000000;
@@ -21,7 +24,13 @@ const HIGH: &str = "esp-nvme-high";
 const TWO: &str = "esp-nvme-two";
 const FATAL: &str = "esp-nvme-fatal";
 
+const CORRUPT: &str = "esp-nvme-m60";
+const HINT: &str = "esp-nvme-hint";
+const BAD: &str = "esp-nvme-bad";
+const STALE: &str = "esp-nvme-stale";
+
 pub(super) struct Fixture {
+    pack_digest: [u8; 32],
     image: String,
     raw: PathBuf,
     trace: PathBuf,
@@ -34,19 +43,67 @@ fn io(e: std::io::Error) -> String {
 }
 impl Fixture {
     pub(super) fn prepare(out: &Path, name: &str, cmd: &mut Command) -> Check<Option<Self>> {
-        if !matches!(name, POS | FAULT | FATAL | HIGH | TWO) {
+        if !matches!(
+            name,
+            POS | FAULT | FATAL | CORRUPT | HINT | BAD | STALE | HIGH | TWO
+        ) {
             return Ok(None);
         }
         let raw = out.join(format!("{name}.raw"));
         let trace = out.join(format!("{name}.trace"));
         let map = out.join(format!("kernel-{name}.map"));
-        let mut data = Vec::with_capacity(4194304);
-        let mut x = 0xb6e191cdu32;
-        for _ in 0..1048576 {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            data.extend_from_slice(&x.to_le_bytes());
+        let mut pack = pack_fixture::make()?;
+        if name == CORRUPT {
+            let i = u64::from_le_bytes(pack[128..136].try_into().unwrap()) as usize + 37;
+            pack[i] ^= 1;
+            if pack
+                .iter()
+                .zip(pack_fixture::make()?)
+                .filter(|(a, b)| **a != *b)
+                .count()
+                != 1
+            {
+                return Err("M60_hw corruption coverage".into());
+            }
+            println!("[M60_hw] one byte toggled inside frame tile=1 at offset={i}");
+        }
+        let pack_digest = sha256_bytes(&pack);
+        let mut data = Vec::new();
+        let cfg = out.join(name).join("EFI/BOOT/step12.cfg");
+        if matches!(name, HINT | BAD | STALE | CORRUPT) {
+            // Two disks with contradictory hints. A scan/fallback to the second
+            // ESP changes which bytes are read, including in the missing case.
+            let other = out.join(format!("{name}-decoy"));
+            fs::create_dir_all(other.join("EFI/BOOT")).map_err(io)?;
+            let mut decoy = pack_fixture::config(&pack, 0);
+            if matches!(name, HINT | CORRUPT) {
+                decoy[0] ^= 1;
+            }
+            fs::write(other.join("EFI/BOOT/step12.cfg"), decoy).map_err(io)?;
+            cmd.args([
+                "-drive",
+                &format!("id=decoy,format=raw,file=fat:rw:{}", other.display()),
+            ]);
+            if name != CORRUPT {
+                let mut hint = pack_fixture::config(&pack, if name == HINT { 4096 } else { 0 });
+                if name == BAD {
+                    hint[0] ^= 1;
+                }
+                if name == STALE {
+                    hint[32] ^= 1;
+                }
+                if name == HINT {
+                    data.resize(4096, 0xa5);
+                }
+                fs::write(&cfg, hint).map_err(io)?;
+            }
+        }
+        if !matches!(name, HINT | BAD | STALE) && cfg.exists() {
+            return Err(format!("unexpected hint on {name}"));
+        }
+        data.extend(pack);
+        if name == HINT {
+            data.extend([0x5a; 4096]);
         }
         let digest = sha256_bytes(&data);
         fs::write(&raw, &data).map_err(io)?;
@@ -72,6 +129,7 @@ impl Fixture {
         }
         Ok(Some(Self {
             image: name.into(),
+            pack_digest,
             raw,
             trace,
             digest,
@@ -86,6 +144,13 @@ impl Fixture {
         reader: &mut BufReader<TcpStream>,
     ) -> Check {
         let name = self.image.as_str();
+        if matches!(name, CORRUPT | HINT | BAD | STALE) {
+            let block = qmp_hmp(writer, reader, "info block")?;
+            if !block.contains("decoy") {
+                return Err("second FAT absent".into());
+            }
+            fs::write(self.raw.with_extension("block.txt"), block).map_err(io)?;
+        }
         let pci = qmp_hmp(writer, reader, "info pci")?;
         fs::write(self.raw.with_extension("pci.txt"), &pci).map_err(io)?;
         let mut mem = |a: u64, n: usize, fmt: &str| -> Check<Vec<u64>> {
@@ -131,7 +196,7 @@ impl Fixture {
             } else if d[1] & 0x507 != 0x406 {
                 return Err("NVMe PCI command readback".into());
             }
-            if matches!(name, POS | FAULT | FATAL) {
+            if matches!(name, POS | FAULT | FATAL | CORRUPT | HINT | BAD | STALE) {
                 // Read the endpoint independently of the HAL's diagnostics.
                 let mut next = mem(cfg + 0x34, 1, "b")?[0] & 0xfc;
                 let mut device_ctl = None;
@@ -335,6 +400,9 @@ impl Fixture {
             if fsts & 127 != 0 {
                 return Err(format!("unexpected FSTS={fsts:#x}"));
             }
+            if matches!(name, BAD | STALE) {
+                return Ok(());
+            }
             let mut bytes = Vec::with_capacity(4194304);
             for k in 0..128 {
                 for w in xp(base + 10 * M + k * 32768, 4096)? {
@@ -342,7 +410,7 @@ impl Fixture {
                 }
             }
             let actual = sha256_bytes(&bytes);
-            if actual != self.digest {
+            if actual != self.pack_digest {
                 return Err(format!("protected copy digest {}", to_hex(&actual)));
             }
             println!(
@@ -351,12 +419,38 @@ impl Fixture {
                 bytes.len(),
                 to_hex(&actual)
             );
+            check_pixels(o.cr3, &pci, &mut xp)?;
+            if name == CORRUPT {
+                // Index staging_count+3, after reclamation, not the benchmark prefix.
+                for k in 0..64 {
+                    if xp(base + 16 * M + k * 32768, 4096)?.iter().any(|w| *w != 0) {
+                        return Err("recycled video slab contains data".into());
+                    }
+                }
+                println!("[QMP] recycled video slab 2097152 zero bytes");
+            }
         }
         Ok(())
     }
 
     pub(super) fn finish(&self, o: &HostQemuObservation, int_txt: &str) -> Check {
         let log = &o.serial_diag;
+        let one = |prefix: &str| -> Check<String> {
+            let lines = log
+                .lines()
+                .filter_map(|s| s.strip_prefix(prefix))
+                .collect::<Vec<_>>();
+            if lines.len() != 1 {
+                return Err(format!("expected one {prefix}, saw {}", lines.len()));
+            }
+            Ok(lines[0].to_owned())
+        };
+        let loaded = one("UEFI_LOADED_DEVICE: ")?;
+        let opened = one("UEFI_SFS_OPEN_VOLUME: ")?;
+        if loaded != opened || loaded == "0x0" || log.matches("UEFI_SFS_CLOSED").count() != 1 {
+            return Err("wrong UEFI file system".into());
+        }
+        println!("  [C15] loaded={loaded} OpenVolume={opened} opens=1 closed=1");
         if !o.shutdown_event_ok || !o.clean_exit {
             return Err(format!("NVMe guest did not exit\n{log}"));
         }
@@ -403,7 +497,8 @@ impl Fixture {
         if log.contains("FATAL")
             || log.contains("PANIC")
             || !log.contains("vtd_ro=20")
-            || !log.contains("NVME_STAGE12_1: PASS nvme_shutdown_ok=1 vtd_wo_active=1")
+            || (!matches!(name, BAD | STALE)
+                && !log.contains("NVME_STAGE12_1: PASS nvme_shutdown_ok=1 vtd_wo_active=1"))
         {
             return Err(format!("NVMe boot incomplete\n{log}"));
         }
@@ -414,19 +509,35 @@ impl Fixture {
         if !matches!(hwm, Some(1..=8600)) || !log.contains("vtd_ro=20 xsave_ro=1 kpt_upper_ro=39") {
             return Err(format!("V1L stack or final PT sweep failed: {hwm:?}"));
         }
-        let count = check_trace(&trace)?;
+        let count = validate_trace(&trace, name != BAD)?;
+        check_ranges(&trace, name, count)?;
+        if matches!(name, BAD | STALE) {
+            if count != usize::from(name == STALE)
+                || !log.contains("STEP12_CFG: loaded_image present")
+                || !log.contains("NVME_STAGE12_1: SKIPPED")
+                || !log.contains("NVME_VIDEO: frames=0 rejected=0")
+                || !log.contains("nvme_shutdown_ok=1")
+                || log.contains("AIRLOCK_")
+                || log.contains("STEP12_INPUT: pack")
+            {
+                return Err("C15 invalid config did not fail closed".into());
+            }
+            println!("PASS [C15] {name} second FAT present, invalid hint skipped, reads={count} shutdown=1 prohibited=0 disk unchanged");
+            return Ok(());
+        }
         if name == FAULT {
             if count != 1 || !log.contains("NVME_FAULT_SENT") {
                 return Err("one fault command required".into());
             }
         } else {
-            if !log.contains(&format!("nvme_read_sha256={}", to_hex(&self.digest)))
+            if !log.contains(&format!("nvme_read_sha256={}", to_hex(&self.pack_digest)))
                 || !log.contains(" nvme_mbps=")
                 || !log.contains(" sha256_mbps=")
                 || !log.contains(&format!("NVME_SHA_KAT: bytes=1000000 digest={KAT}"))
             {
                 return Err("NVMe serial digest".into());
             }
+            check_airlock(log, name)?;
             for n in [3usize, 55, 56, 63, 64, 4097] {
                 let data = if n == 3 {
                     b"abc".to_vec()
@@ -442,10 +553,12 @@ impl Fixture {
             }
         }
         println!("  [trace] shutdown_set SHST=2 reads={count} prohibited=0 writable copy unchanged sha256={}",to_hex(&self.digest));
-        for line in log
-            .lines()
-            .filter(|line| line.starts_with("NVME_") || line.contains("KSTACK_HWM"))
-        {
+        for line in log.lines().filter(|line| {
+            line.starts_with("NVME_")
+                || line.starts_with("AIRLOCK_")
+                || line.starts_with("STEP12_")
+                || line.contains("KSTACK_HWM")
+        }) {
             println!("  {line}");
         }
         Ok(())
@@ -453,6 +566,9 @@ impl Fixture {
 }
 
 fn check_trace(text: &str) -> Check<usize> {
+    validate_trace(text, true)
+}
+fn validate_trace(text: &str, require_read: bool) -> Check<usize> {
     let mut admin = Vec::new();
     let mut reads = 0;
     let mut started = false;
@@ -495,7 +611,7 @@ fn check_trace(text: &str) -> Check<usize> {
             _ => {}
         }
     }
-    if !started || !closed || admin != [6, 6, 2, 5, 1] || reads == 0 {
+    if !started || !closed || admin != [6, 6, 2, 5, 1] || (require_read && reads == 0) {
         return Err(format!(
             "NVMe trace coverage enable={started} shutdown={closed} admin={admin:?} reads={reads}"
         ));
@@ -521,5 +637,211 @@ pub(crate) fn trace_control() -> Check {
         }
     }
     println!("PASS [C9] clean trace accepted, synthetic pci_nvme_write, flush, DSM and wrong opcodes rejected");
+    Ok(())
+}
+
+fn check_ranges(text: &str, name: &str, count: usize) -> Check {
+    // Ignore the firmware epoch. The last enable starts the kernel epoch.
+    let tail = text
+        .rsplit_once("pci_nvme_mmio_start_success")
+        .ok_or("missing enable")?
+        .1;
+    let start = if name == HINT { 4096u64 } else { 0 };
+    let mut seen = 0;
+    for line in tail.lines() {
+        let Some((_, row)) = line.split_once("pci_nvme_read ") else {
+            continue;
+        };
+        let field = |k| -> Check<u64> {
+            let mut words = row.split_whitespace();
+            let x = words
+                .find(|s| *s == k)
+                .and_then(|_| words.next())
+                .ok_or("missing trace field")?;
+            if let Some(h) = x.strip_prefix("0x") {
+                u64::from_str_radix(h, 16)
+            } else {
+                x.parse()
+            }
+            .map_err(|e| e.to_string())
+        };
+        let base = field("lba")?.checked_mul(512).ok_or("LBA overflow")?;
+        let len = field("count")?;
+        if field("nsid")? != 1
+            || base < start
+            || len == 0
+            || base.checked_add(len).ok_or("read overflow")? > start + 4194304
+            || (seen == 0 && (base != start || len != if name == FAULT { 512 } else { 4096 }))
+        {
+            return Err(format!("read outside expected pack {row}"));
+        }
+        seen += 1;
+    }
+    if seen != count {
+        return Err(format!("read event count {seen} vs {count}"));
+    }
+    println!(
+        "[C18] {seen} kernel reads in [{start}, {})",
+        start + 4194304
+    );
+    Ok(())
+}
+
+fn check_airlock(log: &str, name: &str) -> Check {
+    let damaged = name == CORRUPT;
+    let offset = if name == HINT { 4096 } else { 0 };
+    let source = if name == HINT {
+        "loaded_image present"
+    } else {
+        "missing virtual LBA0"
+    };
+    let expected_frames = if damaged { 3 } else { 4 };
+    let count = |prefix: &str| log.lines().filter(|l| l.starts_with(prefix)).count();
+    if log.contains("NVME_CLEANUP: incomplete")
+        || !log.contains(&format!("STEP12_CFG: {source}"))
+        || !log.contains(&format!(
+            "AIRLOCK_MANIFEST: CREATEOS12 sha256=1 tiles=5 start={offset} bytes=4194304"
+        ))
+        || !log.contains("STEP12_INPUT: pack reference_match=1")
+        || !log.contains(&format!(
+            "NVME_VIDEO: frames={expected_frames} rejected={}",
+            damaged as u8
+        ))
+        || !log.contains(
+            " pixel_format=1 fb=0x80000000 width=1280 height=800 stride=1280 nvme_shutdown_ok=1",
+        )
+        || count("AIRLOCK_PAINT:") != expected_frames
+        || count("AIRLOCK_TILE_REJECT:") != damaged as usize
+        || count("AIRLOCK_PUBLISHED:") != expected_frames + 1
+        || count("STEP12_OPTICAL:") != 7
+    {
+        return Err("header, video, cfg, or soldier input evidence".into());
+    }
+    let mut pos = log.find("AIRLOCK_MANIFEST:").ok_or("manifest")?;
+    for i in [1, 2, 3, 4, 0] {
+        let published = format!(
+            "AIRLOCK_PUBLISHED: tile={i} PublishedRO bytes={}",
+            if i == 0 { 675328 } else { 115200 }
+        );
+        let painted = format!("AIRLOCK_PAINT: tile={i} rgb565 wc=1");
+        if damaged && i == 1 {
+            if log.contains("AIRLOCK_PUBLISHED: tile=1 ") || log.contains("AIRLOCK_PAINT: tile=1 ")
+            {
+                return Err("corrupt frame made visible".into());
+            }
+            pos += log[pos..]
+                .find("AIRLOCK_TILE_REJECT: tile=1 scrubbed=2097152 published=0 painted=0")
+                .ok_or("no M60_hw scrub")?;
+        } else {
+            pos += log[pos..].find(&published).ok_or("missing PublishedRO")?;
+            if i > 0 {
+                pos += log[pos..].find(&painted).ok_or("missing blit")?;
+            }
+        }
+    }
+    pos += log[pos..]
+        .find("NVME_STAGE12_1: PASS nvme_shutdown_ok=1")
+        .ok_or("shutdown order")?;
+    if !log[pos..].contains("STEP12_SOLDIERS: PASS") {
+        return Err("soldier order".into());
+    }
+    let mut rows = Vec::new();
+    for (i, s) in log
+        .lines()
+        .filter_map(|l| l.strip_prefix("STEP12_OPTICAL: "))
+        .enumerate()
+    {
+        let row = s
+            .split_whitespace()
+            .map(str::parse::<u8>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let mut crc = 0u8;
+        for byte in &row {
+            crc ^= byte;
+            for _ in 0..8 {
+                crc = if crc >= 128 { crc << 1 ^ 7 } else { crc << 1 };
+            }
+        }
+        if row.len() != 14 || row[0] != [0x90, 0x93, 0x95, 0x96, 0x99, 0x9a, 0x9c][i] || crc != 0 {
+            return Err("Screen 2 tag/CRC".into());
+        }
+        rows.push(row);
+    }
+    if rows[3][1] != expected_frames as u8
+        || rows[4][10] != 1
+        || rows[4][11] != damaged as u8
+        || rows[6][11] != 1
+        || rows[1][3..5] != [20, 1]
+    {
+        return Err("Screen 2 telemetry drift".into());
+    }
+    if damaged {
+        println!("PASS [M60_hw] tile 1 rejected and scrubbed, publication/paint absent, 2..4 painted. [C15] absent boot hint ignored second FAT");
+    }
+    if name == HINT {
+        println!("PASS [C15] dual FAT boot hint selected, header SHA and nonzero offset verified");
+    }
+    println!("PASS [Airlock] CREATEOS12 manifest, PublishedRO, {expected_frames} RGB565 WC blits, clean shutdown then soldiers, 7 Screen 2 CRCs");
+    Ok(())
+}
+
+// Independently inspect the final GOP image and PAT selection in stopped QEMU.
+// The fixed Oracle #11 adapter is std VGA, BGRX 1280 x 800, 5120-byte pitch.
+fn check_pixels(cr3: u64, pci: &str, xp: &mut impl FnMut(u64, usize) -> Check<Vec<u64>>) -> Check {
+    if !pci.contains("VGA controller: PCI device 1234:1111")
+        || !pci.contains("BAR0: 32 bit prefetchable memory at 0x80000000")
+    {
+        return Err("unexpected VGA aperture".into());
+    }
+    let fb = 0x80000000u64;
+    let mut addr = fb;
+    while addr < fb + 4096000 {
+        let mut t = cr3;
+        for shift in [39, 30, 21, 12] {
+            let w = xp(t + ((addr >> shift) & 511) * 8, 1)?[0];
+            if w & 1 == 0 {
+                return Err("missing GOP translation".into());
+            }
+            if shift == 12 || w & 128 != 0 {
+                let pat = if shift == 12 { 128 } else { 4096 };
+                if shift > 21 || w & PA != addr || w & (XD | pat | 31) != XD | 11 {
+                    return Err(format!("GOP WC selection {addr:#x} {w:#x}"));
+                }
+                addr += 1 << shift;
+                break;
+            }
+            t = w & PA;
+        }
+    }
+    let mut pixels = 0usize;
+    for k in 0..125 {
+        for pair in xp(fb + k * 32768, 4096)? {
+            for v in [pair as u32, (pair >> 32) as u32] {
+                let x = (pixels % 1280) as u32;
+                let y = (pixels / 1280) as u32;
+                pixels += 1;
+                if y < 48 {
+                    continue;
+                }
+                let expected = if (64..784).contains(&y) {
+                    let p = pack_fixture::color(x / 4, (y - 64) / 4, 3) as u32;
+                    let (r, g, b) = (p >> 11, p >> 5 & 63, p & 31);
+                    ((r * 8 + r / 4) << 16) | ((g * 4 + g / 16) << 8) | (b * 8 + b / 4)
+                } else {
+                    0
+                };
+                if v != expected {
+                    return Err(format!(
+                        "GOP pixel {x},{y} got {v:#x} expected {expected:#x}"
+                    ));
+                }
+            }
+        }
+    }
+    if pixels != 1280 * 800 {
+        return Err("incomplete framebuffer".into());
+    }
+    println!("  [QMP] GOP identity WC PAT slot 1, final 921600 RGB565 pixels and 40960 letterbox pixels match");
     Ok(())
 }

@@ -1277,7 +1277,7 @@ fn phase_row(med: [u64; 4], hv: bool, excluded: bool, short: bool) -> [u8; 14] {
     row
 }
 
-fn crc8(data: &[u8]) -> u8 {
+pub(crate) fn crc8(data: &[u8]) -> u8 {
     let mut crc = 0u8;
     for &byte in data {
         crc ^= byte;

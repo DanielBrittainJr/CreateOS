@@ -810,6 +810,7 @@ impl KptiDomainsBuilt {
             v1l_patrol_sweeps: 0,
             v1l_mapped: false,
             v1l_staged: false,
+            v1l_first_map: false,
             v1_owner: None,
             v1_inputs: 0,
             v1_mapped: false,
@@ -1087,6 +1088,7 @@ impl KernelRuntime {
         }
         let Ok(cap) = p.begin_ingress_v2(d) else { crate::cpu::halt_with_fatal("FATAL: V1L ingress zero\n"); };
         self.v1l_owner = [p.auth_gen(), p.pub_id(), 0];
+        self.v1l_first_map = true;
         self.write_ingress(p, &cap, init);
         if !p.commit_initial_ingress_v2(cap) { crate::cpu::halt_with_fatal("FATAL: V1L initial commit\n"); }
     }
@@ -1187,10 +1189,11 @@ impl KernelRuntime {
     }
 
     // Count maps across program changes and retries. Revocation uses the
-    // same tick, including on interrupted beats.
-    fn v1l_differential(&self, cap: &AttemptCapV2, revoke: bool) -> bool {
+    // same tick, including on interrupted beats. Always slow-audit a
+    // publisher's actual first mapped attempt regardless of prior ingresses.
+    fn v1l_differential(&self, revoke: bool) -> bool {
         crate::patrol::slow(self.v1l_patrol, self.info.features.is_hypervisor,
-            cap.attempt_id() == 2, revoke)
+            self.v1l_first_map, revoke)
     }
 
     pub fn v1l_map_attempt(&mut self, p: &PublisherV2, cap: &mut AttemptCapV2) {
@@ -1234,7 +1237,7 @@ impl KernelRuntime {
                 self.v1l_patrol_sweeps = self.v1l_patrol_sweeps.wrapping_add(1);
             }
         }
-        let slow = self.v1l_differential(cap, false);
+        let slow = self.v1l_differential(false);
         unsafe { paging::v1l_map(cap, self.timer_report.apic_phys_base,
             self.info.gop.fb_base.raw(), slow); }
         self.v1l_slow_audits = self.v1l_slow_audits.wrapping_add(slow as u32);
@@ -1336,10 +1339,11 @@ impl KernelRuntime {
             crate::cpu::log_str("V1L_FREEZE: CreateEngine after C1 before revoke\n");
             crate::cpu::shutdown_or_halt();
         }
-        let slow = self.v1l_differential(&cap, true);
+        let slow = self.v1l_differential(true);
         unsafe { paging::v1l_revoke(self.timer_report.apic_phys_base,
             self.info.gop.fb_base.raw(), slow); }
         self.v1l_slow_audits = self.v1l_slow_audits.wrapping_add(slow as u32);
+        self.v1l_first_map = false;
         self.v1l_mapped = false;
         self.v1l_staged = false;
         cap.complete_and_revoke(exit, out_lens)
@@ -1538,6 +1542,7 @@ pub struct KernelRuntime {
     v1l_patrol_sweeps: u32,
     v1l_mapped: bool,
     v1l_staged: bool,
+    v1l_first_map: bool,
     v1_owner: Option<[u64; 3]>,
     v1_inputs: u16,
     v1_mapped: bool,

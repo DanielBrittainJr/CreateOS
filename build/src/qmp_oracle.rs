@@ -934,9 +934,10 @@ impl HostQemuObservation {
         let bad = expected_cache("HOSTILE",2)?;
         let prior = 56 + 2 + 2*k_hv + 8*(2+k_hv) + 2*(2+k_hv);
         let typed=if v.mixed {typed_images()?} else {Vec::new()};
+        let app_warmups = k_hv * CASES.iter().enumerate().filter(|&(g,_)| g!=4&&g!=5).map(|(_,c)| c.chunks.len()).sum::<usize>();
         let expected = if frozen { 42 } else if v.flagship { prior+ce.len() } else {
             prior + ce.len()*(3+2*(k_hv+1)+1) + bad.len() + fc.len()*(12+k_hv+1)
-                + 3 + typed.iter().map(Vec::len).sum::<usize>() + (1+k_hv)*CASES.iter().map(|c|c.chunks.len()).sum::<usize>() + 5 + usize::from(!v.mixed)
+                + 3 + typed.iter().map(Vec::len).sum::<usize>() + (1+k_hv)*CASES.iter().map(|c|c.chunks.len()).sum::<usize>() + app_warmups + 5 + usize::from(!v.mixed)
         };
         if events.len() != expected {
             return Err(format!("V1L {} events, expected {expected}", events.len()));
@@ -1053,14 +1054,18 @@ impl HostQemuObservation {
                         println!("  O9 guest receipt {expected}");
                     }
                 }
+                let mut app_exits = 0usize;
                 for g in (0..CASES.len()).filter(|&g|g!=4&&g!=5) {
-                    for _ in 0..=k_hv {
+                    for iter in 0..=k_hv {
+                        if iter > 0 {
+                            for code in CASES[g].chunks {clean(i,code.len() as u64,0)?;i+=1;app_exits+=1;}
+                        }
                         for c in &CASES[g..g+if g==3{3}else{1}] {
-                            for code in c.chunks {clean(i,code.len() as u64,0)?;i+=1;}
+                            for code in c.chunks {clean(i,code.len() as u64,0)?;i+=1;app_exits+=1;}
                         }
                     }
                 }
-                println!("  O9 applications exact CPL=3 UD2 exits={}",(1+k_hv)*CASES.iter().map(|c|c.chunks.len()).sum::<usize>());
+                println!("  O9 applications exact CPL=3 UD2 exits={app_exits}");
                 if v.mixed {
                     for expected in ["M50 Withheld(FuelExhausted) version=0->0 free=45->45 PASS",
                         "FastCut expected_revision withheld version=2->2 free=37->37 PASS",

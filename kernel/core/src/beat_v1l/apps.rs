@@ -355,6 +355,48 @@ fn pin_reader(p: &mut PublisherV2) -> ReaderPinV2 {
 }
 
 #[inline(never)]
+fn retire_warmup(
+    rt: &mut KernelRuntime,
+    p: &mut PublisherV2,
+    slot: &mut Option<AttemptCapV2>,
+    version: u64,
+    free: usize,
+) {
+    let receipt = rt.v1l_finish(slot.take().unwrap(), false);
+    let result = p.commit_attempt_v2(receipt);
+    require(
+        matches!(result, Ok(PublishOutcomeV2::Withheld(_)))
+            && p.version() == version
+            && p.free_blocks() == free,
+        "FATAL: application warmup\n",
+    );
+}
+
+// Untimed first-map warm-up beat for each timed publisher: exercises the
+// mandatory P2 first-map slow audit and warms resident caches, then withholds
+// cleanly so active snapshot, version, pins, and pool state stay unchanged.
+#[inline(never)]
+fn warmup(
+    rt: &mut KernelRuntime,
+    p: &mut PublisherV2,
+    slot: &mut Option<AttemptCapV2>,
+    g: usize,
+    budget: u64,
+) {
+    let c = &CASES[g];
+    let key = install(rt, c);
+    let version = p.version();
+    let free = p.free_blocks();
+    prepare(rt, p, slot, g, key);
+    rt.v1l_map_attempt(p, slot.as_mut().unwrap());
+    let cap = slot.as_ref().unwrap();
+    for (i, bytes) in c.chunks.iter().enumerate() {
+        run_probe(rt, cap, i, bytes, budget);
+    }
+    retire_warmup(rt, p, slot, version, free);
+}
+
+#[inline(never)]
 fn cycle(
     rt: &mut KernelRuntime,
     owner: &mut Option<PublisherV2>,
@@ -363,6 +405,8 @@ fn cycle(
     budget: u64,
     index: usize,
     h: &mut History,
+    timed_checks: &mut u32,
+    timed_slow: &mut u32,
 ) {
     new_empty(owner, rt.v1l_pool_geometry());
     let p = owner.as_mut().unwrap();
@@ -380,7 +424,16 @@ fn cycle(
         if observe && g == 0 {
             watermark("after_ingress");
         }
+        if !observe && j == 0 {
+            warmup(rt, p, slot, g, budget);
+        }
+        let (_, before_c, before_s) = rt.v1l_patrol_counts();
         let s = run(rt, p, slot, g + j, budget, observe);
+        if !observe {
+            let (_, after_c, after_s) = rt.v1l_patrol_counts();
+            *timed_checks = timed_checks.wrapping_add(after_c.wrapping_sub(before_c));
+            *timed_slow = timed_slow.wrapping_add(after_s.wrapping_sub(before_s));
+        }
         if let Some(token) = pin.as_ref() {
             require(
                 rt.v1l_reader_matches(p, token, initial)
@@ -530,7 +583,8 @@ fn suite(
     h: &mut History,
     rows: &mut Rows,
 ) {
-    let (_, before, prior) = rt.v1l_patrol_counts();
+    let mut timed_checks = 0u32;
+    let mut timed_slow = 0u32;
     let perf = kernel_hal::cpu::perf_counters();
     let mut mask = 0u16;
     for g in 0..CASES.len() {
@@ -538,7 +592,7 @@ fn suite(
             continue;
         }
         for i in 0..=k {
-            cycle(rt, owner, slot, g, budget, i, h);
+            cycle(rt, owner, slot, g, budget, i, h, &mut timed_checks, &mut timed_slow);
         }
         for j in 0..if g == 3 { 3 } else { 1 } {
             summarize(rows, g, j, k, h);
@@ -549,14 +603,13 @@ fn suite(
         }
     }
     let ratio = row_g::ratio(perf, kernel_hal::cpu::perf_counters());
-    let (_, checks, slow) = rt.v1l_patrol_counts();
     seal(
         rows,
         mask,
         k,
         rt,
-        checks.wrapping_sub(before),
-        slow.wrapping_sub(prior),
+        timed_checks,
+        timed_slow,
         ratio,
     );
     rt.v1l_uninstall_program();

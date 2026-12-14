@@ -2029,8 +2029,14 @@ unsafe fn clear_tail(a: PageRange, rows: usize) {
     while offset % 8 != 0 { ptr::write_volatile(base.add(offset), 0); offset += 1; }
     while offset < end { ptr::write_volatile(base.add(offset).cast::<u64>(), 0); offset += 8; }
     // Separate volatile pass, including the partial word at the boundary.
-    for i in used_bytes..end {
-        if ptr::read_volatile(base.add(i)) != 0 { fatal_halt("FATAL: V1L C1 readback\n"); }
+    let mut check = used_bytes;
+    while check % 8 != 0 {
+        if ptr::read_volatile(base.add(check)) != 0 { fatal_halt("FATAL: V1L C1 readback\n"); }
+        check += 1;
+    }
+    while check < end {
+        if ptr::read_volatile(base.add(check).cast::<u64>()) != 0 { fatal_halt("FATAL: V1L C1 readback\n"); }
+        check += 8;
     }
 }
 

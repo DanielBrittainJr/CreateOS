@@ -4,6 +4,7 @@
 extern crate cap_pt;
 extern crate sha256;
 extern crate validator;
+extern crate validator_v2;
 extern crate beat_pub;
 extern crate block_ir_v1;
 extern crate block_emit_v1;
@@ -700,10 +701,14 @@ pub proof fn theorem_f1_code_admitted_v1l(prog: Seq<OpV1>, mask: u16, eb: &Emitt
         code =~= spec_emit_prog_v1(prog, eb.spec_has_scalar_export(), eb.spec_export_scalar_reg()),
         spec_stream_valid(code, 0, MAX_BLOCK_INSNS as int),
         spec_stream_branches_aligned(code, 0), !spec_stream_uses_avx2(code, 0),
+        validator_v2::spec_stream_valid(code, 0, MAX_BLOCK_INSNS as int),
+        validator_v2::spec_stream_branches_aligned(code, 0),
+        !validator_v2::spec_stream_uses_avx2(code, 0),
         (eb.spec_writes_mask() & mask) == 0u16,
 {
     block_emit_v1::lemma_emit_v1_universally_admitted(prog, mask,
         eb.spec_has_scalar_export(), eb.spec_export_scalar_reg());
+    validator_v2::lemma_l1_stream(code, MAX_BLOCK_INSNS as int);
     writes_disjoint(prog, mask, 0);
 }
 

@@ -1546,7 +1546,7 @@ unsafe fn sealed_report(c: usize, len: usize) -> validator::BlockReport {
     if len == 0 || len > 4096 || page[len..].iter().any(|&x| x != 0xcc) {
         fatal_halt("FATAL: V1L cache length or padding\n");
     }
-    match validator::validate_block(&page[..len], 512) {
+    match validator_v2::validate_block_v2(&page[..len], 512) {
         Ok(report) if !report.uses_avx2 => report,
         _ => fatal_halt("FATAL: V1L sealed validator\n"),
     }
@@ -1559,8 +1559,8 @@ unsafe fn patrol_one(cache: &V1LCodeCache, c: usize) {
             let pa = cache_pa(c);
             assert_kernel_page_sro(pa, "FATAL: V1L cache patrol permissions\n");
             let page = &*ptr::slice_from_raw_parts(pa as *const u8, 4096);
-            if !crate::patrol::matches(page, expected) {
-                fatal_halt("FATAL: V1L resident identity changed\n");
+            if let Err(msg) = crate::patrol::check(page, expected) {
+                fatal_halt(msg);
             }
         }
         None if c >= cache.count_chunks() && cache_scrubbed(c) => {}
@@ -1581,7 +1581,7 @@ pub(crate) unsafe fn v1l_patrol_slot(c: usize) {
 unsafe fn install_slot(cache: &mut V1LCodeCache, c: usize, bytes: &[u8], sha: &[u32; 8])
     -> Result<(), V1LCacheError>
 {
-    let mut admitted = validator::LiveSwapSlot::new();
+    let mut admitted = validator_v2::LiveSwapSlotV2::new();
     if bytes.is_empty() || bytes.len() > 4096
         || admitted.try_admit_and_swap(bytes, 512, false).is_err() || admitted.active_uses_avx2() {
         return Err(V1LCacheError::Invalid);

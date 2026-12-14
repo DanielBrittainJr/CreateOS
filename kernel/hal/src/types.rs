@@ -1255,6 +1255,15 @@ impl KernelRuntime {
             self.timer_report.apic_phys_base, self.info.gop.fb_base.raw()) }
     }
 
+    // Explicit post-execution sweep while detached. Scheduled checks
+    // still use the same patrol once every V1L_PATROL_STRIDE maps.
+    pub fn v1l_audit_resident(&self) {
+        if self.v1l_mapped { crate::cpu::halt_with_fatal("FATAL: linked audit\n"); }
+        for c in 0..beat_pub_v2::V1L_CODE_SLOTS {
+            unsafe { paging::v1l_patrol_slot(c); }
+        }
+    }
+
     pub fn v1l_uninstall_program(&mut self) {
         if self.v1l_mapped { crate::cpu::halt_with_fatal("FATAL: linked uninstall\n"); }
         unsafe { paging::v1l_uninstall(); }

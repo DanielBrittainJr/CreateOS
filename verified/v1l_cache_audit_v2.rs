@@ -4,6 +4,7 @@
 extern crate cap_pt;
 extern crate sha256;
 extern crate validator;
+extern crate validator_v2;
 extern crate beat_pub;
 extern crate beat_pub_v2;
 use vstd::prelude::*;
@@ -473,7 +474,8 @@ pub fn build_v1l_regions(rl: &mut RegionList, s: &StaticFrames,
 pub mod resident {
 use vstd::prelude::*;
 use beat_pub_v2::{AttemptDescriptorV2, DOM_V1L, V1L_CODE_SLOTS};
-use validator::{BlockReport, LiveSwapSlot};
+use validator::BlockReport;
+use validator_v2::LiveSwapSlotV2;
 use cap_pt::{FrameType, allowed_rights, allowed_rights_spec, canonical_pte_spec,
              encode_canonical_pte, MAX_PFN_39};
 
@@ -482,7 +484,7 @@ verus! {
 enum Slot {
     Empty,
     Loading,
-    Sealed { report: BlockReport, admitted: Ghost<LiveSwapSlot> },
+    Sealed { report: BlockReport, admitted: Ghost<LiveSwapSlotV2> },
 }
 
 pub struct V1LCodeCache {
@@ -494,7 +496,7 @@ pub struct V1LCodeCache {
     chunk_count: usize,
 }
 
-pub open spec fn matches_admission(r: BlockReport, s: LiveSwapSlot) -> bool {
+pub open spec fn matches_admission(r: BlockReport, s: LiveSwapSlotV2) -> bool {
     &&& s.spec_version() > 0
     &&& r.byte_len == s.spec_len()
     &&& r.insn_count == s.spec_insns()
@@ -512,7 +514,7 @@ fn can_begin_load(linked: bool, mapped: Option<usize>) -> (ok: bool)
 }
 
 #[inline]
-fn accept_seal(r: &BlockReport, s: &LiveSwapSlot) -> (ok: bool)
+fn accept_seal(r: &BlockReport, s: &LiveSwapSlotV2) -> (ok: bool)
     ensures ok <==> matches_admission(*r,*s),
 {
     s.active_version() > 0 && r.byte_len == s.active_len()
@@ -645,7 +647,7 @@ impl V1LCodeCache {
     }
 
     #[inline]
-    pub fn seal(&mut self, c: usize, report: BlockReport, expected: &LiveSwapSlot) -> (ok: bool)
+    pub fn seal(&mut self, c: usize, report: BlockReport, expected: &LiveSwapSlotV2) -> (ok: bool)
         ensures ok ==> old(self).idle() && old(self).loading(c as int)
             && final(self).authenticated(c as int) && matches_admission(report,*expected),
             !ok ==> *final(self) == *old(self),

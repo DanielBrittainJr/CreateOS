@@ -14,11 +14,26 @@ pub(crate) fn slow(tick: u8, hypervisor: bool, first: bool, revoke: bool) -> boo
 }
 
 // The caller has checked that the kernel mapping is supervisor read-only.
-// Compare the entire report, including SHA-256, even for a legal replacement.
-pub(crate) fn matches(page: &[u8], expected: BlockReport) -> bool {
+// Check SHA before the short digest so a legal byte substitution and a
+// failed decode have distinct fatal diagnostics. Compare every other field too.
+pub(crate) fn check(page: &[u8], expected: BlockReport) -> Result<(), &'static str> {
     let len = expected.byte_len;
-    page.len() == 4096 && len != 0 && len <= page.len()
-        && page[len..].iter().all(|&b| b == 0xcc)
-        && !expected.uses_avx2
-        && validator::validate_block(&page[..len], 512).ok() == Some(expected)
+    let (code, tail) = match page.split_at_checked(len) {
+        Some(parts) if page.len() == 4096 && len != 0 => parts,
+        _ => return Err("FATAL: V1L patrol length\n"),
+    };
+    if tail.iter().any(|&b| b != 0xcc) {
+        return Err("FATAL: V1L patrol padding\n");
+    }
+    let actual = match validator_v2::validate_block_v2(code, 512) {
+        Ok(r) => r,
+        Err(_) => return Err("FATAL: V1L patrol validator\n"),
+    };
+    if !actual.sha256.eq_digest(&expected.sha256) {
+        return Err("FATAL: V1L patrol SHA-256\n");
+    }
+    if expected.uses_avx2 || !(actual == expected) {
+        return Err("FATAL: V1L resident identity changed\n");
+    }
+    Ok(())
 }

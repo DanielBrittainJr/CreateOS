@@ -424,7 +424,7 @@ const CACHE_SLOTS: u64 = 8;
 pub const HOST_BLOBS: &str = include_str!("../../kernel/core/src/beat_v1_blobs.rs");
 pub const HOST_FLAGSHIPS: &str = include_str!("../../kernel/core/src/beat_v1l_flagship_blobs.rs");
 
-fn expected_cache(table: &str, count: usize) -> Result<Vec<Vec<u8>>, String> {
+pub(crate) fn expected_cache(table: &str, count: usize) -> Result<Vec<Vec<u8>>, String> {
     let key = format!("pub static {table}_CHUNK_BYTES: [&[u8]; {count}] = [\n");
     let file = match table {
         "CREATE_ENGINE" | "FASTCUT" | "HOSTILE" => HOST_FLAGSHIPS,
@@ -630,9 +630,12 @@ fn inspect_engine(v: &V1Tables, kernel_cr3: u64, pages: u64,
 
 // Oracle #9. The mixed boot stops five times before its original checkpoint.
 // Expected allocation and byte contents come from the host fixture.
-const WIDE_CODE: [u8; 21] = [
+pub(crate) const WIDE_CODE: [u8; 74] = [
     0x4c,0x8b,0x89,0x80,1,0,0, 0x49,0xc7,0x41,80,55,0,0,0,
-    0x49,0x8b,0x41,80,0x0f,0x0b,
+    0x4c,0x8b,0x81,128,0,0,0, 0x41,0xc6,0,214, 0x45,0x0f,0xb6,0x10, 0x45,0x0f,0xb6,0xda,
+    0x49,0x39,0xd3, 0x49,0x0f,0x42,0xc3, 0x48,0x0f,0x4c,0xf0, 0x48,0x0f,0x4e,0xfe,
+    0x4c,0x39,0xda, 0x4c,0x0f,0x43,0xe7, 0x4d,0x0f,0x4d,0xec, 0x4d,0x0f,0x4f,0xf5,
+    0x45,0x88,0x70,1, 0x49,0x8b,0x41,80,0x0f,0x0b,
 ];
 
 fn wide_block(phase: u8, r: usize) -> u64 {
@@ -830,7 +833,11 @@ fn inspect_v1l_tables(
         if ctx[pi] != ptr || ctx[li] != lens[r] as u64 { return Err(format!("V1L ctx region {r}")); }
         expected_scalar[34+r] = lens[r] as u64;
     }
-    if v.mixed {
+    if v.wide.is_some() {
+        // Both comparisons succeed for 214 and 4096 in the specified
+        // order. The two little-endian byte stores leave the high six zero.
+        expected_scalar[0] = 214 + (214 << 8);
+    } else if v.mixed {
         expected_scalar[34+9] = 0;
         expected_scalar[34+15] = 5;
         inspect_shortened(pool, "active", xp)?;
@@ -842,6 +849,10 @@ fn inspect_v1l_tables(
     let scalar = xp(stack+8192, 512)?;
     if let Some(i) = (0..512).find(|&i| scalar[i] != expected_scalar[i]) {
         return Err(format!("V1L active scalar mismatch word {i}, want {} got {}", expected_scalar[i], scalar[i]));
+    }
+    if report && v.wide.is_some() {
+        println!("  O9 M41 sealed {} bytes, scalar PA={:#x} read {:#x}, all 512 words match",
+            WIDE_CODE.len(), stack+8192, scalar[0]);
     }
     let engine = v.flagship.then(engine_columns);
     let init: [[i64; 8]; 4] = [

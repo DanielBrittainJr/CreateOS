@@ -6,7 +6,22 @@ use super::*;
 const HIGH: &[u8] = &[
     0x4c,0x8b,0x89,0x80,1,0,0,
     0x49,0xc7,0x41,80,55,0,0,0,
-    0x49,0x8b,0x41,80,0x0f,0x0b,
+    // R8 = scalar page. Write one byte, load it through memory and
+    // register MOVZX, then pass it through all six conditional moves.
+    0x4c,0x8b,0x81,0x80,0,0,0,
+    0x41,0xc6,0x00,0xd6,     // byte [r8] = 214
+    0x45,0x0f,0xb6,0x10,     // r10d = byte [r8]
+    0x45,0x0f,0xb6,0xda,     // r11d = r10b
+    0x49,0x39,0xd3,          // cmp r11,rdx (214 < 4096)
+    0x49,0x0f,0x42,0xc3,     // cmovb  rax,r11
+    0x48,0x0f,0x4c,0xf0,     // cmovl  rsi,rax
+    0x48,0x0f,0x4e,0xfe,     // cmovle rdi,rsi
+    0x4c,0x39,0xda,          // cmp rdx,r11 (4096 > 214)
+    0x4c,0x0f,0x43,0xe7,     // cmovae r12,rdi
+    0x4d,0x0f,0x4d,0xec,     // cmovge r13,r12
+    0x4d,0x0f,0x4f,0xf5,     // cmovg  r14,r13
+    0x45,0x88,0x70,1,        // byte [r8+1] = r14b
+    0x49,0x8b,0x41,80,0x0f,0x0b, // original region 31 readback, UD2
 ];
 
 fn sample(col: usize, i: usize) -> i64 { ((col+1)*10000+i) as i64 }
@@ -64,6 +79,7 @@ fn beat(rt: &mut KernelRuntime, p: &mut PublisherV2, slot: &mut Option<AttemptCa
     rt.v1l_map_attempt(p,slot.as_mut().unwrap());
     let cap = slot.as_ref().unwrap();
     run_probe(rt,cap,0,HIGH,budget);
+    require(rt.v1l_scalar(cap) == 0xd6d6, "FATAL: V1L M41 scalar\n");
     #[cfg(plant_v1l_freeze_mixed)]
     rt.v1l_checkpoint(phase);
     retire(rt,p,slot,phase != 4);
@@ -110,5 +126,8 @@ pub(super) fn exercise(rt: &mut KernelRuntime, publisher: &mut Option<PublisherV
         "FATAL: M51 changed reader or leaked block\n");
     let pin = p.pin_active().ok().unwrap();
     require(p.unpin(pin).is_ok(), "FATAL: M51 re-pin\n");
+    rt.v1l_audit_resident();
+    rt.v1l_uninstall_program();
+    log_str("V1L M41 resident byte stores, MOVZX, six CMOV scalar=0xd6d6 x3 patrol and unload PASS\n");
     log_str("V1L M51 pinned 524288 bytes x2 carry ingress BaseMismatch PinBusy withheld leaked=0 PASS\n");
 }

@@ -24,7 +24,43 @@ use crate::runner::{
     run_command_with_timeout, try_restore_cache_ex, VerusRunResult,
 };
 use crate::sha256::{digest_to_key, sha256_bytes, to_hex};
-use crate::{ISA_V2_DEPS, OPS_V2_DEPS, enforce_cost, run_parallel_batch, Base12Snapshot, ProofSnapshot, GEOM_V2_DEPS, CACHE_V2_DEPS, PUB_V2_DEPS, SYS_V2_DEPS, RW2_DEPS, SYS_V1_DEPS};
+use crate::{VALIDATOR_V2_DEPS, ISA_V2_DEPS, OPS_V2_DEPS, enforce_cost, run_parallel_batch, Base12Snapshot, ProofSnapshot, GEOM_V2_DEPS, CACHE_V2_DEPS, PUB_V2_DEPS, SYS_V2_DEPS, RW2_DEPS, SYS_V1_DEPS};
+
+// Reuse the oracle's chunk reader. Only parse literal u8 fixtures from
+// the kernel, so the witness never executes kernel source as host Rust.
+fn validator_cases(root: &Path) -> Result<String, String> {
+    let mut src = include_str!("validator_cases.rs").to_owned();
+    let wide = crate::qmp_oracle::WIDE_CODE;
+    src.push_str(&format!("\nconst WIDE: [u8; {}] = {wide:?};\n", wide.len()));
+    src.push_str("const LEGACY: &[(&str,&[u8])] = &[\n");
+    for (table,count) in [("SOURCE",1),("ORBIT",3),("OPT",2),("CREATE_ENGINE",6),
+                          ("FASTCUT",6),("HOSTILE",2)] {
+        for (i, bytes) in crate::qmp_oracle::expected_cache(table,count)?.iter().enumerate() {
+            src.push_str(&format!("(\"{table}[{i}]\", &{bytes:?}),\n"));
+        }
+    }
+    for (module, probes) in [
+        ("beat_v1", &["WRITE_RO","WRITE_CTX"][..]),
+        ("beat_v1l", &["WRITE_RO","WRITE_CTX","GUARD_R","GUARD_W","UD2","WRITE_REGS",
+                      "READ_REGS","FUEL","OVERSIZE","SHORTEN","READ_FIVE"][..]),
+    ] {
+        let file = fs::read_to_string(root.join(format!("kernel/core/src/{module}.rs")))
+            .map_err(|e| e.to_string())?;
+        for &name in probes {
+            let (_, def) = file.split_once(&format!(" {name}: ")).ok_or("missing M42 probe")?;
+            let (_, init) = def.split_once(" = ").ok_or("missing M42 initializer")?;
+            let (bytes,_) = init.trim_start_matches('&').strip_prefix('[')
+                .and_then(|s| s.split_once("];")).ok_or("invalid M42 initializer")?;
+            let values = bytes.lines().map(|l| l.split("//").next().unwrap_or("")).collect::<String>();
+            let b = values.split(',').map(str::trim).filter(|v| !v.is_empty()).map(|v| {
+                if let Some(hex) = v.strip_prefix("0x") { u8::from_str_radix(hex,16) } else { v.parse() }
+            }).collect::<Result<Vec<u8>,_>>().map_err(|e| e.to_string())?;
+            src.push_str(&format!("(\"{module}.{name}\", &{b:?}),\n"));
+        }
+    }
+    src.push_str("];\n");
+    Ok(src)
+}
 
 pub struct SnapshotReceivers {
     pub base12: Receiver<Arc<Base12Snapshot>>,
@@ -97,7 +133,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 34] = [
+const CANARIES: [Canary; 36] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -441,6 +477,26 @@ const CANARIES: [Canary; 34] = [
         edits: &[("abort_attempt", "!matches!(cap.phase, AttemptPhaseV2::Pending) || ", "")],
     },
     Canary {
+        name: "M41",
+        krate: "validator_v2",
+        deps: VALIDATOR_V2_DEPS,
+        scope: None,
+        target: "decode_ext_v2",
+        diagnostic: "postcondition not satisfied",
+        auxiliary: 0,
+        edits: &[("decode_ext_v2", "x < 0xc0 && ", "")],
+    },
+    Canary {
+        name: "M42",
+        krate: "validator_v2",
+        deps: VALIDATOR_V2_DEPS,
+        scope: None,
+        target: "validate_block_v2",
+        diagnostic: "assertion failed",
+        auxiliary: 0,
+        edits: &[("validate_block_v2", "Ok(r) => Ok(r),", "Ok(r) => Ok(BlockReport { insn_count: 1, ..r }),")],
+    },
+    Canary {
         name: "M30a",
         krate: "v1l_cache_audit_v2",
         deps: CACHE_V2_DEPS,
@@ -640,7 +696,7 @@ fn scoped_mutations(
         return Err(errors.join("\n"));
     }
     println!(
-        "PASS [9c] M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 twins and targeted SMT failures ({}ms)",
+        "PASS [9c] M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 twins and targeted SMT failures ({}ms)",
         start.elapsed().as_millis()
     );
     Ok(())
@@ -1628,7 +1684,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         fs::create_dir_all(&mut_dir).map_err(|e| e.to_string())?;
         let verified_dir = root.join("verified");
 
-        let base_crates: [(&str, usize, &[&str]); 16] = [
+        let base_crates: [(&str, usize, &[&str]); 17] = [
             ("boot_guards", floor("boot_guards")?, &[]),
             ("ptable", floor("ptable")?, &[]),
             ("slots", floor("slots")?, &[]),
@@ -1643,6 +1699,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
             ("system_isolation", floor("system_isolation")?, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
             ("beat_pub_v2_geom", floor("beat_pub_v2_geom")?, GEOM_V2_DEPS),
             ("beat_pub_v2", floor("beat_pub_v2")?, PUB_V2_DEPS),
+            ("validator_v2", floor("validator_v2")?, VALIDATOR_V2_DEPS),
             ("v1l_cache_audit_v2", floor("v1l_cache_audit_v2")?, CACHE_V2_DEPS),
             ("system_isolation_v2", floor("system_isolation_v2")?, SYS_V2_DEPS),
         ];
@@ -1700,7 +1757,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                         )
                     })
                     .collect();
-                let threads = matches!(cname, "block_ir_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_emit_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "v1l_cache_audit_v2" | "system_isolation_v2")
+                let threads = matches!(cname, "block_ir_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_emit_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2")
                     .then_some(crate::DEFAULT_V1_THREADS);
                 let rb = prove_verus_crate_ex(
                     lock,
@@ -1740,6 +1797,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "extern crate system_isolation;\n",
                 "extern crate beat_pub_v2_geom;\n",
                 "extern crate beat_pub_v2;\n",
+                "extern crate validator_v2;\n",
                 "extern crate v1l_cache_audit_v2;\n",
                 "extern crate system_isolation_v2;\n",
                 "extern crate block_ir_v2;\n",
@@ -1756,6 +1814,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
                 "    let _ = beat_pub_v2_geom::V1L_BLOCKS;\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
+                "    let _ = validator_v2::spec_decode_one_insn_v2(Seq::empty(), 0);\n",
                 "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
                 "    let _ = system_isolation_v2::MAX_V1L_USER_REGIONS;\n",
                 "    let _ = block_ir_v2::MAX_V1L_ROWS;\n",
@@ -1938,8 +1997,11 @@ extern crate block_rewrite_v2;
 extern crate sys_gov;
 extern crate sha256;
 extern crate validator;
+extern crate validator_v2;
 extern crate sched;
 fn main() {
+    m41();
+    m42();
     assert!(system_isolation_v1::witness::witness_f1_f2());
     assert!(system_isolation_v2::witness::witness_v1l_opt_4096(), "NV1");
     assert!(system_isolation_v2::witness::witness_v1l_n8(), "NV2");
@@ -2051,7 +2113,7 @@ fn main() {
     assert!(!vtd::admit_dmar_topology(2, igpu, all_dup, 0, false));
 }
 "#;
-        fs::write(&wit_rs, wit_src).map_err(|e| e.to_string())?;
+        fs::write(&wit_rs, wit_src.to_owned() + &validator_cases(root)?).map_err(|e| e.to_string())?;
         let wit_args: Vec<String> = vec![
             "--sysroot".into(),
             lock.sysroot_dir.to_string_lossy().into_owned(),
@@ -2081,6 +2143,8 @@ fn main() {
             format!("sha256={}", os_out.join("libsha256.rlib").display()),
             "--extern".into(),
             format!("validator={}", os_out.join("libvalidator.rlib").display()),
+            "--extern".into(),
+            format!("validator_v2={}", os_out.join("libvalidator_v2.rlib").display()),
             "--extern".into(),
             format!("sched={}", os_out.join("libsched.rlib").display()),
             "-L".into(),
@@ -2117,9 +2181,10 @@ fn main() {
                 wit_run.stdout, wit_run.stderr
             ));
         }
+        print!("{}", wit_run.stdout);
         println!("PASS IR V2 executable witnesses on core ABI: 4096/256/0 uniform and clustered, OOB and empty, Compact, Scan and short val. Beat 2 reread checked.");
         println!(
-            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Base14 cross-crate assert(false) canary + 4 OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier, sched SHA-256 distinctness) rejected by Verus SMT + M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 twins verified and mutants rejected + S1 branchless Gather / Scatter and rejected cmp-jae control + SHA-256 NIST + KernelSystemGovernor + 3-domain + v1 F1/F2 + Q16 + rewrite v2 + V1L NV1/NV2/NV3 and F2a/F2c copy-add + F2b (513,4096) witnesses executed at runtime."
+            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Base14 cross-crate assert(false) canary + 4 OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier, sched SHA-256 distinctness) rejected by Verus SMT + M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 twins verified and mutants rejected + S1 branchless Gather / Scatter and rejected cmp-jae control + SHA-256 NIST + KernelSystemGovernor + 3-domain + v1 F1/F2 + Q16 + rewrite v2 + V1L NV1/NV2/NV3 and F2a/F2c copy-add + F2b (513,4096) witnesses executed at runtime."
         );
     }
 

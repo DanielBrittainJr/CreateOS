@@ -1,6 +1,6 @@
 //! Layer 1 HAL (`kernel_hal`) — Sole crate permitted `unsafe` and `asm!` (Rule E8).
 //!
-//! Depends ONLY on Layer 0 Verus-proved crates (`boot_guards`, `ptable`, `cap_pt`, `vtd`, `validator`).
+//! Depends ONLY on Layer 0 Verus-proved crates (`boot_guards`, `ptable`, `cap_pt`, `vtd`, `validator`, `validator_v2`).
 //! Cannot import `kernel_core` or `kernel`. Exposes only safe typed handles and linear
 //! affine boot typestates to `#![forbid(unsafe_code)]` `kernel_core`.
 
@@ -14,6 +14,7 @@ extern crate sched;
 extern crate sha256;
 extern crate sys_gov;
 extern crate validator;
+extern crate validator_v2;
 extern crate vtd;
 
 use core::ptr;

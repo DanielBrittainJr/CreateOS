@@ -83,6 +83,40 @@ pub(crate) unsafe fn is_uefi_mmio_safe_range(start: u64, size: u64) -> bool {
 /// and zero overlap with any non-reserved memory descriptor (`EfiConventionalMemory`, etc.).
 #[inline(never)]
 pub(crate) unsafe fn is_uefi_reserved_range(start: u64, end: u64) -> bool {
+    covered_by(start, end, 0)
+}
+
+pub(crate) unsafe fn is_uefi_conventional_range(start: u64, end: u64) -> bool {
+    covered_by(start, end, 7)
+}
+
+// Limit the descending search to RAM. Only covered_by can authorize a run.
+pub(crate) unsafe fn conventional_ceiling(limit: u64) -> u64 {
+    let n = ptr::read_volatile(ptr::addr_of!(MMAP_SIZE_SAVED));
+    let stride = ptr::read_volatile(ptr::addr_of!(MMAP_DESC_SIZE_SAVED));
+    if n > 65536 || stride < core::mem::size_of::<UefiMemoryDescriptor>() || n % stride != 0 {
+        return 0;
+    }
+    let map = ptr::addr_of!(MMAP_BUF).cast::<u8>();
+    let mut high = 0;
+    for i in 0..n / stride {
+        let d = ptr::read_unaligned(map.add(i * stride).cast::<UefiMemoryDescriptor>());
+        if d.ty == 7 && d.phys_start < limit && d.num_pages != 0 {
+            let Some(end) = d
+                .num_pages
+                .checked_mul(4096)
+                .and_then(|b| d.phys_start.checked_add(b))
+            else {
+                return 0;
+            };
+            high = high.max(end.min(limit));
+        }
+    }
+    high
+}
+
+#[inline(never)]
+unsafe fn covered_by(start: u64, end: u64, ty: u32) -> bool {
     if end <= start {
         return false;
     }
@@ -93,7 +127,8 @@ pub(crate) unsafe fn is_uefi_reserved_range(start: u64, end: u64) -> bool {
         return false;
     }
     let base = ptr::addr_of!(MMAP_BUF) as *const u8;
-    // Pass 1 (NEON-10): validate all descriptor arithmetic and reject ANY overlapping non-reserved descriptor.
+    if map_size % desc_size != 0 { return false; }
+    // Pass 1: reject invalid arithmetic and every overlapping foreign descriptor.
     let mut off = 0usize;
     while let Some(next_off) = off.checked_add(desc_size) {
         if next_off > map_size {
@@ -109,7 +144,7 @@ pub(crate) unsafe fn is_uefi_reserved_range(start: u64, end: u64) -> bool {
                 Some(v) => v,
                 None => return false,
             };
-            if start < d_end && d.phys_start < end && d.ty != 0 {
+            if start < d_end && d.phys_start < end && d.ty != ty {
                 return false;
             }
         }
@@ -125,7 +160,7 @@ pub(crate) unsafe fn is_uefi_reserved_range(start: u64, end: u64) -> bool {
                 break;
             }
             let d = ptr::read_unaligned(base.add(scan) as *const UefiMemoryDescriptor);
-            if d.ty == 0 && d.num_pages != 0 {
+            if d.ty == ty && d.num_pages != 0 {
                 if let Some(d_bytes) = d.num_pages.checked_mul(4096) {
                     if let Some(d_end) = d.phys_start.checked_add(d_bytes) {
                         if d.phys_start <= cur && d_end > cur {
@@ -467,6 +502,8 @@ pub(crate) struct AcpiInfo {
     pub(crate) has_pcat_pic: bool,
     pub(crate) has_dmar: bool,
     pub(crate) has_mcfg: bool,
+    pub(crate) rmrr: [huge_pool::PhysRange; huge_pool::MAX_EXCLUSIONS],
+    pub(crate) rmrr_count: usize,
     pub(crate) igpu_rmrr_base: [u64; 4],
     pub(crate) igpu_rmrr_limit: [u64; 4],
     pub(crate) igpu_rmrr_count: usize,
@@ -493,6 +530,8 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
         has_pcat_pic: true,
         has_dmar: false,
         has_mcfg: false,
+        rmrr: [huge_pool::PhysRange { base: 0, len: 0 }; huge_pool::MAX_EXCLUSIONS],
+        rmrr_count: 0,
         igpu_rmrr_base: [0; 4],
         igpu_rmrr_limit: [0; 4],
         igpu_rmrr_count: 0,
@@ -657,7 +696,16 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
                     let seg_num = view.read_u16(off.wrapping_add(6));
                     let r_base = view.read_u64(off.wrapping_add(8));
                     let r_limit = view.read_u64(off.wrapping_add(16));
-                    if seg_num == 0 && r_base <= r_limit {
+                    // Exclude every RMRR, even on another segment or outside the iGPU scope.
+                    if r_base > r_limit || r_limit >= 1u64 << 39 || info.rmrr_count >= info.rmrr.len() {
+                        fatal_halt("FATAL: RMRR range or capacity
+");
+                    }
+                    info.rmrr[info.rmrr_count] = huge_pool::PhysRange {
+                        base: r_base, len: r_limit - r_base + 1,
+                    };
+                    info.rmrr_count += 1;
+                    if seg_num == 0 {
                         let mut ds = off.wrapping_add(24);
                         let end = off.wrapping_add(slen);
                         let mut matches_igpu = false;

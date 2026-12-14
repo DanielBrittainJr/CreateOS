@@ -1,0 +1,91 @@
+// Signed Q16.16 in i64 lanes. Reuse output lanes until their final store.
+// Each tile gets its live lengths from the ingress descriptor.
+const N = 4096;
+input pos_x: i64[N];
+input pos_z: i64[N];
+input yaw: i64[N];
+input vx: i64[N];
+input vz: i64[N];
+input clip_time: i64[N];
+input clip_id: u32[N];
+input aim_packed: u32[N];
+input heightfield: i64[4096];
+input clip_len: i64[128];
+input clip_speed: i64[128];
+input slope_pace: i64[64];
+output out_x: i64[N];
+output out_y: i64[N];
+output out_z: i64[N];
+output out_yaw_aim: i64[N];
+output out_clip_time: i64[N];
+output out_key_a: i64[N];
+output out_key_b: i64[N];
+output out_alpha: i64[N];
+output out_smooth: i64[N];
+output out_meta: i64[N];
+output out_pace: i64[N];
+output out_terms_tail: i64[N];
+
+beat Soldiers10k {
+    // Modulo 64 in both axes, one metre per cell.
+    let idx_back: i64[N] = pos_z >> 10;
+    idx_back = idx_back & 4032;
+    out_meta = pos_x >> 16;
+    out_meta = out_meta & 63;
+    idx_back = idx_back | out_meta;
+    out_key_a = gather(heightfield, idx_back);
+    out_x = pos_x + vx;
+    out_z = pos_z + vz;
+    let idx_fwd: i64[N] = out_z >> 10;
+    idx_fwd = idx_fwd & 4032;
+    out_meta = out_x >> 16;
+    out_meta = out_meta & 63;
+    idx_fwd = idx_fwd | out_meta;
+    out_key_b = gather(heightfield, idx_fwd);
+
+    // Slope bins at 1/32 m over one metre, saturated to [-32,31].
+    let slope_bin: i64[N] = out_key_b - out_key_a;
+    slope_bin = slope_bin >> 11;
+    slope_bin = max(slope_bin, -32);
+    slope_bin = min(slope_bin, 31);
+    slope_bin = slope_bin + 32;
+    out_pace = gather(slope_pace, slope_bin);
+    out_key_a = gather(clip_len, clip_id);
+    out_key_b = gather(clip_speed, clip_id);
+    out_alpha = q16_mul(out_pace, 1092);
+    out_smooth = clip_time + out_alpha;
+    out_meta = out_smooth - out_key_a;
+    out_clip_time = if (out_smooth >= out_key_a) { out_meta } else { out_smooth };
+    out_alpha = q16_mul(out_alpha, out_key_b);
+    out_x = q16_mul(out_alpha, vx);
+    out_x = pos_x + out_x;
+    out_z = q16_mul(out_alpha, vz);
+    out_z = pos_z + out_z;
+
+    out_key_b = out_z >> 10;
+    out_key_b = out_key_b & 4032;
+    out_meta = out_x >> 16;
+    out_meta = out_meta & 63;
+    out_key_b = out_key_b | out_meta;
+    out_y = gather(heightfield, out_key_b);
+
+    out_alpha = out_clip_time * 30;
+    out_key_a = out_alpha >> 16;
+    out_key_b = out_key_a + 1;
+    out_alpha = out_alpha & 65535;
+    out_smooth = q16_mul(out_alpha, out_alpha);
+    out_meta = q16_mul(out_smooth, out_alpha);
+    out_smooth = out_smooth * 3;
+    out_meta = out_meta * 2;
+    out_smooth = out_smooth - out_meta;
+    out_yaw_aim = yaw << 32;
+    out_meta = i64(aim_packed);
+    out_yaw_aim = out_yaw_aim | out_meta;
+    // Meta holds clip, active flag, count. Tail holds the two frame IDs.
+    out_meta = i64(clip_id);
+    out_meta = out_meta << 16;
+    out_meta = out_meta | 257;
+    out_terms_tail = out_key_b << 32;
+    out_terms_tail = out_terms_tail | out_key_a;
+    export reduce_xor(out_yaw_aim);
+}

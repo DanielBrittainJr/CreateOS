@@ -146,7 +146,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 36] = [
+const CANARIES: [Canary; 40] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -559,6 +559,46 @@ const CANARIES: [Canary; 36] = [
         auxiliary: 0,
         edits: &[("audit_pte_ft", "pte == expected", "(pte & !cap_pt::PTE_XD) == (expected & !cap_pt::PTE_XD)")],
     },
+    Canary {
+        name: "M53a",
+        krate: "huge_pool",
+        deps: &[],
+        scope: None,
+        target: "begin_reclaim",
+        diagnostic: "precondition not satisfied",
+        auxiliary: 0,
+        edits: &[("begin_reclaim", "if pins != 0 { return false; }", "")],
+    },
+    Canary {
+        name: "M53b",
+        krate: "huge_pool",
+        deps: &[],
+        scope: None,
+        target: "begin_reclaim",
+        diagnostic: "precondition not satisfied",
+        auxiliary: 0,
+        edits: &[("begin_reclaim", "let next = Scrubbing { done_4k: 0 };", "let next = Free;")],
+    },
+    Canary {
+        name: "M54a",
+        krate: "huge_pool",
+        deps: &[],
+        scope: None,
+        target: "publish_builtin",
+        diagnostic: "precondition not satisfied",
+        auxiliary: 0,
+        edits: &[("publish_builtin", "_ => return false,", "DmaGranted { .. } => 4096, _ => return false,")],
+    },
+    Canary {
+        name: "M54b",
+        krate: "huge_pool",
+        deps: &[],
+        scope: None,
+        target: "register",
+        diagnostic: "value may fail to meet its declared type invariant after assignment",
+        auxiliary: 1,
+        edits: &[("register", "if !self.excl.allows(base, HUGE_PAGE_BYTES) { return false; }", "")],
+    },
 ];
 
 fn scoped_mutations(
@@ -709,7 +749,7 @@ fn scoped_mutations(
         return Err(errors.join("\n"));
     }
     println!(
-        "PASS [9c] M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 twins and targeted SMT failures ({}ms)",
+        "PASS [9c] M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 + M53a/M53b + M54a/M54b twins and targeted SMT failures ({}ms)",
         start.elapsed().as_millis()
     );
     Ok(())
@@ -722,6 +762,127 @@ fn make_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     fs::create_dir(&dir)
         .map_err(|e| format!("failed to create unique temp dir {}: {e}", dir.display()))?;
     Ok(dir)
+}
+
+// The same guest check runs in both images. Make a private source copy
+// and change exactly one input after generation. No fault selector, new
+// branch or special result case in the production kernel.
+pub(super) fn soldier_control(
+    lock: &ToolLock,
+    root: &Path,
+    out: &Path,
+    rlibs: &BTreeMap<String, PathBuf>,
+    cache: &Path,
+    metrics: &mut crate::BuildMetrics,
+    normal_sha: &[u8; 32],
+    raw: &Path,
+) -> Result<(), String> {
+    let witness = out.join("huge-pool-cases.exe");
+    let args = [
+        "--edition=2021".into(),
+        "-C".into(),
+        "panic=abort".into(),
+        "--extern".into(),
+        format!("huge_pool={}", rlibs["huge_pool"].display()),
+        "-L".into(),
+        format!("dependency={}", lock.verus_core_dir.display()),
+        root.join("build/src/huge_pool_cases.rs").display().to_string(),
+        "-o".into(),
+        witness.display().to_string(),
+    ];
+    let compile = run_command_with_timeout(
+        &lock.rustc_exe()?.path,
+        &args,
+        None,
+        &[("RUSTUP_TOOLCHAIN", &lock.toolchain_name)],
+        Duration::from_secs(30),
+    )?;
+    if compile.exit_code != Some(0) || compile.timed_out {
+        return Err(format!("HugePool witness compile: {}", compile.stderr));
+    }
+    let run = run_command_with_timeout(&witness, &[], None, &[], Duration::from_secs(10))?;
+    if run.exit_code != Some(0) || run.timed_out || !run.stdout.contains("PASS HugePool runtime") {
+        return Err(format!("HugePool witness: {}{}", run.stderr, run.stdout));
+    }
+    print!("{}", run.stdout);
+    let (twin, clean) =
+        crate::run_qemu_with_cpu(lock, out, "esp", "c14-twin.log", "max", Duration::from_secs(35))?;
+    if !clean || twin.contains("FATAL") || twin.contains("PANIC") {
+        return Err(format!("C14 normal boot failed\n{twin}"));
+    }
+    crate::qmp_oracle::check_soldier_serial(&twin)?;
+    let private = make_temp_dir("createos-c14")?;
+    let build = (|| {
+        let mut files = Vec::new();
+        crate::collect_rs_recursive(&root.join("kernel"), &mut files)?;
+        let mut plants = 0;
+        for f in files {
+            let path = private.join(f.strip_prefix(root).map_err(|e| e.to_string())?);
+            fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+            let mut body = fs::read_to_string(&f).map_err(|e| e.to_string())?;
+            if f.ends_with("beat_v1l/soldiers.rs") {
+                body = unique_patch(
+                    &body,
+                    "dst[offset(c, i)] = input(c, i);",
+                    "dst[offset(c, i)] = input(c, i) ^ i64::from(c == 0 && i == 0);",
+                )?;
+                plants += 1;
+            }
+            fs::write(path, body).map_err(|e| e.to_string())?;
+        }
+        if plants != 1 {
+            return Err("C14 coordinate plant count".to_string());
+        }
+        crate::build_kernel_variant(
+            lock,
+            &private,
+            out,
+            rlibs,
+            "esp-c14-coordinate",
+            &[],
+            cache,
+            metrics,
+        )
+    })();
+    fs::remove_dir_all(&private).map_err(|e| e.to_string())?;
+    let mutant_sha = crate::sha256::sha256_file_bytes(&build?.0).map_err(|e| e.to_string())?;
+    if mutant_sha == *normal_sha {
+        return Err("C14 image alias".into());
+    }
+    let (log, clean) = crate::run_qemu_with_cpu(
+        lock,
+        out,
+        "esp-c14-coordinate",
+        "c14-coordinate.log",
+        "max",
+        Duration::from_secs(35),
+    )?;
+    // Row zero heads along +X. Its even x, x+1m and new x are all away
+    // from cell boundaries, so the only changed word is out_x[0] (+1).
+    let raw = fs::read(raw).map_err(|e| e.to_string())?;
+    let mut tile = raw.get(..4096 * 96).ok_or("C14 tile")?.to_vec();
+    let x = i64::from_le_bytes(tile[..8].try_into().unwrap());
+    tile[..8].copy_from_slice(&(x + 1).to_le_bytes());
+    let expected = sha256_bytes(&tile);
+    let prefix = u64::from_be_bytes(expected[..8].try_into().unwrap());
+    let marker = format!("STEP12_REJECT: tile=0 sha256_prefix={prefix:#x}");
+    if !clean
+        || !log.contains("V1L suite PASS")
+        || !log.lines().any(|s| s == marker)
+        || !log.trim_end().ends_with("FATAL: STEP12 soldier digest mismatch")
+        || log.matches("FATAL").count() != 1
+        || log.contains("PANIC")
+        || log.contains("STEP12_TILE: PASS")
+        || log.contains("STEP12_SOLDIERS: PASS")
+    {
+        return Err(format!("C14 expected {marker} then digest rejection\n{log}"));
+    }
+    println!(
+        "PASS [C14] QEMU pos_x[0] XOR 1, {marker}, FATAL: STEP12 soldier digest mismatch, twin={} mutant={}",
+        to_hex(normal_sha),
+        to_hex(&mutant_sha)
+    );
+    Ok(())
 }
 
 pub fn run_self_test(lock: &ToolLock, root: &Path) -> Result<(), String> {
@@ -2272,7 +2433,7 @@ fn main() {
         print!("{}", wit_run.stdout);
         println!("PASS IR V2 executable witnesses on core ABI: 4096/256/0 uniform and clustered, OOB and empty, Compact, Scan and short val. Beat 2 reread checked.");
         println!(
-            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Base14 cross-crate assert(false) canary + 4 OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier, sched SHA-256 distinctness) rejected by Verus SMT + M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 twins verified and mutants rejected + M23/M24 byte controls + S1 branchless Gather / Scatter and rejected cmp-jae control + SHA-256 NIST + KernelSystemGovernor + 3-domain + v1 F1/F2 + Q16 + rewrite v2 + V1L NV1/NV2/NV3 and F2a/F2c copy-add + F2b (513,4096) witnesses executed at runtime."
+            "PASS [9/9 Gate 2b Real OS-Crate Anti-Vacuity, Spec-Mutation & Runtime Witness] Base14 cross-crate assert(false) canary + 4 OS-crate mutants (boot_guards RRSBA bit5, cap_pt W^X, sched torn-barrier, sched SHA-256 distinctness) rejected by Verus SMT + M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 + M53a/M53b + M54a/M54b twins verified and mutants rejected + M23/M24 byte controls + S1 branchless Gather / Scatter and rejected cmp-jae control + SHA-256 NIST + KernelSystemGovernor + 3-domain + v1 F1/F2 + Q16 + rewrite v2 + V1L NV1/NV2/NV3 and F2a/F2c copy-add + F2b (513,4096) witnesses executed at runtime."
         );
     }
 

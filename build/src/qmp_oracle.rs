@@ -939,6 +939,28 @@ impl HostQemuObservation {
             prior + ce.len()*(3+2*(k_hv+1)+1) + bad.len() + fc.len()*(12+k_hv+1)
                 + 3 + typed.iter().map(Vec::len).sum::<usize>() + (1+k_hv)*CASES.iter().map(|c|c.chunks.len()).sum::<usize>() + app_warmups + 5 + usize::from(!v.mixed)
         };
+        // The original V1L trace remains an exact prefix. Only normal boot
+        // continues past it. Verify the extension before consuming that prefix.
+        let events = if checkpoint == "normal" {
+            let count = 3 * soldier_bytes::CHUNKS.len();
+            if events.len() != expected + count {
+                return Err(format!("V1L + soldiers events {}, expected {expected}+{count}",events.len()));
+            }
+            let (prior,tail) = events.split_at(expected);
+            for (index,e) in tail.iter().enumerate() {
+                let n = soldier_bytes::CHUNKS.len();
+                let code = soldier_bytes::CHUNKS[index%n];
+                let rows = soldier_bytes::TILES[index/n].0 as u64;
+                if e.cpl != 3 || e.cs != 0x33 || e.rcx != CTX || e.rsp != RSP
+                    || e.vec != 6 || e.err != 0 || e.cr2.is_some() || e.rdx != rows
+                    || e.ip != BASE + code.len() as u64 - 2
+                    || (index % n == n-1 && e.rax != soldier_bytes::TILES[index/n].1 as u64) {
+                    return Err(format!("STEP12 TCG exit {index} rows={rows} {e:x?}"));
+                }
+            }
+            println!("  STEP12 TCG exact CPL=3 UD2 exits={count} rows=4096/4096/1808 final RAX=3/3");
+            prior
+        } else { &events[..] };
         if events.len() != expected {
             return Err(format!("V1L {} events, expected {expected}", events.len()));
         }
@@ -1407,6 +1429,7 @@ pub fn run_qemu_with_host_oracle(
             wire.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
             let map = out_dir.join(format!("kernel-{esp_subdir}.map"));
             let mut base = None;
+            let mut inspected = 0;
             for phase in 0..68 {
                 // OVMF also emits console escapes on COM2 before the kernel starts.
                 let mut tag = [0u8;4];
@@ -1431,7 +1454,9 @@ pub fn run_qemu_with_host_oracle(
                 }
                 qmp_hmp(&mut writer,&mut reader,"cont")?;
                 wire.write_all(&[0x50+phase]).map_err(|e| e.to_string())?;
+                inspected += 1;
             }
+            println!("  O9 esp-v1l-mixed checkpoints={inspected}");
             Ok(())
         })();
         if let Err(e) = walk {
@@ -1637,6 +1662,89 @@ fn inspect_typed(v:&V1Tables,phase:u8,xp:&mut impl FnMut(u64,usize)->Result<Vec<
 
 #[path="../../kernel/core/src/beat_v1l/app_data.rs"]
 mod app_data;
+#[path="../../kernel/core/src/beat_v1l/soldier_bytes.rs"]
+mod soldier_bytes;
+
+pub fn check_soldier_table(root: &Path, path: &Path) -> Result<(), String> {
+    let table = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let source = fs::read_to_string(root.join("kernel/core/src/beat_v1l/soldier_bytes.rs"))
+        .map_err(|e| e.to_string())?;
+    if table != source.replace("\r\n", "\n")
+        || table != include_str!("../../kernel/core/src/beat_v1l/soldier_bytes.rs").replace("\r\n", "\n")
+        || !(1..=8).contains(&soldier_bytes::CHUNKS.len())
+        || soldier_bytes::CHUNKS
+            .iter()
+            .any(|code| !(2..=4096).contains(&code.len()))
+    {
+        return Err("soldier guest/host table differs from live blockc".into());
+    }
+    let ram = fs::read(path.with_extension("ram")).map_err(|e| e.to_string())?;
+    let mut rest = ram.as_slice();
+    for ((n, scalar, sha), rows) in soldier_bytes::TILES.into_iter().zip([4096, 4096, 1808, 512]) {
+        if n != rows || rest.len() < n * 96 {
+            return Err("soldier tile length".into());
+        }
+        let (bytes, next) = rest.split_at(n * 96);
+        let expected: Vec<_> = sha.into_iter().flat_map(u32::to_be_bytes).collect();
+        let xor = bytes[24 * n..32 * n]
+            .chunks_exact(8)
+            .fold(0i64, |a, b| a ^ i64::from_le_bytes(b.try_into().unwrap()));
+        if crate::sha256::sha256_bytes(bytes).as_slice() != expected || xor != scalar {
+            return Err("soldier reference SHA-256 or XOR mismatch".into());
+        }
+        rest = next;
+    }
+    if !rest.is_empty() {
+        return Err("unused bytes in soldier reference".into());
+    }
+    println!("PASS C13 regenerated code, 3 tiles + smoke, independent SHA-256 and XOR");
+    Ok(())
+}
+
+pub fn check_soldier_serial(log: &str) -> Result<(), String> {
+    let pool = log
+        .lines()
+        .find(|s| {
+            s.starts_with("HUGE_POOL: OK base=")
+                && s.contains(" size_mib=32 staging=4 protected=11 zero_us=")
+                && s.ends_with(" queue=1 splits=0")
+        })
+        .ok_or("missing huge carve")?;
+    println!("{pool}");
+    let mut lines = log.lines().filter(|s| s.starts_with("STEP12_TILE:"));
+    for (i, (n, scalar, sha)) in soldier_bytes::TILES[..3].iter().enumerate() {
+        let line = lines.next().ok_or("missing STEP12 tile")?;
+        let prefix = ((sha[0] as u64) << 32) | sha[1] as u64;
+        if !line.starts_with(&format!(
+            "STEP12_TILE: PASS tile={i} rows={n} scalar={scalar} sha256_prefix={prefix:#x} "
+        )) || !line.ends_with(" ref_match=1")
+        {
+            return Err(format!("bad STEP12 receipt {line}"));
+        }
+        println!("{line}");
+    }
+    let line = log
+        .lines()
+        .find(|s| s.starts_with("STEP12_SOLDIERS: PASS rows_mode=full_10000 rows=10000 tiles=3 "))
+        .ok_or("missing STEP12 soldiers")?;
+    let value = |k: &str| {
+        line.split_whitespace()
+            .find_map(|f| f.strip_prefix(k)?.parse::<u64>().ok())
+    };
+    if lines.next().is_some()
+        || !line.contains(" out_bytes=960000 ref_match=1 ")
+        || !matches!(value("STEP12_KSTACK_HWM="), Some(1..=8600))
+        || value("compute_us=")
+            .ok_or("compute")?
+            .checked_add(value("overhead_us=").ok_or("overhead")?)
+            != Some(value("total_us=").ok_or("total")?)
+    {
+        return Err(format!("STEP12 totals or stack {line}"));
+    }
+    println!("{line}");
+    Ok(())
+}
+
 #[path="../../kernel/core/src/beat_v1l/app_bytes.rs"]
 mod app_bytes;
 use app_bytes::CASES;

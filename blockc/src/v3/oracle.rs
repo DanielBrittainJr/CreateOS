@@ -259,6 +259,9 @@ impl State<'_> {
             self.equal(d, r)?;
             self.width(a, r)?;
         }
+        if op == Bin::Q16MulWide {
+            ensure(matches!(self.ty(a), Long | Fixed), "oracle q16 width")?;
+        }
         if matches!(op, Bin::Eq | Bin::Ne | Bin::LeS | Bin::LtS) {
             ensure(self.ty(d) == Word, "oracle comparison")
         } else {

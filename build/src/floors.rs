@@ -7,7 +7,7 @@
 
 use std::sync::OnceLock;
 
-pub const FLOORS: [(&str, usize); 36] = [
+pub const FLOORS: [(&str, usize); 37] = [
     ("beat_pub", 103),
     ("beat_pub_v2", 122),
     ("beat_pub_v2_geom", 46),
@@ -32,6 +32,7 @@ pub const FLOORS: [(&str, usize); 36] = [
     ("build/ecs_graph", 30),
     ("build/release_gate", 39),
     ("cap_pt", 59),
+    ("huge_pool", 41),
     ("ptable", 62),
     ("sched", 38),
     ("sha256", 34),

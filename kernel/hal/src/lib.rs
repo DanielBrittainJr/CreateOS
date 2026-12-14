@@ -16,6 +16,7 @@ extern crate sys_gov;
 extern crate validator;
 extern crate validator_v2;
 extern crate vtd;
+extern crate huge_pool;
 
 use core::ptr;
 
@@ -86,6 +87,13 @@ pub struct KCell<T> {
 unsafe impl<T: Send> Sync for KCell<T> {}
 
 impl<T> KCell<T> {
+    // Const construction only, including the Option tag. The static
+    // initializer is emitted in the image without a runtime T temporary.
+    pub(crate) const fn populated(value: T) -> Self {
+        Self { held: AtomicBool::new(false), initialized: AtomicBool::new(true),
+               value: UnsafeCell::new(MaybeUninit::new(Some(value))) }
+    }
+
     pub const fn new() -> Self {
         Self { held: AtomicBool::new(false), initialized: AtomicBool::new(false),
                value: UnsafeCell::new(MaybeUninit::zeroed()) }

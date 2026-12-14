@@ -74,24 +74,29 @@ fn typed(a: &mut PageRange, c: &Case, r: usize) {
 }
 #[inline(never)]
 fn install(rt: &mut KernelRuntime, c: &Case) -> ProgramKey {
+    bind_chunks(rt, 21, c.chunks)
+}
+
+#[inline(never)]
+pub(super) fn bind_chunks(rt: &mut KernelRuntime, version: u64, chunks: &[&[u8]]) -> ProgramKey {
     rt.v1l_uninstall_program();
     let mut sums = [[0u32; 8]; 8];
     let mut list = [0; 256];
-    for (i, &bytes) in c.chunks.iter().enumerate() {
+    for (i, &bytes) in chunks.iter().enumerate() {
         sums[i] = sha256::sha256_bytes(bytes).words;
         for j in 0..32 {
             list[32 * i + j] = sums[i][j / 4].to_be_bytes()[j % 4];
         }
     }
-    let n = c.chunks.len();
+    let n = chunks.len();
     let hash = sha256::sha256_bytes(list.get(..32 * n).unwrap()).words;
     let key = core::array::from_fn(|i| hash[i / 4].to_be_bytes()[i % 4]);
     require(
-        rt.v1l_install_program(21, key, c.chunks, sums.get(..n).unwrap())
+        rt.v1l_install_program(version, key, chunks, sums.get(..n).unwrap())
             .is_ok(),
         "FATAL: application binding\n",
     );
-    (21, key)
+    (version, key)
 }
 #[inline(never)]
 fn seed(rt: &mut KernelRuntime, p: &mut PublisherV2, g: usize) {

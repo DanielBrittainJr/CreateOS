@@ -138,6 +138,7 @@ unsafe fn run_ring3_with_deadline(
     is_x2apic: bool,
     tsc_hz: u64,
     lapic_hz: u64,
+    elapsed: Option<&mut u64>,
 ) -> (TrapInfo, u64) {
     // H4: Issue IBPB on cross-domain CR3 switch when hardware supports IBRS/IBPB
     let prev_cr3 = ptr::read_volatile(ptr::addr_of!(LAST_USER_CR3));
@@ -187,7 +188,14 @@ unsafe fn run_ring3_with_deadline(
         do_verw,
         out_trap: ptr::addr_of_mut!(trap),
     };
-    kpti_enter_user(ptr::addr_of!(args));
+    if let Some(ticks) = elapsed {
+        // Tightest available interval without modifying the entry trampoline.
+        let before = crate::cpu::rdtsc_serialized().raw();
+        kpti_enter_user(ptr::addr_of!(args));
+        *ticks = crate::cpu::rdtsc_serialized().raw().wrapping_sub(before);
+    } else {
+        kpti_enter_user(ptr::addr_of!(args));
+    }
 
     if timer_mode == TimerMode::TscDeadline {
         wrmsr(0x6E0, 0);
@@ -223,12 +231,12 @@ unsafe fn run_ring3_with_deadline(
 #[inline(never)]
 pub(crate) unsafe fn run_v1l_chunk_raw(
     cr3: u64, cap: &beat_pub_v2::AttemptCapV2, verw: u64, budget: u64, mode: TimerMode, x2: bool,
-    tsc: u64, lapic: u64,
+    tsc: u64, lapic: u64, elapsed: Option<&mut u64>,
 ) -> (TrapInfo, u64) {
     // RDX is the compatibility loop count. Per-table capacities live in
     // the RO context. The scalar page remains mapped across chunk exits.
     let rows = cap.grant().expected_nrows as u64;
-    run_ring3_with_deadline(cr3, crate::paging::V1_CTX_VA, rows, verw, budget, mode, x2, tsc, lapic)
+    run_ring3_with_deadline(cr3, crate::paging::V1_CTX_VA, rows, verw, budget, mode, x2, tsc, lapic, elapsed)
 }
 
 pub(crate) unsafe fn v1l_force_ibpb_next() {
@@ -241,7 +249,7 @@ pub(crate) unsafe fn run_v1_chunk_raw(
     tsc: u64, lapic: u64,
 ) -> (TrapInfo, u64) {
     // The emitter carries its stack across chunks of a single attempt.
-    run_ring3_with_deadline(cr3, crate::paging::V1_CTX_VA, rows, verw, budget, mode, x2, tsc, lapic)
+    run_ring3_with_deadline(cr3, crate::paging::V1_CTX_VA, rows, verw, budget, mode, x2, tsc, lapic, None)
 }
 
 #[inline(never)]
@@ -268,6 +276,7 @@ pub(crate) unsafe fn run_dom1_once_raw(
         is_x2apic,
         tsc_hz,
         lapic_hz,
+        None,
     )
 }
 
@@ -295,6 +304,7 @@ pub(crate) unsafe fn run_dom2_ud2_raw(
         is_x2apic,
         tsc_hz,
         lapic_hz,
+        None,
     )
 }
 
@@ -320,6 +330,7 @@ pub(crate) unsafe fn run_dom2_once_raw(
         is_x2apic,
         tsc_hz,
         lapic_hz,
+        None,
     )
 }
 

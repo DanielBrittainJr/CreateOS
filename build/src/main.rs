@@ -581,7 +581,7 @@ fn build_kernel_variant(
     for (cname, rpath) in rlibs {
         if !matches!(
             cname.as_str(),
-            "boot_guards" | "ptable" | "cap_pt" | "vtd" | "sha256"
+            "boot_guards" | "ptable" | "cap_pt" | "vtd" | "sha256" | "huge_pool"
                 | "validator" | "sched" | "sys_gov" | "beat_pub" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2"
         ) {
             continue;
@@ -641,7 +641,7 @@ fn build_kernel_variant(
         .filter(|p| *p != &core_root)
         .cloned()
         .collect();
-    for cname in ["boot_guards", "slots", "sha256", "cap_pt", "validator", "sched", "beat_pub", "beat_pub_v2_geom", "beat_pub_v2", "block_ir_v1"] {
+    for cname in ["huge_pool", "boot_guards", "slots", "sha256", "cap_pt", "validator", "sched", "beat_pub", "beat_pub_v2_geom", "beat_pub_v2", "block_ir_v1"] {
         if let Some(rpath) = rlibs.get(cname) {
             core_args.push("--extern".into());
             core_args.push(format!("{cname}={}", rpath.display()));
@@ -796,10 +796,13 @@ fn print_live_map(root: &Path) -> Result<(), String> {
 const DEFAULT_V1_THREADS: usize = 3;
 const DEFAULT_SEED_THREADS: usize = 2;
 
-fn run_pipeline(lock: &ToolLock, root: &Path, prove_only: bool, run_qemu: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PipelineGoal { Proof, Build, SoldierControl }
+
+fn run_pipeline(lock: &ToolLock, root: &Path, goal: PipelineGoal, run_qemu: bool,
     crimson_test: bool) -> Result<(), String> {
     let allow_cache = env::var_os("CREATEOS_FRESH_BUILD").is_none();
-    run_pipeline_inner(lock, root, prove_only, run_qemu, crimson_test, true, allow_cache, None, None, Some(DEFAULT_V1_THREADS))?;
+    run_pipeline_inner(lock, root, goal, run_qemu, crimson_test, true, allow_cache, None, None, Some(DEFAULT_V1_THREADS))?;
     let dir_errs = lock.verify_dirs_clean();
     if !dir_errs.is_empty() {
         return Err(format!("FAIL Gate 1 exit directory audit:\n{}", dir_errs.join("\n")));
@@ -840,7 +843,7 @@ fn scan_verified_crate_trust(cname: &str, src: &Path, ban_std: bool) -> Result<(
 fn run_pipeline_inner(
     lock: &ToolLock,
     root: &Path,
-    prove_only: bool,
+    goal: PipelineGoal,
     run_qemu: bool,
     crimson_test: bool,
     run_gate1: bool,
@@ -860,7 +863,7 @@ fn run_pipeline_inner(
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), floor("build/cost_gate")?),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), floor("build/ecs_graph")?),
     ];
-    let os_verified_crates: [OsCrate; 33] = [
+    let os_verified_crates: [OsCrate; 34] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), floor("boot_guards")?, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), floor("ptable")?, &[]),
         ("slots", root.join("verified").join("slots.rs"), floor("slots")?, &[]),
@@ -894,6 +897,7 @@ fn run_pipeline_inner(
         ("system_isolation_v2", root.join("verified/system_isolation_v2.rs"), floor("system_isolation_v2")?, SYS_V2_DEPS),
         ("block_emit_v3_ctrl", root.join("verified/block_emit_v3_ctrl.rs"), floor("block_emit_v3_ctrl")?, CTRL_V3_DEPS),
         ("block_emit_v3_sem", root.join("verified/block_emit_v3_sem.rs"), floor("block_emit_v3_sem")?, SEM_V3_DEPS),
+        ("huge_pool", root.join("verified/huge_pool.rs"), floor("huge_pool")?, &[]),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -914,7 +918,7 @@ fn run_pipeline_inner(
     collect_rs_recursive(&root.join("build").join("verified"), &mut all_source_files)?;
     collect_rs_recursive(&root.join("verified"), &mut all_source_files)?;
     collect_rs_recursive(&root.join("blockc/src"), &mut all_source_files)?;
-    for name in ["sourcebeat_canonical.block", "blackhole_q16_count.block", "create_engine_v3.block", "fastcut_play_v3.block", "fastcut_edit_v3.block", "fast_search_v3.block", "sort4096_v3.block"] {
+    for name in ["sourcebeat_canonical.block", "blackhole_q16_count.block", "create_engine_v3.block", "fastcut_play_v3.block", "fastcut_edit_v3.block", "fast_search_v3.block", "sort4096_v3.block", "soldiers_10k_v3.block"] {
         all_source_files.push(root.join("blockc/examples").join(name));
     }
     all_source_files.extend(hal_rs_files.iter().cloned());
@@ -1460,6 +1464,7 @@ fn run_pipeline_inner(
                 "extern crate block_rewrite_v2;\n",
                 "extern crate system_isolation_v1;\n",
                 "extern crate beat_pub_v2_geom;\n",
+                "extern crate huge_pool;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
                 "extern crate v1l_cache_audit_v2;\n",
@@ -1486,6 +1491,7 @@ fn run_pipeline_inner(
                 "    let _ = block_rewrite_v2::MAX_RW2_OPS;\n",
                 "    let _ = system_isolation_v1::MAX_SYS_V1_ATTEMPTS;\n",
                 "    let _ = beat_pub_v2_geom::V1L_BLOCKS;\n",
+                "    huge_pool::lemma_huge_pool_non_vacuous();\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
                 "    let _ = validator_v2::spec_decode_one_insn_v2(Seq::empty(), 0);\n",
                 "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
@@ -1542,6 +1548,7 @@ fn run_pipeline_inner(
                 "extern crate block_rewrite_v2;\n",
                 "extern crate system_isolation_v1;\n",
                 "extern crate beat_pub_v2_geom;\n",
+                "extern crate huge_pool;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
                 "extern crate v1l_cache_audit_v2;\n",
@@ -1568,6 +1575,7 @@ fn run_pipeline_inner(
                 "    let _ = block_rewrite_v2::MAX_RW2_OPS;\n",
                 "    let _ = system_isolation_v1::MAX_SYS_V1_ATTEMPTS;\n",
                 "    let _ = beat_pub_v2_geom::V1L_BLOCKS;\n",
+                "    huge_pool::lemma_huge_pool_non_vacuous();\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
                 "    let _ = validator_v2::spec_decode_one_insn_v2(Seq::empty(), 0);\n",
                 "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
@@ -1609,7 +1617,7 @@ fn run_pipeline_inner(
         );
     }
 
-    if prove_only {
+    if goal == PipelineGoal::Proof {
         let permits = source_gate.permits(source_key, 1);
         println!(
             "PASS: Prove-only complete (build core: {} verified, OS core: {} verified, source_gate permits={}).",
@@ -1701,10 +1709,15 @@ fn run_pipeline_inner(
     let live = out_dir.join("v1_chunks.rs");
     let live_v2 = out_dir.join("v2_chunks.rs");
     let live_v3=out_dir.join("v3_chunks.rs");
-    // All three emissions share the same compiler and host proof set.
+    let live_soldiers = out_dir.join("soldier_bytes.rs");
+    // All four emissions share the same compiler and host proof set.
     run_blockc_inner(lock, root, &["emit-kernel-tables".into(),
-        live.to_string_lossy().into_owned(), live_v2.to_string_lossy().into_owned(),live_v3.to_string_lossy().into_owned()],
+        live.to_string_lossy().into_owned(), live_v2.to_string_lossy().into_owned(),live_v3.to_string_lossy().into_owned(),
+        live_soldiers.to_string_lossy().into_owned()],
         false, allow_cache, v1_threads)?;
+    let tiles = qmp_oracle::check_soldier_table(root, &live_soldiers);
+    run_gated(&mut source_gate,tiles.is_ok())?;
+    tiles?;
     let data=fs::read_to_string(&live_v3).map_err(|e|e.to_string())?;
     let file=root.join("kernel/core/src/beat_v1l/app_bytes.rs");
     let current=fs::read_to_string(file).map_err(|e|e.to_string())?;
@@ -1810,6 +1823,11 @@ fn run_pipeline_inner(
         stack_rep.max_single_frame_bytes
     );
 
+    if goal == PipelineGoal::SoldierControl {
+        return selftest::soldier_control(lock, root, &out_dir, &rlibs, &cache_dir,
+            &mut metrics, &efi_bytes_sha, &live_soldiers.with_extension("ram"));
+    }
+
     // Optional capture target only. It never shares the normal ESP or
     // replaces a digest or verdict in the ten-oracle release suite.
     if crimson_test {
@@ -1881,6 +1899,7 @@ fn run_pipeline_inner(
         let host_normal_res = obs0.verify_normal_boot_host_oracle().and_then(|_| {
             obs0.verify_step9_v1(&lens, false)?;
             obs0.verify_step10_v1l(orbit, opt, K_HV, "normal")?;
+            qmp_oracle::check_soldier_serial(&obs0.serial_diag)?;
             if !diag_ok || !matches!(hwm, Some(1..=12288)) || !matches!(hwm_l, Some(1..=8600)) {
                 return Err(format!("incomplete guest suite or invalid V1/V1L watermarks {hwm:?}/{hwm_l:?}"));
             }
@@ -2345,6 +2364,7 @@ fn run_blockc_inner(
         "-C", "opt-level=2", "-D", "warnings"].into_iter().map(String::from).collect();
     let mut inputs = Vec::new();
     collect_rs_recursive(&root.join("blockc/src"), &mut inputs)?;
+    inputs.push(root.join("kernel/core/src/beat_v1l/soldier_data.rs"));
     inputs.retain(|p| *p != blockc_src);
     for entry in fs::read_dir(root.join("blockc/examples")).map_err(|e| e.to_string())? {
         let path = entry.map_err(|e| e.to_string())?.path();
@@ -2491,6 +2511,7 @@ fn run_seed_check_inner(
         "block_q16_v2" => (root.join("verified/block_q16_v2.rs"), &["block_ir_v1"], floor("block_q16_v2")?),
         "block_rewrite_v2" => (root.join("verified/block_rewrite_v2.rs"), RW2_DEPS, floor("block_rewrite_v2")?),
         "beat_pub_v2_geom" => (root.join("verified/beat_pub_v2_geom.rs"), GEOM_V2_DEPS, floor("beat_pub_v2_geom")?),
+        "huge_pool" => (root.join("verified/huge_pool.rs"), &[], floor("huge_pool")?),
         "beat_pub_v2" => (root.join("verified/beat_pub_v2.rs"), PUB_V2_DEPS, floor("beat_pub_v2")?),
         "v1l_cache_audit_v2" => (root.join("verified/v1l_cache_audit_v2.rs"), CACHE_V2_DEPS, floor("v1l_cache_audit_v2")?),
         "system_isolation_v2" => (root.join("verified/system_isolation_v2.rs"), SYS_V2_DEPS, floor("system_isolation_v2")?),
@@ -2504,7 +2525,7 @@ fn run_seed_check_inner(
         ),
         other => {
             return Err(format!(
-                "seed-check unsupported crate `{other}` (supported: build/release_gate, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, block_ir_v3, block_emit_v3_isa, block_emit_v3_ops, block_emit_v3_ctrl, block_emit_v3_sem, validator, validator_v2, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, system_isolation, system_isolation_v1, block_q16_v2, block_rewrite_v2, beat_pub_v2_geom, beat_pub_v2, v1l_cache_audit_v2, system_isolation_v2)"
+                "seed-check unsupported crate `{other}` (supported: huge_pool, build/release_gate, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, block_ir_v3, block_emit_v3_isa, block_emit_v3_ops, block_emit_v3_ctrl, block_emit_v3_sem, validator, validator_v2, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, system_isolation, system_isolation_v1, block_q16_v2, block_rewrite_v2, beat_pub_v2_geom, beat_pub_v2, v1l_cache_audit_v2, system_isolation_v2)"
             ))
         }
     };
@@ -2709,7 +2730,7 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
     ) = std::thread::scope(|s| {
         let h_seed = s.spawn(move || {
             let snap = match crate_name {
-                "block_ir" | "block_ir_v1" | "build/release_gate" => None,
+                "block_ir" | "block_ir_v1" | "build/release_gate" | "huge_pool" => None,
                 "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
                 _ if needs_wave2 => Some(seed_w2_rx.recv().map_err(|_| "Wave2 proof inputs unavailable")?),
                 _ => Some(seed_rx.recv().map_err(|_| "Base12 proof inputs unavailable")?),
@@ -2729,7 +2750,7 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
             run_pipeline_inner(
                 lock,
                 root,
-                true,
+                PipelineGoal::Proof,
                 false,
                 false,
                 false,
@@ -2855,19 +2876,23 @@ fn real_main() -> Result<(), String> {
                 Err(errs.join("\n"))
             }
         }
-        "self-test" => run_self_test(&lock, &root).and_then(|_|run_blockc(&lock,&root,&["check-v3".into()])),
+        "self-test" => {
+            run_self_test(&lock, &root)?;
+            run_blockc(&lock, &root, &["check-v3".into()])?;
+            run_pipeline(&lock, &root, PipelineGoal::SoldierControl, false, false)
+        }
         "prove" => {
             if rest.iter().any(|a| a == "--fresh") {
                 env::set_var("CREATEOS_FRESH_BUILD", "1");
             }
-            run_pipeline(&lock, &root, true, false, false)
+            run_pipeline(&lock, &root, PipelineGoal::Proof, false, false)
         }
         "build" => {
             let no_qemu = rest.iter().any(|a| a == "--no-qemu");
             if rest.iter().any(|a| a == "--fresh") {
                 env::set_var("CREATEOS_FRESH_BUILD", "1");
             }
-            run_pipeline(&lock, &root, false, !no_qemu, rest.iter().any(|a| a == "--crimson-test"))
+            run_pipeline(&lock, &root, PipelineGoal::Build, !no_qemu, rest.iter().any(|a| a == "--crimson-test"))
         }
         "probe-m1b" => {
             let errs = lock.check_all();

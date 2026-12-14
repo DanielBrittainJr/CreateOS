@@ -108,6 +108,8 @@ pub fn controls() -> Result<()> {
         ("d=ix+small;", "width mismatch"),
         ("q=q/2.0;", "operator"),
         ("p=i64(q);", "fixed cast"),
+        ("p=q16_mul(ix,ix);", "q16_mul i64 column"),
+        ("p=q16_mul(wide,ix);", "width mismatch"),
         ("d=ix<<64;", "shift"),
         ("let t=ix[small[1]];", "index width"),
         ("d[small[1]]=1;", "index width"),

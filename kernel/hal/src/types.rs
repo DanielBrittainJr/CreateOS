@@ -535,12 +535,230 @@ pub struct KStackSealed {
     _sealed: (),
 }
 
+
+// The metadata is part of the static image. No HugePool value ever crosses
+// a runtime call boundary. All physical references stay under the cell lock.
+use huge_pool::{
+    ChunkState, ExclusionTable, HugePool, PhysRange, PoolPin, PoolZone, HUGE_PAGE_BYTES, MAX_LOW_RAM_PHYS,
+    MAX_POOL_CHUNKS,
+};
+static HUGE_POOL: crate::KCell<HugePool> = crate::KCell::populated(HugePool::EMPTY);
+static HUGE_ZERO: crate::KCell<(u64, u64, usize, usize)> = crate::KCell::new();
+
+fn exclude(table: &mut ExclusionTable, base: u64, len: u64) {
+    if !table.add_exclusion(PhysRange { base, len }) {
+        crate::cpu::halt_with_fatal("FATAL: pool exclusion range or capacity\n");
+    }
+}
+
+#[inline(never)]
+unsafe fn carve_huge_pool(info: &BootInfo, acpi: &AcpiInfo, lapic: u64) {
+    let (slabs, staging) = if info.features.is_hypervisor {
+        (16usize, 4usize)
+    } else {
+        (64, 8)
+    };
+    let size = slabs as u64 * HUGE_PAGE_BYTES;
+    let mut ex = ExclusionTable::new();
+    exclude(&mut ex, 0, HUGE_PAGE_BYTES);
+    exclude(&mut ex, info.image_base.raw(), info.image_size);
+    if info.gop.fb_size != 0 {
+        exclude(&mut ex, info.gop.fb_base.raw(), info.gop.fb_size);
+    }
+    for page in [lapic, acpi.ioapic_base, acpi.dmar0_base, acpi.dmar1_base] {
+        if page != 0 {
+            exclude(&mut ex, page, 4096);
+        }
+    }
+    if acpi.ecam_base != 0 {
+        exclude(&mut ex, acpi.ecam_base, ptable::ECAM_SIZE_256M);
+    }
+    if let Some((base, end)) = crate::cpu::smrr_range() {
+        exclude(&mut ex, base, end - base);
+    }
+    exclude(&mut ex, 0xfee0_0000, 0x10_0000);
+    for r in acpi.rmrr.iter().take(acpi.rmrr_count) {
+        exclude(&mut ex, r.base, r.len);
+    }
+
+    // Highest eligible contiguous window, including windows spanning descriptors.
+    let mut end = crate::uefi::conventional_ceiling(MAX_LOW_RAM_PHYS) & !huge_pool::HUGE_PAGE_MASK;
+    let base = loop {
+        if end < size + HUGE_PAGE_BYTES {
+            fatal_halt("FATAL: conventional huge run\n");
+        }
+        let start = end - size;
+        if ex.allows(start, size)
+            && crate::uefi::is_uefi_conventional_range(start, end)
+            && paging::huge_leaves_ok(start, end)
+        {
+            break start;
+        }
+        end -= HUGE_PAGE_BYTES;
+    };
+    exclude(&mut ex, base, HUGE_PAGE_BYTES); // QueueSlab never enters the data pool.
+    let before = crate::cpu::rdtsc_serialized().raw();
+    for slab in 0..slabs {
+        let addr = base + slab as u64 * HUGE_PAGE_BYTES;
+        crate::memset(addr as *mut u8, 0, HUGE_PAGE_BYTES as usize);
+        if ptr::read_volatile(addr as *const u64) != 0
+            || ptr::read_volatile((addr + HUGE_PAGE_BYTES - 8) as *const u64) != 0
+        {
+            fatal_halt("FATAL: huge zero readback\n");
+        }
+    }
+    let elapsed = crate::cpu::rdtsc_serialized().raw().wrapping_sub(before);
+    HUGE_POOL.with(|cell| {
+        let p = cell.as_mut().unwrap();
+        if !p.init_in_place(end, ex) {
+            fatal_halt("FATAL: huge pool init\n");
+        }
+        for slab in 1..slabs {
+            let zone = if slab <= staging {
+                PoolZone::DmaStaging
+            } else {
+                PoolZone::ProtectedPool
+            };
+            if !p.register(base + slab as u64 * HUGE_PAGE_BYTES, zone) {
+                fatal_halt("FATAL: huge registration\n");
+            }
+        }
+    });
+    HUGE_ZERO.with(|cell| *cell = Some((base, elapsed, slabs, staging)));
+}
+
+// The TSC is calibrated in Phase 6, after the Phase 3b zero.
+fn log_huge_pool(hz: u64) {
+    use crate::cpu::{log_dec, log_hex, log_str};
+    HUGE_ZERO.with(|cell| {
+        let (base, ticks, slabs, staging) = cell.take().unwrap();
+        log_str("HUGE_POOL: OK base=");
+        log_hex(base);
+        log_str(" size_mib=");
+        log_dec(slabs as u64 * 2);
+        log_str(" staging=");
+        log_dec(staging as u64);
+        log_str(" protected=");
+        log_dec((slabs - staging - 1) as u64);
+        log_str(" zero_us=");
+        log_dec(
+            ticks
+                .checked_mul(1_000_000)
+                .and_then(|v| v.checked_div(hz))
+                .unwrap(),
+        );
+        log_str(" queue=1 splits=0\n");
+    });
+}
+
+pub struct HugeData {
+    pin: PoolPin,
+    index: usize,
+}
+const _: () = assert!(core::mem::size_of::<HugeData>() < 1024);
+
+impl KernelRuntime {
+    // A fresh ProtectedPool chunk only. The callback cannot retain the slice.
+    // This API is for kernel producers. No media is authenticated by it.
+    #[inline(never)]
+    pub fn huge_stage(&self, words: usize, fill: impl FnOnce(&mut [i64])) -> HugeData {
+        if words == 0 || words > HUGE_PAGE_BYTES as usize / 8 {
+            crate::cpu::halt_with_fatal("FATAL: huge staging length\n");
+        }
+        HUGE_POOL.with(|cell| {
+            let p = cell.as_mut().unwrap();
+            let index = (0..MAX_POOL_CHUNKS).find(|&i| p.begin_check(i)).unwrap();
+            let (base, PoolZone::ProtectedPool, ChunkState::AirlockChecking { done_bytes: 0 }) =
+                p.inspect(index).unwrap()
+            else {
+                crate::cpu::halt_with_fatal("FATAL: huge write\n");
+            };
+            fill(unsafe { core::slice::from_raw_parts_mut(base as *mut i64, words) });
+            if !p.advance_check(index, (words * 8) as u32) || !p.publish_builtin(index) {
+                crate::cpu::halt_with_fatal("FATAL: huge publish\n");
+            }
+            HugeData {
+                pin: p.pin(index).unwrap(),
+                index,
+            }
+        })
+    }
+
+    pub fn huge_read<R>(&self, data: &HugeData, read: impl FnOnce(&[i64]) -> R) -> R {
+        HUGE_POOL.with(|cell| {
+            let r = cell.as_ref().unwrap().pinned_range(&data.pin).unwrap();
+            read(unsafe { core::slice::from_raw_parts(r.base as *const i64, r.len as usize / 8) })
+        })
+    }
+
+    #[inline(never)]
+    pub fn huge_install_inputs(
+        &mut self,
+        data: &HugeData,
+        p: &mut PublisherV2,
+        d: beat_pub_v2::AttemptDescriptorV2,
+        offset: impl Fn(usize, usize) -> usize,
+    ) {
+        HUGE_POOL.with(|cell| {
+            let r = cell.as_ref().unwrap().pinned_range(&data.pin).unwrap();
+            let src = unsafe { core::slice::from_raw_parts(r.base as *const i64, r.len as usize / 8) };
+            self.v1l_install_inputs(p, d, |c, i| src[offset(c, i)]);
+        });
+    }
+
+    // Only a committed, detached, current publisher can source an output.
+    #[inline(never)]
+    pub fn huge_copy_snapshot(&self, p: &PublisherV2, rows: usize, columns: usize) -> HugeData {
+        let s = p.read_active();
+        if self.v1l_mapped
+            || self.v1l_owner != [p.auth_gen(), p.pub_id(), p.attempt_id()]
+            || rows > MAX_V1L_ROWS
+            || columns != s.nblocks as usize
+        {
+            crate::cpu::halt_with_fatal("FATAL: huge output authority\n");
+        }
+        let geom = self.v1l_pool_geometry();
+        self.huge_stage(rows * columns, |dst| {
+            for j in 0..columns {
+                let a = s.out[j];
+                if beat_pub_v2::block_id(geom, a) != Some(s.blocks[j])
+                    || s.lens[j] as usize != rows
+                    || a.elem.bytes() != 8
+                    || a.page_count as usize != rows.div_ceil(512)
+                {
+                    crate::cpu::halt_with_fatal("FATAL: huge output shape\n");
+                }
+                for i in 0..rows {
+                    dst[j * rows + i] = unsafe { paging::read_element(a, i) };
+                }
+            }
+        })
+    }
+
+    pub fn huge_release(&mut self, data: HugeData) {
+        HUGE_POOL.with(|cell| {
+            let p = cell.as_mut().unwrap();
+            if p.unpin(data.pin).is_err() || !p.begin_reclaim(data.index) {
+                crate::cpu::halt_with_fatal("FATAL: huge reclaim\n");
+            }
+            // Hold exclusive ownership through every physical scrub, including
+            // the last step that marks the metadata free.
+            while let Some((base, n)) = p.step_scrub(data.index, huge_pool::MAX_SCRUB_4K_PER_STEP) {
+                unsafe {
+                    crate::memset(base as *mut u8, 0, n as usize * 4096);
+                }
+            }
+        });
+    }
+}
+
 impl KStackSealed {
     /// Phase 4: Consumes `KStackSealed`, locks Intel VT-d deny-all DMA + empty `IRE=1` (`CFI=0`,
     /// `FECTL.IM=1` masked beforehand), seals all 13 kernel-owned VT-d pages `S_RO`, and unmaps
     /// DMAR MMIO BEFORE scanning PCIe/ECAM so active firmware DMA is blocked at the IOMMU first.
     pub fn seal_vtd_and_unmap_dmar(self) -> (VtdLocked, VtdSealReport) {
         unsafe {
+            carve_huge_pool(&self.info, boot_acpi(), self.apic_phys_base);
             let (units, tes_mask, deny_all_mask, ires_mask, igpu_bios_te, clflush, igpu_slpt) =
                 seal_intel_vtd_and_unmap_dmar(
                     boot_acpi(),
@@ -667,6 +885,7 @@ impl PciSealed {
                 self.info.features.crystal_tsc_hz,
             );
             crate::cpu::arm_fatal_display(self.info.gop, rep.tsc_hz, self.info.features.is_hypervisor);
+            log_huge_pool(rep.tsc_hz);
             (
                 TimerReady {
                     info: self.info,
@@ -1286,6 +1505,17 @@ impl KernelRuntime {
     }
 
     pub fn v1l_run_chunk(&mut self, cap: &AttemptCapV2, nrows: u64, budget: u64) -> (TrapInfo, TscTicks) {
+        self.dispatch_v1l(cap,nrows,budget,None)
+    }
+
+    pub fn v1l_measure_chunk(&mut self, cap: &AttemptCapV2, budget: u64) -> (TrapInfo, u64) {
+        let mut ticks = 0;
+        let (trap,_) = self.dispatch_v1l(cap,cap.grant().expected_nrows as u64,budget,Some(&mut ticks));
+        (trap,ticks)
+    }
+
+    fn dispatch_v1l(&mut self, cap: &AttemptCapV2, nrows: u64, budget: u64,
+        elapsed: Option<&mut u64>) -> (TrapInfo, TscTicks) {
         self.v1l_active(cap);
         if !self.v1l_staged || nrows != cap.grant().expected_nrows as u64 || budget == 0 {
             crate::cpu::halt_with_fatal("FATAL: V1L dispatch shape\n");
@@ -1293,7 +1523,7 @@ impl KernelRuntime {
         self.v1l_staged = false;
         unsafe {
             let (trap, ticks) = crate::ring3::run_v1l_chunk_raw(self.v1l_cr3.raw(), cap, self.do_verw,
-                budget, self.timer_mode, self.is_x2apic, self.timer_report.tsc_hz, self.timer_report.lapic_hz);
+                budget, self.timer_mode, self.is_x2apic, self.timer_report.tsc_hz, self.timer_report.lapic_hz,elapsed);
             (trap, TscTicks::from_raw(ticks))
         }
     }

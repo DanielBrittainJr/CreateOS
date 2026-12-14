@@ -1,6 +1,10 @@
 //! Step 10B plus a separate Stage 11a-0 OPT 8 phase measurement.
 // Only the publisher owns the snapshot ranges. The arena is a separate IR oracle.
 mod flagship;
+mod soldier_data;
+mod soldier_bytes;
+mod soldiers;
+pub(crate) use soldiers::run_step12_soldiers_10k;
 pub(super) mod apps;
 mod app_data;
 mod app_bytes;

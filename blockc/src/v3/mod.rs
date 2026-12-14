@@ -11,6 +11,8 @@ mod lower;
 mod oracle;
 mod reference;
 mod syntax;
+mod soldiers;
+pub fn emit_soldiers(path: &str) -> Result<()> { soldiers::generate(Some(path)) }
 type Result<T> = std::result::Result<T, String>;
 fn ensure(ok: bool, why: &str) -> Result<()> {
     if ok {
@@ -178,6 +180,7 @@ pub fn emit(path: &str) -> Result<()> {
 pub fn verify(timed: bool) -> Result<()> {
     checks::controls()?;
     apps::check()?;
+    soldiers::generate(None)?;
     if timed {
         checks::latency()?;
     }

@@ -21,6 +21,25 @@ use crate::kpti::{
 };
 use crate::uefi::{pe_page_rights, AcpiInfo, PeLayout};
 
+// Phase 3b only. Exact encoding also checks identity,
+// supervisor access, PS, WB, RW, XD and the pre-set A/D bits.
+pub(crate) unsafe fn huge_leaves_ok(base: u64, end: u64) -> bool {
+    if end <= base || end > (LOW_GIB_COUNT as u64) << 30 || (base | end) & (PAGE_SIZE_2M - 1) != 0 {
+        return false;
+    }
+    let mut pa = base;
+    while pa < end {
+        let pd = (pa >> 30) as usize;
+        let entry = ((pa >> 21) & 511) as usize;
+        let ptr = ptr::addr_of!(PD_LOW[pd].0[entry]);
+        if Some(ptr::read_volatile(ptr)) != encode_leaf_2m(pa, PageRights::ReadWrite, MemType::Wb) {
+            return false;
+        }
+        pa += PAGE_SIZE_2M;
+    }
+    true
+}
+
 /// Static KPTI page-table bundle for one Ring-3 domain (11 pages = 44 KiB).
 #[repr(C, align(4096))]
 #[repr(C)]

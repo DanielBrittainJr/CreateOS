@@ -2125,15 +2125,22 @@ fn main() {
         "time-check" => rung3::time_check(rest),
         "emit-kernel-blobs" => kernel_blobs::emit(rest),
         "emit-kernel-tables" => match rest {
+            [v1,v2,v3,tiles] if [v1,v2,v3,tiles].into_iter().collect::<std::collections::BTreeSet<_>>().len()==4 =>
+                kernel_blobs::emit(std::slice::from_ref(v1)).and_then(|_|v2::emit(std::slice::from_ref(v2)))
+                    .and_then(|_|v3::emit(v3)).and_then(|_|v3::emit_soldiers(tiles)),
             [v1,v2,v3] if v1!=v2 && v1!=v3 && v2!=v3 => kernel_blobs::emit(std::slice::from_ref(v1))
                 .and_then(|_|v2::emit(std::slice::from_ref(v2))).and_then(|_|v3::emit(v3)),
             [v1, v2] if v1 != v2 => kernel_blobs::emit(std::slice::from_ref(v1))
                 .and_then(|_| v2::emit(std::slice::from_ref(v2))),
-            _ => Err("emit-kernel-tables <v1.rs> <v2.rs> [v3.rs] requires distinct outputs".into()),
+            _ => Err("emit-kernel-tables <v1.rs> <v2.rs> [v3.rs [soldiers.rs]] requires distinct outputs".into()),
         },
         "emit-v2-blobs" => v2::emit(rest),
         "compile-v2" => v2::compile_file(rest),
         "compile-v3" => v3::file(rest),
+        "emit-soldiers" => match rest {
+            [path] => v3::emit_soldiers(path),
+            _ => Err("emit-soldiers <table.rs>".into()),
+        },
         "check-v3" => v3::verify(false),
         "emit-v3-blobs" => match rest {
             [path] => v3::emit(path),
@@ -2161,7 +2168,7 @@ fn main() {
                 cmd_bench()
             }),
         other => Err(format!(
-            "unknown blockc subcommand `{other}` (expected: verify | test-lang | test-v1 | check | dump | compile | compile-v2 | compile-v3 | check-v3 | emit-v3-blobs | run | run-v1 | bench-v1 | time-check | emit-kernel-blobs | emit-v2-blobs | emit-kernel-tables | glass | trace | inspect | bench | all)"
+            "unknown blockc subcommand `{other}` (expected: verify | test-lang | test-v1 | check | dump | compile | compile-v2 | compile-v3 | check-v3 | emit-v3-blobs | emit-soldiers | run | run-v1 | bench-v1 | time-check | emit-kernel-blobs | emit-v2-blobs | emit-kernel-tables | glass | trace | inspect | bench | all)"
         )),
     };
 

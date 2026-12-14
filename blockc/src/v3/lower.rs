@@ -263,6 +263,12 @@ impl Builder<'_> {
                         self.emit(Op::Fill { dst, val: v.0 })?;
                         Ok(Value(Col(dst), t))
                     }
+                    // Signed Q16.16 bits in i64 columns. Keep explicit
+                    // numeric casts between fixed and integer types illegal.
+                    ("q16_mul", [a, b]) => {
+                        ensure(a.1 == Some(Long) && matches!(a.0, Col(_)), "q16_mul i64 column")?;
+                        self.binary("q16_mul", *a, *b, out)
+                    }
                     ("max" | "min", [a, b]) => self.binary(op, *a, *b, out),
                     ("u32" | "i64" | "u8", [a]) => {
                         let t = match op.as_str() {
@@ -364,6 +370,7 @@ impl Builder<'_> {
         }
         let ty = a.1.or(b.1).unwrap_or(Long);
         let (op, invert) = match s {
+            "q16_mul" => (Bin::Q16MulWide, false),
             "+" => (Bin::Add, false),
             "-" => (Bin::Sub, false),
             "*" => (

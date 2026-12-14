@@ -129,6 +129,7 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
     let ticks = rt.timer_report().beat_ticks;
     crate::beat_v1::run_step9_v1_ring3_suite(&mut rt, ticks);
     let bars = crate::beat_v1l::run(&mut rt, ticks);
+    crate::beat_v1l::run_step12_soldiers_10k(&mut rt, ticks);
     finish_boot(rt, hostile, &bars)
 }
 

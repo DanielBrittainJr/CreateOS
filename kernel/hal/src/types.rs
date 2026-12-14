@@ -21,7 +21,7 @@ use boot_guards::{
 use cap_pt::PtPool;
 use beat_pub::{AttemptCap, AttemptPhase};
 use beat_pub_v2::{region_of, AttemptCapV2, AttemptPhaseV2, AttemptReceiptV2, PoolGeom,
-    PublisherV2, ReaderPinV2, OWNER_CAND, MAX_V1L_ROWS, V1L_BLOCKS};
+    PublisherV2, ReaderPinV2, BIT_CAND, MAX_V1L_ROWS, V1L_BLOCKS};
 use crate::paging;
 pub use crate::patrol::V1L_PATROL_STRIDE;
 
@@ -1052,13 +1052,17 @@ pub struct V1GrantPfns {
     pub rw: [u64; 12],
 }
 
-static mut V1L_PARITY: [i64; 16 * 4096] = [0; 16 * 4096];
+static mut V1L_PARITY: [i64; beat_pub_v2::MAX_LOGICAL_REGIONS * 4096] = [0; beat_pub_v2::MAX_LOGICAL_REGIONS * 4096];
+fn rw_candidate(owner: Option<u8>) -> bool {
+    matches!(owner, Some(mask) if mask == BIT_CAND)
+}
+
 static V1L_TAKEN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum V1LCacheError { Linked, Busy, Invalid, WrongSha, Empty, OutOfRange, Identity }
 
-pub struct V1LArena(&'static mut [i64; 16 * 4096]);
+pub struct V1LArena(&'static mut [i64; beat_pub_v2::MAX_LOGICAL_REGIONS * 4096]);
 impl V1LArena {
     pub fn cells(&mut self) -> &mut [i64] { self.0 }
 }
@@ -1072,25 +1076,75 @@ impl KernelRuntime {
 
     pub fn v1l_pool_geometry(&self) -> PoolGeom { unsafe { paging::v1l_pool_geometry() } }
 
-    // A fresh publisher supplies each column's block and length. The producer
-    // supplies only live rows, so no large staging array is needed on the stack.
-    pub fn v1l_install_inputs(&mut self, p: &PublisherV2, init: impl Fn(usize, usize) -> i64) {
-        let h = self.v1l_pool_geometry();
-        let v = p.read_active();
+    // Ingress zero is the sole installer of the initial inputs. The caller
+    // supplies only rows, never an address to write or a pre-populated view.
+    #[inline(never)]
+    pub fn v1l_install_inputs(&mut self, p: &mut PublisherV2, d: beat_pub_v2::AttemptDescriptorV2,
+                              init: impl Fn(usize, usize) -> i64) {
         if self.v1l_mapped || p.auth_gen() <= self.v1l_owner[0] || p.attempt_id() != 0
-            || v.version != 0 || !(1..=8).contains(&v.nblocks) {
+            || p.version() != 0 || p.nblocks() != 0 || d.grant.declared_out_count == 0 {
             crate::cpu::halt_with_fatal("FATAL: V1L publisher generation\n");
         }
-        for i in 0..v.nblocks as usize {
-            let n = v.lens[i] as usize;
-            let m = v.blocks[i] as usize;
-            if m >= V1L_BLOCKS || v.out[i].base_pfn != h.base_pfn + m as u64 * 8
-                || n > MAX_V1L_ROWS || v.out[i].page_count as usize != n.div_ceil(512).max(1) {
-                crate::cpu::halt_with_fatal("FATAL: V1L initial view\n");
+        let Ok(cap) = p.begin_ingress_v2(d) else { crate::cpu::halt_with_fatal("FATAL: V1L ingress zero\n"); };
+        self.v1l_owner = [p.auth_gen(), p.pub_id(), 0];
+        self.write_ingress(p, &cap, init);
+        if !p.commit_initial_ingress_v2(cap) { crate::cpu::halt_with_fatal("FATAL: V1L initial commit\n"); }
+    }
+
+    #[inline(never)]
+    fn write_ingress(&mut self, p: &PublisherV2, cap: &beat_pub_v2::IngressCapV2,
+                     init: impl Fn(usize, usize) -> i64) {
+        let h = self.v1l_pool_geometry();
+        let d = cap.desc();
+        if self.v1l_mapped || self.v1l_staged || !cap.bound_to(p)
+            || self.v1l_owner[..2] != [p.auth_gen(),p.pub_id()] || self.v1l_owner[2] >= p.attempt_id()
+            || d.base_version != p.version() || d.ro_mask != 0 || d.grant.rw_out_count != d.grant.declared_out_count
+            || beat_pub_v2::validate_grant_v2(h,d).is_err() {
+            crate::cpu::halt_with_fatal("FATAL: V1L ingress authority\n");
+        }
+        for a in d.grant.rw_out.get(..d.grant.rw_out_count).unwrap() {
+            let Some(m) = beat_pub_v2::block_id(h,*a) else { crate::cpu::halt_with_fatal("FATAL: V1L ingress range\n"); };
+            if !rw_candidate(p.block_owner(m as usize)) { crate::cpu::halt_with_fatal("FATAL: V1L ingress owner\n"); }
+        }
+        self.v1l_owner[2] = p.attempt_id();
+        unsafe { paging::v1l_ingress(cap,init,self.timer_report.apic_phys_base,self.info.gop.fb_base.raw()); }
+    }
+
+    #[inline(never)]
+    pub fn v1l_commit_ingress(&mut self, p: &mut PublisherV2, cap: beat_pub_v2::IngressCapV2,
+                              init: impl Fn(usize,usize) -> i64) {
+        self.write_ingress(p,&cap,init);
+        if !p.commit_ingress_v2(cap) { crate::cpu::halt_with_fatal("FATAL: V1L ingress commit\n"); }
+    }
+
+    #[cfg(plant_v1l_freeze_mixed)]
+    pub fn v1l_checkpoint(&self, phase: u8) {
+        // COM2 only synchronizes QMP stop/resume on the mixed freeze image.
+        // No frame, length, digest or verdict is supplied by this handshake.
+        unsafe {
+            crate::cpu::outb(0x2fb,3);
+            for byte in [0x56,0x31,0x4c,0xa0+phase] {
+                while crate::cpu::inb(0x2fd) & 0x20 == 0 { core::hint::spin_loop(); }
+                crate::cpu::outb(0x2f8,byte);
+            }
+            while crate::cpu::inb(0x2fd) & 1 == 0 { core::hint::spin_loop(); }
+            if crate::cpu::inb(0x2f8) != 0x50+phase { crate::cpu::halt_with_fatal("FATAL: V1L checkpoint\n"); }
+        }
+    }
+
+    pub fn v1l_pin_matches(&self, p: &PublisherV2, pin: &ReaderPinV2, sample: fn(usize,usize)->i64) -> bool {
+        let Some(v) = p.read_pinned(pin) else { return false; };
+        if self.v1l_mapped || p.auth_gen() != self.v1l_owner[0] || v.version != 0
+            || v.nblocks as usize != beat_pub_v2::MAX_SNAP_BLOCKS { return false; }
+        for c in 0..v.nblocks as usize {
+            let base = self.v1l_pool_geometry().base_pfn + c as u64 * 8;
+            if v.out[c].base_pfn as u64 != base || v.lens[c] as usize != MAX_V1L_ROWS { return false; }
+            let ptr = (base << 12) as *const i64;
+            for i in 0..MAX_V1L_ROWS {
+                if unsafe { ptr::read_volatile(ptr.add(i)) } != sample(c,i) { return false; }
             }
         }
-        self.v1l_owner = [p.auth_gen(), p.pub_id(), 0];
-        unsafe { paging::v1l_init(v, init, self.timer_report.apic_phys_base, self.info.gop.fb_base.raw()); }
+        true
     }
 
     pub fn v1l_initial_pin_matches(&self, p: &PublisherV2, pin: &ReaderPinV2,
@@ -1101,7 +1155,7 @@ impl KernelRuntime {
         let h = self.v1l_pool_geometry();
         for i in 0..4 {
             let base = h.base_pfn + i as u64 * 8;
-            if v.out[i].base_pfn != base || v.lens[i] as usize != n { return false; }
+            if v.out[i].base_pfn as u64 != base || v.lens[i] as usize != n { return false; }
             let src = (base << 12) as *const i64;
             for j in 0..n {
                 let expected = init[i][j & 7].wrapping_add(16 * (j >> 3) as i64);
@@ -1136,7 +1190,7 @@ impl KernelRuntime {
     // same tick, including on interrupted beats.
     fn v1l_differential(&self, cap: &AttemptCapV2, revoke: bool) -> bool {
         crate::patrol::slow(self.v1l_patrol, self.info.features.is_hypervisor,
-            cap.attempt_id() == 1, revoke)
+            cap.attempt_id() == 2, revoke)
     }
 
     pub fn v1l_map_attempt(&mut self, p: &PublisherV2, cap: &mut AttemptCapV2) {
@@ -1152,14 +1206,14 @@ impl KernelRuntime {
         for i in 0..g.ro_in_count {
             let r = region_of(cap.desc().ro_mask, i);
             let v = p.read_active();
-            if r >= 16 || !(0..v.nblocks as usize).any(|k|
-                g.ro_in[i] == v.out[k] && g.region_lens[r] <= v.lens[k] as usize) {
+            if r >= beat_pub_v2::MAX_LOGICAL_REGIONS || !(0..v.nblocks as usize).any(|k|
+                g.ro_in[i] == v.out[k] && g.ro_in[i].elem == v.out[k].elem && (g.region_lens[r] as u32) <= v.lens[k]) {
                 crate::cpu::halt_with_fatal("FATAL: V1L input not active\n");
             }
         }
         for a in g.rw_out.get(..g.rw_out_count).unwrap() {
-            let m = a.base_pfn.wrapping_sub(cap.geom().base_pfn) / 8;
-            if p.block_owner(m as usize) != Some(OWNER_CAND) {
+            let m = (a.base_pfn as u64).wrapping_sub(cap.geom().base_pfn) / 8;
+            if !rw_candidate(p.block_owner(m as usize)) {
                 crate::cpu::halt_with_fatal("FATAL: V1L candidate ownership\n");
             }
         }
@@ -1283,7 +1337,7 @@ impl KernelRuntime {
         self.v1l_active(cap);
         if j >= cap.grant().declared_out_count { return false; }
         let a = cap.grant().rw_out[j];
-        let base = (a.base_pfn << 12) as *const i64;
+        let base = ((a.base_pfn as u64) << 12) as *const i64;
         (0..a.page_count as usize * 512).all(|i| unsafe { ptr::read_volatile(base.add(i)) == value })
     }
 
@@ -1293,12 +1347,12 @@ impl KernelRuntime {
             || j >= v.nblocks as usize || rows.len() != v.lens[j] as usize { return false; }
         let a = v.out[j];
         let h = self.v1l_pool_geometry();
-        if v.blocks[j] as usize >= V1L_BLOCKS || a.base_pfn != h.base_pfn + 8 * v.blocks[j] as u64
+        if v.blocks[j] as usize >= V1L_BLOCKS || a.base_pfn as u64 != h.base_pfn + 8 * v.blocks[j] as u64
             || rows.len().div_ceil(512).max(1) != a.page_count as usize
             || !(a.page_count..=8).contains(&allocated_pages) { return false; }
         // Publication shortens the exposed range only. Demand physical C1
         // parity on the original grant, bounded by the owned pool slot.
-        let base = (a.base_pfn << 12) as *const i64;
+        let base = ((a.base_pfn as u64) << 12) as *const i64;
         (0..allocated_pages as usize * 512).all(|i| unsafe {
             ptr::read_volatile(base.add(i)) == rows.get(i).copied().unwrap_or(0)
         })

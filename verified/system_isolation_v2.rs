@@ -17,17 +17,19 @@ use vstd::prelude::*;
 use block_ir_v1::RegionDesc;
 
 verus! {
-pub const MAX_V1L_USER_REGIONS: usize = 20;
+pub const MAX_V1L_USER_REGIONS: usize = 36;
 
 pub struct AttemptBindingV1L {
     pub dom: u16,
     // Each descriptor carries its own arena offset and capacity. nrows
     // is only the legacy loop count for the locked uniform emitter.
+    // Keep the exact V1 array consumed by the frozen emitter theorems.
     pub regions: [RegionDesc; 16],
+    pub high: [RegionDesc; 16],
     pub nrows: usize,
-    pub ro_input_mask: u16,
-    pub rw_mask: u16,
-    pub out_regions: [u8; 8],
+    pub ro_input_mask: u32,
+    pub rw_mask: u32,
+    pub out_regions: [u8; 16],
     pub ncols: usize,
     pub has_scalar_export: bool,
     pub export_scalar_reg: u8,
@@ -43,19 +45,23 @@ use block_ir_v1::{OpV1, spec_op_reads_mask, spec_op_writes_mask};
 use block_emit_v1::{V1X86State, Val64, spec_v1_x86_step};
 
 verus! {
+pub open spec fn region(b: AttemptBindingV1L, r: int) -> block_ir_v1::RegionDesc {
+    if r < 16 { b.regions@[r] } else { b.high@[r-16] }
+}
 pub open spec fn arena(b: AttemptBindingV1L) -> bool {
-    &&& b.dom == DOM_V1L && b.ncols <= 8 && b.nrows <= 4096
+    &&& b.dom == DOM_V1L && b.ncols <= 16 && b.nrows <= 4096
     &&& b.ro_input_mask & b.rw_mask == 0
-    &&& forall|r: int| 0 <= r < 16 ==> #[trigger] b.regions@[r].len <= 4096
-    &&& forall|i: int| 0 <= i < b.ncols ==> #[trigger] b.out_regions@[i] < 16
+    &&& forall|r: int| 0 <= r < 32 ==> #[trigger] region(b,r).len <= 4096
+    &&& forall|i: int| 0 <= i < b.ncols ==> #[trigger] b.out_regions@[i] < 32
 }
 
 pub open spec fn shape_v1l(b: AttemptBindingV1L, p: Seq<OpV1>) -> bool {
-    &&& arena(b)
+    &&& arena(b) && b.ro_input_mask <= 0xffff && b.rw_mask <= 0xffff
+    &&& forall|i: int| 0 <= i < b.ncols ==> #[trigger] b.out_regions@[i] < 16
     &&& forall|i: int| 0 <= i < p.len() ==> {
         let op = #[trigger] p[i];
-        &&& (spec_op_reads_mask(op) & !(b.ro_input_mask | b.rw_mask)) == 0
-        &&& (spec_op_writes_mask(op) & !b.rw_mask) == 0
+        &&& (spec_op_reads_mask(op) & !((b.ro_input_mask as u16) | (b.rw_mask as u16))) == 0
+        &&& (spec_op_writes_mask(op) & !(b.rw_mask as u16)) == 0
     }
 }
 
@@ -65,8 +71,8 @@ pub open spec fn binds(b: AttemptBindingV1L, d: AttemptDescriptorV2) -> bool {
     &&& arena(b) && b.dom == d.grant.dom_id && b.nrows == d.grant.expected_nrows
     &&& b.ro_input_mask == d.ro_mask && b.rw_mask == d.rw_mask
     &&& b.ncols == d.grant.declared_out_count && lengths(d)
-    &&& forall|r: int| 0 <= r < 16 && (marked(d.ro_mask,r) || marked(d.rw_mask,r)) ==>
-        #[trigger] b.regions@[r].len == d.grant.region_lens@[r]
+    &&& forall|r: int| 0 <= r < 32 && (marked(d.ro_mask,r) || marked(d.rw_mask,r)) ==>
+        #[trigger] region(b,r).len == d.grant.region_lens@[r]
     &&& forall|j: int| 0 <= j < b.ncols ==> {
         let r = #[trigger] b.out_regions@[j] as int;
         &&& marked(d.rw_mask,r) && !marked(d.ro_mask,r) && rank(d.rw_mask,r) == j
@@ -81,16 +87,16 @@ pub open spec fn mapped_slot(rg: PageRange, r: int, slot: int) -> bool {
 }
 
 pub proof fn lemma_row_page_bridge(rg: PageRange, r: int, n: int, i: int)
-    requires 0 <= r < 16, 0 <= i < n <= rg.page_count*512, rg.page_count <= 8, in_bounds(rg),
+    requires 0 <= r < 32, 0 <= i < n <= rg.page_count*512, rg.page_count <= 8, in_bounds(rg),
     ensures
         rg.base_pfn <= row_pfn(rg,i) < rg.base_pfn + rg.page_count <= cap_pt::MAX_PFN_39,
         0 <= row_byte(i) <= 4088, 8*(r*n+i - r*n) == 4096*(row_pfn(rg,i)-rg.base_pfn)+row_byte(i),
-        mapped_slot(rg,r,pt_slot(r,i)), 8 <= pt_slot(r,i) < 152,
+        mapped_slot(rg,r,pt_slot(r,i)), 8 <= pt_slot(r,i) < 296,
         !mapped_slot(rg,r,8+9*r+8),
 {}
 
 pub proof fn lemma_guard(rg: PageRange, r: int, i: int)
-    requires 0 <= r < 16, rg.page_count <= 8, rg.page_count*512 <= i < 9*512,
+    requires 0 <= r < 32, rg.page_count <= 8, rg.page_count*512 <= i < 9*512,
     ensures !mapped_slot(rg,r,pt_slot(r,i)), pt_slot(r,i) < 8+9*(r+1),
 {}
 
@@ -230,22 +236,23 @@ pub proof fn lemma_tail_unobservable_v2(b: AttemptBindingV1L, code: Seq<u8>,
 
 pub open spec fn represents(b: AttemptBindingV1L, d: AttemptDescriptorV2, pages: Pages, mem: Seq<i64>) -> bool {
     &&& block_ir_v1::spec_regions_wf(b.regions@,mem.len() as int)
-    &&& forall|r: int,i: int| 0 <= r < 16 && (marked(d.ro_mask,r) || marked(d.rw_mask,r))
+    &&& block_ir_v1::spec_regions_wf(b.high@,mem.len() as int)
+    &&& forall|r: int,i: int| 0 <= r < 32 && (marked(d.ro_mask,r) || marked(d.rw_mask,r))
         && 0 <= i < d.grant.region_lens@[r] ==>
-            #[trigger] row(pages,mapped_range(d,r),i) == mem[b.regions@[r].offset+i]
+            #[trigger] row(pages,mapped_range(d,r),i) == mem[region(b,r).offset+i]
 }
 
 pub proof fn lemma_bridge_non_vacuous()
     ensures ({
-        let a = PageRange { base_pfn: 0x1004, page_count: 2 };
-        let b = PageRange { base_pfn: 0x1004, page_count: 8 };
+        let a = PageRange { elem: ElemType::I64, base_pfn: 0x1004, page_count: 2 };
+        let b = PageRange { elem: ElemType::I64, base_pfn: 0x1004, page_count: 8 };
         &&& row_pfn(a,512) == 0x1005 && row_byte(512) == 0 && mapped_slot(a,0,pt_slot(0,512))
         &&& row_pfn(b,4095) == 0x100b && row_byte(4095) == 4088 && mapped_slot(b,15,pt_slot(15,4095))
         &&& !mapped_slot(b,15,pt_slot(15,4096))
     }),
 {
-    let a = PageRange { base_pfn: 0x1004, page_count: 2 };
-    let b = PageRange { base_pfn: 0x1004, page_count: 8 };
+    let a = PageRange { elem: ElemType::I64, base_pfn: 0x1004, page_count: 2 };
+    let b = PageRange { elem: ElemType::I64, base_pfn: 0x1004, page_count: 8 };
     lemma_row_page_bridge(a,0,513,512);
     lemma_row_page_bridge(b,15,4096,4095);
     lemma_guard(b,15,4096);
@@ -267,7 +274,7 @@ verus! {
 pub open spec fn spec_declared_mask(b: AttemptBindingV1L, ncols: usize) -> u16
     decreases ncols,
 {
-    if ncols == 0 || ncols > 8 { 0u16 }
+    if ncols == 0 || ncols > 16 { 0u16 }
     else {
         spec_declared_mask(b, (ncols - 1) as usize)
             | spec_region_bit(b.out_regions@[ncols - 1])
@@ -311,7 +318,7 @@ pub proof fn lemma_marked_iff_region_bit(m: u16, r: u8)
 }
 
 proof fn mask_member(b: AttemptBindingV1L, n: usize, i: int, mask: u16)
-    requires 0 <= i < n <= 8, b.out_regions@[i] < 16,
+    requires 0 <= i < n <= 16, b.out_regions@[i] < 16,
         (spec_declared_mask(b, n) & !mask) == 0u16,
     ensures marked(mask, b.out_regions@[i] as int),
     decreases n,
@@ -330,7 +337,10 @@ proof fn mask_member(b: AttemptBindingV1L, n: usize, i: int, mask: u16)
 }
 
 pub open spec fn spec_payload_v1l(b: AttemptBindingV1L, mem: Seq<i64>) -> Seq<Seq<i64>> {
-    Seq::new(b.ncols as nat, |i: int| spec_region_seq(b.regions@,mem,b.out_regions@[i] as int))
+    Seq::new(b.ncols as nat, |i: int| {
+        let r = b.out_regions@[i] as int;
+        if r < 16 { spec_region_seq(b.regions@,mem,r) } else { spec_region_seq(b.high@,mem,r-16) }
+    })
 }
 
 pub type Payload = (Seq<Seq<i64>>,i64);
@@ -370,7 +380,7 @@ pub proof fn theorem_f2_payload_equal_v1l(p: Seq<OpV1>, q: Seq<OpV1>, c: RwContr
 
 // The snapshot observes only the dynamic prefix, even when the underlying
 // output block retains more pages. No agreement is required on the erased tail.
-pub open spec fn dynamic_payload(b: AttemptBindingV1L, mem: Seq<i64>, lens: [usize; 8]) -> Seq<Seq<i64>> {
+pub open spec fn dynamic_payload(b: AttemptBindingV1L, mem: Seq<i64>, lens: [usize; 16]) -> Seq<Seq<i64>> {
     Seq::new(b.ncols as nat, |j: int| spec_payload_v1l(b,mem)[j].subrange(0,lens@[j] as int))
 }
 
@@ -378,8 +388,9 @@ pub open spec fn published_prefixes(b: AttemptBindingV1L, receipt: AttemptReceip
     pages: Pages, mem: Seq<i64>) -> bool {
     let d = receipt.spec_desc();
     &&& block_ir_v1::spec_regions_wf(b.regions@,mem.len() as int)
+    &&& block_ir_v1::spec_regions_wf(b.high@,mem.len() as int)
     &&& forall|j: int,i: int| 0 <= j < b.ncols && 0 <= i < receipt.spec_out_lens()@[j] ==>
-        #[trigger] row(pages,d.grant.rw_out@[j],i) == mem[b.regions@[b.out_regions@[j] as int].offset+i]
+        #[trigger] row(pages,d.grant.rw_out@[j],i) == mem[region(b,b.out_regions@[j] as int).offset+i]
 }
 
 // F2 at the HAL boundary. Start with the complete per-region arena
@@ -395,12 +406,12 @@ pub proof fn lemma_f2_prefix_preserved(b: AttemptBindingV1L, receipt: AttemptRec
 {
     let d = receipt.spec_desc();
     assert forall|j: int,i: int| 0 <= j < b.ncols && 0 <= i < receipt.spec_out_lens()@[j] implies
-        #[trigger] row(after,d.grant.rw_out@[j],i) == mem[b.regions@[b.out_regions@[j] as int].offset+i] by {
+        #[trigger] row(after,d.grant.rw_out@[j],i) == mem[region(b,b.out_regions@[j] as int).offset+i] by {
         let r = b.out_regions@[j] as int;
         assert(len_ok(d,r));
         beat_pub_v2::lemma_region_of(d.rw_mask,r);
         assert(receipt.spec_out_lens()@[j] <= beat_pub_v2::output_capacity(d,j));
-        assert(row(before,mapped_range(d,r),i) == mem[b.regions@[r].offset+i]);
+        assert(row(before,mapped_range(d,r),i) == mem[region(b,r).offset+i]);
     }
 }
 
@@ -409,7 +420,8 @@ pub proof fn theorem_f2_snapshot_is_payload(p: PublisherV2, q: PublisherV2, rece
     requires spec_published(p,q,receipt), binds(b,receipt.spec_desc()),
         spec_grant_v2_valid(p.spec_geom(),receipt.spec_desc()),
         published_prefixes(b,receipt,pages,mem_final),
-    ensures q.spec_active().nblocks == b.ncols,
+    ensures q.spec_active().nblocks == b.ncols + receipt.spec_desc().carry.count,
+        beat_pub_v2::carried(p.spec_active(),q.spec_active(),receipt.spec_desc()),
         forall|j: int| 0 <= j < b.ncols ==>
             projection(pages,#[trigger] q.spec_active().out@[j],q.spec_active().lens@[j] as nat)
                 == dynamic_payload(b,mem_final,receipt.spec_out_lens())[j],
@@ -431,14 +443,22 @@ pub proof fn theorem_f2_snapshot_is_payload(p: PublisherV2, q: PublisherV2, rece
         assert(a.base_pfn == mapped_range(d,r).base_pfn);
         beat_pub_v2::lemma_region_of(d.rw_mask,r);
         assert(n <= beat_pub_v2::output_capacity(d,j));
-        assert(n <= b.regions@[r].len);
+        assert(n <= region(b,r).len);
         assert(a.page_count == beat_pub_v2::pages_for(receipt.spec_out_lens()@[j]));
         assert(1 <= a.page_count <= g.rw_out@[j].page_count);
         assert(in_bounds(a));
-        let col = spec_region_seq(b.regions@,mem_final,r).subrange(0,n);
+        let col = spec_payload_v1l(b,mem_final)[j].subrange(0,n);
+        if r < 16 {
+            assert(b.regions@[r].offset + b.regions@[r].len <= mem_final.len());
+        } else {
+            assert(b.high@[r-16].offset + b.high@[r-16].len <= mem_final.len());
+        }
+        assert(col == mem_final.subrange(region(b,r).offset as int, region(b,r).offset+n)) by {
+            assert(col =~= mem_final.subrange(region(b,r).offset as int,region(b,r).offset+n));
+        }
         assert forall|i: int| 0 <= i < n implies #[trigger] row(pages,a,i) == col[i] by {
             lemma_row_page_bridge(a,r,n,i);
-            assert(row(pages,mapped_range(d,r),i) == mem_final[b.regions@[r].offset+i]);
+            assert(row(pages,mapped_range(d,r),i) == mem_final[region(b,r).offset+i]);
         }
         assert(projection(pages,a,n as nat) =~= col);
     }
@@ -495,7 +515,7 @@ pub open spec fn spec_f1e_inputs(b: AttemptBindingV1L, chunks: Seq<Seq<OpV1>>,
     ir0: V1State, x0: V1X86State) -> bool {
     &&& chunks.len() >= 1
     &&& forall|i: int| 0 <= i < chunks.len() ==> spec_prog_v1_subset_ok(
-        #[trigger] chunks[i], b.ro_input_mask,
+        #[trigger] chunks[i], b.ro_input_mask as u16,
         if i == chunks.len() - 1 { b.has_scalar_export } else { false },
         if i == chunks.len() - 1 { b.export_scalar_reg } else { 0u8 })
     &&& block_rewrite_v1::spec_uniform_regions_wf(b.regions@, ir0.mem.len() as int, b.nrows)
@@ -557,13 +577,13 @@ pub proof fn lemma_halting_run(b: AttemptBindingV1L, chunks: Seq<Seq<OpV1>>,
     // multi-chunk contract gives the complete halting witness directly.
     if n == 0 {
         assert(spec_concat_chunks(chunks) =~= q);
-        assert(spec_prog_v1_subset_ok(q,b.ro_input_mask,b.has_scalar_export,b.export_scalar_reg));
+        assert(spec_prog_v1_subset_ok(q,b.ro_input_mask as u16,b.has_scalar_export,b.export_scalar_reg));
         return block_emit_v1::lemma_emit_v1_multi_chunk_refines_ir_v1(
-            chunks,rs,b.ro_input_mask,b.has_scalar_export,b.export_scalar_reg,b.nrows,ir0,x0);
+            chunks,rs,b.ro_input_mask as u16,b.has_scalar_export,b.export_scalar_reg,b.nrows,ir0,x0);
     }
     let (prev, counts) = {
         assert forall|i: int| 0 <= i < pre.len() implies
-            spec_prog_v1_subset_ok(#[trigger] pre[i], b.ro_input_mask, false, 0u8)
+            spec_prog_v1_subset_ok(#[trigger] pre[i], b.ro_input_mask as u16, false, 0u8)
         by { assert(pre[i] == chunks[i]); }
         lemma_halting_run(AttemptBindingV1L { has_scalar_export: false, export_scalar_reg: 0, ..b },
             pre, ir0, x0)
@@ -577,7 +597,7 @@ pub proof fn lemma_halting_run(b: AttemptBindingV1L, chunks: Seq<Seq<OpV1>>,
     run_join(p, q, rs, ir0, 0);
     let mid = spec_run_prog(p, rs, ir0);
     let entry = V1X86State { ip: 0, halted_ud2: false, ..prev };
-    let (xf, sf) = block_emit_v1::lemma_emit_v1_exec_refines_ir_v1(q, rs, b.ro_input_mask,
+    let (xf, sf) = block_emit_v1::lemma_emit_v1_exec_refines_ir_v1(q, rs, b.ro_input_mask as u16,
         b.has_scalar_export, b.export_scalar_reg, b.nrows, mid, entry);
     let steps = counts.push(sf);
     assert(steps.take(n) =~= counts);
@@ -702,7 +722,7 @@ pub fn theorem_f1_withhold_v1l(p: &mut PublisherV2, cap: AttemptCapV2, exit: Exi
             &&& final(p).spec_retained() == before.spec_retained()
         },
 {
-    let receipt = cap.complete_and_revoke(exit, [0; 8]);
+    let receipt = cap.complete_and_revoke(exit, [0; 16]);
     let out = p.publish_or_withhold_attempt(receipt);
     assert forall|before: PublisherV2| #[trigger] spec_begin_v2(before, *old(p), cap.spec_desc())
         && cap.spec_auth_gen() == old(p).spec_auth_gen() && cap.spec_pub_id() == old(p).spec_pub_id()
@@ -744,7 +764,7 @@ pub proof fn theorem_f1_clean_exit_refines_ir_v1l(b: AttemptBindingV1L, chunks: 
 {
     lemma_packed_layout_bridge(b.regions@,ir0.mem.len() as int,b.nrows);
     let (model, budgets) = block_emit_v1::lemma_emit_v1_multi_chunk_refines_ir_v1(
-        chunks,b.regions@,b.ro_input_mask,b.has_scalar_export,b.export_scalar_reg,b.nrows,ir0,x0);
+        chunks,b.regions@,b.ro_input_mask as u16,b.has_scalar_export,b.export_scalar_reg,b.nrows,ir0,x0);
     // The emitter contract exposes a final halt. Construct the stronger
     // prefix-halting trace before invoking determinism on the supplied trace.
     let (xf, counts) = lemma_halting_run(b,chunks,ir0,x0);
@@ -768,8 +788,8 @@ use system_isolation_v1::f2::one_row_regions;
 
 verus! {
 pub open spec fn binding() -> AttemptBindingV1L {
-    AttemptBindingV1L { dom: 5, regions: one_row_regions(), nrows: 1, ro_input_mask: 1,
-        rw_mask: 12, ncols: 2, out_regions: [2u8,3,0,0,0,0,0,0],
+    AttemptBindingV1L { dom: 5, high: one_row_regions(), regions: one_row_regions(), nrows: 1, ro_input_mask: 1,
+        rw_mask: 12, ncols: 2, out_regions: [2u8,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
         has_scalar_export: false, export_scalar_reg: 0 }
 }
 
@@ -845,8 +865,8 @@ pub(super) proof fn example_shape()
         && (1u16 & 12u16) == 0u16) by (bit_vector);
     assert forall|i: int| 0 <= i < p.len() implies {
         let op = #[trigger] p[i];
-        &&& (block_ir_v1::spec_op_reads_mask(op) & !(b.ro_input_mask | b.rw_mask)) == 0
-        &&& (block_ir_v1::spec_op_writes_mask(op) & !b.rw_mask) == 0
+        &&& (block_ir_v1::spec_op_reads_mask(op) & !((b.ro_input_mask as u16) | (b.rw_mask as u16))) == 0
+        &&& (block_ir_v1::spec_op_writes_mask(op) & !(b.rw_mask as u16)) == 0
     } by { if i == 0 {} else {} }
     assert(shape_v1l(b,p));
 }
@@ -870,7 +890,7 @@ pub open spec fn coverage() -> RwContract {
 }
 
 pub open spec fn one_output() -> AttemptBindingV1L {
-    AttemptBindingV1L { out_regions: [3u8,0,0,0,0,0,0,0], ncols: 1,
+    AttemptBindingV1L { out_regions: [3u8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0], ncols: 1,
         ..super::f1e_witness::binding() }
 }
 
@@ -940,7 +960,7 @@ pub fn witness_rewrite_v1l() -> (ok: bool)
 }
 
 pub open spec fn nv_geom() -> PoolGeom {
-    PoolGeom { base_pfn: 0x1004, blocks: 28, block_pages: 8 }
+    PoolGeom { base_pfn: 0x1004, blocks: 48, block_pages: 8 }
 }
 
 pub open spec fn nv_binding(n: usize) -> AttemptBindingV1L {
@@ -952,26 +972,23 @@ pub open spec fn nv_binding(n: usize) -> AttemptBindingV1L {
         RegionDesc { offset: (10*n) as usize, len: n }, RegionDesc { offset: (11*n) as usize, len: n },
         RegionDesc { offset: (12*n) as usize, len: n }, RegionDesc { offset: (13*n) as usize, len: n },
         RegionDesc { offset: (14*n) as usize, len: n }, RegionDesc { offset: (15*n) as usize, len: n }];
-    AttemptBindingV1L { dom: 5, regions, nrows: n, ro_input_mask: 15, rw_mask: 0x3ff0,
-        out_regions: [4u8,5,6,7,0,0,0,0], ncols: 4, has_scalar_export: true, export_scalar_reg: 0 }
+    AttemptBindingV1L { dom: 5, high: regions, regions, nrows: n, ro_input_mask: 15, rw_mask: 0x3ff0,
+        out_regions: [4u8,5,6,7,0,0,0,0,0,0,0,0,0,0,0,0], ncols: 4, has_scalar_export: true, export_scalar_reg: 0 }
 }
 
 pub open spec fn nv_range(r: int, cnt: u16) -> PageRange {
-    PageRange { base_pfn: (0x1004 + 8*r) as u64, page_count: cnt }
+    PageRange { elem: ElemType::I64, base_pfn: (0x1004 + 8*r) as u32, page_count: cnt }
 }
 
 pub open spec fn nv_descriptor(n: usize, cnt: u16) -> AttemptDescriptorV2 {
-    AttemptDescriptorV2 { beat_id: 1, program_ver: 1, program_digest: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+    AttemptDescriptorV2 { carry: NO_CARRY, beat_id: 1, program_ver: 1, program_digest: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
         base_version: 0, ro_mask: 15, rw_mask: 0x3ff0,
         grant: AttemptPageGrantV2 { dom_id: 5, code_pfn: 0x0ff9, stack_pfn: 0x1001,
             ctx_pfn: 0x1002, scalar_out_pfn: 0x1003, ro_in_count: 4, rw_out_count: 10,
             declared_out_count: 4, expected_nrows: n,
-            region_lens: [n,n,n,n,n,n,n,n,n,n,n,n,n,n,0,0],
-            ro_in: [nv_range(0,cnt), nv_range(1,cnt), nv_range(2,cnt), nv_range(3,cnt),
-        nv_range(4,cnt), nv_range(5,cnt), nv_range(6,cnt), nv_range(7,cnt)],
-            rw_out: [nv_range(4,cnt), nv_range(5,cnt), nv_range(6,cnt), nv_range(7,cnt),
-        nv_range(8,cnt), nv_range(9,cnt), nv_range(10,cnt), nv_range(11,cnt),
-        nv_range(12,cnt), nv_range(13,cnt), nv_range(14,cnt), nv_range(15,cnt)] } }
+            region_lens: [n as u16,n as u16,n as u16,n as u16,n as u16,n as u16,n as u16,n as u16,n as u16,n as u16,n as u16,n as u16,n as u16,n as u16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+            ro_in: [nv_range(0,cnt), nv_range(1,cnt), nv_range(2,cnt), nv_range(3,cnt), nv_range(4,cnt), nv_range(5,cnt), nv_range(6,cnt), nv_range(7,cnt), nv_range(8,cnt), nv_range(9,cnt), nv_range(10,cnt), nv_range(11,cnt), nv_range(12,cnt), nv_range(13,cnt), nv_range(14,cnt), nv_range(15,cnt)],
+            rw_out: [nv_range(4,cnt), nv_range(5,cnt), nv_range(6,cnt), nv_range(7,cnt), nv_range(8,cnt), nv_range(9,cnt), nv_range(10,cnt), nv_range(11,cnt), nv_range(12,cnt), nv_range(13,cnt), nv_range(14,cnt), nv_range(15,cnt), nv_range(16,cnt), nv_range(17,cnt), nv_range(18,cnt), nv_range(19,cnt)] } }
 }
 
 // Invert only the live cells. Keep all other page bytes outside represents.
@@ -986,15 +1003,15 @@ pub open spec fn nv_pages(mem: Seq<i64>, n: usize) -> Pages {
 }
 
 proof fn nv_masks(r: int)
-    requires 0 <= r <= 16,
+    requires 0 <= r <= 32,
     ensures rank(15,r) == if r <= 4 { r } else { 4int },
         rank(0x3ff0,r) == if r <= 4 { 0int } else if r < 14 { r-4 } else { 10int },
-        marked(15,r) == (r < 4), marked(0x3ff0,r) == (4 <= r < 14),
+        r < 32 ==> marked(15,r) == (r < 4) && marked(0x3ff0,r) == (4 <= r < 14),
     decreases r,
 {
-    let k = r as u16;
-    assert(k <= 16u16 ==> ((((15u16 >> k)&1u16) != 0) == (k < 4u16)
-        && (((0x3ff0u16 >> k)&1u16) != 0) == (4u16 <= k && k < 14u16))) by (bit_vector);
+    let k = r as u32;
+    assert(k < 32u32 ==> ((((15u32 >> k)&1u32) != 0) == (k < 4u32)
+        && (((0x3ff0u32 >> k)&1u32) != 0) == (4u32 <= k && k < 14u32))) by (bit_vector);
     if r > 0 { nv_masks(r-1); }
 }
 
@@ -1003,21 +1020,24 @@ pub(super) proof fn nv_arrays(n: usize, cnt: u16)
     ensures
         forall|i: int| 0 <= i < 16 ==> #[trigger] nv_binding(n).regions@[i].offset == i*n
             && nv_binding(n).regions@[i].len == n,
-        forall|i: int| 0 <= i < 16 ==> #[trigger] nv_descriptor(n,cnt).grant.region_lens@[i]
+        forall|i: int| 0 <= i < 32 ==> #[trigger] nv_descriptor(n,cnt).grant.region_lens@[i]
             == if i < 14 { n } else { 0usize },
-        forall|i: int| 0 <= i < 8 ==> #[trigger] nv_descriptor(n,cnt).grant.ro_in@[i] == nv_range(i,cnt),
-        forall|i: int| 0 <= i < 12 ==> #[trigger] nv_descriptor(n,cnt).grant.rw_out@[i] == nv_range(4+i,cnt),
+        forall|i: int| 0 <= i < 16 ==> #[trigger] nv_descriptor(n,cnt).grant.ro_in@[i] == nv_range(i,cnt),
+        forall|i: int| 0 <= i < 16 ==> #[trigger] nv_descriptor(n,cnt).grant.rw_out@[i] == nv_range(4+i,cnt),
 {
     let g = nv_descriptor(n,cnt).grant;
     let a = nv_binding(n).regions;
     assert forall|i: int| 0 <= i < 16 implies
         #[trigger] a@[i].offset == i*n && a@[i].len == n
         && g.region_lens@[i] == (if i < 14 { n } else { 0usize })
-        && (i < 8 ==> g.ro_in@[i] == nv_range(i,cnt))
-        && (i < 12 ==> g.rw_out@[i] == nv_range(4+i,cnt)) by {
+        && g.ro_in@[i] == nv_range(i,cnt)
+        && g.rw_out@[i] == nv_range(4+i,cnt) by {
         if i == 0 {} else if i == 1 {} else if i == 2 {} else if i == 3 {} else if i == 4 {} else
         if i == 5 {} else if i == 6 {} else if i == 7 {} else if i == 8 {} else if i == 9 {} else
         if i == 10 {} else if i == 11 {} else if i == 12 {} else if i == 13 {} else if i == 14 {} else {}
+    }
+    assert forall|i: int| 16 <= i < 32 implies #[trigger] g.region_lens@[i] == 0 by {
+        if i == 16 {} else if i == 17 {} else if i == 18 {} else if i == 19 {} else if i == 20 {} else if i == 21 {} else if i == 22 {} else if i == 23 {} else if i == 24 {} else if i == 25 {} else if i == 26 {} else if i == 27 {} else if i == 28 {} else if i == 29 {} else if i == 30 {} else {}
     }
 }
 
@@ -1031,21 +1051,21 @@ proof fn nv_grant(n: usize, cnt: u16)
     let d = nv_descriptor(n,cnt);
     let g = d.grant;
     nv_arrays(n,cnt);
-    nv_masks(16);
-    assert((15u16 & 0x3ff0u16) == 0u16) by (bit_vector);
+    nv_masks(32);
+    assert((15u32 & 0x3ff0u32) == 0u32) by (bit_vector);
     assert forall|r: int| 0 <= r < 14 implies #[trigger] mapped_range(d,r) == nv_range(r,cnt) by {
         nv_masks(r);
         if r < 4 { assert(g.ro_in@[r] == nv_range(r,cnt)); }
         else { assert(g.rw_out@[r-4] == nv_range(r,cnt)); }
     }
-    assert forall|r: int| 0 <= r < 16 implies len_ok(d,r) by { nv_masks(r); }
+    assert forall|r: int| 0 <= r < 32 implies len_ok(d,r) by { nv_masks(r); }
     assert forall|j: int| 0 <= j < b.ncols implies #[trigger] b.out_regions@[j] == 4+j
         && marked(d.rw_mask,4+j) && !marked(d.ro_mask,4+j) && rank(d.rw_mask,4+j) == j by {
         if j == 0 {} else if j == 1 {} else if j == 2 {} else {}
         nv_masks(4+j);
     }
-    assert forall|r: int| 0 <= r < 16 && (marked(d.ro_mask,r) || marked(d.rw_mask,r)) implies
-        #[trigger] b.regions@[r].len == g.region_lens@[r] by { nv_masks(r); }
+    assert forall|r: int| 0 <= r < 32 && (marked(d.ro_mask,r) || marked(d.rw_mask,r)) implies
+        #[trigger] region(b,r).len == g.region_lens@[r] by { nv_masks(r); }
     assert(binds(b,d));
     assert forall|i: int| 4 <= i < total(g) implies #[trigger] interval(g,i) == nv_range(i-4,cnt) by {
         if i < 8 { assert(g.ro_in@[i-4] == nv_range(i-4,cnt)); }
@@ -1069,7 +1089,7 @@ pub proof fn lemma_f2b_premises_satisfiable(n: usize, cnt: u16, mem: Seq<i64>)
     assert(block_ir_v1::spec_regions_wf(nv_binding(n).regions@,mem.len() as int));
     let d = nv_descriptor(n,cnt);
     let pages = nv_pages(mem,n);
-    assert forall|r: int,i: int| 0 <= r < 16 && (marked(d.ro_mask,r) || marked(d.rw_mask,r))
+    assert forall|r: int,i: int| 0 <= r < 32 && (marked(d.ro_mask,r) || marked(d.rw_mask,r))
         && 0 <= i < d.grant.region_lens@[r] implies
         #[trigger] row(pages,mapped_range(d,r),i) == mem[r*n+i] by {
         nv_masks(r);
@@ -1093,21 +1113,21 @@ verus! {
 fn geom() -> (h: PoolGeom)
     ensures h == nv_geom(),
 {
-    PoolGeom { base_pfn: 0x1004, blocks: 28, block_pages: 8 }
+    PoolGeom { base_pfn: 0x1004, blocks: 48, block_pages: 8 }
 }
 
 fn ranges<const N: usize>(start: u8, cnt: u16) -> (a: [PageRange; N])
-    requires N <= 12, start <= 16,
+    requires N <= 16, start <= 32,
     ensures forall|i: int| 0 <= i < N ==> #[trigger] a@[i] == nv_range(start+i,cnt),
 {
-    let mut a = [PageRange { base_pfn: 0, page_count: 0 }; N];
+    let mut a = [PageRange { elem: ElemType::I64, base_pfn: 0, page_count: 0 }; N];
     let mut i = 0usize;
     while i < N
-        invariant i <= N <= 12, start <= 16,
+        invariant i <= N <= 16, start <= 32,
             forall|j: int| 0 <= j < i ==> #[trigger] a@[j] == nv_range(start+j,cnt),
         decreases N-i,
     {
-        a[i] = PageRange { base_pfn: 0x1004 + 8*(start as u64 + i as u64), page_count: cnt };
+        a[i] = PageRange { elem: ElemType::I64, base_pfn: 0x1004 + 8*(start as u32 + i as u32), page_count: cnt };
         i += 1;
     }
     a
@@ -1117,14 +1137,20 @@ fn descriptor(n: usize, cnt: u16, ro: u8, rw: u8, version: u64) -> (d: AttemptDe
     requires ro <= 16, rw <= 16, version < u64::MAX,
     ensures ro == 0 && rw == 4 && version == 0 && n <= 4096 ==> d == nv_descriptor(n,cnt),
 {
-    let mut lens = [n; 16];
-    lens[14] = 0;
-    lens[15] = 0;
-    let d = AttemptDescriptorV2 { beat_id: version+1, program_ver: 1, program_digest: [0; 32],
+    let mut lens = [0u16; 32];
+    let mut i = 0usize;
+    while i < 14
+        invariant i <= 14, forall|k:int| 0 <= k < 32 ==> #[trigger] lens@[k] == if k < i { n as u16 } else { 0u16 },
+        decreases 14-i,
+    {
+        lens[i] = n as u16;
+        i += 1;
+    }
+    let d = AttemptDescriptorV2 { carry: NO_CARRY, beat_id: version+1, program_ver: 1, program_digest: [0; 32],
         base_version: version, ro_mask: 15, rw_mask: 0x3ff0,
         grant: AttemptPageGrantV2 { dom_id: 5, code_pfn: 0x0ff9, stack_pfn: 0x1001,
             ctx_pfn: 0x1002, scalar_out_pfn: 0x1003,
-            ro_in: ranges::<8>(ro,cnt), ro_in_count: 4, rw_out: ranges::<12>(rw,cnt), rw_out_count: 10,
+            ro_in: ranges::<16>(ro,cnt), ro_in_count: 4, rw_out: ranges::<16>(rw,cnt), rw_out_count: 10,
             declared_out_count: 4, expected_nrows: n, region_lens: lens } };
     proof {
         if ro == 0 && rw == 4 && version == 0 && n <= 4096 {
@@ -1146,7 +1172,7 @@ fn descriptor(n: usize, cnt: u16, ro: u8, rw: u8, version: u64) -> (d: AttemptDe
 fn initial(n: usize, cnt: u16) -> (res: Result<PublisherV2,PubErrV2>)
     ensures res.is_ok() ==> (res->Ok_0).spec_geom() == nv_geom(),
 {
-    PublisherV2::new(geom(),[0,1,2,3,0,0,0,0],4,ranges::<8>(0,cnt),[n as u32; 8])
+    PublisherV2::new(geom(),[0,1,2,3,0,0,0,0,0,0,0,0,0,0,0,0],4,ranges::<16>(0,cnt),[n as u32; 16])
 }
 
 // The returned flag is required by Gate 2b for each size. The success
@@ -1163,7 +1189,7 @@ pub fn witness_spec_published_v1l(n: usize) -> (ok: bool)
     let d = descriptor(n,cnt,0,4,0);
     let mut c = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
     if c.start_dispatch().is_err() { return false; }
-    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: -7 }, [n; 8]);
+    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: -7 }, [n; 16]);
     let ghost before = p;
     let ghost receipt = r;
     if !matches!(p.publish_or_withhold_attempt(r),PublishOutcomeV2::Published) { return false; }
@@ -1183,9 +1209,9 @@ fn exercise(n: usize, cnt: u16) -> (ok: bool)
     requires 1 <= n <= 4096, 1 <= cnt <= 8,
 {
     let mut p = match initial(n,cnt) { Ok(v) => v, Err(_) => return false };
-    if p.version() != 0 || p.free_blocks() != 24 { return false; }
+    if p.version() != 0 || p.free_blocks() != 44 { return false; }
     let mut c = match p.begin_attempt_v2(descriptor(n,cnt,0,4,0)) { Ok(v) => v, Err(_) => return false };
-    if c.ring3_rights_for_pfn(0x1000).present || p.free_blocks() != 14 { return false; }
+    if c.ring3_rights_for_pfn(0x1000).present || p.free_blocks() != 34 { return false; }
     let last = 0x1004 + 13*8 + cnt as u64 - 1;
     for pfn in 0x0ff9..=0x1000 {
         let rights = c.planned_ring3_rights_for_pfn(pfn);
@@ -1199,20 +1225,21 @@ fn exercise(n: usize, cnt: u16) -> (ok: bool)
     if !rx.present || !rx.user || !rx.executable || rx.writable
         || !ro.present || !ro.user || ro.writable || ro.executable
         || !rw.present || !rw.user || !rw.writable || rw.executable
-        || c.planned_ring3_rights_for_pfn(0x1004+224).present
+        || c.planned_ring3_rights_for_pfn(0x1004+384).present
         || c.planned_ring3_rights_for_pfn(last+1).present { return false; }
-    let rl = match build_attempt_regionlist_v2(&c) { Some(v) => v, None => return false };
+    let rl = match build_attempt_regionlist_v2(&c,true) { Some(v) => v, None => return false };
     if !matches!(rl.lookup(last),cap_pt::FrameType::Column { owner: 5, .. })
-        || !matches!(rl.lookup(0x1004),cap_pt::FrameType::Column { owner: 64, .. })
+        || !matches!(rl.lookup(0x1004),cap_pt::FrameType::Unused)
+        || !matches!(build_attempt_regionlist_v2(&c,false).unwrap().lookup(0x1004),cap_pt::FrameType::Column { owner: 64, .. })
         || !matches!(rl.lookup(last+1),cap_pt::FrameType::Unused) { return false; }
     if c.start_dispatch().is_err() || c.start_dispatch().is_ok()
         || !c.ring3_rights_for_pfn(last).writable { return false; }
-    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: -7 }, [n; 8]);
+    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: -7 }, [n; 16]);
     if r.ring3_rights_for_pfn(last).present
         || !matches!(p.publish_or_withhold_attempt(r),PublishOutcomeV2::Published)
-        || p.version() != 1 || p.cursor() != 1 || p.nblocks() != 4 || p.free_blocks() != 24
+        || p.version() != 1 || p.cursor() != 1 || p.nblocks() != 4 || p.free_blocks() != 44
         || p.blocks()[0] != 4 || p.out()[3].base_pfn != 0x1004+7*8 || p.read_active().scalar != -7
-        || !matches!(p.block_owner(13),Some(OWNER_FREE)) { return false; }
+        || !matches!(p.block_owner(13),Some(0)) { return false; }
     // Map the new snapshot directly as inputs. Keep a pin over the next commit.
     let pin = match p.pin_active() { Ok(v) => v, Err(_) => return false };
     let free = p.free_blocks();
@@ -1223,63 +1250,65 @@ fn exercise(n: usize, cnt: u16) -> (ok: bool)
         || p.version() != 1 || p.blocks()[0] != 4 { return false; }
     let mut c = match p.begin_attempt_v2(descriptor(n,cnt,4,8,1)) { Ok(v) => v, Err(_) => return false };
     if c.start_dispatch().is_err() { return false; }
-    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: 9 }, [n; 8]);
+    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: 9 }, [n; 16]);
     if !matches!(p.publish_or_withhold_attempt(r),PublishOutcomeV2::Published)
-        || !matches!(p.pin_active(),Err(PubErrV2::PinBusy)) || p.free_blocks() != 20 { return false; }
+        || !matches!(p.pin_active(),Err(PubErrV2::PinBusy)) || p.free_blocks() != 40 { return false; }
     match p.read_pinned(&pin) {
         Some(s) => if s.version != 1 || s.blocks[0] != 4 || s.scalar != -7 { return false; },
         None => return false,
     }
     let mut collision = descriptor(n,cnt,8,12,2);
-    collision.grant.rw_out[0] = PageRange { base_pfn: 0x1004+4*8, page_count: cnt };
+    collision.grant.rw_out[0] = PageRange { elem: ElemType::I64, base_pfn: 0x1004+4*8, page_count: cnt };
     if !matches!(p.begin_attempt_v2(collision),Err(PubErrV2::BlockBusy)) { return false; }
     let mut c = match p.begin_attempt_v2(descriptor(n,cnt,8,12,2)) { Ok(v) => v, Err(_) => return false };
     if c.start_dispatch().is_err() { return false; }
-    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: 10 }, [n; 8]);
+    let r = c.complete_and_revoke(ExitV2::Clean { nrows: n, ncols: 4, scalar: 10 }, [n; 16]);
     if !matches!(p.publish_or_withhold_attempt(r),PublishOutcomeV2::Published)
-        || p.version() != 3 || p.blocks()[0] != 12 || p.free_blocks() != 20 { return false; }
-    p.unpin(pin).is_ok() && p.free_blocks() == 24 && matches!(p.block_owner(4),Some(OWNER_FREE))
+        || p.version() != 3 || p.blocks()[0] != 12 || p.free_blocks() != 40 { return false; }
+    p.unpin(pin).is_ok() && p.free_blocks() == 44 && matches!(p.block_owner(4),Some(0))
 }
 
 pub fn witness_v1l_opt_4096() -> (ok: bool) { exercise(4096,8) }
 pub fn witness_v1l_n8() -> (ok: bool) { exercise(8,1) }
 
-// Exercise the capacity bound at equality. Two snapshots hold eight
-// blocks each. The next twelve-block writer should still be admitted.
+// Exercise the capacity bound at equality. Two snapshots hold sixteen
+// blocks each. The next sixteen-block writer should still be admitted.
 fn full_pool() -> (ok: bool) {
-    let mut p = match PublisherV2::new(geom(),[0,1,2,3,4,5,6,7],8,ranges::<8>(0,2),[513; 8]) {
+    let mut p = match PublisherV2::new(geom(),[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],16,ranges::<16>(0,2),[513; 16]) {
         Ok(v) => v, Err(_) => return false,
     };
     let pin1 = match p.pin_active() { Ok(v) => v, Err(_) => return false };
     let pin2 = match p.pin_active() { Ok(v) => v, Err(_) => return false };
-    let mut d = descriptor(513,2,0,8,0);
-    d.grant.rw_out_count = 12;
-    d.grant.declared_out_count = 8;
-    d.grant.region_lens = [513; 16];
-    d.rw_mask = 0xfff0;
+    let mut d = descriptor(513,2,0,16,0);
+    d.grant.ro_in_count = 16;
+    d.ro_mask = 0xffff;
+    d.grant.rw_out_count = 16;
+    d.grant.declared_out_count = 16;
+    d.grant.region_lens = [513; 32];
+    d.rw_mask = 0xffff0000;
     let mut cap = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
-    if build_attempt_regionlist_v2(&cap).is_none() || cap.start_dispatch().is_err() { return false; }
-    let r = cap.complete_and_revoke(ExitV2::Clean { nrows: 513, ncols: 8, scalar: 1 }, [513; 8]);
-    if !matches!(p.publish_or_withhold_attempt(r),PublishOutcomeV2::Published) || p.free_blocks() != 12 {
+    if build_attempt_regionlist_v2(&cap,false).is_none() || build_attempt_regionlist_v2(&cap,true).is_none() || cap.start_dispatch().is_err() { return false; }
+    let r = cap.complete_and_revoke(ExitV2::Clean { nrows: 513, ncols: 16, scalar: 1 }, [513; 16]);
+    if !matches!(p.publish_or_withhold_attempt(r),PublishOutcomeV2::Published) || p.free_blocks() != 16 {
         return false;
     }
     d.grant.ro_in = p.out();
-    d.grant.rw_out = ranges::<12>(16,2);
+    d.grant.rw_out = ranges::<16>(32,2);
     d.base_version = 1;
     d.beat_id = 2;
     let mut cap = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
     if p.free_blocks() != 0 || cap.start_dispatch().is_err() { return false; }
-    let r = cap.complete_and_revoke(ExitV2::FuelExhausted, [0; 8]);
+    let r = cap.complete_and_revoke(ExitV2::FuelExhausted, [0; 16]);
     if !matches!(p.publish_or_withhold_attempt(r),PublishOutcomeV2::Withheld(WithholdReasonV2::FuelExhausted))
-        || p.free_blocks() != 12 || p.unpin(pin1).is_err() || p.free_blocks() != 12
+        || p.free_blocks() != 16 || p.unpin(pin1).is_err() || p.free_blocks() != 16
         || !matches!(p.pin_active(),Err(PubErrV2::PinBusy)) { return false; }
-    p.unpin(pin2).is_ok() && p.free_blocks() == 20 && p.version() == 1
+    p.unpin(pin2).is_ok() && p.free_blocks() == 32 && p.version() == 1
 }
 
 // Sparse masks deliberately separate ordinals from region IDs. A nonempty
 // RO column must still be checked when the legacy count is zero.
 pub fn witness_heterogeneous_v2() -> (ok: bool) {
-    let mut p = match PublisherV2::new(geom(),[0,1,0,0,0,0,0,0],2,ranges::<8>(0,1),[0,64,0,0,0,0,0,0]) {
+    let mut p = match PublisherV2::new(geom(),[0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0],2,ranges::<16>(0,1),[0,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0]) {
         Ok(v) => v, Err(_) => return false,
     };
     let mut d = descriptor(0,1,0,2,0);
@@ -1289,25 +1318,25 @@ pub fn witness_heterogeneous_v2() -> (ok: bool) {
     d.grant.rw_out_count = 2;
     d.grant.declared_out_count = 2;
     d.grant.rw_out[1].page_count = 2;
-    d.grant.region_lens = [0,0,0,0,0,8,0,0,0,0,0,0,64,0,0,513];
+    d.grant.region_lens = [0,0,0,0,0,8,0,0,0,0,0,0,64,0,0,513,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
     let c = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
-    if p.abort_attempt(c).is_err() || p.free_blocks() != 26 { return false; }
+    if p.abort_attempt(c).is_err() || p.free_blocks() != 46 { return false; }
     let mut c = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
     if c.start_dispatch().is_err() { return false; }
     let c = match p.abort_attempt(c) { Ok(_) => return false, Err(v) => v };
-    if p.free_blocks() != 24 { return false; }
+    if p.free_blocks() != 44 { return false; }
     let exit = ExitV2::Clean { nrows: 0, ncols: 2, scalar: 7 };
-    let r = c.complete_and_revoke(exit,[0,514,0,0,0,0,0,0]);
+    let r = c.complete_and_revoke(exit,[0,514,0,0,0,0,0,0,0,0,0,0,0,0,0,0]);
     if !matches!(p.commit_attempt_v2(r),Err(PubErrV2::LenMismatch))
-        || p.version() != 0 || p.free_blocks() != 26 { return false; }
+        || p.version() != 0 || p.free_blocks() != 46 { return false; }
     let mut c = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
     if c.start_dispatch().is_err() { return false; }
-    let r = c.complete_and_revoke(exit,[0,5,0,0,0,0,0,0]);
+    let r = c.complete_and_revoke(exit,[0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0]);
     if !matches!(p.commit_attempt_v2(r),Ok(PublishOutcomeV2::Published))
         || p.read_active().lens[0] != 0 || p.read_active().lens[1] != 5 { return false; }
     d.base_version = 1;
     d.grant.ro_in = p.out();
-    d.grant.rw_out = ranges::<12>(4,1);
+    d.grant.rw_out = ranges::<16>(4,1);
     d.grant.rw_out[1].page_count = 2;
     // Both columns remain available together, with no input reinstall.
     if d.grant.ro_in[1].page_count != 1 { return false; }
@@ -1325,7 +1354,7 @@ pub fn witness_heterogeneous_v2() -> (ok: bool) {
     let c = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
     if p.abort_attempt(c).is_err() { return false; }
     d.grant.region_lens[2] = 1;
-    matches!(p.begin_attempt_v2(d),Err(PubErrV2::BlockBusy)) && p.free_blocks() == 26
+    matches!(p.begin_attempt_v2(d),Err(PubErrV2::BlockBusy)) && p.free_blocks() == 46
 }
 
 pub fn witness_v1l_negatives() -> (ok: bool) {
@@ -1337,7 +1366,7 @@ pub fn witness_v1l_negatives() -> (ok: bool) {
     if validate_grant_v2(geom(),&too_long).is_err() || validate_grant_v2(geom(),&wider).is_ok()
         || !matches!(short.begin_attempt_v2(too_long),Err(PubErrV2::BlockBusy))
         || !matches!(short.begin_attempt_v2(wider),Err(PubErrV2::LenMismatch))
-        || short.version() != 0 || short.free_blocks() != 24 { return false; }
+        || short.version() != 0 || short.free_blocks() != 44 { return false; }
     let mut p = match initial(4096,8) { Ok(v) => v, Err(_) => return false };
     let d = descriptor(4096,8,0,4,0);
     let mut bad = d;
@@ -1360,32 +1389,33 @@ pub fn witness_v1l_negatives() -> (ok: bool) {
     bad.grant.ctx_pfn = 0xff;
     if !matches!(p.begin_attempt_v2(bad),Err(PubErrV2::InvalidPageBounds)) { return false; }
     bad = d;
-    bad.grant.ro_in_count = 9;
+    bad.grant.ro_in_count = 17;
     bad.grant.rw_out_count = 8;
     if !matches!(p.begin_attempt_v2(bad),Err(PubErrV2::InvalidCount)) { return false; }
     bad = d;
-    bad.grant.ro_in_count = 7;
+    bad.grant.ro_in_count = 16;
+    bad.grant.declared_out_count = 11;
     if !matches!(p.begin_attempt_v2(bad),Err(PubErrV2::InvalidCount)) { return false; }
     bad = d;
     bad.grant.rw_out[9].page_count = 7;
     if !matches!(p.begin_attempt_v2(bad),Err(PubErrV2::LenMismatch)) { return false; }
     bad = d;
-    bad.grant.rw_out[9].base_pfn = cap_pt::MAX_PFN_39 - 7;
+    bad.grant.rw_out[9].base_pfn = cap_pt::MAX_PFN_39 as u32 - 7;
     if !matches!(p.begin_attempt_v2(bad),Err(PubErrV2::InvalidPageBounds)) { return false; }
     bad = d;
     bad.grant.ro_in[0].base_pfn = 0x1005;
     if !matches!(p.begin_attempt_v2(bad),Err(PubErrV2::RangeShape)) { return false; }
-    if p.version() != 0 || p.free_blocks() != 24 { return false; }
+    if p.version() != 0 || p.free_blocks() != 44 { return false; }
     // The same descriptor and attempt number on two independent publishers
     // must not make a foreign receipt acceptable.
     let mut other = match initial(4096,8) { Ok(v) => v, Err(_) => return false };
     let cap = match p.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
     let foreign = match other.begin_attempt_v2(d) { Ok(v) => v, Err(_) => return false };
-    if !matches!(p.publish_or_withhold_attempt(foreign.complete_and_revoke(ExitV2::Fault, [0; 8])),
-        PublishOutcomeV2::Rejected) || p.free_blocks() != 14 { return false; }
-    let pending = cap.complete_and_revoke(ExitV2::Clean { nrows: 4096, ncols: 4, scalar: 0 }, [4096; 8]);
+    if !matches!(p.publish_or_withhold_attempt(foreign.complete_and_revoke(ExitV2::Fault, [0; 16])),
+        PublishOutcomeV2::Rejected) || p.free_blocks() != 34 { return false; }
+    let pending = cap.complete_and_revoke(ExitV2::Clean { nrows: 4096, ncols: 4, scalar: 0 }, [4096; 16]);
     matches!(p.publish_or_withhold_attempt(pending),PublishOutcomeV2::Withheld(WithholdReasonV2::Fault))
-        && p.free_blocks() == 24 && p.version() == 0 && full_pool()
+        && p.free_blocks() == 44 && p.version() == 0 && full_pool()
 }
 }
 }

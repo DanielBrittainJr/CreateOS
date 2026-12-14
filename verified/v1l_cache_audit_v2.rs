@@ -147,7 +147,7 @@ fn next_interval(g: &AttemptPageGrantV2, lo: u64) -> (best: usize)
         decreases n-i,
     {
         let a = range_at(g,i).unwrap();
-        if lo <= a.base_pfn && a.base_pfn < min { best = i; min = a.base_pfn; }
+        if lo <= a.base_pfn as u64 && (a.base_pfn as u64) < min { best = i; min = a.base_pfn as u64; }
         i += 1;
     }
     best
@@ -168,20 +168,54 @@ proof fn progress(g: AttemptPageGrantV2, n: int, lo: u64, hi: u64, i: int)
     if n > 0 { progress(g,n-1,lo,hi,i); }
 }
 
-// The HAL appends seven supervisor entries and one PT interval in its merged list.
-pub fn build_attempt_regionlist_v2(cap: &AttemptCapV2) -> (res: Option<RegionList>)
-    ensures res.is_some(), spec_rl_matches_grant_v2(&res->Some_0,cap.spec_grant()),
-        res->Some_0.len_spec() <= total(cap.spec_grant()) <= 20,
-        res->Some_0.len_spec() + 7 + 1 <= 28 <= cap_pt::MAX_REGIONS,
+// Keep the same four private intervals in both lists. Each selected
+// pool interval has the original frame number and kind.
+pub open spec fn half(g: AttemptPageGrantV2, write: bool) -> AttemptPageGrantV2 {
+    if write { AttemptPageGrantV2 { ro_in_count: 0, ..g } }
+    else { AttemptPageGrantV2 { rw_out_count: 0, declared_out_count: 0, ..g } }
+}
+
+pub fn select_half(g: &AttemptPageGrantV2, write: bool) -> (h: AttemptPageGrantV2)
+    ensures h == half(*g,write),
 {
-    let g = cap.grant();
-    proof { lemma_cap_v2_valid(cap); progress(*g,total(*g),0,0,0); }
+    if write { AttemptPageGrantV2 { ro_in_count: 0, ..*g } }
+    else { AttemptPageGrantV2 { rw_out_count: 0, declared_out_count: 0, ..*g } }
+}
+
+pub proof fn project(g: AttemptPageGrantV2, write: bool, geom: PoolGeom)
+    requires counts(g), layout(geom,g), bounded(g), spec_ranges_disjoint(g),
+    ensures counts(half(g,write)), layout(geom,half(g,write)), bounded(half(g,write)),
+        spec_ranges_disjoint(half(g,write)), total(half(g,write)) <= 20,
+{
+    let h = half(g,write);
+    assert forall|i: int| 0 <= i < total(h) implies
+        in_bounds(#[trigger] interval(h,i)) && shaped(geom,interval(h,i),i) by {
+        let j = if write && i >= 4 { i + g.ro_in_count } else { i };
+        assert(interval(h,i) == interval(g,j));
+        assert(shaped(geom,interval(g,j),j));
+    }
+    assert forall|i:int,j:int| 0 <= i < j < total(h) implies
+        apart(#[trigger] interval(h,i),#[trigger] interval(h,j)) by {
+        let a = if write && i >= 4 { i + g.ro_in_count } else { i };
+        let b = if write && j >= 4 { j + g.ro_in_count } else { j };
+        assert(apart(interval(g,a),interval(g,b)));
+    }
+}
+
+pub fn build_attempt_regionlist_v2(cap: &AttemptCapV2, write: bool) -> (res: Option<RegionList>)
+    ensures res.is_some(), spec_rl_matches_grant_v2(&res->Some_0,half(cap.spec_grant(),write)),
+        res->Some_0.len_spec() <= total(half(cap.spec_grant(),write)) <= 20,
+        res->Some_0.len_spec() + 8 + 1 <= 29 <= cap_pt::MAX_REGIONS,
+{
+    let selected = select_half(cap.grant(),write);
+    let g = &selected;
+    proof { lemma_cap_v2_valid(cap); project(cap.spec_grant(),write,cap.spec_geom()); progress(*g,total(*g),0,0,0); }
     let mut rl = RegionList::new();
     let mut lo = 0u64;
     let n = 4 + g.ro_in_count + g.rw_out_count;
     loop
-        invariant rl.max_end_spec() == lo, *g == cap.spec_grant(), n == total(*g),
-            spec_grant_v2_valid(cap.spec_geom(),cap.spec_desc()),
+        invariant rl.max_end_spec() == lo, *g == half(cap.spec_grant(),write), n == total(*g) <= 20,
+            counts(*g), layout(cap.spec_geom(),*g), bounded(*g), spec_ranges_disjoint(*g), g.dom_id == DOM_V1L,
             0 <= pending(*g,total(*g),lo), rl.len_spec()+pending(*g,total(*g),lo) <= total(*g),
             forall|j: int| 0 <= j < total(*g) && (#[trigger] interval(*g,j)).base_pfn < lo ==>
                 interval(*g,j).base_pfn + interval(*g,j).page_count <= lo,
@@ -201,7 +235,7 @@ pub fn build_attempt_regionlist_v2(cap: &AttemptCapV2) -> (res: Option<RegionLis
         }
         let a = range_at(g,i).unwrap();
         assert(shaped(cap.spec_geom(),a,i as int));
-        let hi = a.base_pfn + a.page_count as u64;
+        let hi = a.base_pfn as u64 + a.page_count as u64;
         proof { progress(*g,total(*g),lo,hi,i as int); }
         let dom = g.dom_id;
         let readers_mask = 1u64 << (dom as u64);
@@ -211,7 +245,7 @@ pub fn build_attempt_regionlist_v2(cap: &AttemptCapV2) -> (res: Option<RegionLis
             } else if i == 2 { FrameType::UserStack { dom } }
             else { FrameType::Column { owner: dom, readers_mask } };
         assert(ft == kind(*g,i as int));
-        if !rl.add_region(a.base_pfn,hi,ft) { return None; }
+        if !rl.add_region(a.base_pfn as u64,hi,ft) { return None; }
         assert forall|j: int| 0 <= j < total(*g) && (#[trigger] interval(*g,j)).base_pfn < hi implies
             interval(*g,j).base_pfn + interval(*g,j).page_count <= hi by {
             let b = interval(*g,j);
@@ -269,8 +303,8 @@ pub fn audit_pte_agreement(rl: &RegionList, view: cap_pt::View, ft: FrameType,
 
 pub struct StaticFrames {
     // Text, GDT, IDT, entry stack, three IST stacks. All addresses are PFNs.
-    pub kpti: [u64; 7],
-    pub tables: u64,
+    pub kpti: [u32; 7],
+    pub tables: u32,
 }
 
 pub open spec fn slots(g: Option<&AttemptPageGrantV2>) -> int {
@@ -282,14 +316,14 @@ pub open spec fn slots(g: Option<&AttemptPageGrantV2>) -> int {
 
 #[inline]
 fn slot_count(g: Option<&AttemptPageGrantV2>) -> (n: usize)
-    ensures n == slots(g), n <= 28,
+    ensures n == slots(g), n <= 44,
 {
     match g {
         None => 8,
         Some(a) => {
-            if a.dom_id != beat_pub_v2::DOM_V1L || a.ro_in_count > 8 || a.rw_out_count > 12
-                || a.ro_in_count + a.rw_out_count > 16
-                || a.declared_out_count > 8 || a.declared_out_count > a.rw_out_count
+            if a.dom_id != beat_pub_v2::DOM_V1L || a.ro_in_count > 16 || a.rw_out_count > 16
+                || a.ro_in_count + a.rw_out_count > 32
+                || a.declared_out_count > 16 || a.declared_out_count > a.rw_out_count
                 || a.expected_nrows > 4096 { return 0; }
             12 + a.ro_in_count + a.rw_out_count
         },
@@ -300,11 +334,11 @@ pub open spec fn span(s: &StaticFrames, g: Option<&AttemptPageGrantV2>, i: int)
     -> (PageRange, FrameType)
 {
     if i < 7 {
-        (PageRange { base_pfn: s.kpti@[i], page_count: 1 },
+        (PageRange { elem: beat_pub_v2::ElemType::I64, base_pfn: s.kpti@[i], page_count: 1 },
          if i == 0 { FrameType::KptiText } else if i < 3 { FrameType::KptiRo }
          else { FrameType::KptiRw })
     } else if i == 7 {
-        (PageRange { base_pfn: s.tables, page_count: 11 }, FrameType::PageTable)
+        (PageRange { elem: beat_pub_v2::ElemType::I64, base_pfn: s.tables, page_count: 11 }, FrameType::PageTable)
     } else {
         let a = *(g->Some_0);
         (interval(a,i-8), super::grant::kind(a,i-8))
@@ -318,11 +352,11 @@ fn slot(s: &StaticFrames, g: Option<&AttemptPageGrantV2>, i: usize)
     ensures result == span(s,g,i as int),
 {
     if i < 7 {
-        (PageRange { base_pfn: s.kpti[i], page_count: 1 },
+        (PageRange { elem: beat_pub_v2::ElemType::I64, base_pfn: s.kpti[i], page_count: 1 },
          if i == 0 { FrameType::KptiText } else if i < 3 { FrameType::KptiRo }
          else { FrameType::KptiRw })
     } else if i == 7 {
-        (PageRange { base_pfn: s.tables, page_count: 11 }, FrameType::PageTable)
+        (PageRange { elem: beat_pub_v2::ElemType::I64, base_pfn: s.tables, page_count: 11 }, FrameType::PageTable)
     } else {
         let a = g.unwrap();
         let j = i - 8;
@@ -367,9 +401,38 @@ pub fn lookup_v1l_ft(s: &StaticFrames, g: Option<&AttemptPageGrantV2>, p: u64) -
     {
         n -= 1;
         let (r, ft) = slot(s,g,n);
-        if p >= r.base_pfn && p - r.base_pfn < r.page_count as u64 { return ft; }
+        if p >= r.base_pfn as u64 && p - (r.base_pfn as u64) < r.page_count as u64 { return ft; }
     }
     FrameType::Unused
+}
+
+// A2. Above the chosen slot every later interval misses the frame.
+// The proof does not rely on an ordering between the two halves.
+proof fn at_region(s: &StaticFrames, g: &AttemptPageGrantV2, i: int, n: int, p: u64)
+    requires counts(*g), g.dom_id == beat_pub_v2::DOM_V1L,
+        beat_pub_v2::spec_ranges_disjoint(*g), 4 <= i < n <= total(*g), inside(interval(*g,i),p),
+    ensures prefix(s,Some(g),8+n,p) == super::grant::kind(*g,i),
+    decreases n-i,
+{
+    assert(span(s,Some(g),8+n-1) == (interval(*g,n-1),super::grant::kind(*g,n-1)));
+    if i < n-1 {
+        assert(beat_pub_v2::apart(interval(*g,i),interval(*g,n-1)));
+        at_region(s,g,i,n-1,p);
+    }
+}
+
+pub proof fn lemma_a2_half_agrees(s: &StaticFrames, g: &AttemptPageGrantV2, h: &AttemptPageGrantV2,
+    geom: beat_pub_v2::PoolGeom, write: bool, i: int, p: u64)
+    requires counts(*g), g.dom_id == beat_pub_v2::DOM_V1L, beat_pub_v2::layout(geom,*g),
+        beat_pub_v2::bounded(*g), beat_pub_v2::spec_ranges_disjoint(*g),
+        *h == super::grant::half(*g,write), 4 <= i < total(*h), inside(interval(*h,i),p),
+    ensures spec_v1l_ft(s,Some(h),p) == spec_v1l_ft(s,Some(g),p),
+{
+    super::grant::project(*g,write,geom);
+    let j = if write { i+g.ro_in_count } else { i };
+    assert(interval(*h,i) == interval(*g,j));
+    at_region(s,h,i,total(*h),p);
+    at_region(s,g,j,total(*g),p);
 }
 
 // The maximal boot layout also reserves every spare pool page as Unused.
@@ -383,8 +446,8 @@ pub fn build_v1l_regions(rl: &mut RegionList, s: &StaticFrames,
     let count = slot_count(g);
     if count == 0 { return false; }
     if spare.page_count != 0 {
-        let Some(end) = spare.base_pfn.checked_add(spare.page_count as u64) else { return false; };
-        if !rl.add_region(spare.base_pfn,end,FrameType::Unused) { return false; }
+        let Some(end) = (spare.base_pfn as u64).checked_add(spare.page_count as u64) else { return false; };
+        if !rl.add_region(spare.base_pfn as u64,end,FrameType::Unused) { return false; }
     }
     let mut i = 0usize;
     while i < count
@@ -393,8 +456,8 @@ pub fn build_v1l_regions(rl: &mut RegionList, s: &StaticFrames,
         decreases count-i,
     {
         let (r, ft) = slot(s,g,i);
-        let Some(end) = r.base_pfn.checked_add(r.page_count as u64) else { return false; };
-        if !rl.add_region(r.base_pfn,end,ft) { return false; }
+        let Some(end) = (r.base_pfn as u64).checked_add(r.page_count as u64) else { return false; };
+        if !rl.add_region(r.base_pfn as u64,end,ft) { return false; }
         assert forall|p: u64| #[trigger] rl.ft_at(p) == prefix(s,g,i+1,p) by {
             if inside(r,p) { assert(rl.ft_at(p) == ft); }
         }
@@ -652,13 +715,13 @@ impl V1LCodeCache {
         if !self.linked || c >= V1L_CODE_SLOTS || !can_map_chunk(&self.slots[c])
             || c >= self.chunk_count || d.program_ver != self.program_ver
             || !same_program(&d.program_digest, &self.program_digest)
-            || d.grant.dom_id != DOM_V1L || d.grant.code_pfn > MAX_PFN_39 - 8 {
+            || d.grant.dom_id != DOM_V1L || d.grant.code_pfn as u64 > MAX_PFN_39 - 8 {
             return None;
         }
         let view = cap_pt::View::Domain { dom: DOM_V1L };
         let ft = FrameType::UserCode { dom: DOM_V1L };
         proof { cap_pt::lemma_global_wx(view,ft); }
-        let pte = encode_canonical_pte(d.grant.code_pfn + c as u64, allowed_rights(view, ft));
+        let pte = encode_canonical_pte(d.grant.code_pfn as u64 + c as u64, allowed_rights(view, ft));
         assert(self.authenticated(c as int));
         assert(self.bound(*d));
         assert(code_rights().executable && code_rights().present && !code_rights().writable);

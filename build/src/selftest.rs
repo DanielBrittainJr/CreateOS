@@ -259,8 +259,8 @@ const CANARIES: [Canary; 34] = [
         target: "begin_attempt_v2",
         diagnostic: "postcondition not satisfied",
         auxiliary: 2,
-        edits: &[("begin_attempt_v2", "if self.owner[m] != OWNER_FREE { return Err(PubErrV2::BlockBusy); }",
-            "if self.owner[m] != OWNER_FREE { return Ok(AttemptCapV2 { auth_gen: b.auth_gen, pub_id: b.pub_id, attempt_id: b.attempt_id + 1, geom: h, desc: d, phase: AttemptPhaseV2::Pending }); }")],
+        edits: &[("begin_attempt_v2", "if self.owner[m] != 0 { return Err(PubErrV2::BlockBusy); }",
+            "if self.owner[m] != 0 { return Ok(AttemptCapV2 { auth_gen: b.auth_gen, pub_id: b.pub_id, attempt_id: b.attempt_id + 1, geom: h, desc: d, phase: AttemptPhaseV2::Pending }); }")],
     },
     Canary {
         name: "M13",
@@ -323,8 +323,8 @@ const CANARIES: [Canary; 34] = [
         target: "check_out_lens",
         diagnostic: "postcondition not satisfied",
         auxiliary: 1,
-        edits: &[("check_out_lens", "if r.out_lens[j] > g.region_lens[region] { return false; }",
-            "if r.out_lens[j] > g.region_lens[region] { return true; }")],
+        edits: &[("check_out_lens", "if r.out_lens[j] > g.region_lens[region] as usize { return false; }",
+            "if r.out_lens[j] > g.region_lens[region] as usize { return true; }")],
     },
     Canary {
         name: "M20",

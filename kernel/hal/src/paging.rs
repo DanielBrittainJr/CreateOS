@@ -1412,9 +1412,10 @@ use beat_pub_v2::{AttemptCapV2, AttemptDescriptorV2, AttemptPageGrantV2, PageRan
     V1L_BLOCKS, V1L_BLOCK_PAGES, MAX_V1L_ROWS, V1L_CODE_SLOTS};
 use system_isolation_v2::resident::V1LCodeCache;
 use crate::types::V1LCacheError;
-use beat_pub_v2::{ExitV2, SnapViewV2, region_of};
+use beat_pub_v2::{ExitV2, IngressCapV2, ElemType, region_of, MAX_LOGICAL_REGIONS, MAX_SNAP_BLOCKS};
 static V1L_CODE_CACHE: crate::KCell<V1LCodeCache> = crate::KCell::new();
 const V1L_PAGE_COUNT: usize = V1L_CODE_SLOTS + 3 + POOL_PAGES;
+const _: () = assert!(V1L_BLOCKS <= 64);
 const V1L_VIEW: View = View::Domain { dom: DOM_V1L };
 const POOL_PAGES: usize = V1L_BLOCKS * V1L_BLOCK_PAGES as usize;
 
@@ -1425,8 +1426,8 @@ struct ScalarOutPageV2 {
     scalar_export: i64,
     fuel_exhausted: u64,
     regs: [i64; 32],
-    active_lens: [u64; 16],
-    reserved: [u64; 462],
+    active_lens: [u64; MAX_LOGICAL_REGIONS],
+    reserved: [u64; 446],
 }
 
 #[repr(C, align(4096))]
@@ -1443,7 +1444,7 @@ static mut V1L_PAGES: V1LPages = V1LPages {
     ctx: Page4K([0; 4096]),
     scalar: ScalarOutPageV2 {
         scalar_export: 0, fuel_exhausted: 0, regs: [0; 32],
-        active_lens: [0; 16], reserved: [0; 462],
+        active_lens: [0; MAX_LOGICAL_REGIONS], reserved: [0; 446],
     },
     pool: [const { Page4K([0; 4096]) }; POOL_PAGES],
 };
@@ -1453,6 +1454,8 @@ struct AttemptCtxV1L {
     region_ptrs: [u64; 16],
     scalar_out_ptr: u64,
     region_lens: [u64; 16],
+    high_ptrs: [u64; 16],
+    high_lens: [u64; 16],
 }
 const _: () = {
     assert!(core::mem::size_of::<ScalarOutPageV2>() == 4096);
@@ -1460,16 +1463,18 @@ const _: () = {
     assert!(core::mem::offset_of!(ScalarOutPageV2, fuel_exhausted) == 8);
     assert!(core::mem::offset_of!(ScalarOutPageV2, regs) == 16);
     assert!(core::mem::offset_of!(ScalarOutPageV2, active_lens) == 272);
-    assert!(core::mem::offset_of!(ScalarOutPageV2, reserved) == 400);
+    assert!(core::mem::offset_of!(ScalarOutPageV2, reserved) == 528);
     assert!(core::mem::offset_of!(V1LPages, scalar) == 10 * 4096);
-    assert!(core::mem::size_of::<AttemptCtxV1L>() == 264);
+    assert!(core::mem::size_of::<AttemptCtxV1L>() == 520);
+    assert!(core::mem::offset_of!(AttemptCtxV1L, high_ptrs) == 264);
+    assert!(core::mem::offset_of!(AttemptCtxV1L, high_lens) == 392);
     assert!(core::mem::offset_of!(AttemptCtxV1L, scalar_out_ptr) == 128);
     assert!(core::mem::offset_of!(AttemptCtxV1L, region_lens) == 136);
-    assert!(V1L_CODE_SLOTS == 8 && V1L_PAGE_COUNT == 235 && V1L_PAGE_COUNT <= 4*64);
-    assert!(core::mem::size_of::<V1LPages>() == 235 * 4096);
+    assert!(V1L_CODE_SLOTS == 8 && V1L_PAGE_COUNT == 395 && V1L_PAGE_COUNT <= 7*64);
+    assert!(core::mem::size_of::<V1LPages>() == 395 * 4096);
     assert!(core::mem::offset_of!(V1LPages, pool) == 11 * 4096);
     assert!(core::mem::offset_of!(DomainPtSet, usr_pt) == 10 * 4096);
-    assert!(V1L_BLOCK_PAGES == 8 && MAX_V1L_ROWS == 4096 && V1L_BLOCKS == 28);
+    assert!(V1L_BLOCK_PAGES == 8 && MAX_V1L_ROWS == 4096 && V1L_BLOCKS == 48);
     assert!(core::mem::offset_of!(DomainPtSet, sup_pdpt) == 4096);
     assert!(core::mem::offset_of!(DomainPtSet, usr_pdpt) == 8 * 4096);
     assert!(core::mem::offset_of!(DomainPtSet, usr_pd) == 9 * 4096);
@@ -1644,9 +1649,9 @@ pub(crate) unsafe fn v1l_pool_geometry() -> PoolGeom {
 }
 
 fn v1l_range(d: &AttemptDescriptorV2, r: usize) -> Option<(PageRange, bool)> {
-    if r >= 16 { return None; }
-    let bit = 1u16 << r;
-    let rank = |mask: u16| (mask & (bit - 1)).count_ones() as usize;
+    if r >= MAX_LOGICAL_REGIONS { return None; }
+    let bit = 1u32 << r;
+    let rank = |mask: u32| (mask & (bit - 1)).count_ones() as usize;
     if d.ro_mask & bit != 0 {
         Some((d.grant.ro_in[rank(d.ro_mask)], false))
     } else if d.rw_mask & bit != 0 {
@@ -1660,24 +1665,24 @@ unsafe fn v1l_check_grant(cap: &AttemptCapV2) {
     let g = &d.grant;
     let h = v1l_pool_geometry();
     let b = v1l_code() >> 12;
-    if h != cap.geom() || g.dom_id != DOM_V1L || g.code_pfn != b || g.stack_pfn != b+8
-        || g.ctx_pfn != b+9 || g.scalar_out_pfn != b+10 || h.base_pfn != b+11
+    if h != cap.geom() || g.dom_id != DOM_V1L || g.code_pfn as u64 != b || g.stack_pfn as u64 != b+8
+        || g.ctx_pfn as u64 != b+9 || g.scalar_out_pfn as u64 != b+10 || h.base_pfn != b+11
         || g.expected_nrows > MAX_V1L_ROWS || beat_pub_v2::validate_grant_v2(h, d).is_err()
     {
         fatal_halt("FATAL: V1L grant geometry or masks\n");
     }
     // Distinct aligned block numbers imply pairwise disjoint page intervals.
-    let mut occupied = 0u32;
-    for r in 0..16 {
+    let mut occupied = 0u64;
+    for r in 0..MAX_LOGICAL_REGIONS {
         if let Some((a, _)) = v1l_range(d, r) {
-            let delta = a.base_pfn.wrapping_sub(h.base_pfn);
-            let n = g.region_lens[r];
+            let delta = (a.base_pfn as u64).wrapping_sub(h.base_pfn);
+            let n = g.region_lens[r] as usize;
             if delta >= POOL_PAGES as u64 || delta % V1L_BLOCK_PAGES != 0
                 || n > MAX_V1L_ROWS || a.page_count as usize != n.div_ceil(512).max(1)
             {
                 fatal_halt("FATAL: V1L range shape\n");
             }
-            let bit = 1u32 << (delta / V1L_BLOCK_PAGES);
+            let bit = 1u64 << (delta / V1L_BLOCK_PAGES);
             if occupied & bit != 0 { fatal_halt("FATAL: V1L block overlap\n"); }
             occupied |= bit;
         } else if g.region_lens[r] != 0 {
@@ -1699,28 +1704,26 @@ unsafe fn v1l_kpti() -> [(u64, FrameType); 7] {
 }
 
 #[inline(never)]
-unsafe fn populate_v1l_region_list(rl: &mut RegionList, active: Option<&AttemptCapV2>) -> usize {
+unsafe fn populate_v1l_region_list(rl: &mut RegionList, active: Option<&AttemptCapV2>, write: bool) -> usize {
     let mut add = |p, n, ft| {
         if !rl.add_region(p, p+n, ft) { fatal_halt("FATAL: V1L RegionList\n"); }
     };
     for (pa, ft) in v1l_kpti() { add(pa >> 12, 1, ft); }
     add(ptr::addr_of!(V1L_PT) as u64 >> 12, 11, FrameType::PageTable);
-    let Some(cap) = active else { return 7; };
+    let Some(cap) = active else { return 0; };
     let g = cap.grant();
     let column = |w| FrameType::Column {
         owner: if w { DOM_V1L } else { MAX_DOMAINS }, readers_mask: 1 << DOM_V1L,
     };
-    add(g.code_pfn, V1L_CODE_SLOTS as u64, FrameType::UserCode { dom: DOM_V1L });
-    add(g.stack_pfn, 1, FrameType::UserStack { dom: DOM_V1L });
-    add(g.ctx_pfn, 1, column(false));
-    add(g.scalar_out_pfn, 1, column(true));
-    let mut expected = 10; // KPTI + stack, context and scalar. PT[0] is still absent.
-    for (list, writable) in [(g.ro_in.get(..g.ro_in_count).unwrap(), false),
-                             (g.rw_out.get(..g.rw_out_count).unwrap(), true)] {
-        for a in list {
-            add(a.base_pfn, a.page_count as u64, column(writable));
-            expected += a.page_count as usize;
-        }
+    add(g.code_pfn as u64, V1L_CODE_SLOTS as u64, FrameType::UserCode { dom: DOM_V1L });
+    add(g.stack_pfn as u64, 1, FrameType::UserStack { dom: DOM_V1L });
+    add(g.ctx_pfn as u64, 1, column(false));
+    add(g.scalar_out_pfn as u64, 1, column(true));
+    let mut expected = if write { 0 } else { 3 };
+    let list = if write { g.rw_out.get(..g.rw_out_count).unwrap() } else { g.ro_in.get(..g.ro_in_count).unwrap() };
+    for a in list {
+        add(a.base_pfn as u64, a.page_count as u64, column(write));
+        expected += a.page_count as usize;
     }
     expected
 }
@@ -1737,12 +1740,19 @@ unsafe fn v1l_table(e: u64, flags: u64, seen: &mut u16) -> *const PageTable {
     pa as *const PageTable
 }
 
+// Choose the pass by virtual index, never by the untrusted frame.
+fn rw_slot(active: Option<&AttemptCapV2>, i: usize) -> bool {
+    (8..296).contains(&i) && active.is_some_and(|c| c.desc().rw_mask & (1u32 << ((i-8)/9)) != 0)
+}
+
 #[inline(never)]
 unsafe fn audit_domain_pml4_exhaustive_v1l(
     root: *const PageTable, rl: &RegionList, neg: &[u64; 6], fb: u64, expected: usize,
+    active: Option<&AttemptCapV2>, write: bool,
 ) {
-    let mut seen = [0u64; 4];
+    let mut seen = [0u64; 7];
     let mut kpti = [0u64; 8];
+    let mut judged = 0usize;
     let mut nk = 0usize;
     let mut leaves = 0usize;
     let mut tables = 1u16;
@@ -1774,10 +1784,12 @@ unsafe fn audit_domain_pml4_exhaustive_v1l(
                     let e = ptr::read_volatile((*pt).0.as_ptr().add(i1));
                     if e == 0 { continue; }
                     let p = (e & PHYS_ADDR_MASK_4K) >> 12;
-                    if (t..t+11).contains(&p) || !audit_pte_for_view(rl, V1L_VIEW, p, e) || e & 1 == 0 {
+                    let mine = i4 != 2 || rw_slot(active, i1) == write;
+                    if (t..t+11).contains(&p) || (mine && !audit_pte_for_view(rl, V1L_VIEW, p, e)) || e & 1 == 0 {
                         fatal_halt("FATAL: V1L leaf rights or table alias\n");
                     }
                     if i4 == 2 {
+                        judged += mine as usize;
                         let index = p.wrapping_sub(b) as usize;
                         if index < V1L_CODE_SLOTS || index >= V1L_PAGE_COUNT || seen[index / 64] & (1 << (index % 64)) != 0 {
                             fatal_halt("FATAL: V1L foreign or repeated user PFN\n");
@@ -1801,7 +1813,7 @@ unsafe fn audit_domain_pml4_exhaustive_v1l(
         }
         if leaves == before4 { fatal_halt("FATAL: V1L empty PDPT\n"); }
     }
-    if leaves != expected || nk != 7 { fatal_halt("FATAL: V1L leaf count\n"); }
+    if judged != expected || nk != 7 { fatal_halt("FATAL: V1L leaf count\n"); }
     for &pa in neg {
         let got = lookup_pte_in_pml4(root, pa);
         if got != 0 || !audit_pte_for_view(rl, V1L_VIEW, pa >> 12, got) {
@@ -1819,13 +1831,13 @@ fn v1l_leaf(i: usize, d: &AttemptDescriptorV2) -> Option<u64> {
     match i {
         // Only map_chunk may install a cache leaf, after both map auditors.
         0 => None,
-        2 => Some(g.stack_pfn),
-        4 => Some(g.ctx_pfn),
-        6 => Some(g.scalar_out_pfn),
-        8..=151 => {
+        2 => Some(g.stack_pfn as u64),
+        4 => Some(g.ctx_pfn as u64),
+        6 => Some(g.scalar_out_pfn as u64),
+        8..=295 => {
             let (a, _) = v1l_range(d, (i - 8) / 9)?;
             let k = (i - 8) % 9;
-            (k < a.page_count as usize).then_some(a.base_pfn + k as u64)
+            (k < a.page_count as usize).then_some(a.base_pfn as u64 + k as u64)
         }
         _ => None,
     }
@@ -1842,8 +1854,8 @@ fn reset_v1l_list(slot: &mut Option<RegionList>) -> &mut RegionList {
 
 unsafe fn v1l_frames() -> StaticFrames {
     StaticFrames {
-        kpti: v1l_kpti().map(|(pa, _)| pa >> 12),
-        tables: ptr::addr_of!(V1L_PT) as u64 >> 12,
+        kpti: v1l_kpti().map(|(pa, _)| u32::try_from(pa >> 12).ok().unwrap()),
+        tables: u32::try_from(ptr::addr_of!(V1L_PT) as u64 >> 12).ok().unwrap(),
     }
 }
 
@@ -1852,32 +1864,36 @@ unsafe fn v1l_boot_witness() {
     let s = v1l_frames();
     let b = v1l_code() >> 12;
     let pool = v1l_pool_geometry().base_pfn;
-    if pool != b + 11 || b + V1L_PAGE_COUNT as u64 > cap_pt::MAX_PFN_39 || s.tables + 11 > cap_pt::MAX_PFN_39 {
+    if pool != b + 11 || b + V1L_PAGE_COUNT as u64 > cap_pt::MAX_PFN_39 || s.tables as u64 + 11 > cap_pt::MAX_PFN_39 {
         fatal_halt("FATAL: V1L static bounds\n");
     }
-    // All sixteen logical ranges at maximum length, then the unused
-    // twelve-block reserve. Together they cover every pool frame.
-    let block = |i: usize| PageRange { base_pfn: pool + 8 * i as u64, page_count: 8 };
+    let block = |i: usize| PageRange { elem: ElemType::I64, base_pfn: pool as u32 + 8 * i as u32, page_count: 8 };
+    let code = b as u32;
     let g = AttemptPageGrantV2 {
-        dom_id: DOM_V1L, code_pfn: b, stack_pfn: b+8, ctx_pfn: b+9, scalar_out_pfn: b+10,
-        ro_in: core::array::from_fn(|i| if i < 4 { block(i) }
-            else { PageRange { base_pfn: 0, page_count: 0 } }), ro_in_count: 4,
-        rw_out: core::array::from_fn(|i| block(4+i)), rw_out_count: 12,
-        declared_out_count: 4, expected_nrows: MAX_V1L_ROWS, region_lens: [MAX_V1L_ROWS; 16],
+        dom_id: DOM_V1L, code_pfn: code, stack_pfn: code+8, ctx_pfn: code+9, scalar_out_pfn: code+10,
+        ro_in: core::array::from_fn(block), ro_in_count: 16,
+        rw_out: core::array::from_fn(|i| block(32+i)), rw_out_count: 16,
+        declared_out_count: 16, expected_nrows: MAX_V1L_ROWS, region_lens: [MAX_V1L_ROWS as u16; MAX_LOGICAL_REGIONS],
     };
-    let spare = PageRange { base_pfn: pool + 16*8, page_count: 12*8 };
     V1L_SLOW_LIST.with(|slot| {
-        let rl = reset_v1l_list(slot);
-        if !build_v1l_regions(rl, &s, Some(&g), spare) || rl.count() != 29 {
-            fatal_halt("FATAL: V1L maximal RegionList overlap or bounds\n");
-        }
-        // Exercise both implementations on the real physical layout, including
-        // the reserved pool tail. The verified builder covers all other PFNs too.
-        for p in s.kpti.into_iter().chain(s.tables..s.tables+11).chain(b..b+V1L_PAGE_COUNT as u64) {
-            let ft = lookup_v1l_ft(&s, Some(&g), p);
-            let pte = encode_canonical_pte(p, allowed_rights(V1L_VIEW, ft));
-            if rl.lookup(p) != ft || !audit_pte_agreement(rl, V1L_VIEW, ft, p, pte) {
-                fatal_halt("FATAL: V1L maximal lookup mismatch\n");
+        for write in [false, true] {
+            let h = system_isolation_v2::grant::select_half(&g,write);
+            let spare = PageRange { page_count: if write { 0 } else { 16*8 }, ..block(16) };
+            let rl = reset_v1l_list(slot);
+            if !build_v1l_regions(rl,&s,Some(&h),spare) || rl.count() != if write { 28 } else { 29 } {
+                fatal_halt("FATAL: V1L maximal RegionList overlap or bounds\n");
+            }
+            for p in s.kpti.into_iter().chain(s.tables..s.tables+11).map(u64::from).chain(b..b+V1L_PAGE_COUNT as u64) {
+                let other = if write { pool..pool+128 } else { pool+256..pool+384 };
+                let ft = lookup_v1l_ft(&s,Some(&g),p);
+                let pte = encode_canonical_pte(p,allowed_rights(V1L_VIEW,ft));
+                if other.contains(&p) {
+                    if rl.lookup(p) != FrameType::Unused || audit_pte_for_view(rl,V1L_VIEW,p,pte) {
+                        fatal_halt("FATAL: V1L cross-half leaf\n");
+                    }
+                } else if rl.lookup(p) != ft || !audit_pte_agreement(rl,V1L_VIEW,ft,p,pte) {
+                    fatal_halt("FATAL: V1L maximal lookup mismatch\n");
+                }
             }
         }
     });
@@ -1913,7 +1929,7 @@ unsafe fn audit_v1l_fast(active: Option<&AttemptCapV2>) -> usize {
 
     let s = v1l_frames();
     let b = v1l_code() >> 12;
-    let mut seen = [0u64; 4];
+    let mut seen = [0u64; 7];
     let mut leaves = 0usize;
     for i in 0..512 {
         let actual = ptr::read_volatile(ptr::addr_of!(V1L_PT.usr_pt.0[i]));
@@ -1921,7 +1937,7 @@ unsafe fn audit_v1l_fast(active: Option<&AttemptCapV2>) -> usize {
             None => if actual != 0 { fatal_halt("FATAL: V1L nonzero guard or inactive leaf\n"); },
             Some((cap, p)) => {
                 let k = p.wrapping_sub(b) as usize;
-                if k < V1L_CODE_SLOTS || k >= V1L_PAGE_COUNT || p.wrapping_sub(s.tables) < 11 || seen[k/64] & (1 << (k%64)) != 0 {
+                if k < V1L_CODE_SLOTS || k >= V1L_PAGE_COUNT || p.wrapping_sub(s.tables as u64) < 11 || seen[k/64] & (1 << (k%64)) != 0 {
                     fatal_halt("FATAL: V1L foreign, table or repeated user frame\n");
                 }
                 seen[k/64] |= 1 << (k%64);
@@ -1950,17 +1966,22 @@ unsafe fn audit_v1l(active: Option<&AttemptCapV2>, lapic: u64, fb: u64, differen
     let leaves = audit_v1l_fast(active);
     if differential {
         V1L_SLOW_LIST.with(|slot| {
-            let rl = reset_v1l_list(slot);
-            audit_v1l_slow(rl, active, lapic, fb, leaves);
+            let mut judged = 0;
+            let mut passes = 0;
+            for write in [false, true] {
+                let rl = reset_v1l_list(slot);
+                judged += audit_v1l_slow(rl, active, lapic, fb, write);
+                passes |= if write { 2 } else { 1 };
+            }
+            if passes != 3 || judged != leaves { fatal_halt("FATAL: V1L differential leaf count\n"); }
         });
     }
 }
 
 #[inline(never)]
 unsafe fn audit_v1l_slow(rl: &mut RegionList, active: Option<&AttemptCapV2>,
-                         lapic: u64, fb: u64, fast_leaves: usize) {
-    let expected = populate_v1l_region_list(rl, active);
-    if expected != 7 + fast_leaves { fatal_halt("FATAL: V1L differential leaf count\n"); }
+                         lapic: u64, fb: u64, write: bool) -> usize {
+    let expected = populate_v1l_region_list(rl, active, write);
     let root = ptr::addr_of!(V1L_PT.pml4);
     let neg = [ptr::addr_of!(KERNEL_SECRET_PAGE) as u64, ptr::addr_of!(COL_A_PAGE) as u64,
         ptr::addr_of!(COL_B_PAGE) as u64, lapic, ptr::addr_of!(DOM2_COL_PAGE) as u64,
@@ -1969,10 +1990,11 @@ unsafe fn audit_v1l_slow(rl: &mut RegionList, active: Option<&AttemptCapV2>,
     if ptr::read_volatile(ptr::addr_of!(V1L_PT.pml4.0[2])) != link {
         fatal_halt("FATAL: V1L root link\n");
     }
-    audit_domain_pml4_exhaustive_v1l(root, rl, &neg, fb, expected);
+    audit_domain_pml4_exhaustive_v1l(root, rl, &neg, fb, expected, active, write);
     let s = v1l_frames();
     for i in 0..512 {
         let actual = ptr::read_volatile(ptr::addr_of!(V1L_PT.usr_pt.0[i]));
+        if rw_slot(active, i) != write { continue; }
         let want = match active.and_then(|cap| v1l_leaf(i, cap.desc()).map(|p| (cap,p))) {
             Some((cap,p)) => {
                 let rights = cap.planned_ring3_rights_for_pfn(p);
@@ -1989,35 +2011,55 @@ unsafe fn audit_v1l_slow(rl: &mut RegionList, active: Option<&AttemptCapV2>,
             fatal_halt("FATAL: V1L unexpected leaf or guard\n");
         }
     }
+    expected
 }
 
 unsafe fn v1l_zero_pages(p: *mut u64, pages: usize) {
     for i in 0..pages * 512 { ptr::write_volatile(p.add(i), 0); }
 }
 
-pub(crate) unsafe fn v1l_init(view: &SnapViewV2, init: impl Fn(usize, usize) -> i64, lapic: u64, fb: u64) {
+// Byte bounds are checked before a single tail byte is touched. Use aligned
+// full words for the bulk, leaving a byte loop for an unaligned prefix.
+unsafe fn clear_tail(a: PageRange, rows: usize) {
+    let base = ((a.base_pfn as u64) << 12) as *mut u8;
+    let mut offset = rows * a.elem.bytes();
+    let end = a.page_count as usize * 4096;
+    if offset > end { fatal_halt("FATAL: V1L prefix bounds\n"); }
+    while offset % 8 != 0 { ptr::write_volatile(base.add(offset), 0); offset += 1; }
+    while offset < end { ptr::write_volatile(base.add(offset).cast::<u64>(), 0); offset += 8; }
+}
+
+#[inline(never)]
+pub(crate) unsafe fn v1l_ingress(cap: &IngressCapV2, init: impl Fn(usize, usize) -> i64, lapic: u64, fb: u64) {
     audit_v1l(None, lapic, fb, true);
-    if !v1l_detached() { fatal_halt("FATAL: V1L install\n"); }
-    let pool = ptr::addr_of_mut!(V1L_PAGES.pool).cast::<i64>();
-    // types.rs has checked the publisher generation, geometry and page counts.
-    for c in 0..view.nblocks as usize {
-        let col = pool.add(view.blocks[c] as usize * MAX_V1L_ROWS);
-        v1l_zero_pages(col.cast(), view.out[c].page_count as usize);
-        for j in 0..view.lens[c] as usize { ptr::write_volatile(col.add(j), init(c,j)); }
+    if !v1l_detached() { fatal_halt("FATAL: V1L linked ingress\n"); }
+    let d = cap.desc();
+    for c in 0..d.grant.declared_out_count {
+        let a = d.grant.rw_out[c];
+        let n = d.grant.region_lens[region_of(d.rw_mask,c)] as usize;
+        let col = ((a.base_pfn as u64) << 12) as *mut i64;
+        for j in 0..n { ptr::write_volatile(col.add(j), init(c,j)); }
+        clear_tail(a, n);
+        // Check the physical bytes before the caller can publish this ingress.
+        for j in n*a.elem.bytes()..a.page_count as usize*4096 {
+            if ptr::read_volatile(col.cast::<u8>().add(j)) != 0 {
+                fatal_halt("FATAL: V1L ingress tail\n");
+            }
+        }
     }
 }
 
 pub(crate) unsafe fn v1l_copy_region(cap: &AttemptCapV2, r: usize, dst: &mut [i64]) {
     let Some((a, false)) = v1l_range(cap.desc(), r) else { fatal_halt("FATAL: V1L input\n"); };
-    if dst.len() != cap.grant().region_lens[r] { fatal_halt("FATAL: V1L copy length\n"); }
-    let src = (a.base_pfn << 12) as *const i64;
+    if dst.len() != cap.grant().region_lens[r] as usize { fatal_halt("FATAL: V1L copy length\n"); }
+    let src = ((a.base_pfn as u64) << 12) as *const i64;
     for (i, v) in dst.iter_mut().enumerate() { *v = ptr::read_volatile(src.add(i)); }
 }
 
 pub(crate) unsafe fn v1l_region_matches(cap: &AttemptCapV2, r: usize, src: &[i64]) -> bool {
     let Some((a, writable)) = v1l_range(cap.desc(), r) else { return false; };
-    let p = (a.base_pfn << 12) as *const i64;
-    if src.len() != cap.grant().region_lens[r] { return false; }
+    let p = ((a.base_pfn as u64) << 12) as *const i64;
+    if src.len() != cap.grant().region_lens[r] as usize { return false; }
     for (j, &v) in src.iter().enumerate() {
         if ptr::read_volatile(p.add(j)) != v { return false; }
     }
@@ -2043,10 +2085,10 @@ pub(crate) unsafe fn v1l_regs_match(expected: &[i64; 32]) -> bool {
 // Ring 3 has exited. Keep only one volatile sample of each untrusted field.
 // Do not modify any candidate until the entire set has passed validation.
 #[inline(never)]
-pub(crate) unsafe fn v1l_collect(cap: &AttemptCapV2, clean: bool) -> (ExitV2, [usize; 8]) {
+pub(crate) unsafe fn v1l_collect(cap: &AttemptCapV2, clean: bool) -> (ExitV2, [usize; MAX_SNAP_BLOCKS]) {
     let g = cap.grant();
     let fuel = ptr::read_volatile(ptr::addr_of!(V1L_PAGES.scalar.fuel_exhausted));
-    let mut out_lens = [0usize; 8];
+    let mut out_lens = [0usize; MAX_SNAP_BLOCKS];
     let mut valid = true;
     for j in 0..g.declared_out_count {
         let r = region_of(cap.desc().rw_mask, j);
@@ -2055,7 +2097,7 @@ pub(crate) unsafe fn v1l_collect(cap: &AttemptCapV2, clean: bool) -> (ExitV2, [u
         out_lens[j] = n as usize;
     }
     // Check the reserved words before erasure, including on failed exits.
-    for i in 0..462 {
+    for i in 0..446 {
         valid &= ptr::read_volatile(ptr::addr_of!(V1L_PAGES.scalar.reserved[i])) == 0;
     }
     let exit = if fuel != 0 {
@@ -2069,10 +2111,7 @@ pub(crate) unsafe fn v1l_collect(cap: &AttemptCapV2, clean: bool) -> (ExitV2, [u
         // even complete excess pages, using only the validated stack copy.
         for j in 0..g.declared_out_count {
             let range = g.rw_out[j];
-            let base = (range.base_pfn << 12) as *mut i64;
-            for i in out_lens[j]..range.page_count as usize * 512 {
-                ptr::write_volatile(base.add(i), 0);
-            }
+            clear_tail(range, out_lens[j]);
         }
         ExitV2::Clean { nrows: g.expected_nrows, ncols: g.declared_out_count, scalar: v1l_scalar() }
     };
@@ -2089,20 +2128,25 @@ pub(crate) unsafe fn v1l_map(cap: &AttemptCapV2, lapic: u64, fb: u64, differenti
     v1l_zero_pages(ptr::addr_of_mut!(V1L_PAGES.stack).cast(), 1);
     v1l_zero_pages(ptr::addr_of_mut!(V1L_PAGES.scalar).cast(), 1);
     let d = cap.desc();
-    for r in 0..16 {
+    for r in 0..MAX_LOGICAL_REGIONS {
         ptr::write_volatile(ptr::addr_of_mut!(V1L_PAGES.scalar.active_lens[r]), d.grant.region_lens[r] as u64);
     }
-    let mut ctx = AttemptCtxV1L {
-        region_ptrs: [0; 16], scalar_out_ptr: USER_CODE_VA + 0x6000, region_lens: [0; 16],
-    };
-    for r in 0..16 {
+    // Build in place to avoid putting the expanded ABI on the kernel stack.
+    let ctx = ptr::addr_of_mut!(V1L_PAGES.ctx).cast::<AttemptCtxV1L>();
+    v1l_zero_pages(ctx.cast(), 1);
+    ptr::write_volatile(ptr::addr_of_mut!((*ctx).scalar_out_ptr), USER_CODE_VA + 0x6000);
+    for r in 0..MAX_LOGICAL_REGIONS {
         if let Some((a, writable)) = v1l_range(d, r) {
-            if writable { v1l_zero_pages((a.base_pfn << 12) as *mut u64, a.page_count as usize); }
-            ctx.region_ptrs[r] = region_va(r);
-            ctx.region_lens[r] = d.grant.region_lens[r] as u64;
+            if writable { v1l_zero_pages(((a.base_pfn as u64) << 12) as *mut u64, a.page_count as usize); }
+            let (addr,len) = if r < 16 {
+                (ptr::addr_of_mut!((*ctx).region_ptrs[r]), ptr::addr_of_mut!((*ctx).region_lens[r]))
+            } else {
+                (ptr::addr_of_mut!((*ctx).high_ptrs[r-16]), ptr::addr_of_mut!((*ctx).high_lens[r-16]))
+            };
+            ptr::write_volatile(addr, region_va(r));
+            ptr::write_volatile(len, d.grant.region_lens[r] as u64);
         }
     }
-    ptr::write_volatile(ptr::addr_of_mut!(V1L_PAGES.ctx).cast(), ctx);
     let pt = ptr::addr_of_mut!(V1L_PT.usr_pt).cast::<u64>();
     for i in 0..512 {
         if let Some(p) = v1l_leaf(i, d) {
@@ -2161,7 +2205,7 @@ unsafe fn build_v1l_domain(lapic: u64, fb: u64) {
     serial_hex(v1l_code() >> 12);
     serial_str(" pool_pfn=");
     serial_hex(v1l_pool_geometry().base_pfn);
-    serial_str(" blocks=28 stride=9 rl=26/32 (OPT) audited=7 upper_sro=9 maximal_rl=29\n");
+    serial_str(" blocks=48 stride=9 rl=16+22/32 (OPT) audited=7 upper_sro=9 maximal_rl=29\n");
 }
 
 use beat_pub::{AttemptCap, AttemptPageGrant};

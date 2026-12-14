@@ -214,6 +214,7 @@ struct V1Tables {
     v1l: u64,
     v1l_pages: u64,
     v1l_active: bool,
+    wide: Option<u8>,
     mixed: bool,
     flagship: bool,
     cache_fault: bool,
@@ -250,13 +251,13 @@ fn inspect_v1l_seals(cr3: u64, root: u64,
 // QMP reports GDTR and IDTR, not the address of the kernel's XSAVE
 // buffer. Relocate this exact variant's /map against GDTR, cross-check
 // IDTR and independently check the expected roots in TCG dumps.
-fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, image: &str,
+fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, image: &str, wide: Option<u8>,
     writer: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> Result<V1Tables, String> {
     let active = image == "esp-v1-active";
     let cache_fault = image == "esp-v1l-cache-fault";
     let mixed = image == "esp-v1l-mixed";
     let flagship = image == "esp-v1l-flagship";
-    let v1l_active = mixed || flagship || image == "esp-v1l-active";
+    let v1l_active = matches!(wide,Some(0|1|4)) || mixed || flagship || image == "esp-v1l-active";
     let text = fs::read_to_string(map).map_err(|e| e.to_string())?;
     let symbol = |name: &str| -> Result<u64, String> {
         let mut matches = text.lines().filter_map(|line| {
@@ -278,7 +279,7 @@ fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, image: &str,
         Ok(va)
     };
     let v = V1Tables { active, root: relocate("5V1_PT")?, dom1: relocate("7DOM1_PT")?, dom2: relocate("7DOM2_PT")?,
-        v1l: relocate("6V1L_PT")?, v1l_pages: relocate("9V1L_PAGES")?, v1l_active, mixed, flagship, cache_fault };
+        v1l: relocate("6V1L_PT")?, v1l_pages: relocate("9V1L_PAGES")?, v1l_active, wide, mixed, flagship, cache_fault };
     let xsave = relocate("KPTI_CLEAN_XSAVE_PAGE")?;
     let pages = relocate("6paging2V1")?;
     if relocate("KPTI_IDT_PAGE")? != obs.idt_base { return Err("IDT relocation mismatch".into()); }
@@ -296,7 +297,8 @@ fn inspect_v1_tables(obs: &HostQemuObservation, map: &Path, image: &str,
         return Err(format!("V1L seal walk needs kernel CR3, got {:#x}", obs.cr3));
     }
     inspect_v1l_seals(obs.cr3, v.v1l, &mut xp)?;
-    if v.flagship { inspect_engine(&v, obs.cr3, pages, &mut used, &mut xp)?; }
+    if let Some(phase) = wide { inspect_unified(&v,obs.cr3,pages,&mut used,phase,&mut xp)?; }
+    else if v.flagship { inspect_engine(&v, obs.cr3, pages, &mut used, &mut xp)?; }
     else { inspect_v1l_tables(&v, obs.cr3, pages, &mut used, true, &mut xp)?; }
     let root = xp(v.root, 512)?;
     if root[0] & !(PA|0x20) != 3 || root[0] & PA == 0
@@ -553,8 +555,8 @@ fn inspect_shortened(pool: u64, phase: &str,
 // Stable sort by key is intentionally different from the guest's counting sort.
 // Keep the physical page tails in this comparison, not just the live slices.
 fn engine_columns() -> Vec<Vec<u64>> {
-    let mut c: Vec<Vec<u64>> = (0..16)
-        .map(|r| vec![0; if matches!(r,10|14) { 512 } else { 4096 }]).collect();
+    let mut c: Vec<Vec<u64>> = (0..32)
+        .map(|r| vec![0; if r >= 16 { 0 } else if matches!(r,10|14) { 512 } else { 4096 }]).collect();
     let mut ids = Vec::new();
     let mut draw = 0;
     for i in 0..4096 {
@@ -626,12 +628,91 @@ fn inspect_engine(v: &V1Tables, kernel_cr3: u64, pages: u64,
     Ok(())
 }
 
+// Oracle #9. The mixed boot stops five times before its original checkpoint.
+// Expected allocation and byte contents come from the host fixture.
+const WIDE_CODE: [u8; 21] = [
+    0x4c,0x8b,0x89,0x80,1,0,0, 0x49,0xc7,0x41,80,55,0,0,0,
+    0x49,0x8b,0x41,80,0x0f,0x0b,
+];
+
+fn wide_block(phase: u8, r: usize) -> u64 {
+    let i = r as u64;
+    match (phase,r) {
+        (0,0..=15) => i,
+        (0,_) => 32+i-16,
+        (1,0) => 32,
+        (4,0) => 47,
+        (_,1..=15) => i-1,
+        _ => i,
+    }
+}
+
+fn wide_word(phase: u8, m: u64, row: usize) -> u64 {
+    if m < 16 { (m+1)*10000+row as u64 }
+    else if m == 47 && phase >= 3 { if row < 5 { 90000+row as u64 } else { 0 } }
+    else if (m == 47 || m == 31) && row == 10 { 55 }
+    else { 0 }
+}
+
+fn inspect_unified(v: &V1Tables, cr3: u64, pages: u64,
+    used: &mut std::collections::BTreeSet<u64>, phase: u8,
+    xp: &mut impl FnMut(u64,usize) -> Result<Vec<u64>,String>) -> Result<(),String> {
+    let pool = v.v1l_pages + 11*4096;
+    let mut cache = std::collections::BTreeMap::new();
+    let mut reader = |a,n| {
+        if let Some(data) = cache.get(&(a,n)) { return Ok(Vec::<u64>::clone(data)); }
+        let data = xp(a,n)?;
+        cache.insert((a,n),data.clone());
+        Ok(data)
+    };
+    let mut prior = used.clone();
+    inspect_v1l_tables(v,cr3,pages,used,true,&mut reader)?;
+    // This probe never touches the user stack. Revoke clears the CTX too.
+    for i in 8..if v.v1l_active { 9 } else { 10 } {
+        if reader(v.v1l_pages + i*4096,512)?.iter().any(|&x| x != 0) {
+            return Err(format!("O9 nonzero private page {i}"));
+        }
+    }
+    let mut carried = Vec::new();
+    for m in 0..48 {
+        for page in 0..8 {
+            let pa = pool+(8*m+page)*4096;
+            let data = reader(pa,512)?;
+            // At the first stop only blocks 16..31 have no defined contents.
+            for (i,word) in data.into_iter().enumerate() {
+                let row = page as usize*512+i;
+                if m < 15 { carried.extend_from_slice(&word.to_le_bytes()); }
+                if phase == 0 && (16..32).contains(&m) { continue; }
+                if word != wide_word(phase,m,row) {
+                    return Err(format!("O9 physical mismatch phase={phase} block={m} row={row} got={word}"));
+                }
+            }
+        }
+    }
+    if phase == 0 {
+        let mut touched = false;
+        let bad = inspect_v1l_tables(v,cr3,pages,&mut prior,false,&mut |a,n| {
+            let mut data = reader(a,n)?;
+            if a == pool+47*32768+7*4096 && n == 512 { data[511] ^= 1; touched = true; }
+            Ok(data)
+        });
+        if !touched || !matches!(bad,Err(ref e) if e.contains("V1L data mismatch r=31 row=4095")) {
+            return Err(format!("M52 region 31 corruption escaped: {bad:?}"));
+        }
+        println!("  M52 independent r31 final-word corruption rejected");
+    }
+    let digest = crate::sha256::to_hex(&crate::sha256::sha256_bytes(&carried));
+    println!("  O9 phase={phase} walked 48 blocks, carried 15 PA={pool:#x}..{:#x} SHA256={digest} block47 PA={:#x} row10={}",
+             pool+15*32768,pool+47*32768,wide_word(phase,47,10));
+    Ok(())
+}
+
 fn inspect_v1l_tables(
     v: &V1Tables, kernel_cr3: u64, v1_pages: u64, used: &mut std::collections::BTreeSet<u64>, report: bool,
     xp: &mut impl FnMut(u64, usize) -> Result<Vec<u64>, String>,
 ) -> Result<(), String> {
     let b = v.v1l_pages;
-    let end = b + 235*4096;
+    let end = b + 395*4096;
     let stack = b + CACHE_SLOTS*4096;
     let pool = stack + 3*4096;
     // Reserve the entire backing allocation even on the Step 9 freeze. Track
@@ -650,12 +731,13 @@ fn inspect_v1l_tables(
         || root.iter().enumerate().any(|(i,&e)| i != 0 && !(i == 2 && v.v1l_active) && e != 0) {
         return Err(format!("V1L PML4 invalid, link={:#x}", root[2]));
     }
-    let chunks = if v.mixed { vec![MIXED_CODE.to_vec()] }
+    let chunks = if v.wide.is_some() { vec![WIDE_CODE.to_vec()] }
+        else if v.mixed { vec![MIXED_CODE.to_vec()] }
         else if v.flagship { expected_cache("CREATE_ENGINE",6)? }
         else if v.v1l_active { expected_cache("OPT", 2)? }
         else if v.cache_fault { expected_cache("ORBIT", 3)? }
         else { Vec::new() };
-    inspect_cache(kernel_cr3, b, &chunks, report, xp)?;
+    inspect_cache(kernel_cr3, b, &chunks, report && v.wide.is_none(), xp)?;
     no_cache_aliases(v, report, xp)?;
     // The two sealed links remain live even while the root is unlinked.
     let mut link = root[2];
@@ -680,22 +762,25 @@ fn inspect_v1l_tables(
             return Err(format!("W9 inactive scalar word {i} nonzero"));
         }
         println!("  O5 inactive PML4[2]=0 and 512/512 user entries zero, W9 scalar 4096/4096 bytes zero");
-        if !v.active && !v.cache_fault { inspect_shortened(pool, "published", xp)?; }
+        if !v.active && !v.cache_fault && v.wide.is_none() { inspect_shortened(pool, "published", xp)?; }
         return Ok(());
     }
     // Distinguish an absent region from a mapped empty region. Derive
     // expected page counts from the host fixture, never from the live PTEs.
-    let (ro, rw, lens): (u16, u16, [usize; 16]) = if v.mixed {
-        (0xff, 0x8200, [8,64,513,0,512,1,4095,4096,0,8,0,0,0,0,0,513])
+    let (ro, rw, lens): (u32, u32, [usize; 32]) = if let Some(phase) = v.wide {
+        (0xffff, 0xffff0000, std::array::from_fn(|r| if phase == 4 && r == 0 { 5 } else { 4096 }))
+    } else if v.mixed {
+        (0xff, 0x8200, [8,64,513,0,512,1,4095,4096,0,8,0,0,0,0,0,513,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0])
     } else if v.flagship {
-        (0x001f, 0xffe0, std::array::from_fn(|r| if matches!(r,10|14) { 256 } else { 4096 }))
+        (0x001f, 0xffe0, std::array::from_fn(|r| if r >= 16 { 0 } else if matches!(r,10|14) { 256 } else { 4096 }))
     } else {
         (15, 0x3ff0, std::array::from_fn(|r| if r < 14 { 4096 } else { 0 }))
     };
     let mask = ro | rw;
-    let pages: [usize; 16] = std::array::from_fn(|r| {
+    let pages: [usize; 32] = std::array::from_fn(|r| {
         if mask & (1 << r) == 0 { 0 } else { lens[r].div_ceil(512).max(1) }
     });
+    if pt[296..512].iter().any(|&e| e != 0) { return Err("V1L unused PT suffix".into()); }
     let mut leaves = std::collections::BTreeSet::new();
     let mut guards = 0;
     for (i, &e) in pt.iter().enumerate() {
@@ -704,7 +789,7 @@ fn inspect_v1l_tables(
             2 => (XD|7, stack),
             4 => (XD|5, stack+4096),
             6 => (XD|7, stack+8192),
-            8..=151 => {
+            8..=295 => {
                 let r = (i-8)/9;
                 let k = (i-8)%9;
                 if k >= pages[r] {
@@ -716,9 +801,10 @@ fn inspect_v1l_tables(
                 if !(pool..end).contains(&start) || (start-pool)%32768 != 0 {
                     return Err(format!("V1L block {r} outside pool or misaligned"));
                 }
-                let bit = 1u16 << r;
+                let bit = 1u32 << r;
                 let ordinal = (mask & (bit - 1)).count_ones() as u64;
-                if start != pool + ordinal*32768 { return Err(format!("V1L unexpected block r={r}")); }
+                let block = v.wide.map_or(ordinal, |phase| wide_block(phase,r));
+                if start != pool + block*32768 { return Err(format!("V1L unexpected block r={r}")); }
                 (if ro & bit != 0 { XD|5 } else { XD|7 }, start + k as u64 * 4096)
             }
             _ if e == 0 => continue,
@@ -731,16 +817,17 @@ fn inspect_v1l_tables(
     if leaves.len() != 4 + pages.iter().sum::<usize>() || guards != mask.count_ones() {
         return Err("V1L leaf/guard count".into());
     }
-    if report { println!("  O4 V1L 235 frames, {} distinct leaves, PT[0]={:#x}, {guards} guards, PT[152..=169] clear",
+    if report { println!("  O4 V1L 395 frames, {} distinct leaves, PT[0]={:#x}, {guards} guards, PT[296..512] clear",
         leaves.len(), pt[0]); }
     let ctx = xp(stack+4096, 512)?;
-    if ctx[16] != BASE + 0x6000 || ctx[33..].iter().any(|&x| x != 0) {
+    if ctx[16] != BASE + 0x6000 || ctx[65..].iter().any(|&x| x != 0) {
         return Err("V1L scalar pointer or ctx tail".into());
     }
     let mut expected_scalar = [0u64; 512];
-    for r in 0..16 {
+    for r in 0..32 {
         let ptr = if pages[r] != 0 { BASE + (8+9*r as u64)*4096 } else { 0 };
-        if ctx[r] != ptr || ctx[17+r] != lens[r] as u64 { return Err(format!("V1L ctx region {r}")); }
+        let (pi,li) = if r < 16 { (r,17+r) } else { (33+r-16,49+r-16) };
+        if ctx[pi] != ptr || ctx[li] != lens[r] as u64 { return Err(format!("V1L ctx region {r}")); }
         expected_scalar[34+r] = lens[r] as u64;
     }
     if v.mixed {
@@ -763,14 +850,17 @@ fn inspect_v1l_tables(
         [16384, 0, 16384, -8192, 12288, -4096, 9999, -131072],
         [-16384, 49152, -32768, 32768, -24576, 16384, -9999, 0],
     ];
-    for r in 0..16 {
+    let mut visited = 0u32;
+    for r in 0..32 {
         if v.mixed && rw & (1 << r) != 0 { continue; } // checked above including live prefix
         let addr = pt[8+9*r] & PA;
         for page in 0..pages[r] {
             let data = xp(addr + page as u64*4096, 512)?;
             for (i, &cell) in data.iter().enumerate() {
                 let row = page * 512 + i;
-                let expected = if let Some(cols) = &engine { cols[r][row] }
+                let expected = if let Some(phase) = v.wide {
+                    wide_word(phase,wide_block(phase,r),row)
+                } else if let Some(cols) = &engine { cols[r][row] }
                     else if row >= lens[r] { 0 }
                     else if v.mixed { (10000 * (r+1) + row) as u64 }
                     else if r < 4 { (init[r][row%8] + 16*(row/8) as i64) as u64 }
@@ -778,7 +868,9 @@ fn inspect_v1l_tables(
                 if cell != expected { return Err(format!("V1L data mismatch r={r} row={row}")); }
             }
         }
+        if pages[r] > 0 { visited |= 1u32 << r; }
     }
+    if v.wide.is_some() && visited != u32::MAX { return Err(format!("M52 missing region {visited:#x}")); }
     Ok(())
 }
 
@@ -810,7 +902,7 @@ impl HostQemuObservation {
         let prior = 56 + 2 + 2*k_hv + 8*(2+k_hv) + 2*(2+k_hv);
         let expected = if frozen { 42 } else if v.flagship { prior+ce.len() } else {
             prior + ce.len()*(3+2*(k_hv+1)+1) + bad.len() + fc.len()*(12+k_hv+1)
-                + 5 + usize::from(!v.mixed)
+                + 3 + 5 + usize::from(!v.mixed)
         };
         if events.len() != expected {
             return Err(format!("V1L {} events, expected {expected}", events.len()));
@@ -893,6 +985,12 @@ impl HostQemuObservation {
                     beat(&fc,1024,Some(active as u64))?;
                 }
                 println!("  V1L TCG CreateEngine 3 reference + uniform/clustered/empty, hostile 2 slots, FastCut 12 reference + sustained. Exact RIP, RDX and all compact exports PASS");
+                for _ in 0..3 {
+                    clean(i,WIDE_CODE.len() as u64,4096)?;
+                    if events[i].rax != 55 { return Err("V1L region 31 probe value".into()); }
+                    i += 1;
+                }
+                println!("  V1L TCG 3 extended CTX probes r=31 RAX=55 exact UD2");
                 // W9 write and sum, fuel, last-output overflow and mixed lengths.
                 // Check actual Ring-3 RAX at each UD2 as well as RIP, context and RDX.
                 for (len, rows, expected_rax) in [(29,8,32),(32,8,528),(21,8,1),(27,8,9),(81,0,5)] {
@@ -1120,8 +1218,10 @@ pub fn run_qemu_with_host_oracle(
     let port = allocate_ephemeral_port()?;
     let qmp_arg = format!("tcp:127.0.0.1:{port},server=on,wait=off");
 
-    let mut child = Command::new(&lock.qemu_exe()?.path)
-        .args([
+    // COM2 carries only a checkpoint number. QMP supplies all observations.
+    let mut command = Command::new(&lock.qemu_exe()?.path);
+    let rendezvous = if esp_subdir == "esp-v1l-mixed" { Some(allocate_ephemeral_port()?) } else { None };
+    command.args([
             "-machine", "q35,kernel-irqchip=split",
             "-device", "intel-iommu",
             "-cpu", "max",
@@ -1135,8 +1235,11 @@ pub fn run_qemu_with_host_oracle(
             "-d", "int",
             "-D", &int_log.to_string_lossy(),
             "-qmp", &qmp_arg,
-        ])
-        .stdin(Stdio::null())
+        ]);
+    if let Some(port) = rendezvous {
+        command.args(["-serial",&format!("tcp:127.0.0.1:{port},server=on,wait=off")]);
+    }
+    let mut child = command.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1186,26 +1289,8 @@ pub fn run_qemu_with_host_oracle(
         .read_line(&mut line)
         .map_err(|e| format!("QMP capabilities ack failed: {e}"))?;
 
-    // 2) Wait for genuine QEMU SHUTDOWN event (guest-shutdown)
-    let mut shutdown_event_ok = false;
-    while start.elapsed() < timeout {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                if line.contains("\"event\": \"SHUTDOWN\"") || line.contains("\"event\":\"SHUTDOWN\"") {
-                    shutdown_event_ok = line.contains("guest-shutdown");
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-
-    println!("  QEMU {esp_subdir}: launch to shutdown {}ms (guest_shutdown={shutdown_event_ok})",
-        start.elapsed().as_millis());
     let mut obs = HostQemuObservation {
-        shutdown_event_ok,
+        shutdown_event_ok: false,
         clean_exit: false,
         cr0: 0,
         cr2: 0,
@@ -1228,6 +1313,74 @@ pub fn run_qemu_with_host_oracle(
         v1: None,
         serial_diag: String::new(),
     };
+
+    if let Some(port) = rendezvous {
+        let walk = (|| -> Result<(),String> {
+            use std::io::Read;
+            let mut wire = TcpStream::connect_timeout(
+                &format!("127.0.0.1:{port}").parse().unwrap(), Duration::from_secs(3))
+                .map_err(|e| format!("O9 COM2 connection: {e}"))?;
+            wire.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+            let map = out_dir.join(format!("kernel-{esp_subdir}.map"));
+            let mut base = None;
+            for phase in 0..5 {
+                // OVMF also emits console escapes on COM2 before the kernel starts.
+                let mut tag = [0u8;4];
+                for _ in 0..65536 {
+                    if start.elapsed() >= timeout { return Err("O9 checkpoint timeout".into()); }
+                    tag.rotate_left(1);
+                    wire.read_exact(&mut tag[3..]).map_err(|e| format!("O9 checkpoint {phase}: {e}"))?;
+                    if tag[..3] == *b"V1L" && tag[3] >= 0xa0 { break; }
+                    if phase != 0 && tag[0] != 0 { break; }
+                }
+                if tag != [0x56,0x31,0x4c,0xa0+phase] { return Err(format!("O9 wrong checkpoint {tag:?}")); }
+                qmp_hmp(&mut writer,&mut reader,"stop")?;
+                let status = qmp_hmp(&mut writer,&mut reader,"info status")?;
+                if !status.contains("paused") { return Err(format!("O9 freeze failed {status}")); }
+                let regs = qmp_hmp(&mut writer,&mut reader,"info registers")?;
+                obs.cr3 = parse_hex_after(&regs,"CR3=").ok_or("O9 missing CR3")?;
+                obs.gdt_base = parse_desc_table(&regs,"GDT=").ok_or("O9 missing GDT")?.0;
+                obs.idt_base = parse_desc_table(&regs,"IDT=").ok_or("O9 missing IDT")?.0;
+                let v = inspect_v1_tables(&obs,&map,"unified",Some(phase),&mut writer,&mut reader)?;
+                if base.replace(v.v1l_pages).is_some_and(|old| old != v.v1l_pages) {
+                    return Err("O9 pool moved".into());
+                }
+                qmp_hmp(&mut writer,&mut reader,"cont")?;
+                wire.write_all(&[0x50+phase]).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = walk {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{e}\n{}",fs::read_to_string(&serial_log).unwrap_or_default()));
+        }
+    }
+
+    // The final freeze must supply fresh registers of its own.
+    obs.cr3 = 0;
+    obs.gdt_base = 0;
+    obs.idt_base = 0;
+
+    // 2) Wait for genuine QEMU SHUTDOWN event (guest-shutdown)
+    let mut shutdown_event_ok = false;
+    while start.elapsed() < timeout {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.contains("\"event\": \"SHUTDOWN\"") || line.contains("\"event\":\"SHUTDOWN\"") {
+                    shutdown_event_ok = line.contains("guest-shutdown");
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    println!("  QEMU {esp_subdir}: launch to shutdown {}ms (guest_shutdown={shutdown_event_ok})",
+        start.elapsed().as_millis());
+    obs.shutdown_event_ok = shutdown_event_ok;
 
     // 3) Inspect frozen architectural/MMU/VT-d state directly from QEMU host monitor!
     if shutdown_event_ok {
@@ -1291,7 +1444,7 @@ pub fn run_qemu_with_host_oracle(
         }
         if matches!(esp_subdir, "esp" | "esp-v1-active" | "esp-v1l-active" | "esp-v1l-mixed" | "esp-v1l-flagship" | "esp-v1l-cache-fault") {
             let map = out_dir.join(format!("kernel-{esp_subdir}.map"));
-            obs.v1 = Some(inspect_v1_tables(&obs, &map, esp_subdir, &mut writer, &mut reader));
+            obs.v1 = Some(inspect_v1_tables(&obs, &map, esp_subdir, None, &mut writer, &mut reader));
         }
         let _ = writer.write_all(b"{\"execute\":\"quit\"}\n");
     } else {

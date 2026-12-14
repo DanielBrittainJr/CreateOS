@@ -2,6 +2,7 @@
 // Only the publisher owns the snapshot ranges. The arena is a separate IR oracle.
 mod flagship;
 mod row_g;
+mod unified;
 use crate::beat_v1_blobs::*;
 use beat_pub_v2::*;
 use block_ir_v1::{exec_prog_v1, OpV1, RegionDesc, MAX_PROG_OPS};
@@ -17,6 +18,7 @@ use kernel_hal::{
 
 const SIZES: [usize; 4] = [8, 512, 1024, 4096];
 const EMPTY: PageRange = PageRange {
+    elem: ElemType::I64,
     base_pfn: 0,
     page_count: 0,
 };
@@ -119,23 +121,43 @@ fn check_programs() {
 
 fn block(h: PoolGeom, m: usize, n: usize) -> PageRange {
     PageRange {
-        base_pfn: h.base_pfn + m as u64 * h.block_pages,
+        elem: ElemType::I64,
+        base_pfn: u32::try_from(h.base_pfn + m as u64 * h.block_pages).ok().unwrap(),
         page_count: n.div_ceil(512).max(1) as u16,
+    }
+}
+
+#[inline(never)]
+fn new_empty(slot: &mut Option<PublisherV2>, h: PoolGeom) {
+    *slot = PublisherV2::new(h,[0; MAX_SNAP_BLOCKS],0,[EMPTY; MAX_SNAP_BLOCKS],[0; MAX_SNAP_BLOCKS]).ok();
+}
+
+fn ingress(h: PoolGeom, base_version: u64, start: usize, count: usize, len: impl Fn(usize)->usize) -> AttemptDescriptorV2 {
+    let b = h.base_pfn as u32 - 11;
+    let mut rw = [EMPTY; MAX_RW_RANGES];
+    let mut lens = [0; MAX_LOGICAL_REGIONS];
+    for i in 0..count {
+        let n = len(i);
+        rw[i] = block(h,start+i,n);
+        lens[i] = u16::try_from(n).ok().unwrap();
+    }
+    AttemptDescriptorV2 {
+        carry: NO_CARRY, beat_id: base_version, base_version, program_ver: 0, program_digest: [0; 32],
+        ro_mask: 0, rw_mask: (1u32 << count)-1,
+        grant: AttemptPageGrantV2 {
+            dom_id: DOM_V1L, code_pfn: b, stack_pfn: b+8, ctx_pfn: b+9, scalar_out_pfn: b+10,
+            ro_in: [EMPTY; MAX_RO_RANGES], ro_in_count: 0, rw_out: rw, rw_out_count: count,
+            declared_out_count: count, expected_nrows: 0, region_lens: lens,
+        },
     }
 }
 
 #[inline(never)]
 fn install(rt: &mut KernelRuntime, slot: &mut Option<PublisherV2>, w: &Program, n: usize) {
     let h = rt.v1l_pool_geometry();
-    let mut out = [EMPTY; 8];
-    let mut lens = [0; 8];
-    for i in 0..4 {
-        out[i] = block(h, i, n);
-        lens[i] = n as u32;
-    }
-    *slot = PublisherV2::new(h, [0, 1, 2, 3, 0, 0, 0, 0], 4, out, lens).ok();
-    let p = slot.as_ref().unwrap();
-    rt.v1l_install_inputs(p, |c, j| w.init[c][j & 7].wrapping_add(16 * (j >> 3) as i64));
+    new_empty(slot,h);
+    let d = ingress(h,0,0,4, |_| n);
+    rt.v1l_install_inputs(slot.as_mut().unwrap(), d, |c,j| w.init[c][j & 7].wrapping_add(16 * (j >> 3) as i64));
     bind(rt, w);
 }
 
@@ -161,10 +183,10 @@ fn prepare_uniform(
     n: usize,
 ) {
     let h = rt.v1l_pool_geometry();
-    let mut rw = [EMPTY; 12];
+    let mut rw = [EMPTY; MAX_RW_RANGES];
     let mut count = 0;
     for m in 0..V1L_BLOCKS {
-        if p.block_owner(m) == Some(OWNER_FREE) {
+        if p.block_owner(m) == Some(0) {
             rw[count] = block(h, m, n);
             count += 1;
             if count == 10 {
@@ -173,8 +195,9 @@ fn prepare_uniform(
         }
     }
     require(slot.is_none() && count == 10, "FATAL: V1L allocation\n");
-    let b = h.base_pfn - V1L_CODE_SLOTS as u64 - 3;
+    let b = h.base_pfn as u32 - V1L_CODE_SLOTS as u32 - 3;
     let d = AttemptDescriptorV2 {
+        carry: NO_CARRY,
         beat_id: p.version() + 1,
         base_version: p.version(),
         program_ver: key.0,
@@ -193,7 +216,7 @@ fn prepare_uniform(
             rw_out_count: count,
             declared_out_count: 4,
             expected_nrows: n,
-            region_lens: core::array::from_fn(|r| if r < 14 { n } else { 0 }),
+            region_lens: core::array::from_fn(|r| if r < 14 { n as u16 } else { 0 }),
         },
     };
     *slot = p.begin_attempt_v2(d).ok();
@@ -316,7 +339,7 @@ fn cache_controls(rt: &mut KernelRuntime, p: &mut PublisherV2, slot: &mut Option
         );
         finish(rt, p, slot, false);
     }
-    require(p.version() == 0 && p.free_blocks() == 24, "FATAL: V1L rejected attempts\n");
+    require(p.version() == 0 && p.free_blocks() == 44, "FATAL: V1L rejected attempts\n");
     log_str("V1L linked install refused, 256 out-of-range dispatches withheld PASS\n");
 }
 
@@ -566,11 +589,11 @@ fn functional(
             require(
                 p.version() == count
                     && p.cursor() == count
-                    && p.free_blocks() == 20
+                    && p.free_blocks() == 40
                     && matches!(p.pin_active(), Err(PubErrV2::PinBusy))
                     && rt.v1l_initial_pin_matches(p, &pin, w.init, n)
                     && p.unpin(pin).is_ok()
-                    && p.free_blocks() == 24,
+                    && p.free_blocks() == 44,
                 "FATAL: V1L retained view\n",
             );
             log_str(label);
@@ -594,7 +617,7 @@ fn functional(
             attempt(rt, p, slot, arena, &OPT, 4096, case, budget).is_some(),
             "FATAL: V1L control timeout\n",
         );
-        require(p.free_blocks() == 24, "FATAL: V1L candidate leaked\n");
+        require(p.free_blocks() == 44, "FATAL: V1L candidate leaked\n");
         log_str("V1L ");
         log_str(label);
         if case == Case::Clean {
@@ -705,7 +728,7 @@ fn withhold_probe(rt: &mut KernelRuntime, p: &mut PublisherV2, slot: &mut Option
     require(
         now.version == old.version && now.cursor == old.cursor && now.scalar == old.scalar
             && now.nblocks == old.nblocks && now.blocks == old.blocks
-            && now.out == old.out && now.lens == old.lens && p.free_blocks() == 24
+            && now.out == old.out && now.lens == old.lens && p.free_blocks() == 44
             && (0..4).all(|j| rt.v1l_published_matches(p, j, &[0; 8], 1)),
         "FATAL: V1L withhold changed snapshot\n",
     );
@@ -716,25 +739,26 @@ const MIXED_LENS: [u32; 8] = [8, 64, 513, 0, 512, 1, 4095, 4096];
 #[inline(never)]
 fn mixed_install(rt: &mut KernelRuntime, publisher: &mut Option<PublisherV2>) {
     let h = rt.v1l_pool_geometry();
-    let out = core::array::from_fn(|i| block(h, i, MIXED_LENS[i] as usize));
-    *publisher = PublisherV2::new(h, [0,1,2,3,4,5,6,7], 8, out, MIXED_LENS).ok();
-    rt.v1l_install_inputs(publisher.as_ref().unwrap(), |c, j| (10000 * (c + 1) + j) as i64);
+    new_empty(publisher,h);
+    let d = ingress(h,0,0,MIXED_LENS.len(),|i| MIXED_LENS[i] as usize);
+    rt.v1l_install_inputs(publisher.as_mut().unwrap(), d, |c, j| (10000 * (c + 1) + j) as i64);
 }
 
 #[inline(never)]
 fn prepare_mixed(rt: &KernelRuntime, p: &mut PublisherV2, slot: &mut Option<AttemptCapV2>, key: ProgramKey) {
     let h = rt.v1l_pool_geometry();
-    let b = h.base_pfn - 11;
-    let mut rw = [EMPTY; 12];
+    let b = h.base_pfn as u32 - 11;
+    let mut rw = [EMPTY; MAX_RW_RANGES];
     rw[0] = block(h, 8, 8);
     rw[1] = block(h, 9, 513);
     let d = AttemptDescriptorV2 {
+        carry: NO_CARRY,
         beat_id: 1, base_version: 0, program_ver: key.0, program_digest: key.1,
         ro_mask: 0xff, rw_mask: 0x8200,
         grant: AttemptPageGrantV2 {
             dom_id: DOM_V1L, code_pfn: b, stack_pfn: b+8, ctx_pfn: b+9, scalar_out_pfn: b+10,
             ro_in: p.out(), ro_in_count: 8, rw_out: rw, rw_out_count: 2, declared_out_count: 2,
-            expected_nrows: 0, region_lens: [8,64,513,0,512,1,4095,4096,0,8,0,0,0,0,0,513],
+            expected_nrows: 0, region_lens: [8,64,513,0,512,1,4095,4096,0,8,0,0,0,0,0,513,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
         },
     };
     require(slot.is_none(), "FATAL: V1L mixed slot\n");
@@ -761,7 +785,7 @@ fn mixed_publish(rt: &mut KernelRuntime, p: &mut PublisherV2, slot: &mut Option<
         && p.commit_attempt_v2(receipt) == Ok(PublishOutcomeV2::Published),
         "FATAL: V1L shortened receipt\n");
     let v = p.read_active();
-    require(v.nblocks == 2 && v.version == 1 && v.cursor == 1 && p.free_blocks() == 26
+    require(v.nblocks == 2 && v.version == 1 && v.cursor == 1 && p.free_blocks() == 46
         && v.blocks[0] == 8 && v.blocks[1] == 9 && v.out[0].page_count == 1 && v.out[1].page_count == 1
         && v.lens[0] == 0 && v.lens[1] == 5 && rt.v1l_published_matches(p, 0, &[], 1)
         && rt.v1l_published_matches(p, 1, &[55; 5], 2), "FATAL: V1L C1 tails\n");
@@ -770,14 +794,15 @@ fn mixed_publish(rt: &mut KernelRuntime, p: &mut PublisherV2, slot: &mut Option<
 
 #[inline(never)]
 fn stale_reader(rt: &KernelRuntime, p: &mut PublisherV2) {
-    let b = rt.v1l_pool_geometry().base_pfn - 11;
+    let b = rt.v1l_pool_geometry().base_pfn as u32 - 11;
     let mut d = AttemptDescriptorV2 {
+        carry: NO_CARRY,
         beat_id: 2, base_version: 1, program_ver: 4, program_digest: [0; 32],
         ro_mask: 0x8000, rw_mask: 0,
         grant: AttemptPageGrantV2 {
             dom_id: DOM_V1L, code_pfn: b, stack_pfn: b+8, ctx_pfn: b+9, scalar_out_pfn: b+10,
-            ro_in: p.out(), ro_in_count: 1, rw_out: [EMPTY; 12], rw_out_count: 0, declared_out_count: 0,
-            expected_nrows: 0, region_lens: [0; 16],
+            ro_in: p.out(), ro_in_count: 1, rw_out: [EMPTY; MAX_RW_RANGES], rw_out_count: 0, declared_out_count: 0,
+            expected_nrows: 0, region_lens: [0; MAX_LOGICAL_REGIONS],
         },
     };
     // A zero-row reader on the same physical page is valid. Only the length changes.
@@ -786,7 +811,7 @@ fn stale_reader(rt: &KernelRuntime, p: &mut PublisherV2) {
     let id = p.attempt_id();
     d.grant.region_lens[15] = 1;
     require(matches!(p.begin_attempt_v2(d), Err(PubErrV2::BlockBusy))
-        && p.attempt_id() == id && p.version() == 1 && p.free_blocks() == 26,
+        && p.attempt_id() == id && p.version() == 1 && p.free_blocks() == 46,
         "FATAL: V1L stale reader\n");
     log_str("V1L zero-row reader accepted, one-row reader BlockBusy PASS\n");
 }
@@ -805,23 +830,24 @@ const READ_FIVE: &[u8] = &[
 
 #[inline(never)]
 fn prepare_reread(rt: &KernelRuntime, p: &mut PublisherV2, slot: &mut Option<AttemptCapV2>, key: ProgramKey) {
-    let b = rt.v1l_pool_geometry().base_pfn - 11;
+    let b = rt.v1l_pool_geometry().base_pfn as u32 - 11;
     let mut d = AttemptDescriptorV2 {
+        carry: NO_CARRY,
         beat_id: 2, base_version: 1, program_ver: key.0, program_digest: key.1,
         ro_mask: 0x8000, rw_mask: 0,
         grant: AttemptPageGrantV2 {
             dom_id: DOM_V1L, code_pfn: b, stack_pfn: b+8, ctx_pfn: b+9, scalar_out_pfn: b+10,
-            ro_in: [EMPTY; 8], ro_in_count: 1, rw_out: [EMPTY; 12], rw_out_count: 0,
-            declared_out_count: 0, expected_nrows: 5, region_lens: [0; 16],
+            ro_in: [EMPTY; MAX_RO_RANGES], ro_in_count: 1, rw_out: [EMPTY; MAX_RW_RANGES], rw_out_count: 0,
+            declared_out_count: 0, expected_nrows: 5, region_lens: [0; MAX_LOGICAL_REGIONS],
         },
     };
     let a = p.read_active().out[1];
     let id = p.attempt_id();
     for n in [6, 513] {
         d.grant.region_lens[15] = n;
-        d.grant.ro_in[0] = PageRange { base_pfn: a.base_pfn, page_count: if n == 6 { 1 } else { 2 } };
+        d.grant.ro_in[0] = PageRange { elem: a.elem, base_pfn: a.base_pfn, page_count: if n == 6 { 1 } else { 2 } };
         require(matches!(p.begin_attempt_v2(d), Err(PubErrV2::BlockBusy))
-            && p.attempt_id() == id && p.free_blocks() == 26, "FATAL: V1L Beat 2 overread\n");
+            && p.attempt_id() == id && p.free_blocks() == 46, "FATAL: V1L Beat 2 overread\n");
     }
     d.grant.ro_in[0] = a;
     d.grant.region_lens[15] = 5;
@@ -842,9 +868,9 @@ fn reread(rt: &mut KernelRuntime, p: &mut PublisherV2, slot: &mut Option<Attempt
         "FATAL: V1L Beat 2 parity\n");
     let receipt = rt.v1l_finish(slot.take().unwrap(), true);
     require(p.commit_attempt_v2(receipt) == Ok(PublishOutcomeV2::Published)
-        && p.version() == 2 && p.read_active().scalar == 275 && p.free_blocks() == 26
+        && p.version() == 2 && p.read_active().scalar == 275 && p.free_blocks() == 46
         && p.read_pinned(&pin).unwrap().out[1].page_count == 1
-        && p.unpin(pin).is_ok() && p.free_blocks() == 28, "FATAL: V1L Beat 2 commit\n");
+        && p.unpin(pin).is_ok() && p.free_blocks() == 48, "FATAL: V1L Beat 2 commit\n");
     log_str("V1L Beat 2 513->5 one page RO parity=5/5 scalar=275 BlockBusy 6/513 PASS\n");
 }
 
@@ -1373,6 +1399,7 @@ pub fn run(rt: &mut KernelRuntime, ticks: u64) -> Bars {
                 timing(rt, p, slot, &mut arena, &mut m.whole, t, budget);
                 let phase = time_phases(rt, p, slot, &mut arena, &mut m.phases, t, budget);
                 let flagships = flagship::run(rt, p, slot, &mut arena, &mut m.whole.values, t, budget);
+                unified::exercise(rt,p,slot,budget);
                 // Preserve the existing mixed snapshot for the inactive QMP walk.
                 contracts(rt, p, slot, &mut arena, budget);
                 (phase, flagships)

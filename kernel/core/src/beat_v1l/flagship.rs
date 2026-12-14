@@ -10,9 +10,9 @@ struct Plan {
     chunks: &'static [&'static [u8]],
     sha: &'static [[u32; 8]],
     lens: &'static [usize; 16],
-    ro: u16,
-    rw: u16,
-    out: u16,
+    ro: u32,
+    rw: u32,
+    out: u32,
     feedback: &'static [u8],
     rows: usize,
     compact: Option<usize>,
@@ -24,9 +24,9 @@ static ENGINE: Plan = Plan {
     chunks: &CREATE_ENGINE_CHUNK_BYTES,
     sha: &CREATE_ENGINE_CHUNK_SHA,
     lens: &CREATE_ENGINE_REGION_LENS,
-    ro: CREATE_ENGINE_RO_INPUT_MASK,
-    rw: CREATE_ENGINE_RW_MASK,
-    out: CREATE_ENGINE_OUT_MASK,
+    ro: CREATE_ENGINE_RO_INPUT_MASK as u32,
+    rw: CREATE_ENGINE_RW_MASK as u32,
+    out: CREATE_ENGINE_OUT_MASK as u32,
     feedback: &CREATE_ENGINE_FEEDBACK,
     rows: N,
     compact: Some(12),
@@ -37,9 +37,9 @@ static TIMELINE: Plan = Plan {
     chunks: &FASTCUT_CHUNK_BYTES,
     sha: &FASTCUT_CHUNK_SHA,
     lens: &FASTCUT_REGION_LENS,
-    ro: FASTCUT_RO_INPUT_MASK,
-    rw: FASTCUT_RW_MASK,
-    out: FASTCUT_OUT_MASK,
+    ro: FASTCUT_RO_INPUT_MASK as u32,
+    rw: FASTCUT_RW_MASK as u32,
+    out: FASTCUT_OUT_MASK as u32,
     feedback: &FASTCUT_FEEDBACK,
     rows: 1024,
     compact: Some(9),
@@ -50,9 +50,9 @@ static INDEX: Plan = Plan {
     chunks: &HOSTILE_CHUNK_BYTES,
     sha: &HOSTILE_CHUNK_SHA,
     lens: &HOSTILE_REGION_LENS,
-    ro: HOSTILE_RO_INPUT_MASK,
-    rw: HOSTILE_RW_MASK,
-    out: HOSTILE_OUT_MASK,
+    ro: HOSTILE_RO_INPUT_MASK as u32,
+    rw: HOSTILE_RW_MASK as u32,
+    out: HOSTILE_OUT_MASK as u32,
     feedback: &HOSTILE_FEEDBACK,
     rows: 6,
     compact: None,
@@ -177,18 +177,15 @@ fn seed(rt: &mut KernelRuntime, publisher: &mut Option<PublisherV2>, a: &mut [i6
     let w = work.plan();
     let h = rt.v1l_pool_geometry();
     let n = w.ro.count_ones() as usize;
-    let mut ranges = [EMPTY; 8];
-    let mut lens = [0; 8];
     for c in 0..n {
         let len = w.lens[c];
-        ranges[c] = block(h, c, len);
-        lens[c] = len as u32;
         for i in 0..len {
             a[c * N + i] = work.initial(c, i);
         }
     }
-    *publisher = PublisherV2::new(h, [0, 1, 2, 3, 4, 5, 6, 7], n as u8, ranges, lens).ok();
-    rt.v1l_install_inputs(publisher.as_ref().unwrap(), |c, i| work.initial(c, i));
+    new_empty(publisher,h);
+    let d = ingress(h,0,0,n,|c| w.lens[c]);
+    rt.v1l_install_inputs(publisher.as_mut().unwrap(), d, |c, i| work.initial(c, i));
 }
 
 #[inline(never)]
@@ -200,13 +197,13 @@ fn begin(
     base: u64,
 ) -> Result<(), PubErrV2> {
     let h = rt.v1l_pool_geometry();
-    let b = h.base_pfn - 11;
+    let b = h.base_pfn as u32 - 11;
     let inputs = w.ro.count_ones() as usize;
     let writes = w.rw.count_ones() as usize;
-    let mut rw = [EMPTY; 12];
+    let mut rw = [EMPTY; MAX_RW_RANGES];
     let mut j = 0;
     for m in 0..V1L_BLOCKS {
-        if p.block_owner(m) == Some(OWNER_FREE) {
+        if p.block_owner(m) == Some(0) {
             rw[j] = block(h, m, w.lens[inputs + j]);
             j += 1;
             if j == writes {
@@ -220,6 +217,7 @@ fn begin(
     );
     // ro_in_count restricts this to the live feedback prefix of the snapshot.
     let d = AttemptDescriptorV2 {
+        carry: NO_CARRY,
         beat_id: p.version() + 1,
         base_version: base,
         program_ver: w.version,
@@ -238,7 +236,7 @@ fn begin(
             rw_out_count: writes,
             declared_out_count: w.out.count_ones() as usize,
             expected_nrows: w.rows,
-            region_lens: *w.lens,
+            region_lens: core::array::from_fn(|r| w.lens.get(r).copied().unwrap_or(0) as u16),
         },
     };
     *slot = Some(p.begin_attempt_v2(d)?);
@@ -383,7 +381,7 @@ fn rollback(
     let owners: [_; V1L_BLOCKS] = core::array::from_fn(|m| p.block_owner(m));
     let id = p.attempt_id();
     require(
-        p.free_blocks() == 20
+        p.free_blocks() == 40
             && matches!(
                 begin(rt, p, slot, &TIMELINE, before.version - 1),
                 Err(PubErrV2::BaseMismatch)
@@ -405,20 +403,21 @@ fn rollback(
         "FATAL: FastCut stale revision modified snapshot\n",
     );
     check_snapshot(rt, p, &TIMELINE, a, count);
-    log_str("V1L FastCut BaseMismatch unchanged snapshot + owners free=20 leaked=0 PASS\n");
+    log_str("V1L FastCut BaseMismatch unchanged snapshot + owners free=40 leaked=0 PASS\n");
 }
 
 #[inline(never)]
 fn check_empty(rt: &KernelRuntime, p: &mut PublisherV2) {
-    let b = rt.v1l_pool_geometry().base_pfn - 11;
+    let b = rt.v1l_pool_geometry().base_pfn as u32 - 11;
     let v = p.read_active();
     require(
         v.lens[7] == 0 && rt.v1l_published_matches(p, 7, &[], 8),
         "FATAL: empty draw tail\n",
     );
-    let mut ro = [EMPTY; 8];
+    let mut ro = [EMPTY; MAX_RO_RANGES];
     ro[0] = v.out[7];
     let mut d = AttemptDescriptorV2 {
+        carry: NO_CARRY,
         beat_id: 2,
         base_version: v.version,
         program_ver: 11,
@@ -433,11 +432,11 @@ fn check_empty(rt: &KernelRuntime, p: &mut PublisherV2) {
             scalar_out_pfn: b + 10,
             ro_in: ro,
             ro_in_count: 1,
-            rw_out: [EMPTY; 12],
+            rw_out: [EMPTY; MAX_RW_RANGES],
             rw_out_count: 0,
             declared_out_count: 0,
             expected_nrows: 0,
-            region_lens: [0; 16],
+            region_lens: [0; MAX_LOGICAL_REGIONS],
         },
     };
     let twin = p.begin_attempt_v2(d).ok().unwrap();
@@ -447,7 +446,7 @@ fn check_empty(rt: &KernelRuntime, p: &mut PublisherV2) {
     require(
         matches!(p.begin_attempt_v2(d), Err(PubErrV2::BlockBusy))
             && p.attempt_id() == id
-            && p.free_blocks() == 20,
+            && p.free_blocks() == 40,
         "FATAL: draw stale reader\n",
     );
     log_str("V1L CreateEngine one-shot empty-frustum draw lens=0 C1=4096 empty reader OK one row BlockBusy PASS\n");

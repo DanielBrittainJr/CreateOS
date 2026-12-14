@@ -1818,6 +1818,7 @@ fn run_pipeline_inner(
                 n >= 512 && n % 2 == 0 && checks.parse::<u32>() == Ok(n / 64)
                     && sweeps.parse::<u32>() == Ok(n / 512)
             })
+            && obs0.serial_diag.contains("V1L M51 pinned 524288 bytes x2 carry ingress BaseMismatch PinBusy withheld leaked=0 PASS")
             && obs0.serial_diag.contains("V1L W9 32 registers across 2 chunks scalar=528 PASS")
             && obs0.serial_diag.contains("V1L fuel=1 clean UD2 Withheld(FuelExhausted) unchanged PASS")
             && obs0.serial_diag.contains("V1L C2 length=9 capacity=8 Withheld(Fault) unchanged PASS")
@@ -1826,7 +1827,7 @@ fn run_pipeline_inner(
             && obs0.serial_diag.contains("V1L_FLAGSHIP flags=31 smi_excl=0 ")
             && obs0.serial_diag.contains("V1L CreateEngine reference 3 beats parity+C1 PASS")
             && obs0.serial_diag.contains("V1L FastCut reference 12 beats all keys and empty C1 PASS")
-            && obs0.serial_diag.contains("V1L FastCut BaseMismatch unchanged snapshot + owners free=20 leaked=0 PASS")
+            && obs0.serial_diag.contains("V1L FastCut BaseMismatch unchanged snapshot + owners free=40 leaked=0 PASS")
             && obs0.serial_diag.contains("V1L CreateEngine one-shot empty-frustum draw lens=0 C1=4096 empty reader OK one row BlockBusy PASS")
             && obs0.serial_diag.contains("V1L one-shot hostile six indices fetch=-1 gather=0 table+slots intact PASS")
             && ["ce_uniform","ce_clustered","fc_steady"].iter().all(|name|
@@ -1842,7 +1843,7 @@ fn run_pipeline_inner(
         let host_normal_res = obs0.verify_normal_boot_host_oracle().and_then(|_| {
             obs0.verify_step9_v1(&lens, false)?;
             obs0.verify_step10_v1l(orbit, opt, K_HV, "normal")?;
-            if !diag_ok || !matches!(hwm, Some(1..=12288)) || !matches!(hwm_l, Some(1..=9000)) {
+            if !diag_ok || !matches!(hwm, Some(1..=12288)) || !matches!(hwm_l, Some(1..=8600)) {
                 return Err(format!("incomplete guest suite or invalid V1/V1L watermarks {hwm:?}/{hwm_l:?}"));
             }
             println!("  PASS Step 9 O1-O7, inactive PML4[2]=0, V1_KSTACK_HWM: {}", hwm.unwrap());
@@ -2067,7 +2068,7 @@ fn run_pipeline_inner(
             return Err("FAIL: RuntimeOracleSuite rejected flagship digest binding".into());
         }
         println!("  V1L flagship freeze sha256={}", to_hex(&engine_sha));
-        println!("PASS [Host Oracle #9 — V1L active n=4096 + mixed + CreateEngine] cache SHA, seals, aliases, guards, context, rows, C1, W9 and 9 identity S_RO upper tables (9/10).");
+        println!("PASS [Host Oracle #9 — V1L active n=4096 + unified carry/ingress + mixed + CreateEngine] cache SHA, seals, aliases, guards, context, rows, C1, W9 and 9 identity S_RO upper tables (9/10).");
         if oracle_suite.all_verified_for(image_key) {
             return Err("FAIL: release accepted without cache Fault #7".into());
         }

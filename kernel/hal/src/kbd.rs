@@ -1,5 +1,6 @@
 //! BSP-only i8042 adapter. The verified machines own the write sequence.
 use crate::cpu::{inb, outb, pause_spin, rdtsc_serialized, read_smi_count};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use kbd_ps2::{
     I8042Init, I8042Restore, IoCmd, KeyAction, KeyEvent, KeyRing, RestoreStage, ScancodeState, Stage, CAP,
     MAX_DRAIN, MAX_IBF_SPINS,
@@ -28,6 +29,48 @@ fn issue(cmd: IoCmd) {
     }
 }
 
+// The fatal path cannot borrow console memory. Publish the recovery record
+// before each state-changing write so even a stop in DrainPost is covered.
+// The BSP is the only writer. An inactive record never touches the ports.
+const INACTIVE: u8 = 0;
+const AUX_ONLY: u8 = 1;
+const FULL: u8 = 2;
+static KBD_EMERGENCY: AtomicU8 = AtomicU8::new(INACTIVE);
+static ORIGINAL: AtomicU8 = AtomicU8::new(0);
+static TIMEOUT: AtomicU64 = AtomicU64::new(0);
+
+#[inline(never)]
+fn recover(kind: u8) -> &'static str {
+    let mut r = match kind {
+        FULL => I8042Restore::new(ORIGINAL.load(Ordering::Relaxed)),
+        AUX_ONLY => I8042Restore::aux_only(),
+        _ => return "skip",
+    };
+    let timeout = TIMEOUT.load(Ordering::Relaxed);
+    let mut since = now();
+    loop {
+        let old = r.stage();
+        let s = status();
+        let cmd = r.step(s, 0, now().wrapping_sub(since) >= timeout);
+        issue(cmd);
+        if r.stage() != old {
+            since = now();
+        }
+        match r.stage() {
+            RestoreStage::Complete => return if kind == FULL { "ok" } else { "aux_ok" },
+            RestoreStage::Timeout => return "timeout",
+            _ => {}
+        }
+    }
+}
+
+/// Only for a non-returning BSP failure/reset path. Claim before issuing
+/// commands so a nested failure or the subsequent CF9 fallback cannot retry.
+pub(crate) unsafe fn emergency_restore_if_active() {
+    let kind = KBD_EMERGENCY.swap(INACTIVE, Ordering::AcqRel);
+    recover(kind);
+}
+
 pub struct Keyboard {
     state: ScancodeState,
     ring: KeyRing,
@@ -40,7 +83,6 @@ pub struct Keyboard {
     prefix: u8,
     stage: Stage,
     orig: u8,
-    timeout: u64,
     ccb: u8,
     pub reboot: bool,
     pub bus_ff: u64,
@@ -69,7 +111,6 @@ impl Keyboard {
             prefix: 0,
             stage: Stage::Probe,
             orig: 0,
-            timeout: 0,
             ccb: 0,
             reboot: false,
             bus_ff: 0,
@@ -90,7 +131,7 @@ impl Keyboard {
             return;
         }
         self.hv = hv;
-        self.timeout = hz / 50;
+        let timeout = hz / 50;
         let before = read_smi_count(hv);
         for _ in 0..1_000 {
             let _ = status();
@@ -102,9 +143,9 @@ impl Keyboard {
         loop {
             let old = init.stage();
             let s = status();
-            let hit = now().wrapping_sub(since) >= self.timeout;
+            let hit = now().wrapping_sub(since) >= timeout;
             // Never consume a byte after a bound, or on a floating bus.
-            let take = matches!(old, Stage::DrainPre | Stage::DrainPost | Stage::ReadCfgWait)
+            let take = matches!(old, Stage::DrainPre | Stage::DrainPost | Stage::ReadCfgWait | Stage::ConfirmWait)
                 && !hit
                 && spins < MAX_IBF_SPINS
                 && count < MAX_DRAIN
@@ -117,8 +158,13 @@ impl Keyboard {
                 s
             };
             let cmd = init.step(sampled, d, hit);
-            if let IoCmd::WriteData(v) = cmd {
+            if old == Stage::AuxOffCmd && init.aux_disabled() {
+                ORIGINAL.store(init.saved(), Ordering::Relaxed);
+                TIMEOUT.store(timeout, Ordering::Relaxed);
+                KBD_EMERGENCY.store(AUX_ONLY, Ordering::Release);
+            } else if let IoCmd::WriteData(v) = cmd {
                 self.ccb = v;
+                KBD_EMERGENCY.store(FULL, Ordering::Release);
             }
             issue(cmd);
             if cmd == IoCmd::Done {
@@ -149,26 +195,16 @@ impl Keyboard {
         self.ccb
     }
 
+    pub fn original(&self) -> u8 {
+        self.orig
+    }
+
     pub fn restore(&mut self) -> &'static str {
-        if self.stage != Stage::Ready {
-            return "skip";
-        }
-        let mut r = I8042Restore::new(self.orig);
-        let mut since = now();
-        loop {
-            let old = r.stage();
-            let s = status();
-            let cmd = r.step(s, 0, now().wrapping_sub(since) >= self.timeout);
-            issue(cmd);
-            if r.stage() != old {
-                since = now();
-            }
-            match r.stage() {
-                RestoreStage::Complete => return "ok",
-                RestoreStage::Timeout => return "timeout",
-                _ => {}
-            }
-        }
+        // WriteData leads only to DrainPost then Ready. A timeout before
+        // WriteData leaves either AUX_ONLY or the original inactive record.
+        let result = recover(KBD_EMERGENCY.load(Ordering::Acquire));
+        KBD_EMERGENCY.store(INACTIVE, Ordering::Release);
+        result
     }
 
     // Return true only for a fresh make, including a modifier. This shadow

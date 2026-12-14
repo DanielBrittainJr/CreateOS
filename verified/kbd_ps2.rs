@@ -241,17 +241,21 @@ impl KeyRing {
 
 pub const MAX_IBF_SPINS: u32 = 65_536;
 pub const MAX_DRAIN: u32 = 64;
-pub const INIT_BOUND: u32 = 327_888;
+// Seven IBF/OBF waits, two drains and two independent AUX budgets, plus Probe.
+pub const INIT_BOUND: u32 = 7 * (MAX_IBF_SPINS + 1) + 4 * (MAX_DRAIN + 1) + 1;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum IoCmd { Wait, ReadData, WriteCmd(u8), WriteData(u8), Done }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Stage {
-    Probe, DrainPre, ReadCfgCmd, ReadCfgWait, AuxOffCmd, WriteCfgCmd, WriteCfgData, DrainPost,
+    Probe, DrainPre, ReadCfgCmd, ReadCfgWait, ConfirmCmd, ConfirmWait,
+    AuxOffCmd, WriteCfgCmd, WriteCfgData, DrainPost,
     Ready, Absent, PollOnly,
 }
-pub struct I8042Init { stage: Stage, spins: u32, drained: u32, orig: u8 }
+pub struct I8042Init {
+    stage: Stage, spins: u32, drained: u32, orig: u8, aux_disabled: bool,
+}
 
 pub open spec fn configured(orig: u8) -> u8 { (orig & !0x13u8) | 0x60 }
 proof fn config_mask(orig: u8)
@@ -269,10 +273,12 @@ spec fn budget(stage: Stage) -> int {
     let wait = MAX_IBF_SPINS + 1;
     let drain = MAX_DRAIN + 1;
     match stage {
-        Stage::Probe => 5*wait + 3*drain + 1,
-        Stage::DrainPre => 5*wait + 3*drain,
-        Stage::ReadCfgCmd => 5*wait + 2*drain,
-        Stage::ReadCfgWait => 4*wait + 2*drain,
+        Stage::Probe => 7*wait + 4*drain + 1,
+        Stage::DrainPre => 7*wait + 4*drain,
+        Stage::ReadCfgCmd => 7*wait + 3*drain,
+        Stage::ReadCfgWait => 6*wait + 3*drain,
+        Stage::ConfirmCmd => 5*wait + 2*drain,
+        Stage::ConfirmWait => 4*wait + 2*drain,
         Stage::AuxOffCmd => 3*wait + drain,
         Stage::WriteCfgCmd => 2*wait + drain,
         Stage::WriteCfgData => wait + drain,
@@ -285,20 +291,32 @@ impl I8042Init {
     pub closed spec fn original(self) -> u8 { self.orig }
     pub closed spec fn remaining(self) -> int { budget(self.stage) - self.spins - self.drained }
     pub closed spec fn idle_polls(self) -> u32 { self.spins }
+    pub closed spec fn disabled(self) -> bool { self.aux_disabled }
+    pub open spec fn reading(self) -> bool {
+        self.mode() == Stage::ReadCfgWait || self.mode() == Stage::ConfirmWait
+    }
+    // This predicate first becomes true on the second matching response.
+    pub open spec fn confirmed(self) -> bool {
+        self.mode() == Stage::AuxOffCmd || self.disabled()
+    }
     pub closed spec fn count(self) -> u32 { self.drained }
     #[verifier::type_invariant]
     spec fn valid(self) -> bool {
         &&& self.spins <= MAX_IBF_SPINS && self.drained <= MAX_DRAIN
         &&& self.drained > 0 ==> self.stage == Stage::DrainPre || self.stage == Stage::DrainPost ||
-                self.stage == Stage::ReadCfgWait
+                self.reading()
+        &&& self.stage != Stage::PollOnly ==> self.aux_disabled == (
+            self.stage == Stage::WriteCfgCmd || self.stage == Stage::WriteCfgData ||
+            self.stage == Stage::DrainPost || self.stage == Stage::Ready)
         &&& self.spins > 0 ==> !finished(self.stage) && self.stage != Stage::Probe &&
                 self.stage != Stage::DrainPre && self.stage != Stage::DrainPost
     }
     pub fn new() -> (i: Self)
-        ensures i.mode() == Stage::Probe, i.remaining() <= INIT_BOUND, i.original() == 0,
-    { Self { stage:Stage::Probe, spins:0, drained:0, orig:0 } }
+        ensures i.mode() == Stage::Probe, i.remaining() <= INIT_BOUND, i.original() == 0, !i.disabled(),
+    { Self { stage:Stage::Probe, spins:0, drained:0, orig:0, aux_disabled:false } }
 
     pub fn stage(&self) -> (s: Stage) ensures s == self.mode() { self.stage }
+    pub fn aux_disabled(&self) -> (b: bool) ensures b == self.disabled() { self.aux_disabled }
     pub fn saved(&self) -> (v: u8) ensures v == self.original() { self.orig }
 
     // WriteCfgData is a pending 0x60, initially false. The only intervening
@@ -310,36 +328,48 @@ impl I8042Init {
         &&& finished(self.mode()) ==> z == self && cmd == IoCmd::Done
         &&& self.mode() == Stage::Probe ==> z.mode() ==
             if s == 0xff { Stage::Absent } else { Stage::DrainPre }
+        &&& z.disabled() == (self.disabled() || cmd == IoCmd::WriteCmd(0xa7))
+        &&& z.mode() == Stage::ReadCfgWait && self.mode() != z.mode() ==>
+            self.mode() == Stage::ReadCfgCmd && cmd == IoCmd::WriteCmd(0x20)
+        &&& z.mode() == Stage::ConfirmCmd && self.mode() != z.mode() ==>
+            self.mode() == Stage::ReadCfgWait && cmd == IoCmd::ReadData && s & 0x20 == 0 && z.original() == d
+        &&& z.mode() == Stage::ConfirmWait && self.mode() != z.mode() ==>
+            self.mode() == Stage::ConfirmCmd && cmd == IoCmd::WriteCmd(0x20)
+        &&& !self.confirmed() && z.confirmed() ==> self.mode() == Stage::ConfirmWait &&
+            cmd == IoCmd::ReadData && s & 0x20 == 0 && d == self.original()
         &&& match cmd {
             IoCmd::WriteCmd(c) => !hit && s & 2 == 0 && (
                 (c == 0x20 && self.mode() == Stage::ReadCfgCmd && z.mode() == Stage::ReadCfgWait) ||
-                (c == 0xa7 && self.mode() == Stage::AuxOffCmd && z.mode() == Stage::WriteCfgCmd) ||
-                (c == 0x60 && self.mode() == Stage::WriteCfgCmd && z.mode() == Stage::WriteCfgData)),
-            IoCmd::WriteData(v) => !hit && s & 2 == 0 && self.mode() == Stage::WriteCfgData &&
+                (c == 0x20 && self.mode() == Stage::ConfirmCmd && z.mode() == Stage::ConfirmWait) ||
+                (c == 0xa7 && self.confirmed() && self.mode() == Stage::AuxOffCmd && z.mode() == Stage::WriteCfgCmd) ||
+                (c == 0x60 && self.confirmed() && self.mode() == Stage::WriteCfgCmd && z.mode() == Stage::WriteCfgData)),
+            IoCmd::WriteData(v) => !hit && s & 2 == 0 && self.confirmed() && self.mode() == Stage::WriteCfgData &&
                 z.mode() == Stage::DrainPost && v == configured(self.original()) && v & 0x73 == 0x60,
             IoCmd::ReadData => s & 1 != 0 && self.count() < MAX_DRAIN &&
                 (self.mode() == Stage::DrainPre || self.mode() == Stage::DrainPost ||
-                    self.mode() == Stage::ReadCfgWait),
+                    self.reading()),
             IoCmd::Done => finished(z.mode()),
             IoCmd::Wait => true,
         }
         &&& (z.mode() == Stage::WriteCfgData) == (cmd == IoCmd::WriteCmd(0x60) ||
             (self.mode() == Stage::WriteCfgData && cmd == IoCmd::Wait))
-        &&& self.mode() == Stage::ReadCfgWait && cmd == IoCmd::ReadData && s & 0x20 != 0 ==>
-            z.original() == self.original() && z.count() == self.count()+1 && z.mode() == Stage::ReadCfgWait
+        &&& self.reading() && cmd == IoCmd::ReadData && s & 0x20 != 0 ==>
+            z.original() == self.original() && z.count() == self.count()+1 && z.mode() == self.mode()
+        &&& self.mode() == Stage::ConfirmWait && cmd == IoCmd::ReadData && s & 0x20 == 0 ==>
+            z.mode() == if d == self.original() { Stage::AuxOffCmd } else { Stage::PollOnly }
         &&& if self.mode() == Stage::ReadCfgWait && cmd == IoCmd::ReadData && s & 0x20 == 0 {
-            z.original() == d && z.mode() == Stage::AuxOffCmd
+            z.original() == d && z.mode() == Stage::ConfirmCmd
         } else { z.original() == self.original() }
         &&& z.mode() != self.mode() ==> z.count() == 0 && z.idle_polls() == 0
         &&& self.waiting() && !hit && !self.exhausted() ==> {
-            if self.mode() == Stage::ReadCfgWait {
+            if self.reading() {
                 if s & 1 != 0 { cmd == IoCmd::ReadData }
                 else { cmd == IoCmd::Wait && z.mode() == self.mode() && z.idle_polls() == self.idle_polls()+1 }
             } else if s & 2 != 0 {
                 cmd == IoCmd::Wait && z.mode() == self.mode() && z.idle_polls() == self.idle_polls()+1
             } else {
                 match self.mode() {
-                    Stage::ReadCfgCmd => cmd == IoCmd::WriteCmd(0x20),
+                    Stage::ReadCfgCmd | Stage::ConfirmCmd => cmd == IoCmd::WriteCmd(0x20),
                     Stage::AuxOffCmd => cmd == IoCmd::WriteCmd(0xa7),
                     Stage::WriteCfgCmd => cmd == IoCmd::WriteCmd(0x60),
                     _ => cmd == IoCmd::WriteData(configured(self.original())),
@@ -392,10 +422,10 @@ impl I8042Init {
             },
             _ => {
                 if deadline_hit || self.spins >= MAX_IBF_SPINS || self.drained >= MAX_DRAIN {
-                    *self = Self { stage:Stage::PollOnly, spins:0, drained:0, orig };
+                    *self = Self { stage:Stage::PollOnly, spins:0, drained:0, orig, aux_disabled:self.aux_disabled };
                     return IoCmd::Done;
                 }
-                if matches!(stage, Stage::ReadCfgWait) {
+                if matches!(stage, Stage::ReadCfgWait | Stage::ConfirmWait) {
                     if status & 1 == 0 {
                         self.spins += 1;
                         return IoCmd::Wait;
@@ -404,13 +434,21 @@ impl I8042Init {
                         self.drained += 1;
                         return IoCmd::ReadData;
                     }
-                    orig = data;
-                    (Stage::AuxOffCmd, IoCmd::ReadData)
+                    if matches!(stage, Stage::ReadCfgWait) {
+                        orig = data;
+                        (Stage::ConfirmCmd, IoCmd::ReadData)
+                    } else if data == orig {
+                        (Stage::AuxOffCmd, IoCmd::ReadData)
+                    } else {
+                        (Stage::PollOnly, IoCmd::ReadData)
+                    }
                 } else if status & 2 != 0 {
                     self.spins += 1;
                     return IoCmd::Wait;
                 } else if matches!(stage, Stage::ReadCfgCmd) {
                     (Stage::ReadCfgWait, IoCmd::WriteCmd(0x20))
+                } else if matches!(stage, Stage::ConfirmCmd) {
+                    (Stage::ConfirmWait, IoCmd::WriteCmd(0x20))
                 } else if matches!(stage, Stage::AuxOffCmd) {
                     (Stage::WriteCfgCmd, IoCmd::WriteCmd(0xa7))
                 } else if matches!(stage, Stage::WriteCfgCmd) {
@@ -421,7 +459,8 @@ impl I8042Init {
                 }
             },
         };
-        *self = Self { stage:next, spins:0, drained:0, orig };
+        let aux_disabled = self.aux_disabled || matches!(stage, Stage::AuxOffCmd);
+        *self = Self { stage:next, spins:0, drained:0, orig, aux_disabled };
         action
     }
 }
@@ -453,10 +492,24 @@ impl I8042Restore {
             r.original() == orig,
     { Self { stage:RestoreStage::Command, spins:0, orig } }
 
+    // Enter at the final command only. No config data can be written on
+    // this suffix, so there is no saved config to consume.
+    pub fn aux_only() -> (r: Self)
+        ensures r.mode() == RestoreStage::EnableAux, r.remaining() == MAX_IBF_SPINS+1,
+    {
+        assert(0u8 & 0x20 == 0) by (bit_vector);
+        Self { stage:RestoreStage::EnableAux, spins:0, orig:0 }
+    }
+
     pub fn stage(&self) -> (s: RestoreStage) ensures s == self.mode() { self.stage }
 
     pub open spec fn transition(self, z: Self, s: u8, hit: bool, cmd: IoCmd) -> bool {
         &&& z.original() == self.original()
+        &&& match cmd {
+            IoCmd::WriteCmd(c) => c == 0x60 || c == 0xa8,
+            IoCmd::WriteData(v) => v == self.original() && self.mode() == RestoreStage::Data,
+            _ => true,
+        }
         &&& 0 <= z.remaining() <= 3*(MAX_IBF_SPINS+1)
         &&& self.remaining() > 0 ==> z.remaining() < self.remaining()
         &&& (z.mode() == RestoreStage::Data) == (cmd == IoCmd::WriteCmd(0x60) ||
@@ -506,7 +559,8 @@ impl I8042Restore {
 // Concrete witnesses use the same public transition predicates as the
 // executables. One pending command may span idle polls, never another write.
 spec fn at(s: Stage, orig: u8) -> I8042Init {
-    I8042Init {stage:s, spins:0, drained:0, orig}
+    I8042Init {stage:s, spins:0, drained:0, orig, aux_disabled:
+        s == Stage::WriteCfgCmd || s == Stage::WriteCfgData || s == Stage::DrainPost || s == Stage::Ready}
 }
 spec fn restoring(s: RestoreStage) -> I8042Restore {
     I8042Restore {stage:s, spins:0, orig:3}
@@ -515,12 +569,14 @@ pub proof fn lemma_kbd_ps2_non_vacuous()
     ensures exists|s:ScancodeState| #[trigger] s.decode(1,DELETE) == KeyAction::Reboot &&
         s.decode(33,DELETE) == KeyAction::Ignored && s.decode(1,1) != KeyAction::Reboot,
 {
-    assert(5*MAX_IBF_SPINS+3*MAX_DRAIN+16 == INIT_BOUND);
+    assert(459020 == INIT_BOUND);
     let a = at(Stage::Probe,0);
     let b = at(Stage::DrainPre,0);
     let c = at(Stage::ReadCfgCmd,0);
     let d = at(Stage::ReadCfgWait,0);
-    let aux = I8042Init {stage:Stage::ReadCfgWait, spins:0, drained:1, orig:0};
+    let aux = I8042Init {stage:Stage::ReadCfgWait, spins:0, drained:1, orig:0, aux_disabled:false};
+    let again = at(Stage::ConfirmCmd,3);
+    let second = at(Stage::ConfirmWait,3);
     let e = at(Stage::AuxOffCmd,3);
     let f = at(Stage::WriteCfgCmd,3);
     let g = at(Stage::WriteCfgData,3);
@@ -533,12 +589,17 @@ pub proof fn lemma_kbd_ps2_non_vacuous()
     assert(b.transition(c,0,0,false,IoCmd::Wait));
     assert(c.transition(d,0,0,false,IoCmd::WriteCmd(0x20)));
     assert(d.transition(aux,33,255,false,IoCmd::ReadData));
-    assert(aux.transition(e,1,3,false,IoCmd::ReadData));
+    assert(aux.transition(again,1,3,false,IoCmd::ReadData));
+    assert(again.transition(second,0,0,false,IoCmd::WriteCmd(0x20)));
+    assert(second.transition(at(Stage::PollOnly,3),1,4,false,IoCmd::ReadData));
+    assert(second.transition(e,1,3,false,IoCmd::ReadData));
     assert(e.transition(f,0,0,false,IoCmd::WriteCmd(0xa7)));
     assert(f.transition(g,0,0,false,IoCmd::WriteCmd(0x60)));
     assert(g.transition(h,0,0,false,IoCmd::WriteData(0x60)));
     assert(h.transition(at(Stage::Ready,3),0,0,false,IoCmd::Done));
-    assert(g.transition(at(Stage::PollOnly,3),0,0,true,IoCmd::Done));
+    let partial = I8042Init {stage:Stage::PollOnly, spins:0, drained:0, orig:3, aux_disabled:true};
+    assert(g.transition(partial,0,0,true,IoCmd::Done));
+    assert(f.transition(partial,0,0,true,IoCmd::Done));
 
     assert(0u8 & 128 == 0 && 20u8 & 128 == 0 && 20u8 & 12 == 4 && 20u8 & 48 == 16 &&
         1u8 & 192 == 0) by (bit_vector);

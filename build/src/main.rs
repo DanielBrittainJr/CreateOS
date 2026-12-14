@@ -2244,7 +2244,7 @@ fn run_pipeline_inner(
                 return Err(format!("{name} binary gate or image identity"));
             }
             images.push(digest);
-            let test=qmp_oracle::run_console(lock,&out_dir,esp,&format!("qemu-{esp}"));
+            let test=qmp_oracle::run_console(lock,&out_dir,esp,&format!("qemu-{esp}"),qmp_oracle::ConsoleMode::Standard);
             metrics.qemu_runs+=1;
             let rejection=test.err().unwrap_or_default();
             let same=sha256_file_bytes(&efi).map_err(|e|e.to_string())?==digest;
@@ -2254,13 +2254,16 @@ fn run_pipeline_inner(
             println!("PASS [{name}] image_sha256={} max_frame={} refused: {rejection}",
                 to_hex(&digest),frames.max_single_frame_bytes);
         }
-        let live=qmp_oracle::run_console(lock,&out_dir,"esp","qemu-console");
-        metrics.qemu_runs+=1;
-        let same=sha256_file_bytes(&efi_out).map_err(|e|e.to_string())?==efi_bytes_sha;
-        run_gated(&mut supplemental,live.is_ok() && same)?;
-        live?;
-        if !same {return Err("Oracle 13 release image drift".into());}
-        println!("PASS [Host Oracle #13] release image_sha256={}",to_hex(&efi_bytes_sha));
+        for (mode, stem) in CONSOLE_RUNS {
+            let live = qmp_oracle::run_console(lock, &out_dir, "esp", stem, mode);
+            metrics.qemu_runs += 1;
+            let same = sha256_file_bytes(&efi_out).map_err(|e| e.to_string())? == efi_bytes_sha;
+            run_gated(&mut supplemental, live.is_ok() && same)?;
+            live?;
+            if !same { return Err("Oracle 13 release image drift".into()); }
+            let (w, h) = mode.size();
+            println!("PASS [Host Oracle #13] release image_sha256={} {w}x{h}", to_hex(&efi_bytes_sha));
+        }
     } else {
         println!("=== [5/6] QEMU Host-Oracle Suite Skipped (--no-qemu) ===");
     }
@@ -2299,7 +2302,7 @@ fn run_pipeline_inner(
     let final_efi_key = digest_to_key(
         &sha256_file_bytes(&efi_out).map_err(|e| format!("final hash failed: {e}"))?,
     );
-    let required_extra = if run_qemu { 8 } else { 3 };
+    let required_extra = if run_qemu { 9 } else { 3 };
     let extra_ok = supplemental.slot_count() == required_extra
         && can_publish(&source_gate, source_key, 1, &supplemental, final_efi_key, 1);
     println!("  Additional EFI checks={} (blocking={})",supplemental.slot_count(),supplemental.blocking_count());
@@ -2786,6 +2789,11 @@ fn run_seed_check_inner(
     Ok(())
 }
 
+const CONSOLE_RUNS: [(qmp_oracle::ConsoleMode, &str); 2] = [
+    (qmp_oracle::ConsoleMode::Standard, "qemu-console"),
+    (qmp_oracle::ConsoleMode::Wide, "qemu-console-1920x1200"),
+];
+
 fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), String> {
     let crate_name = args
         .first()
@@ -3005,11 +3013,14 @@ fn real_main() -> Result<(), String> {
             let before=sha256_file_bytes(&path).map_err(|e|e.to_string())?;
             println!("Oracle 13 standalone image_sha256={}",to_hex(&before));
             qmp_oracle::check_console_control()?;
-            qmp_oracle::run_console(&lock,&out,"esp","qemu-console")?;
-            if sha256_file_bytes(&path).map_err(|e|e.to_string())?!=before {
-                return Err("release image changed".into());
+            for (mode, stem) in CONSOLE_RUNS {
+                qmp_oracle::run_console(&lock, &out, "esp", stem, mode)?;
+                if sha256_file_bytes(&path).map_err(|e|e.to_string())? != before {
+                    return Err("release image changed".into());
+                }
+                let (w, h) = mode.size();
+                println!("PASS [Host Oracle #13] standalone image_sha256={} {w}x{h}", to_hex(&before));
             }
-            println!("PASS [Host Oracle #13] standalone");
             Ok(())
         }
         "map" => print_live_map(&root),

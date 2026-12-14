@@ -146,7 +146,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 62] = [
+const CANARIES: [Canary; 64] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -691,6 +691,16 @@ const CANARIES: [Canary; 62] = [
         edits: &[("init_step", "IoCmd::WriteCmd(0xa7)", "IoCmd::WriteCmd(0xad)")],
     },
     Canary {
+        name: "S13-N6b", krate: "kbd_ps2", deps: &[], scope: None,
+        target: "init_step", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("init_step", "else if data == orig {", "else if true {")],
+    },
+    Canary {
+        name: "S13-N6c", krate: "kbd_ps2", deps: &[], scope: None,
+        target: "init_step", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("init_step", "aux_disabled:self.aux_disabled", "aux_disabled:false")],
+    },
+    Canary {
         name: "S13-N7", krate: "term_fb", deps: &["term_grid", "term_dirty"], scope: None,
         target: "plan_row", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("plan_row", "if resized || prev != p {", "if resized {")],
@@ -738,14 +748,21 @@ fn scoped_mutations(
     wave3_rx: Option<Receiver<Arc<ProofSnapshot>>>, wave3: &mut Option<Arc<ProofSnapshot>>,
 ) -> Result<(), String> {
     let start = std::time::Instant::now();
+    // Launch the same pinned Verus compiler directly. Resolve rustc DLLs
+    // from the locked sysroot instead of invoking rustup for every job.
     let exe = &lock
         .verus_core_files
-        .get("verus.exe")
-        .ok_or("missing Verus")?
+        .get("rust_verify.exe")
+        .ok_or("missing Verus compiler")?
         .path;
     let z3 = &lock.verus_core_files.get("z3.exe").ok_or("missing Z3")?.path;
     let z3_path = z3.to_string_lossy();
-    let envs = [("RUSTUP_TOOLCHAIN", lock.toolchain_name.as_str()), ("VERUS_Z3_PATH", z3_path.as_ref())];
+    let bin = lock.sysroot_dir.join("bin");
+    let envs = [
+        ("RUSTUP_TOOLCHAIN", lock.toolchain_name.as_str()),
+        ("VERUS_Z3_PATH", z3_path.as_ref()),
+        ("PATH", bin.to_str().ok_or("invalid toolchain path")?),
+    ];
     let probe = |log: &str| diagnostic_in(log, "// header\nfn probe() {\n}\n", "probe", "subject.rs");
     if !probe(" --> F:\\proofs\\subject.rs:2:7")?
         || !probe(" ::: out/subject.rs:3:1")?
@@ -755,7 +772,7 @@ fn scoped_mutations(
         return Err("Gate 2b diagnostic path or function range mismatch".into());
     }
     check_term_freeze(verified)?;
-    let trials: Vec<_> = CANARIES.iter().flat_map(|m| {
+    let mut trials: Vec<_> = CANARIES.iter().flat_map(|m| {
         let seeds = if m.name.starts_with("S13-") { 5 } else { 1 };
         (0..seeds).map(move |seed| (m, seed))
     }).collect();
@@ -763,13 +780,28 @@ fn scoped_mutations(
     // Within this invocation only, plants targeting the same function with
     // identical source, seed, scope and imports can use one positive proof.
     // Every mutant always gets a fresh Verus process and diagnostic check.
+    let split = trials.iter().position(|(m, _)| m.krate == "system_isolation_v1")
+        .ok_or("missing wave 3 canaries")?;
+    // Coarse longest-first bands from Suite 9c wall times. Keep the import
+    // boundary intact. The grading loop uses this same (canary, seed) order.
+    let (early, late) = trials.split_at_mut(split);
+    for wave in [early, late] {
+        wave.sort_by_key(|(m, _)| match m.krate {
+            "block_emit_v1" | "system_isolation_v1" => 0,
+            "block_emit_v2_ops" | "block_rewrite_v2" | "validator_v2" => 1,
+            "block_ir_v2" | "beat_pub_v2" | "block_q16_v2" => 2,
+            "kbd_ps2" if m.target == "init_step" => 3,
+            "kbd_ps2" | "sha256_stream" | "airlock_pack" => 4,
+            _ => 5,
+        });
+    }
     let mut run_for = Vec::with_capacity(2 * trials.len());
     // Feed each ready twin and mutant to the next available worker. A slow
     // emitter check need not hold up unrelated checks. Keep both snapshots
-    // pinned through the join, and restore declaration order before grading.
+    // pinned through the join, and restore queue order before grading.
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<String>, PathBuf)>();
     let jobs = std::sync::Mutex::new(rx);
-    let workers = std::thread::available_parallelism().map_or(8, |n| n.get().min(12));
+    let workers = std::thread::available_parallelism().map_or(8, |n| n.get().min(16));
     let runs = std::thread::scope(|scope| -> Result<Vec<_>, String> {
         let mut handles = Vec::new();
         for _ in 0..workers {
@@ -846,8 +878,6 @@ fn scoped_mutations(
             }
             Ok(())
         };
-        let split = trials.iter().position(|(m, _)| m.krate == "system_isolation_v1")
-            .ok_or("missing wave 3 canaries")?;
         enqueue(&trials[..split], base)?;
         if let Some(rx) = wave3_rx {
             *wave3 = Some(rx.recv().map_err(|_| "Wave3 snapshot unavailable")?);
@@ -865,7 +895,7 @@ fn scoped_mutations(
         return Err("missing scoped canary output".into());
     }
     let mut errors = vec![];
-    println!("[9c] {} pairs, {} Verus launches, {} identical positive runs shared",
+    println!("[9c] {} pairs, {} Verus launches, {} identical positive runs shared, {workers} workers",
         trials.len(), runs.len(), run_for.len() - runs.len());
     for (i, &(m, seed)) in trials.iter().enumerate() {
         let twin = &runs[run_for[2*i]];
@@ -903,7 +933,7 @@ fn scoped_mutations(
         return Err(errors.join("\n"));
     }
     println!(
-        "PASS [9c] M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 + M53a/M53b + M54a/M54b + M55a/M55b + M56a/M56b + M57 + M58a/M58b/M58c + M59a/M59b + M60a/M60b + S13-N1..N10 (5 seeds) + S13-N11 twins and targeted SMT failures ({}ms)",
+        "PASS [9c] M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 + M53a/M53b + M54a/M54b + M55a/M55b + M56a/M56b + M57 + M58a/M58b/M58c + M59a/M59b + M60a/M60b + S13-N1..N10 including N6b/N6c (5 seeds) + S13-N11 twins and targeted SMT failures ({}ms)",
         start.elapsed().as_millis()
     );
     Ok(())
@@ -2283,7 +2313,10 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
 
         // Run Suite 9a (Base14 canary) + all 4 Suite 9b mutants in parallel against read-only `os_out`!
         let mut wave3 = None;
-        let (canary_res, mut_results): (Result<(), String>, Vec<Result<(), String>>) = std::thread::scope(|s| {
+        let wit_exe = mut_dir.join("witness_exec.exe");
+        // Compile the independent runtime witness while 9c is still proving.
+        // Join every worker before executing it or releasing any snapshot.
+        std::thread::scope(|s| -> Result<(), String> {
             let os_out_ref = &os_out;
             let mut_dir_ref = &mut_dir;
             let verified_dir_ref = &verified_dir;
@@ -2331,7 +2364,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                         rc.ok, rc.error_count, rc.log
                     ));
                 }
-                Ok(())
+                Ok(pinned.as_ref().map(|snap| snap.dir.clone()))
             });
 
             let mut mh = Vec::with_capacity(4);
@@ -2389,24 +2422,13 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 }));
             }
 
-            let cr = h_canary
-                .join()
-                .unwrap_or_else(|_| Err("Suite 9a canary thread panicked".into()));
-            let mrs = mh
-                .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err("Suite 9b mutant thread panicked".into())))
-                .collect();
-            (cr.and(scoped.join().unwrap_or_else(|_|Err("Suite 9c panicked".into()))), mrs)
-        });
-        canary_res?;
-        for mr in mut_results {
-            mr?;
-        }
-        // Keep the complete dependency closure pinned while rustc links both witnesses.
-        let os_out = complete.as_ref().map_or(os_out.as_path(), |s| s.dir.as_path());
-        let wit_rs = mut_dir.join("witness_exec.rs");
-        let wit_exe = mut_dir.join("witness_exec.exe");
-        let wit_src = r#"extern crate system_isolation;
+            let linked = h_canary.join().map_err(|_| "Suite 9a canary thread panicked")??;
+            for h in mh {
+                h.join().map_err(|_| "Suite 9b mutant thread panicked")??;
+            }
+            let os_out = linked.as_deref().unwrap_or(os_out.as_path());
+            let wit_rs = mut_dir.join("witness_exec.rs");
+            let wit_src = r#"extern crate system_isolation;
 extern crate system_isolation_v1;
 extern crate system_isolation_v2;
 extern crate block_ir_v2;
@@ -2588,73 +2610,75 @@ fn main() {
     assert!(!vtd::admit_dmar_topology(2, igpu, all_dup, 0, false));
 }
 "#;
-        fs::write(&wit_rs, wit_src.to_owned() + &validator_cases(root)?).map_err(|e| e.to_string())?;
-        let wit_args: Vec<String> = vec![
-            "--sysroot".into(),
-            lock.sysroot_dir.to_string_lossy().into_owned(),
-            "--edition".into(),
-            "2021".into(),
-            "--extern".into(),
-            format!("vtd={}", os_out.join("libvtd.rlib").display()),
-            "-C".into(),
-            "panic=abort".into(),
-            "--extern".into(),
-            format!("system_isolation={}", os_out.join("libsystem_isolation.rlib").display()),
-            "--extern".into(),
-            format!("beat_pub_v2={}", os_out.join("libbeat_pub_v2.rlib").display()),
-            "--extern".into(),
-            format!("block_ir_v3={}", os_out.join("libblock_ir_v3.rlib").display()),
-            "--extern".into(),
-            format!("block_emit_v3_isa={}", os_out.join("libblock_emit_v3_isa.rlib").display()),
-            "--extern".into(),
-            format!("block_emit_v3_ops={}", os_out.join("libblock_emit_v3_ops.rlib").display()),
-            "--extern".into(),
-            format!("block_emit_v3_ctrl={}", os_out.join("libblock_emit_v3_ctrl.rlib").display()),
-            "--extern".into(),
-            format!("block_emit_v3_sem={}", os_out.join("libblock_emit_v3_sem.rlib").display()),
-            "--extern".into(),
-            format!("block_emit_v2_ops={}", os_out.join("libblock_emit_v2_ops.rlib").display()),
-            "--extern".into(),
-            format!("block_ir_v2={}", os_out.join("libblock_ir_v2.rlib").display()),
-            "--extern".into(),
-            format!("block_q16_v2={}", os_out.join("libblock_q16_v2.rlib").display()),
-            "--extern".into(),
-            format!("block_rewrite_v2={}", os_out.join("libblock_rewrite_v2.rlib").display()),
-            "--extern".into(),
-            format!("system_isolation_v1={}", os_out.join("libsystem_isolation_v1.rlib").display()),
-            "--extern".into(),
-            format!("system_isolation_v2={}", os_out.join("libsystem_isolation_v2.rlib").display()),
-            "--extern".into(),
-            format!("sys_gov={}", os_out.join("libsys_gov.rlib").display()),
-            "--extern".into(),
-            format!("sha256={}", os_out.join("libsha256.rlib").display()),
-            "--extern".into(),
-            format!("validator={}", os_out.join("libvalidator.rlib").display()),
-            "--extern".into(),
-            format!("validator_v2={}", os_out.join("libvalidator_v2.rlib").display()),
-            "--extern".into(),
-            format!("sched={}", os_out.join("libsched.rlib").display()),
-            "-L".into(),
-            format!("dependency={}", os_out.display()),
-            "-L".into(),
-            format!("dependency={}", lock.verus_core_dir.display()),
-            wit_rs.to_string_lossy().into_owned(),
-            "-o".into(),
-            wit_exe.to_string_lossy().into_owned(),
-        ];
-        let wit_build = run_command_with_timeout(
-            &lock.rustc_exe()?.path,
-            &wit_args,
-            None,
-            &[("RUSTUP_TOOLCHAIN", &lock.toolchain_name)],
-            Duration::from_secs(30),
-        )?;
-        if wit_build.exit_code != Some(0) {
-            return Err(format!(
-                "FAIL [Gate 2b witness runner compile]: {}{}",
-                wit_build.stdout, wit_build.stderr
-            ));
-        }
+            fs::write(&wit_rs, wit_src.to_owned() + &validator_cases(root)?).map_err(|e| e.to_string())?;
+            let wit_args: Vec<String> = vec![
+                "--sysroot".into(),
+                lock.sysroot_dir.to_string_lossy().into_owned(),
+                "--edition".into(),
+                "2021".into(),
+                "--extern".into(),
+                format!("vtd={}", os_out.join("libvtd.rlib").display()),
+                "-C".into(),
+                "panic=abort".into(),
+                "--extern".into(),
+                format!("system_isolation={}", os_out.join("libsystem_isolation.rlib").display()),
+                "--extern".into(),
+                format!("beat_pub_v2={}", os_out.join("libbeat_pub_v2.rlib").display()),
+                "--extern".into(),
+                format!("block_ir_v3={}", os_out.join("libblock_ir_v3.rlib").display()),
+                "--extern".into(),
+                format!("block_emit_v3_isa={}", os_out.join("libblock_emit_v3_isa.rlib").display()),
+                "--extern".into(),
+                format!("block_emit_v3_ops={}", os_out.join("libblock_emit_v3_ops.rlib").display()),
+                "--extern".into(),
+                format!("block_emit_v3_ctrl={}", os_out.join("libblock_emit_v3_ctrl.rlib").display()),
+                "--extern".into(),
+                format!("block_emit_v3_sem={}", os_out.join("libblock_emit_v3_sem.rlib").display()),
+                "--extern".into(),
+                format!("block_emit_v2_ops={}", os_out.join("libblock_emit_v2_ops.rlib").display()),
+                "--extern".into(),
+                format!("block_ir_v2={}", os_out.join("libblock_ir_v2.rlib").display()),
+                "--extern".into(),
+                format!("block_q16_v2={}", os_out.join("libblock_q16_v2.rlib").display()),
+                "--extern".into(),
+                format!("block_rewrite_v2={}", os_out.join("libblock_rewrite_v2.rlib").display()),
+                "--extern".into(),
+                format!("system_isolation_v1={}", os_out.join("libsystem_isolation_v1.rlib").display()),
+                "--extern".into(),
+                format!("system_isolation_v2={}", os_out.join("libsystem_isolation_v2.rlib").display()),
+                "--extern".into(),
+                format!("sys_gov={}", os_out.join("libsys_gov.rlib").display()),
+                "--extern".into(),
+                format!("sha256={}", os_out.join("libsha256.rlib").display()),
+                "--extern".into(),
+                format!("validator={}", os_out.join("libvalidator.rlib").display()),
+                "--extern".into(),
+                format!("validator_v2={}", os_out.join("libvalidator_v2.rlib").display()),
+                "--extern".into(),
+                format!("sched={}", os_out.join("libsched.rlib").display()),
+                "-L".into(),
+                format!("dependency={}", os_out.display()),
+                "-L".into(),
+                format!("dependency={}", lock.verus_core_dir.display()),
+                wit_rs.to_string_lossy().into_owned(),
+                "-o".into(),
+                wit_exe.to_string_lossy().into_owned(),
+            ];
+            let wit_build = run_command_with_timeout(
+                &lock.rustc_exe()?.path,
+                &wit_args,
+                None,
+                &[("RUSTUP_TOOLCHAIN", &lock.toolchain_name)],
+                Duration::from_secs(30),
+            )?;
+            if wit_build.exit_code != Some(0) {
+                return Err(format!(
+                    "FAIL [Gate 2b witness runner compile]: {}{}",
+                    wit_build.stdout, wit_build.stderr
+                ));
+            }
+            scoped.join().map_err(|_| "Suite 9c panicked")?
+        })?;
         let wit_run = run_command_with_timeout(
             &wit_exe,
             &[],

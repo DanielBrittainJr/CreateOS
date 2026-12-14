@@ -34,7 +34,7 @@ pub const FLOORS: [(&str, usize); 45] = [
     ("build/release_gate", 39),
     ("cap_pt", 59),
     ("huge_pool", 41),
-    ("kbd_ps2", 48),
+    ("kbd_ps2", 51),
     ("nvme_ro", 49),
     ("ptable", 62),
     ("sched", 38),

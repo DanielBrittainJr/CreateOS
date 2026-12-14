@@ -77,6 +77,12 @@ impl Text<'_> {
             self.dec(n);
         }
     }
+    fn hex_byte(&mut self, value: u8) {
+        let digits = b"0123456789ABCDEF";
+        self.add("0x");
+        self.byte(digits[(value >> 4) as usize]);
+        self.byte(digits[(value & 15) as usize]);
+    }
     fn val(&mut self, label: &str, v: u64) {
         self.add(label);
         self.dec(v);
@@ -141,9 +147,12 @@ impl Console<'_> {
             self.put(r, c + i as u16, b, ink, 1);
         }
     }
-    fn start(&mut self) {
+    fn header(&mut self) {
         self.at(1, 2, "//  CREATE OS", 1);
         self.at(1, 19, "SYSTEM CONSOLE", 2);
+    }
+    fn start(&mut self) {
+        self.header();
         self.at(3, 2, "Ready. Type help to list commands.", 0);
         self.at(
             5,
@@ -369,7 +378,7 @@ impl Console<'_> {
         for i in 0..self.m.history_len {
             self.down();
             self.at(self.row, 2, "+", 1);
-            for j in 0..self.w as usize - 6 {
+            for j in 0..(self.w as usize - 6).min(self.m.history[i].len()) {
                 let b = self.m.history[i][j];
                 if b == 0 {
                     break;
@@ -542,12 +551,15 @@ impl Console<'_> {
     }
     fn emit(&mut self, ink: u16) {
         self.down();
+        self.paint_line(self.row, ink);
+    }
+    fn paint_line(&mut self, row: u16, ink: u16) {
         for i in 2..self.w as usize {
             let b = self.m.hud[i];
             if b == 0 {
                 break;
             }
-            self.put(self.row, i as u16, b, ink, 1);
+            self.put(row, i as u16, b, ink, 1);
         }
     }
     fn msg(&mut self, s: &str, ink: u16) {
@@ -862,13 +874,62 @@ impl Console<'_> {
             }
         }
     }
+    // Standalone boot receipt. Keep the original byte distinct from the
+    // requested write. A failed probe has no confirmed byte to display.
+    #[inline(never)]
+    fn boot_status(&mut self, rt: &KernelRuntime, restore: Option<&str>) {
+        term_dirty::clear_marked(&mut self.m.meta, &mut self.m.tracker, self.live);
+        self.header();
+        self.stack = self.stack.max(kstack_high_water());
+        let k = &self.m.keys;
+        let (mode, orig, ccb) = (k.mode(), k.original(), k.config());
+        self.smi = k.smi_delta;
+        let (w, h, smi, stack) = (self.w, self.h, self.smi, self.stack);
+        let (before, after) = (self.m.before, self.m.after);
+        let mut t = self.line();
+        t.add("KBD MODE: ");
+        t.add(mode);
+        self.paint_line(3, 1);
+        let mut t = self.line();
+        if mode == "ready" {
+            t.add("CCB   ORIG: ");
+            t.hex_byte(orig);
+            t.add("   NEW: ");
+            t.hex_byte(ccb);
+        } else {
+            t.add("CCB   ORIG: --     NEW: --");
+        }
+        self.paint_line(4, 0);
+        let mut t = self.line();
+        t.val("SMI OVER 1000 READS: ", smi);
+        self.paint_line(5, if smi == 0 { 1 } else { 3 });
+        let mut t = self.line();
+        t.val("GRID: ", w as u64);
+        t.val(" x ", h as u64);
+        t.val("   POOL: ", before as u64);
+        t.val(" -> ", after as u64);
+        self.paint_line(6, 0);
+        let mut t = self.line();
+        t.val("KSTACK: ", stack);
+        t.add(" B");
+        self.paint_line(7, 0);
+        if let Some(result) = restore {
+            self.at(9, 2, "KBD RESTORE: ", 3);
+            self.at(9, 15, result, 3);
+        } else if w >= 46 {
+            self.at(9, 2, "PRESS ANY KEY FOR CONSOLE   AUTO EXIT IN 10s", 3);
+        } else {
+            self.at(9, 2, "PRESS ANY KEY   AUTO EXIT IN 10s", 3);
+        }
+        self.present(rt);
+    }
+
     #[inline(never)]
     fn arm(&mut self, rt: &mut KernelRuntime) -> bool {
         let seconds = if self.hv { 1 } else { 10 };
         // On an unattended hypervisor boot leave the Step 12 GOP intact.
         if !self.hv {
-            self.at(9, 2, "PRESS ANY KEY FOR CONSOLE   AUTO EXIT IN 10s", 3);
-            self.present(rt);
+            self.boot_status(rt, None);
         }
         let begin = stamp();
         let mut left = seconds;
@@ -892,13 +953,15 @@ impl Console<'_> {
             }
             if !self.hv && elapsed >= self.hz * (seconds - left + 1) {
                 left -= 1;
-                self.put(9, 43, b' ', 3, 1);
-                self.put(9, 44, b'0' + left as u8, 3, 1);
+                let digit = if self.w >= 46 { 43 } else { 31 };
+                self.put(9, digit, b' ', 3, 1);
+                self.put(9, digit + 1, b'0' + left as u8, 3, 1);
                 self.present(rt);
             }
         }
         if !self.hv {
-            self.put(9, 0, b' ', 0, self.w as u32);
+            term_dirty::clear_marked(&mut self.m.meta, &mut self.m.tracker, self.live);
+            self.start();
         }
         self.present(rt);
         self.interact(rt)
@@ -917,7 +980,6 @@ fn session(
     }
     let hz = rt.timer_report().tsc_hz;
     let hv = rt.info().features.is_hypervisor;
-    m.keys.start(hz, hv);
     let mut con = Console {
         mode: Mode::Shell,
         m,
@@ -937,7 +999,14 @@ fn session(
         samples: 0,
         fence: 0,
     };
-    con.start();
+    if hv {
+        con.start();
+    } else {
+        con.header();
+        con.at(3, 2, "Checking keyboard controller...", 0);
+        con.present(rt);
+    }
+    con.m.keys.start(hz, hv);
     log_str("STEP13_CONSOLE_READY kbd=polled mode=");
     log_str(con.m.keys.mode());
     let c = con.m.keys.config() as u64;
@@ -953,6 +1022,14 @@ fn session(
     log_str("\n");
     let reboot = con.arm(rt);
     let restore = con.m.keys.restore();
+    if !hv {
+        con.boot_status(rt, Some(restore));
+        let since = stamp();
+        let hold = hz.saturating_add(hz / 2);
+        while stamp().wrapping_sub(since) < hold {
+            pause_spin();
+        }
+    }
     con.stack = con.stack.max(kstack_high_water());
     let (p50, p95, maximum) = con.quantiles();
     log_str(if reboot {

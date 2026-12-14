@@ -1317,15 +1317,27 @@ pub fn run_qemu_with_host_oracle(
     log_stem: &str,
     timeout: Duration,
 ) -> Result<HostQemuObservation, String> {
-    run_observer(lock,out_dir,esp_subdir,log_stem,timeout,false)
+    run_observer(lock,out_dir,esp_subdir,log_stem,timeout,None)
 }
 
-pub(crate) fn run_console(lock:&ToolLock,out_dir:&Path,esp:&str,stem:&str)->Result<(),String> {
-    run_observer(lock,out_dir,esp,stem,Duration::from_secs(70),true).map(|_|())
+#[derive(Clone, Copy)]
+pub(crate) enum ConsoleMode { Standard, Wide }
+
+impl ConsoleMode {
+    pub(crate) fn size(self) -> (usize, usize) {
+        match self {
+            Self::Standard => (1280, 800),
+            Self::Wide => (1920, 1200),
+        }
+    }
+}
+
+pub(crate) fn run_console(lock:&ToolLock,out_dir:&Path,esp:&str,stem:&str,mode:ConsoleMode)->Result<(),String> {
+    run_observer(lock,out_dir,esp,stem,Duration::from_secs(70),Some(mode)).map(|_|())
 }
 
 fn run_observer(lock:&ToolLock, out_dir:&Path, esp_subdir:&str, log_stem:&str,
-    timeout:Duration, console:bool)->Result<HostQemuObservation,String> {
+    timeout:Duration, console:Option<ConsoleMode>)->Result<HostQemuObservation,String> {
     let esp_dir = out_dir.join(esp_subdir);
     let serial_log = out_dir.join(format!("{log_stem}.log"));
     let int_log = out_dir.join(format!("{log_stem}.int.log"));
@@ -1353,6 +1365,9 @@ fn run_observer(lock:&ToolLock, out_dir:&Path, esp_subdir:&str, log_stem:&str,
             "-D", &int_log.to_string_lossy(),
             "-qmp", &qmp_arg,
         ]);
+    if let Some(ConsoleMode::Wide) = console {
+        command.args(["-vga", "none", "-device", "VGA,edid=on,xres=1920,yres=1200"]);
+    }
     if let Some(port) = rendezvous {
         command.args(["-serial",&format!("tcp:127.0.0.1:{port},server=on,wait=off")]);
     }
@@ -1485,9 +1500,9 @@ fn run_observer(lock:&ToolLock, out_dir:&Path, esp_subdir:&str, log_stem:&str,
     obs.idt_base = 0;
 
     let mut sent=0;
-    if console {
+    if let Some(mode) = console {
         let path=out_dir.join(format!("{log_stem}.ppm"));
-        let mut device=ConsoleProbe{tx:&mut writer,rx:&mut reader,log:&serial_log,sent:0,cursor:0};
+        let mut device=ConsoleProbe{mode,tx:&mut writer,rx:&mut reader,log:&serial_log,sent:0,cursor:0};
         match device.exercise(&path) {
             Ok(n)=>sent=n,
             Err(e)=>{
@@ -1614,7 +1629,7 @@ fn run_observer(lock:&ToolLock, out_dir:&Path, esp_subdir:&str, log_stem:&str,
         if !obs.vtd_root_all_zero {return Err(format!("{esp_subdir} missing deny-all root"));}
         println!("  [QMP] {esp_subdir} vtd_root_all_zero=true");
     }
-    if console { finish_console(&obs,sent)?; }
+    if console.is_some() { finish_console(&obs,sent)?; }
     Ok(obs)
 }
 
@@ -1895,7 +1910,34 @@ pub(crate) fn check_console_control() -> Result<(), String> {
     Ok(())
 }
 
+fn draw_expected(pixels: &mut [u32], width: usize, col: usize, top: usize, b: u8, ink: u32) {
+    for (y, bits) in console_font::FONT_8X16[b as usize].iter().enumerate() {
+        for x in 0..8 {
+            if bits & (0x80 >> x) != 0 {
+                pixels[(top + y) * width + col * 10 + 1 + x] = ink;
+            }
+        }
+    }
+}
+
+fn hud_number(pixels: &[u32], width: usize, col: usize, digits: usize) -> Result<usize, String> {
+    let mut field = String::new();
+    for c in col..col + digits {
+        let ch = b" 0123456789".iter().find(|&&b| {
+            console_font::FONT_8X16[b as usize].iter().enumerate().all(|(y, bits)| {
+                (0..8).all(|x| {
+                    let on = bits & (0x80 >> x) != 0;
+                    pixels[(11+y)*width + c*10 + 1+x] == if on { 0xe3eff8 } else { 0x112638 }
+                })
+            })
+        }).ok_or_else(|| format!("invalid HUD digit at {c}"))?;
+        field.push(*ch as char);
+    }
+    field.trim_start().parse().map_err(|_| format!("invalid HUD number {field:?}"))
+}
+
 struct ConsoleProbe<'a> {
+    mode: ConsoleMode,
     tx: &'a mut TcpStream,
     rx: &'a mut BufReader<TcpStream>,
     log: &'a Path,
@@ -1956,51 +1998,88 @@ impl ConsoleProbe<'_> {
         }
         self.key("ret")
     }
-    fn pixels(&mut self, n: usize, skip: usize) -> Result<(), String> {
-        let rows = if skip == 0 { 38 } else { 1 };
-        let mut expected = vec![0x09131fu32; 1280 * 20 * rows];
-        for r in 0..rows {
-            let mut text = |col: usize, s: &str, ink: u32| {
-                for (j, b) in s.bytes().enumerate() {
-                    for (y, bits) in console_font::FONT_8X16[b as usize].iter().enumerate() {
-                        for x in 0..8 {
-                            if bits & (0x80 >> x) != 0 {
-                                expected[(20 * r + 2 + y) * 1280 + (col + j) * 10 + 1 + x] = ink;
-                            }
-                        }
-                    }
-                }
-            };
-            if r == 37 {
-                text(2, "createos> ", 0x52dfda);
-                text(106, &format!("SCROLL  {n} ROWS"), 0x86a5c1);
-                for y in 740..760 {
-                    expected[y * 1280 + 120..y * 1280 + 130].fill(0x52dfda);
-                }
-            } else {
-                text(2, &format!("row {} / {n}", n - 37 + r + skip), 0x86a5c1);
-                text(20, "|", 0x86a5c1);
-                text(24, "scroll", 0x52dfda);
-            }
-        }
-        for (i, chunk) in expected.chunks(8192).enumerate() {
-            let base = 0x80000000usize + 40 * 1280 * 4 + i * 32768;
-            let values = parse_xp_values(&self.hmp(&format!("xp /{}gx {base:#x}", chunk.len() / 2))?);
-            if values.len() * 2 != chunk.len() {
+    fn pixels(&mut self, n: usize, soldiers: &[String]) -> Result<(), String> {
+        let (width, height) = self.mode.size();
+        let rows = (height - 40) / 20;
+        let skip = soldiers.len() * 2;
+        let mut actual = Vec::with_capacity(width * height);
+        for i in (0..width * height).step_by(8192) {
+            let base = 0x80000000usize + i * 4;
+            let count = (width * height - i).min(8192) / 2;
+            let words = parse_xp_values(&self.hmp(&format!("xp /{count}gx {base:#x}"))?);
+            if words.len() != count {
                 return Err("incomplete console xp read".into());
             }
-            for (j, pixel) in chunk.iter().enumerate() {
-                let got = (values[j / 2] >> (32 * (j % 2))) as u32;
-                if got != *pixel {
-                    let k = i * 8192 + j;
-                    return Err(format!("console pixel mismatch scroll={n} skip={skip} x={} y={} actual={got:#x} expected={pixel:#x}",k%1280,40+k/1280));
+            for pair in words {
+                actual.push(pair as u32);
+                actual.push((pair >> 32) as u32);
+            }
+        }
+
+        // Construct the grid directly from the commands and serial timings.
+        // The host uses no guest ring, row map, dirty state or layout code.
+        let mut expected = vec![0x09131fu32; width * height];
+        let first_prompt = rows - 1 - skip;
+        for r in 0..rows {
+            let top = 40 + r * 20;
+            let mut text = |col: usize, s: &str, ink: u32| {
+                for (j, b) in s.bytes().enumerate() {
+                    draw_expected(&mut expected, width, col + j, top + 2, b, ink);
+                }
+            };
+            if r < first_prompt {
+                text(2, &format!("row {} / {n}", n - first_prompt + r), 0x86a5c1);
+                text(20, "|", 0x86a5c1);
+                text(24, "scroll", 0x52dfda);
+            } else if (r - first_prompt) % 2 == 1 {
+                text(2, &soldiers[(r - first_prompt) / 2], 0xffc66b);
+            } else {
+                text(2, "createos> ", 0x52dfda);
+                if r == first_prompt {
+                    text(width / 10 - 22, &format!("SCROLL  {n} ROWS"), 0x86a5c1);
+                }
+                if r == rows - 1 {
+                    for y in top..top + 20 {
+                        expected[y * width + 120..y * width + 130].fill(0x52dfda);
+                    }
+                } else {
+                    text(12, "soldiers", 0xe3eff8);
                 }
             }
         }
-        println!(
-            "  PASS [QMP xp] scroll={n} skip={skip} pixels={} independent glyph comparison",
-            expected.len()
-        );
+
+        // Only the volatile counters cannot be predicted by the host. Decode
+        // their decimal glyphs, enforce field widths and bounds, then compare
+        // the entire HUD including margins, panel, color and separator line.
+        expected[..39 * width].fill(0x112638);
+        expected[39 * width..40 * width].fill(0x52dfda);
+        let mut hud = String::from(" CREATEOS STEP13 | KEY ");
+        for (label, digits, limit) in [
+            ("", 6, 999_999),
+            (" | POLL 1000 | BLIT ", 6, 999_999),
+            (" | DIRTY ", 2, rows),
+            (" | SMI ", 3, 0),
+            (" | KSTACK ", 4, 8600),
+            (" | AUX ", 5, 99_999),
+        ] {
+            hud.push_str(label);
+            let value = hud_number(&actual, width, hud.len(), digits)?;
+            if value > limit {
+                return Err(format!("HUD {label} value {value} exceeds {limit}"));
+            }
+            hud.push_str(&format!("{value:digits$}"));
+        }
+        hud.push_str(" | NVME OFF");
+        for (i, b) in hud.bytes().enumerate() {
+            let ink = if i <= 16 { 0x52dfda } else if b == b'|' { 0x86a5c1 } else { 0xe3eff8 };
+            draw_expected(&mut expected, width, i, 11, b, ink);
+        }
+        for (k, (&got, &pixel)) in actual.iter().zip(&expected).enumerate() {
+            if got != pixel {
+                return Err(format!("console pixel mismatch scroll={n} skip={skip} x={} y={} actual={got:#x} expected={pixel:#x}", k%width, k/width));
+            }
+        }
+        println!("  PASS [QMP xp] scroll={n} skip={skip} pixels={} independent glyph comparison\n  {hud}", expected.len());
         Ok(())
     }
     fn idle_mappings(&mut self) -> Result<(), String> {
@@ -2044,12 +2123,15 @@ impl ConsoleProbe<'_> {
                 return Err("console failed to arm".into());
             }
         }
-        self.wait("STEP13_CONSOLE_READY kbd=polled mode=ready ccb_irq1=0 ccb_irq12=0 aux_dis=1 xlat=1 cols=128 rows=38 pitch=1280 fmt=1",2)?;
+        let (width, height) = self.mode.size();
+        let (cols, rows) = (width / 10, (height - 40) / 20);
+        let ready = self.wait(&format!("STEP13_CONSOLE_READY kbd=polled mode=ready ccb_irq1=0 ccb_irq12=0 aux_dis=1 xlat=1 cols={cols} rows={rows} pitch={width} fmt=1 "), 2)?;
+        println!("  {ready}");
         self.wait("STEP13_CONSOLE_INTERACTIVE", 2)?;
         self.command("info")?;
         let info = self.wait("INFO mode=ready ", 3)?;
-        if number(&info, "hugepool_free_before")?.checked_sub(2)
-            != Some(number(&info, "hugepool_free_after")?)
+        if number(&info, "hugepool_free_before")? != 11 || number(&info, "hugepool_free_after")? != 9
+            || number(&info, "cols")? != cols as u64 || number(&info, "rows")? != rows as u64
         {
             return Err(format!("pool accounting {info}"));
         }
@@ -2062,7 +2144,8 @@ impl ConsoleProbe<'_> {
             ));
         }
         self.wait("STEP13_PROMPT", 2)?;
-        for (cmd, n) in [("scroll", 200), ("scroll 38", 38)] {
+        let turn = format!("scroll {rows}");
+        for (cmd, n) in [("scroll", 200), (turn.as_str(), rows as u64)] {
             self.command(cmd)?;
             let line = self.wait("SCROLL ", 3)?;
             if number(&line, "n")? != n || number(&line, "presents")? != 1 || number(&line, "copies")? != 0
@@ -2071,9 +2154,10 @@ impl ConsoleProbe<'_> {
             }
             self.wait("STEP13_PROMPT", 2)?;
             println!("  {line}");
-            self.pixels(n as usize, 0)?;
+            self.pixels(n as usize, &[])?;
         }
-        for i in 0..2 {
+        let mut soldiers = Vec::new();
+        for _ in 0..2 {
             self.command("soldiers")?;
             self.wait("STEP12_SOLDIERS: PASS", 4)?;
             let line = self.wait("SOLDIERS10K cached=0 digest16=0x5351 ", 2)?;
@@ -2084,9 +2168,9 @@ impl ConsoleProbe<'_> {
             self.wait("STEP13_PROMPT", 2)?;
             // W4 makes both large bursts fully dirty. A two-line append
             // moves *clean* rows, which distinguishes raw spans from plan.
-            if i == 0 {
-                self.pixels(38, 2)?;
-            }
+            soldiers.push(format!("10,000 soldiers   work {} us   total {} us   stack {} B   digest 0x5351",
+                number(&line, "work_us")?, number(&line, "total_us")?, number(&line, "kstack")?));
+            self.pixels(rows, &soldiers)?;
         }
         self.command("edit")?;
         self.wait("EDIT_NORMAL key=28 ", 2)?;
@@ -2133,10 +2217,25 @@ impl ConsoleProbe<'_> {
         let file = shot.to_str().ok_or("invalid screenshot path")?.replace('\\', "/");
         self.action(&format!("screendump \"{file}\""))?;
         let screen = fs::read(shot).map_err(|e| e.to_string())?;
-        if !screen.starts_with(b"P6\n1280 800\n255\n") || screen.len() != 16 + 1280 * 800 * 3 {
+        let header = format!("P6\n{width} {height}\n255\n");
+        if !screen.starts_with(header.as_bytes()) || screen.len() != header.len() + width * height * 3 {
             return Err(format!("bad QMP screenshot {} bytes", screen.len()));
         }
         println!("  QMP screendump {file}");
+        if let ConsoleMode::Wide = self.mode {
+            let png = shot.with_file_name("qemu_console_1920x1200.png");
+            let name = png.to_str().ok_or("invalid PNG path")?.replace('\\', "/");
+            self.action(&format!("screendump \"{name}\" -f png"))?;
+            let data = fs::read(&png).map_err(|e| e.to_string())?;
+            if !data.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+                || data.get(16..20) != Some(&(width as u32).to_be_bytes()[..])
+                || data.get(20..24) != Some(&(height as u32).to_be_bytes()[..])
+                || !data.ends_with(b"IEND\xaeB\x60\x82")
+            {
+                return Err("bad wide console PNG".into());
+            }
+            println!("  QMP screendump {name}");
+        }
         self.command("reboot")?;
         Ok(self.sent)
     }

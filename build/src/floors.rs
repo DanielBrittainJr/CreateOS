@@ -7,18 +7,21 @@
 
 use std::sync::OnceLock;
 
-pub const FLOORS: [(&str, usize); 31] = [
+pub const FLOORS: [(&str, usize); 34] = [
     ("beat_pub", 103),
-    ("beat_pub_v2", 121),
-    ("beat_pub_v2_geom", 45),
+    ("beat_pub_v2", 122),
+    ("beat_pub_v2_geom", 46),
     ("block_algebra_v1", 30),
     ("block_emit", 334),
     ("block_emit_v1", 336),
     ("block_emit_v2_isa", 46),
     ("block_emit_v2_ops", 130),
+    ("block_emit_v3_isa", 55),
+    ("block_emit_v3_ops", 81),
     ("block_ir", 213),
     ("block_ir_v1", 426),
     ("block_ir_v2", 79),
+    ("block_ir_v3", 47),
     ("block_q16_v2", 38),
     ("block_rewrite_v1", 50),
     ("block_rewrite_v2", 58),
@@ -37,7 +40,7 @@ pub const FLOORS: [(&str, usize); 31] = [
     ("system_isolation_v2", 62),
     ("v1l_cache_audit_v2", 47),
     ("validator", 89),
-    ("validator_v2", 66),
+    ("validator_v2", 67),
     ("vtd", 152),
 ];
 

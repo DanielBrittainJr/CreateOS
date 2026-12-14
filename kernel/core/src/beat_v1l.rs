@@ -3,6 +3,10 @@
 mod flagship;
 mod row_g;
 mod unified;
+#[cfg(plant_v1l_freeze_mixed)]
+mod typed;
+#[cfg(plant_v1l_freeze_mixed)]
+mod typed_bytes;
 use crate::beat_v1_blobs::*;
 use beat_pub_v2::*;
 use block_ir_v1::{exec_prog_v1, OpV1, RegionDesc, MAX_PROG_OPS};
@@ -1400,6 +1404,8 @@ pub fn run(rt: &mut KernelRuntime, ticks: u64) -> Bars {
                 let phase = time_phases(rt, p, slot, &mut arena, &mut m.phases, t, budget);
                 let flagships = flagship::run(rt, p, slot, &mut arena, &mut m.whole.values, t, budget);
                 unified::exercise(rt,p,slot,budget);
+                #[cfg(plant_v1l_freeze_mixed)]
+                typed::exercise(rt,p,slot,budget);
                 // Preserve the existing mixed snapshot for the inactive QMP walk.
                 contracts(rt, p, slot, &mut arena, budget);
                 (phase, flagships)

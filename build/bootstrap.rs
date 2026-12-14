@@ -741,10 +741,12 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-/// Deterministic SHA-256 fingerprint over canonical lock + active lock + all `build/**/*.rs` files.
+/// Deterministic SHA-256 fingerprint over canonical lock + active lock + build Rust sources and the typed fixture.
 fn compute_build_inputs_fingerprint(root: &Path, canon_lock: &Path, active_lock: &Path, sysroot_closure_sha: &str) -> Result<String, String> {
     let mut files = Vec::new();
     collect_rs_files(&root.join("build"), &mut files)?;
+    // qmp_oracle includes this fixture in the engine for the v3 byte comparison.
+    files.push(root.join("kernel/core/src/beat_v1l/typed_bytes.rs"));
     files.sort();
 
     let mut h = Sha256::new();

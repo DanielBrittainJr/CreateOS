@@ -74,6 +74,8 @@ pub open spec fn binds(b: AttemptBindingV1L, d: AttemptDescriptorV2) -> bool {
     &&& b.ncols == d.grant.declared_out_count && lengths(d)
     &&& forall|r: int| 0 <= r < 32 && (marked(d.ro_mask,r) || marked(d.rw_mask,r)) ==>
         #[trigger] region(b,r).len == d.grant.region_lens@[r]
+    &&& forall|r: int| 0 <= r < 32 && (marked(d.ro_mask,r) || marked(d.rw_mask,r)) ==>
+        #[trigger] mapped_range(d,r).elem == ElemType::I64
     &&& forall|j: int| 0 <= j < b.ncols ==> {
         let r = #[trigger] b.out_regions@[j] as int;
         &&& marked(d.rw_mask,r) && !marked(d.ro_mask,r) && rank(d.rw_mask,r) == j
@@ -445,7 +447,7 @@ pub proof fn theorem_f2_snapshot_is_payload(p: PublisherV2, q: PublisherV2, rece
         beat_pub_v2::lemma_region_of(d.rw_mask,r);
         assert(n <= beat_pub_v2::output_capacity(d,j));
         assert(n <= region(b,r).len);
-        assert(a.page_count == beat_pub_v2::pages_for(receipt.spec_out_lens()@[j]));
+        assert(a.page_count == beat_pub_v2::pages_for(receipt.spec_out_lens()@[j],a.elem));
         assert(1 <= a.page_count <= g.rw_out@[j].page_count);
         assert(in_bounds(a));
         let col = spec_payload_v1l(b,mem_final)[j].subrange(0,n);
@@ -1047,7 +1049,7 @@ pub(super) proof fn nv_arrays(n: usize, cnt: u16)
 }
 
 proof fn nv_grant(n: usize, cnt: u16)
-    requires 1 <= cnt <= 8, 1 <= n <= 512*cnt, cnt == pages_for(n),
+    requires 1 <= cnt <= 8, 1 <= n <= 512*cnt, cnt == pages_for(n,ElemType::I64),
     ensures spec_grant_v2_valid(nv_geom(),nv_descriptor(n,cnt)),
         binds(nv_binding(n),nv_descriptor(n,cnt)),
         forall|r: int| 0 <= r < 14 ==> #[trigger] mapped_range(nv_descriptor(n,cnt),r) == nv_range(r,cnt),
@@ -1070,7 +1072,19 @@ proof fn nv_grant(n: usize, cnt: u16)
         nv_masks(4+j);
     }
     assert forall|r: int| 0 <= r < 32 && (marked(d.ro_mask,r) || marked(d.rw_mask,r)) implies
-        #[trigger] region(b,r).len == g.region_lens@[r] by { nv_masks(r); }
+        #[trigger] region(b,r).len == d.grant.region_lens@[r] by { nv_masks(r); }
+    assert forall|r: int| 0 <= r < 32 && (marked(d.ro_mask,r) || marked(d.rw_mask,r)) implies
+        #[trigger] mapped_range(d,r).elem == ElemType::I64 by { nv_masks(r); assert(mapped_range(d,r)==nv_range(r,cnt)); }
+    assert(lengths(d));
+    assert forall|r:int| 0<=r<32 implies #[trigger] region(b,r).len<=4096 by {
+        if r<16 {assert(b.regions@[r].offset==r*n);}
+        else {assert(b.regions@[r-16].offset==(r-16)*n); assert(b.high@[r-16].len==n);}
+    }
+    assert(arena(b));
+    assert forall|j:int| 0<=j<b.ncols implies {
+        let r=#[trigger] b.out_regions@[j] as int;
+        &&& marked(d.rw_mask,r) && !marked(d.ro_mask,r) && rank(d.rw_mask,r)==j
+    } by {assert(b.out_regions@[j]==4+j);}
     assert(binds(b,d));
     assert forall|i: int| 4 <= i < total(g) implies #[trigger] interval(g,i) == nv_range(i-4,cnt) by {
         if i < 8 { assert(g.ro_in@[i-4] == nv_range(i-4,cnt)); }

@@ -1678,7 +1678,7 @@ unsafe fn v1l_check_grant(cap: &AttemptCapV2) {
             let delta = (a.base_pfn as u64).wrapping_sub(h.base_pfn);
             let n = g.region_lens[r] as usize;
             if delta >= POOL_PAGES as u64 || delta % V1L_BLOCK_PAGES != 0
-                || n > MAX_V1L_ROWS || a.page_count as usize != n.div_ceil(512).max(1)
+                || n > MAX_V1L_ROWS || a.page_count as usize != (n * a.elem.bytes()).div_ceil(4096).max(1)
             {
                 fatal_halt("FATAL: V1L range shape\n");
             }
@@ -2022,11 +2022,25 @@ unsafe fn v1l_zero_pages(p: *mut u64, pages: usize) {
 // full words for the bulk, leaving a byte loop for an unaligned prefix.
 unsafe fn clear_tail(a: PageRange, rows: usize) {
     let base = ((a.base_pfn as u64) << 12) as *mut u8;
-    let mut offset = rows * a.elem.bytes();
+    let used_bytes = rows * a.elem.bytes();
+    let mut offset = used_bytes;
     let end = a.page_count as usize * 4096;
     if offset > end { fatal_halt("FATAL: V1L prefix bounds\n"); }
     while offset % 8 != 0 { ptr::write_volatile(base.add(offset), 0); offset += 1; }
     while offset < end { ptr::write_volatile(base.add(offset).cast::<u64>(), 0); offset += 8; }
+    // Separate volatile pass, including the partial word at the boundary.
+    for i in used_bytes..end {
+        if ptr::read_volatile(base.add(i)) != 0 { fatal_halt("FATAL: V1L C1 readback\n"); }
+    }
+}
+
+pub(crate) unsafe fn read_element(a: PageRange, i: usize) -> i64 {
+    let p = ((a.base_pfn as u64) << 12) as *const u8;
+    match a.elem {
+        ElemType::I64 => ptr::read_volatile(p.cast::<i64>().add(i)),
+        ElemType::U32 => ptr::read_volatile(p.cast::<u32>().add(i)) as i64,
+        ElemType::U8 => ptr::read_volatile(p.add(i)) as i64,
+    }
 }
 
 #[inline(never)]
@@ -2037,23 +2051,26 @@ pub(crate) unsafe fn v1l_ingress(cap: &IngressCapV2, init: impl Fn(usize, usize)
     for c in 0..d.grant.declared_out_count {
         let a = d.grant.rw_out[c];
         let n = d.grant.region_lens[region_of(d.rw_mask,c)] as usize;
-        let col = ((a.base_pfn as u64) << 12) as *mut i64;
-        for j in 0..n { ptr::write_volatile(col.add(j), init(c,j)); }
-        clear_tail(a, n);
-        // Check the physical bytes before the caller can publish this ingress.
-        for j in n*a.elem.bytes()..a.page_count as usize*4096 {
-            if ptr::read_volatile(col.cast::<u8>().add(j)) != 0 {
-                fatal_halt("FATAL: V1L ingress tail\n");
+        let col = ((a.base_pfn as u64) << 12) as *mut u8;
+        if n > MAX_V1L_ROWS || n*a.elem.bytes() > a.page_count as usize*4096 {
+            fatal_halt("FATAL: V1L ingress bounds\n");
+        }
+        for j in 0..n {
+            let value = init(c,j);
+            match a.elem {
+                ElemType::I64 => ptr::write_volatile(col.cast::<i64>().add(j),value),
+                ElemType::U32 => ptr::write_volatile(col.cast::<u32>().add(j),value as u32),
+                ElemType::U8 => ptr::write_volatile(col.add(j),value as u8),
             }
         }
+        clear_tail(a, n);
     }
 }
 
 pub(crate) unsafe fn v1l_copy_region(cap: &AttemptCapV2, r: usize, dst: &mut [i64]) {
     let Some((a, false)) = v1l_range(cap.desc(), r) else { fatal_halt("FATAL: V1L input\n"); };
     if dst.len() != cap.grant().region_lens[r] as usize { fatal_halt("FATAL: V1L copy length\n"); }
-    let src = ((a.base_pfn as u64) << 12) as *const i64;
-    for (i, v) in dst.iter_mut().enumerate() { *v = ptr::read_volatile(src.add(i)); }
+    for (i, v) in dst.iter_mut().enumerate() { *v = read_element(a,i); }
 }
 
 pub(crate) unsafe fn v1l_region_matches(cap: &AttemptCapV2, r: usize, src: &[i64]) -> bool {
@@ -2061,11 +2078,11 @@ pub(crate) unsafe fn v1l_region_matches(cap: &AttemptCapV2, r: usize, src: &[i64
     let p = ((a.base_pfn as u64) << 12) as *const i64;
     if src.len() != cap.grant().region_lens[r] as usize { return false; }
     for (j, &v) in src.iter().enumerate() {
-        if ptr::read_volatile(p.add(j)) != v { return false; }
+        if read_element(a,j) != v { return false; }
     }
     if writable {
-        for j in src.len()..a.page_count as usize * 512 {
-            if ptr::read_volatile(p.add(j)) != 0 { return false; }
+        for j in src.len()*a.elem.bytes()..a.page_count as usize * 4096 {
+            if ptr::read_volatile(p.cast::<u8>().add(j)) != 0 { return false; }
         }
     }
     true

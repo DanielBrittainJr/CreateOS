@@ -11,13 +11,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use vstd::prelude::*;
 
 verus! {
-fn pages_for_len(n: usize) -> (pages: u16)
-    requires n <= MAX_V1L_ROWS,
-    ensures pages == pages_for(n), 1 <= pages <= 8, n <= pages * 512,
-{
-    if n == 0 { 1 } else { ((n + 511) / 512) as u16 }
-}
-
 fn contains<const N: usize>(rs: &[PageRange; N], n: usize, p: u64) -> (yes: bool)
     requires n <= N,
     ensures yes == contains_page(rs@,n as int,p),
@@ -303,7 +296,7 @@ impl SnapViewV2 {
         &&& forall|i: int| 0 <= i < self.nblocks ==> {
             let a = #[trigger] self.out@[i];
             &&& aligned(h,a) && block(h,a) == self.blocks@[i]
-            &&& self.lens@[i] <= a.page_count * 512
+            &&& self.lens@[i] <= MAX_V1L_ROWS && used_bytes(self.lens@[i] as int,a.elem) <= a.page_count * 4096
         }
     }
     pub open spec fn owns(self, m: int) -> bool { listed(self.blocks@,self.nblocks as int,m) }
@@ -417,13 +410,13 @@ fn valid_view(h: PoolGeom, s: &SnapViewV2) -> (ok: bool)
             forall|k: int| 0 <= k < i ==> {
                 let a = #[trigger] s.out@[k];
                 &&& aligned(h,a) && block(h,a) == s.blocks@[k]
-                &&& s.lens@[k] <= a.page_count * 512
+                &&& s.lens@[k] <= MAX_V1L_ROWS && used_bytes(s.lens@[k] as int,a.elem) <= a.page_count * 4096
             },
         decreases s.nblocks-i,
     {
         let a = s.out[i];
         let m = match block_id(h,a) { Some(v) => v, None => return false };
-        if m != s.blocks[i] || s.lens[i] > (a.page_count as u32)*512 { return false; }
+        if m != s.blocks[i] || s.lens[i] > 4096 || prefix_bytes(s.lens[i] as usize,a.elem) > (a.page_count as usize)*4096 { return false; }
         let mut j = 0usize;
         while j < i
             invariant j <= i < s.nblocks <= 16, m == s.blocks@[i as int],
@@ -613,6 +606,15 @@ pub open spec fn published_input(s: SnapViewV2, rg: PageRange, n: usize) -> bool
     exists|k: int| 0 <= k < s.nblocks && #[trigger] s.out@[k] == rg && n <= s.lens@[k]
 }
 
+pub proof fn lemma_typed_read(s: SnapViewV2, rg: PageRange, n: usize)
+    requires published_input(s,rg,n),
+    ensures exists|k: int| 0 <= k < s.nblocks && #[trigger] s.out@[k] == rg
+        && s.out@[k].elem == rg.elem && n <= s.lens@[k],
+{
+    let k = choose|k: int| 0 <= k < s.nblocks && s.out@[k] == rg && n <= s.lens@[k];
+    assert(s.out@[k].elem == rg.elem);
+}
+
 fn published_range(s: &SnapViewV2, rg: PageRange, n: usize) -> (ok: bool)
     requires s.nblocks <= 16,
     ensures ok == published_input(*s,rg,n),
@@ -624,7 +626,7 @@ fn published_range(s: &SnapViewV2, rg: PageRange, n: usize) -> (ok: bool)
         decreases s.nblocks-k,
     {
         let a = s.out[k];
-        if a.base_pfn == rg.base_pfn && a.page_count == rg.page_count && matches!((a.elem,rg.elem),(ElemType::I64,ElemType::I64)) && n <= s.lens[k] as usize {
+        if a.base_pfn == rg.base_pfn && a.page_count == rg.page_count && matches!((a.elem,rg.elem),(ElemType::I64,ElemType::I64) | (ElemType::U32,ElemType::U32) | (ElemType::U8,ElemType::U8)) && n <= s.lens[k] as usize {
             assert(published_input(*s,rg,n));
             return true;
         }
@@ -701,6 +703,30 @@ pub proof fn lemma_empty_reader_busy(tracked p: &PublisherV2, d: AttemptDescript
         p.spec_attempt_id() < u64::MAX, 0 <= r < 32, marked(d.ro_mask,r),
         d.grant.region_lens@[r] > 0, 0 <= k < p.spec_active().nblocks,
         p.spec_active().out@[k] == mapped_range(d,r), p.spec_active().lens@[k] == 0,
+    ensures spec_grant_v2_err(*p,d) == Some(PubErrV2::BlockBusy),
+{
+    use_type_invariant(p);
+    lemma_region_of(d.ro_mask,r);
+    let s = p.spec_active();
+    let i = rank(d.ro_mask,r);
+    let a = d.grant.ro_in@[i];
+    let n = d.grant.region_lens@[r] as usize;
+    assert(len_ok(d,r));
+    if published_input(s,a,n) {
+        let j = choose|j: int| 0 <= j < s.nblocks && s.out@[j] == a && n <= s.lens@[j];
+        assert(s.blocks@[j] == block(p.spec_geom(),a) && s.blocks@[k] == block(p.spec_geom(),a));
+        assert(j == k);
+    }
+    assert(!spec_ro_blocks_in_active(*p,d));
+}
+
+pub proof fn lemma_type_mismatch_busy(tracked p: &PublisherV2, d: AttemptDescriptorV2, r: int, k: int)
+    requires spec_grant_v2_valid(p.spec_geom(),d), !p.spec_cand_live(), carry_ok(p.spec_active(),d),
+        d.base_version == p.spec_active().version, d.base_version < u64::MAX,
+        p.spec_attempt_id() < u64::MAX, 0 <= r < 32, marked(d.ro_mask,r),
+        0 <= k < p.spec_active().nblocks,
+        p.spec_active().out@[k].base_pfn == mapped_range(d,r).base_pfn,
+        p.spec_active().out@[k].elem != mapped_range(d,r).elem,
     ensures spec_grant_v2_err(*p,d) == Some(PubErrV2::BlockBusy),
 {
     use_type_invariant(p);
@@ -1020,10 +1046,10 @@ pub proof fn lemma_compacted_reread(p: PublisherV2, q: PublisherV2, receipt: Att
         let a = receipt.spec_desc().grant.rw_out@[j];
         let len = receipt.spec_out_lens()@[j];
         let s = q.spec_active();
-        &&& s.out@[j].base_pfn == a.base_pfn && s.out@[j].page_count == pages_for(len)
+        &&& s.out@[j].base_pfn == a.base_pfn && s.out@[j].page_count == pages_for(len,a.elem)
         &&& published_input(s,published_prefix(a,len),len)
         &&& (published_input(s,published_prefix(a,n),n) <==>
-            n <= len && pages_for(n) == pages_for(len))
+            n <= len && pages_for(n,a.elem) == pages_for(len,a.elem))
     }),
 {
     let a = receipt.spec_desc().grant.rw_out@[j];
@@ -1038,7 +1064,7 @@ pub proof fn lemma_compacted_reread(p: PublisherV2, q: PublisherV2, receipt: Att
         assert(s.blocks@[k] == block(q.spec_geom(),b));
         assert(s.blocks@[j] == block(q.spec_geom(),a));
         assert(k == j);
-    } else if n <= len && pages_for(n) == pages_for(len) {
+    } else if n <= len && pages_for(n,a.elem) == pages_for(len,a.elem) {
         assert(s.out@[j] == b);
         assert(false);
     }
@@ -1128,8 +1154,8 @@ impl PublisherV2 {
                 assert(r.spec_out_lens()@[i as int] <= output_capacity(r.desc,i as int));
                 assert(r.out_lens@[i as int] <= MAX_V1L_ROWS);
             }
-            s.out[i] = PageRange { elem: ElemType::I64, base_pfn: g.rw_out[i].base_pfn,
-                page_count: pages_for_len(r.out_lens[i]) };
+            s.out[i] = PageRange { elem: g.rw_out[i].elem, base_pfn: g.rw_out[i].base_pfn,
+                page_count: pages_for_len(r.out_lens[i],g.rw_out[i].elem) };
             s.lens[i] = r.out_lens[i] as u32;
             assert forall|k: int| 0 <= k < i+1 implies {
                 &&& #[trigger] s.out@[k] == published_prefix(g.rw_out@[k],r.out_lens@[k])
@@ -1144,7 +1170,7 @@ impl PublisherV2 {
             assert forall|k: int| 0 <= k < s.nblocks implies {
                 let a = #[trigger] s.out@[k];
                 &&& aligned(b.geom,a) && block(b.geom,a) == s.blocks@[k]
-                &&& s.lens@[k] <= a.page_count * 512
+                &&& s.lens@[k] <= MAX_V1L_ROWS && used_bytes(s.lens@[k] as int,a.elem) <= a.page_count * 4096
             } by {
                 assert(aligned(b.geom,g.rw_out@[k]));
                 assert(s.out@[k] == published_prefix(g.rw_out@[k],r.out_lens@[k]));
@@ -1227,7 +1253,7 @@ impl PublisherV2 {
             assert forall|k: int| 0 <= k < s.nblocks implies {
                 let a = #[trigger] s.out@[k];
                 &&& aligned(self.spec_geom(),a) && block(self.spec_geom(),a) == s.blocks@[k]
-                &&& s.lens@[k] <= a.page_count * 512
+                &&& s.lens@[k] <= MAX_V1L_ROWS && used_bytes(s.lens@[k] as int,a.elem) <= a.page_count * 4096
             } by {
                 if k < dst { assert(s.out@[k] == prior.out@[k]); }
                 else { assert(s.out@[k] == old_view.out@[src as int]); }
@@ -1477,7 +1503,7 @@ proof fn rank_index(mask: u32, r: int, i: int) -> (k: int)
 
 proof fn lemma_rw_capacity(d: AttemptDescriptorV2, i: int)
     requires lengths(d), 0 <= i < d.grant.rw_out_count,
-    ensures output_capacity(d,i) <= d.grant.rw_out@[i].page_count * 512,
+    ensures used_bytes(output_capacity(d,i) as int,d.grant.rw_out@[i].elem) <= d.grant.rw_out@[i].page_count * 4096,
         output_capacity(d,i) <= MAX_V1L_ROWS,
 {
     let k = rank_index(d.rw_mask,32,i);

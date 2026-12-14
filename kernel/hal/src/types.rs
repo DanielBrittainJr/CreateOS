@@ -1138,7 +1138,7 @@ impl KernelRuntime {
             || v.nblocks as usize != beat_pub_v2::MAX_SNAP_BLOCKS { return false; }
         for c in 0..v.nblocks as usize {
             let base = self.v1l_pool_geometry().base_pfn + c as u64 * 8;
-            if v.out[c].base_pfn as u64 != base || v.lens[c] as usize != MAX_V1L_ROWS { return false; }
+            if v.out[c].elem != beat_pub_v2::ElemType::I64 || v.out[c].base_pfn as u64 != base || v.lens[c] as usize != MAX_V1L_ROWS { return false; }
             let ptr = (base << 12) as *const i64;
             for i in 0..MAX_V1L_ROWS {
                 if unsafe { ptr::read_volatile(ptr.add(i)) } != sample(c,i) { return false; }
@@ -1155,7 +1155,7 @@ impl KernelRuntime {
         let h = self.v1l_pool_geometry();
         for i in 0..4 {
             let base = h.base_pfn + i as u64 * 8;
-            if v.out[i].base_pfn as u64 != base || v.lens[i] as usize != n { return false; }
+            if v.out[i].elem != beat_pub_v2::ElemType::I64 || v.out[i].base_pfn as u64 != base || v.lens[i] as usize != n { return false; }
             let src = (base << 12) as *const i64;
             for j in 0..n {
                 let expected = init[i][j & 7].wrapping_add(16 * (j >> 3) as i64);
@@ -1346,8 +1346,9 @@ impl KernelRuntime {
         self.v1l_active(cap);
         if j >= cap.grant().declared_out_count { return false; }
         let a = cap.grant().rw_out[j];
-        let base = ((a.base_pfn as u64) << 12) as *const i64;
-        (0..a.page_count as usize * 512).all(|i| unsafe { ptr::read_volatile(base.add(i)) == value })
+        (0..a.page_count as usize * 4096 / a.elem.bytes()).all(|i| unsafe {
+            paging::read_element(a,i) == value
+        })
     }
 
     pub fn v1l_published_matches(&self, p: &PublisherV2, j: usize, rows: &[i64], allocated_pages: u16) -> bool {
@@ -1357,13 +1358,12 @@ impl KernelRuntime {
         let a = v.out[j];
         let h = self.v1l_pool_geometry();
         if v.blocks[j] as usize >= V1L_BLOCKS || a.base_pfn as u64 != h.base_pfn + 8 * v.blocks[j] as u64
-            || rows.len().div_ceil(512).max(1) != a.page_count as usize
+            || (rows.len()*a.elem.bytes()).div_ceil(4096).max(1) != a.page_count as usize
             || !(a.page_count..=8).contains(&allocated_pages) { return false; }
         // Publication shortens the exposed range only. Demand physical C1
         // parity on the original grant, bounded by the owned pool slot.
-        let base = ((a.base_pfn as u64) << 12) as *const i64;
-        (0..allocated_pages as usize * 512).all(|i| unsafe {
-            ptr::read_volatile(base.add(i)) == rows.get(i).copied().unwrap_or(0)
+        (0..allocated_pages as usize * 4096 / a.elem.bytes()).all(|i| unsafe {
+            paging::read_element(a,i) == rows.get(i).copied().unwrap_or(0)
         })
     }
 

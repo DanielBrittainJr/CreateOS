@@ -20,17 +20,36 @@ pub const MAX_DECLARED_OUT: usize = MAX_SNAP_BLOCKS;
 pub const MAX_RO_RANGES: usize = 16;
 pub const MAX_RW_RANGES: usize = 16;
 pub const MAX_LOGICAL_REGIONS: usize = 32;
-pub const ROWS_PER_PAGE: u64 = 512;
+pub const I64_ROWS_PER_PAGE: u64 = 512;
 pub const MAX_V1L_ROWS: usize = 4096;
 pub const BIT_SNAP0: u8 = 1;
 pub const BIT_SNAP1: u8 = 2;
 pub const BIT_CAND: u8 = 4;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub enum ElemType { I64 }
+pub enum ElemType { I64, U32, U8 }
+
+pub open spec fn elem_bytes(t: ElemType) -> int {
+    match t { ElemType::I64 => 8, ElemType::U32 => 4, ElemType::U8 => 1 }
+}
+
+// Keep the width cases linear even for symbolic row counts.
+pub open spec fn used_bytes(n: int, t: ElemType) -> int {
+    match t { ElemType::I64 => 8*n, ElemType::U32 => 4*n, ElemType::U8 => n }
+}
 
 impl ElemType {
-    pub fn bytes(self) -> (n: usize) ensures n == 8 { match self { ElemType::I64 => 8 } }
+    pub fn bytes(self) -> (n: usize) ensures n == elem_bytes(self), 1 <= n <= 8 {
+        match self { ElemType::I64 => 8, ElemType::U32 => 4, ElemType::U8 => 1 }
+    }
+}
+
+pub fn prefix_bytes(n: usize, t: ElemType) -> (size: usize)
+    ensures n<=MAX_V1L_ROWS ==> size == used_bytes(n as int,t) && size == n * elem_bytes(t) && size <= 32768,
+        n>MAX_V1L_ROWS ==> size==0,
+{
+    if n>MAX_V1L_ROWS {return 0;}
+    match t { ElemType::I64 => 8*n, ElemType::U32 => 4*n, ElemType::U8 => n }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -185,14 +204,23 @@ pub open spec fn mapped_range(d: AttemptDescriptorV2, r: int) -> PageRange {
     else { d.grant.rw_out@[rank(d.rw_mask,r)] }
 }
 
-pub open spec fn pages_for(n: usize) -> int {
-    if n == 0 { 1 } else { (n + 511) / 512 }
+pub open spec fn pages_for(n: usize, t: ElemType) -> int {
+    if n == 0 { 1 } else { (used_bytes(n as int,t) + 4095) / 4096 }
+}
+
+pub fn pages_for_len(n: usize, t: ElemType) -> (pages: u16)
+    ensures n<=MAX_V1L_ROWS ==> pages == pages_for(n,t) && 1 <= pages <= 8
+            && used_bytes(n as int,t) <= pages * 4096,
+        n>MAX_V1L_ROWS ==> pages==0,
+{
+    if n>MAX_V1L_ROWS {return 0;}
+    if n == 0 { 1 } else { ((prefix_bytes(n,t) + 4095) / 4096) as u16 }
 }
 
 // A published view exposes the canonical prefix. The owner table still
 // reserves the complete pool block indexed by the unchanged base PFN.
 pub open spec fn published_prefix(a: PageRange, n: usize) -> PageRange {
-    PageRange { elem: a.elem, base_pfn: a.base_pfn, page_count: pages_for(n) as u16 }
+    PageRange { elem: a.elem, base_pfn: a.base_pfn, page_count: pages_for(n,a.elem) as u16 }
 }
 
 // Inverse of rank on the set bits. Sparse RO and RW masks use the same order.
@@ -252,8 +280,8 @@ pub open spec fn len_ok(d: AttemptDescriptorV2, r: int) -> bool {
         &&& if marked(d.ro_mask,r) { 0 <= rank(d.ro_mask,r) < g.ro_in_count }
             else { 0 <= rank(d.rw_mask,r) < g.rw_out_count }
         &&& lens <= MAX_V1L_ROWS
-        &&& mapped_range(d,r).page_count == pages_for(lens as usize)
-        &&& lens <= mapped_range(d,r).page_count * 512
+        &&& mapped_range(d,r).page_count == pages_for(lens as usize,mapped_range(d,r).elem)
+        &&& used_bytes(lens as int,mapped_range(d,r).elem) <= mapped_range(d,r).page_count * 4096
     } else { lens == 0 }
 }
 
@@ -398,10 +426,9 @@ pub fn validate_grant_v2(h: PoolGeom, d: &AttemptDescriptorV2) -> (res: Result<(
                 if rw >= g.rw_out_count { return Err(PubErrV2::LenMismatch); }
                 let v = g.rw_out[rw]; rw += 1; v
             };
-            if (lens as u64) > (rg.page_count as u64) * 512 { return Err(PubErrV2::LenMismatch); }
             if lens > MAX_V1L_ROWS { return Err(PubErrV2::LenMismatch); }
-            let pages = if lens == 0 { 1 } else { (lens + 511) / 512 };
-            if rg.page_count as usize != pages { return Err(PubErrV2::LenMismatch); }
+            let pages = pages_for_len(lens,rg.elem);
+            if rg.page_count != pages { return Err(PubErrV2::LenMismatch); }
         } else if lens != 0 { return Err(PubErrV2::LenMismatch); }
         assert(len_ok(*d,r as int));
         r += 1;
@@ -413,11 +440,16 @@ pub fn validate_grant_v2(h: PoolGeom, d: &AttemptDescriptorV2) -> (res: Result<(
 pub proof fn lemma_lens_within_pages(d: AttemptDescriptorV2, r: int, i: int)
     requires lengths(d), 0 <= r < 32, marked(d.ro_mask,r) || marked(d.rw_mask,r),
         0 <= i < d.grant.region_lens@[r],
-    ensures i/512 < mapped_range(d,r).page_count,
+    ensures ({
+        let a = mapped_range(d,r);
+        let start = used_bytes(i,a.elem);
+        &&& 0 <= start && start + elem_bytes(a.elem) <= a.page_count * 4096
+        &&& start / 4096 < a.page_count
+        &&& start % 4096 + elem_bytes(a.elem) <= 4096
+    }),
 {
     assert(len_ok(d,r));
-    let n = mapped_range(d,r).page_count as int;
-    assert(i < n*512 ==> i/512 < n) by (nonlinear_arith);
+    match mapped_range(d,r).elem { ElemType::I64 => {}, ElemType::U32 => {}, ElemType::U8 => {} }
 }
 
 pub open spec fn contains_page(rs: Seq<PageRange>, n: int, p: u64) -> bool {

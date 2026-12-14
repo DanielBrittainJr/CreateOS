@@ -24,12 +24,23 @@ use crate::runner::{
     run_command_with_timeout, try_restore_cache_ex, VerusRunResult,
 };
 use crate::sha256::{digest_to_key, sha256_bytes, to_hex};
-use crate::{VALIDATOR_V2_DEPS, ISA_V2_DEPS, OPS_V2_DEPS, enforce_cost, run_parallel_batch, Base12Snapshot, ProofSnapshot, GEOM_V2_DEPS, CACHE_V2_DEPS, PUB_V2_DEPS, SYS_V2_DEPS, RW2_DEPS, SYS_V1_DEPS};
+use crate::{ISA_V3_DEPS, OPS_V3_DEPS, VALIDATOR_V2_DEPS, ISA_V2_DEPS, OPS_V2_DEPS, enforce_cost, run_parallel_batch, Base12Snapshot, ProofSnapshot, GEOM_V2_DEPS, CACHE_V2_DEPS, PUB_V2_DEPS, SYS_V2_DEPS, RW2_DEPS, SYS_V1_DEPS};
 
 // Reuse the oracle's chunk reader. Only parse literal u8 fixtures from
 // the kernel, so the witness never executes kernel source as host Rust.
 fn validator_cases(root: &Path) -> Result<String, String> {
     let mut src = include_str!("validator_cases.rs").to_owned();
+    src.push_str("\nmod reference {\n");
+    src.push_str(include_str!("typed_reference.rs"));
+    src.push_str("\n}\n");
+    src.push_str(include_str!("typed_cases.rs"));
+    src.push_str("\nconst RESIDENT:&[&[&[u8]]]=&[\n");
+    for group in crate::qmp_oracle::typed_images()? {
+        src.push_str("&[\n");
+        for code in group {src.push_str(&format!("&{code:?},\n"));}
+        src.push_str("],\n");
+    }
+    src.push_str("];\n");
     let wide = crate::qmp_oracle::WIDE_CODE;
     src.push_str(&format!("\nconst WIDE: [u8; {}] = {wide:?};\n", wide.len()));
     src.push_str("const LEGACY: &[(&str,&[u8])] = &[\n");
@@ -317,8 +328,8 @@ const CANARIES: [Canary; 36] = [
         target: "validate_grant_v2",
         diagnostic: "postcondition not satisfied",
         auxiliary: 1,
-        edits: &[("validate_grant_v2", "if (lens as u64) > (rg.page_count as u64) * 512 { return Err(PubErrV2::LenMismatch); }",
-            "if (lens as u64) > (rg.page_count as u64) * 512 { return Ok(()); }")],
+        edits: &[("validate_grant_v2", "if rg.page_count != pages { return Err(PubErrV2::LenMismatch); }",
+            "if rg.page_count != pages { return Ok(()); }")],
     },
     Canary {
         name: "M15",
@@ -1684,7 +1695,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         fs::create_dir_all(&mut_dir).map_err(|e| e.to_string())?;
         let verified_dir = root.join("verified");
 
-        let base_crates: [(&str, usize, &[&str]); 17] = [
+        let base_crates: [(&str, usize, &[&str]); 20] = [
             ("boot_guards", floor("boot_guards")?, &[]),
             ("ptable", floor("ptable")?, &[]),
             ("slots", floor("slots")?, &[]),
@@ -1700,6 +1711,9 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
             ("beat_pub_v2_geom", floor("beat_pub_v2_geom")?, GEOM_V2_DEPS),
             ("beat_pub_v2", floor("beat_pub_v2")?, PUB_V2_DEPS),
             ("validator_v2", floor("validator_v2")?, VALIDATOR_V2_DEPS),
+            ("block_ir_v3", floor("block_ir_v3")?, &["block_ir_v1"]),
+            ("block_emit_v3_isa", floor("block_emit_v3_isa")?, ISA_V3_DEPS),
+            ("block_emit_v3_ops", floor("block_emit_v3_ops")?, OPS_V3_DEPS),
             ("v1l_cache_audit_v2", floor("v1l_cache_audit_v2")?, CACHE_V2_DEPS),
             ("system_isolation_v2", floor("system_isolation_v2")?, SYS_V2_DEPS),
         ];
@@ -1757,7 +1771,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                         )
                     })
                     .collect();
-                let threads = matches!(cname, "block_ir_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_emit_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2")
+                let threads = matches!(cname, "block_ir_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2")
                     .then_some(crate::DEFAULT_V1_THREADS);
                 let rb = prove_verus_crate_ex(
                     lock,
@@ -1803,6 +1817,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "extern crate block_ir_v2;\n",
                 "extern crate block_emit_v2_isa;\n",
                 "extern crate block_emit_v2_ops;\n",
+                "extern crate block_ir_v3;\nextern crate block_emit_v3_isa;\nextern crate block_emit_v3_ops;\n",
                 "use vstd::prelude::*;\n",
                 "verus! {\n",
                 "pub proof fn real_os_cross_crate_canary() {\n",
@@ -1820,6 +1835,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "    let _ = block_ir_v2::MAX_V1L_ROWS;\n",
                 "    let _ = block_emit_v2_isa::BUDGET;\n",
                 "    let _ = block_emit_v2_ops::ACTIVE_OFFSET;\n",
+                "    let _ = block_ir_v3::WORDS; let _ = block_emit_v3_isa::BUDGET; let _ = block_emit_v3_ops::ACTIVE_OFFSET;\n",
                 "    assert(false);\n",
                 "}\n",
                 "}\n"
@@ -2002,6 +2018,7 @@ extern crate sched;
 fn main() {
     m41();
     m42();
+    typed_cases();
     assert!(system_isolation_v1::witness::witness_f1_f2());
     assert!(system_isolation_v2::witness::witness_v1l_opt_4096(), "NV1");
     assert!(system_isolation_v2::witness::witness_v1l_n8(), "NV2");
@@ -2125,6 +2142,12 @@ fn main() {
             "panic=abort".into(),
             "--extern".into(),
             format!("system_isolation={}", os_out.join("libsystem_isolation.rlib").display()),
+            "--extern".into(),
+            format!("block_ir_v3={}", os_out.join("libblock_ir_v3.rlib").display()),
+            "--extern".into(),
+            format!("block_emit_v3_isa={}", os_out.join("libblock_emit_v3_isa.rlib").display()),
+            "--extern".into(),
+            format!("block_emit_v3_ops={}", os_out.join("libblock_emit_v3_ops.rlib").display()),
             "--extern".into(),
             format!("block_emit_v2_ops={}", os_out.join("libblock_emit_v2_ops.rlib").display()),
             "--extern".into(),

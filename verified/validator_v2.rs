@@ -1529,3 +1529,16 @@ impl LiveSwapSlotV2 {
 }
 
 } // verus!
+
+verus! {
+// Public total view of the same decoder used by the stream check.
+pub fn decode_at_v2(code:&[u8], pos:usize) -> (res:Option<(usize,bool,bool,Option<usize>)>)
+    ensures res.is_some() ==> 1 <= res.unwrap().0 && pos + res.unwrap().0 <= code.len()
+        && spec_decode_one_insn_v2(code@,pos as int) == Some((res.unwrap().0 as int,
+            res.unwrap().1,res.unwrap().2,match res.unwrap().3 {Some(t)=>Some(t as int),None=>None})),
+{
+    if pos>=code.len() || code.len()>MAX_BLOCK_BYTES {None}
+    else {decode_one_insn_v2(code,pos)}
+}
+
+}

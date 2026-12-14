@@ -863,7 +863,7 @@ fn run_pipeline_inner(
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), floor("build/cost_gate")?),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), floor("build/ecs_graph")?),
     ];
-    let os_verified_crates: [OsCrate; 38] = [
+    let os_verified_crates: [OsCrate; 42] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), floor("boot_guards")?, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), floor("ptable")?, &[]),
         ("slots", root.join("verified").join("slots.rs"), floor("slots")?, &[]),
@@ -902,6 +902,10 @@ fn run_pipeline_inner(
         ("airlock_pack", root.join("verified/airlock_pack.rs"), floor("airlock_pack")?, &["sha256","sha256_stream","huge_pool"]),
         ("nvme_ro", root.join("verified/nvme_ro.rs"), floor("nvme_ro")?, &["huge_pool"]),
         ("vtd_nvme", root.join("verified/vtd_nvme.rs"), floor("vtd_nvme")?, &["vtd", "huge_pool"]),
+        ("term_grid", root.join("verified/term_grid.rs"), floor("term_grid")?, &[]),
+        ("kbd_ps2", root.join("verified/kbd_ps2.rs"), floor("kbd_ps2")?, &[]),
+        ("term_dirty", root.join("verified/term_dirty.rs"), floor("term_dirty")?, &["term_grid"]),
+        ("term_fb", root.join("verified/term_fb.rs"), floor("term_fb")?, &["term_grid", "term_dirty"]),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -969,7 +973,8 @@ fn run_pipeline_inner(
             .map_err(|e| format!("ECS register verified/{name} failed: {e:?}"))?;
         os_job_by_name.insert((*name).to_string(), (jid, out_fid));
         // Keep proof-only crates out of both kernel manifests.
-        if !matches!(*name, "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_q16_v2" | "block_rewrite_v2") {
+        if !matches!(*name, "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_q16_v2" | "block_rewrite_v2"
+            | "term_grid" | "term_dirty" | "term_fb" | "kbd_ps2") {
             os_job_ids.push(jid);
             os_rlib_fids.push(out_fid);
         }
@@ -1402,7 +1407,8 @@ fn run_pipeline_inner(
             counts.push((cname.to_string(), r.verified_count));
             // Only this map flows to build_kernel_variant, including the final
             // EFI depfile inputs. Proof snapshots use counts and os_ver_out.
-            if !matches!(cname, "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_q16_v2" | "block_rewrite_v2") {
+            if !matches!(cname, "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_q16_v2" | "block_rewrite_v2"
+                | "term_grid" | "term_dirty" | "term_fb" | "kbd_ps2") {
                 rlibs.insert(cname.to_string(), os_ver_out.join(format!("lib{cname}.rlib")));
             }
         }
@@ -1421,10 +1427,14 @@ fn run_pipeline_inner(
     verified_counts.extend(prove_wave(&os_verified_crates[28..31])?);
     verified_counts.extend(prove_wave(&os_verified_crates[31..32])?);
     verified_counts.extend(prove_wave(&os_verified_crates[32..34])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[34..38])?);
+    // Publish the grid and tracker before Suite 9c takes its pinned imports.
+    verified_counts.extend(prove_wave(&os_verified_crates[38..40])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[40..41])?);
     if let Some(tx) = &snapshots {
         publish_snapshot("Wave3", &os_ver_out, verified_counts.clone(), &[], &tx.wave3, session_start)?;
     }
-    verified_counts.extend(prove_wave(&os_verified_crates[34..])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[41..])?);
     if let Some(tx) = snapshots {
         publish_snapshot("Base14", &os_ver_out, verified_counts, &[], &[tx.witness], session_start)?;
     }
@@ -1474,6 +1484,10 @@ fn run_pipeline_inner(
                 "extern crate airlock_pack;\n",
                 "extern crate nvme_ro;\n",
                 "extern crate vtd_nvme;\n",
+                "extern crate term_grid;\n",
+                "extern crate kbd_ps2;\n",
+                "extern crate term_dirty;\n",
+                "extern crate term_fb;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
                 "extern crate v1l_cache_audit_v2;\n",
@@ -1505,6 +1519,10 @@ fn run_pipeline_inner(
                 "    airlock_pack::lemma_pack_canary();\n",
                 "    nvme_ro::lemma_nvme_ro_canary();\n",
                 "    vtd_nvme::lemma_nvme_canary();\n",
+                "    term_grid::lemma_term_grid_non_vacuous();\n",
+                "    kbd_ps2::lemma_kbd_ps2_non_vacuous();\n",
+                "    term_dirty::lemma_term_dirty_non_vacuous();\n",
+                "    term_fb::lemma_term_fb_non_vacuous();\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
                 "    let _ = validator_v2::spec_decode_one_insn_v2(Seq::empty(), 0);\n",
                 "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
@@ -1566,6 +1584,10 @@ fn run_pipeline_inner(
                 "extern crate airlock_pack;\n",
                 "extern crate nvme_ro;\n",
                 "extern crate vtd_nvme;\n",
+                "extern crate term_grid;\n",
+                "extern crate kbd_ps2;\n",
+                "extern crate term_dirty;\n",
+                "extern crate term_fb;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
                 "extern crate v1l_cache_audit_v2;\n",
@@ -1597,6 +1619,10 @@ fn run_pipeline_inner(
                 "    airlock_pack::lemma_pack_canary();\n",
                 "    nvme_ro::lemma_nvme_ro_canary();\n",
                 "    vtd_nvme::lemma_nvme_canary();\n",
+                "    term_grid::lemma_term_grid_non_vacuous();\n",
+                "    kbd_ps2::lemma_kbd_ps2_non_vacuous();\n",
+                "    term_dirty::lemma_term_dirty_non_vacuous();\n",
+                "    term_fb::lemma_term_fb_non_vacuous();\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
                 "    let _ = validator_v2::spec_decode_one_insn_v2(Seq::empty(), 0);\n",
                 "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
@@ -2578,6 +2604,10 @@ fn run_seed_check_inner(
         "airlock_pack" => (root.join("verified/airlock_pack.rs"), &["sha256","sha256_stream","huge_pool"], floor("airlock_pack")?),
         "nvme_ro" => (root.join("verified/nvme_ro.rs"), &["huge_pool"], floor("nvme_ro")?),
         "vtd_nvme" => (root.join("verified/vtd_nvme.rs"), &["vtd", "huge_pool"], floor("vtd_nvme")?),
+        "term_grid" => (root.join("verified/term_grid.rs"), &[], floor("term_grid")?),
+        "kbd_ps2" => (root.join("verified/kbd_ps2.rs"), &[], floor("kbd_ps2")?),
+        "term_dirty" => (root.join("verified/term_dirty.rs"), &["term_grid"], floor("term_dirty")?),
+        "term_fb" => (root.join("verified/term_fb.rs"), &["term_grid", "term_dirty"], floor("term_fb")?),
         "beat_pub_v2" => (root.join("verified/beat_pub_v2.rs"), PUB_V2_DEPS, floor("beat_pub_v2")?),
         "v1l_cache_audit_v2" => (root.join("verified/v1l_cache_audit_v2.rs"), CACHE_V2_DEPS, floor("v1l_cache_audit_v2")?),
         "system_isolation_v2" => (root.join("verified/system_isolation_v2.rs"), SYS_V2_DEPS, floor("system_isolation_v2")?),
@@ -2591,7 +2621,7 @@ fn run_seed_check_inner(
         ),
         other => {
             return Err(format!(
-                "seed-check unsupported crate `{other}` (supported: airlock_pack, vtd_nvme, nvme_ro, sha256_stream, huge_pool, build/release_gate, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, block_ir_v3, block_emit_v3_isa, block_emit_v3_ops, block_emit_v3_ctrl, block_emit_v3_sem, validator, validator_v2, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, system_isolation, system_isolation_v1, block_q16_v2, block_rewrite_v2, beat_pub_v2_geom, beat_pub_v2, v1l_cache_audit_v2, system_isolation_v2)"
+                "seed-check unsupported crate `{other}` (supported: kbd_ps2, term_grid, term_dirty, term_fb, airlock_pack, vtd_nvme, nvme_ro, sha256_stream, huge_pool, build/release_gate, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, block_ir_v3, block_emit_v3_isa, block_emit_v3_ops, block_emit_v3_ctrl, block_emit_v3_sem, validator, validator_v2, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, system_isolation, system_isolation_v1, block_q16_v2, block_rewrite_v2, beat_pub_v2_geom, beat_pub_v2, v1l_cache_audit_v2, system_isolation_v2)"
             ))
         }
     };
@@ -2797,7 +2827,7 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
         let h_seed = s.spawn(move || {
             let snap = match crate_name {
                 "block_ir" | "block_ir_v1" | "build/release_gate" | "huge_pool" => None,
-                "airlock_pack" | "nvme_ro" | "vtd_nvme" | "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
+                "term_dirty" | "term_fb" | "airlock_pack" | "nvme_ro" | "vtd_nvme" | "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
                 _ if needs_wave2 => Some(seed_w2_rx.recv().map_err(|_| "Wave2 proof inputs unavailable")?),
                 _ => Some(seed_rx.recv().map_err(|_| "Base12 proof inputs unavailable")?),
             };

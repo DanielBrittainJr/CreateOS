@@ -146,7 +146,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 52] = [
+const CANARIES: [Canary; 62] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -659,7 +659,79 @@ const CANARIES: [Canary; 52] = [
         target: "validate_tile_entry", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("validate_tile_entry", "prev_end <= tile.byte_offset", "true")],
     },
+    // S13 prefix keeps the pre-existing N2 plant distinct.
+    Canary {
+        name: "S13-N1", krate: "kbd_ps2", deps: &[], scope: None,
+        target: "feed_byte", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("feed_byte", " || status & 0x20 != 0", "")],
+    },
+    Canary {
+        name: "S13-N2", krate: "kbd_ps2", deps: &[], scope: None,
+        target: "feed_byte", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("feed_byte", "self.phase = 0; // consume even malformed E0", "self.phase = if ext { 1 } else { 0 };")],
+    },
+    Canary {
+        name: "S13-N3", krate: "kbd_ps2", deps: &[], scope: None,
+        target: "feed_byte", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("feed_byte", "if (!ext && data == 0x58)", "if data == 0x01 || (!ext && data == 0x58)")],
+    },
+    Canary {
+        name: "S13-N4", krate: "kbd_ps2", deps: &[], scope: None,
+        target: "push", diagnostic: "value may fail to meet its declared type invariant after assignment", auxiliary: 0,
+        edits: &[("push", "if self.len == CAP {", "if false {")],
+    },
+    Canary {
+        name: "S13-N5", krate: "kbd_ps2", deps: &[], scope: None,
+        target: "init_step", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("init_step", "if deadline_hit || self.spins >= MAX_IBF_SPINS", "if self.spins >= MAX_IBF_SPINS { return IoCmd::Wait; }\n                if deadline_hit || self.spins >= MAX_IBF_SPINS")],
+    },
+    Canary {
+        name: "S13-N6", krate: "kbd_ps2", deps: &[], scope: None,
+        target: "init_step", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("init_step", "IoCmd::WriteCmd(0xa7)", "IoCmd::WriteCmd(0xad)")],
+    },
+    Canary {
+        name: "S13-N7", krate: "term_fb", deps: &["term_grid", "term_dirty"], scope: None,
+        target: "plan_row", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("plan_row", "if resized || prev != p {", "if resized {")],
+    },
+    Canary {
+        name: "S13-N8", krate: "term_fb", deps: &["term_grid", "term_dirty"], scope: None,
+        target: "plan_row", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("plan_row", "if resized || prev != p {", "if true {")],
+    },
+    Canary {
+        name: "S13-N9", krate: "term_fb", deps: &["term_grid", "term_dirty"], scope: None,
+        target: "pixel_offset", diagnostic: "precondition not satisfied", auxiliary: 0,
+        edits: &[("pixel_offset", " || gx >= self.cw", "")],
+    },
+    Canary {
+        name: "S13-N10", krate: "term_fb", deps: &["term_grid", "term_dirty"], scope: None,
+        target: "pixel_offset", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("pixel_offset", "self.y_off + r as u32*self.ch + gy", "r as u32*self.ch + gy")],
+    },
 ];
+
+// Cross-repo comparison runs in locks_step13.py. Keep the pinned copies
+// checkable on a standalone checkout too. Never write to the imported files.
+fn check_term_freeze(verified: &Path) -> Result<(), String> {
+    for (name, expected) in [
+        ("term_grid.rs", "511680e185982c244d07ec997d7f2f224525c72f83faddcb10061648004ca176"),
+        ("term_dirty.rs", "138fcd309a72ca8e8a1678b7274c3a5e46e408c0c97dbc43f499464fa2cd3592"),
+    ] {
+        let mut bytes = fs::read(verified.join(name)).map_err(|e| e.to_string())?;
+        let matches_pin = |src: &[u8]| to_hex(&sha256_bytes(src)) == expected;
+        if !matches_pin(&bytes) {
+            return Err(format!("S13-N11 {name} differs from CreateTerm pin"));
+        }
+        bytes[0] ^= 1;
+        if matches_pin(&bytes) {
+            return Err(format!("S13-N11 {name} one-byte change accepted"));
+        }
+        println!("[9c S13-N11] {name} SHA256={expected} twin accepted, one-byte change rejected");
+    }
+    Ok(())
+}
 
 fn scoped_mutations(
     lock: &ToolLock, verified: &Path, base: &Path, dir: &Path,
@@ -682,7 +754,16 @@ fn scoped_mutations(
     {
         return Err("Gate 2b diagnostic path or function range mismatch".into());
     }
+    check_term_freeze(verified)?;
+    let trials: Vec<_> = CANARIES.iter().flat_map(|m| {
+        let seeds = if m.name.starts_with("S13-") { 5 } else { 1 };
+        (0..seeds).map(move |seed| (m, seed))
+    }).collect();
     let mut sources = Vec::new();
+    // Within this invocation only, plants targeting the same function with
+    // identical source, seed, scope and imports can use one positive proof.
+    // Every mutant always gets a fresh Verus process and diagnostic check.
+    let mut run_for = Vec::with_capacity(2 * trials.len());
     // Feed each ready twin and mutant to the next available worker. A slow
     // emitter check need not hold up unrelated checks. Keep both snapshots
     // pinned through the join, and restore declaration order before grading.
@@ -704,8 +785,9 @@ fn scoped_mutations(
             }));
         }
         let mut index = 0;
-        let mut enqueue = |canaries: &[Canary], imports: &Path| -> Result<(), String> {
-            for m in canaries {
+        let mut enqueue = |canaries: &[(&Canary, u32)], imports: &Path| -> Result<(), String> {
+            let mut twins = BTreeMap::new();
+            for &(m, seed) in canaries {
                 let krate = m.krate;
                 let src = fs::read_to_string(verified.join(format!("{krate}.rs")))
                     .map_err(|e| e.to_string())?
@@ -717,9 +799,7 @@ fn scoped_mutations(
                     mutated.replace_range(r, &patch);
                 }
                 for (kind, body) in [("twin", &src), ("mutant", &mutated)] {
-                    let cwd = dir.join(format!("{}-{kind}", m.name));
-                    fs::create_dir(&cwd).map_err(|e| e.to_string())?;
-                    fs::write(cwd.join("subject.rs"), body).map_err(|e| e.to_string())?;
+                    let cwd = dir.join(format!("{}-{seed}-{kind}", m.name));
                     let mut args = vec![
                         "--sysroot".into(),
                         lock.sysroot_dir.to_string_lossy().into_owned(),
@@ -731,7 +811,7 @@ fn scoped_mutations(
                         "--triggers-mode".into(),
                         "silent".into(),
                         "--smt-option".into(),
-                        "smt.random_seed=0".into(),
+                        format!("smt.random_seed={seed}"),
                         "-L".into(),
                         format!("dependency={}", imports.display()),
                     ];
@@ -749,6 +829,16 @@ fn scoped_mutations(
                         args.push("--verify-root".into());
                     }
                     args.extend(["--verify-function".into(), m.target.into(), "--num-threads".into(), "1".into()]);
+                    if kind == "twin" {
+                        let proof = *twins.entry((args.clone(), body.clone())).or_insert(index);
+                        if proof != index {
+                            run_for.push(proof);
+                            continue;
+                        }
+                    }
+                    fs::create_dir(&cwd).map_err(|e| e.to_string())?;
+                    fs::write(cwd.join("subject.rs"), body).map_err(|e| e.to_string())?;
+                    run_for.push(index);
                     tx.send((index, args, cwd)).map_err(|_| "Gate 2b workers stopped")?;
                     index += 1;
                 }
@@ -756,13 +846,13 @@ fn scoped_mutations(
             }
             Ok(())
         };
-        let split = CANARIES.iter().position(|m| m.krate == "system_isolation_v1")
+        let split = trials.iter().position(|(m, _)| m.krate == "system_isolation_v1")
             .ok_or("missing wave 3 canaries")?;
-        enqueue(&CANARIES[..split], base)?;
+        enqueue(&trials[..split], base)?;
         if let Some(rx) = wave3_rx {
             *wave3 = Some(rx.recv().map_err(|_| "Wave3 snapshot unavailable")?);
         }
-        enqueue(&CANARIES[split..], wave3.as_ref().map_or(base, |snap| snap.dir.as_path()))?;
+        enqueue(&trials[split..], wave3.as_ref().map_or(base, |snap| snap.dir.as_path()))?;
         drop(tx);
         let mut runs = Vec::new();
         for handle in handles {
@@ -771,13 +861,17 @@ fn scoped_mutations(
         runs.sort_by_key(|(index, _)| *index);
         Ok(runs.into_iter().map(|(_, out)| out).collect())
     })?;
-    if runs.len() != 2 * CANARIES.len() {
+    if run_for.len() != 2 * trials.len() || run_for.last().copied() != runs.len().checked_sub(1) {
         return Err("missing scoped canary output".into());
     }
     let mut errors = vec![];
-    for (i, m) in CANARIES.iter().enumerate() {
+    println!("[9c] {} pairs, {} Verus launches, {} identical positive runs shared",
+        trials.len(), runs.len(), run_for.len() - runs.len());
+    for (i, &(m, seed)) in trials.iter().enumerate() {
+        let twin = &runs[run_for[2*i]];
+        let mutant = &runs[run_for[2*i+1]];
         for j in 0..2 {
-            let run = &runs[2 * i + j];
+            let run = if j == 0 { twin } else { mutant };
             let log = format!("{}\n{}", run.stdout, run.stderr);
             // This Verus counts loop and bit-vector queries separately.
             // Pin those successes too, on both sides of the mutation.
@@ -791,25 +885,25 @@ fn scoped_mutations(
                         || !diagnostic_in(&log, &sources[i], m.target, "subject.rs")?))
             {
                 errors.push(format!(
-                    "{} {} expected {expected:?}, timeout={} exit={:?}\n{log}",
+                    "{} {} seed={seed} expected {expected:?}, timeout={} exit={:?}\n{log}",
                     m.name, m.target, run.timed_out, run.exit_code
                 ));
             }
         }
         println!(
-            "[9c {}] {} twin {:?}, mutant {:?} (verified, errors), {} auxiliary queries ({}ms/{}ms)",
+            "[9c {}] {} twin {:?}, mutant {:?} (verified, errors), {} auxiliary queries ({}ms/{}ms) seed={seed}",
             m.name,
             m.target,
-            crate::runner::parse_verus_counts(&runs[i * 2].stdout),
-            crate::runner::parse_verus_counts(&runs[i * 2 + 1].stdout),
-            m.auxiliary, runs[i * 2].elapsed_ms, runs[i * 2 + 1].elapsed_ms
+            crate::runner::parse_verus_counts(&twin.stdout),
+            crate::runner::parse_verus_counts(&mutant.stdout),
+            m.auxiliary, twin.elapsed_ms, mutant.elapsed_ms
         );
     }
     if !errors.is_empty() {
         return Err(errors.join("\n"));
     }
     println!(
-        "PASS [9c] M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 + M53a/M53b + M54a/M54b + M55a/M55b + M56a/M56b + M57 + M58a/M58b/M58c + M59a/M59b + M60a/M60b twins and targeted SMT failures ({}ms)",
+        "PASS [9c] M1-M22 + M25-M29 + M30a/M30b/M30c + M31a/M31b + M32 + N2 + M41/M42 + M53a/M53b + M54a/M54b + M55a/M55b + M56a/M56b + M57 + M58a/M58b/M58c + M59a/M59b + M60a/M60b + S13-N1..N10 (5 seeds) + S13-N11 twins and targeted SMT failures ({}ms)",
         start.elapsed().as_millis()
     );
     Ok(())
@@ -1983,7 +2077,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         fs::create_dir_all(&mut_dir).map_err(|e| e.to_string())?;
         let verified_dir = root.join("verified");
 
-        let base_crates: [(&str, usize, &[&str]); 27] = [
+        let base_crates: [(&str, usize, &[&str]); 31] = [
             ("boot_guards", floor("boot_guards")?, &[]),
             ("ptable", floor("ptable")?, &[]),
             ("slots", floor("slots")?, &[]),
@@ -2011,6 +2105,10 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
             ("vtd_nvme", floor("vtd_nvme")?, &["vtd","huge_pool"]),
             ("sha256_stream", floor("sha256_stream")?, &["sha256"]),
             ("airlock_pack", floor("airlock_pack")?, &["sha256","sha256_stream","huge_pool"]),
+            ("term_grid", floor("term_grid")?, &[]),
+            ("kbd_ps2", floor("kbd_ps2")?, &[]),
+            ("term_dirty", floor("term_dirty")?, &["term_grid"]),
+            ("term_fb", floor("term_fb")?, &["term_grid", "term_dirty"]),
         ];
         // Base12 is the early handoff. The Base14 canary plus the two extracted crates also needs these dependencies.
         // and overlapped runs. Only the former needs to produce these artifacts.
@@ -2105,6 +2203,10 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "extern crate sys_gov;\n",
                 "extern crate system_isolation;\n",
                 "extern crate airlock_pack;\n",
+                "extern crate term_grid;\n",
+                "extern crate kbd_ps2;\n",
+                "extern crate term_dirty;\n",
+                "extern crate term_fb;\n",
                 "extern crate beat_pub_v2_geom;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
@@ -2118,6 +2220,10 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "verus! {\n",
                 "pub proof fn real_os_cross_crate_canary() {\n",
                 "    airlock_pack::lemma_pack_canary();\n",
+                "    term_grid::lemma_term_grid_non_vacuous();\n",
+                "    kbd_ps2::lemma_kbd_ps2_non_vacuous();\n",
+                "    term_dirty::lemma_term_dirty_non_vacuous();\n",
+                "    term_fb::lemma_term_fb_non_vacuous();\n",
                 "    let _ = boot_guards::SPEC_CTRL_RRSBA_DIS_S;\n",
                 "    let _ = cap_pt::PTE_XD;\n",
                 "    let _ = sha256::MAX_SHA256_MSG_LEN;\n",

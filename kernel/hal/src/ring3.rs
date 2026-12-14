@@ -437,7 +437,7 @@ pub(crate) unsafe fn paint_gop_heartbeat(
 
 
 pub(crate) unsafe fn paint_optical_rows(
-    fb_base: u64, fb_size: u64, ppsl: u32, h_res: u32, v_res: u32, rows: &[[u8; 14]; 6],
+    fb_base: u64, fb_size: u64, ppsl: u32, h_res: u32, v_res: u32, rows: &[[u8; 14]; 7],
 ) {
     if fb_base == 0 || fb_base >= MAX_PHYS_ADDR || h_res < 640 || v_res < 360 || ppsl < h_res {
         return;
@@ -450,9 +450,8 @@ pub(crate) unsafe fn paint_optical_rows(
     let x = h_res as usize * 40 / 1000;
     let width = h_res as usize * 920 / 1000 / 118;
     for (i, payload) in rows.iter().enumerate() {
-        // Keep A..E at their original coordinates. F fits in the reserved
-        // strip between E (ending at 610 per mille) and Cut 8 (starting at 700).
-        let (y,end) = if i == 5 { (625,685) } else { (80 + 110*i,170 + 110*i) };
+        // Seven equal 72 per mille bands. Cut 8 starts at 700.
+        let (y, end) = (70 + 90*i, 142 + 90*i);
         let top = v_res as usize * y / 1000;
         let bottom = v_res as usize * end / 1000;
         for cell in 0..118 {

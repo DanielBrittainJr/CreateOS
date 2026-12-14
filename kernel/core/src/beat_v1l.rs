@@ -1,6 +1,7 @@
 //! Step 10B plus a separate Stage 11a-0 OPT 8 phase measurement.
 // Only the publisher owns the snapshot ranges. The arena is a separate IR oracle.
 mod flagship;
+mod row_g;
 use crate::beat_v1_blobs::*;
 use beat_pub_v2::*;
 use block_ir_v1::{exec_prog_v1, OpV1, RegionDesc, MAX_PROG_OPS};
@@ -1263,14 +1264,14 @@ fn compact(mut v: u64) -> u16 {
     }
 }
 
-pub type Bars = [[u8; 14]; 6];
+pub type Bars = [[u8; 14]; 7];
 fn put<const N: usize>(row: &mut [u8; 14], offset: usize, bytes: [u8; N]) {
     for (i, b) in bytes.into_iter().enumerate() {
         row[offset + i] = b;
     }
 }
 
-fn optical(rt: &KernelRuntime, t: &Timing, phase: [u8; 14], flagships: [u8; 14], depth: u16) -> Bars {
+fn optical(rt: &KernelRuntime, t: &Timing, phase: [u8; 14], flagships: [[u8; 14]; 2], depth: u16) -> Bars {
     // Reaching this point requires both suites, all four parity sizes, the
     // fault/IRQ controls and the measured watermark to have passed.
     let flags = 0x47fbu16
@@ -1284,9 +1285,10 @@ fn optical(rt: &KernelRuntime, t: &Timing, phase: [u8; 14], flagships: [u8; 14],
         mhz > 0 && mhz <= 65535 && crc8(b"123456789") == 0xf4,
         "FATAL: V1L telemetry\n",
     );
-    let mut bars = [[0; 14]; 6];
+    let mut bars = [[0; 14]; 7];
     bars[4] = phase;
-    bars[5] = flagships;
+    bars[5] = flagships[0];
+    bars[6] = flagships[1];
     put(&mut bars[4], 9, depth.to_le_bytes());
     put(&mut bars[0], 1, (mhz as u16).to_le_bytes());
     put(&mut bars[0], 3, flags.to_le_bytes());
@@ -1318,9 +1320,9 @@ fn optical(rt: &KernelRuntime, t: &Timing, phase: [u8; 14], flagships: [u8; 14],
     put(&mut bars[3], 11, compact(t.unforced.med).to_le_bytes());
     log_str("V1L_OPTICAL:");
     for (i, bar) in bars.iter_mut().enumerate() {
-        bar[0] = [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6][i];
+        bar[0] = [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0xe7][i];
         bar[13] = crc8(bar.get(..13).unwrap());
-        log_str([" A=", " B=", " C=", " D=", " E=", " F="][i]);
+        log_str([" A=", " B=", " C=", " D=", " E=", " F=", " G="][i]);
         for &byte in bar.iter() {
             for digit in [byte >> 4, byte & 15] {
                 log_str(
@@ -1379,6 +1381,16 @@ pub fn run(rt: &mut KernelRuntime, ticks: u64) -> Bars {
         rt.v1l_uninstall_program();
         log_str("V1L explicit uninstall 8 CC/S_RO PASS\n");
         let elapsed = stamp().wrapping_sub(start);
+        let (sweeps, checks, audits) = rt.v1l_patrol_counts();
+        require(sweeps > 0 && checks / V1L_CODE_SLOTS as u32 == sweeps && audits > 0,
+            "FATAL: V1L patrol counters\n");
+        log_str("V1L_PATROL_SUMMARY sweeps=");
+        log_dec(sweeps as u64);
+        log_str(" slot_checks=");
+        log_dec(checks as u64);
+        log_str(" slow_audits=");
+        log_dec(audits as u64);
+        log_str(" PASS\n");
         let depth = kstack_high_water();
         log_str("V1L_KSTACK_HWM: ");
         log_dec(depth);

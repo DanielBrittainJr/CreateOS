@@ -23,6 +23,12 @@ use beat_pub::{AttemptCap, AttemptPhase};
 use beat_pub_v2::{region_of, AttemptCapV2, AttemptPhaseV2, AttemptReceiptV2, PoolGeom,
     PublisherV2, ReaderPinV2, OWNER_CAND, MAX_V1L_ROWS, V1L_BLOCKS};
 use crate::paging;
+pub use crate::patrol::V1L_PATROL_STRIDE;
+
+// Keep samples off the guarded stack. Only the first 64 scheduled checks
+// (including scrub checks) enter the diagnostic. Counts continue afterwards.
+const PATROL_SAMPLES: usize = 64;
+static PATROL_TICKS: crate::KCell<[u64; PATROL_SAMPLES]> = crate::KCell::new();
 use ptable::{pdpt_index, MAX_PHYS_ADDR};
 pub use sys_gov::GovErr;
 use validator::{LiveSwapSlot, ValidateErr, BlockReport};
@@ -799,6 +805,9 @@ impl KptiDomainsBuilt {
             v1l_cr3: self.v1l_cr3,
             v1l_owner: [0; 3],
             v1l_patrol: 0,
+            v1l_slow_audits: 0,
+            v1l_patrol_slot_checks: 0,
+            v1l_patrol_sweeps: 0,
             v1l_mapped: false,
             v1l_staged: false,
             v1_owner: None,
@@ -1102,10 +1111,32 @@ impl KernelRuntime {
         true
     }
 
-    // Count attempted mappings across program changes and retries. The
-    // same decision covers both map and revoke, including interrupted beats.
-    fn v1l_differential(&self, cap: &AttemptCapV2) -> bool {
-        self.info.features.is_hypervisor || self.v1l_patrol == 0 || cap.attempt_id() == 1
+    pub fn v1l_patrol_counts(&self) -> (u32, u32, u32) {
+        (self.v1l_patrol_sweeps, self.v1l_patrol_slot_checks, self.v1l_slow_audits)
+    }
+
+    // Upper median, as for the other V1L series. Sort after all timed beats.
+    pub fn v1l_patrol_median(&self) -> (u64, usize) {
+        let n = (self.v1l_patrol_slot_checks as usize).min(PATROL_SAMPLES);
+        if n == 0 { return (0, 0); }
+        PATROL_TICKS.with(|cell| {
+            let v = cell.as_mut().unwrap();
+            for i in 1..n {
+                let mut j = i;
+                while j > 0 && v[j-1] > v[j] {
+                    v.swap(j-1, j);
+                    j -= 1;
+                }
+            }
+            (v[n/2], n)
+        })
+    }
+
+    // Count maps across program changes and retries. Revocation uses the
+    // same tick, including on interrupted beats.
+    fn v1l_differential(&self, cap: &AttemptCapV2, revoke: bool) -> bool {
+        crate::patrol::slow(self.v1l_patrol, self.info.features.is_hypervisor,
+            cap.attempt_id() == 1, revoke)
     }
 
     pub fn v1l_map_attempt(&mut self, p: &PublisherV2, cap: &mut AttemptCapV2) {
@@ -1136,12 +1167,23 @@ impl KernelRuntime {
         if cap.start_dispatch().is_err() { crate::cpu::halt_with_fatal("FATAL: V1L start\n"); }
         self.v1l_owner = id;
         self.v1l_patrol = self.v1l_patrol.wrapping_add(1);
-        if self.v1l_patrol == 0 {
-            unsafe { paging::v1l_patrol_slots(); }
-            crate::cpu::log_str("V1L cache patrol 256 PASS\n");
+        if let Some(c) = crate::patrol::slot(self.v1l_patrol) {
+            let start = crate::cpu::rdtsc_serialized().raw();
+            unsafe { paging::v1l_patrol_slot(c); }
+            let delta = crate::cpu::rdtsc_serialized().raw().wrapping_sub(start);
+            let i = self.v1l_patrol_slot_checks as usize;
+            if i < PATROL_SAMPLES {
+                PATROL_TICKS.with(|cell| cell.get_or_insert_with(|| [0; PATROL_SAMPLES])[i] = delta);
+            }
+            self.v1l_patrol_slot_checks = self.v1l_patrol_slot_checks.wrapping_add(1);
+            if self.v1l_patrol == 0 {
+                self.v1l_patrol_sweeps = self.v1l_patrol_sweeps.wrapping_add(1);
+            }
         }
+        let slow = self.v1l_differential(cap, false);
         unsafe { paging::v1l_map(cap, self.timer_report.apic_phys_base,
-            self.info.gop.fb_base.raw(), self.v1l_differential(cap)); }
+            self.info.gop.fb_base.raw(), slow); }
+        self.v1l_slow_audits = self.v1l_slow_audits.wrapping_add(slow as u32);
         self.v1l_mapped = true;
     }
 
@@ -1227,8 +1269,10 @@ impl KernelRuntime {
             crate::cpu::log_str("V1L_FREEZE: CreateEngine after C1 before revoke\n");
             crate::cpu::shutdown_or_halt();
         }
+        let slow = self.v1l_differential(&cap, true);
         unsafe { paging::v1l_revoke(self.timer_report.apic_phys_base,
-            self.info.gop.fb_base.raw(), self.v1l_differential(&cap)); }
+            self.info.gop.fb_base.raw(), slow); }
+        self.v1l_slow_audits = self.v1l_slow_audits.wrapping_add(slow as u32);
         self.v1l_mapped = false;
         self.v1l_staged = false;
         cap.complete_and_revoke(exit, out_lens)
@@ -1390,6 +1434,9 @@ pub struct KernelRuntime {
     v1l_cr3: DomainCr3,
     v1l_owner: [u64; 3],
     v1l_patrol: u8,
+    v1l_slow_audits: u32,
+    v1l_patrol_slot_checks: u32,
+    v1l_patrol_sweeps: u32,
     v1l_mapped: bool,
     v1l_staged: bool,
     v1_owner: Option<[u64; 3]>,
@@ -1737,7 +1784,7 @@ impl KernelRuntime {
         }
     }
 
-    pub fn paint_optical_rows(&mut self, rows: &[[u8; 14]; 6]) {
+    pub fn paint_optical_rows(&mut self, rows: &[[u8; 14]; 7]) {
         let g = &self.info.gop;
         unsafe {
             crate::ring3::paint_optical_rows(g.fb_base.raw(), g.fb_size, g.ppsl, g.h_res, g.v_res, rows);

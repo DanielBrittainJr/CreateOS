@@ -24,7 +24,7 @@ use crate::runner::{
     run_command_with_timeout, try_restore_cache_ex, VerusRunResult,
 };
 use crate::sha256::{digest_to_key, sha256_bytes, to_hex};
-use crate::{ISA_V2_DEPS, OPS_V2_DEPS, enforce_cost, run_parallel_batch, Base12Snapshot, ProofSnapshot, PUB_V2_DEPS, SYS_V2_DEPS, RW2_DEPS, SYS_V1_DEPS};
+use crate::{ISA_V2_DEPS, OPS_V2_DEPS, enforce_cost, run_parallel_batch, Base12Snapshot, ProofSnapshot, GEOM_V2_DEPS, CACHE_V2_DEPS, PUB_V2_DEPS, SYS_V2_DEPS, RW2_DEPS, SYS_V1_DEPS};
 
 pub struct SnapshotReceivers {
     pub base12: Receiver<Arc<Base12Snapshot>>,
@@ -264,8 +264,8 @@ const CANARIES: [Canary; 34] = [
     },
     Canary {
         name: "M13",
-        krate: "beat_pub_v2",
-        deps: PUB_V2_DEPS,
+        krate: "beat_pub_v2_geom",
+        deps: GEOM_V2_DEPS,
         scope: None,
         target: "validate_grant_v2",
         diagnostic: "postcondition not satisfied",
@@ -275,8 +275,8 @@ const CANARIES: [Canary; 34] = [
     },
     Canary {
         name: "M14",
-        krate: "beat_pub_v2",
-        deps: PUB_V2_DEPS,
+        krate: "beat_pub_v2_geom",
+        deps: GEOM_V2_DEPS,
         scope: None,
         target: "validate_grant_v2",
         diagnostic: "postcondition not satisfied",
@@ -286,8 +286,8 @@ const CANARIES: [Canary; 34] = [
     },
     Canary {
         name: "M15",
-        krate: "system_isolation_v2",
-        deps: SYS_V2_DEPS,
+        krate: "v1l_cache_audit_v2",
+        deps: CACHE_V2_DEPS,
         scope: Some("grant"),
         target: "lemma_grant_v2_ft_rights",
         diagnostic: "postcondition not satisfied",
@@ -442,8 +442,8 @@ const CANARIES: [Canary; 34] = [
     },
     Canary {
         name: "M30a",
-        krate: "system_isolation_v2",
-        deps: SYS_V2_DEPS,
+        krate: "v1l_cache_audit_v2",
+        deps: CACHE_V2_DEPS,
         scope: Some("resident"),
         target: "can_begin_load",
         diagnostic: "postcondition not satisfied",
@@ -452,8 +452,8 @@ const CANARIES: [Canary; 34] = [
     },
     Canary {
         name: "M30b",
-        krate: "system_isolation_v2",
-        deps: SYS_V2_DEPS,
+        krate: "v1l_cache_audit_v2",
+        deps: CACHE_V2_DEPS,
         scope: Some("resident"),
         target: "accept_seal",
         diagnostic: "postcondition not satisfied",
@@ -462,8 +462,8 @@ const CANARIES: [Canary; 34] = [
     },
     Canary {
         name: "M30c",
-        krate: "system_isolation_v2",
-        deps: SYS_V2_DEPS,
+        krate: "v1l_cache_audit_v2",
+        deps: CACHE_V2_DEPS,
         scope: Some("resident"),
         target: "can_map_chunk",
         diagnostic: "postcondition not satisfied",
@@ -472,8 +472,8 @@ const CANARIES: [Canary; 34] = [
     },
     Canary {
         name: "M31a",
-        krate: "system_isolation_v2",
-        deps: SYS_V2_DEPS,
+        krate: "v1l_cache_audit_v2",
+        deps: CACHE_V2_DEPS,
         scope: Some("v1l_audit"),
         target: "audit_pte_ft",
         diagnostic: "postcondition not satisfied",
@@ -482,8 +482,8 @@ const CANARIES: [Canary; 34] = [
     },
     Canary {
         name: "M31b",
-        krate: "system_isolation_v2",
-        deps: SYS_V2_DEPS,
+        krate: "v1l_cache_audit_v2",
+        deps: CACHE_V2_DEPS,
         scope: Some("v1l_audit"),
         target: "audit_pte_ft",
         diagnostic: "postcondition not satisfied",
@@ -1628,7 +1628,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         fs::create_dir_all(&mut_dir).map_err(|e| e.to_string())?;
         let verified_dir = root.join("verified");
 
-        let base_crates: [(&str, usize, &[&str]); 14] = [
+        let base_crates: [(&str, usize, &[&str]); 16] = [
             ("boot_guards", floor("boot_guards")?, &[]),
             ("ptable", floor("ptable")?, &[]),
             ("slots", floor("slots")?, &[]),
@@ -1641,10 +1641,12 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
             ("block_ir", floor("block_ir")?, &[]),
             ("block_emit", floor("block_emit")?, &["block_ir", "validator"]),
             ("system_isolation", floor("system_isolation")?, &["cap_pt", "sha256", "validator", "sched", "sys_gov", "block_ir", "block_emit"]),
+            ("beat_pub_v2_geom", floor("beat_pub_v2_geom")?, GEOM_V2_DEPS),
             ("beat_pub_v2", floor("beat_pub_v2")?, PUB_V2_DEPS),
+            ("v1l_cache_audit_v2", floor("v1l_cache_audit_v2")?, CACHE_V2_DEPS),
             ("system_isolation_v2", floor("system_isolation_v2")?, SYS_V2_DEPS),
         ];
-        // Base12 is the early handoff. The full Base14 canary also needs these dependencies.
+        // Base12 is the early handoff. The Base14 canary plus the two extracted crates also needs these dependencies.
         // and overlapped runs. Only the former needs to produce these artifacts.
         let v1_crates: [(&str, usize, &[&str]); 11] = [
             ("block_ir_v1", floor("block_ir_v1")?, &[]),
@@ -1698,7 +1700,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                         )
                     })
                     .collect();
-                let threads = matches!(cname, "block_ir_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_emit_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2" | "system_isolation_v2")
+                let threads = matches!(cname, "block_ir_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_emit_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "v1l_cache_audit_v2" | "system_isolation_v2")
                     .then_some(crate::DEFAULT_V1_THREADS);
                 let rb = prove_verus_crate_ex(
                     lock,
@@ -1736,7 +1738,9 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "extern crate sched;\n",
                 "extern crate sys_gov;\n",
                 "extern crate system_isolation;\n",
+                "extern crate beat_pub_v2_geom;\n",
                 "extern crate beat_pub_v2;\n",
+                "extern crate v1l_cache_audit_v2;\n",
                 "extern crate system_isolation_v2;\n",
                 "extern crate block_ir_v2;\n",
                 "extern crate block_emit_v2_isa;\n",
@@ -1750,7 +1754,9 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "    let _ = sched::MAX_SCHED_DOMAINS;\n",
                 "    let _ = sys_gov::MAX_GOV_DOMAINS;\n",
                 "    let _ = system_isolation::MAX_SYS_DOMAINS;\n",
+                "    let _ = beat_pub_v2_geom::V1L_BLOCKS;\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
+                "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
                 "    let _ = system_isolation_v2::MAX_V1L_USER_REGIONS;\n",
                 "    let _ = block_ir_v2::MAX_V1L_ROWS;\n",
                 "    let _ = block_emit_v2_isa::BUDGET;\n",

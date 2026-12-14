@@ -35,10 +35,14 @@ const RW2_DEPS: &[&str] = &["block_ir_v1", "block_rewrite_v1", "block_q16_v2"];
 const SYS_V1_DEPS: &[&str] = &[
     "cap_pt", "sha256", "validator", "beat_pub", "block_ir_v1", "block_emit_v1", "block_rewrite_v1",
 ];
-const PUB_V2_DEPS: &[&str] = &["cap_pt", "beat_pub"];
+const GEOM_V2_DEPS: &[&str] = &["cap_pt", "beat_pub"];
+const PUB_V2_DEPS: &[&str] = &["cap_pt", "beat_pub", "beat_pub_v2_geom"];
+const CACHE_V2_DEPS: &[&str] = &[
+    "cap_pt", "beat_pub", "beat_pub_v2_geom", "beat_pub_v2", "sha256", "validator",
+];
 const SYS_V2_DEPS: &[&str] = &[
     "cap_pt", "sha256", "validator", "beat_pub", "block_ir_v1", "block_emit_v1", "block_rewrite_v1",
-    "block_q16_v2", "block_rewrite_v2", "system_isolation_v1", "beat_pub_v2",
+    "block_q16_v2", "block_rewrite_v2", "system_isolation_v1", "beat_pub_v2_geom", "beat_pub_v2", "v1l_cache_audit_v2",
 ];
 type OsCrate = (&'static str, PathBuf, usize, &'static [&'static str]);
 
@@ -565,7 +569,7 @@ fn build_kernel_variant(
         if !matches!(
             cname.as_str(),
             "boot_guards" | "ptable" | "cap_pt" | "vtd" | "sha256"
-                | "validator" | "sched" | "sys_gov" | "beat_pub" | "beat_pub_v2" | "system_isolation_v2"
+                | "validator" | "sched" | "sys_gov" | "beat_pub" | "beat_pub_v2_geom" | "beat_pub_v2" | "v1l_cache_audit_v2" | "system_isolation_v2"
         ) {
             continue;
         }
@@ -624,7 +628,7 @@ fn build_kernel_variant(
         .filter(|p| *p != &core_root)
         .cloned()
         .collect();
-    for cname in ["boot_guards", "slots", "sha256", "cap_pt", "validator", "sched", "beat_pub", "beat_pub_v2", "block_ir_v1"] {
+    for cname in ["boot_guards", "slots", "sha256", "cap_pt", "validator", "sched", "beat_pub", "beat_pub_v2_geom", "beat_pub_v2", "block_ir_v1"] {
         if let Some(rpath) = rlibs.get(cname) {
             core_args.push("--extern".into());
             core_args.push(format!("{cname}={}", rpath.display()));
@@ -843,7 +847,7 @@ fn run_pipeline_inner(
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), floor("build/cost_gate")?),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), floor("build/ecs_graph")?),
     ];
-    let os_verified_crates: [OsCrate; 25] = [
+    let os_verified_crates: [OsCrate; 27] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), floor("boot_guards")?, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), floor("ptable")?, &[]),
         ("slots", root.join("verified").join("slots.rs"), floor("slots")?, &[]),
@@ -862,11 +866,13 @@ fn run_pipeline_inner(
         ("block_algebra_v1", root.join("verified").join("block_algebra_v1.rs"), floor("block_algebra_v1")?, &["block_ir_v1"]),
         ("block_emit_v1", root.join("verified").join("block_emit_v1.rs"), floor("block_emit_v1")?, &["block_ir_v1", "sha256", "validator"]),
         ("block_q16_v2", root.join("verified/block_q16_v2.rs"), floor("block_q16_v2")?, &["block_ir_v1"]),
+        ("beat_pub_v2_geom", root.join("verified/beat_pub_v2_geom.rs"), floor("beat_pub_v2_geom")?, GEOM_V2_DEPS),
         ("block_rewrite_v2", root.join("verified/block_rewrite_v2.rs"), floor("block_rewrite_v2")?, RW2_DEPS),
         ("system_isolation_v1", root.join("verified/system_isolation_v1.rs"), floor("system_isolation_v1")?, SYS_V1_DEPS),
         ("beat_pub_v2", root.join("verified/beat_pub_v2.rs"), floor("beat_pub_v2")?, PUB_V2_DEPS),
         ("block_ir_v2", root.join("verified/block_ir_v2.rs"), floor("block_ir_v2")?, &["block_ir_v1"]),
         ("block_emit_v2_isa", root.join("verified/block_emit_v2_isa.rs"), floor("block_emit_v2_isa")?, ISA_V2_DEPS),
+        ("v1l_cache_audit_v2", root.join("verified/v1l_cache_audit_v2.rs"), floor("v1l_cache_audit_v2")?, CACHE_V2_DEPS),
         ("block_emit_v2_ops", root.join("verified/block_emit_v2_ops.rs"), floor("block_emit_v2_ops")?, OPS_V2_DEPS),
         ("system_isolation_v2", root.join("verified/system_isolation_v2.rs"), floor("system_isolation_v2")?, SYS_V2_DEPS),
     ];
@@ -1315,7 +1321,7 @@ fn run_pipeline_inner(
                     .collect();
                 let os_ver_out_c = os_ver_out.clone();
                 let cache_dir_c = cache_dir.clone();
-                let threads_c = if matches!(cname, "block_emit_v1" | "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2" | "system_isolation_v2") { v1_threads } else { None };
+                let threads_c = if matches!(cname, "block_emit_v1" | "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "v1l_cache_audit_v2" | "system_isolation_v2") { v1_threads } else { None };
                 hs.push((
                     cname,
                     s.spawn(move || {
@@ -1377,14 +1383,18 @@ fn run_pipeline_inner(
     };
 
     verified_counts.extend(prove_wave(&os_verified_crates[13..18])?);
+    // Grant geometry uses beat_pub. Pin it before the publisher seed handoff.
+    verified_counts.extend(prove_wave(&os_verified_crates[18..19])?);
     if let Some(tx) = snapshots.as_ref().and_then(|s| s.wave2.as_ref()) {
         publish_snapshot("Wave2", &os_ver_out, verified_counts.clone(), &[], std::slice::from_ref(tx), session_start)?;
     }
-    verified_counts.extend(prove_wave(&os_verified_crates[18..23])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[19..24])?);
+    // Cache and audit import the publisher. Isolation and its mutants import both.
+    verified_counts.extend(prove_wave(&os_verified_crates[24..25])?);
     if let Some(tx) = &snapshots {
         publish_snapshot("Wave3", &os_ver_out, verified_counts.clone(), &[], &tx.wave3, session_start)?;
     }
-    verified_counts.extend(prove_wave(&os_verified_crates[23..])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[25..])?);
     if let Some(tx) = snapshots {
         publish_snapshot("Base14", &os_ver_out, verified_counts, &[], &[tx.witness], session_start)?;
     }
@@ -1427,7 +1437,9 @@ fn run_pipeline_inner(
                 "extern crate block_q16_v2;\n",
                 "extern crate block_rewrite_v2;\n",
                 "extern crate system_isolation_v1;\n",
+                "extern crate beat_pub_v2_geom;\n",
                 "extern crate beat_pub_v2;\n",
+                "extern crate v1l_cache_audit_v2;\n",
                 "extern crate system_isolation_v2;\n",
                 "use vstd::prelude::*;\n",
                 "verus! {\n",
@@ -1449,7 +1461,9 @@ fn run_pipeline_inner(
                 "    let _ = block_q16_v2::Q16V2_MAX_SHIFT;\n",
                 "    let _ = block_rewrite_v2::MAX_RW2_OPS;\n",
                 "    let _ = system_isolation_v1::MAX_SYS_V1_ATTEMPTS;\n",
+                "    let _ = beat_pub_v2_geom::V1L_BLOCKS;\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
+                "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
                 "    let _ = system_isolation_v2::MAX_V1L_USER_REGIONS;\n",
                 "    assert(true);\n",
                 "}\n",
@@ -1501,7 +1515,9 @@ fn run_pipeline_inner(
                 "extern crate block_q16_v2;\n",
                 "extern crate block_rewrite_v2;\n",
                 "extern crate system_isolation_v1;\n",
+                "extern crate beat_pub_v2_geom;\n",
                 "extern crate beat_pub_v2;\n",
+                "extern crate v1l_cache_audit_v2;\n",
                 "extern crate system_isolation_v2;\n",
                 "use vstd::prelude::*;\n",
                 "verus! {\n",
@@ -1523,7 +1539,9 @@ fn run_pipeline_inner(
                 "    let _ = block_q16_v2::Q16V2_MAX_SHIFT;\n",
                 "    let _ = block_rewrite_v2::MAX_RW2_OPS;\n",
                 "    let _ = system_isolation_v1::MAX_SYS_V1_ATTEMPTS;\n",
+                "    let _ = beat_pub_v2_geom::V1L_BLOCKS;\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
+                "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
                 "    let _ = system_isolation_v2::MAX_V1L_USER_REGIONS;\n",
                 "    assert(false);\n",
                 "}\n",
@@ -1788,7 +1806,18 @@ fn run_pipeline_inner(
             && obs0.serial_diag.contains("V1L empty dispatch withheld PASS")
             && obs0.serial_diag.contains("V1L digest and version mismatch withheld PASS")
             && obs0.serial_diag.contains("V1L linked install refused, 256 out-of-range dispatches withheld PASS")
-            && obs0.serial_diag.contains("V1L cache patrol 256 PASS")
+            && obs0.serial_diag.lines().any(|s| s == "SERIAL_PROBE: OK")
+            && obs0.serial_diag.lines().any(|s| {
+                // Every hypervisor map has two slow audits. Reconstruct the
+                // schedule independently of the guest's byte counter.
+                let Some(tail) = s.strip_prefix("V1L_PATROL_SUMMARY sweeps=") else { return false };
+                let Some((sweeps, tail)) = tail.split_once(" slot_checks=") else { return false };
+                let Some((checks, tail)) = tail.split_once(" slow_audits=") else { return false };
+                let Some(audits) = tail.strip_suffix(" PASS") else { return false };
+                let Ok(n) = audits.parse::<u32>() else { return false };
+                n >= 512 && n % 2 == 0 && checks.parse::<u32>() == Ok(n / 64)
+                    && sweeps.parse::<u32>() == Ok(n / 512)
+            })
             && obs0.serial_diag.contains("V1L W9 32 registers across 2 chunks scalar=528 PASS")
             && obs0.serial_diag.contains("V1L fuel=1 clean UD2 Withheld(FuelExhausted) unchanged PASS")
             && obs0.serial_diag.contains("V1L C2 length=9 capacity=8 Withheld(Fault) unchanged PASS")
@@ -2170,7 +2199,9 @@ fn run_blockc_inner(
         ("block_q16_v2", "block_q16_v2.rs"),
         ("block_rewrite_v2", "block_rewrite_v2.rs"),
         ("system_isolation_v1", "system_isolation_v1.rs"),
+        ("beat_pub_v2_geom", "beat_pub_v2_geom.rs"),
         ("beat_pub_v2", "beat_pub_v2.rs"),
+        ("v1l_cache_audit_v2", "v1l_cache_audit_v2.rs"),
         ("system_isolation_v2", "system_isolation_v2.rs"),
     ] {
         let p = root.join("verified").join(fname);
@@ -2191,9 +2222,9 @@ fn run_blockc_inner(
     fs::create_dir_all(&host_ver_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&blockc_out_dir).map_err(|e| e.to_string())?;
 
-    println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (cap_pt, sha256, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, validator, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, block_q16_v2, block_rewrite_v2, system_isolation_v1, beat_pub_v2, system_isolation_v2) ===");
+    println!("=== [blockc] Proving & Compiling Host-ABI Verified Crates (cap_pt, sha256, block_ir, block_ir_v1, block_ir_v2, block_emit_v2_isa, block_emit_v2_ops, validator, block_emit, beat_pub, block_rewrite_v1, block_algebra_v1, block_emit_v1, block_q16_v2, block_rewrite_v2, system_isolation_v1, beat_pub_v2_geom, beat_pub_v2, v1l_cache_audit_v2, system_isolation_v2) ===");
     let t_host = Instant::now();
-    let specs: [(&str, usize, &[&str]); 18] = [
+    let specs: [(&str, usize, &[&str]); 20] = [
         ("cap_pt", floor("cap_pt")?, &[]),
         ("sha256", floor("sha256")?, &[]),
         ("block_ir", floor("block_ir")?, &[]),
@@ -2210,7 +2241,9 @@ fn run_blockc_inner(
         ("block_q16_v2", floor("block_q16_v2")?, &["block_ir_v1"]),
         ("block_rewrite_v2", floor("block_rewrite_v2")?, RW2_DEPS),
         ("system_isolation_v1", floor("system_isolation_v1")?, SYS_V1_DEPS),
+        ("beat_pub_v2_geom", floor("beat_pub_v2_geom")?, GEOM_V2_DEPS),
         ("beat_pub_v2", floor("beat_pub_v2")?, PUB_V2_DEPS),
+        ("v1l_cache_audit_v2", floor("v1l_cache_audit_v2")?, CACHE_V2_DEPS),
         ("system_isolation_v2", floor("system_isolation_v2")?, SYS_V2_DEPS),
     ];
     for (cname, min_v, deps) in specs {
@@ -2239,7 +2272,7 @@ fn run_blockc_inner(
             Duration::from_secs(120),
             allow_cache,
             true,
-            if matches!(cname, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1" | "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2" | "system_isolation_v2") { v1_threads } else { None },
+            if matches!(cname, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1" | "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "v1l_cache_audit_v2" | "system_isolation_v2") { v1_threads } else { None },
         )?;
         let tag = if vr.cache_hit { "CACHE HIT" } else { "VERIFIED" };
         println!(
@@ -2270,7 +2303,7 @@ fn run_blockc_inner(
     for (name, _, _) in specs {
         // Prove these for the host ABI, but blockc never imports them. Keep
         // edits to proof-only crates out of its rustc depfile and binary key.
-        if matches!(name, "system_isolation_v1" | "beat_pub_v2" | "system_isolation_v2") {
+        if matches!(name, "system_isolation_v1" | "beat_pub_v2_geom" | "beat_pub_v2" | "v1l_cache_audit_v2" | "system_isolation_v2") {
             continue;
         }
         let lib = host_ver_dir.join(format!("lib{name}.rlib"));
@@ -2400,7 +2433,9 @@ fn run_seed_check_inner(
         "block_ir_v2" => (root.join("verified/block_ir_v2.rs"), &["block_ir_v1"], floor("block_ir_v2")?),
         "block_q16_v2" => (root.join("verified/block_q16_v2.rs"), &["block_ir_v1"], floor("block_q16_v2")?),
         "block_rewrite_v2" => (root.join("verified/block_rewrite_v2.rs"), RW2_DEPS, floor("block_rewrite_v2")?),
+        "beat_pub_v2_geom" => (root.join("verified/beat_pub_v2_geom.rs"), GEOM_V2_DEPS, floor("beat_pub_v2_geom")?),
         "beat_pub_v2" => (root.join("verified/beat_pub_v2.rs"), PUB_V2_DEPS, floor("beat_pub_v2")?),
+        "v1l_cache_audit_v2" => (root.join("verified/v1l_cache_audit_v2.rs"), CACHE_V2_DEPS, floor("v1l_cache_audit_v2")?),
         "system_isolation_v2" => (root.join("verified/system_isolation_v2.rs"), SYS_V2_DEPS, floor("system_isolation_v2")?),
         "system_isolation_v1" => (
             root.join("verified/system_isolation_v1.rs"), SYS_V1_DEPS, floor("system_isolation_v1")?,
@@ -2476,7 +2511,7 @@ fn run_seed_check_inner(
         }
         cmd_args.push("--smt-option".into());
         cmd_args.push(format!("smt.random_seed={seed}"));
-        if matches!(crate_name, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1" | "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2" | "system_isolation_v2") {
+        if matches!(crate_name, "block_ir_v1" | "block_emit_v1" | "block_rewrite_v1" | "block_algebra_v1" | "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "v1l_cache_audit_v2" | "system_isolation_v2") {
             if let Some(nt) = v1_threads {
                 cmd_args.push("--num-threads".into());
                 cmd_args.push(nt.to_string());
@@ -2601,7 +2636,7 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
     let (witness_tx, witness_rx) = mpsc::sync_channel(1);
     // Only a seed job can consume wave 2. Avoid copying and pinning an
     // unused snapshot when all consumers need the next wave instead.
-    let needs_wave2 = matches!(crate_name, "system_isolation_v1" | "block_rewrite_v2" | "beat_pub_v2");
+    let needs_wave2 = matches!(crate_name, "system_isolation_v1" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2");
     let senders = SnapshotSenders {
         base12: [base12_tx, seed_tx],
         wave2: needs_wave2.then_some(seed_w2_tx),
@@ -2618,7 +2653,7 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
         let h_seed = s.spawn(move || {
             let snap = match crate_name {
                 "block_ir" | "block_ir_v1" | "build/release_gate" => None,
-                "system_isolation_v2" | "block_emit_v2_ops" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
+                "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
                 _ if needs_wave2 => Some(seed_w2_rx.recv().map_err(|_| "Wave2 proof inputs unavailable")?),
                 _ => Some(seed_rx.recv().map_err(|_| "Base12 proof inputs unavailable")?),
             };

@@ -22,6 +22,7 @@ mod apic;
 pub mod cpu;
 mod faults;
 mod kpti;
+mod patrol;
 pub mod paging;
 pub mod pci;
 mod ring3;

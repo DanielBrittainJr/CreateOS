@@ -691,7 +691,26 @@ pub(crate) unsafe fn serial_init() {
     outb(COM1 + 3, 0x03); // 8N1
     outb(COM1 + 2, 0xC7);
     outb(COM1 + 4, 0x0B);
-    ptr::write_volatile(ptr::addr_of_mut!(SERIAL_DEAD), false);
+    outb(COM1 + 7, 0x5a);
+    let first = inb(COM1 + 7);
+    outb(COM1 + 7, 0xa5);
+    let second = inb(COM1 + 7);
+    let status = inb(COM1 + 5);
+    let dead = first != 0x5a || second != 0xa5 || status == 0xff;
+    ptr::write_volatile(ptr::addr_of_mut!(SERIAL_DEAD), dead);
+    if !serial_dead() { serial_str("SERIAL_PROBE: OK\n"); }
+}
+
+pub fn serial_dead() -> bool {
+    unsafe { ptr::read_volatile(ptr::addr_of!(SERIAL_DEAD)) }
+}
+
+/// IA32_APERF and IA32_MPERF. Never probe the MSRs by faulting.
+pub fn perf_counters() -> Option<(u64, u64)> {
+    if cpuid(0, 0).0 < 6 || cpuid(6, 0).2 & 1 == 0 {
+        return None;
+    }
+    Some(unsafe { (rdmsr(0xe8), rdmsr(0xe7)) })
 }
 
 pub(crate) unsafe fn serial_byte(b: u8) {

@@ -1548,22 +1548,28 @@ unsafe fn sealed_report(c: usize, len: usize) -> validator::BlockReport {
 }
 
 #[inline(never)]
-unsafe fn patrol_slots(cache: &V1LCodeCache) {
-    for c in 0..V1L_CODE_SLOTS {
-        match cache.report(c) {
-            Some(expected) if c < cache.count_chunks() => {
-                if sealed_report(c, expected.byte_len) != expected {
-                    fatal_halt("FATAL: V1L resident identity changed\n");
-                }
+unsafe fn patrol_one(cache: &V1LCodeCache, c: usize) {
+    match cache.report(c) {
+        Some(expected) if c < cache.count_chunks() => {
+            let pa = cache_pa(c);
+            assert_kernel_page_sro(pa, "FATAL: V1L cache patrol permissions\n");
+            let page = &*ptr::slice_from_raw_parts(pa as *const u8, 4096);
+            if !crate::patrol::matches(page, expected) {
+                fatal_halt("FATAL: V1L resident identity changed\n");
             }
-            None if c >= cache.count_chunks() && cache_scrubbed(c) => {}
-            _ => fatal_halt("FATAL: V1L cache occupancy or scrub\n"),
         }
+        None if c >= cache.count_chunks() && cache_scrubbed(c) => {}
+        _ => fatal_halt("FATAL: V1L cache occupancy or scrub\n"),
     }
 }
 
-pub(crate) unsafe fn v1l_patrol_slots() {
-    V1L_CODE_CACHE.with(|cell| patrol_slots(cell.as_ref().unwrap()));
+#[inline(never)]
+unsafe fn patrol_slots(cache: &V1LCodeCache) {
+    for c in 0..V1L_CODE_SLOTS { patrol_one(cache, c); }
+}
+
+pub(crate) unsafe fn v1l_patrol_slot(c: usize) {
+    V1L_CODE_CACHE.with(|cell| patrol_one(cell.as_ref().unwrap(), c));
 }
 
 #[inline(never)]

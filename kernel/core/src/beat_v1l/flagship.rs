@@ -536,6 +536,13 @@ struct Series {
     med: u64,
     max: u64,
     excluded: usize,
+    second: u64,
+    max_index: usize,
+    checks: u32,
+    slow: u32,
+    max_patrol: bool,
+    max_slow: bool,
+    ratio: Option<u64>,
 }
 
 #[inline(never)]
@@ -556,12 +563,18 @@ fn series(
     let mut kept = 0;
     let mut excluded = 0;
     let mut warm = timed;
+    let mut result_series = Series::default();
+    // The counters cover the whole series (warmup, retries and SMI exclusions
+    // included). References, program installation and printing are outside.
+    let (_, checks, slow) = rt.v1l_patrol_counts();
+    let perf = if work == Work::Clustered { kernel_hal::cpu::perf_counters() } else { None };
     // Canonical reference cases are separate initial snapshots, with the same
     // cached code. Timed samples never include a reset or an empty playhead.
     loop {
         let version = p.version();
         let count = model(a, work, version);
         let clean_ticks = loop {
+            let (_, prev_checks, prev_slow) = rt.v1l_patrol_counts();
             rt.v1l_force_ibpb_next();
             let smi = read_smi_count(timing.hv);
             let start = stamp();
@@ -581,7 +594,16 @@ fn series(
                 break if changed {
                     None
                 } else {
-                    Some(elapsed - oracle - timing.fence)
+                    let ticks = elapsed - oracle - timing.fence;
+                    // Capture the event flags before sorting destroys beat order.
+                    if timed && !warm && (kept == 0 || ticks > result_series.max) {
+                        let (_, now_checks, now_slow) = rt.v1l_patrol_counts();
+                        result_series.max = ticks;
+                        result_series.max_index = kept;
+                        result_series.max_patrol = now_checks != prev_checks;
+                        result_series.max_slow = now_slow != prev_slow;
+                    }
+                    Some(ticks)
                 };
             }
             // An interrupted candidate was withheld, so retry this exact input.
@@ -631,7 +653,17 @@ fn series(
             break;
         }
     }
+    if perf.is_some() {
+        result_series.ratio = row_g::ratio(perf, kernel_hal::cpu::perf_counters());
+    }
+    let (_, end_checks, end_slow) = rt.v1l_patrol_counts();
+    result_series.checks = end_checks.wrapping_sub(checks);
+    result_series.slow = end_slow.wrapping_sub(slow);
     let s = stats(samples, kept);
+    require(s.max == result_series.max && kept >= 2, "FATAL: V1L sample order\n");
+    result_series.second = samples[kept - 2];
+    result_series.med = s.med;
+    result_series.excluded = excluded;
     log_str("V1L_FLAGSHIP ");
     log_str(match work {
         Work::Sustained => "ce_uniform",
@@ -646,17 +678,30 @@ fn series(
     log_str(" final_rows=");
     log_dec(p.read_active().scalar as u64);
     log_str(" parity+C1 PASS\n");
-    Series {
-        med: s.med,
-        max: s.max,
-        excluded,
-    }
+    log_str("V1L_SERIES second=");
+    log_dec(result_series.second);
+    log_str(" max_index=");
+    log_dec(result_series.max_index as u64);
+    log_str(" slot_checks=");
+    log_dec(result_series.checks as u64);
+    log_str(" slow_audits=");
+    log_dec(result_series.slow as u64);
+    log_str(" max_patrol=");
+    log_dec(result_series.max_patrol as u64);
+    log_str(" max_slow=");
+    log_dec(result_series.max_slow as u64);
+    log_str(" ratio_milli=");
+    log_dec(result_series.ratio.unwrap_or(0));
+    log_str(" aperf_avail=");
+    log_dec(result_series.ratio.is_some() as u64);
+    log_str("\n");
+    result_series
 }
 
 // F6 | six 14-bit fields (13-bit magnitude, one explicit overflow bit),
 // four bits of exclusion count (15 means >=15), pass mask, SMI bit, scale,
 // CRC-8. Field bits are little-endian. Truncation always rounds down.
-fn row(series: [Series; 3], passed: u8) -> [u8; 14] {
+fn row(series: &[Series; 3], passed: u8) -> [u8; 14] {
     let worst = series.iter().map(|s| s.max).max().unwrap();
     let mut scale = 0;
     while scale < 3 && worst >> (4 + 2 * scale) > 8191 {
@@ -664,7 +709,7 @@ fn row(series: [Series; 3], passed: u8) -> [u8; 14] {
     }
     let mut row = [0; 14];
     let mut excluded = 0;
-    for (i, s) in series.into_iter().enumerate() {
+    for (i, s) in series.iter().enumerate() {
         excluded += s.excluded;
         for (j, ticks) in [s.med, s.max].into_iter().enumerate() {
             let q = ticks >> (4 + 2 * scale);
@@ -696,7 +741,7 @@ pub(super) fn run(
     samples: &mut [u64; 31],
     timing: &Timing,
     budget: u64,
-) -> [u8; 14] {
+) -> [[u8; 14]; 2] {
     let a = arena.cells();
     load(rt, &ENGINE);
     series(
@@ -768,5 +813,33 @@ pub(super) fn run(
     // The timeline returns only after the stale-base control and subsequent
     // successful publications have both passed.
     passed |= 8 | 16;
-    row([u, c, f], passed)
+    let row_f = row(&[u, c, f], passed);
+    let scale = row_f[12] >> 6;
+    let (ticks, n) = rt.v1l_patrol_median();
+    let truncated = rt.v1l_patrol_counts().1 as usize > n;
+    log_str("V1L_PATROL_TIMING median=");
+    log_dec(ticks);
+    log_str(" n=");
+    log_dec(n as u64);
+    log_str(" truncated=");
+    log_dec(truncated as u64);
+    log_str("\n");
+    let row_g = row_g::RowG {
+        second: c.second >> (4 + 2*scale),
+        max_index: c.max_index as u64,
+        slot_checks: c.checks as u64,
+        slow_audits: c.slow as u64,
+        patrol_q: ticks >> 4,
+        ratio_milli: c.ratio.unwrap_or(0),
+        passed: passed as u64,
+        aperf_avail: c.ratio.is_some() as u64,
+        serial_dead: kernel_hal::cpu::serial_dead() as u64,
+        max_patrol: c.max_patrol as u64,
+        max_slow: c.max_slow as u64,
+        patrol_n: n as u64,
+        kept: timing.k as u64,
+        scale: scale as u64,
+        truncated: truncated as u64,
+    };
+    [row_f, row_g.encode()]
 }

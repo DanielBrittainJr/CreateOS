@@ -1952,10 +1952,16 @@ fn blend_ch_host(bg: u8, fg: u8, cov: u8) -> u8 {
     l2s_host(q)
 }
 
+fn dark_cov_host(cov: u8) -> u8 {
+    let c = cov as u32;
+    ((c * (105 + (150 * c) / 255)) / 255) as u8
+}
+
 fn blend_rgb_host(bg: u32, fg: u32, cov: u8) -> u32 {
-    let r = blend_ch_host(((bg >> 16) & 255) as u8, ((fg >> 16) & 255) as u8, cov) as u32;
-    let g = blend_ch_host(((bg >> 8) & 255) as u8, ((fg >> 8) & 255) as u8, cov) as u32;
-    let b = blend_ch_host((bg & 255) as u8, (fg & 255) as u8, cov) as u32;
+    let c = dark_cov_host(cov);
+    let r = blend_ch_host(((bg >> 16) & 255) as u8, ((fg >> 16) & 255) as u8, c) as u32;
+    let g = blend_ch_host(((bg >> 8) & 255) as u8, ((fg >> 8) & 255) as u8, c) as u32;
+    let b = blend_ch_host((bg & 255) as u8, (fg & 255) as u8, c) as u32;
     (r << 16) | (g << 8) | b
 }
 
@@ -1974,24 +1980,6 @@ fn draw_expected(pixels: &mut [u32], width: usize, col: usize, top: usize, b: u8
             pixels[(top + y) * width + col * cw + x] = blend_rgb_host(bg, ink, g[y * cw + x]);
         }
     }
-}
-
-fn hud_number(pixels: &[u32], width: usize, col: usize, digits: usize) -> Result<usize, String> {
-    let cw = console_font::CELL_W;
-    let ch = console_font::CELL_H;
-    let mut field = String::new();
-    for c in col..col + digits {
-        let ch_b = b" 0123456789".iter().find(|&&b| {
-            let g = cfnt_glyph(b);
-            (0..ch).all(|y| {
-                (0..cw).all(|x| {
-                    pixels[(7 + y) * width + c * cw + x] == blend_rgb_host(0x121e2d, 0xd4e0ec, g[y * cw + x])
-                })
-            })
-        }).ok_or_else(|| format!("invalid HUD digit at {c}"))?;
-        field.push(*ch_b as char);
-    }
-    field.trim_start().parse().map_err(|_| format!("invalid HUD number {field:?}"))
 }
 
 struct ConsoleProbe<'a> {
@@ -2090,68 +2078,42 @@ impl ConsoleProbe<'_> {
 
         // Construct the grid directly from the commands and serial timings.
         // The host uses no guest ring, row map, dirty state or layout code.
-        let mut expected = vec![0x0b121cu32; width * height];
+        // Pre-2021 calm neutral console: #181818 ground + blank 40px top margin.
+        let mut expected = vec![0x181818u32; width * height];
         let first_prompt = rows - 1 - skip;
         for r in 0..rows {
             let top = 40 + r * 26;
             let mut text = |col: usize, s: &str, ink: u32| {
                 for (j, b) in s.bytes().enumerate() {
-                    draw_expected(&mut expected, width, col + j, top, b, 0x0b121c, ink);
+                    draw_expected(&mut expected, width, col + j, top, b, 0x181818, ink);
                 }
             };
             if r < first_prompt {
-                text(2, &format!("row {} / {n}", n - first_prompt + r), 0x92abc4);
-                text(20, "|", 0x92abc4);
-                text(24, "scroll", 0x52dfda);
+                text(2, &format!("row {} / {n}", n - first_prompt + r), 0x7a7872);
+                text(20, "|", 0x7a7872);
+                text(24, "scroll", 0x8f8d86);
             } else if (r - first_prompt) % 2 == 1 {
-                text(2, &soldiers[(r - first_prompt) / 2], 0xf2be63);
+                text(2, &soldiers[(r - first_prompt) / 2], 0xc9a255);
             } else {
-                text(2, "createos> ", 0x52dfda);
+                text(2, "createos$ ", 0x8f8d86);
                 if r == first_prompt {
-                    text(width / 12 - 22, &format!("SCROLL  {n} ROWS"), 0x92abc4);
+                    text(width / 12 - 22, &format!("SCROLL  {n} ROWS"), 0x7a7872);
                 }
                 if r == rows - 1 {
                     for y in top..top + 26 {
-                        expected[y * width + 144..y * width + 156].fill(0x52dfda);
+                        expected[y * width + 144..y * width + 156].fill(0xcccac2);
                     }
                 } else {
-                    text(12, "soldiers", 0xd4e0ec);
+                    text(12, "soldiers", 0xcccac2);
                 }
             }
-        }
-
-        // Only the volatile counters cannot be predicted by the host. Decode
-        // their decimal glyphs, enforce field widths and bounds, then compare
-        // the entire HUD including margins, panel, color and separator line.
-        expected[..(hud_h - 1) * width].fill(0x121e2d);
-        expected[(hud_h - 1) * width..hud_h * width].fill(0x23384e);
-        let mut hud = String::from(" CREATEOS STEP15 | KEY ");
-        for (label, digits, limit) in [
-            ("", 6, 999_999),
-            (" | BLIT ", 6, 999_999),
-            (" | DIRTY ", 2, rows),
-            (" | SMI ", 3, 0),
-            (" | KSTACK ", 4, 8600),
-            (" | AUX ", 5, 99_999),
-        ] {
-            hud.push_str(label);
-            let value = hud_number(&actual, width, hud.len(), digits)?;
-            if value > limit {
-                return Err(format!("HUD {label} value {value} exceeds {limit}"));
-            }
-            hud.push_str(&format!("{value:digits$}"));
-        }
-        hud.push_str(" | NVME OFF");
-        for (i, b) in hud.bytes().enumerate() {
-            let ink = if i <= 16 { 0x52dfda } else if b == b'|' { 0x92abc4 } else { 0xd4e0ec };
-            draw_expected(&mut expected, width, i, 7, b, 0x121e2d, ink);
         }
         for (k, (&got, &pixel)) in actual.iter().zip(&expected).enumerate() {
             if got != pixel {
                 return Err(format!("console pixel mismatch scroll={n} skip={skip} x={} y={} actual={got:#x} expected={pixel:#x}", k%width, k/width));
             }
         }
-        println!("  PASS [QMP xp] scroll={n} skip={skip} pixels={} independent glyph comparison\n  {hud}", expected.len());
+        println!("  PASS [QMP xp] scroll={n} skip={skip} pixels={} independent glyph comparison (calm neutral console)", expected.len());
         Ok(())
     }
     fn idle_mappings(&mut self) -> Result<(), String> {

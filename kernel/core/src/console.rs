@@ -1,7 +1,7 @@
 //! Polled kernel console. All bulk storage lives in the two protected slabs.
 #![forbid(unsafe_code)]
 use crate::console_font::{CELL_H, CELL_W, CFNT_12X26_HEADER, CFNT_12X26_PAYLOAD, HUD_H};
-use cfnt_cov::{draw_glyph_band, draw_row_band, fill_ramp, pack_rgb, ValidatedCovHeader};
+use cfnt_cov::{blend_ch, draw_row_band, fill_ramp, pack_rgb, ValidatedCovHeader};
 use kernel_hal::{
     cpu::{log_dec, log_str, pause_spin, rdtsc_serialized, read_smi_count, store_fence},
     paging::kstack_high_water,
@@ -11,16 +11,53 @@ use term_dirty::{put_run_marked, resize_marked};
 use term_grid::{Cell, BLANK};
 
 const ASCII: &str = r##" !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~"##;
-const BG: u32 = 0x0b121c;
-const PANEL: u32 = 0x121e2d;
-const HAIRLINE: u32 = 0x23384e;
-const WHITE: u32 = 0xd4e0ec;
-const CYAN: u32 = 0x52dfda;
-const DIM: u32 = 0x92abc4;
-const GOLD: u32 = 0xf2be63;
-const LILAC: u32 = 0xbda9ff;
-const OK_COL: u32 = 0x6fe0a8;
-const ERR_COL: u32 = 0xff9592;
+// Pre-2021 neutral charcoal palette (Gruvbox / Linux TTY / OpenBSD lineage).
+// Zero cold blue-navy, zero electric cyan, zero neon accents.
+const BG: u32 = 0x181818;
+const WHITE: u32 = 0xCCCAC2;
+const PROMPT: u32 = 0x8F8D86;
+const DIM: u32 = 0x7A7872;
+const GOLD: u32 = 0xC9A255;
+const SUBTLE: u32 = 0xA8A69E;
+const OK_COL: u32 = 0x88A878;
+const ERR_COL: u32 = 0xC45D54;
+
+// Optional Daylight Paper console palette (xterm / Plan 9 Acme lineage).
+const PAPER_BG: u32 = 0xF3F1EB;
+const PAPER_INK: u32 = 0x1C1C1A;
+const PAPER_PROMPT: u32 = 0x6E6C66;
+const PAPER_DIM: u32 = 0x76746E;
+const PAPER_WARN: u32 = 0x8A5A10;
+const PAPER_SUBTLE: u32 = 0x4A4842;
+const PAPER_OK: u32 = 0x2F6332;
+const PAPER_ERR: u32 = 0x9E2F26;
+
+/// Polarity-aware dark-mode coverage curve (~1.48 effective gamma via Verus `blend_ch`)
+/// to prevent bright-on-dark optical stem bloat and halos on matte IPS / OLED displays.
+#[inline(always)]
+pub(crate) fn dark_cov(cov: u8) -> u8 {
+    let c = cov as u32;
+    ((c * (105 + (150 * c) / 255)) / 255) as u8
+}
+
+#[inline(never)]
+pub(crate) fn fill_ramp_dark(bg: u32, fg: u32, fmt: u32, out: &mut [u32; 256]) {
+    let br = ((bg >> 16) & 255) as u8;
+    let bgc = ((bg >> 8) & 255) as u8;
+    let bb = (bg & 255) as u8;
+    let fr = ((fg >> 16) & 255) as u8;
+    let fgc = ((fg >> 8) & 255) as u8;
+    let fb = (fg & 255) as u8;
+    let mut i = 0usize;
+    while i < 256 {
+        let c = dark_cov(i as u8);
+        let r = blend_ch(br, fr, c);
+        let g = blend_ch(bgc, fgc, c);
+        let b = blend_ch(bb, fb, c);
+        out[i] = pack_rgb(r, g, b, fmt);
+        i += 1;
+    }
+}
 fn stamp() -> u64 {
     rdtsc_serialized().raw()
 }
@@ -35,28 +72,43 @@ fn color(c: u32, fmt: u32) -> u32 {
     pack_rgb(((c >> 16) & 255) as u8, ((c >> 8) & 255) as u8, (c & 255) as u8, fmt)
 }
 #[inline(never)]
-fn init_ramps(m: &mut ConsoleMemory, fmt: u32) {
-    let body_pairs: [(u32, u32); 8] = [
-        (BG, WHITE),    // 0: TEXT
-        (BG, CYAN),     // 1: ACCENT
-        (BG, DIM),      // 2: MUTED
-        (BG, GOLD),     // 3: WARN
-        (BG, LILAC),    // 4: LILAC
-        (CYAN, BG),     // 5: CURSOR (inverted cyan block)
-        (BG, OK_COL),   // 6: OK
-        (BG, ERR_COL),  // 7: ERR
-    ];
-    for (i, &(bg, fg)) in body_pairs.iter().enumerate() {
-        fill_ramp(bg, fg, fmt, &mut m.body_ramps[i]);
-    }
-    let hud_pairs: [(u32, u32); 4] = [
-        (PANEL, WHITE),  // 0: HUD_TEXT
-        (PANEL, CYAN),   // 1: HUD_ACCENT
-        (PANEL, DIM),    // 2: HUD_MUTED
-        (PANEL, OK_COL), // 3: HUD_OK
-    ];
-    for (i, &(bg, fg)) in hud_pairs.iter().enumerate() {
-        fill_ramp(bg, fg, fmt, &mut m.hud_ramps[i]);
+fn init_ramps(m: &mut ConsoleMemory, fmt: u32, light: bool) {
+    if light {
+        let body_pairs: [(u32, u32); 8] = [
+            (PAPER_BG, PAPER_INK),    // 0: TEXT
+            (PAPER_BG, PAPER_PROMPT), // 1: PROMPT / QUIET ACCENT
+            (PAPER_BG, PAPER_DIM),    // 2: MUTED
+            (PAPER_BG, PAPER_WARN),   // 3: WARN
+            (PAPER_BG, PAPER_SUBTLE), // 4: SUBTLE
+            (PAPER_INK, PAPER_BG),    // 5: CURSOR (inverted ink block)
+            (PAPER_BG, PAPER_OK),     // 6: OK
+            (PAPER_BG, PAPER_ERR),    // 7: ERR
+        ];
+        for (i, &(bg, fg)) in body_pairs.iter().enumerate() {
+            if i == 5 {
+                fill_ramp_dark(bg, fg, fmt, &mut m.body_ramps[i]);
+            } else {
+                fill_ramp(bg, fg, fmt, &mut m.body_ramps[i]);
+            }
+        }
+    } else {
+        let body_pairs: [(u32, u32); 8] = [
+            (BG, WHITE),    // 0: TEXT
+            (BG, PROMPT),   // 1: PROMPT / QUIET ACCENT
+            (BG, DIM),      // 2: MUTED
+            (BG, GOLD),     // 3: WARN
+            (BG, SUBTLE),   // 4: SUBTLE
+            (WHITE, BG),    // 5: CURSOR (inverted calm light block)
+            (BG, OK_COL),   // 6: OK
+            (BG, ERR_COL),  // 7: ERR
+        ];
+        for (i, &(bg, fg)) in body_pairs.iter().enumerate() {
+            if i == 5 {
+                fill_ramp(bg, fg, fmt, &mut m.body_ramps[i]);
+            } else {
+                fill_ramp_dark(bg, fg, fmt, &mut m.body_ramps[i]);
+            }
+        }
     }
 }
 
@@ -81,24 +133,6 @@ impl Text<'_> {
         while div > 0 {
             self.byte(b'0' + (v / div % 10) as u8);
             div /= 10;
-        }
-    }
-    fn counter(&mut self, label: &str, n: u64, width: usize) {
-        self.add(label);
-        let mut div = 1u64;
-        for _ in 1..width {
-            div *= 10;
-        }
-        if n / div.max(1) >= 10 {
-            for _ in 0..width {
-                self.byte(b'#');
-            }
-        } else {
-            while div > 1 && div > n {
-                self.byte(b' ');
-                div /= 10;
-            }
-            self.dec(n);
         }
     }
     fn hex_byte(&mut self, value: u8) {
@@ -140,6 +174,7 @@ struct Console<'a> {
     frames: u64,
     samples: usize,
     fence: u64,
+    light: bool,
 }
 
 fn decimal(bytes: &[u8], max: u32) -> Option<u32> {
@@ -180,86 +215,40 @@ impl Console<'_> {
             self.put(r, c + i as u16, b, ink, 1);
         }
     }
+    fn bg_rgb(&self) -> u32 {
+        if self.light { PAPER_BG } else { BG }
+    }
     fn header(&mut self) {
-        self.at(1, 2, "//  CREATE OS", 1);
-        self.at(1, 19, "SYSTEM CONSOLE", 2);
+        self.at(1, 2, "CreateOS", 0);
     }
     fn start(&mut self) {
         self.header();
-        self.at(3, 2, "Ready. Type help to list commands.", 0);
+        self.at(3, 2, "Type 'help' for commands, or 'studio' for the workspace.", 0);
         self.at(
             5,
             2,
-            "help   apps   load <name>   edit   compile   run   live   inspect   soldiers   reboot",
+            "help   studio   light   dark   apps   load <name>   edit   compile   run   reboot",
             2,
         );
         self.row = 7;
         self.prompt();
     }
     fn prompt(&mut self) {
-        self.at(self.row, 2, "createos> ", 1);
+        self.at(self.row, 2, "createos$ ", 1);
         self.col = 12;
         self.put(self.row, self.col, b' ', 5, 1);
     }
-    fn hud(&mut self, rt: &KernelRuntime, dirty: u32) {
+    fn hud(&mut self, rt: &KernelRuntime, _dirty: u32) {
+        if self.frames != 0 {
+            return;
+        }
         let g = rt.info().gop;
         let w = g.h_res as usize;
         let f = g.pixel_format;
-        let mut t = Text(&mut self.m.hud, 0);
-        t.add(" CREATEOS STEP15");
-        t.counter(" | KEY ", self.key, 6);
-        t.counter(" | BLIT ", self.blit, 6);
-        t.counter(" | DIRTY ", dirty as u64, 2);
-        t.counter(" | SMI ", self.smi, 3);
-        t.counter(" | KSTACK ", self.stack, 4);
-        t.counter(" | AUX ", self.m.keys.aux_discarded, 5);
-        t.add(" | NVME OFF");
-        let len = t.1;
-        let cols = (w / CELL_W).max(1);
-        let draw_len = len.min(cols);
-        let clear_len = self.m.hud_prev_len.min(cols);
-        self.m.hud_prev_len = draw_len;
+        let bg = self.bg_rgb();
         let band = self.m.band.get_mut(..HUD_H * w).unwrap();
-        let full = self.frames == 0;
-        if full {
-            band.fill(color(PANEL, f));
-            band.get_mut((HUD_H - 1) * w..).unwrap().fill(color(HAIRLINE, f));
-        }
-        let y = 7usize;
-        for i in 0..draw_len.max(clear_len) {
-            let ch = if i < draw_len { self.m.hud[i] } else { b' ' };
-            if !full && self.m.previous[i] == ch {
-                continue;
-            }
-            self.m.previous[i] = ch;
-            let x = i * CELL_W;
-            if x + CELL_W > w {
-                break;
-            }
-            let role = if i <= 16 {
-                1usize
-            } else if ch == b'|' {
-                2usize
-            } else {
-                0usize
-            };
-            let _ = draw_glyph_band(
-                &self.font,
-                &CFNT_12X26_PAYLOAD,
-                ch as u32,
-                &self.m.hud_ramps[role],
-                band,
-                w,
-                x,
-                y,
-            );
-            if !full {
-                rt.blit_hud_cell(band, x, y, CELL_W, CELL_H);
-            }
-        }
-        if full {
-            rt.blit_band(band, 0, HUD_H as u32);
-        }
+        band.fill(color(bg, f));
+        rt.blit_band(band, 0, HUD_H as u32);
     }
     #[inline(never)]
     fn present(&mut self, rt: &KernelRuntime) {
@@ -276,7 +265,7 @@ impl Console<'_> {
         if self.frames == 0 {
             let mut y = HUD_H as u32 + CELL_H as u32 * self.h as u32;
             if y < g.v_res {
-                m.band.fill(color(BG, f));
+                m.band.fill(color(if self.light { PAPER_BG } else { BG }, f));
             }
             while y < g.v_res {
                 let end = (y + HUD_H as u32).min(g.v_res);
@@ -285,10 +274,10 @@ impl Console<'_> {
             }
         }
         let mut ticks = 0u64;
-        // The HUD shares the scratch band, so start each frame with a full
+        // The top margin shares the scratch band, so start each frame with a full
         // clear. Between emitted rows only the rendered prefix can have ink.
         let mut clear = w;
-        let bg = color(BG, f);
+        let bg = color(if self.light { PAPER_BG } else { BG }, f);
         let cols = (self.w as usize).min(512);
         for r in 0..self.h {
             let p = m.meta.phys_row(r) as usize;
@@ -400,17 +389,17 @@ impl Console<'_> {
         let (stage, compile, run, scalar) =
             (s[BOOT] as usize, s[BOOT + 1], s[BOOT + 2], s[BOOT + 3]);
         let mut t = self.line();
-        t.add("BLANG SELF-HOST: ");
+        t.add("Self-test: ");
         if stage == 0 {
-            t.val("PASS compile=", compile);
-            t.val("us run=", run);
-            t.val("us chunks=1 scalar=", scalar);
-            t.add(" neg=OK");
+            t.val("pass   compile ", compile);
+            t.val(" us   run ", run);
+            t.val(" us   result ", scalar);
         } else {
-            t.add("FAIL stage=");
+            t.add("fail (");
             t.add(BOOT_ERRORS[stage]);
+            t.add(")");
         }
-        self.paint_line(8, if stage == 0 { 1 } else { 3 });
+        self.paint_line(8, if stage == 0 { 6 } else { 7 });
     }
     fn ensure_visible(&mut self) -> bool {
         let top = self.m.cc.state[TOP] as u16;
@@ -904,11 +893,35 @@ impl Console<'_> {
                 }
                 self.msg("Usage: scroll [1..9999]", 3);
             }
-            b"telemetry" => self.telemetry(rt),
+            b"telemetry" | b"stats" => self.telemetry(rt),
+            b"light" => {
+                self.light = true;
+                init_ramps(self.m, rt.info().gop.pixel_format, true);
+                self.frames = 0;
+                self.committed.fill(Cell { glyph: 0xFFFF, hl_id: 0, flags: 0 });
+                self.m.tracker.mark_all();
+                self.msg("Switched to light theme.", 2);
+                self.down();
+                self.prompt();
+                self.present(rt);
+                return Action::None;
+            }
+            b"dark" => {
+                self.light = false;
+                init_ramps(self.m, rt.info().gop.pixel_format, false);
+                self.frames = 0;
+                self.committed.fill(Cell { glyph: 0xFFFF, hl_id: 0, flags: 0 });
+                self.m.tracker.mark_all();
+                self.msg("Switched to dark theme.", 2);
+                self.down();
+                self.prompt();
+                self.present(rt);
+                return Action::None;
+            }
             b"soldiers" => return Action::Soldiers,
-            b"studio" | b"studio d1" => return Action::Studio(ui_view_proj::DeskId::D1Workstation, false),
-            b"studio paper" => return Action::Studio(ui_view_proj::DeskId::D1Workstation, true),
-            b"studio d2" | b"d2" => return Action::Studio(ui_view_proj::DeskId::D2Studio3D, false),
+            b"studio" | b"studio d1" => return Action::Studio(ui_view_proj::DeskId::D1Workstation, self.light),
+            b"studio paper" | b"studio light" => return Action::Studio(ui_view_proj::DeskId::D1Workstation, true),
+            b"studio d2" | b"d2" | b"3d" => return Action::Studio(ui_view_proj::DeskId::D2Studio3D, self.light),
             b"apps" => self.apps(),
             cmd if cmd.starts_with(b"load ") => {
                 if let Some(id) = APPS.iter().position(|a| a.0.as_bytes() == &cmd[5..]) {
@@ -941,14 +954,14 @@ impl Console<'_> {
             b"help" => {
                 self.msg(
                     "apps   load <name>   edit   compile   inspect   run [n]   live [n]",
-                    1,
+                    0,
                 );
-                self.msg("info   scroll [n]   soldiers   telemetry   studio [d1|paper|d2]   reboot", 0);
+                self.msg("studio [light|3d]   light   dark   info   stats   scroll [n]   soldiers   reboot", 0);
                 self.msg(
-                    "Editor   h j k l / arrows   i insert   Esc normal   x delete   :q Enter quit",
+                    "Editor: h j k l or arrows   i insert   Esc normal   x delete   :q Enter quit",
                     2,
                 );
-                self.msg("Reboot   F12 or Ctrl+Alt+Delete", 3);
+                self.msg("Reboot: F12 or Ctrl+Alt+Delete", 2);
             }
             b"" => {}
             _ => {
@@ -1077,40 +1090,40 @@ impl Console<'_> {
         let (w, h, smi, stack) = (self.w, self.h, self.smi, self.stack);
         let (before, after) = (self.m.before, self.m.after);
         let mut t = self.line();
-        t.add("KBD MODE: ");
+        t.add("Keyboard: ");
         t.add(mode);
-        self.paint_line(3, 1);
+        self.paint_line(3, 0);
         let mut t = self.line();
         if mode == "ready" {
-            t.add("CCB   ORIG: ");
+            t.add("Controller: orig ");
             t.hex_byte(orig);
-            t.add("   NEW: ");
+            t.add("   new ");
             t.hex_byte(ccb);
         } else {
-            t.add("CCB   ORIG: --     NEW: --");
+            t.add("Controller: orig --   new --");
         }
-        self.paint_line(4, 0);
+        self.paint_line(4, 2);
         let mut t = self.line();
-        t.val("SMI OVER 1000 READS: ", smi);
-        self.paint_line(5, if smi == 0 { 1 } else { 3 });
+        t.val("SMI over 1000 reads: ", smi);
+        self.paint_line(5, if smi == 0 { 2 } else { 3 });
         let mut t = self.line();
-        t.val("GRID: ", w as u64);
+        t.val("Grid: ", w as u64);
         t.val(" x ", h as u64);
-        t.val("   POOL: ", before as u64);
+        t.val("   Pool: ", before as u64);
         t.val(" -> ", after as u64);
-        self.paint_line(6, 0);
+        self.paint_line(6, 2);
         let mut t = self.line();
-        t.val("KSTACK: ", stack);
+        t.val("Kernel stack: ", stack);
         t.add(" B");
-        self.paint_line(7, 0);
+        self.paint_line(7, 2);
         self.receipt();
         if let Some(result) = restore {
-            self.at(9, 2, "KBD RESTORE: ", 3);
-            self.at(9, 15, result, 3);
-        } else if w >= 46 {
-            self.at(9, 2, "PRESS ANY KEY FOR CONSOLE   AUTO EXIT IN 10s", 3);
+            self.at(9, 2, "Keyboard restore: ", 0);
+            self.at(9, 20, result, 0);
+        } else if w >= 48 {
+            self.at(9, 2, "Press any key for console (auto-exit in 10s)", 3);
         } else {
-            self.at(9, 2, "PRESS ANY KEY   AUTO EXIT IN 10s", 3);
+            self.at(9, 2, "Press any key (auto-exit in 10s)", 3);
         }
         self.present(rt);
     }
@@ -1144,7 +1157,7 @@ impl Console<'_> {
             }
             if !self.hv && elapsed >= self.hz * (seconds - left + 1) {
                 left -= 1;
-                let digit = if self.w >= 46 { 43 } else { 31 };
+                let digit = if self.w >= 48 { 42 } else { 30 };
                 self.put(9, digit, b' ', 3, 1);
                 self.put(9, digit + 1, b'0' + left as u8, 3, 1);
                 self.present(rt);
@@ -1176,7 +1189,7 @@ fn session(
     let Some(font) = ValidatedCovHeader::parse_cov(&CFNT_12X26_HEADER) else {
         return false;
     };
-    init_ramps(m, rt.info().gop.pixel_format);
+    init_ramps(m, rt.info().gop.pixel_format, false);
     let hz = rt.timer_report().tsc_hz;
     let hv = rt.info().features.is_hypervisor;
     let mut con = Console {
@@ -1198,6 +1211,7 @@ fn session(
         frames: 0,
         samples: 0,
         fence: 0,
+        light: false,
     };
     if hv {
         con.start();
@@ -1226,12 +1240,12 @@ fn session(
                 if crate::studio::run_studio(rt, con.m, hz, hv, desk, paper) {
                     break true;
                 }
-                init_ramps(con.m, rt.info().gop.pixel_format);
+                init_ramps(con.m, rt.info().gop.pixel_format, con.light);
                 con.frames = 0;
                 con.committed.fill(Cell { glyph: 0xFFFF, hl_id: 0, flags: 0 });
                 term_dirty::clear_marked(&mut con.m.meta, &mut con.m.tracker, con.live);
                 con.header();
-                con.at(3, 2, "Returned from Step 16 Swiss Drafting-Table Studio.", 1);
+                con.at(3, 2, "Returned to console.", 2);
                 con.row = 5;
             }
             Action::Compile => {
@@ -1389,7 +1403,7 @@ use crate::beat_v1l::live::{self, RunErr, RunReport};
 use crate::blang_v3_front::{self, pack, CompileErr, Scratch};
 use kernel_hal::types::{CompilerSlab, V1LCacheError};
 
-const APPS: [(&str, &str, &str); 6] = [
+pub(crate) const APPS: [(&str, &str, &str); 6] = [
     (
         "hello",
         include_str!("../../../blockc/examples/hello_v3.block"),
@@ -1423,13 +1437,43 @@ const APPS: [(&str, &str, &str); 6] = [
 ];
 
 const TOP: usize = live::EDITOR;
-const ERROR: usize = TOP + 1;
-const DIRTY: usize = TOP + 2;
-const LOADED: usize = TOP + 3;
-const LINES: usize = TOP + 4;
+pub(crate) const ERROR: usize = TOP + 1;
+pub(crate) const DIRTY: usize = TOP + 2;
+pub(crate) const LOADED: usize = TOP + 3;
+pub(crate) const LINES: usize = TOP + 4;
 const PENDING: usize = TOP + 5; // timestamp, SMI count, old mode, frames, ASCII, code
-const COMPILE_US: usize = PENDING + 6;
-const BOOT: usize = COMPILE_US + 1; // stage, compile, run, scalar
+pub(crate) const COMPILE_US: usize = PENDING + 6;
+pub(crate) const BOOT: usize = COMPILE_US + 1; // stage, compile, run, scalar
+
+pub(crate) fn load_app_buffer(m: &mut ConsoleMemory, id: usize) -> bool {
+    if id >= APPS.len() {
+        return false;
+    }
+    let (_, src, _) = APPS[id];
+    let bytes = src.as_bytes();
+    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let mut count = 0usize;
+    for raw in trimmed.split(|&b| b == b'\n') {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if count >= 128 || line.len() > 192 {
+            return false;
+        }
+        for (j, &b) in line.iter().enumerate() {
+            m.lines[count][j] = b;
+        }
+        m.lengths[count] = line.len() as u16;
+        count += 1;
+    }
+    for i in count..128 {
+        m.lengths[i] = 0;
+    }
+    m.cc.state[TOP] = 0;
+    m.cc.state[LINES] = count as u64;
+    m.cc.state[LOADED] = (id + 1) as u64;
+    m.cc.state[DIRTY] = 1;
+    m.cc.state[ERROR] = 0;
+    true
+}
 const TOTAL_US: usize = BOOT + 4;
 const START: usize = TOTAL_US + 1;
 const BEFORE: usize = START + 1;

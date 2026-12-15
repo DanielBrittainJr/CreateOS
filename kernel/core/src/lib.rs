@@ -30,3 +30,4 @@ mod console;
 mod console_font;
 pub mod selftest;
 mod studio;
+mod studio_fonts;

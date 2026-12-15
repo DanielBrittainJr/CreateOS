@@ -906,6 +906,9 @@ impl Console<'_> {
             }
             b"telemetry" => self.telemetry(rt),
             b"soldiers" => return Action::Soldiers,
+            b"studio" | b"studio d1" => return Action::Studio(ui_view_proj::DeskId::D1Workstation, false),
+            b"studio paper" => return Action::Studio(ui_view_proj::DeskId::D1Workstation, true),
+            b"studio d2" | b"d2" => return Action::Studio(ui_view_proj::DeskId::D2Studio3D, false),
             b"apps" => self.apps(),
             cmd if cmd.starts_with(b"load ") => {
                 if let Some(id) = APPS.iter().position(|a| a.0.as_bytes() == &cmd[5..]) {
@@ -940,7 +943,7 @@ impl Console<'_> {
                     "apps   load <name>   edit   compile   inspect   run [n]   live [n]",
                     1,
                 );
-                self.msg("info   scroll [n]   soldiers   telemetry   reboot", 0);
+                self.msg("info   scroll [n]   soldiers   telemetry   studio [d1|paper|d2]   reboot", 0);
                 self.msg(
                     "Editor   h j k l / arrows   i insert   Esc normal   x delete   :q Enter quit",
                     2,
@@ -1219,6 +1222,18 @@ fn session(
             Action::Reboot => break true,
             Action::Idle => break false,
             Action::Soldiers => con.soldiers(rt),
+            Action::Studio(desk, paper) => {
+                if crate::studio::run_studio(rt, con.m, hz, hv, desk, paper) {
+                    break true;
+                }
+                init_ramps(con.m, rt.info().gop.pixel_format);
+                con.frames = 0;
+                con.committed.fill(Cell { glyph: 0xFFFF, hl_id: 0, flags: 0 });
+                term_dirty::clear_marked(&mut con.m.meta, &mut con.m.tracker, con.live);
+                con.header();
+                con.at(3, 2, "Returned from Step 16 Swiss Drafting-Table Studio.", 1);
+                con.row = 5;
+            }
             Action::Compile => {
                 con.compile(true);
             }
@@ -1430,6 +1445,7 @@ enum Action {
     Reboot,
     Idle,
     Soldiers,
+    Studio(ui_view_proj::DeskId, bool),
     Compile,
     Run(u8),
     Live(u8),

@@ -7,6 +7,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate aux_ps2;
 extern crate boot_guards;
 extern crate beat_pub;
 extern crate block_ir_v1;
@@ -14,6 +15,7 @@ extern crate kernel_hal;
 extern crate sched;
 extern crate sha256;
 extern crate slots;
+extern crate ui_view_proj;
 extern crate validator;
 
 pub mod beat;
@@ -27,3 +29,4 @@ pub mod boot;
 mod console;
 mod console_font;
 pub mod selftest;
+mod studio;

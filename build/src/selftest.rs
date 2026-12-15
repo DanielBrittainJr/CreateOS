@@ -146,7 +146,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 72] = [
+const CANARIES: [Canary; 76] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -761,6 +761,26 @@ const CANARIES: [Canary; 72] = [
         target: "draw_row_band", diagnostic: "invariant not satisfied", auxiliary: 4,
         edits: &[("draw_row_band", "&& role == 0usize", "")],
     },
+    Canary {
+        name: "S16-N1", krate: "ui_view_proj", deps: &[], scope: None,
+        target: "try_untrusted_request", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("try_untrusted_request", "let cur = self.caps[view_id];", "let cur = self.caps[view_id]; self.caps[view_id] = cur | (req_bits & CAP_ALL_MASK);")],
+    },
+    Canary {
+        name: "S16-N2", krate: "ui_view_proj", deps: &[], scope: None,
+        target: "grant_via_trusted_path", diagnostic: "postcondition not satisfied", auxiliary: 1,
+        edits: &[("grant_via_trusted_path", "!self.xray_active || ", "")],
+    },
+    Canary {
+        name: "S16-N3", krate: "ui_view_proj", deps: &[], scope: None,
+        target: "build_d2_studio_3d", diagnostic: "assertion failed", auxiliary: 0,
+        edits: &[("build_d2_studio_3d", "let b1 = Rect { x: mid_x + 1, y: y0, w: x1 - (mid_x + 1), h: fh };", "let b1 = Rect { x: mid_x - 2, y: y0, w: x1 - (mid_x - 2), h: fh };")],
+    },
+    Canary {
+        name: "S16-N4", krate: "aux_ps2", deps: &[], scope: None,
+        target: "feed_byte", diagnostic: "postcondition not satisfied", auxiliary: 1,
+        edits: &[("feed_byte", "|| (status & 0x20) == 0 ", "")],
+    },
 ];
 
 // Cross-repo comparison runs in locks_step13.py. Keep the pinned copies
@@ -1106,6 +1126,12 @@ pub(super) fn soldier_control(
         }
         if plants != 1 {
             return Err("C14 coordinate plant count".to_string());
+        }
+        let ex_dst = private.join("blockc").join("examples");
+        fs::create_dir_all(&ex_dst).map_err(|e| e.to_string())?;
+        for file in crate::BLANG_TEMPLATES {
+            fs::copy(root.join("blockc/examples").join(file), ex_dst.join(file))
+                .map_err(|e| e.to_string())?;
         }
         crate::build_kernel_variant(
             lock,
@@ -2149,7 +2175,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         fs::create_dir_all(&mut_dir).map_err(|e| e.to_string())?;
         let verified_dir = root.join("verified");
 
-        let base_crates: [(&str, usize, &[&str]); 32] = [
+        let base_crates: [(&str, usize, &[&str]); 34] = [
             ("boot_guards", floor("boot_guards")?, &[]),
             ("ptable", floor("ptable")?, &[]),
             ("slots", floor("slots")?, &[]),
@@ -2182,6 +2208,8 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
             ("term_dirty", floor("term_dirty")?, &["term_grid"]),
             ("term_fb", floor("term_fb")?, &["term_grid", "term_dirty"]),
             ("cfnt_cov", floor("cfnt_cov")?, &[]),
+            ("ui_view_proj", floor("ui_view_proj")?, &[]),
+            ("aux_ps2", floor("aux_ps2")?, &[]),
         ];
         // Base12 is the early handoff. The Base14 canary plus the two extracted crates also needs these dependencies.
         // and overlapped runs. Only the former needs to produce these artifacts.
@@ -2281,6 +2309,8 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "extern crate term_dirty;\n",
                 "extern crate term_fb;\n",
                 "extern crate cfnt_cov;\n",
+                "extern crate ui_view_proj;\n",
+                "extern crate aux_ps2;\n",
                 "extern crate beat_pub_v2_geom;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
@@ -2299,6 +2329,8 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "    term_dirty::lemma_term_dirty_non_vacuous();\n",
                 "    term_fb::lemma_term_fb_non_vacuous();\n",
                 "    cfnt_cov::lemma_cfnt_non_vacuous();\n",
+                "    ui_view_proj::lemma_ui_view_proj_non_vacuous();\n",
+                "    aux_ps2::lemma_aux_ps2_non_vacuous();\n",
                 "    let _ = boot_guards::SPEC_CTRL_RRSBA_DIS_S;\n",
                 "    let _ = cap_pt::PTE_XD;\n",
                 "    let _ = sha256::MAX_SHA256_MSG_LEN;\n",

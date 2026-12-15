@@ -146,7 +146,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 68] = [
+const CANARIES: [Canary; 72] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -741,6 +741,26 @@ const CANARIES: [Canary; 68] = [
         target: "append_into", diagnostic: "assertion failed", auxiliary: 0,
         edits: &[("append_into", "Mem(true,A,PAGE,8), ", "")],
     },
+    Canary {
+        name: "S15-N1", krate: "cfnt_cov", deps: &[], scope: None,
+        target: "parse_cov", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("parse_cov", " || b[27] != 0", "")],
+    },
+    Canary {
+        name: "S15-N2", krate: "cfnt_cov", deps: &[], scope: None,
+        target: "draw_row_band", diagnostic: "assertion failed", auxiliary: 4,
+        edits: &[("draw_row_band", "blit_glyph_unchecked_pre(g_start, cw, ch, payload, &ramps[role], band, band_w, dst_x, dst_y);", "let _ = g_start;")],
+    },
+    Canary {
+        name: "S15-N3", krate: "cfnt_cov", deps: &[], scope: None,
+        target: "draw_row_band", diagnostic: "assertion failed", auxiliary: 4,
+        edits: &[("draw_row_band", "&ramps[role]", "&ramps[0]")],
+    },
+    Canary {
+        name: "S15-N4", krate: "cfnt_cov", deps: &[], scope: None,
+        target: "draw_row_band", diagnostic: "invariant not satisfied", auxiliary: 4,
+        edits: &[("draw_row_band", "&& role == 0usize", "")],
+    },
 ];
 
 // Cross-repo comparison runs in locks_step13.py. Keep the pinned copies
@@ -811,7 +831,7 @@ fn scoped_mutations(
             "block_emit_v1" | "system_isolation_v1" | "system_isolation_v2" => 0,
             "block_emit_v2_ops" | "block_rewrite_v2" | "validator_v2" => 1,
             "block_ir_v2" | "beat_pub_v2" | "block_q16_v2" => 2,
-            "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" => 3,
+            "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "cfnt_cov" => 3,
             "kbd_ps2" if m.target == "init_step" => 3,
             "kbd_ps2" | "sha256_stream" | "airlock_pack" => 4,
             _ => 5,
@@ -2129,7 +2149,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         fs::create_dir_all(&mut_dir).map_err(|e| e.to_string())?;
         let verified_dir = root.join("verified");
 
-        let base_crates: [(&str, usize, &[&str]); 31] = [
+        let base_crates: [(&str, usize, &[&str]); 32] = [
             ("boot_guards", floor("boot_guards")?, &[]),
             ("ptable", floor("ptable")?, &[]),
             ("slots", floor("slots")?, &[]),
@@ -2161,6 +2181,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
             ("kbd_ps2", floor("kbd_ps2")?, &[]),
             ("term_dirty", floor("term_dirty")?, &["term_grid"]),
             ("term_fb", floor("term_fb")?, &["term_grid", "term_dirty"]),
+            ("cfnt_cov", floor("cfnt_cov")?, &[]),
         ];
         // Base12 is the early handoff. The Base14 canary plus the two extracted crates also needs these dependencies.
         // and overlapped runs. Only the former needs to produce these artifacts.
@@ -2216,7 +2237,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                         )
                     })
                     .collect();
-                let threads = matches!(cname, "block_ir_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_emit_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2")
+                let threads = matches!(cname, "cfnt_cov" | "block_ir_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_emit_v1" | "system_isolation_v1" | "block_q16_v2" | "block_rewrite_v2" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2")
                     .then_some(crate::DEFAULT_V1_THREADS);
                 let rb = prove_verus_crate_ex(
                     lock,
@@ -2259,6 +2280,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "extern crate kbd_ps2;\n",
                 "extern crate term_dirty;\n",
                 "extern crate term_fb;\n",
+                "extern crate cfnt_cov;\n",
                 "extern crate beat_pub_v2_geom;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
@@ -2276,6 +2298,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "    kbd_ps2::lemma_kbd_ps2_non_vacuous();\n",
                 "    term_dirty::lemma_term_dirty_non_vacuous();\n",
                 "    term_fb::lemma_term_fb_non_vacuous();\n",
+                "    cfnt_cov::lemma_cfnt_non_vacuous();\n",
                 "    let _ = boot_guards::SPEC_CTRL_RRSBA_DIS_S;\n",
                 "    let _ = cap_pt::PTE_XD;\n",
                 "    let _ = sha256::MAX_SHA256_MSG_LEN;\n",

@@ -2230,6 +2230,11 @@ pub struct ConsoleMemory {
     pub samples: [u64; 256],
     pub sorted: [u64; 256],
     pub hud: [u8; 192],
+    pub hud_prev_len: usize,
+    pub body_ramps: [[u32; 256]; 8],
+    pub hud_ramps: [[u32; 256]; 4],
+    pub row_cells: [u8; 512],
+    pub row_roles: [u8; 512],
     pub before: usize,
     pub after: usize,
 }
@@ -2290,7 +2295,7 @@ impl KernelRuntime {
             return false;
         }
         let g = self.info().gop;
-        if crate::fb::bytes(&g).is_none() || g.h_res < 400 || g.v_res < 240 || g.ppsl > 8192 {
+        if crate::fb::bytes(&g).is_none() || g.h_res < 400 || g.v_res < 300 || g.ppsl > 8192 {
             crate::cpu::log_str("STEP13_CONSOLE_SKIP dimensions\n");
             return false;
         }
@@ -2324,8 +2329,8 @@ impl KernelRuntime {
         result
     }
 
-    pub fn blit_hud_glyph(&self, band: &[u32], x: usize, y: usize) {
-        crate::fb::blit_hud_glyph(&self.info().gop, band, x, y);
+    pub fn blit_hud_cell(&self, band: &[u32], x: usize, y: usize, cw: usize, ch: usize) {
+        crate::fb::blit_hud_cell(&self.info().gop, band, x, y, cw, ch);
     }
 
     pub fn blit_band(&self, pixels: &[u32], y0: u32, y1: u32) -> bool {
@@ -2356,7 +2361,7 @@ unsafe fn init_console(m: *mut ConsoleMemory, g: GopInfo, before: usize, after: 
     ptr::addr_of_mut!((*m).cc.tmp.bad).write(false);
     ptr::addr_of_mut!((*m).before).write(before);
     ptr::addr_of_mut!((*m).after).write(after);
-    if let Some(sync) = term_fb::FbSync::init(g.h_res, g.v_res, g.ppsl, 10, 20, 40, 58, 192) {
+    if let Some(sync) = term_fb::FbSync::init(g.h_res, g.v_res, g.ppsl, 12, 26, 40, 58, 192) {
         ptr::addr_of_mut!((*m).sync).write(sync);
         true
     } else {

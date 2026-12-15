@@ -259,20 +259,30 @@ pub(crate) fn blit_band(g: &GopInfo, pixels: &[u32], y0: u32, y1: u32) -> bool {
     true
 }
 
-// The HUD has fixed cell positions and colors. Replace all 8x16 pixels
+// The HUD has fixed cell positions and colors. Replace all cw*ch pixels
 // of each changed glyph (including background) directly from band scratch.
-pub(crate) fn blit_hud_glyph(g: &GopInfo, band: &[u32], x: usize, y: usize) {
+pub(crate) fn blit_hud_cell(g: &GopInfo, band: &[u32], x: usize, y: usize, cw: usize, ch: usize) {
     let w = g.h_res as usize;
-    if bytes(g).is_none() || x > w - 8 || y > 24 || band.len() < w * 40 {
+    if bytes(g).is_none()
+        || cw == 0
+        || ch == 0
+        || cw > 32
+        || ch > 40
+        || x > w
+        || cw > w - x
+        || y > 40
+        || ch > 40 - y
+        || band.len() < w * 40
+    {
         return;
     }
     unsafe {
         let dst = g.fb_base.raw() as *mut u32;
-        for r in y..y + 16 {
+        for r in y..y + ch {
             crate::memcpy(
                 dst.add(r * g.ppsl as usize + x).cast(),
                 band.as_ptr().add(r * w + x).cast(),
-                32,
+                cw * 4,
             );
         }
     }

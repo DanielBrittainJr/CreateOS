@@ -1,6 +1,7 @@
 //! Polled kernel console. All bulk storage lives in the two protected slabs.
 #![forbid(unsafe_code)]
-use crate::console_font::FONT_8X16;
+use crate::console_font::{CELL_H, CELL_W, CFNT_12X26_HEADER, CFNT_12X26_PAYLOAD, HUD_H};
+use cfnt_cov::{draw_glyph_band, draw_row_band, fill_ramp, pack_rgb, ValidatedCovHeader};
 use kernel_hal::{
     cpu::{log_dec, log_str, pause_spin, rdtsc_serialized, read_smi_count, store_fence},
     paging::kstack_high_water,
@@ -10,13 +11,16 @@ use term_dirty::{put_run_marked, resize_marked};
 use term_grid::{Cell, BLANK};
 
 const ASCII: &str = r##" !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~"##;
-const BG: u32 = 0x09131f;
-const PANEL: u32 = 0x112638;
-const WHITE: u32 = 0xe3eff8;
+const BG: u32 = 0x0b121c;
+const PANEL: u32 = 0x121e2d;
+const HAIRLINE: u32 = 0x23384e;
+const WHITE: u32 = 0xd4e0ec;
 const CYAN: u32 = 0x52dfda;
-const DIM: u32 = 0x86a5c1;
-const GOLD: u32 = 0xffc66b;
+const DIM: u32 = 0x92abc4;
+const GOLD: u32 = 0xf2be63;
 const LILAC: u32 = 0xbda9ff;
+const OK_COL: u32 = 0x6fe0a8;
+const ERR_COL: u32 = 0xff9592;
 fn stamp() -> u64 {
     rdtsc_serialized().raw()
 }
@@ -28,10 +32,31 @@ fn field(label: &str, n: u64) {
     log_dec(n);
 }
 fn color(c: u32, fmt: u32) -> u32 {
-    if fmt == 1 {
-        c
-    } else {
-        c.swap_bytes() >> 8
+    pack_rgb(((c >> 16) & 255) as u8, ((c >> 8) & 255) as u8, (c & 255) as u8, fmt)
+}
+#[inline(never)]
+fn init_ramps(m: &mut ConsoleMemory, fmt: u32) {
+    let body_pairs: [(u32, u32); 8] = [
+        (BG, WHITE),    // 0: TEXT
+        (BG, CYAN),     // 1: ACCENT
+        (BG, DIM),      // 2: MUTED
+        (BG, GOLD),     // 3: WARN
+        (BG, LILAC),    // 4: LILAC
+        (CYAN, BG),     // 5: CURSOR (inverted cyan block)
+        (BG, OK_COL),   // 6: OK
+        (BG, ERR_COL),  // 7: ERR
+    ];
+    for (i, &(bg, fg)) in body_pairs.iter().enumerate() {
+        fill_ramp(bg, fg, fmt, &mut m.body_ramps[i]);
+    }
+    let hud_pairs: [(u32, u32); 4] = [
+        (PANEL, WHITE),  // 0: HUD_TEXT
+        (PANEL, CYAN),   // 1: HUD_ACCENT
+        (PANEL, DIM),    // 2: HUD_MUTED
+        (PANEL, OK_COL), // 3: HUD_OK
+    ];
+    for (i, &(bg, fg)) in hud_pairs.iter().enumerate() {
+        fill_ramp(bg, fg, fmt, &mut m.hud_ramps[i]);
     }
 }
 
@@ -98,6 +123,7 @@ enum Mode {
 }
 struct Console<'a> {
     mode: Mode,
+    font: ValidatedCovHeader,
     m: &'a mut ConsoleMemory,
     live: &'a mut [Cell],
     committed: &'a mut [Cell],
@@ -128,20 +154,6 @@ fn decimal(bytes: &[u8], max: u32) -> Option<u32> {
         }
     }
     (n > 0).then_some(n)
-}
-fn glyph(buf: &mut [u32], w: usize, x: usize, y: usize, ch: u8, fg: u32, bg: u32) {
-    let glyph = &FONT_8X16[(ch & 127) as usize];
-    for (gy, &bits) in glyph.iter().enumerate() {
-        let start = (y + gy) * w + x;
-        for (i, p) in buf
-            .get_mut(start..start + 8)
-            .unwrap()
-            .iter_mut()
-            .enumerate()
-        {
-            *p = if bits & (128 >> i) != 0 { fg } else { bg };
-        }
-    }
 }
 impl Console<'_> {
     fn put(&mut self, r: u16, c: u16, b: u8, ink: u16, repeat: u32) {
@@ -194,74 +206,59 @@ impl Console<'_> {
         let w = g.h_res as usize;
         let f = g.pixel_format;
         let mut t = Text(&mut self.m.hud, 0);
-        let compact = w < 570;
-        if compact {
-            t.add("CREATEOS STEP13");
-            t.counter("|KEY ", self.key, 6);
-            t.add("|POLL 1000");
-            t.counter("|BLIT ", self.blit, 6);
-            t.counter("|DIRTY ", dirty as u64, 2);
-            t.counter("|SMI ", self.smi, 3);
-            t.counter("|KSTACK ", self.stack, 4);
-            t.counter("|AUX ", self.m.keys.aux_discarded, 5);
-            t.add("|NVME OFF");
-        } else {
-            t.add(" CREATEOS STEP13");
-            t.counter(" | KEY ", self.key, 6);
-            t.add(" | POLL 1000");
-            t.counter(" | BLIT ", self.blit, 6);
-            t.counter(" | DIRTY ", dirty as u64, 2);
-            t.counter(" | SMI ", self.smi, 3);
-            t.counter(" | KSTACK ", self.stack, 4);
-            t.counter(" | AUX ", self.m.keys.aux_discarded, 5);
-            t.add(" | NVME OFF");
-        }
+        t.add(" CREATEOS STEP15");
+        t.counter(" | KEY ", self.key, 6);
+        t.counter(" | BLIT ", self.blit, 6);
+        t.counter(" | DIRTY ", dirty as u64, 2);
+        t.counter(" | SMI ", self.smi, 3);
+        t.counter(" | KSTACK ", self.stack, 4);
+        t.counter(" | AUX ", self.m.keys.aux_discarded, 5);
+        t.add(" | NVME OFF");
         let len = t.1;
-        let pitch = (g.ppsl as usize).max(1);
-        let band = self.m.band.get_mut(..40 * w).unwrap();
+        let cols = (w / CELL_W).max(1);
+        let draw_len = len.min(cols);
+        let clear_len = self.m.hud_prev_len.min(cols);
+        self.m.hud_prev_len = draw_len;
+        let band = self.m.band.get_mut(..HUD_H * w).unwrap();
         let full = self.frames == 0;
         if full {
             band.fill(color(PANEL, f));
-            band.get_mut(39 * w..).unwrap().fill(color(CYAN, f));
+            band.get_mut((HUD_H - 1) * w..).unwrap().fill(color(HAIRLINE, f));
         }
-        let advance = if compact { 8 } else { 10 };
-        let cols = (w / advance).max(1);
-        for i in 0..len.min(cols * 2) {
-            if !full && self.m.previous[i] == self.m.hud[i] {
+        let y = 7usize;
+        for i in 0..draw_len.max(clear_len) {
+            let ch = if i < draw_len { self.m.hud[i] } else { b' ' };
+            if !full && self.m.previous[i] == ch {
                 continue;
             }
-            self.m.previous[i] = self.m.hud[i];
-            let y = if len <= cols { 11 } else { 1 + i / cols * 19 };
-            let x = i % cols * advance + if compact { 0 } else { 1 };
-            let Some(pos) = self
-                .m
-                .sync
-                .hud_offset(x as u32, y as u32, (g.fb_size / 4) as usize)
-            else {
-                return;
-            };
-            let fg = if i <= 16 {
-                CYAN
-            } else if self.m.hud[i] == b'|' {
-                DIM
+            self.m.previous[i] = ch;
+            let x = i * CELL_W;
+            if x + CELL_W > w {
+                break;
+            }
+            let role = if i <= 16 {
+                1usize
+            } else if ch == b'|' {
+                2usize
             } else {
-                WHITE
+                0usize
             };
-            glyph(
+            let _ = draw_glyph_band(
+                &self.font,
+                &CFNT_12X26_PAYLOAD,
+                ch as u32,
+                &self.m.hud_ramps[role],
                 band,
                 w,
-                pos % pitch,
-                pos / pitch,
-                self.m.hud[i],
-                color(fg, f),
-                color(PANEL, f),
+                x,
+                y,
             );
             if !full {
-                rt.blit_hud_glyph(band, x, y);
+                rt.blit_hud_cell(band, x, y, CELL_W, CELL_H);
             }
         }
         if full {
-            rt.blit_band(band, 0, 40);
+            rt.blit_band(band, 0, HUD_H as u32);
         }
     }
     #[inline(never)]
@@ -277,12 +274,12 @@ impl Console<'_> {
             return;
         }
         if self.frames == 0 {
-            let mut y = 40 + 20 * self.h as u32;
+            let mut y = HUD_H as u32 + CELL_H as u32 * self.h as u32;
             if y < g.v_res {
                 m.band.fill(color(BG, f));
             }
             while y < g.v_res {
-                let end = (y + 40).min(g.v_res);
+                let end = (y + HUD_H as u32).min(g.v_res);
                 rt.blit_band(&m.band, y, end);
                 y = end;
             }
@@ -291,6 +288,8 @@ impl Console<'_> {
         // The HUD shares the scratch band, so start each frame with a full
         // clear. Between emitted rows only the rendered prefix can have ink.
         let mut clear = w;
+        let bg = color(BG, f);
+        let cols = (self.w as usize).min(512);
         for r in 0..self.h {
             let p = m.meta.phys_row(r) as usize;
             #[cfg(not(plant_console_scroll_stale))]
@@ -300,41 +299,39 @@ impl Console<'_> {
             if span.start >= span.end {
                 continue;
             }
-            let band = m.band.get_mut(..20 * w).unwrap();
-            let bg = color(BG, f);
+            let band = m.band.get_mut(..CELL_H * w).unwrap();
             if clear == w {
                 band.fill(bg);
             } else if clear != 0 {
-                for y in 0..20 {
+                for y in 0..CELL_H {
                     band[y * w..y * w + clear].fill(bg);
                 }
             }
             clear = 0;
-            // A row band is emitted as one unit, including unchanged cells.
-            for c in 0..self.w as usize {
+            // Pack cell bytes and roles for one verified CFNT-COV8 row pass.
+            for c in 0..cols {
                 let cell = self.committed[p * 512 + c];
                 let v = cell.glyph as u8;
-                if v == 32 && cell.hl_id != 5 {
-                    continue;
+                let role = if cell.hl_id < 8 { cell.hl_id as u8 } else { 0u8 };
+                m.row_cells[c] = v;
+                m.row_roles[c] = role;
+                if !(v == 32 && role == 0) {
+                    clear = (c + 1) * CELL_W;
                 }
-                clear = (c + 1) * 10;
-                let fg = match cell.hl_id {
-                    1 => CYAN,
-                    2 => DIM,
-                    3 => GOLD,
-                    4 => LILAC,
-                    5 => BG,
-                    _ => WHITE,
-                };
-                let back = if cell.hl_id == 5 { color(CYAN, f) } else { bg };
-                if back != bg {
-                    for y in 0..20 {
-                        let i = y * w + c * 10;
-                        band.get_mut(i..i + 10).unwrap().fill(back);
-                    }
-                }
-                glyph(band, w, c * 10 + 1, 2, v, color(fg, f), back);
             }
+            let _ = draw_row_band(
+                &self.font,
+                &CFNT_12X26_PAYLOAD,
+                &m.row_cells[..cols],
+                &m.row_roles[..cols],
+                &m.body_ramps,
+                true,
+                band,
+                w,
+                cols,
+                0,
+                0,
+            );
             let Some((a, b)) = m.sync.row_band_range(r, (g.fb_size / 4) as usize) else {
                 return;
             };
@@ -1173,10 +1170,15 @@ fn session(
     if !resize_marked(&mut m.meta, &mut m.tracker, live, h, w) {
         return false;
     }
+    let Some(font) = ValidatedCovHeader::parse_cov(&CFNT_12X26_HEADER) else {
+        return false;
+    };
+    init_ramps(m, rt.info().gop.pixel_format);
     let hz = rt.timer_report().tsc_hz;
     let hv = rt.info().features.is_hypervisor;
     let mut con = Console {
         mode: Mode::Shell,
+        font,
         m,
         live,
         committed,

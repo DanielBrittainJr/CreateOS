@@ -1474,6 +1474,191 @@ pub(crate) fn load_app_buffer(m: &mut ConsoleMemory, id: usize) -> bool {
     m.cc.state[ERROR] = 0;
     true
 }
+
+#[derive(Copy, Clone)]
+pub(crate) struct StudioRunSummary {
+    pub ran: bool,
+    pub ok: bool,
+    pub compile_only: bool,
+    pub compile_us: u64,
+    pub run_us: u64,
+    pub scalar: i64,
+    pub digest: u64,
+    pub chunks: u16,
+    pub insns: u32,
+    pub out_len: u8,
+    pub preview: [i64; 8],
+    pub err_line: u16,
+    pub err_col: u16,
+    pub ref_tag: &'static str,
+    pub msg: &'static str,
+}
+
+impl StudioRunSummary {
+    pub const fn empty() -> Self {
+        Self {
+            ran: false,
+            ok: false,
+            compile_only: false,
+            compile_us: 0,
+            run_us: 0,
+            scalar: 0,
+            digest: 0,
+            chunks: 0,
+            insns: 0,
+            out_len: 0,
+            preview: [0; 8],
+            err_line: 0,
+            err_col: 0,
+            ref_tag: "NONE",
+            msg: "",
+        }
+    }
+}
+
+/// Compile the live Editor buffer and execute one verified Ring-3 beat directly from Studio.
+/// Writes directly into `out` so stack usage stays minimal under the 8,600 B kstack ceiling.
+#[inline(never)]
+pub(crate) fn compile_and_run_studio(
+    rt: &mut KernelRuntime,
+    m: &mut ConsoleMemory,
+    hz: u64,
+    modified: bool,
+    out: &mut StudioRunSummary,
+) {
+    *out = StudioRunSummary::empty();
+    out.ran = true;
+
+    let start = stamp();
+    let n = flatten(m);
+    let loaded = m.cc.state[LOADED] as usize;
+    let c = &mut m.cc;
+    c.state[live::COUNT] = 0;
+    c.state[DIRTY] = 1;
+    c.state[STAGE] = 2;
+    let case = if modified {
+        ""
+    } else {
+        loaded.checked_sub(1).map_or("", |i| APPS[i].2)
+    };
+    if let Err(e) = translate(c, n, case) {
+        c.state[ERROR] = e.line as u64;
+        if e.msg == "unknown punctuation" {
+            c.state[STAGE] = 1;
+        }
+        out.ok = false;
+        out.err_line = e.line as u16;
+        out.err_col = e.col as u16;
+        out.msg = e.msg;
+        log_str("STEP17_STUDIO_RUN ok=0 kind=compile line=");
+        log_dec(e.line as u64);
+        log_str(" col=");
+        log_dec(e.col as u64);
+        log_str(" msg=");
+        log_str(e.msg);
+        field(" kstack=", kstack_high_water());
+        log_str("\n");
+        return;
+    }
+
+    live::sha(c);
+    let compile_us = us(stamp().wrapping_sub(start), hz);
+    c.state[COMPILE_US] = compile_us;
+    c.state[ERROR] = 0;
+    c.state[DIRTY] = 0;
+    c.state[STAGE] = 0;
+
+    let count = (c.state[live::COUNT] as usize).min(8);
+    let mut insns = 0u32;
+    for i in 0..count {
+        insns = insns.saturating_add(c.insns[i] as u32);
+    }
+    out.compile_us = compile_us;
+    out.chunks = count as u16;
+    out.insns = insns;
+
+    if !modified && loaded == 6 {
+        out.ok = true;
+        out.compile_only = true;
+        out.msg = "Tiled 10k program: run 'soldiers' in shell for full bench.";
+        log_str("STEP17_STUDIO_RUN ok=1 kind=tiled compile_us=");
+        log_dec(compile_us);
+        field(" chunks=", count as u64);
+        field(" insns=", insns as u64);
+        field(" kstack=", kstack_high_water());
+        log_str("\n");
+        return;
+    }
+
+    m.cc.state[START] = stamp();
+    m.cc.state[BEFORE] = m.cc.state[live::ENTRIES];
+    let mut result = live::install(rt, &mut m.cc);
+    let mut report = RunReport::new();
+    if result.is_ok() {
+        result = live::beat(rt, &mut m.cc, &mut report, 1);
+    }
+    if let Err(e) = live::detach(rt) {
+        result = Err(e);
+    }
+    let run_us = us(stamp().wrapping_sub(m.cc.state[START]), hz);
+    m.cc.state[TOTAL_US] = run_us;
+    out.run_us = run_us;
+
+    match result {
+        Ok(()) => {
+            out.ok = true;
+            out.scalar = report.scalar;
+            out.digest = report.digest;
+            out.ref_tag = report.reference;
+            let len = report.len.min(8);
+            out.out_len = len as u8;
+            for i in 0..len {
+                out.preview[i] = m.cc.preview[i];
+            }
+            log_str("STEP17_STUDIO_RUN ok=1 kind=beat compile_us=");
+            log_dec(compile_us);
+            field(" run_us=", run_us);
+            log_str(" scalar=");
+            if report.scalar < 0 {
+                log_str("-");
+            }
+            log_dec(report.scalar.unsigned_abs());
+            log_str(" ref=");
+            log_str(report.reference);
+            field(" chunks=", count as u64);
+            field(" insns=", insns as u64);
+            log_str(" out=[");
+            for i in 0..len {
+                if i > 0 {
+                    log_str(",");
+                }
+                if out.preview[i] < 0 {
+                    log_str("-");
+                }
+                log_dec(out.preview[i].unsigned_abs());
+            }
+            log_str("]");
+            field(" kstack=", kstack_high_water());
+            log_str("\n");
+        }
+        Err(e) => {
+            out.ok = false;
+            out.msg = match e {
+                RunErr::Shape => "Shape check failed for live Ring-3 beat",
+                RunErr::Install(_) => "Ring-3 slot install refused",
+                RunErr::Fault => "Ring-3 fault caught (output withheld, uninstalled)",
+                RunErr::Timeout => "Ring-3 beat timeout (caught and uninstalled)",
+                RunErr::Fuel => "Ring-3 fuel limit reached",
+                RunErr::Stack => "Ring-3 stack limit reached",
+            };
+            log_str("STEP17_STUDIO_RUN ok=0 kind=run msg=");
+            log_str(out.msg);
+            field(" vec=", report.vec);
+            field(" kstack=", kstack_high_water());
+            log_str("\n");
+        }
+    }
+}
 const TOTAL_US: usize = BOOT + 4;
 const START: usize = TOTAL_US + 1;
 const BEFORE: usize = START + 1;

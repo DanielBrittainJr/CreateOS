@@ -93,6 +93,12 @@ pub struct Keyboard {
     pub mod_makes: u64,
     pub ring_dropped: u64,
     pub smi_delta: u64,
+    aux_capture: bool,
+    aux_ring: [(u8, u8); 64],
+    aux_head: usize,
+    aux_tail: usize,
+    aux_len: usize,
+    studio_f5: bool,
     #[cfg(plant_kbd_drop)]
     clean: u64,
 }
@@ -121,6 +127,12 @@ impl Keyboard {
             mod_makes: 0,
             ring_dropped: 0,
             smi_delta: 0,
+            aux_capture: false,
+            aux_ring: [(0, 0); 64],
+            aux_head: 0,
+            aux_tail: 0,
+            aux_len: 0,
+            studio_f5: false,
             #[cfg(plant_kbd_drop)]
             clean: 0,
         }
@@ -200,11 +212,128 @@ impl Keyboard {
     }
 
     pub fn restore(&mut self) -> &'static str {
+        self.aux_capture = false;
+        self.studio_f5 = false;
         // WriteData leads only to DrainPost then Ready. A timeout before
         // WriteData leaves either AUX_ONLY or the original inactive record.
         let result = recover(KBD_EMERGENCY.load(Ordering::Acquire));
         KBD_EMERGENCY.store(INACTIVE, Ordering::Release);
         result
+    }
+
+    fn wait_ibf_clear(timeout: u64) -> bool {
+        let start = now();
+        let mut spins = 0u32;
+        while spins < MAX_IBF_SPINS && now().wrapping_sub(start) < timeout {
+            let s = status();
+            if s == 0xff {
+                return false;
+            }
+            if s & 2 == 0 {
+                return true;
+            }
+            pause_spin();
+            spins += 1;
+        }
+        false
+    }
+
+    fn drain_aux_bounded(timeout: u64) {
+        let start = now();
+        let mut drained = 0u32;
+        while drained < MAX_DRAIN && now().wrapping_sub(start) < timeout {
+            let s = status();
+            if s == 0xff || s & 1 == 0 {
+                break;
+            }
+            let _ = read();
+            drained += 1;
+            pause_spin();
+        }
+    }
+
+    /// Enable polled PS/2 AUX capture strictly while inside Studio (IRQ12 stays masked).
+    /// Fails softly on laptops without a PS/2 AUX stream; never blocks beyond bounded timeouts.
+    #[inline(never)]
+    pub fn enable_aux_studio(&mut self, hz: u64) {
+        self.aux_head = 0;
+        self.aux_tail = 0;
+        self.aux_len = 0;
+        self.studio_f5 = false;
+        self.aux_capture = true;
+        if self.stage != Stage::Ready {
+            return;
+        }
+        let timeout = (hz / 50).max(1);
+        // 0xA8: Enable AUX port clock (CCB IRQ12 stays 0 for polled mode).
+        if Self::wait_ibf_clear(timeout) {
+            unsafe { outb(STATUS, 0xa8) };
+        }
+        // 0xD4 + 0xF4: Enable PS/2 mouse/touchpad data reporting; consume bounded ACK (0xFA).
+        if Self::wait_ibf_clear(timeout) {
+            unsafe { outb(STATUS, 0xd4) };
+            if Self::wait_ibf_clear(timeout) {
+                unsafe { outb(DATA, 0xf4) };
+                let ack_start = now();
+                let mut spins = 0u32;
+                while spins < MAX_IBF_SPINS && now().wrapping_sub(ack_start) < timeout {
+                    let s = status();
+                    if s == 0xff {
+                        break;
+                    }
+                    if s & 1 != 0 {
+                        let d = read();
+                        if (s & 0x20) != 0 && (d == 0xfa || d == 0xfe || d == 0xfc) {
+                            break;
+                        }
+                    } else {
+                        pause_spin();
+                    }
+                    spins += 1;
+                }
+            }
+        }
+    }
+
+    /// Cleanly disable PS/2 AUX capture and restore `aux_dis=1` on every Studio exit.
+    #[inline(never)]
+    pub fn disable_aux_studio(&mut self, hz: u64) {
+        self.aux_capture = false;
+        self.studio_f5 = false;
+        self.aux_head = 0;
+        self.aux_tail = 0;
+        self.aux_len = 0;
+        if self.stage != Stage::Ready {
+            return;
+        }
+        let timeout = (hz / 100).max(1);
+        if Self::wait_ibf_clear(timeout) {
+            unsafe { outb(STATUS, 0xd4) };
+            if Self::wait_ibf_clear(timeout) {
+                unsafe { outb(DATA, 0xf5) };
+                Self::drain_aux_bounded(timeout);
+            }
+        }
+        if Self::wait_ibf_clear(timeout) {
+            unsafe { outb(STATUS, 0xa7) };
+        }
+        Self::drain_aux_bounded(timeout);
+    }
+
+    pub fn pop_aux(&mut self) -> Option<(u8, u8)> {
+        if self.aux_len == 0 {
+            return None;
+        }
+        let pair = self.aux_ring[self.aux_head];
+        self.aux_head = (self.aux_head + 1) % 64;
+        self.aux_len -= 1;
+        Some(pair)
+    }
+
+    pub fn take_studio_f5(&mut self) -> bool {
+        let hit = self.studio_f5;
+        self.studio_f5 = false;
+        hit
     }
 
     // Return true only for a fresh make, including a modifier. This shadow
@@ -235,7 +364,15 @@ impl Keyboard {
             }
             let action = self.state.feed_byte(s, d);
             if s & 32 != 0 {
-                self.aux_discarded += 1;
+                if self.aux_capture {
+                    if self.aux_len < 64 {
+                        self.aux_ring[self.aux_tail] = (s, d);
+                        self.aux_tail = (self.aux_tail + 1) % 64;
+                        self.aux_len += 1;
+                    }
+                } else {
+                    self.aux_discarded += 1;
+                }
                 continue;
             }
             if s & 192 != 0 {
@@ -283,7 +420,10 @@ impl Keyboard {
                     break;
                 }
                 KeyAction::Ignored => {
-                    if matches!(d, 0x1d | 0x38) || (!ext && matches!(d, 0x2a | 0x36 | 0x3a)) {
+                    if self.aux_capture && !ext && d == 0x3f && first {
+                        self.studio_f5 = true;
+                        fresh = true;
+                    } else if matches!(d, 0x1d | 0x38) || (!ext && matches!(d, 0x2a | 0x36 | 0x3a)) {
                         self.mod_makes += 1;
                         fresh |= first;
                     }

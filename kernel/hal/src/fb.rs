@@ -259,6 +259,42 @@ pub(crate) fn blit_band(g: &GopInfo, pixels: &[u32], y0: u32, y1: u32) -> bool {
     true
 }
 
+/// Copy a clipped rectangle `[x0..x1, y0..y1)` from a full-width band scratch buffer
+/// (whose row `0` corresponds to screen row `y0`) directly to the WC framebuffer.
+/// Caller fences after emitting all dirty rectangles for a frame.
+#[inline(never)]
+pub(crate) fn blit_rect(
+    g: &GopInfo,
+    pixels: &[u32],
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> bool {
+    if bytes(g).is_none() || x0 >= x1 || y0 >= y1 || x1 > g.h_res || y1 > g.v_res || y1 - y0 > 40 {
+        return false;
+    }
+    let width = g.h_res as usize;
+    let rows = (y1 - y0) as usize;
+    if pixels.len() < rows * width {
+        return false;
+    }
+    let pitch = g.ppsl as usize;
+    let rx0 = x0 as usize;
+    let rw = (x1 - x0) as usize;
+    unsafe {
+        let dst = g.fb_base.raw() as *mut u32;
+        for line in 0..rows {
+            crate::memcpy(
+                dst.add((y0 as usize + line) * pitch + rx0).cast(),
+                pixels.as_ptr().add(line * width + rx0).cast(),
+                rw * 4,
+            );
+        }
+    }
+    true
+}
+
 // The HUD has fixed cell positions and colors. Replace all cw*ch pixels
 // of each changed glyph (including background) directly from band scratch.
 pub(crate) fn blit_hud_cell(g: &GopInfo, band: &[u32], x: usize, y: usize, cw: usize, ch: usize) {

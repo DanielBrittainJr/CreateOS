@@ -2336,6 +2336,10 @@ impl KernelRuntime {
     pub fn blit_band(&self, pixels: &[u32], y0: u32, y1: u32) -> bool {
         crate::fb::blit_band(&self.info().gop, pixels, y0, y1)
     }
+
+    pub fn blit_rect(&self, pixels: &[u32], x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
+        crate::fb::blit_rect(&self.info().gop, pixels, x0, y0, x1, y1)
+    }
 }
 
 // Release constructor temporaries before calling the command loop.

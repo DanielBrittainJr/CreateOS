@@ -1,35 +1,37 @@
-//! CreateOS Studio — Pure-Integer Frosted-Glass Compositor & Workspace (`#![forbid(unsafe_code)]`).
+//! CreateOS Studio — Pure-Integer Frosted-Glass Compositor & Live IDE (`#![forbid(unsafe_code)]`).
 //!
 //! Zero `unsafe`, zero floats, zero SIMD, zero heap allocation, zero `static mut`, stack frames <= 4,096 B.
-//! Implements the vaxry / Hyprland frosted-glass pipeline in pure integer Rust:
+//! Implements the vaxry / Hyprland frosted-glass pipeline + Step 17 live interactive workstation:
 //!   - Cached `xray` Dual-Kawase blur pyramid (`240x150` packed in upper `m.band`, 0 extra RAM)
 //!   - Q8 `blurfinish` (contrast 0.89, brightness 0.82, luma-preserving vibrancy +24%)
-//!   - Deterministic etched-glass anti-banding grain (`noise`)
+//!   - Deterministic position-invariant etched-glass anti-banding grain (`noise`)
 //!   - Exact pure-integer `rounding_power = 4` squircle (superellipse) anti-aliased corners
 //!   - Grounded exponential drop shadows (`render_power = 3`, 21-byte LUT)
 //!   - Subtle `1 px` top/left glass specular catchlight + warm amber-to-bronze active focus border
-//!   - Detached floating top islands, clean window gaps over the live Q10 smooth Black Hole & Planet,
-//!     and centered frosted-glass Command Launcher (`Space` / `/`).
-//!   - Crisp JetBrains Mono 17px Regular & Bold for code/console + proportional DIN-1451 for UI.
+//!   - Fast clipped dirty-rectangle partial redraws (`rt.blit_rect`) skipping unchanged 3D pixels
+//!   - Live Editor typing (`INSERT` / `NORMAL`, caret, split/join lines, syntax highlight, error gutter)
+//!   - Live `F5` / `Ctrl+R` / click compile & Ring-3 execution streaming receipts into frosted Console
+//!   - Verus-verified `aux_ps2` PS/2 touchpad/mouse pointer cursor + full click hit-testing
 #![forbid(unsafe_code)]
 
 use crate::console::{
-    dark_cov, load_app_buffer, APPS, BOOT, COMPILE_US, LINES, LOADED,
+    compile_and_run_studio, dark_cov, load_app_buffer, StudioRunSummary, APPS, BOOT, COMPILE_US,
+    DIRTY, ERROR, LINES, LOADED,
 };
 use crate::studio_fonts::{
     PropFont, DIN13_REG, DIN15_REG, DIN15_SEMI, JBM17_BOLD, JBM17_REG, JBM_H, JBM_W,
 };
-use aux_ps2::AuxState;
+use aux_ps2::{AuxAction, AuxState};
 use cfnt_cov::{blend_ch, pack_rgb};
+use kbd_ps2::{KeyEvent, DELETE, DOWN, END, HOME, LEFT, PAGE_DOWN, PAGE_UP, RIGHT, UP};
 use kernel_hal::{
     cpu::{log_dec, log_str, pause_spin, rdtsc_serialized, store_fence},
     paging::kstack_high_water,
     types::{ConsoleMemory, KernelRuntime},
 };
 use ui_view_proj::{
-    AuditKind, BootPolicyToken, CapTable, DeskId, Rect, ViewPlan, BOOT_POLICY_MAGIC,
-    CAP_DIRECT_SCANOUT, CAP_FRAMELESS, CAP_GLOBAL_HOTKEY, CAP_PIXEL_CAPTURE, CAP_SESSION_PERSIST,
-    CAP_WINDOW_GEOMETRY,
+    AuditKind, BootPolicyToken, CapTable, DeskId, ViewPlan, BOOT_POLICY_MAGIC, CAP_DIRECT_SCANOUT,
+    CAP_FRAMELESS, CAP_GLOBAL_HOTKEY, CAP_PIXEL_CAPTURE, CAP_SESSION_PERSIST, CAP_WINDOW_GEOMETRY,
 };
 
 // Band buffer split inside `ConsoleMemory.band` (`[u32; 153_600]`):
@@ -38,6 +40,9 @@ use ui_view_proj::{
 const BAND_SPLIT: usize = 117_600;
 const BLUR_W: usize = 240;
 const BLUR_H: usize = 150;
+const ROW_H: usize = 28;
+const CURSOR_W: usize = 14;
+const CURSOR_H: usize = 20;
 
 // Pure-integer 64-entry exp(-x^2) LUT scaled to 0..256 for x in [0.0, 3.0) (zero floats).
 const EXP_LUT: [u16; 64] = [
@@ -61,6 +66,28 @@ const SHADOW_LUT: [u8; 21] = [
     144, 123, 105, 88, 74, 61, 49, 40, 31, 24, 18, 13, 9, 6, 4, 2, 1, 0, 0, 0, 0,
 ];
 
+// Crisp classic 12x18 pointer cursor (hotspot at (0,0); '#' = dark outline, 'O' = ivory fill).
+const CURSOR_ART: [&[u8; 12]; 18] = [
+    b"#...........",
+    b"##..........",
+    b"#O#.........",
+    b"#OO#........",
+    b"#OOO#.......",
+    b"#OOOO#......",
+    b"#OOOOO#.....",
+    b"#OOOOOO#....",
+    b"#OOOOOOO#...",
+    b"#OOOOOOOO#..",
+    b"#OOOOOOOOO#.",
+    b"#OOOOOO####.",
+    b"#OOO#OO#....",
+    b"#OO#.#OO#...",
+    b"#O#..#OO#...",
+    b"##....#OO#..",
+    b"#.....#OO#..",
+    b".......##...",
+];
+
 // Wallpaper-harmonized warm palette (zero cold blue-navy, zero neon cyan!)
 const COL_IVORY: u32    = 0xE4E0D6;
 const COL_IVORY_HI: u32 = 0xF6F3EC;
@@ -70,6 +97,7 @@ const COL_AMBER: u32    = 0xD89E60;
 const COL_GOLD: u32     = 0xDAB06C;
 const COL_SAGE: u32     = 0x8CB27E;
 const COL_ERR: u32      = 0xCC6258;
+const COL_ERR_BG: u32   = 0x3A1E1B;
 const COL_RULE: u32     = 0x3A3632;
 const COL_PILL_BG: u32  = 0x2E261F;
 
@@ -209,14 +237,221 @@ fn mix_rgb_px(dst: u32, fg_r: i32, fg_g: i32, fg_b: i32, alpha_256: i32, fmt: u3
         return dst;
     }
     if alpha_256 >= 256 {
-        return pack_rgb(iclamp(fg_r, 0, 255) as u8, iclamp(fg_g, 0, 255) as u8, iclamp(fg_b, 0, 255) as u8, fmt);
+        return pack_rgb(
+            iclamp(fg_r, 0, 255) as u8,
+            iclamp(fg_g, 0, 255) as u8,
+            iclamp(fg_b, 0, 255) as u8,
+            fmt,
+        );
     }
     let (dr, dg, db) = unpack_rgb(dst, fmt);
     let inv = 256 - alpha_256;
     let r = ((dr as i32) * inv + fg_r * alpha_256) >> 8;
     let g = ((dg as i32) * inv + fg_g * alpha_256) >> 8;
     let b = ((db as i32) * inv + fg_b * alpha_256) >> 8;
-    pack_rgb(iclamp(r, 0, 255) as u8, iclamp(g, 0, 255) as u8, iclamp(b, 0, 255) as u8, fmt)
+    pack_rgb(
+        iclamp(r, 0, 255) as u8,
+        iclamp(g, 0, 255) as u8,
+        iclamp(b, 0, 255) as u8,
+        fmt,
+    )
+}
+
+// ============================================================================
+// SHARED WORKSPACE GEOMETRY & DIRTY RECTANGLE QUEUE
+// ============================================================================
+#[derive(Copy, Clone)]
+struct RectBox {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+impl RectBox {
+    const fn new(x0: usize, y0: usize, x1: usize, y1: usize) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
+    fn contains(&self, x: usize, y: usize) -> bool {
+        x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
+    }
+    fn empty(&self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+    fn clip(&self, sw: usize, sh: usize) -> Self {
+        Self {
+            x0: self.x0.min(sw),
+            y0: self.y0.min(sh),
+            x1: self.x1.min(sw),
+            y1: self.y1.min(sh),
+        }
+    }
+    fn overlaps_or_near(&self, o: &Self) -> bool {
+        self.x0 <= o.x1 + 8 && o.x0 <= self.x1 + 8 && self.y0 <= o.y1 + 8 && o.y0 <= self.y1 + 8
+    }
+    fn union(&self, o: &Self) -> Self {
+        Self {
+            x0: self.x0.min(o.x0),
+            y0: self.y0.min(o.y0),
+            x1: self.x1.max(o.x1),
+            y1: self.y1.max(o.y1),
+        }
+    }
+}
+
+struct DirtyQueue {
+    full: bool,
+    rects: [RectBox; 4],
+    len: usize,
+}
+
+impl DirtyQueue {
+    fn new() -> Self {
+        Self {
+            full: false,
+            rects: [RectBox::new(0, 0, 0, 0); 4],
+            len: 0,
+        }
+    }
+    fn any(&self) -> bool {
+        self.full || self.len > 0
+    }
+    fn mark_full(&mut self) {
+        self.full = true;
+        self.len = 0;
+    }
+    fn push(&mut self, r: RectBox, sw: usize, sh: usize) {
+        if self.full {
+            return;
+        }
+        let cr = r.clip(sw, sh);
+        if cr.empty() {
+            return;
+        }
+        for i in 0..self.len {
+            if self.rects[i].overlaps_or_near(&cr) {
+                self.rects[i] = self.rects[i].union(&cr);
+                return;
+            }
+        }
+        if self.len < self.rects.len() {
+            self.rects[self.len] = cr;
+            self.len += 1;
+        } else {
+            self.rects[0] = self.rects[0].union(&cr);
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct StudioGeom {
+    sw: usize,
+    sh: usize,
+    top_l: RectBox,
+    top_c: RectBox,
+    top_r: RectBox,
+    ed: RectBox,
+    vp: RectBox,
+    con: RectBox,
+    vp_pill: RectBox,
+    f5_pill: RectBox,
+    code_x0: usize,
+    code_y0: usize,
+    vis_rows: usize,
+}
+
+impl StudioGeom {
+    fn compute(sw: usize, sh: usize) -> Self {
+        let by0 = 14usize;
+        let by1 = 50usize;
+        let c_w = 380usize.min(sw / 3);
+        let c_x0 = (sw - c_w) / 2;
+        let r_x1 = sw - 18;
+        let r_x0 = r_x1.saturating_sub(304);
+
+        let y_top = 66usize;
+        let y_bot = sh - 18;
+        let split_x = (sw * 54) / 100;
+        let vp_bot = y_top + ((y_bot - y_top) * 56) / 100;
+
+        let ed = RectBox::new(18, y_top, split_x, y_bot);
+        let vp = RectBox::new(split_x + 16, y_top, sw - 18, vp_bot);
+        let con = RectBox::new(split_x + 16, vp_bot + 16, sw - 18, y_bot);
+
+        let pill_w = 304usize.min(vp.x1.saturating_sub(vp.x0 + 28));
+        let vp_pill = RectBox::new(vp.x1 - 14 - pill_w, vp.y0 + 14, vp.x1 - 14, vp.y0 + 46);
+        let f5_pill = RectBox::new(ed.x1.saturating_sub(96), ed.y0 + 10, ed.x1 - 20, ed.y0 + 38);
+
+        let code_y0 = ed.y0 + 62;
+        let vis_rows = ed.y1.saturating_sub(code_y0 + 16) / ROW_H;
+
+        Self {
+            sw,
+            sh,
+            top_l: RectBox::new(18, by0, 248, by1),
+            top_c: RectBox::new(c_x0, by0, c_x0 + c_w, by1),
+            top_r: RectBox::new(r_x0, by0, r_x1, by1),
+            ed,
+            vp,
+            con,
+            vp_pill,
+            f5_pill,
+            code_x0: ed.x0 + 78,
+            code_y0,
+            vis_rows,
+        }
+    }
+
+    fn editor_line_rect(&self, scroll_top: usize, line_idx: usize) -> RectBox {
+        if line_idx < scroll_top {
+            return RectBox::new(0, 0, 0, 0);
+        }
+        let r = line_idx - scroll_top;
+        if r >= self.vis_rows {
+            return RectBox::new(0, 0, 0, 0);
+        }
+        let ry = self.code_y0 + r * ROW_H;
+        RectBox::new(
+            self.ed.x0 + 14,
+            ry.saturating_sub(4),
+            self.ed.x1 - 14,
+            (ry + ROW_H).min(self.ed.y1 - 14),
+        )
+    }
+
+    fn editor_body_rect(&self) -> RectBox {
+        RectBox::new(self.ed.x0 + 14, self.ed.y0 + 48, self.ed.x1 - 6, self.ed.y1 - 14)
+    }
+
+    fn editor_header_rect(&self) -> RectBox {
+        RectBox::new(self.ed.x0 + 14, self.ed.y0 + 6, self.ed.x1 - 14, self.ed.y0 + 49)
+    }
+
+    fn console_inner_rect(&self) -> RectBox {
+        RectBox::new(self.con.x0 + 14, self.con.y0 + 10, self.con.x1 - 14, self.con.y1 - 14)
+    }
+
+    fn cursor_rect(&self, x: u16, y: u16) -> RectBox {
+        let px = x as usize;
+        let py = y as usize;
+        RectBox::new(px, py, (px + CURSOR_W).min(self.sw), (py + CURSOR_H).min(self.sh))
+    }
+
+    fn launcher_rect(&self) -> RectBox {
+        let lw = 640usize.min(self.sw.saturating_sub(80));
+        let lh = 496usize.min(self.sh.saturating_sub(96));
+        let lx0 = (self.sw - lw) / 2;
+        let ly0 = (self.sh - lh) / 2 - 12;
+        RectBox::new(lx0, ly0, lx0 + lw, ly0 + lh)
+    }
+
+    fn perms_rect(&self) -> RectBox {
+        let dw = 720usize.min(self.sw.saturating_sub(80));
+        let dh = 396usize.min(self.sh.saturating_sub(120));
+        let x0 = (self.sw - dw) / 2;
+        let y0 = (self.sh - dh) / 2;
+        RectBox::new(x0, y0, x0 + dw, y0 + dh)
+    }
 }
 
 // ============================================================================
@@ -241,7 +476,15 @@ struct SceneCfg {
     stars: bool,
 }
 
-fn make_scene_cfg(vw: usize, vh: usize, workspace_mode: bool, phase: u32, hi_ring: bool, ab_split: bool, stars: bool) -> SceneCfg {
+fn make_scene_cfg(
+    vw: usize,
+    vh: usize,
+    workspace_mode: bool,
+    phase: u32,
+    hi_ring: bool,
+    ab_split: bool,
+    stars: bool,
+) -> SceneCfg {
     let min_dim = vw.min(vh) as i32;
     let (cx_p, cy_p, px_p, py_p, sc_p, pr_p) = if workspace_mode {
         (77, 31, 63, 46, 37, 120)
@@ -270,7 +513,6 @@ fn make_scene_cfg(vw: usize, vh: usize, workspace_mode: bool, phase: u32, hi_rin
 /// Evaluate one smooth Q10-precision pure-integer Black Hole & Planet pixel `(r, g, b)`.
 #[inline(always)]
 fn eval_scene_rgb(x: i32, y: i32, c: &SceneCfg) -> (u8, u8, u8) {
-    // Q10 radial precision (1024 = 1.0) -> 4x smoother anti-aliased photon ring & horizon!
     let dx10 = idiv_pos((x - c.cx) * 1024, c.scale);
     let dy10 = idiv_pos((y - c.cy) * 1024, c.scale);
     let r2_20 = (dx10 as i64) * (dx10 as i64) + (dy10 as i64) * (dy10 as i64);
@@ -279,13 +521,11 @@ fn eval_scene_rgb(x: i32, y: i32, c: &SceneCfg) -> (u8, u8, u8) {
     let dx = dx10 >> 2;
     let dy = dy10 >> 2;
 
-    // Warm obsidian deep space base (zero cold blue-navy!)
     let bg_glow = exp_gauss(r8 >> 1);
     let mut cr = 10 + ((bg_glow * 12) >> 8);
     let mut cg = 9 + ((bg_glow * 9) >> 8);
     let mut cb = 10 + ((bg_glow * 9) >> 8);
 
-    // Subtle crisp starfield outside gravitational shadow
     if c.stars && r10 > 530 {
         let h = ((x as u32).wrapping_mul(374761393))
             ^ ((y as u32).wrapping_mul(668265263))
@@ -299,30 +539,25 @@ fn eval_scene_rgb(x: i32, y: i32, c: &SceneCfg) -> (u8, u8, u8) {
         }
     }
 
-    // Tilted accretion plane (-13 deg: cos=249/256, sin=58/256)
     let rx_t = (dx * 249 - dy * 58) >> 8;
     let ry_t = (dx * 58 + dy * 249) >> 8;
     let ry_flat = ry_t * 4;
     let disk_r = isqrt32((rx_t * rx_t + ry_flat * ry_flat) as u32) as i32;
 
-    // Relativistic Doppler beaming
     let abs_rx = iabs(rx_t);
     let doppler = iclamp(256 - idiv_pos(rx_t * 108, abs_rx + 140), 115, 396);
 
-    // Wide atmospheric accretion disk + subtle spiral filaments
     let d_prof = exp_gauss(((disk_r - 210) * 19) / 10);
     let y_prof = exp_gauss(ry_flat);
     let swirl = 204 + ((isin256((r8 * 2) + (rx_t >> 1) + c.phase) * 52) >> 8);
     let inner_fade = iclamp((r10 - 352) * 7, 0, 256);
     let disk_i = ((((((d_prof * y_prof) >> 8) * swirl) >> 8) * doppler) >> 8) * inner_fade >> 8;
 
-    // Subtle warm ambient dust nebula on left half (catches organic warmth under frosted glass!)
     let ddx = idiv_pos((x - c.dust_cx) * 256, c.dust_rx.max(1));
     let ddy = idiv_pos((y - c.dust_cy) * 256, c.dust_ry.max(1));
     let dr = isqrt32((ddx * ddx + ddy * ddy) as u32) as i32;
     let dust = (exp_gauss(dr) * 56) >> 8;
 
-    // Gravitationally lensed Einstein halo + smooth Q10 anti-aliased photon ring
     let hi = c.hi_ring || (c.ab_split && x >= c.split_x);
     let ring_halo = (exp_gauss(((r10 - 426) * 3) >> 1) * doppler) >> 8;
     let sharp_gain = if hi { 348 } else { 270 };
@@ -336,7 +571,6 @@ fn eval_scene_rgb(x: i32, y: i32, c: &SceneCfg) -> (u8, u8, u8) {
     cg = (cg + fg).min(244);
     cb = (cb + fb).min(230);
 
-    // Razor-smooth Q10 anti-aliased Event Horizon shadow (`r10 < 366`, 14-unit smooth AA ramp)
     let eh_r10 = 366;
     if r10 < eh_r10 + 12 {
         let sh_a = iclamp((eh_r10 + 12 - r10) * 18, 0, 256);
@@ -346,12 +580,11 @@ fn eval_scene_rgb(x: i32, y: i32, c: &SceneCfg) -> (u8, u8, u8) {
         cb = (cb * inv + 8 * sh_a) >> 8;
     }
 
-    // Foreground lit rocky planet with smooth Q10 rim & atmospheric limb
     let pdx10 = idiv_pos((x - c.px_c) * 1024, c.pr);
     let pdy10 = idiv_pos((y - c.py_c) * 1024, c.pr);
     let pr2_20 = (pdx10 as i64) * (pdx10 as i64) + (pdy10 as i64) * (pdy10 as i64);
     if pr2_20 <= 1_300_000 {
-        let pr10 = isqrt64(pr2_20 as u64) as i32; // 1024 = planet radius
+        let pr10 = isqrt64(pr2_20 as u64) as i32;
         let pdx = pdx10 >> 2;
         let pdy = pdy10 >> 2;
         if pr10 >= 960 {
@@ -391,7 +624,6 @@ fn eval_scene_rgb(x: i32, y: i32, c: &SceneCfg) -> (u8, u8, u8) {
 #[inline(never)]
 fn rebuild_xray_blur(blur: &mut [u32], workspace_mode: bool, phase: u32, hi_ring: bool) {
     let cfg = make_scene_cfg(BLUR_W, BLUR_H, workspace_mode, phase, hi_ring, false, false);
-    // 1. Render backdrop directly at 1/8 resolution (`240 x 150` = 36,000 px)
     for y in 0..BLUR_H {
         let row = y * BLUR_W;
         for x in 0..BLUR_W {
@@ -400,12 +632,10 @@ fn rebuild_xray_blur(blur: &mut [u32], workspace_mode: bool, phase: u32, hi_ring
         }
     }
 
-    // 2. Three separable 5-tap integer Kawase passes (horizontal + vertical with tiny 240-entry stack line)
     let mut tmp_row = [0u32; BLUR_W];
     let mut tmp_col = [0u32; BLUR_H];
     for pass in 0..3usize {
         let rad = if pass == 0 { 2usize } else if pass == 1 { 4usize } else { 6usize };
-        // Horizontal 5-tap Kawase pass
         for y in 0..BLUR_H {
             let row = y * BLUR_W;
             for x in 0..BLUR_W {
@@ -427,7 +657,6 @@ fn rebuild_xray_blur(blur: &mut [u32], workspace_mode: bool, phase: u32, hi_ring
                 blur[row + x] = tmp_row[x];
             }
         }
-        // Vertical 5-tap Kawase pass
         for x in 0..BLUR_W {
             for y in 0..BLUR_H {
                 let ym2 = y.saturating_sub(rad * 2);
@@ -450,17 +679,14 @@ fn rebuild_xray_blur(blur: &mut [u32], workspace_mode: bool, phase: u32, hi_ring
         }
     }
 
-    // 3. Hyprland `blurfinish`: contrast=0.89, brightness=0.82, luma-preserving vibrancy=+24%
     for p in blur.iter_mut().take(BLUR_W * BLUR_H) {
         let raw = *p;
         let mut r = ((raw >> 16) & 255) as i32;
         let mut g = ((raw >> 8) & 255) as i32;
         let mut b = (raw & 255) as i32;
-        // Contrast 0.89 around 128 + Brightness 0.82
         r = iclamp((((((r - 128) * 228) >> 8) + 128) * 210) >> 8, 0, 255);
         g = iclamp((((((g - 128) * 228) >> 8) + 128) * 210) >> 8, 0, 255);
         b = iclamp((((((b - 128) * 228) >> 8) + 128) * 210) >> 8, 0, 255);
-        // Vibrancy +24%
         let luma = (77 * r + 150 * g + 29 * b) >> 8;
         r = iclamp(luma + (((r - luma) * 317) >> 8), 0, 255);
         g = iclamp(luma + (((g - luma) * 317) >> 8), 0, 255);
@@ -509,7 +735,6 @@ fn sample_blur(blur: &[u32], x: usize, y: usize, sw: usize, sh: usize) -> (i32, 
 }
 
 /// Exact pure-integer Hyprland `rounding_power = 4.0` superellipse signed distance in Q4 (16 = 1.0 px).
-/// Negative = inside, 0 = exact boundary, positive = outside.
 #[inline(always)]
 fn squircle_sd_q4(x: i32, y: i32, x0: i32, y0: i32, x1: i32, y1: i32, r: i32) -> i32 {
     let dx_l = x0 - x;
@@ -521,7 +746,6 @@ fn squircle_sd_q4(x: i32, y: i32, x0: i32, y0: i32, x1: i32, y1: i32, r: i32) ->
     let qx = dx + r;
     let qy = dy + r;
     if qx > 0 && qy > 0 {
-        // Exact L^4 superellipse distance in Q4 via double integer square root (`u64` overflow-free!)
         let a = (qx as u64) * 16;
         let b = (qy as u64) * 16;
         let a2 = a * a;
@@ -539,17 +763,23 @@ struct Band<'a> {
     blur: &'a [u32],
     sw: usize,
     sh: usize,
+    x0: usize,
+    x1: usize,
     y0: usize,
     y1: usize,
     fmt: u32,
 }
 
 impl Band<'_> {
+    fn intersects(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> bool {
+        x0 < self.x1 && x1 > self.x0 && y0 < self.y1 && y1 > self.y0
+    }
+
     fn fill(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, rgb: u32) {
         let cy0 = y0.max(self.y0);
         let cy1 = y1.min(self.y1);
-        let cx0 = x0.min(self.sw);
-        let cx1 = x1.min(self.sw);
+        let cx0 = x0.max(self.x0).min(self.sw);
+        let cx1 = x1.min(self.x1).min(self.sw);
         if cy0 >= cy1 || cx0 >= cx1 {
             return;
         }
@@ -571,8 +801,8 @@ impl Band<'_> {
     fn fill_rounded(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, r: i32, rgb: u32) {
         let cy0 = y0.max(self.y0);
         let cy1 = y1.min(self.y1);
-        let cx0 = x0.min(self.sw);
-        let cx1 = x1.min(self.sw);
+        let cx0 = x0.max(self.x0).min(self.sw);
+        let cx1 = x1.min(self.x1).min(self.sw);
         if cy0 >= cy1 || cx0 >= cx1 {
             return;
         }
@@ -587,7 +817,15 @@ impl Band<'_> {
                 self.buf[row + cx0..row + cx1].fill(solid);
             } else {
                 for x in cx0..cx1 {
-                    let sd = squircle_sd_q4(x as i32, y as i32, x0 as i32, y0 as i32, x1 as i32 - 1, y1 as i32 - 1, r);
+                    let sd = squircle_sd_q4(
+                        x as i32,
+                        y as i32,
+                        x0 as i32,
+                        y0 as i32,
+                        x1 as i32 - 1,
+                        y1 as i32 - 1,
+                        r,
+                    );
                     if sd <= -8 {
                         self.buf[row + x] = solid;
                     } else if sd < 8 {
@@ -602,8 +840,8 @@ impl Band<'_> {
     fn outline_rounded(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, r: i32, rgb: u32) {
         let cy0 = y0.max(self.y0);
         let cy1 = y1.min(self.y1);
-        let cx0 = x0.min(self.sw);
-        let cx1 = x1.min(self.sw);
+        let cx0 = x0.max(self.x0).min(self.sw);
+        let cx1 = x1.min(self.x1).min(self.sw);
         if cy0 >= cy1 || cx0 >= cx1 {
             return;
         }
@@ -613,7 +851,15 @@ impl Band<'_> {
         for y in cy0..cy1 {
             let row = (y - self.y0) * self.sw;
             for x in cx0..cx1 {
-                let sd = squircle_sd_q4(x as i32, y as i32, x0 as i32, y0 as i32, x1 as i32 - 1, y1 as i32 - 1, r);
+                let sd = squircle_sd_q4(
+                    x as i32,
+                    y as i32,
+                    x0 as i32,
+                    y0 as i32,
+                    x1 as i32 - 1,
+                    y1 as i32 - 1,
+                    r,
+                );
                 let ad = iabs(sd);
                 if ad < 12 {
                     let a = ((12 - ad) * 20).min(220);
@@ -624,8 +870,8 @@ impl Band<'_> {
     }
 
     fn dot(&mut self, cx: usize, cy: usize, r: i32, rgb: u32) {
-        let x0 = cx.saturating_sub(r as usize + 1);
-        let x1 = (cx + r as usize + 2).min(self.sw);
+        let x0 = cx.saturating_sub(r as usize + 1).max(self.x0);
+        let x1 = (cx + r as usize + 2).min(self.x1);
         let y0 = cy.saturating_sub(r as usize + 1).max(self.y0);
         let y1 = (cy + r as usize + 2).min(self.y1);
         if y0 >= y1 || x0 >= x1 {
@@ -651,9 +897,7 @@ impl Band<'_> {
         }
     }
 
-    /// Composite a Hyprland-grade frosted glass squircle panel directly into the active band!
-    /// Fast interior split avoids squircle math on 98% of interior pixels while keeping exact
-    /// `rounding_power = 4` anti-aliasing, exponential shadow, Dual-Kawase blur, grain, glass rim, and border.
+    /// Composite a Hyprland-grade frosted glass squircle panel clipped to `self.x0..self.x1, self.y0..self.y1`.
     #[inline(never)]
     fn frosted_panel(
         &mut self,
@@ -667,9 +911,9 @@ impl Band<'_> {
         clear_interior: bool,
         shadow_pad: usize,
     ) {
-        let sx0 = x0.saturating_sub(shadow_pad);
+        let sx0 = x0.saturating_sub(shadow_pad).max(self.x0);
         let sy0 = y0.saturating_sub(shadow_pad).max(self.y0);
-        let sx1 = (x1 + shadow_pad).min(self.sw);
+        let sx1 = (x1 + shadow_pad).min(self.x1);
         let sy1 = (y1 + shadow_pad + 6).min(self.y1);
         if sy0 >= sy1 || sx0 >= sx1 {
             return;
@@ -683,7 +927,6 @@ impl Band<'_> {
         let ph = (y1.saturating_sub(y0)).max(1) as i32;
         let tint_inv = 256 - tint_alpha_256;
 
-        // Warm charcoal smoked tint (#151413 — zero blue-navy!)
         let tr = 21i32;
         let tg = 20i32;
         let tb = 19i32;
@@ -696,11 +939,12 @@ impl Band<'_> {
             for x in sx0..sx1 {
                 let ix = x as i32;
 
-                // Fast path for flat interior glass pixels (zero corner SDF needed!)
                 if in_strict_y && ix >= ix0 + radius + 2 && ix <= ix1 - radius - 2 {
                     if !clear_interior {
                         let (br, bg, bb) = sample_blur(self.blur, x, y, self.sw, self.sh);
-                        let h = ((x as u32).wrapping_mul(374761393) ^ (y as u32).wrapping_mul(668265263)) >> 16;
+                        let h = ((x as u32).wrapping_mul(374761393)
+                            ^ (y as u32).wrapping_mul(668265263))
+                            >> 16;
                         let grain = ((h & 7) as i32) - 3;
                         let gr = iclamp(((br * tint_inv + tr * tint_alpha_256) >> 8) + grain, 0, 255);
                         let gg = iclamp(((bg * tint_inv + tg * tint_alpha_256) >> 8) + grain, 0, 255);
@@ -712,7 +956,6 @@ impl Band<'_> {
 
                 let sd = squircle_sd_q4(ix, iy, ix0, iy0, ix1, iy1, radius);
 
-                // 1. Exponential shadow outside the panel (`shadow_render_power = 3`)
                 if sd > -8 && shadow_pad > 0 {
                     let sd_sh = squircle_sd_q4(ix, iy - 6, ix0, iy0, ix1, iy1, radius);
                     if sd_sh >= 0 {
@@ -723,18 +966,20 @@ impl Band<'_> {
                                 let out_w = if sd >= 8 { 256 } else { (sd + 8) * 16 };
                                 let eff_a = (sh_a * out_w) >> 8;
                                 if eff_a > 0 {
-                                    self.buf[row + x] = mix_rgb_px(self.buf[row + x], 0, 0, 0, eff_a, self.fmt);
+                                    self.buf[row + x] =
+                                        mix_rgb_px(self.buf[row + x], 0, 0, 0, eff_a, self.fmt);
                                 }
                             }
                         }
                     }
                 }
 
-                // 2. Frosted glass fill inside squircle with 16-level anti-aliasing
                 if sd < 8 && !clear_interior {
                     let fill_a = if sd <= -8 { 256 } else { (8 - sd) * 16 };
                     let (br, bg, bb) = sample_blur(self.blur, x, y, self.sw, self.sh);
-                    let h = ((x as u32).wrapping_mul(374761393) ^ (y as u32).wrapping_mul(668265263)) >> 16;
+                    let h = ((x as u32).wrapping_mul(374761393)
+                        ^ (y as u32).wrapping_mul(668265263))
+                        >> 16;
                     let grain = ((h & 7) as i32) - 3;
                     let gr = iclamp(((br * tint_inv + tr * tint_alpha_256) >> 8) + grain, 0, 255);
                     let gg = iclamp(((bg * tint_inv + tg * tint_alpha_256) >> 8) + grain, 0, 255);
@@ -742,23 +987,24 @@ impl Band<'_> {
                     if fill_a >= 256 {
                         self.buf[row + x] = pack_rgb(gr as u8, gg as u8, gb as u8, self.fmt);
                     } else {
-                        self.buf[row + x] = mix_rgb_px(self.buf[row + x], gr, gg, gb, fill_a, self.fmt);
+                        self.buf[row + x] =
+                            mix_rgb_px(self.buf[row + x], gr, gg, gb, fill_a, self.fmt);
                     }
                 }
 
-                // 3. Whisper-thin 1px top/left glass specular catchlight (`sd ~= -20`)
                 if sd >= -34 && sd <= -10 {
                     let spec_w = 12 - iabs(sd + 22);
                     if spec_w > 0 && iy < iy0 + (ph / 2) {
-                        let top_fade = iclamp(256 - idiv_pos((iy - iy0) * 512, ph.max(1)), 0, 256);
+                        let top_fade =
+                            iclamp(256 - idiv_pos((iy - iy0) * 512, ph.max(1)), 0, 256);
                         let sa = (spec_w * top_fade) >> 7;
                         if sa > 0 {
-                            self.buf[row + x] = mix_rgb_px(self.buf[row + x], 255, 248, 236, sa, self.fmt);
+                            self.buf[row + x] =
+                                mix_rgb_px(self.buf[row + x], 255, 248, 236, sa, self.fmt);
                         }
                     }
                 }
 
-                // 4. Crisp anti-aliased squircle border (45-deg warm amber -> bronze on active!)
                 let b_half = if active_border { 14 } else { 10 };
                 let bd = iabs(sd + 4);
                 if bd < b_half {
@@ -771,49 +1017,65 @@ impl Band<'_> {
                         let br = (212 * inv + 76 * t) >> 8;
                         let bg = (146 * inv + 56 * t) >> 8;
                         let bb = (84 * inv + 40 * t) >> 8;
-                        self.buf[row + x] = mix_rgb_px(self.buf[row + x], br, bg, bb, (ba * 218) >> 8, self.fmt);
+                        self.buf[row + x] =
+                            mix_rgb_px(self.buf[row + x], br, bg, bb, (ba * 218) >> 8, self.fmt);
                     } else {
-                        self.buf[row + x] = mix_rgb_px(self.buf[row + x], 96, 90, 82, (ba * 118) >> 8, self.fmt);
+                        self.buf[row + x] =
+                            mix_rgb_px(self.buf[row + x], 96, 90, 82, (ba * 118) >> 8, self.fmt);
                     }
                 }
             }
         }
     }
 
-    /// Proportional DIN-1451 text blitter (0 floats, 0 heap, optical dark-mode stem compensation!).
-    fn prop_text(&mut self, x: usize, y: usize, s: &[u8], max_x: usize, f: &PropFont, fg_rgb: u32) -> usize {
+    /// Proportional DIN-1451 text blitter clipped to `self.x0..self.x1, self.y0..self.y1`.
+    fn prop_text(
+        &mut self,
+        x: usize,
+        y: usize,
+        s: &[u8],
+        max_x: usize,
+        f: &PropFont,
+        fg_rgb: u32,
+    ) -> usize {
         let mut pen_x = x as i32;
         let max_i = max_x.min(self.sw) as i32;
+        let clip_x0 = self.x0 as i32;
+        let clip_x1 = (self.x1 as i32).min(max_i);
         let band_y0 = self.y0 as i32;
         let band_y1 = self.y1 as i32;
 
         for &ch in s {
-            let idx = if (32..=126).contains(&ch) { (ch - 32) as usize } else { (b'?' - 32) as usize };
+            let idx = if (32..=126).contains(&ch) {
+                (ch - 32) as usize
+            } else {
+                (b'?' - 32) as usize
+            };
             let m = f.glyphs[idx];
             if pen_x + (m.adv as i32) > max_i {
                 break;
             }
             if m.w > 0 && m.h > 0 {
                 let gx0 = pen_x + (m.x0 as i32);
+                let gx1 = gx0 + (m.w as i32);
                 let gy0 = (y as i32) + (m.y0 as i32);
                 let gy1 = gy0 + (m.h as i32);
-                if gy1 > band_y0 && gy0 < band_y1 {
+                if gy1 > band_y0 && gy0 < band_y1 && gx1 > clip_x0 && gx0 < clip_x1 {
                     let row_start = (band_y0 - gy0).max(0) as usize;
                     let row_end = (band_y1 - gy0).min(m.h as i32) as usize;
+                    let col_start = (clip_x0 - gx0).max(0) as usize;
+                    let col_end = (clip_x1 - gx0).min(m.w as i32) as usize;
                     let off = m.off as usize;
                     let gw = m.w as usize;
                     for ry in row_start..row_end {
                         let dst_y = (gy0 + ry as i32 - band_y0) as usize;
                         let dst_row = dst_y * self.sw;
                         let src_row = off + ry * gw;
-                        for rx in 0..gw {
-                            let dx = gx0 + rx as i32;
-                            if dx >= 0 && dx < max_i {
-                                let cov = f.atlas[src_row + rx];
-                                if cov != 0 {
-                                    let p = dst_row + dx as usize;
-                                    self.buf[p] = blend_glyph_px(self.buf[p], fg_rgb, cov, self.fmt);
-                                }
+                        for rx in col_start..col_end {
+                            let cov = f.atlas[src_row + rx];
+                            if cov != 0 {
+                                let p = dst_row + (gx0 + rx as i32) as usize;
+                                self.buf[p] = blend_glyph_px(self.buf[p], fg_rgb, cov, self.fmt);
                             }
                         }
                     }
@@ -827,13 +1089,25 @@ impl Band<'_> {
     fn prop_width(s: &[u8], f: &PropFont) -> usize {
         let mut w = 0usize;
         for &ch in s {
-            let idx = if (32..=126).contains(&ch) { (ch - 32) as usize } else { (b'?' - 32) as usize };
+            let idx = if (32..=126).contains(&ch) {
+                (ch - 32) as usize
+            } else {
+                (b'?' - 32) as usize
+            };
             w += f.glyphs[idx].adv as usize;
         }
         w
     }
 
-    fn prop_right(&mut self, right_x: usize, y: usize, s: &[u8], min_x: usize, f: &PropFont, fg_rgb: u32) {
+    fn prop_right(
+        &mut self,
+        right_x: usize,
+        y: usize,
+        s: &[u8],
+        min_x: usize,
+        f: &PropFont,
+        fg_rgb: u32,
+    ) {
         let tw = Self::prop_width(s, f);
         let x = right_x.saturating_sub(tw);
         if x >= min_x {
@@ -847,8 +1121,16 @@ impl Band<'_> {
         self.prop_text(x, y, s, self.sw, f, fg_rgb);
     }
 
-    /// Crisp JetBrains Mono 17px (`10 x 22`) Regular or Bold glyph blitter over any glass surface!
-    fn mono17(&mut self, x: usize, y: usize, s: &[u8], max_x: usize, bold: bool, fg_rgb: u32) -> usize {
+    /// Crisp JetBrains Mono 17px (`10 x 22`) clipped to `self.x0..self.x1, self.y0..self.y1`.
+    fn mono17(
+        &mut self,
+        x: usize,
+        y: usize,
+        s: &[u8],
+        max_x: usize,
+        bold: bool,
+        fg_rgb: u32,
+    ) -> usize {
         if y + JBM_H <= self.y0 || y >= self.y1 {
             return x + s.len() * JBM_W;
         }
@@ -861,16 +1143,23 @@ impl Band<'_> {
             if cx + JBM_W > max_x || cx + JBM_W > self.sw {
                 break;
             }
-            if b != b' ' {
-                let idx = if (32..=126).contains(&b) { (b - 32) as usize } else { (b'?' - 32) as usize };
+            if b != b' ' && cx + JBM_W > self.x0 && cx < self.x1 {
+                let idx = if (32..=126).contains(&b) {
+                    (b - 32) as usize
+                } else {
+                    (b'?' - 32) as usize
+                };
                 let g = &atlas[idx * stride..(idx + 1) * stride];
+                let gx_start = self.x0.saturating_sub(cx);
+                let gx_end = (self.x1 - cx).min(JBM_W);
                 for gy in gy_start..gy_end {
                     let dst_row = (y + gy - self.y0) * self.sw + cx;
                     let src_row = gy * JBM_W;
-                    for gx in 0..JBM_W {
+                    for gx in gx_start..gx_end {
                         let cov = g[src_row + gx];
                         if cov != 0 {
-                            self.buf[dst_row + gx] = blend_glyph_px(self.buf[dst_row + gx], fg_rgb, cov, self.fmt);
+                            self.buf[dst_row + gx] =
+                                blend_glyph_px(self.buf[dst_row + gx], fg_rgb, cov, self.fmt);
                         }
                     }
                 }
@@ -878,6 +1167,51 @@ impl Band<'_> {
             cx += JBM_W;
         }
         cx
+    }
+
+    /// Render the crisp `12x18` vector pointer cursor with soft 1px drop shadow inside the active band.
+    fn draw_cursor(&mut self, px: usize, py: usize) {
+        if !self.intersects(px, py, px + CURSOR_W, py + CURSOR_H) {
+            return;
+        }
+        let outline = pcol(0x121110, self.fmt);
+        let fill = pcol(COL_IVORY_HI, self.fmt);
+        // Subtle 1px drop shadow at (+1, +2)
+        for ry in 0..18usize {
+            let sy = py + ry + 2;
+            if sy < self.y0 || sy >= self.y1 {
+                continue;
+            }
+            let row = (sy - self.y0) * self.sw;
+            let line = CURSOR_ART[ry];
+            for rx in 0..12usize {
+                if line[rx] != b'.' {
+                    let sx = px + rx + 1;
+                    if sx >= self.x0 && sx < self.x1 {
+                        self.buf[row + sx] = mix_rgb_px(self.buf[row + sx], 0, 0, 0, 96, self.fmt);
+                    }
+                }
+            }
+        }
+        // Main crisp arrow
+        for ry in 0..18usize {
+            let sy = py + ry;
+            if sy < self.y0 || sy >= self.y1 {
+                continue;
+            }
+            let row = (sy - self.y0) * self.sw;
+            let line = CURSOR_ART[ry];
+            for rx in 0..12usize {
+                let c = line[rx];
+                if c == b'.' {
+                    continue;
+                }
+                let sx = px + rx;
+                if sx >= self.x0 && sx < self.x1 {
+                    self.buf[row + sx] = if c == b'#' { outline } else { fill };
+                }
+            }
+        }
     }
 }
 
@@ -918,6 +1252,12 @@ impl NumBuf {
             }
         }
     }
+    fn i(&mut self, v: i64) {
+        if v < 0 {
+            self.s(b"-");
+        }
+        self.u(v.unsigned_abs());
+    }
     fn u_pad3(&mut self, v: u64) {
         if v < 10 {
             self.s(b"  ");
@@ -930,6 +1270,15 @@ impl NumBuf {
         let digits = b"0123456789abcdef";
         self.s(b"0x");
         for shift in [12u16, 8, 4, 0] {
+            if self.len < self.buf.len() {
+                self.buf[self.len] = digits[((v >> shift) & 15) as usize];
+                self.len += 1;
+            }
+        }
+    }
+    fn hex8(&mut self, v: u64) {
+        let digits = b"0123456789abcdef";
+        for shift in [60u32, 56, 52, 48, 44, 40, 36, 32] {
             if self.len < self.buf.len() {
                 self.buf[self.len] = digits[((v >> shift) & 15) as usize];
                 self.len += 1;
@@ -990,7 +1339,9 @@ fn draw_code_line_mono(b: &mut Band<'_>, x: usize, y: usize, line: &[u8], max_x:
         } else {
             let start = i;
             i += 1;
-            while i < n && !(line[i].is_ascii_alphanumeric() || line[i] == b'_' || line[i] == b'/') {
+            while i < n
+                && !(line[i].is_ascii_alphanumeric() || line[i] == b'_' || line[i] == b'/')
+            {
                 i += 1;
             }
             cx = b.mono17(cx, y, &line[start..i], max_x, false, COL_IVORY);
@@ -998,7 +1349,36 @@ fn draw_code_line_mono(b: &mut Band<'_>, x: usize, y: usize, line: &[u8], max_x:
     }
 }
 
+enum StudioExit {
+    Shell,
+    Reboot,
+    RunCurrent,
+}
+
+fn init_caps() -> CapTable {
+    let mut caps = CapTable::new();
+    if let Some(boot) = BootPolicyToken::verify_boot_policy(BOOT_POLICY_MAGIC, true) {
+        let _ = caps.grant_via_boot_policy(
+            0,
+            CAP_WINDOW_GEOMETRY | CAP_SESSION_PERSIST | CAP_GLOBAL_HOTKEY,
+            &boot,
+        );
+        let _ = caps.grant_via_boot_policy(
+            1,
+            CAP_WINDOW_GEOMETRY | CAP_FRAMELESS | CAP_DIRECT_SCANOUT,
+            &boot,
+        );
+        let _ = caps.grant_clerk_layout_only(2, &boot);
+    }
+    caps
+}
+
 struct StudioState {
+    initialized: bool,
+    pending_run_redraw: bool,
+    pending_full_after_run: bool,
+    want_run: bool,
+    old_err_line: usize,
     desk: DeskId,
     direct_fullscreen: bool,
     launcher_open: bool,
@@ -1008,27 +1388,32 @@ struct StudioState {
     ab_split: bool,
     orbit_phase: u32,
     sel_line: usize,
+    sel_col: usize,
     scroll_top: usize,
+    edit_mode: bool,
+    file_modified: bool,
     blur_valid: bool,
     blur_ws_mode: bool,
     blur_phase: u32,
     blur_hi: bool,
     frames: u64,
     last_frame_us: u64,
+    last_partial_us: u64,
+    last_was_partial: bool,
     denied_count: u64,
-    caps: CapTable,
+    clicks: u64,
+    run_res: StudioRunSummary,
     pointer: AuxState,
 }
 
 impl StudioState {
     fn new(desk: DeskId, sw: u16, sh: u16) -> Self {
-        let mut caps = CapTable::new();
-        if let Some(boot) = BootPolicyToken::verify_boot_policy(BOOT_POLICY_MAGIC, true) {
-            let _ = caps.grant_via_boot_policy(0, CAP_WINDOW_GEOMETRY | CAP_SESSION_PERSIST | CAP_GLOBAL_HOTKEY, &boot);
-            let _ = caps.grant_via_boot_policy(1, CAP_WINDOW_GEOMETRY | CAP_FRAMELESS | CAP_DIRECT_SCANOUT, &boot);
-            let _ = caps.grant_clerk_layout_only(2, &boot);
-        }
         Self {
+            initialized: false,
+            pending_run_redraw: false,
+            pending_full_after_run: false,
+            want_run: false,
+            old_err_line: 0,
             desk,
             direct_fullscreen: false,
             launcher_open: false,
@@ -1037,16 +1422,22 @@ impl StudioState {
             msaa_ring: true,
             ab_split: false,
             orbit_phase: 0,
-            sel_line: 16,
+            sel_line: 0,
+            sel_col: 0,
             scroll_top: 0,
+            edit_mode: false,
+            file_modified: false,
             blur_valid: false,
             blur_ws_mode: true,
             blur_phase: 0,
             blur_hi: true,
             frames: 0,
             last_frame_us: 0,
+            last_partial_us: 0,
+            last_was_partial: false,
             denied_count: 0,
-            caps,
+            clicks: 0,
+            run_res: StudioRunSummary::empty(),
             pointer: AuxState::new(sw, sh),
         }
     }
@@ -1060,32 +1451,39 @@ fn current_program_name(loaded: u64) -> &'static [u8] {
     }
 }
 
+// Visible Editor tabs (shared by renderer AND mouse hit-test!)
+const EDITOR_TABS: [(u64, usize, &[u8]); 4] = [
+    (1, 0, b"hello.block"),
+    (3, 2, b"engine.block"),
+    (6, 5, b"soldiers.block"),
+    (2, 1, b"sort.block"),
+];
+
 // ============================================================================
 // DETACHED FLOATING TOP ISLANDS (Waybar / Quickshell Style — Zero Mac Chrome!)
 // ============================================================================
 #[inline(never)]
-fn draw_floating_top_islands(b: &mut Band<'_>, st: &StudioState, loaded: u64, total_lines: usize) {
-    let by0 = 14usize;
-    let by1 = 50usize;
-    if b.y0 >= by1 + 26 {
+fn draw_floating_top_islands(
+    b: &mut Band<'_>,
+    g: &StudioGeom,
+    st: &StudioState,
+    loaded: u64,
+    total_lines: usize,
+) {
+    if b.y0 >= g.top_l.y1 + 26 {
         return;
     }
-    let sw = b.sw;
-    let l_x0 = 18usize;
-    let l_x1 = 248usize;
-    let c_w = 360usize.min(sw / 3);
-    let c_x0 = (sw - c_w) / 2;
-    let c_x1 = c_x0 + c_w;
-    let r_x1 = sw - 18;
-    let r_x0 = r_x1.saturating_sub(304);
+    let l = g.top_l;
+    let c = g.top_c;
+    let r = g.top_r;
 
-    b.frosted_panel(l_x0, by0, l_x1, by1, 10, 198, false, false, 14);
-    b.frosted_panel(c_x0, by0, c_x1, by1, 10, 198, false, false, 14);
-    b.frosted_panel(r_x0, by0, r_x1, by1, 10, 198, false, false, 14);
+    b.frosted_panel(l.x0, l.y0, l.x1, l.y1, 10, 198, false, false, 14);
+    b.frosted_panel(c.x0, c.y0, c.x1, c.y1, 10, 198, false, false, 14);
+    b.frosted_panel(r.x0, r.y0, r.x1, r.y1, 10, 198, false, false, 14);
 
     // Left island: workspaces (`1 Code   2 3D   3 Shell`)
-    let mut wx = l_x0 + 16;
-    let ty = by0 + 9;
+    let mut wx = l.x0 + 16;
+    let ty = l.y0 + 9;
     let ws_items: [(bool, &[u8], &[u8]); 3] = [
         (st.desk == DeskId::D1Workstation, b"1", b"Code"),
         (st.desk != DeskId::D1Workstation, b"2", b"3D"),
@@ -1096,42 +1494,79 @@ fn draw_floating_top_islands(b: &mut Band<'_>, st: &StudioState, loaded: u64, to
         let lw = Band::prop_width(lbl, if act { &DIN15_SEMI } else { &DIN15_REG });
         let total = nw + 8 + lw;
         if act {
-            b.fill_rounded(wx.saturating_sub(8), by0 + 5, wx + total + 8, by1 - 5, 6, COL_PILL_BG);
-            b.prop_text(wx, ty, num, l_x1, &DIN15_SEMI, COL_AMBER);
-            b.prop_text(wx + nw + 8, ty, lbl, l_x1, &DIN15_SEMI, COL_IVORY_HI);
+            b.fill_rounded(
+                wx.saturating_sub(8),
+                l.y0 + 5,
+                wx + total + 8,
+                l.y1 - 5,
+                6,
+                COL_PILL_BG,
+            );
+            b.prop_text(wx, ty, num, l.x1, &DIN15_SEMI, COL_AMBER);
+            b.prop_text(wx + nw + 8, ty, lbl, l.x1, &DIN15_SEMI, COL_IVORY_HI);
         } else {
-            b.prop_text(wx, ty, num, l_x1, &DIN15_REG, COL_DIM);
-            b.prop_text(wx + nw + 8, ty, lbl, l_x1, &DIN15_REG, COL_MUTED);
+            b.prop_text(wx, ty, num, l.x1, &DIN15_REG, COL_DIM);
+            b.prop_text(wx + nw + 8, ty, lbl, l.x1, &DIN15_REG, COL_MUTED);
         }
         wx += total + 24;
     }
 
-    // Center island: active file or 3D scene
+    // Center island: active file + modified indicator + live line:col
     let mut cb = NumBuf::new();
     if st.desk == DeskId::D1Workstation {
         cb.s(current_program_name(loaded));
-        cb.s(b".block  -  Line ");
+        cb.s(b".block");
+        if st.file_modified {
+            cb.s(b"*");
+        }
+        cb.s(b"  -  Ln ");
         cb.u((st.sel_line + 1) as u64);
-        cb.s(b" of ");
+        cb.s(b":");
+        cb.u((st.sel_col + 1) as u64);
+        cb.s(b" / ");
         cb.u(total_lines.max(1) as u64);
     } else {
         cb.s(b"3D View  -  Black Hole");
     }
-    b.prop_center(sw / 2, ty, cb.as_bytes(), &DIN15_REG, COL_IVORY);
+    b.prop_center(b.sw / 2, ty, cb.as_bytes(), &DIN15_REG, COL_IVORY);
 
-    // Right island: quiet honest status + Launcher hint + real timing if enabled
-    b.dot(r_x0 + 18, by0 + 18, 4, COL_SAGE);
-    b.prop_text(r_x0 + 30, by0 + 10, b"Ready", r_x1, &DIN13_REG, COL_IVORY);
-    b.vline(r_x0 + 82, by0 + 10, by1 - 10, 0x423E3A, 1);
-    b.prop_text(r_x0 + 94, by0 + 10, b"Space  Launcher", r_x1, &DIN13_REG, COL_MUTED);
-    b.vline(r_x1 - 74, by0 + 10, by1 - 10, 0x423E3A, 1);
-    if st.show_timing && st.last_frame_us > 0 {
-        let mut tb = NumBuf::new();
-        tb.u(st.last_frame_us / 1000);
-        tb.s(b" ms");
-        b.prop_right(r_x1 - 14, ty, tb.as_bytes(), r_x1 - 70, &DIN15_SEMI, COL_IVORY_HI);
+    // Right island: honest status + Launcher hint + real timing (when enabled)
+    let dot_col = if st.run_res.ran && !st.run_res.ok {
+        COL_ERR
+    } else if st.edit_mode {
+        COL_AMBER
     } else {
-        b.prop_right(r_x1 - 14, ty, b"Esc", r_x1 - 70, &DIN15_REG, COL_MUTED);
+        COL_SAGE
+    };
+    let status_lbl: &[u8] = if st.run_res.ran && !st.run_res.ok {
+        b"Error"
+    } else if st.edit_mode {
+        b"Edit"
+    } else {
+        b"Ready"
+    };
+    b.dot(r.x0 + 18, r.y0 + 18, 4, dot_col);
+    b.prop_text(r.x0 + 30, r.y0 + 10, status_lbl, r.x1, &DIN13_REG, COL_IVORY);
+    b.vline(r.x0 + 82, r.y0 + 10, r.y1 - 10, 0x423E3A, 1);
+    b.prop_text(r.x0 + 94, r.y0 + 10, b"Space  Launcher", r.x1, &DIN13_REG, COL_MUTED);
+    b.vline(r.x1 - 74, r.y0 + 10, r.y1 - 10, 0x423E3A, 1);
+    if st.show_timing && (st.last_partial_us > 0 || st.last_frame_us > 0) {
+        let mut tb = NumBuf::new();
+        let us_val = if st.last_was_partial {
+            st.last_partial_us
+        } else {
+            st.last_frame_us
+        };
+        if us_val < 10_000 {
+            tb.u(us_val);
+            tb.s(b" us");
+        } else {
+            tb.u(us_val / 1000);
+            tb.s(b" ms");
+        }
+        b.prop_right(r.x1 - 14, ty, tb.as_bytes(), r.x1 - 72, &DIN15_SEMI, COL_IVORY_HI);
+    } else {
+        b.prop_right(r.x1 - 14, ty, b"Esc", r.x1 - 70, &DIN15_REG, COL_MUTED);
     }
 }
 
@@ -1141,252 +1576,460 @@ fn draw_floating_top_islands(b: &mut Band<'_>, st: &StudioState, loaded: u64, to
 #[inline(never)]
 fn render_workspace_band(
     b: &mut Band<'_>,
+    g: &StudioGeom,
     st: &StudioState,
+    xray_active: bool,
     scene: &SceneCfg,
     lines: &[[u8; 192]; 128],
     lengths: &[u16; 128],
     cc_state: &[u64],
 ) {
     let sw = b.sw;
-    let sh = b.sh;
-    let y_top = 66usize;
-    let y_bot = sh - 18;
-    let split_x = (sw * 54) / 100;
+    let ed = g.ed;
+    let vp = g.vp;
+    let con = g.con;
 
-    let ed = (18usize, y_top, split_x, y_bot);
-    let vp_bot = y_top + ((y_bot - y_top) * 56) / 100;
-    let vp = (split_x + 16, y_top, sw - 18, vp_bot);
-    let con = (split_x + 16, vp_bot + 16, sw - 18, y_bot);
-
-    // 1. Render full-res smooth Black Hole & Planet ONLY on visible backdrop + clear 3D viewport!
-    //    Pixels safely inside frosted Editor & Console skip full-res ray-shading completely (massive speedup!).
+    // 1. Render full-res Black Hole & Planet ONLY inside the active dirty clip [b.x0..b.x1)
+    //    AND skip pixels safely inside frosted Editor & Console interiors!
     for y in b.y0..b.y1 {
         let row = (y - b.y0) * sw;
-        let in_ed_y = y >= ed.1 + 14 && y + 14 <= ed.3;
-        let in_con_y = y >= con.1 + 14 && y + 14 <= con.3;
-        for x in 0..sw {
-            if (in_ed_y && x >= ed.0 + 14 && x + 14 <= ed.2)
-                || (in_con_y && x >= con.0 + 14 && x + 14 <= con.2)
+        let in_ed_y = y >= ed.y0 + 14 && y + 14 <= ed.y1;
+        let in_con_y = y >= con.y0 + 14 && y + 14 <= con.y1;
+        for x in b.x0..b.x1 {
+            if (in_ed_y && x >= ed.x0 + 14 && x + 14 <= ed.x1)
+                || (in_con_y && x >= con.x0 + 14 && x + 14 <= con.x1)
             {
                 continue;
             }
-            let (r, g, bl) = eval_scene_rgb(x as i32, y as i32, scene);
-            b.buf[row + x] = pack_rgb(r, g, bl, b.fmt);
+            let (r, gr, bl) = eval_scene_rgb(x as i32, y as i32, scene);
+            b.buf[row + x] = pack_rgb(r, gr, bl, b.fmt);
         }
     }
 
     // 2. Floating top islands
     let loaded = cc_state[LOADED];
     let total_lines = (cc_state[LINES] as usize).max(1).min(128);
-    draw_floating_top_islands(b, st, loaded, total_lines);
+    draw_floating_top_islands(b, g, st, loaded, total_lines);
 
-    // 3. Composite the 3 squircle windows with exponential shadows & Dual-Kawase frosted glass!
-    b.frosted_panel(ed.0, ed.1, ed.2, ed.3, 12, 208, !st.launcher_open && !st.caps.xray_active(), false, 20);
-    b.frosted_panel(vp.0, vp.1, vp.2, vp.3, 12, 0, false, true, 18);
-    b.frosted_panel(con.0, con.1, con.2, con.3, 12, 202, false, false, 20);
+    // 3. Composite the 3 squircle windows (each early-returns if outside dirty clip!)
+    b.frosted_panel(
+        ed.x0,
+        ed.y0,
+        ed.x1,
+        ed.y1,
+        12,
+        208,
+        !st.launcher_open && !xray_active,
+        false,
+        20,
+    );
+    b.frosted_panel(vp.x0, vp.y0, vp.x1, vp.y1, 12, 0, false, true, 18);
+    b.frosted_panel(con.x0, con.y0, con.x1, con.y1, 12, 202, false, false, 20);
 
-    // Tiny frosted caption pill inside top-right of the 3D viewport (zero planet overlap!)
-    let pill_w = 304usize.min(vp.2.saturating_sub(vp.0 + 28));
-    let px0 = vp.2 - 14 - pill_w;
-    let py0 = vp.1 + 14;
-    b.frosted_panel(px0, py0, vp.2 - 14, py0 + 32, 8, 186, false, false, 10);
-    b.prop_text(px0 + 14, py0 + 7, b"Black Hole", vp.2 - 20, &DIN15_SEMI, COL_IVORY_HI);
-    let mut vp_s = NumBuf::new();
-    let deg = ((st.orbit_phase & 255) * 360) / 256;
-    vp_s.u(deg as u64);
-    vp_s.s(b" deg  -  ");
-    if st.ab_split {
-        vp_s.s(b"Split");
-    } else if st.msaa_ring {
-        vp_s.s(b"4x");
-    } else {
-        vp_s.s(b"Std");
-    }
-    vp_s.s(b"  -  F Full");
-    b.prop_right(vp.2 - 26, py0 + 8, vp_s.as_bytes(), px0 + 96, &DIN13_REG, COL_MUTED);
-
-    // 4. Frosted Editor Content (`engine.block` in JetBrains Mono 17px Regular + Bold!)
-    let mut tx = ed.0 + 24;
-    let tabs: [(u64, &[u8]); 3] = [
-        (3, b"engine.block"),
-        (6, b"soldiers.block"),
-        (2, b"sort.block"),
-    ];
-    for &(id, lbl) in &tabs {
-        let act = loaded == id;
-        let f = if act { &DIN15_SEMI } else { &DIN15_REG };
-        let tw = Band::prop_width(lbl, f);
-        b.prop_text(tx, ed.1 + 15, lbl, ed.2 - 160, f, if act { COL_IVORY_HI } else { COL_MUTED });
-        if act {
-            b.hline(tx, tx + tw, ed.1 + 41, COL_AMBER, 2);
+    // Viewport top-right frosted caption pill
+    if b.intersects(
+        g.vp_pill.x0.saturating_sub(12),
+        g.vp_pill.y0.saturating_sub(12),
+        g.vp_pill.x1 + 12,
+        g.vp_pill.y1 + 16,
+    ) {
+        let p = g.vp_pill;
+        b.frosted_panel(p.x0, p.y0, p.x1, p.y1, 8, 186, false, false, 10);
+        b.prop_text(p.x0 + 14, p.y0 + 7, b"Black Hole", vp.x1 - 20, &DIN15_SEMI, COL_IVORY_HI);
+        let mut vp_s = NumBuf::new();
+        let deg = ((st.orbit_phase & 255) * 360) / 256;
+        vp_s.u(deg as u64);
+        vp_s.s(b" deg  -  ");
+        if st.ab_split {
+            vp_s.s(b"Split");
+        } else if st.msaa_ring {
+            vp_s.s(b"4x");
+        } else {
+            vp_s.s(b"Std");
         }
-        tx += tw + 28;
-    }
-    let mut linfo = NumBuf::new();
-    linfo.u(total_lines as u64);
-    linfo.s(b" lines  -  N Next");
-    b.prop_right(ed.2 - 24, ed.1 + 16, linfo.as_bytes(), ed.0 + 340, &DIN13_REG, COL_MUTED);
-    b.hline(ed.0 + 16, ed.2 - 16, ed.1 + 47, COL_RULE, 1);
-
-    // Thin floating frosted scrollbar thumb (proportional to visible lines / total lines)
-    let code_y0 = ed.1 + 62;
-    let row_h = 28usize;
-    let vis_rows = ed.3.saturating_sub(code_y0 + 16) / row_h;
-    let track_h = ed.3.saturating_sub(code_y0 + 16);
-    if track_h > 40 && total_lines > 0 {
-        let thumb_h = ((track_h * vis_rows.min(total_lines)) / total_lines).max(36).min(track_h);
-        let max_scroll = total_lines.saturating_sub(vis_rows).max(1);
-        let thumb_y = code_y0 + ((track_h - thumb_h) * st.scroll_top.min(max_scroll)) / max_scroll;
-        b.fill_rounded(ed.2 - 12, thumb_y, ed.2 - 8, thumb_y + thumb_h, 2, 0x5C564E);
+        vp_s.s(b"  -  F Full");
+        b.prop_right(vp.x1 - 26, p.y0 + 8, vp_s.as_bytes(), p.x0 + 96, &DIN13_REG, COL_MUTED);
     }
 
-    for r in 0..vis_rows {
-        let idx = st.scroll_top + r;
-        if idx >= total_lines {
-            break;
+    // 4. Frosted Editor Content (skip wholly if dirty rect doesn't touch Editor!)
+    if b.intersects(ed.x0, ed.y0, ed.x1, ed.y1) {
+        if b.intersects(ed.x0, ed.y0, ed.x1, ed.y0 + 50) {
+            let mut tx = ed.x0 + 22;
+            let tabs_max_x = g.f5_pill.x0.saturating_sub(92);
+            for &(id, _, lbl) in &EDITOR_TABS {
+                let act = loaded == id;
+                let f = if act { &DIN15_SEMI } else { &DIN15_REG };
+                let tw = Band::prop_width(lbl, f);
+                if tx + tw > tabs_max_x {
+                    break;
+                }
+                b.prop_text(
+                    tx,
+                    ed.y0 + 15,
+                    lbl,
+                    tabs_max_x,
+                    f,
+                    if act { COL_IVORY_HI } else { COL_MUTED },
+                );
+                if act {
+                    if st.file_modified {
+                        b.dot(tx + tw + 7, ed.y0 + 23, 3, COL_AMBER);
+                    }
+                    b.hline(tx, tx + tw, ed.y0 + 41, COL_AMBER, 2);
+                }
+                tx += tw + 24;
+            }
+
+            // Mode badge (INSERT amber pill or subtle NORMAL label)
+            if st.edit_mode {
+                let ix0 = g.f5_pill.x0.saturating_sub(78);
+                let ix1 = g.f5_pill.x0.saturating_sub(8);
+                b.fill_rounded(ix0, ed.y0 + 10, ix1, ed.y0 + 38, 6, 0x45311E);
+                b.outline_rounded(ix0, ed.y0 + 10, ix1, ed.y0 + 38, 6, COL_AMBER);
+                b.prop_center((ix0 + ix1) / 2, ed.y0 + 16, b"INSERT", &DIN13_REG, COL_AMBER);
+            } else {
+                b.prop_right(
+                    g.f5_pill.x0.saturating_sub(14),
+                    ed.y0 + 16,
+                    b"i Edit",
+                    ed.x0 + 360,
+                    &DIN13_REG,
+                    COL_MUTED,
+                );
+            }
+
+            // Clickable `F5 Run` pill
+            let fp = g.f5_pill;
+            b.fill_rounded(fp.x0, fp.y0, fp.x1, fp.y1, 6, COL_PILL_BG);
+            b.outline_rounded(fp.x0, fp.y0, fp.x1, fp.y1, 6, 0x5A4836);
+            b.prop_center((fp.x0 + fp.x1) / 2, fp.y0 + 6, b"F5 Run", &DIN13_REG, COL_AMBER);
+            b.hline(ed.x0 + 16, ed.x1 - 16, ed.y0 + 47, COL_RULE, 1);
         }
-        let ry = code_y0 + r * row_h;
-        let is_sel = idx == st.sel_line;
-        if is_sel {
-            b.fill_rounded(ed.0 + 14, ry.saturating_sub(3), ed.2 - 22, ry + row_h - 4, 5, 0x2C2621);
-            b.fill_rounded(ed.0 + 14, ry + 3, ed.0 + 17, ry + row_h - 10, 1, COL_AMBER);
+
+        // Scrollbar thumb
+        let track_h = ed.y1.saturating_sub(g.code_y0 + 16);
+        if track_h > 40 && total_lines > 0 && b.x1 >= ed.x1 - 16 {
+            let thumb_h =
+                ((track_h * g.vis_rows.min(total_lines)) / total_lines).max(36).min(track_h);
+            let max_scroll = total_lines.saturating_sub(g.vis_rows).max(1);
+            let thumb_y =
+                g.code_y0 + ((track_h - thumb_h) * st.scroll_top.min(max_scroll)) / max_scroll;
+            b.fill_rounded(ed.x1 - 12, thumb_y, ed.x1 - 8, thumb_y + thumb_h, 2, 0x5C564E);
         }
-        let mut ln = NumBuf::new();
-        ln.u_pad3((idx + 1) as u64);
-        b.mono17(ed.0 + 26, ry, ln.as_bytes(), ed.0 + 68, false, if is_sel { COL_AMBER } else { COL_DIM });
-        let len = (lengths[idx] as usize).min(192);
-        draw_code_line_mono(b, ed.0 + 78, ry, &lines[idx][..len], ed.2 - 26);
+
+        // Code lines (only loop rows intersecting [b.y0..b.y1)!)
+        let err_line = cc_state[ERROR] as usize;
+        for r in 0..g.vis_rows {
+            let idx = st.scroll_top + r;
+            if idx >= total_lines {
+                break;
+            }
+            let ry = g.code_y0 + r * ROW_H;
+            if ry + ROW_H <= b.y0 || ry.saturating_sub(4) >= b.y1 {
+                continue;
+            }
+            let is_sel = idx == st.sel_line;
+            let is_err = err_line > 0 && (idx + 1) == err_line;
+            if is_err {
+                b.fill_rounded(
+                    ed.x0 + 14,
+                    ry.saturating_sub(3),
+                    ed.x1 - 22,
+                    ry + ROW_H - 4,
+                    5,
+                    COL_ERR_BG,
+                );
+                b.fill_rounded(ed.x0 + 14, ry + 3, ed.x0 + 17, ry + ROW_H - 10, 1, COL_ERR);
+            } else if is_sel {
+                b.fill_rounded(
+                    ed.x0 + 14,
+                    ry.saturating_sub(3),
+                    ed.x1 - 22,
+                    ry + ROW_H - 4,
+                    5,
+                    if st.edit_mode { 0x312820 } else { 0x2C2621 },
+                );
+                b.fill_rounded(ed.x0 + 14, ry + 3, ed.x0 + 17, ry + ROW_H - 10, 1, COL_AMBER);
+            }
+            let mut ln = NumBuf::new();
+            ln.u_pad3((idx + 1) as u64);
+            let num_col = if is_err {
+                COL_ERR
+            } else if is_sel {
+                COL_AMBER
+            } else {
+                COL_DIM
+            };
+            b.mono17(ed.x0 + 26, ry, ln.as_bytes(), ed.x0 + 68, false, num_col);
+            let len = (lengths[idx] as usize).min(192);
+            draw_code_line_mono(b, g.code_x0, ry, &lines[idx][..len], ed.x1 - 26);
+
+            // Live insertion/selection caret on the active line
+            if is_sel {
+                let col_clamped = st.sel_col.min(len);
+                let caret_x = g.code_x0 + col_clamped * JBM_W;
+                if caret_x + 3 <= ed.x1 - 24 {
+                    if st.edit_mode {
+                        b.fill(caret_x, ry, caret_x + 2, ry + JBM_H, COL_AMBER);
+                    } else {
+                        b.fill(caret_x, ry + JBM_H - 2, caret_x + JBM_W, ry + JBM_H, COL_AMBER);
+                    }
+                }
+            }
+        }
     }
 
-    // 5. Frosted Live Console Panel (100% real kernel boot & buffer state!)
-    b.prop_text(con.0 + 22, con.1 + 14, b"Console", con.2 - 100, &DIN15_SEMI, COL_IVORY);
-    b.prop_right(con.2 - 22, con.1 + 15, b"createos$", con.0 + 120, &DIN13_REG, COL_MUTED);
-    b.hline(con.0 + 16, con.2 - 16, con.1 + 43, COL_RULE, 1);
+    // 5. Frosted Live Console Panel (skip wholly if dirty rect doesn't touch Console!)
+    if b.intersects(con.x0, con.y0, con.x1, con.y1) {
+        b.prop_text(con.x0 + 22, con.y0 + 14, b"Console", con.x1 - 120, &DIN15_SEMI, COL_IVORY);
+        let (badge_txt, badge_col): (&[u8], u32) = if !st.run_res.ran {
+            (b"createos$", COL_MUTED)
+        } else if st.run_res.ok {
+            (b"PASS", COL_SAGE)
+        } else {
+            (b"ERROR", COL_ERR)
+        };
+        b.prop_right(con.x1 - 22, con.y0 + 15, badge_txt, con.x0 + 120, &DIN13_REG, badge_col);
+        b.hline(con.x0 + 16, con.x1 - 16, con.y0 + 43, COL_RULE, 1);
 
-    let boot_stage = cc_state[BOOT];
-    let boot_compile = cc_state[BOOT + 1];
-    let boot_run = cc_state[BOOT + 2];
-    let boot_scalar = cc_state[BOOT + 3];
-    let last_compile = cc_state[COMPILE_US];
-    let cy0 = con.1 + 58;
-    let cx = con.0 + 22;
-    let cmax = con.2 - 22;
+        let cy0 = con.y0 + 58;
+        let cx = con.x0 + 22;
+        let cmax = con.x1 - 22;
 
-    b.mono17(cx, cy0, b"CreateOS", cmax, true, COL_IVORY_HI);
+        if st.run_res.ran {
+            // Live F5 compile + Ring-3 run receipt!
+            let p0 = b.mono17(cx, cy0, b"createos$ ", cmax, false, COL_AMBER);
+            let mut cmd = NumBuf::new();
+            cmd.s(b"run ");
+            cmd.s(current_program_name(loaded));
+            cmd.s(b".block");
+            if st.file_modified {
+                cmd.s(b" (edited)");
+            }
+            b.mono17(p0, cy0, cmd.as_bytes(), cmax, false, COL_IVORY_HI);
 
-    let mut st_line = NumBuf::new();
-    if boot_stage == 0 {
-        st_line.s(b"Self-test passed  -  compile ");
-        st_line.u(if last_compile > 0 { last_compile } else { boot_compile });
-        st_line.s(b" us  -  run ");
-        st_line.u(boot_run);
-        st_line.s(b" us  -  result ");
-        st_line.u(boot_scalar);
-        b.mono17(cx, cy0 + 30, st_line.as_bytes(), cmax, false, COL_SAGE);
-    } else {
-        b.mono17(cx, cy0 + 30, b"Self-test failed", cmax, false, COL_ERR);
+            if st.run_res.ok && st.run_res.compile_only {
+                let mut l1 = NumBuf::new();
+                l1.s(b"COMPILED  compile ");
+                l1.u(st.run_res.compile_us);
+                l1.s(b" us  -  chunks ");
+                l1.u(st.run_res.chunks as u64);
+                l1.s(b"/8  -  insns ");
+                l1.u(st.run_res.insns as u64);
+                b.mono17(cx, cy0 + 34, l1.as_bytes(), cmax, false, COL_SAGE);
+                b.mono17(cx, cy0 + 68, st.run_res.msg.as_bytes(), cmax, false, COL_IVORY);
+            } else if st.run_res.ok {
+                let mut l1 = NumBuf::new();
+                l1.s(b"PASS  compile ");
+                l1.u(st.run_res.compile_us);
+                l1.s(b" us  -  run ");
+                l1.u(st.run_res.run_us);
+                l1.s(b" us  -  scalar ");
+                l1.i(st.run_res.scalar);
+                b.mono17(cx, cy0 + 34, l1.as_bytes(), cmax, true, COL_SAGE);
+
+                let mut l2 = NumBuf::new();
+                l2.s(b"out[0..");
+                l2.u(st.run_res.out_len as u64);
+                l2.s(b"] = [");
+                for i in 0..(st.run_res.out_len as usize).min(8) {
+                    if i > 0 {
+                        l2.s(b", ");
+                    }
+                    l2.i(st.run_res.preview[i]);
+                }
+                l2.s(b"]");
+                b.mono17(cx, cy0 + 70, l2.as_bytes(), cmax, false, COL_IVORY_HI);
+
+                let mut l3 = NumBuf::new();
+                l3.s(b"chunks ");
+                l3.u(st.run_res.chunks as u64);
+                l3.s(b"/8  -  insns ");
+                l3.u(st.run_res.insns as u64);
+                l3.s(b"  -  digest ");
+                l3.hex8(st.run_res.digest);
+                l3.s(b"  -  ref ");
+                l3.s(st.run_res.ref_tag.as_bytes());
+                b.mono17(cx, cy0 + 104, l3.as_bytes(), cmax, false, COL_MUTED);
+            } else if st.run_res.err_line > 0 {
+                let mut l1 = NumBuf::new();
+                l1.s(b"Compile error  line ");
+                l1.u(st.run_res.err_line as u64);
+                l1.s(b"  col ");
+                l1.u(st.run_res.err_col as u64);
+                b.mono17(cx, cy0 + 34, l1.as_bytes(), cmax, true, COL_ERR);
+                b.mono17(cx, cy0 + 68, st.run_res.msg.as_bytes(), cmax, false, COL_IVORY_HI);
+                b.mono17(
+                    cx,
+                    cy0 + 104,
+                    b"Previous Ring-3 slot untouched (0 installs).",
+                    cmax,
+                    false,
+                    COL_MUTED,
+                );
+            } else {
+                b.mono17(cx, cy0 + 34, b"Ring-3 execution stopped", cmax, true, COL_ERR);
+                b.mono17(cx, cy0 + 68, st.run_res.msg.as_bytes(), cmax, false, COL_IVORY_HI);
+            }
+
+            let mut foot = NumBuf::new();
+            foot.s(b"F5 Run  -  i Edit  -  Space Launcher");
+            if st.pointer.packets_ok() > 0 {
+                foot.s(b"  -  ptr ");
+                foot.u(st.pointer.x() as u64);
+                foot.s(b",");
+                foot.u(st.pointer.y() as u64);
+            }
+            b.mono17(cx, cy0 + 160, foot.as_bytes(), cmax, false, COL_DIM);
+
+            let p3 = b.mono17(cx, cy0 + 214, b"createos$ ", cmax, false, COL_AMBER);
+            b.fill_rounded(p3, cy0 + 216, p3 + 9, cy0 + 234, 2, COL_AMBER);
+        } else {
+            // Honest boot self-test & loaded file state before first F5
+            let boot_stage = cc_state[BOOT];
+            let boot_compile = cc_state[BOOT + 1];
+            let boot_run = cc_state[BOOT + 2];
+            let boot_scalar = cc_state[BOOT + 3];
+            let last_compile = cc_state[COMPILE_US];
+
+            b.mono17(cx, cy0, b"CreateOS", cmax, true, COL_IVORY_HI);
+
+            let mut st_line = NumBuf::new();
+            if boot_stage == 0 {
+                st_line.s(b"Self-test passed  -  compile ");
+                st_line.u(if last_compile > 0 { last_compile } else { boot_compile });
+                st_line.s(b" us  -  run ");
+                st_line.u(boot_run);
+                st_line.s(b" us  -  result ");
+                st_line.u(boot_scalar);
+                b.mono17(cx, cy0 + 30, st_line.as_bytes(), cmax, false, COL_SAGE);
+            } else {
+                b.mono17(cx, cy0 + 30, b"Self-test failed", cmax, false, COL_ERR);
+            }
+
+            let p1 = b.mono17(cx, cy0 + 78, b"createos$ ", cmax, false, COL_AMBER);
+            b.mono17(p1, cy0 + 78, b"apps", cmax, false, COL_IVORY_HI);
+            b.mono17(
+                cx,
+                cy0 + 108,
+                b"hello (6)   sort (9)   engine (67)   fastcut (40)   search (57)",
+                cmax,
+                false,
+                COL_MUTED,
+            );
+            b.mono17(cx, cy0 + 136, b"soldiers (91)", cmax, false, COL_MUTED);
+
+            let p2 = b.mono17(cx, cy0 + 174, b"createos$ ", cmax, false, COL_AMBER);
+            let mut ld = NumBuf::new();
+            ld.s(b"load ");
+            ld.s(current_program_name(loaded));
+            b.mono17(p2, cy0 + 174, ld.as_bytes(), cmax, false, COL_IVORY_HI);
+
+            let mut lmsg = NumBuf::new();
+            lmsg.s(b"Loaded ");
+            lmsg.s(current_program_name(loaded));
+            lmsg.s(b".block (");
+            lmsg.u(total_lines as u64);
+            lmsg.s(b" lines)  -  press i to edit, F5 to run");
+            b.mono17(cx, cy0 + 204, lmsg.as_bytes(), cmax, false, COL_MUTED);
+
+            let p3 = b.mono17(cx, cy0 + 244, b"createos$ ", cmax, false, COL_AMBER);
+            b.fill_rounded(p3, cy0 + 246, p3 + 9, cy0 + 264, 2, COL_AMBER);
+        }
     }
-
-    let p1 = b.mono17(cx, cy0 + 78, b"createos$ ", cmax, false, COL_AMBER);
-    b.mono17(p1, cy0 + 78, b"apps", cmax, false, COL_IVORY_HI);
-    b.mono17(cx, cy0 + 108, b"hello (6)   sort (9)   engine (67)   fastcut (40)   search (57)", cmax, false, COL_MUTED);
-    b.mono17(cx, cy0 + 136, b"soldiers (91)", cmax, false, COL_MUTED);
-
-    let p2 = b.mono17(cx, cy0 + 174, b"createos$ ", cmax, false, COL_AMBER);
-    let mut ld = NumBuf::new();
-    ld.s(b"load ");
-    ld.s(current_program_name(loaded));
-    b.mono17(p2, cy0 + 174, ld.as_bytes(), cmax, false, COL_IVORY_HI);
-
-    let mut lmsg = NumBuf::new();
-    lmsg.s(b"Loaded ");
-    lmsg.s(current_program_name(loaded));
-    lmsg.s(b".block (");
-    lmsg.u(total_lines as u64);
-    lmsg.s(b" lines)");
-    b.mono17(cx, cy0 + 204, lmsg.as_bytes(), cmax, false, COL_MUTED);
-
-    let p3 = b.mono17(cx, cy0 + 244, b"createos$ ", cmax, false, COL_AMBER);
-    b.fill_rounded(p3, cy0 + 246, p3 + 9, cy0 + 264, 2, COL_AMBER);
 }
 
 // ============================================================================
 // WORKSPACE 2: FULL BLACK HOLE & PLANET 3D VIEW (+ Optional Floating Islands)
 // ============================================================================
 #[inline(never)]
-fn render_3d_scene_band(b: &mut Band<'_>, st: &StudioState, scene: &SceneCfg, loaded: u64, total_lines: usize) {
+fn render_3d_scene_band(
+    b: &mut Band<'_>,
+    g: &StudioGeom,
+    st: &StudioState,
+    scene: &SceneCfg,
+    loaded: u64,
+    total_lines: usize,
+) {
     let sw = b.sw;
     for y in b.y0..b.y1 {
         let row = (y - b.y0) * sw;
-        for x in 0..sw {
-            let (r, g, bl) = eval_scene_rgb(x as i32, y as i32, scene);
-            b.buf[row + x] = pack_rgb(r, g, bl, b.fmt);
+        for x in b.x0..b.x1 {
+            let (r, gr, bl) = eval_scene_rgb(x as i32, y as i32, scene);
+            b.buf[row + x] = pack_rgb(r, gr, bl, b.fmt);
         }
     }
     if !st.direct_fullscreen {
-        draw_floating_top_islands(b, st, loaded, total_lines);
+        draw_floating_top_islands(b, g, st, loaded, total_lines);
     }
 }
 
 // ============================================================================
 // CENTERED FROSTED-GLASS COMMAND LAUNCHER (`Space` / `/` — rofi / Quickshell!)
 // ============================================================================
-const LAUNCH_ITEMS: [(&[u8], &[u8], &[u8]); 7] = [
-    (b"engine.block",       b"Open in Editor  -  67 lines",   b"Enter"),
+const LAUNCH_ITEMS: [(&[u8], &[u8], &[u8]); 8] = [
+    (b"Run current file",   b"Compile and run in Ring 3",     b"F5"),
+    (b"hello.block",        b"Open in Editor  -  6 lines",    b""),
+    (b"engine.block",       b"Open in Editor  -  67 lines",   b""),
     (b"soldiers.block",     b"Open in Editor  -  91 lines",   b""),
     (b"sort.block",         b"Open in Editor  -  9 lines",    b""),
-    (b"fastcut.block",      b"Open in Editor  -  40 lines",   b""),
     (b"Black Hole 3D View", b"Switch to fullscreen viewport", b"F"),
     (b"Window permissions", b"Inspect view capabilities",     b"X"),
     (b"Console",            b"Return to createos$ shell",     b"Esc"),
 ];
 
 #[inline(never)]
-fn render_launcher_band(b: &mut Band<'_>, st: &StudioState) {
-    let lw = 640usize.min(b.sw - 80);
-    let lh = 476usize.min(b.sh - 120);
-    let lx0 = (b.sw - lw) / 2;
-    let ly0 = (b.sh - lh) / 2 - 16;
-    let lx1 = lx0 + lw;
-    let ly1 = ly0 + lh;
-    if b.y1 <= ly0.saturating_sub(28) || b.y0 >= ly1 + 32 {
+fn render_launcher_band(b: &mut Band<'_>, g: &StudioGeom, st: &StudioState) {
+    let lr = g.launcher_rect();
+    if !b.intersects(
+        lr.x0.saturating_sub(24),
+        lr.y0.saturating_sub(24),
+        lr.x1 + 24,
+        lr.y1 + 28,
+    ) {
         return;
     }
 
-    b.frosted_panel(lx0, ly0, lx1, ly1, 14, 198, true, false, 20);
+    b.frosted_panel(lr.x0, lr.y0, lr.x1, lr.y1, 14, 198, true, false, 20);
 
-    // Search header
-    b.mono17(lx0 + 26, ly0 + 21, b">", lx1 - 120, true, COL_AMBER);
+    b.mono17(lr.x0 + 26, lr.y0 + 18, b">", lr.x1 - 120, true, COL_AMBER);
     let sel_title = LAUNCH_ITEMS[st.launcher_sel % LAUNCH_ITEMS.len()].0;
-    let end_x = b.prop_text(lx0 + 50, ly0 + 23, sel_title, lx1 - 120, &DIN15_SEMI, COL_IVORY_HI);
-    b.fill(end_x + 3, ly0 + 23, end_x + 5, ly0 + 42, COL_AMBER);
-    b.prop_right(lx1 - 24, ly0 + 24, b"Esc  Close", lx0 + 240, &DIN13_REG, COL_MUTED);
-    b.hline(lx0 + 20, lx1 - 20, ly0 + 62, 0x403A34, 1);
+    let end_x = b.prop_text(lr.x0 + 50, lr.y0 + 20, sel_title, lr.x1 - 120, &DIN15_SEMI, COL_IVORY_HI);
+    b.fill(end_x + 3, lr.y0 + 20, end_x + 5, lr.y0 + 39, COL_AMBER);
+    b.prop_right(lr.x1 - 24, lr.y0 + 21, b"Esc  Close", lr.x0 + 240, &DIN13_REG, COL_MUTED);
+    b.hline(lr.x0 + 20, lr.x1 - 20, lr.y0 + 56, 0x403A34, 1);
 
-    let mut iy = ly0 + 78;
+    let mut iy = lr.y0 + 70;
     for (idx, &(title, sub, key)) in LAUNCH_ITEMS.iter().enumerate() {
         let act = idx == (st.launcher_sel % LAUNCH_ITEMS.len());
         if act {
-            b.fill_rounded(lx0 + 16, iy - 4, lx1 - 16, iy + 44, 8, COL_PILL_BG);
-            b.fill_rounded(lx0 + 16, iy + 6, lx0 + 19, iy + 34, 1, COL_AMBER);
+            b.fill_rounded(lr.x0 + 16, iy - 4, lr.x1 - 16, iy + 42, 8, COL_PILL_BG);
+            b.fill_rounded(lr.x0 + 16, iy + 6, lr.x0 + 19, iy + 32, 1, COL_AMBER);
         }
         b.prop_text(
-            lx0 + 32,
-            iy + 2,
+            lr.x0 + 32,
+            iy + 1,
             title,
-            lx1 - 110,
+            lr.x1 - 110,
             if act { &DIN15_SEMI } else { &DIN15_REG },
             if act { COL_IVORY_HI } else { COL_IVORY },
         );
-        b.prop_text(lx0 + 32, iy + 23, sub, lx1 - 110, &DIN13_REG, COL_MUTED);
+        b.prop_text(lr.x0 + 32, iy + 21, sub, lr.x1 - 110, &DIN13_REG, COL_MUTED);
         if !key.is_empty() {
             let kw = Band::prop_width(key, &DIN13_REG);
-            let kx0 = lx1 - 30 - kw - 16;
-            b.fill_rounded(kx0, iy + 8, lx1 - 30, iy + 32, 5, 0x201D1A);
-            b.outline_rounded(kx0, iy + 8, lx1 - 30, iy + 32, 5, 0x4A443E);
-            b.prop_text(kx0 + 8, iy + 11, key, lx1 - 32, &DIN13_REG, if act { COL_AMBER } else { COL_MUTED });
+            let kx0 = lr.x1 - 30 - kw - 16;
+            b.fill_rounded(kx0, iy + 7, lr.x1 - 30, iy + 31, 5, 0x201D1A);
+            b.outline_rounded(kx0, iy + 7, lr.x1 - 30, iy + 31, 5, 0x4A443E);
+            b.prop_text(
+                kx0 + 8,
+                iy + 10,
+                key,
+                lr.x1 - 32,
+                &DIN13_REG,
+                if act { COL_AMBER } else { COL_MUTED },
+            );
         }
-        iy += 54;
+        iy += 51;
     }
 }
 
@@ -1394,23 +2037,23 @@ fn render_launcher_band(b: &mut Band<'_>, st: &StudioState) {
 // ON-DEMAND FROSTED WINDOW PERMISSIONS SHEET (`X` key)
 // ============================================================================
 #[inline(never)]
-fn render_permissions_band(b: &mut Band<'_>, st: &StudioState) {
-    let dw = 720usize.min(b.sw - 80);
-    let dh = 396usize.min(b.sh - 120);
-    let x0 = (b.sw - dw) / 2;
-    let y0 = (b.sh - dh) / 2;
-    let x1 = x0 + dw;
-    let y1 = y0 + dh;
-    if b.y1 <= y0.saturating_sub(28) || b.y0 >= y1 + 32 {
+fn render_permissions_band(b: &mut Band<'_>, g: &StudioGeom, st: &StudioState, caps: &CapTable) {
+    let pr = g.perms_rect();
+    if !b.intersects(
+        pr.x0.saturating_sub(24),
+        pr.y0.saturating_sub(24),
+        pr.x1 + 24,
+        pr.y1 + 28,
+    ) {
         return;
     }
 
-    b.frosted_panel(x0, y0, x1, y1, 14, 212, true, false, 20);
-    b.prop_text(x0 + 24, y0 + 18, b"Window permissions", x1 - 120, &DIN15_SEMI, COL_IVORY_HI);
-    b.prop_right(x1 - 24, y0 + 19, b"X  Close", x0 + 240, &DIN13_REG, COL_MUTED);
-    b.hline(x0 + 20, x1 - 20, y0 + 50, 0x403A34, 1);
+    b.frosted_panel(pr.x0, pr.y0, pr.x1, pr.y1, 14, 212, true, false, 20);
+    b.prop_text(pr.x0 + 24, pr.y0 + 18, b"Window permissions", pr.x1 - 120, &DIN15_SEMI, COL_IVORY_HI);
+    b.prop_right(pr.x1 - 24, pr.y0 + 19, b"X  Close", pr.x0 + 240, &DIN13_REG, COL_MUTED);
+    b.hline(pr.x0 + 20, pr.x1 - 20, pr.y0 + 50, 0x403A34, 1);
 
-    let mut y = y0 + 66;
+    let mut y = pr.y0 + 66;
     let rows: [(&[u8], usize, &[u8]); 3] = [
         (b"Editor       ", 0, b"Geometry, Session, Hotkeys"),
         (b"3D View      ", 1, b"Geometry, Fullscreen"),
@@ -1420,30 +2063,30 @@ fn render_permissions_band(b: &mut Band<'_>, st: &StudioState) {
         let mut nb = NumBuf::new();
         nb.s(name);
         nb.s(b"  ");
-        nb.hex4(st.caps.caps_of(vid));
+        nb.hex4(caps.caps_of(vid));
         nb.s(b"  ");
         nb.s(desc);
-        b.mono17(x0 + 24, y, nb.as_bytes(), x1 - 24, false, COL_IVORY);
+        b.mono17(pr.x0 + 24, y, nb.as_bytes(), pr.x1 - 24, false, COL_IVORY);
         y += 30;
     }
 
     y += 10;
-    b.hline(x0 + 20, x1 - 20, y, 0x403A34, 1);
+    b.hline(pr.x0 + 20, pr.x1 - 20, y, 0x403A34, 1);
     y += 16;
 
     let mut hdr = NumBuf::new();
     hdr.s(b"Audit log (");
-    hdr.u(st.caps.audit_total());
+    hdr.u(caps.audit_total());
     hdr.s(b" events, ");
     hdr.u(st.denied_count);
     hdr.s(b" refused)");
-    b.prop_text(x0 + 24, y, hdr.as_bytes(), x1 - 24, &DIN15_SEMI, COL_IVORY_HI);
+    b.prop_text(pr.x0 + 24, y, hdr.as_bytes(), pr.x1 - 24, &DIN15_SEMI, COL_IVORY_HI);
     y += 32;
 
-    let len = st.caps.audit_len();
+    let len = caps.audit_len();
     let start = len.saturating_sub(5);
     for idx in start..len {
-        if let Some(e) = st.caps.audit_entry(idx) {
+        if let Some(e) = caps.audit_entry(idx) {
             let kstr: &[u8] = match e.kind {
                 AuditKind::BootGrant => b"boot grant  ",
                 AuditKind::TrustedPathGrant => b"user grant  ",
@@ -1463,26 +2106,55 @@ fn render_permissions_band(b: &mut Band<'_>, st: &StudioState) {
             nb.hex4(e.old_caps);
             nb.s(b" -> ");
             nb.hex4(e.new_caps);
-            let col = if e.kind == AuditKind::DeniedEscalation { COL_ERR } else { COL_MUTED };
-            b.mono17(x0 + 24, y, nb.as_bytes(), x1 - 24, false, col);
+            let col = if e.kind == AuditKind::DeniedEscalation {
+                COL_ERR
+            } else {
+                COL_MUTED
+            };
+            b.mono17(pr.x0 + 24, y, nb.as_bytes(), pr.x1 - 24, false, col);
             y += 26;
         }
     }
 
-    b.prop_text(x0 + 24, y1 - 34, b"T  Test refused request      X or Esc  Close", x1 - 24, &DIN13_REG, COL_MUTED);
+    b.prop_text(
+        pr.x0 + 24,
+        pr.y1 - 34,
+        b"T  Test refused request      X or Esc  Close",
+        pr.x1 - 24,
+        &DIN13_REG,
+        COL_MUTED,
+    );
 }
 
+// ============================================================================
+// UNIFIED CLIPPED BAND COMPOSITOR (Full Frame OR Fast Dirty Rectangles!)
+// ============================================================================
 #[inline(never)]
-fn render_full_frame(rt: &KernelRuntime, m: &mut ConsoleMemory, st: &mut StudioState, hz: u64) {
+fn render_dirty_queue(
+    rt: &KernelRuntime,
+    m: &mut ConsoleMemory,
+    st: &mut StudioState,
+    caps: &CapTable,
+    dq: &DirtyQueue,
+    hz: u64,
+) {
+    if !dq.any() {
+        return;
+    }
     let t0 = rdtsc_serialized().raw();
-    let g = rt.info().gop;
-    let sw = g.h_res as usize;
-    let sh = g.v_res as usize;
-    let fmt = g.pixel_format;
+    let gop = rt.info().gop;
+    let sw = gop.h_res as usize;
+    let sh = gop.v_res as usize;
+    let fmt = gop.pixel_format;
 
     let plan_opt = match st.desk {
-        DeskId::D1Workstation => ViewPlan::build_d1_workstation(g.h_res as u16, g.v_res as u16),
-        _ => ViewPlan::build_d2_studio_3d(g.h_res as u16, g.v_res as u16, false, st.direct_fullscreen),
+        DeskId::D1Workstation => ViewPlan::build_d1_workstation(gop.h_res as u16, gop.v_res as u16),
+        _ => ViewPlan::build_d2_studio_3d(
+            gop.h_res as u16,
+            gop.v_res as u16,
+            false,
+            st.direct_fullscreen,
+        ),
     };
     let Some(plan) = plan_opt else {
         return;
@@ -1491,8 +2163,11 @@ fn render_full_frame(rt: &KernelRuntime, m: &mut ConsoleMemory, st: &mut StudioS
     let ws_mode = plan.desk() == DeskId::D1Workstation;
     let (band_slice, blur_slice) = m.band.split_at_mut(BAND_SPLIT);
 
-    // Rebuild cached `xray` Dual-Kawase blur pyramid ONLY when scene geometry/phase changes (`0 us` while editing!).
-    if !st.blur_valid || st.blur_ws_mode != ws_mode || st.blur_phase != st.orbit_phase || st.blur_hi != st.msaa_ring {
+    if !st.blur_valid
+        || st.blur_ws_mode != ws_mode
+        || st.blur_phase != st.orbit_phase
+        || st.blur_hi != st.msaa_ring
+    {
         rebuild_xray_blur(blur_slice, ws_mode, st.orbit_phase, st.msaa_ring);
         st.blur_valid = true;
         st.blur_ws_mode = ws_mode;
@@ -1500,42 +2175,85 @@ fn render_full_frame(rt: &KernelRuntime, m: &mut ConsoleMemory, st: &mut StudioS
         st.blur_hi = st.msaa_ring;
     }
 
+    let geom = StudioGeom::compute(sw, sh);
     let scene = make_scene_cfg(sw, sh, ws_mode, st.orbit_phase, st.msaa_ring, st.ab_split, true);
     let loaded = m.cc.state[LOADED];
     let total_lines = (m.cc.state[LINES] as usize).max(1).min(128);
     if st.sel_line >= total_lines {
         st.sel_line = total_lines.saturating_sub(1);
     }
+    let cur_len = (m.lengths[st.sel_line] as usize).min(192);
+    if st.sel_col > cur_len {
+        st.sel_col = cur_len;
+    }
 
     let max_rows = (BAND_SPLIT / sw.max(1)).min(40).max(1);
-    let mut y0 = 0usize;
-    while y0 < sh {
-        let y1 = (y0 + max_rows).min(sh);
-        let bh = y1 - y0;
-        {
-            let mut b = Band {
-                buf: &mut band_slice[..bh * sw],
-                blur: blur_slice,
-                sw,
-                sh,
-                y0,
-                y1,
-                fmt,
-            };
-            if ws_mode {
-                render_workspace_band(&mut b, st, &scene, &m.lines, &m.lengths, &m.cc.state);
-            } else {
-                render_3d_scene_band(&mut b, st, &scene, loaded, total_lines);
-            }
-            if st.launcher_open {
-                render_launcher_band(&mut b, st);
-            }
-            if st.caps.xray_active() {
-                render_permissions_band(&mut b, st);
-            }
+    let px = st.pointer.x() as usize;
+    let py = st.pointer.y() as usize;
+
+    let full_arr = [RectBox::new(0, 0, sw, sh)];
+    let rect_list: &[RectBox] = if dq.full {
+        &full_arr
+    } else {
+        &dq.rects[..dq.len]
+    };
+
+    for rect in rect_list {
+        let cr = rect.clip(sw, sh);
+        if cr.empty() {
+            continue;
         }
-        let _ = rt.blit_band(&band_slice[..bh * sw], y0 as u32, y1 as u32);
-        y0 = y1;
+        let mut y0 = cr.y0;
+        while y0 < cr.y1 {
+            let y1 = (y0 + max_rows).min(cr.y1);
+            let bh = y1 - y0;
+            {
+                let mut b = Band {
+                    buf: &mut band_slice[..bh * sw],
+                    blur: blur_slice,
+                    sw,
+                    sh,
+                    x0: cr.x0,
+                    x1: cr.x1,
+                    y0,
+                    y1,
+                    fmt,
+                };
+                if ws_mode {
+                    render_workspace_band(
+                        &mut b,
+                        &geom,
+                        st,
+                        caps.xray_active(),
+                        &scene,
+                        &m.lines,
+                        &m.lengths,
+                        &m.cc.state,
+                    );
+                } else {
+                    render_3d_scene_band(&mut b, &geom, st, &scene, loaded, total_lines);
+                }
+                if st.launcher_open {
+                    render_launcher_band(&mut b, &geom, st);
+                }
+                if caps.xray_active() {
+                    render_permissions_band(&mut b, &geom, st, caps);
+                }
+                b.draw_cursor(px, py);
+            }
+            if cr.x0 == 0 && cr.x1 == sw {
+                let _ = rt.blit_band(&band_slice[..bh * sw], y0 as u32, y1 as u32);
+            } else {
+                let _ = rt.blit_rect(
+                    &band_slice[..bh * sw],
+                    cr.x0 as u32,
+                    y0 as u32,
+                    cr.x1 as u32,
+                    y1 as u32,
+                );
+            }
+            y0 = y1;
+        }
     }
     store_fence();
 
@@ -1545,42 +2263,909 @@ fn render_full_frame(rt: &KernelRuntime, m: &mut ConsoleMemory, st: &mut StudioS
         .saturating_mul(1_000_000)
         / hz.max(1);
     st.frames += 1;
-    st.last_frame_us = elapsed_us;
+    if dq.full {
+        st.last_frame_us = elapsed_us;
+        st.last_was_partial = false;
+    } else {
+        st.last_partial_us = elapsed_us;
+        st.last_was_partial = true;
+    }
 }
 
-fn log_state(tag: &str, st: &StudioState) {
+// ============================================================================
+// LIVE EDITOR OPERATIONS, `F5` RUN, LAUNCHER ACTIONS & MOUSE CLICK DISPATCH
+// ============================================================================
+fn ensure_line_visible(st: &mut StudioState, vis_rows: usize) -> bool {
+    let old = st.scroll_top;
+    if st.sel_line < st.scroll_top {
+        st.scroll_top = st.sel_line;
+    } else if vis_rows > 0 && st.sel_line >= st.scroll_top + vis_rows {
+        st.scroll_top = st.sel_line + 1 - vis_rows;
+    }
+    st.scroll_top != old
+}
+
+fn mark_buffer_edited(m: &mut ConsoleMemory, st: &mut StudioState) {
+    st.file_modified = true;
+    m.cc.state[DIRTY] = 1;
+    m.cc.state[ERROR] = 0;
+}
+
+fn request_run_current(m: &ConsoleMemory, st: &mut StudioState, need_full: bool) {
+    st.old_err_line = m.cc.state[ERROR] as usize;
+    st.pending_full_after_run = need_full || st.launcher_open || st.desk != DeskId::D1Workstation;
+    st.launcher_open = false;
+    st.want_run = true;
+}
+
+#[inline(never)]
+fn apply_run_redraw(m: &ConsoleMemory, st: &mut StudioState, g: &StudioGeom, dq: &mut DirtyQueue) {
+    let old_err = st.old_err_line;
+    st.old_err_line = 0;
+    if st.run_res.err_line > 0 {
+        let target = (st.run_res.err_line as usize).saturating_sub(1);
+        let total = (m.cc.state[LINES] as usize).max(1).min(128);
+        st.sel_line = target.min(total - 1);
+        st.sel_col = (st.run_res.err_col as usize).saturating_sub(1);
+        if ensure_line_visible(st, g.vis_rows) {
+            dq.push(g.editor_body_rect(), g.sw, g.sh);
+        } else {
+            dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+        }
+    }
+    if old_err > 0 {
+        dq.push(g.editor_line_rect(st.scroll_top, old_err - 1), g.sw, g.sh);
+    }
+    if st.pending_full_after_run || st.desk != DeskId::D1Workstation {
+        st.desk = DeskId::D1Workstation;
+        st.direct_fullscreen = false;
+        st.pending_full_after_run = false;
+        dq.mark_full();
+    } else {
+        dq.push(g.console_inner_rect(), g.sw, g.sh);
+        dq.push(g.top_r, g.sw, g.sh);
+        dq.push(g.top_c, g.sw, g.sh);
+    }
+}
+
+#[inline(never)]
+fn load_file_in_studio(
+    m: &mut ConsoleMemory,
+    st: &mut StudioState,
+    g: &StudioGeom,
+    dq: &mut DirtyQueue,
+    app_id: usize,
+    start_line: usize,
+) {
+    let _ = load_app_buffer(m, app_id);
+    let total = (m.cc.state[LINES] as usize).max(1).min(128);
+    st.sel_line = start_line.min(total - 1);
+    st.sel_col = 0;
+    st.scroll_top = 0;
+    st.edit_mode = false;
+    st.file_modified = false;
+    st.run_res = StudioRunSummary::empty();
+    if st.desk != DeskId::D1Workstation || st.direct_fullscreen {
+        st.desk = DeskId::D1Workstation;
+        st.direct_fullscreen = false;
+        dq.mark_full();
+    } else {
+        dq.push(g.editor_header_rect(), g.sw, g.sh);
+        dq.push(g.editor_body_rect(), g.sw, g.sh);
+        dq.push(g.console_inner_rect(), g.sw, g.sh);
+        dq.push(g.top_c, g.sw, g.sh);
+        dq.push(g.top_r, g.sw, g.sh);
+    }
+}
+
+#[inline(never)]
+fn execute_launcher_item(
+    idx: usize,
+    m: &mut ConsoleMemory,
+    st: &mut StudioState,
+    caps: &mut CapTable,
+    g: &StudioGeom,
+    dq: &mut DirtyQueue,
+) -> bool {
+    st.launcher_open = false;
+    dq.mark_full();
+    match idx % LAUNCH_ITEMS.len() {
+        0 => {
+            request_run_current(m, st, true);
+            false
+        }
+        1 => {
+            load_file_in_studio(m, st, g, dq, 0, 0);
+            false
+        }
+        2 => {
+            load_file_in_studio(m, st, g, dq, 2, 16);
+            false
+        }
+        3 => {
+            load_file_in_studio(m, st, g, dq, 5, 0);
+            false
+        }
+        4 => {
+            load_file_in_studio(m, st, g, dq, 1, 0);
+            false
+        }
+        5 => {
+            st.desk = DeskId::D2Studio3D;
+            st.direct_fullscreen = true;
+            false
+        }
+        6 => {
+            caps.set_xray(true);
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Handle a key in live `INSERT` mode inside the frosted Editor.
+/// Uses tight single-line dirty rects whenever possible (`0` Black Hole pixels evaluated!).
+#[inline(never)]
+fn handle_insert_key(
+    ev: KeyEvent,
+    m: &mut ConsoleMemory,
+    st: &mut StudioState,
+    g: &StudioGeom,
+    dq: &mut DirtyQueue,
+) {
+    // Ctrl+R compiles & runs directly even while typing!
+    if (ev.mods & 12) != 0 && matches!(ev.ascii, b'r' | b'R') {
+        request_run_current(m, st, false);
+        return;
+    }
+
+    let total_lines = (m.cc.state[LINES] as usize).max(1).min(128);
+    if st.sel_line >= total_lines {
+        st.sel_line = total_lines - 1;
+    }
+    let line_len = (m.lengths[st.sel_line] as usize).min(192);
+    if st.sel_col > line_len {
+        st.sel_col = line_len;
+    }
+
+    if ev.ascii == 27 {
+        st.edit_mode = false;
+        dq.push(g.editor_header_rect(), g.sw, g.sh);
+        dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+        dq.push(g.top_r, g.sw, g.sh);
+        return;
+    }
+
+    if ev.extended {
+        let old_line = st.sel_line;
+        match ev.code {
+            LEFT => {
+                if st.sel_col > 0 {
+                    st.sel_col -= 1;
+                } else if st.sel_line > 0 {
+                    st.sel_line -= 1;
+                    st.sel_col = (m.lengths[st.sel_line] as usize).min(192);
+                }
+            }
+            RIGHT => {
+                if st.sel_col < line_len {
+                    st.sel_col += 1;
+                } else if st.sel_line + 1 < total_lines {
+                    st.sel_line += 1;
+                    st.sel_col = 0;
+                }
+            }
+            UP => {
+                st.sel_line = st.sel_line.saturating_sub(1);
+                let nlen = (m.lengths[st.sel_line] as usize).min(192);
+                st.sel_col = st.sel_col.min(nlen);
+            }
+            DOWN => {
+                if st.sel_line + 1 < total_lines {
+                    st.sel_line += 1;
+                    let nlen = (m.lengths[st.sel_line] as usize).min(192);
+                    st.sel_col = st.sel_col.min(nlen);
+                }
+            }
+            HOME => st.sel_col = 0,
+            END => st.sel_col = line_len,
+            DELETE => {
+                if st.sel_col < line_len {
+                    for j in st.sel_col..(line_len - 1) {
+                        m.lines[st.sel_line][j] = m.lines[st.sel_line][j + 1];
+                    }
+                    m.lengths[st.sel_line] = (line_len - 1) as u16;
+                    mark_buffer_edited(m, st);
+                    dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+                    dq.push(g.top_c, g.sw, g.sh);
+                    return;
+                } else if st.sel_line + 1 < total_lines {
+                    let next_len = (m.lengths[st.sel_line + 1] as usize).min(192);
+                    if line_len + next_len <= 192 {
+                        for j in 0..next_len {
+                            m.lines[st.sel_line][line_len + j] = m.lines[st.sel_line + 1][j];
+                        }
+                        m.lengths[st.sel_line] = (line_len + next_len) as u16;
+                        for r in (st.sel_line + 1)..(total_lines - 1) {
+                            m.lines[r] = m.lines[r + 1];
+                            m.lengths[r] = m.lengths[r + 1];
+                        }
+                        m.lengths[total_lines - 1] = 0;
+                        m.cc.state[LINES] = (total_lines - 1) as u64;
+                        mark_buffer_edited(m, st);
+                        dq.push(g.editor_body_rect(), g.sw, g.sh);
+                        dq.push(g.top_c, g.sw, g.sh);
+                        return;
+                    }
+                }
+            }
+            _ => return,
+        }
+        if ensure_line_visible(st, g.vis_rows) {
+            dq.push(g.editor_body_rect(), g.sw, g.sh);
+        } else {
+            dq.push(g.editor_line_rect(st.scroll_top, old_line), g.sw, g.sh);
+            if st.sel_line != old_line {
+                dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+            }
+        }
+        dq.push(g.top_c, g.sw, g.sh);
+        return;
+    }
+
+    match ev.ascii {
+        8 => {
+            // Backspace
+            if st.sel_col > 0 {
+                let del_at = st.sel_col - 1;
+                for j in del_at..(line_len - 1) {
+                    m.lines[st.sel_line][j] = m.lines[st.sel_line][j + 1];
+                }
+                m.lengths[st.sel_line] = (line_len - 1) as u16;
+                st.sel_col = del_at;
+                mark_buffer_edited(m, st);
+                dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+                dq.push(g.top_c, g.sw, g.sh);
+            } else if st.sel_line > 0 {
+                let prev = st.sel_line - 1;
+                let prev_len = (m.lengths[prev] as usize).min(192);
+                if prev_len + line_len <= 192 {
+                    for j in 0..line_len {
+                        m.lines[prev][prev_len + j] = m.lines[st.sel_line][j];
+                    }
+                    m.lengths[prev] = (prev_len + line_len) as u16;
+                    for r in st.sel_line..(total_lines - 1) {
+                        m.lines[r] = m.lines[r + 1];
+                        m.lengths[r] = m.lengths[r + 1];
+                    }
+                    m.lengths[total_lines - 1] = 0;
+                    m.cc.state[LINES] = (total_lines - 1) as u64;
+                    st.sel_line = prev;
+                    st.sel_col = prev_len;
+                    let _ = ensure_line_visible(st, g.vis_rows);
+                    mark_buffer_edited(m, st);
+                    dq.push(g.editor_body_rect(), g.sw, g.sh);
+                    dq.push(g.top_c, g.sw, g.sh);
+                }
+            }
+        }
+        13 => {
+            // Enter: split current line
+            if total_lines < 128 {
+                for r in (st.sel_line + 1..total_lines).rev() {
+                    m.lines[r + 1] = m.lines[r];
+                    m.lengths[r + 1] = m.lengths[r];
+                }
+                let tail_len = line_len.saturating_sub(st.sel_col);
+                for j in 0..tail_len {
+                    m.lines[st.sel_line + 1][j] = m.lines[st.sel_line][st.sel_col + j];
+                }
+                m.lengths[st.sel_line] = st.sel_col as u16;
+                m.lengths[st.sel_line + 1] = tail_len as u16;
+                m.cc.state[LINES] = (total_lines + 1) as u64;
+                st.sel_line += 1;
+                st.sel_col = 0;
+                let _ = ensure_line_visible(st, g.vis_rows);
+                mark_buffer_edited(m, st);
+                dq.push(g.editor_body_rect(), g.sw, g.sh);
+                dq.push(g.top_c, g.sw, g.sh);
+            }
+        }
+        9 => {
+            // Tab -> insert up to 4 spaces
+            let add = (192usize.saturating_sub(line_len)).min(4);
+            if add > 0 {
+                for j in (st.sel_col..line_len).rev() {
+                    m.lines[st.sel_line][j + add] = m.lines[st.sel_line][j];
+                }
+                for k in 0..add {
+                    m.lines[st.sel_line][st.sel_col + k] = b' ';
+                }
+                m.lengths[st.sel_line] = (line_len + add) as u16;
+                st.sel_col += add;
+                mark_buffer_edited(m, st);
+                dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+                dq.push(g.top_c, g.sw, g.sh);
+            }
+        }
+        c if (32..=126).contains(&c) => {
+            if line_len < 192 {
+                for j in (st.sel_col..line_len).rev() {
+                    m.lines[st.sel_line][j + 1] = m.lines[st.sel_line][j];
+                }
+                m.lines[st.sel_line][st.sel_col] = c;
+                m.lengths[st.sel_line] = (line_len + 1) as u16;
+                st.sel_col += 1;
+                let first_mod = !st.file_modified;
+                mark_buffer_edited(m, st);
+                dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+                dq.push(g.top_c, g.sw, g.sh);
+                if first_mod {
+                    dq.push(g.editor_header_rect(), g.sw, g.sh);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Handle a left mouse click at `(cx, cy)`. Returns `true` to exit Studio back to shell.
+#[inline(never)]
+fn handle_left_click(
+    cx: usize,
+    cy: usize,
+    m: &mut ConsoleMemory,
+    st: &mut StudioState,
+    caps: &mut CapTable,
+    g: &StudioGeom,
+    dq: &mut DirtyQueue,
+) -> bool {
+    st.clicks += 1;
+
+    // 1. Permissions sheet modal
+    if caps.xray_active() {
+        let pr = g.perms_rect();
+        if !pr.contains(cx, cy) || (cx >= pr.x1.saturating_sub(110) && cy <= pr.y0 + 50) {
+            caps.set_xray(false);
+            dq.mark_full();
+        } else if cy >= pr.y1.saturating_sub(48) && cx <= pr.x0 + 260 {
+            if !caps.try_untrusted_request(2, CAP_PIXEL_CAPTURE) {
+                st.denied_count += 1;
+            }
+            dq.push(pr, g.sw, g.sh);
+        }
+        return false;
+    }
+
+    // 2. Launcher modal
+    if st.launcher_open {
+        let lr = g.launcher_rect();
+        if !lr.contains(cx, cy) {
+            st.launcher_open = false;
+            dq.mark_full();
+            return false;
+        }
+        let list_y0 = lr.y0 + 66;
+        if cy >= list_y0 {
+            let idx = (cy - list_y0) / 51;
+            if idx < LAUNCH_ITEMS.len() {
+                st.launcher_sel = idx;
+                return execute_launcher_item(idx, m, st, caps, g, dq);
+            }
+        }
+        return false;
+    }
+
+    // 3. Top floating islands (when not direct fullscreen)
+    if !st.direct_fullscreen {
+        if g.top_l.contains(cx, cy) {
+            let rel = cx - g.top_l.x0;
+            if rel < 82 {
+                if st.desk != DeskId::D1Workstation {
+                    st.desk = DeskId::D1Workstation;
+                    dq.mark_full();
+                }
+            } else if rel < 154 {
+                if st.desk != DeskId::D2Studio3D {
+                    st.desk = DeskId::D2Studio3D;
+                    st.edit_mode = false;
+                    dq.mark_full();
+                }
+            } else {
+                return true;
+            }
+            return false;
+        }
+        if g.top_r.contains(cx, cy) {
+            if cx >= g.top_r.x1.saturating_sub(74) {
+                return true;
+            }
+            if cx >= g.top_r.x0 + 82 {
+                st.launcher_open = true;
+                st.edit_mode = false;
+                dq.mark_full();
+            }
+            return false;
+        }
+    }
+
+    if st.desk != DeskId::D1Workstation {
+        return false;
+    }
+
+    // 4. Editor `F5 Run` pill
+    if g.f5_pill.contains(cx, cy) {
+        request_run_current(m, st, false);
+        return false;
+    }
+
+    // 5. Editor tabs
+    if cy >= g.ed.y0 + 6 && cy <= g.ed.y0 + 46 && cx >= g.ed.x0 + 18 && cx < g.f5_pill.x0 {
+        let loaded = m.cc.state[LOADED];
+        let mut tx = g.ed.x0 + 22;
+        let tabs_max_x = g.f5_pill.x0.saturating_sub(92);
+        for &(id, app_id, lbl) in &EDITOR_TABS {
+            let f = if loaded == id { &DIN15_SEMI } else { &DIN15_REG };
+            let tw = Band::prop_width(lbl, f);
+            if tx + tw > tabs_max_x {
+                break;
+            }
+            if cx >= tx.saturating_sub(6) && cx <= tx + tw + 12 {
+                load_file_in_studio(m, st, g, dq, app_id, if app_id == 2 { 16 } else { 0 });
+                return false;
+            }
+            tx += tw + 24;
+        }
+        return false;
+    }
+
+    // 6. Editor code area: position caret and enter INSERT mode
+    if cx >= g.ed.x0 + 14 && cx <= g.ed.x1 - 14 && cy >= g.code_y0 && cy <= g.ed.y1 - 14 {
+        let total_lines = (m.cc.state[LINES] as usize).max(1).min(128);
+        let r = (cy - g.code_y0) / ROW_H;
+        let idx = (st.scroll_top + r).min(total_lines - 1);
+        let len = (m.lengths[idx] as usize).min(192);
+        let col = if cx <= g.code_x0 {
+            0
+        } else {
+            ((cx - g.code_x0 + JBM_W / 2) / JBM_W).min(len)
+        };
+        let old_line = st.sel_line;
+        let was_edit = st.edit_mode;
+        st.sel_line = idx;
+        st.sel_col = col;
+        st.edit_mode = true;
+        dq.push(g.editor_line_rect(st.scroll_top, old_line), g.sw, g.sh);
+        dq.push(g.editor_line_rect(st.scroll_top, idx), g.sw, g.sh);
+        dq.push(g.top_c, g.sw, g.sh);
+        if !was_edit {
+            dq.push(g.editor_header_rect(), g.sw, g.sh);
+            dq.push(g.top_r, g.sw, g.sh);
+        }
+        return false;
+    }
+
+    // 7. 3D Viewport `F Full` pill
+    if g.vp_pill.contains(cx, cy) {
+        st.desk = DeskId::D2Studio3D;
+        st.direct_fullscreen = true;
+        st.edit_mode = false;
+        dq.mark_full();
+    }
+    false
+}
+
+/// Handle a key in `NORMAL` / Launcher / Permissions mode. Returns `true` to exit Studio to shell.
+#[inline(never)]
+fn handle_normal_key(
+    ev: KeyEvent,
+    m: &mut ConsoleMemory,
+    st: &mut StudioState,
+    caps: &mut CapTable,
+    g: &StudioGeom,
+    dq: &mut DirtyQueue,
+) -> bool {
+    let total_lines = (m.cc.state[LINES] as usize).max(1).min(128);
+
+    // Arrow/navigation keys in Normal / Launcher mode
+    if ev.extended {
+        match ev.code {
+            UP => {
+                if st.launcher_open {
+                    st.launcher_sel = if st.launcher_sel == 0 {
+                        LAUNCH_ITEMS.len() - 1
+                    } else {
+                        st.launcher_sel - 1
+                    };
+                    dq.push(g.launcher_rect(), g.sw, g.sh);
+                } else if st.desk == DeskId::D1Workstation {
+                    let old = st.sel_line;
+                    st.sel_line = st.sel_line.saturating_sub(1);
+                    let nlen = (m.lengths[st.sel_line] as usize).min(192);
+                    st.sel_col = st.sel_col.min(nlen);
+                    if ensure_line_visible(st, g.vis_rows) {
+                        dq.push(g.editor_body_rect(), g.sw, g.sh);
+                    } else {
+                        dq.push(g.editor_line_rect(st.scroll_top, old), g.sw, g.sh);
+                        dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+                    }
+                    dq.push(g.top_c, g.sw, g.sh);
+                }
+            }
+            DOWN => {
+                if st.launcher_open {
+                    st.launcher_sel = (st.launcher_sel + 1) % LAUNCH_ITEMS.len();
+                    dq.push(g.launcher_rect(), g.sw, g.sh);
+                } else if st.desk == DeskId::D1Workstation && st.sel_line + 1 < total_lines {
+                    let old = st.sel_line;
+                    st.sel_line += 1;
+                    let nlen = (m.lengths[st.sel_line] as usize).min(192);
+                    st.sel_col = st.sel_col.min(nlen);
+                    if ensure_line_visible(st, g.vis_rows) {
+                        dq.push(g.editor_body_rect(), g.sw, g.sh);
+                    } else {
+                        dq.push(g.editor_line_rect(st.scroll_top, old), g.sw, g.sh);
+                        dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+                    }
+                    dq.push(g.top_c, g.sw, g.sh);
+                }
+            }
+            LEFT if st.desk == DeskId::D1Workstation && !st.launcher_open => {
+                st.sel_col = st.sel_col.saturating_sub(1);
+                dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+                dq.push(g.top_c, g.sw, g.sh);
+            }
+            RIGHT if st.desk == DeskId::D1Workstation && !st.launcher_open => {
+                let len = (m.lengths[st.sel_line] as usize).min(192);
+                if st.sel_col < len {
+                    st.sel_col += 1;
+                }
+                dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+                dq.push(g.top_c, g.sw, g.sh);
+            }
+            HOME if st.desk == DeskId::D1Workstation && !st.launcher_open => {
+                st.sel_col = 0;
+                dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+                dq.push(g.top_c, g.sw, g.sh);
+            }
+            END if st.desk == DeskId::D1Workstation && !st.launcher_open => {
+                st.sel_col = (m.lengths[st.sel_line] as usize).min(192);
+                dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+                dq.push(g.top_c, g.sw, g.sh);
+            }
+            PAGE_UP if st.desk == DeskId::D1Workstation && !st.launcher_open => {
+                st.sel_line = st.sel_line.saturating_sub(g.vis_rows.max(1));
+                let _ = ensure_line_visible(st, g.vis_rows);
+                dq.push(g.editor_body_rect(), g.sw, g.sh);
+                dq.push(g.top_c, g.sw, g.sh);
+            }
+            PAGE_DOWN if st.desk == DeskId::D1Workstation && !st.launcher_open => {
+                st.sel_line = (st.sel_line + g.vis_rows.max(1)).min(total_lines - 1);
+                let _ = ensure_line_visible(st, g.vis_rows);
+                dq.push(g.editor_body_rect(), g.sw, g.sh);
+                dq.push(g.top_c, g.sw, g.sh);
+            }
+            _ => {}
+        }
+        return false;
+    }
+
+    match ev.ascii {
+        b'q' | 27 => {
+            if caps.xray_active() {
+                caps.set_xray(false);
+                dq.mark_full();
+            } else if st.launcher_open {
+                st.launcher_open = false;
+                dq.mark_full();
+            } else if st.direct_fullscreen {
+                st.direct_fullscreen = false;
+                dq.mark_full();
+            } else {
+                return true;
+            }
+        }
+        b' ' | b'/' => {
+            st.launcher_open = !st.launcher_open;
+            if st.launcher_open {
+                caps.set_xray(false);
+            }
+            dq.mark_full();
+        }
+        13 if st.launcher_open => {
+            return execute_launcher_item(st.launcher_sel, m, st, caps, g, dq);
+        }
+        b'i' | b'I' if st.desk == DeskId::D1Workstation && !st.launcher_open && !caps.xray_active() => {
+            st.edit_mode = true;
+            dq.push(g.editor_header_rect(), g.sw, g.sh);
+            dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+            dq.push(g.top_r, g.sw, g.sh);
+        }
+        b'a' if st.desk == DeskId::D1Workstation && !st.launcher_open && !caps.xray_active() => {
+            st.sel_col = (m.lengths[st.sel_line] as usize).min(192);
+            st.edit_mode = true;
+            dq.push(g.editor_header_rect(), g.sw, g.sh);
+            dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+            dq.push(g.top_c, g.sw, g.sh);
+            dq.push(g.top_r, g.sw, g.sh);
+        }
+        b'r' | b'R' if !st.launcher_open && !caps.xray_active() => {
+            request_run_current(m, st, false);
+        }
+        b'1' => {
+            st.desk = DeskId::D1Workstation;
+            st.direct_fullscreen = false;
+            st.launcher_open = false;
+            dq.mark_full();
+        }
+        b'2' => {
+            st.desk = DeskId::D2Studio3D;
+            st.direct_fullscreen = false;
+            st.launcher_open = false;
+            dq.mark_full();
+        }
+        b'3' => return true,
+        b'n' | b'N' if st.desk == DeskId::D1Workstation && !st.launcher_open => {
+            let cur = m.cc.state[LOADED] as usize;
+            let next = if cur == 0 || cur >= APPS.len() { 0 } else { cur };
+            load_file_in_studio(m, st, g, dq, next, 0);
+        }
+        b's' | b'S' => {
+            st.show_timing = !st.show_timing;
+            dq.push(g.top_r, g.sw, g.sh);
+        }
+        b'f' | b'F' => {
+            if st.desk == DeskId::D1Workstation {
+                st.desk = DeskId::D2Studio3D;
+                st.direct_fullscreen = true;
+            } else {
+                st.direct_fullscreen = !st.direct_fullscreen;
+            }
+            st.launcher_open = false;
+            dq.mark_full();
+        }
+        b'a' | b'A' => {
+            st.msaa_ring = true;
+            st.ab_split = false;
+            dq.mark_full();
+        }
+        b'b' | b'B' => {
+            st.msaa_ring = false;
+            st.ab_split = false;
+            dq.mark_full();
+        }
+        b'c' | b'C' => {
+            st.ab_split = !st.ab_split;
+            dq.mark_full();
+        }
+        b'[' | b'k' | b'K' => {
+            if st.launcher_open {
+                st.launcher_sel = if st.launcher_sel == 0 {
+                    LAUNCH_ITEMS.len() - 1
+                } else {
+                    st.launcher_sel - 1
+                };
+                dq.push(g.launcher_rect(), g.sw, g.sh);
+            } else if st.desk == DeskId::D1Workstation {
+                let old = st.sel_line;
+                st.sel_line = st.sel_line.saturating_sub(1);
+                let nlen = (m.lengths[st.sel_line] as usize).min(192);
+                st.sel_col = st.sel_col.min(nlen);
+                if ensure_line_visible(st, g.vis_rows) {
+                    dq.push(g.editor_body_rect(), g.sw, g.sh);
+                } else {
+                    dq.push(g.editor_line_rect(st.scroll_top, old), g.sw, g.sh);
+                    dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+                }
+                dq.push(g.top_c, g.sw, g.sh);
+            } else {
+                st.orbit_phase = st.orbit_phase.wrapping_sub(16);
+                dq.mark_full();
+            }
+        }
+        b']' | b'j' | b'J' => {
+            if st.launcher_open {
+                st.launcher_sel = (st.launcher_sel + 1) % LAUNCH_ITEMS.len();
+                dq.push(g.launcher_rect(), g.sw, g.sh);
+            } else if st.desk == DeskId::D1Workstation {
+                if st.sel_line + 1 < total_lines {
+                    let old = st.sel_line;
+                    st.sel_line += 1;
+                    let nlen = (m.lengths[st.sel_line] as usize).min(192);
+                    st.sel_col = st.sel_col.min(nlen);
+                    if ensure_line_visible(st, g.vis_rows) {
+                        dq.push(g.editor_body_rect(), g.sw, g.sh);
+                    } else {
+                        dq.push(g.editor_line_rect(st.scroll_top, old), g.sw, g.sh);
+                        dq.push(g.editor_line_rect(st.scroll_top, st.sel_line), g.sw, g.sh);
+                    }
+                    dq.push(g.top_c, g.sw, g.sh);
+                }
+            } else {
+                st.orbit_phase = st.orbit_phase.wrapping_add(16);
+                dq.mark_full();
+            }
+        }
+        b'x' | b'X' => {
+            let next = !caps.xray_active();
+            caps.set_xray(next);
+            if next {
+                st.launcher_open = false;
+                if !caps.try_untrusted_request(2, CAP_PIXEL_CAPTURE) {
+                    st.denied_count += 1;
+                }
+            }
+            dq.mark_full();
+        }
+        b't' | b'T' => {
+            if !caps.try_untrusted_request(2, CAP_PIXEL_CAPTURE) {
+                st.denied_count += 1;
+            }
+            if caps.xray_active() {
+                dq.push(g.perms_rect(), g.sw, g.sh);
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+fn log_state(tag: &str, st: &StudioState, perms_open: bool) {
     log_str(tag);
     log_str(" desk=");
     log_str(if st.desk == DeskId::D1Workstation { "code" } else { "3d" });
+    log_str(" edit=");
+    log_dec(st.edit_mode as u64);
     log_str(" launch=");
     log_dec(st.launcher_open as u64);
-    log_str(" timing=");
-    log_dec(st.show_timing as u64);
     log_str(" full=");
     log_dec(st.direct_fullscreen as u64);
     log_str(" perms=");
-    log_dec(st.caps.xray_active() as u64);
-    log_str(" caps0=");
-    log_dec(st.caps.caps_of(0) as u64);
-    log_str(" caps_clerk=");
-    log_dec(st.caps.caps_of(2) as u64);
-    log_str(" audit=");
-    log_dec(st.caps.audit_total());
-    log_str(" denied=");
-    log_dec(st.denied_count);
+    log_dec(perms_open as u64);
+    log_str(" ln=");
+    log_dec((st.sel_line + 1) as u64);
+    log_str(":");
+    log_dec((st.sel_col + 1) as u64);
     log_str(" ptr=");
     log_dec(st.pointer.x() as u64);
     log_str("x");
     log_dec(st.pointer.y() as u64);
+    log_str(" pkts=");
+    log_dec(st.pointer.packets_ok());
+    log_str(" clicks=");
+    log_dec(st.clicks);
+    log_str(" mode=");
+    log_str(if st.last_was_partial { "dirty" } else { "full" });
     log_str(" frame_us=");
     log_dec(st.last_frame_us);
+    log_str(" partial_us=");
+    log_dec(st.last_partial_us);
     log_str(" kstack=");
     log_dec(kstack_high_water());
     log_str("\n");
 }
 
-/// Interactive bare-metal CreateOS Frosted-Glass Studio loop.
-/// Returns `true` if the user triggered Reboot (F12 / Ctrl+Alt+Del), `false` for console return.
+#[inline(never)]
+fn run_studio_slice(
+    rt: &KernelRuntime,
+    m: &mut ConsoleMemory,
+    hz: u64,
+    hv: bool,
+    st: &mut StudioState,
+) -> StudioExit {
+    let gop = rt.info().gop;
+    let geom = StudioGeom::compute(gop.h_res as usize, gop.v_res as usize);
+    let mut caps = init_caps();
+
+    if !st.initialized {
+        let mut init_dq = DirtyQueue::new();
+        init_dq.mark_full();
+        render_dirty_queue(rt, m, st, &caps, &init_dq, hz);
+        st.initialized = true;
+        log_state("STEP16_STUDIO_READY", st, caps.xray_active());
+    } else if st.pending_run_redraw {
+        st.pending_run_redraw = false;
+        let mut post_dq = DirtyQueue::new();
+        apply_run_redraw(m, st, &geom, &mut post_dq);
+        render_dirty_queue(rt, m, st, &caps, &post_dq, hz);
+        log_state("STEP16_STUDIO_FRAME", st, caps.xray_active());
+    }
+
+    let idle_limit = hz.saturating_mul(if hv { 30 } else { 300 });
+    let period = (hz / 1_000_000) * kernel_hal::kbd::POLL_PERIOD_US;
+    let mut last_activity = rdtsc_serialized().raw();
+    let mut target = last_activity.saturating_add(period);
+    let mut clock = boot_guards::MonotonicClock::new(last_activity);
+
+    loop {
+        if m.keys.reboot {
+            return StudioExit::Reboot;
+        }
+        let mut dq = DirtyQueue::new();
+        let mut exit_to_shell = false;
+
+        // 1. Hardware F5 trigger (works in BOTH Insert and Normal modes!)
+        if m.keys.take_studio_f5() {
+            last_activity = rdtsc_serialized().raw();
+            request_run_current(m, st, false);
+        }
+
+        // 2. Keyboard events
+        while !st.want_run {
+            let Some((ev, _, _)) = m.keys.pop() else {
+                break;
+            };
+            last_activity = rdtsc_serialized().raw();
+            if st.edit_mode
+                && st.desk == DeskId::D1Workstation
+                && !st.launcher_open
+                && !caps.xray_active()
+            {
+                handle_insert_key(ev, m, st, &geom, &mut dq);
+            } else if handle_normal_key(ev, m, st, &mut caps, &geom, &mut dq) {
+                exit_to_shell = true;
+                break;
+            }
+        }
+        if exit_to_shell {
+            return StudioExit::Shell;
+        }
+
+        // 3. Verified `aux_ps2` PS/2 touchpad/mouse packets (coalesced per poll!)
+        let old_px = st.pointer.x();
+        let old_py = st.pointer.y();
+        let mut clicked_at: Option<(usize, usize)> = None;
+        while let Some((s, d)) = m.keys.pop_aux() {
+            if let AuxAction::Event(pe) = st.pointer.feed_byte(s, d) {
+                last_activity = rdtsc_serialized().raw();
+                if pe.left_clicked {
+                    clicked_at = Some((pe.x as usize, pe.y as usize));
+                }
+            }
+        }
+        let new_px = st.pointer.x();
+        let new_py = st.pointer.y();
+        if new_px != old_px || new_py != old_py {
+            dq.push(geom.cursor_rect(old_px, old_py), geom.sw, geom.sh);
+            dq.push(geom.cursor_rect(new_px, new_py), geom.sw, geom.sh);
+        }
+        if !st.want_run {
+            if let Some((cx, cy)) = clicked_at {
+                if handle_left_click(cx, cy, m, st, &mut caps, &geom, &mut dq) {
+                    return StudioExit::Shell;
+                }
+            }
+        }
+
+        // Pop this ~1.8 KiB UI stack frame BEFORE compiling/running in Ring 3!
+        if st.want_run {
+            return StudioExit::RunCurrent;
+        }
+
+        // 4. Composite & blit ONLY dirty rectangles (or full frame on mode switches)!
+        if dq.any() {
+            render_dirty_queue(rt, m, st, &caps, &dq, hz);
+            log_state("STEP16_STUDIO_FRAME", st, caps.xray_active());
+        }
+
+        let now = rdtsc_serialized().raw();
+        let _ = clock.observe(now);
+        if now.wrapping_sub(last_activity) >= idle_limit {
+            log_state("STEP16_STUDIO_IDLE", st, caps.xray_active());
+            return StudioExit::Shell;
+        }
+        if now >= target {
+            let _ = m.keys.poll();
+            target = now.saturating_add(period);
+        } else {
+            pause_spin();
+        }
+    }
+}
+
+/// Interactive bare-metal CreateOS Frosted-Glass Studio trampoline (Step 17).
+/// Pops the UI slice stack frame before compiling/running in Ring 3 so `kstack_high_water` stays <= 8,600 B.
+/// Guaranteed single exit point restores `aux_dis=1` cleanly before returning.
 #[inline(never)]
 pub fn run_studio(
     rt: &mut KernelRuntime,
@@ -1590,8 +3175,8 @@ pub fn run_studio(
     start_desk: DeskId,
     _start_light: bool,
 ) -> bool {
-    let g = rt.info().gop;
-    if g.h_res < 800 || g.v_res < 600 || g.h_res > 3840 || g.v_res > 2160 {
+    let gop = rt.info().gop;
+    if gop.h_res < 800 || gop.v_res < 600 || gop.h_res > 3840 || gop.v_res > 2160 {
         log_str("STEP16_STUDIO_SKIP dims\n");
         return false;
     }
@@ -1599,179 +3184,27 @@ pub fn run_studio(
         let _ = load_app_buffer(m, 2);
     }
 
-    let mut st = StudioState::new(start_desk, g.h_res as u16, g.v_res as u16);
-    render_full_frame(rt, m, &mut st, hz);
-    log_state("STEP16_STUDIO_READY", &st);
+    let mut st = StudioState::new(start_desk, gop.h_res as u16, gop.v_res as u16);
+    if m.cc.state[LOADED] == 3 {
+        st.sel_line = 16;
+    }
 
-    let idle_limit = hz.saturating_mul(if hv { 30 } else { 300 });
-    let period = (hz / 1_000_000) * kernel_hal::kbd::POLL_PERIOD_US;
-    let mut last_activity = rdtsc_serialized().raw();
-    let mut target = last_activity.saturating_add(period);
-    let mut clock = boot_guards::MonotonicClock::new(last_activity);
-    let vis_rows = ((g.v_res as usize).saturating_sub(150)) / 28;
+    // Enable polled PS/2 AUX capture strictly while inside Studio; disabled unconditionally on exit!
+    m.keys.enable_aux_studio(hz);
 
-    loop {
-        if m.keys.reboot {
-            log_state("STEP16_STUDIO_EXIT", &st);
-            return true;
-        }
-        let mut dirty = false;
-        while let Some((ev, _, _)) = m.keys.pop() {
-            last_activity = rdtsc_serialized().raw();
-            let total_lines = (m.cc.state[LINES] as usize).max(1).min(128);
-            match ev.ascii {
-                b'q' | 27 => {
-                    if st.caps.xray_active() {
-                        st.caps.set_xray(false);
-                        dirty = true;
-                    } else if st.launcher_open {
-                        st.launcher_open = false;
-                        dirty = true;
-                    } else if st.direct_fullscreen {
-                        st.direct_fullscreen = false;
-                        dirty = true;
-                    } else {
-                        log_state("STEP16_STUDIO_EXIT", &st);
-                        return false;
-                    }
-                }
-                b' ' | b'/' => {
-                    st.launcher_open = !st.launcher_open;
-                    if st.launcher_open {
-                        st.caps.set_xray(false);
-                    }
-                    dirty = true;
-                }
-                13 if st.launcher_open => {
-                    st.launcher_open = false;
-                    match st.launcher_sel % LAUNCH_ITEMS.len() {
-                        0 => { let _ = load_app_buffer(m, 2); st.desk = DeskId::D1Workstation; st.sel_line = 16; st.scroll_top = 0; }
-                        1 => { let _ = load_app_buffer(m, 5); st.desk = DeskId::D1Workstation; st.sel_line = 0; st.scroll_top = 0; }
-                        2 => { let _ = load_app_buffer(m, 1); st.desk = DeskId::D1Workstation; st.sel_line = 0; st.scroll_top = 0; }
-                        3 => { let _ = load_app_buffer(m, 3); st.desk = DeskId::D1Workstation; st.sel_line = 0; st.scroll_top = 0; }
-                        4 => { st.desk = DeskId::D2Studio3D; st.direct_fullscreen = true; }
-                        5 => { st.caps.set_xray(true); }
-                        _ => { log_state("STEP16_STUDIO_EXIT", &st); return false; }
-                    }
-                    dirty = true;
-                }
-                b'1' => {
-                    st.desk = DeskId::D1Workstation;
-                    st.direct_fullscreen = false;
-                    st.launcher_open = false;
-                    dirty = true;
-                }
-                b'2' => {
-                    st.desk = DeskId::D2Studio3D;
-                    st.direct_fullscreen = false;
-                    st.launcher_open = false;
-                    dirty = true;
-                }
-                b'3' => {
-                    log_state("STEP16_STUDIO_EXIT", &st);
-                    return false;
-                }
-                b'n' | b'N' => {
-                    if st.desk == DeskId::D1Workstation {
-                        let cur = m.cc.state[LOADED] as usize;
-                        let next = if cur == 0 || cur >= APPS.len() { 0 } else { cur };
-                        let _ = load_app_buffer(m, next);
-                        st.sel_line = 0;
-                        st.scroll_top = 0;
-                        dirty = true;
-                    }
-                }
-                b's' | b'S' => {
-                    st.show_timing = !st.show_timing;
-                    dirty = true;
-                }
-                b'f' | b'F' => {
-                    if st.desk == DeskId::D1Workstation {
-                        st.desk = DeskId::D2Studio3D;
-                        st.direct_fullscreen = true;
-                    } else {
-                        st.direct_fullscreen = !st.direct_fullscreen;
-                    }
-                    st.launcher_open = false;
-                    dirty = true;
-                }
-                b'a' | b'A' => {
-                    st.msaa_ring = true;
-                    st.ab_split = false;
-                    dirty = true;
-                }
-                b'b' | b'B' => {
-                    st.msaa_ring = false;
-                    st.ab_split = false;
-                    dirty = true;
-                }
-                b'c' | b'C' => {
-                    st.ab_split = !st.ab_split;
-                    dirty = true;
-                }
-                b'[' | b'k' | b'K' => {
-                    if st.launcher_open {
-                        st.launcher_sel = if st.launcher_sel == 0 { LAUNCH_ITEMS.len() - 1 } else { st.launcher_sel - 1 };
-                    } else if st.desk == DeskId::D1Workstation {
-                        st.sel_line = st.sel_line.saturating_sub(1);
-                        if st.sel_line < st.scroll_top {
-                            st.scroll_top = st.sel_line;
-                        }
-                    } else {
-                        st.orbit_phase = st.orbit_phase.wrapping_sub(16);
-                    }
-                    dirty = true;
-                }
-                b']' | b'j' | b'J' => {
-                    if st.launcher_open {
-                        st.launcher_sel = (st.launcher_sel + 1) % LAUNCH_ITEMS.len();
-                    } else if st.desk == DeskId::D1Workstation {
-                        if st.sel_line + 1 < total_lines {
-                            st.sel_line += 1;
-                            if vis_rows > 0 && st.sel_line >= st.scroll_top + vis_rows {
-                                st.scroll_top = st.sel_line + 1 - vis_rows;
-                            }
-                        }
-                    } else {
-                        st.orbit_phase = st.orbit_phase.wrapping_add(16);
-                    }
-                    dirty = true;
-                }
-                b'x' | b'X' => {
-                    let next = !st.caps.xray_active();
-                    st.caps.set_xray(next);
-                    if next {
-                        st.launcher_open = false;
-                        if !st.caps.try_untrusted_request(2, CAP_PIXEL_CAPTURE) {
-                            st.denied_count += 1;
-                        }
-                    }
-                    dirty = true;
-                }
-                b't' | b'T' => {
-                    if !st.caps.try_untrusted_request(2, CAP_PIXEL_CAPTURE) {
-                        st.denied_count += 1;
-                    }
-                    dirty = true;
-                }
-                _ => {}
+    let reboot_req = loop {
+        match run_studio_slice(rt, m, hz, hv, &mut st) {
+            StudioExit::Shell => break false,
+            StudioExit::Reboot => break true,
+            StudioExit::RunCurrent => {
+                st.want_run = false;
+                compile_and_run_studio(rt, m, hz, st.file_modified, &mut st.run_res);
+                st.pending_run_redraw = true;
             }
         }
-        if dirty {
-            render_full_frame(rt, m, &mut st, hz);
-            log_state("STEP16_STUDIO_FRAME", &st);
-        }
-        let now = rdtsc_serialized().raw();
-        let _ = clock.observe(now);
-        if now.wrapping_sub(last_activity) >= idle_limit {
-            log_state("STEP16_STUDIO_IDLE", &st);
-            return false;
-        }
-        if now >= target {
-            let _ = m.keys.poll();
-            target = now.saturating_add(period);
-        } else {
-            pause_spin();
-        }
-    }
+    };
+
+    m.keys.disable_aux_studio(hz);
+    log_state("STEP16_STUDIO_EXIT", &st, false);
+    reboot_req
 }

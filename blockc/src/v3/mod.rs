@@ -1,52 +1,33 @@
-//! Host-only blang. The guest consumes the generated data table.
+//! Host adapters, differential packing and independent references for blang.
 use block_emit_v3_sem as frame;
 use block_ir_v3::{
-    self as ir, BinOpV1 as Bin, ElemTypeV3 as Width, LayoutV3, OpV3 as Op, RedOp, Source,
-    Statement, UnOpV1 as Un,
+    self as ir, BinOpV1 as Bin, LayoutV3, OpV3 as Op, Source, Statement, UnOpV1 as Un,
 };
-use std::collections::BTreeMap;
+#[forbid(unsafe_code)]
+#[path = "../../../kernel/core/src/blang_v3_front/mod.rs"]
+mod front;
+use front::Ty;
+use Ty::*;
 mod apps;
 mod checks;
 mod lower;
 mod oracle;
 mod reference;
-mod syntax;
 mod soldiers;
-pub fn emit_soldiers(path: &str) -> Result<()> { soldiers::generate(Some(path)) }
+#[cfg(test)]
+#[path = "../../tests/stage14.rs"]
+mod stage14;
+#[cfg(test)]
+mod syntax;
+pub fn emit_soldiers(path: &str) -> Result<()> {
+    soldiers::generate(Some(path))
+}
 type Result<T> = std::result::Result<T, String>;
 fn ensure(ok: bool, why: &str) -> Result<()> {
     if ok {
         Ok(())
     } else {
         Err(why.into())
-    }
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-enum Ty {
-    Long,
-    Fixed,
-    Word,
-    Byte,
-}
-use Ty::*;
-impl Ty {
-    fn width(self) -> Width {
-        match self {
-            Long | Fixed => Width::I64,
-            Word => Width::U32,
-            Byte => Width::U8,
-        }
-    }
-    fn bytes(self) -> usize {
-        match self {
-            Long | Fixed => 8,
-            Word => 4,
-            Byte => 1,
-        }
-    }
-    fn index(self) -> bool {
-        matches!(self, Word | Long)
     }
 }
 #[derive(Clone)]
@@ -67,23 +48,6 @@ struct Program {
     ops: Vec<Node>,
 }
 impl Program {
-    fn new(name: String) -> Self {
-        Self {
-            name,
-            layout: LayoutV3 {
-                elem: [Width::I64; 32],
-                cap: [0; 32],
-                ro: 0,
-                rw: 0,
-            },
-            names: std::array::from_fn(|_| String::new()),
-            types: [Long; 32],
-            tables: vec![],
-            carry: vec![],
-            outputs: 0,
-            ops: vec![],
-        }
-    }
     fn ro(&self) -> usize {
         self.layout.ro.count_ones() as usize
     }
@@ -118,43 +82,45 @@ struct Image {
 struct Compiled {
     p: Program,
     images: Vec<Image>,
+    window_cut: bool,
 }
+
+// Embedded and suite programs must agree with the original greedy packer
+// on every byte and boundary. Interactive files can also use window cuts.
 fn compile(source: &str) -> Result<Compiled> {
-    let p = lower::lower(source)?;
-    let stmts = p.stmts();
-    let v = frame::pack_program_v3(&p.layout, &stmts).ok_or("chunk budget or verification")?;
-    let mut images = Vec::new();
-    for i in 0..v.count {
-        let c = v.chunks[i].as_ref().ok_or("missing chunk")?;
-        let bytes = c.as_bytes();
-        let report = validator_v2::validate_block_v2(bytes, 512).map_err(|_| "validator_v2")?;
-        let end = v.cuts[i + 1];
+    let c = lower::translate(source)?;
+    ensure(!c.window_cut, "window_cut=1")?;
+    let stmts = c.p.stmts();
+    let v = frame::pack_program_v3(&c.p.layout, &stmts).ok_or("packer acceptance mismatch")?;
+    ensure(v.count == c.images.len() && v.cuts[0] == 0, "chunk count")?;
+    for (i, image) in c.images.iter().enumerate() {
+        let old = v.chunks[i].as_ref().ok_or("missing chunk")?;
         ensure(
-            report.insn_count == c.count()
-                && report.byte_len == bytes.len()
-                && bytes.len() <= 4096
-                && frame::s1_packed(bytes, &stmts[v.cuts[i]..end]) == block_emit_v3_ops::Gate::Pass,
+            old.as_bytes() == image.bytes
+                && old.count() == image.count
+                && v.cuts[i + 1] == image.end,
+            "packer byte or boundary mismatch",
+        )?;
+        ensure(
+            frame::s1_packed(&image.bytes, &stmts[v.cuts[i]..image.end])
+                == block_emit_v3_ops::Gate::Pass,
             "S1 v3",
         )?;
-        images.push(Image {
-            bytes: bytes.to_vec(),
-            count: c.count(),
-            end,
-        });
     }
-    Ok(Compiled { p, images })
+    Ok(c)
 }
 fn describe(c: &Compiled) {
     let p = &c.p;
     println!(
-        "[V3] {} RO={} RW={} R={} S={} pool={} chunks={}/8",
+        "[V3] {} RO={} RW={} R={} S={} pool={} chunks={}/8 window_cut={}",
         p.name,
         p.ro(),
         p.rw(),
         p.ro() + p.rw(),
         p.snapshot(),
         2 * p.snapshot() + p.rw(),
-        c.images.len()
+        c.images.len(),
+        u8::from(c.window_cut)
     );
     for (i, img) in c.images.iter().enumerate() {
         println!(
@@ -169,7 +135,7 @@ pub fn file(args: &[String]) -> Result<()> {
     let [path] = args else {
         return Err("compile-v3 <source.block>".into());
     };
-    let c = compile(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)?;
+    let c = lower::translate(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)?;
     oracle::SpecTypeOracleV3::verify(&c)?;
     describe(&c);
     Ok(())

@@ -743,4 +743,89 @@ pub proof fn lemma_image(c:Chunk,a:Seq<MachInst>)
     ensures accepted(c.bytes()), listing(c.bytes(),a,c.starts()),
 { }
 
+// Reuse caller storage. Only the returned prefix is a listing.
+pub fn assemble_into(code:&[MachInst],pc:&mut [usize;513],buf:&mut [u8;4096])
+    -> (out:Option<(usize,BlockReport)>)
+    ensures out.is_some() ==> ({
+        let (len,rep)=out.unwrap();
+        &&& 1<=code.len()<=512 && 2<=len<=4096
+        &&& listing(final(buf)@.take(len as int),code@,final(pc)@)
+        &&& accepted(final(buf)@.take(len as int))
+        &&& !rep.uses_avx2
+    }),
+{
+    pc[0]=0;
+    let m=code.len();
+    if m==0 || m>512 { return None; }
+    let mut k=0usize;
+    while k<m
+        invariant 1<=m<=512, m==code.len(), k<=m, pc@[0]==0, pc@[k as int]<=4096,
+            forall|j:int| 0<=j<k ==> (#[trigger] pc@[j+1] == pc@[j]+width(code@[j])
+                && 2<=width(code@[j])<=10 && pc@[j+1]<=4096 && operands(code@[j])
+                && (code@[j]==MachInst::Ud2 <==> j==m-1)),
+        decreases m-k,
+    {
+        let i=code[k];
+        if !well_formed(i) || matches!(i,MachInst::Ud2)!=(k==m-1) {return None;}
+        let n=pc[k]+encode(i,0).n;
+        if n>4096 {return None;}
+        pc[k+1]=n;
+        k+=1;
+    }
+    let len=pc[m];
+    assert(pc@[(m-1)+1]==pc@[m-1]+width(code@[m-1]));
+    if len<2 || len>4096 {return None;}
+    k=0;
+    while k<m
+        invariant 1<=m<=512, m==code.len(), k<=m, pc@[0]==0, 2<=len<=4096, len==pc@[m as int],
+            forall|j:int| 0<=j<m ==> (#[trigger] pc@[j+1] == pc@[j]+width(code@[j])
+                && 2<=width(code@[j])<=10 && pc@[j+1]<=4096 && operands(code@[j])
+                && (code@[j]==MachInst::Ud2 <==> j==m-1)),
+            forall|j:int| 0<=j<k ==> (#[trigger] line(buf@,code@,pc@,j) && pc@[j+1]<=pc@[k as int]),
+        decreases m-k,
+    {
+        let i=code[k];
+        let p=pc[k]; let n=pc[k+1];
+        let rel=match i {
+            MachInst::Near(_,t) | MachInst::Short(_,t) => {
+                if t>=m {return None;}
+                let dst=pc[t];
+                if dst>4096 {return None;}
+                let short=matches!(i,MachInst::Short(_,_));
+                if short && (dst+128<n || dst>n+127) {return None;}
+                if dst>=n { (dst-n) as u32 }
+                else if short { (256+dst-n) as u32 }
+                else { (4294967296u64+dst as u64-n as u64) as u32 }
+            }
+            _ => 0u32,
+        };
+        let q=encode(i,rel);
+        proof {width_constant(i,rel);}
+        let ghost before=buf@;
+        emit_one(buf,p,&q);
+        assert(line(buf@,code@,pc@,k as int));
+        assert forall|j:int| 0<=j<k+1 implies
+            (#[trigger] line(buf@,code@,pc@,j) && pc@[j+1]<=pc@[k+1]) by {
+            if j<k { assert(line(before,code@,pc@,j)); keep(before,buf@,code@,pc@,j,p as int); }
+        }
+        k+=1;
+    }
+    let b=vstd::slice::slice_subrange(buf.as_slice(),0,len);
+    proof {
+        assert forall|j:int| 0<=j<m implies #[trigger] line(b@,code@,pc@,j) by {
+            assert(b@.take(len as int) =~= buf@.take(len as int));
+            assert(line(buf@,code@,pc@,j));
+            keep(buf@,b@,code@,pc@,j,len as int);
+        }
+        lemma_admission(b@,code@,pc@);
+    }
+    let report=match validate_block_v2(b,512) {
+        Ok(r)=>r,
+        Err(_)=>{ assert(false); return None; }
+    };
+    assert(!report.uses_avx2);
+    assert(b@ =~= buf@.take(len as int));
+    Some((len,report))
+}
+
 }

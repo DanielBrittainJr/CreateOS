@@ -1425,7 +1425,8 @@ fn run_pipeline_inner(
     verified_counts.extend(prove_wave(&os_verified_crates[28..31])?);
     verified_counts.extend(prove_wave(&os_verified_crates[31..32])?);
     verified_counts.extend(prove_wave(&os_verified_crates[32..34])?);
-    verified_counts.extend(prove_wave(&os_verified_crates[34..38])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[34..35])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[35..38])?);
     // Publish the grid and tracker before Suite 9c takes its pinned imports.
     verified_counts.extend(prove_wave(&os_verified_crates[38..40])?);
     verified_counts.extend(prove_wave(&os_verified_crates[40..41])?);
@@ -2481,7 +2482,8 @@ fn run_blockc_inner(
     let host_verus_ms = t_host.elapsed().as_millis();
 
     let blockc_src = root.join("blockc").join("src").join("main.rs");
-    let blockc_exe = blockc_out_dir.join("blockc.exe");
+    let test_v3 = args == ["test-v3"];
+    let blockc_exe = blockc_out_dir.join(if test_v3 { "stage14-tests.exe" } else { "blockc.exe" });
     // Cache the host binary with the existing checked depfile and output digest
     // machinery. The tests and the independent seed proofs always run live.
     let t_rustc = Instant::now();
@@ -2489,6 +2491,7 @@ fn run_blockc_inner(
         "-C", "opt-level=2", "-D", "warnings"].into_iter().map(String::from).collect();
     let mut inputs = Vec::new();
     collect_rs_recursive(&root.join("blockc/src"), &mut inputs)?;
+    collect_rs_recursive(&root.join("kernel/core/src/blang_v3_front"), &mut inputs)?;
     inputs.push(root.join("kernel/core/src/beat_v1l/soldier_data.rs"));
     inputs.retain(|p| *p != blockc_src);
     for entry in fs::read_dir(root.join("blockc/examples")).map_err(|e| e.to_string())? {
@@ -2512,7 +2515,7 @@ fn run_blockc_inner(
     inputs.extend(lock.verus_host_files.values().filter(|f| {
         f.path.extension().is_some_and(|e| e == "rlib" || e == "dll" || e == "rmeta")
     }).map(|f| f.path.clone()));
-    if allow_cache {
+    if allow_cache && !test_v3 {
         let run = compile_rustc_with_depfile(lock, root, "host-blockc", &blockc_src, &inputs,
             &flags, &[("blockc.exe".into(), blockc_exe.clone())], &blockc_out_dir.join("blockc.d"),
             &cache_dir, Duration::from_secs(120))?;
@@ -2520,6 +2523,7 @@ fn run_blockc_inner(
         println!("  [blockc] rustc {}", if run.cache_hit {"CACHE HIT"} else {"compiled"});
     } else {
         let mut args = vec!["--sysroot".into(), lock.sysroot_dir.to_string_lossy().into_owned()];
+        if test_v3 { args.push("--test".into()); }
         args.extend(flags);
         args.extend([blockc_src.to_string_lossy().into_owned(), "-o".into(), blockc_exe.to_string_lossy().into_owned()]);
         let run = crate::runner::run_command_with_timeout(&lock.rustc_exe()?.path, &args, None,
@@ -2531,9 +2535,12 @@ fn run_blockc_inner(
 
     let t_run = Instant::now();
     let mut run_cmd = std::process::Command::new(&blockc_exe);
-    run_cmd
-        .env("CREATEOS_OBJDUMP", &lock.objdump_exe()?.path)
-        .args(args);
+    run_cmd.env("CREATEOS_OBJDUMP", &lock.objdump_exe()?.path);
+    if test_v3 {
+        run_cmd.args(["--nocapture", "--test-threads=1"]);
+    } else {
+        run_cmd.args(args);
+    }
     let run_status = run_cmd
         .status()
         .map_err(|e| format!("failed to run {}: {e}", blockc_exe.display()))?;
@@ -2957,7 +2964,7 @@ fn print_usage() {
          \x20 build [--no-qemu] [--crimson-test]\n\
          \x20 probe-m1b [--no-qemu]\n\
          \x20 spike-ring3 [--no-qemu]\n\
-         \x20 blockc [verify|inspect|bench|all|emit-kernel-blobs <out_rs>|emit-v2-blobs <out_rs>|emit-kernel-tables <v1_rs> <v2_rs> [v3_rs]|check-v3|compile-v3 <file>|emit-v3-blobs <out_rs>]\n\
+         \x20 blockc [verify|inspect|bench|all|emit-kernel-blobs <out_rs>|emit-v2-blobs <out_rs>|emit-kernel-tables <v1_rs> <v2_rs> [v3_rs]|check-v3|test-v3|compile-v3 <file>|emit-v3-blobs <out_rs>]\n\
          \x20 seed-check <crate> [--seeds 0,1,2,3,4]\n\
          \x20 verify-step <crate> [--fresh]\n\
          \x20 check-trust <file> [--allow a,b] [--max-asm-lines N] [--ban-std]\n\

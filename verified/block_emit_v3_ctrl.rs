@@ -311,4 +311,43 @@ pub fn append(b:&mut Tape,l:&LayoutV3,s:Statement) -> (ok:bool)
     true
 }
 
+pub fn append_into(b:&mut Tape,a:&mut Tape,l:&LayoutV3,s:Statement) -> (ok:bool)
+    ensures ok ==> (!final(b).bad && final(b).n<=512 &&
+        certified(l,s,old(b).n as int) &&
+        final(b).trace()==old(b).trace()+code(l,s,old(b).n as int)),
+{
+    proof {reveal(certified);reveal(code);}
+    if b.bad || b.n>512 || !block_ir_v3::statement_wf(l,s) {return false;}
+    let start=b.n;
+    let p=start+if matches!(s,Statement::Loop(_)) {13usize} else {0usize};
+    if p>=512 {return false;}
+    a.reset(p);
+    assert(a.trace() =~= Seq::new(p as nat,|_:int|Ud2));
+    match s {
+        Statement::Straight(o)=>append_op(a,l,o),
+        Statement::Sort(t)=>append_heap(a,l,t),
+        Statement::Loop(t)=>append_body(a,l,t),
+    }
+    if a.bad || a.n>512 || a.n<=p || !check_body(a,p) {return false;}
+    let xs=vstd::slice::slice_subrange(a.ins.as_slice(),p,a.n);
+    assert(xs@ =~= a.trace().skip(p as int));
+    assert(xs@==inner(l,s,p as int));
+    if let Statement::Loop(t)=s {
+        let exit=a.n+1;
+        b.put(&[Lit(A,t.fuel as i64), Stack(true,A,80),
+            block_emit_v3_ops::reg(true,A,t.cond_reg), Imm(Cmp,A,0), Near(Eq,exit),
+            Stack(false,A,80), Imm(Cmp,A,0), Near(Ne,start+11),
+            Lit(A,1), Mem(true,A,PAGE,8), Near(Always,exit),
+            Imm(Sub,A,1), Stack(true,A,80)]);
+        b.put(xs);
+        b.add1(Near(Always,start+2));
+        if b.bad || b.n>512 {return false;}
+        assert(b.trace() =~= old(b).trace()+code(l,s,start as int));
+    } else {
+        b.put(xs);
+        if b.bad || b.n>512 {return false;}
+    }
+    true
+}
+
 }

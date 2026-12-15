@@ -146,7 +146,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 64] = [
+const CANARIES: [Canary; 68] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -720,6 +720,27 @@ const CANARIES: [Canary; 64] = [
         target: "pixel_offset", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("pixel_offset", "self.y_off + r as u32*self.ch + gy", "r as u32*self.ch + gy")],
     },
+    Canary {
+        name: "S14-N1", krate: "block_emit_v3_ctrl", deps: CTRL_V3_DEPS, scope: None,
+        target: "append_into", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("append_into", "!block_ir_v3::statement_wf(l,s)", "false")],
+    },
+    Canary {
+        name: "S14-N2", krate: "block_emit_v3_isa", deps: ISA_V3_DEPS, scope: None,
+        target: "assemble_into", diagnostic: "invariant not satisfied", auxiliary: 2,
+        edits: &[("assemble_into", "matches!(i,MachInst::Ud2)!=(k==m-1)", "false")],
+    },
+    Canary {
+        name: "S14-N3", krate: "block_emit_v3_sem", deps: SEM_V3_DEPS, scope: None,
+        target: "pack_chunk_into", diagnostic: "invariant not satisfied", auxiliary: 1,
+        edits: &[("pack_chunk_into", "if !block_emit_v3_ctrl::append_into(b,tmp,l,p[i]) {return None;}",
+            "block_emit_v3_ctrl::append_into(b,tmp,l,p[i]);")],
+    },
+    Canary {
+        name: "S14-N4", krate: "block_emit_v3_ctrl", deps: CTRL_V3_DEPS, scope: None,
+        target: "append_into", diagnostic: "assertion failed", auxiliary: 0,
+        edits: &[("append_into", "Mem(true,A,PAGE,8), ", "")],
+    },
 ];
 
 // Cross-repo comparison runs in locks_step13.py. Keep the pinned copies
@@ -787,9 +808,10 @@ fn scoped_mutations(
     let (early, late) = trials.split_at_mut(split);
     for wave in [early, late] {
         wave.sort_by_key(|(m, _)| match m.krate {
-            "block_emit_v1" | "system_isolation_v1" => 0,
+            "block_emit_v1" | "system_isolation_v1" | "system_isolation_v2" => 0,
             "block_emit_v2_ops" | "block_rewrite_v2" | "validator_v2" => 1,
             "block_ir_v2" | "beat_pub_v2" | "block_q16_v2" => 2,
+            "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" => 3,
             "kbd_ps2" if m.target == "init_step" => 3,
             "kbd_ps2" | "sha256_stream" | "airlock_pack" => 4,
             _ => 5,
@@ -801,7 +823,7 @@ fn scoped_mutations(
     // pinned through the join, and restore queue order before grading.
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<String>, PathBuf)>();
     let jobs = std::sync::Mutex::new(rx);
-    let workers = std::thread::available_parallelism().map_or(8, |n| n.get().min(16));
+    let workers = std::thread::available_parallelism().map_or(8, |n| n.get().min(24));
     let runs = std::thread::scope(|scope| -> Result<Vec<_>, String> {
         let mut handles = Vec::new();
         for _ in 0..workers {

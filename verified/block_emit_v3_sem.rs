@@ -394,4 +394,133 @@ pub proof fn lemma_packed_r3(c:Chunk,l:&LayoutV3,p:Seq<Statement>,k:int)
     else {assert(!flag_store(leave()[k-a.len()]));}
 }
 
+pub open spec fn framed_raw(bytes:Seq<u8>,pc:Seq<usize>,l:&LayoutV3,p:Seq<Statement>) -> bool {
+    &&& p.len()>0 && bytes.len()<=4096
+    &&& block_emit_v3_isa::listing(bytes,machine(l,p),pc)
+    &&& block_emit_v3_isa::accepted(bytes)
+    &&& valid_prefix(l,p,p.len() as int)
+}
+
+fn begin_into(b:&mut Tape)
+    ensures !final(b).bad,final(b).n==12,final(b).trace()==entry(),
+{
+    b.reset(0);
+    b.put(&[Imm(Sub,SP,88),Stack(true,BX,0),Stack(true,BP,8),Stack(true,SI,16),
+        Stack(true,DI,24),Stack(true,I,32),Stack(true,N,40),Stack(true,V,48),
+        Stack(true,PAGE,56),Stack(true,C,64),Stack(true,D,72),Mem(false,PAGE,C,128)]);
+    assert(b.trace() =~= entry());
+}
+
+pub fn s1_packed_with(bytes:&[u8],p:&[Statement],flat:&mut [OpV3;512]) -> Gate {
+    let mut n=0usize;
+    let mut i=0usize;
+    while i<p.len()
+        invariant i<=p.len(), n<=512, flat@.take(n as int)==self::flat(p@,i as int),
+        decreases p.len()-i,
+    {
+        match p[i] {
+            Statement::Straight(o)=>{
+                if n==512 {return Gate::Missing;}
+                flat[n]=o;
+                n+=1;
+                assert(flat@.take(n as int) =~= self::flat(p@,i+1));
+            },
+            Statement::Loop(t)=>{
+                if t.body.len()>512-n {return Gate::Missing;}
+                n=extend(flat,n,t.body);
+            },
+            Statement::Sort(_)=>{},
+        }
+        i+=1;
+    }
+    block_emit_v3_ops::s1_v3(bytes,vstd::slice::slice_subrange(flat.as_slice(),0,n))
+}
+
+pub fn plan_into(l:&LayoutV3,p:&[Statement],b:&mut Tape,tmp:&mut Tape) -> (n:usize)
+    ensures n<=p.len(),
+{
+    begin_into(b);
+    let mut n=0usize;
+    let mut cost=56usize; // ten 5-byte restores, add rsp, ud2
+    let mut k=0usize;
+    while n<p.len()
+        invariant n<=p.len(), !b.bad,b.n<=500, k<=512,cost<=4096,
+        decreases p.len()-n,
+    {
+        if !block_emit_v3_ctrl::append_into(b,tmp,l,p[n]) || b.n>500 {return n;}
+        while k<b.n
+            invariant n<p.len(),b.n<=500,k<=512,cost<=4096,
+            decreases b.n-k,
+        {
+            let size=block_emit_v3_isa::encode(b.ins[k],0).n;
+            if size>4096-cost {return n;}
+            cost+=size;
+            k+=1;
+        }
+        n+=1;
+    }
+    n
+}
+
+pub fn pack_chunk_into(l:&LayoutV3,p:&[Statement],b:&mut Tape,tmp:&mut Tape,flat:&mut [OpV3;512],
+    pc:&mut [usize;513],buf:&mut [u8;4096]) -> (out:Option<(usize,validator::BlockReport)>)
+    ensures out.is_some() ==> framed_raw(final(buf)@.take(out.unwrap().0 as int),final(pc)@,l,p@),
+{
+    if p.len()==0 {return None;}
+    begin_into(b);
+    let mut i=0usize;
+    while i<p.len()
+        invariant i<=p.len(),p.len()>0,!b.bad,b.n<=512,b.trace()==prefix(l,p@,i as int),
+            valid_prefix(l,p@,i as int),
+        decreases p.len()-i,
+    {
+        if !block_emit_v3_ctrl::append_into(b,tmp,l,p[i]) {return None;}
+        i+=1;
+    }
+    b.put(&[Stack(false,D,72),Stack(false,C,64),Stack(false,PAGE,56),Stack(false,V,48),
+        Stack(false,N,40),Stack(false,I,32),Stack(false,DI,24),Stack(false,SI,16),
+        Stack(false,BP,8),Stack(false,BX,0),Imm(Add,SP,88),Ud2]);
+    if b.bad || b.n>512 {return None;}
+    let code=vstd::slice::slice_subrange(b.ins.as_slice(),0,b.n);
+    assert(code@ =~= machine(l,p@));
+    let (len,rep)=block_emit_v3_isa::assemble_into(code,pc,buf)?;
+    let bytes=vstd::slice::slice_subrange(buf.as_slice(),0,len);
+    if !matches!(s1_packed_with(bytes,p,flat),Gate::Pass) {return None;}
+    Some((len,rep))
+}
+
+// A public postcondition cannot name the private row-effect model directly.
+// Export its exact value behind a closed spec, without opening the model.
+pub mod raw {
+    use super::*;
+
+    pub closed spec fn run(l:&LayoutV3,st:State,p:Seq<Statement>,n:int) -> Option<State> {
+        super::run(l,st,p,n)
+    }
+
+    // The refinement is for the row-effect model selected by the listing.
+    pub proof fn lemma_raw_refines(bytes:Seq<u8>,pc:Seq<usize>,l:&LayoutV3,st:State,p:Seq<Statement>)
+        requires framed_raw(bytes,pc,l,p),
+        ensures run(l,st,p,p.len() as int)==block_ir_v3::spec_program_v3(l,st,p,p.len() as int),
+    {
+        bridge(l,st,p,p.len() as int);
+    }
+}
+pub use self::raw::lemma_raw_refines;
+
+pub proof fn lemma_raw_r3(bytes:Seq<u8>,pc:Seq<usize>,l:&LayoutV3,p:Seq<Statement>,k:int)
+    requires framed_raw(bytes,pc,l,p),0<=k<machine(l,p).len(),
+    ensures ({
+        let a=machine(l,p);
+        &&& block_emit_v3_isa::line(bytes,a,pc,k)
+        &&& flag_store(a[k]) ==> (from_repeat(l,p,p.len() as int,k)
+            && a[k]==Mem(true,0,PAGE,8) && k>0 && a[k-1]==Lit(0,1))
+    }),
+{
+    let n=p.len() as int;
+    let a=prefix(l,p,n);
+    if k<a.len() {prefix_r3(l,p,n,k);}
+    else {assert(!flag_store(leave()[k-a.len()]));}
+}
+
 }

@@ -1,0 +1,6 @@
+input values: i64[8];
+output doubled: i64[8];
+beat Hello {
+    doubled = values * 2;
+    export reduce_add(doubled);
+}

@@ -1353,4 +1353,27 @@ pub proof fn lemma_chunk_refines(c:Chunk,l:&LayoutV3,m:Seq<i64>,o:OpV3)
 }
 
 
+impl Tape {
+    // Only the prefix is observable through trace. Refill it in place.
+    pub fn reset(&mut self,n:usize)
+        ensures n<=512 ==> (!final(self).bad && final(self).n==n
+                && final(self).trace() =~= Seq::new(n as nat,|_:int|Ud2)),
+            n>512 ==> final(self).bad,
+    {
+        self.bad=n>512;
+        self.n=0;
+        if self.bad {return;}
+        while self.n<n
+            invariant !self.bad,self.n<=n<=512,
+                forall|j:int| 0<=j<self.n ==> #[trigger] self.ins@[j]==Ud2,
+            decreases n-self.n,
+        {
+            let k=self.n;
+            self.ins[k]=Ud2;
+            self.n=k+1;
+        }
+        assert(self.trace() =~= Seq::new(n as nat,|_:int|Ud2));
+    }
+}
+
 }

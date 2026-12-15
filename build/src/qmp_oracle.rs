@@ -945,10 +945,18 @@ impl HostQemuObservation {
         // continues past it. Verify the extension before consuming that prefix.
         let events = if checkpoint == "normal" {
             let count = 3 * soldier_bytes::CHUNKS.len();
-            if events.len() != expected + count {
-                return Err(format!("V1L + soldiers events {}, expected {expected}+{count}",events.len()));
+            if events.len() != expected + count + 1 {
+                return Err(format!("V1L + soldiers + selfhost events {}, expected {expected}+{count}+1",events.len()));
             }
-            let (prior,tail) = events.split_at(expected);
+            let (prior,rest) = events.split_at(expected);
+            let (tail,sort) = rest.split_at(count);
+            let e=sort[0];
+            if e.cpl!=3 || e.cs!=0x33 || e.rcx!=CTX || e.rsp!=RSP || e.vec!=6 || e.err!=0 ||
+                e.cr2.is_some() || e.rdx!=0 || e.ip!=BASE+CASES[12].chunks[0].len() as u64-2 || e.rax!=4096 {
+                return Err(format!("STEP14 sort TCG exit {e:x?}"));
+            }
+            selfhost(self.serial_diag.lines().find(|s|s.starts_with("STEP14_SELFHOST:")).ok_or("missing self-host")?)?;
+            println!("  STEP14 sort TCG CPL=3 UD2 exits=1 scalar=4096");
             for (index,e) in tail.iter().enumerate() {
                 let n = soldier_bytes::CHUNKS.len();
                 let code = soldier_bytes::CHUNKS[index%n];
@@ -1317,7 +1325,7 @@ pub fn run_qemu_with_host_oracle(
     log_stem: &str,
     timeout: Duration,
 ) -> Result<HostQemuObservation, String> {
-    run_observer(lock,out_dir,esp_subdir,log_stem,timeout,None)
+    run_observer(lock,out_dir,esp_subdir,log_stem,timeout,None,None)
 }
 
 #[derive(Clone, Copy)]
@@ -1333,11 +1341,11 @@ impl ConsoleMode {
 }
 
 pub(crate) fn run_console(lock:&ToolLock,out_dir:&Path,esp:&str,stem:&str,mode:ConsoleMode)->Result<(),String> {
-    run_observer(lock,out_dir,esp,stem,Duration::from_secs(70),Some(mode)).map(|_|())
+    run_observer(lock,out_dir,esp,stem,Duration::from_secs(70),Some(mode),None).map(|_|())
 }
 
 fn run_observer(lock:&ToolLock, out_dir:&Path, esp_subdir:&str, log_stem:&str,
-    timeout:Duration, console:Option<ConsoleMode>)->Result<HostQemuObservation,String> {
+    timeout:Duration, console:Option<ConsoleMode>, blang:Option<(&Answers,BlangMode)>)->Result<HostQemuObservation,String> {
     let esp_dir = out_dir.join(esp_subdir);
     let serial_log = out_dir.join(format!("{log_stem}.log"));
     let int_log = out_dir.join(format!("{log_stem}.int.log"));
@@ -1503,7 +1511,11 @@ fn run_observer(lock:&ToolLock, out_dir:&Path, esp_subdir:&str, log_stem:&str,
     if let Some(mode) = console {
         let path=out_dir.join(format!("{log_stem}.ppm"));
         let mut device=ConsoleProbe{mode,tx:&mut writer,rx:&mut reader,log:&serial_log,sent:0,cursor:0};
-        match device.exercise(&path) {
+        let result=match blang {
+            Some((answers,which))=>device.exercise14(&path,answers,which),
+            None=>device.exercise(&path),
+        };
+        match result {
             Ok(n)=>sent=n,
             Err(e)=>{
                 let _=child.kill();
@@ -1629,7 +1641,8 @@ fn run_observer(lock:&ToolLock, out_dir:&Path, esp_subdir:&str, log_stem:&str,
         if !obs.vtd_root_all_zero {return Err(format!("{esp_subdir} missing deny-all root"));}
         println!("  [QMP] {esp_subdir} vtd_root_all_zero=true");
     }
-    if console.is_some() { finish_console(&obs,sent)?; }
+    if let Some((_,which))=blang {finish14(&obs,sent,which)?;}
+    else if console.is_some() { finish_console(&obs,sent)?; }
     Ok(obs)
 }
 
@@ -2161,7 +2174,7 @@ impl ConsoleProbe<'_> {
             self.command("soldiers")?;
             self.wait("STEP12_SOLDIERS: PASS", 4)?;
             let line = self.wait("SOLDIERS10K cached=0 digest16=0x5351 ", 2)?;
-            if number(&line, "kstack")? > 8600 {
+            if !(1..=8336).contains(&number(&line, "kstack")?) {
                 return Err(line);
             }
             println!("  {line}");
@@ -2280,4 +2293,757 @@ fn finish_console(obs: &HostQemuObservation, sent: u64) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+// Standalone host-ABI driver. Reuse blockc's actual Program, translate,
+// compile, original packer and independent application reference. No JIT
+// execution here. The reference runs before launching the guest.
+const BLANG_REFERENCE: &str = r#"
+fn main() -> Result<()> {
+    let hello =
+        std::fs::read_to_string("blockc/examples/hello_v3.block").map_err(|e| e.to_string())?;
+    let mut bad = compile(&hello)?;
+    let stmts = bad.p.stmts();
+    let mut flat = [lower::ZERO; 512];
+    let image = &mut bad.images[0].bytes;
+    let pass = |b: &[u8], f: &mut [Op; 512]| {
+        frame::s1_packed_with(b, &stmts, f) == block_emit_v3_ops::Gate::Pass
+            && validator_v2::validate_block_v2(b, 512).is_ok()
+    };
+    ensure(pass(image, &mut flat), "control image rejected")?;
+    image[0] ^= 0xff;
+    ensure(!pass(image, &mut flat), "bad byte accepted")?;
+    println!("BYTE_CONTROL");
+    for (label, file, case, n) in [
+        ("hello", "hello", None, 1),
+        ("edited", "hello", None, 1),
+        ("engine", "create_engine", Some(0), 3),
+        ("fastcut", "fastcut_play", Some(3), 3),
+        ("search", "fast_search", Some(9), 1),
+        ("sort", "sort4096", Some(12), 1),
+        ("soldiers", "soldiers_10k", None, 0),
+    ] {
+        let mut text = std::fs::read_to_string(format!("blockc/examples/{file}_v3.block"))
+            .map_err(|e| e.to_string())?;
+        if label == "edited" {
+            text = text.replace("* 2", "* 3");
+        }
+        let c = compile(&text)?;
+        let p = &c.p;
+        let mut hashes = Vec::new();
+        for img in &c.images {
+            for word in sha256::sha256_bytes(&img.bytes).words {
+                hashes.extend(word.to_be_bytes());
+            }
+        }
+        let sum = sha256::sha256_bytes(&hashes).words;
+        println!(
+            "CODE {label} {} {} {:08x}{:08x} {}",
+            p.name,
+            c.images.len(),
+            sum[0],
+            sum[1],
+            text.lines().count()
+        );
+        let inputs = || {
+            if let Some(g) = case {
+                reference::inputs(g, &p.layout.cap)
+            } else {
+                std::array::from_fn(|r| {
+                    (0..p.layout.cap[r] as usize)
+                        .map(|i| {
+                            let x = (i + 1000 * r) as i64;
+                            if r >= 16 {
+                                0
+                            } else {
+                                match p.types[r].bytes() {
+                                    1 => x & 255,
+                                    4 => x & 0xffffffff,
+                                    _ => x,
+                                }
+                            }
+                        })
+                        .collect()
+                })
+            }
+        };
+        let mut x = inputs();
+        for beat in 1..=n {
+            let mut mem = vec![0; ir::WORDS];
+            for r in 0..32 {
+                let len = x[r].len();
+                mem[r * 4096..r * 4096 + len].copy_from_slice(&x[r]);
+                mem[ir::ACTIVE + r] = len as i64;
+            }
+            let mut begin = 0;
+            let statements = p.stmts();
+            for img in &c.images {
+                ensure(
+                    ir::eval_program_v3(&p.layout, &mut mem, false, &statements[begin..img.end])
+                        == Some(false),
+                    "host evaluator",
+                )?;
+                begin = img.end;
+            }
+            let (expected, lens, scalar, fuel) = if let Some(g) = case {
+                reference::expected(g, p, &x)
+            } else {
+                let mut answer = x.clone();
+                let multiplier = if label == "hello" { 2 } else { 3 };
+                answer[16] = x[0].iter().map(|i| i * multiplier).collect();
+                (answer, p.layout.cap, 28 * multiplier, false)
+            };
+            ensure(!fuel && scalar == mem[ir::EXPORT], "independent scalar")?;
+            let mut hash = 14695981039346656037u64;
+            for r in 16..16 + p.outputs {
+                let count = lens[r] as usize;
+                ensure(
+                    mem[ir::ACTIVE + r] == count as i64
+                        && mem[r * 4096..r * 4096 + count] == expected[r][..count],
+                    "independent output",
+                )?;
+                for &v in &expected[r][..count] {
+                    hash = (hash ^ v as u64).wrapping_mul(1099511628211);
+                }
+            }
+            let preview = expected[16]
+                .iter()
+                .take((lens[16] as usize).min(8))
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            println!("BEAT {label} {beat} {scalar} {hash:016x} {preview}");
+            let mut next = inputs();
+            for &(r, d) in &p.tables {
+                let r = r as usize;
+                if let Some(d) = d {
+                    let j = d as usize;
+                    ensure(lens[j] == p.layout.cap[r], "table length")?;
+                    next[r].clone_from(&expected[j]);
+                } else {
+                    ensure(p.carry.contains(&(r as u8)), "missing carry")?;
+                    next[r].clone_from(&x[r]);
+                }
+            }
+            x = next;
+        }
+    }
+    Ok(())
+}
+"#;
+
+#[derive(Clone, Debug, PartialEq)]
+struct ExpectedBeat {
+    scalar: i64,
+    digest: String,
+    preview: Vec<i64>,
+}
+#[derive(Debug)]
+pub(crate) struct ExpectedCode {
+    name: String,
+    chunks: u64,
+    sha: String,
+    lines: u64,
+    beats: Vec<ExpectedBeat>,
+}
+type Answers = std::collections::BTreeMap<String, ExpectedCode>;
+
+fn compare_beat(a: &ExpectedBeat, b: &ExpectedBeat) -> Result<(), String> {
+    if a.scalar != b.scalar {
+        return Err("scalar".into());
+    }
+    if a.preview != b.preview {
+        return Err("output".into());
+    }
+    if a.digest != b.digest {
+        return Err("digest".into());
+    }
+    Ok(())
+}
+pub(crate) fn blang_answers(lock: &ToolLock, out: &Path) -> Result<Answers, String> {
+    let root = out.parent().ok_or("missing root")?;
+    let path = root.join("blockc/src/v3");
+    let module = fs::read_to_string(path.join("mod.rs"))
+        .map_err(|e| e.to_string())?
+        .replace("\r\n", "\n");
+    let (imports, _) = module
+        .split_once("#[forbid(unsafe_code)]")
+        .ok_or("blockc imports")?;
+    let (_, types) = module.split_once("type Result<T>").ok_or("blockc types")?;
+    let (body, _) = types.split_once("fn describe(").ok_or("blockc compile")?;
+    let src = out.join("blang_reference.rs");
+    let exe = out.join("blang_reference.exe");
+    let mut code = format!("{imports}\n");
+    for (name, file) in [
+        ("front", root.join("kernel/core/src/blang_v3_front/mod.rs")),
+        ("lower", path.join("lower.rs")),
+        ("reference", path.join("reference.rs")),
+    ] {
+        code.push_str(&format!("#[path={file:?}] mod {name};\n"));
+    }
+    code.push_str(&format!(
+        "use front::Ty;\nuse Ty::*;\ntype Result<T>{body}\n{BLANG_REFERENCE}"
+    ));
+    fs::write(&src, code).map_err(|e| e.to_string())?;
+    let host = out.join("host-verified");
+    let mut args = vec![
+        "--sysroot".into(),
+        lock.sysroot_dir.display().to_string(),
+        "--edition=2021".into(),
+        "-Coverflow-checks=on".into(),
+        "-Copt-level=2".into(),
+        "-Adead-code".into(),
+        format!("-Ldependency={}", host.display()),
+        format!("-Ldependency={}", lock.verus_host_dir.display()),
+    ];
+    for lib in [
+        "block_ir_v3",
+        "block_emit_v3_ctrl",
+        "block_emit_v3_isa",
+        "block_emit_v3_ops",
+        "block_emit_v3_sem",
+        "validator_v2",
+        "sha256",
+    ] {
+        args.extend([
+            "--extern".into(),
+            format!("{lib}={}", host.join(format!("lib{lib}.rlib")).display()),
+        ]);
+    }
+    args.extend([
+        src.display().to_string(),
+        "-o".into(),
+        exe.display().to_string(),
+    ]);
+    let run = crate::runner::run_command_with_timeout(
+        &lock.rustc_exe()?.path,
+        &args,
+        Some(root),
+        &[("RUSTUP_TOOLCHAIN", &lock.toolchain_name)],
+        Duration::from_secs(60),
+    )?;
+    if run.timed_out || run.exit_code != Some(0) {
+        return Err(format!("reference compilation: {}", run.stderr));
+    }
+    let res = crate::runner::run_command_with_timeout(
+        &exe,
+        &[],
+        Some(root),
+        &[],
+        Duration::from_secs(30),
+    )?;
+    if res.timed_out || res.exit_code != Some(0) {
+        return Err(format!(
+            "reference evaluator: {} {}",
+            res.stdout, res.stderr
+        ));
+    }
+    let mut answers = Answers::new();
+    let mut lines = res.stdout.lines();
+    if lines.next() != Some("BYTE_CONTROL") {
+        return Err("missing S14-N8 byte control".into());
+    }
+    for l in lines {
+        let bad = || format!("malformed reference {l}");
+        match l.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["CODE", key, name, count, sha, n] => {
+                if answers
+                    .insert(
+                        key.to_string(),
+                        ExpectedCode {
+                            name: name.to_string(),
+                            chunks: count.parse().map_err(|_| bad())?,
+                            sha: sha.to_string(),
+                            lines: n.parse().map_err(|_| bad())?,
+                            beats: Vec::new(),
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(bad());
+                }
+            }
+            ["BEAT", key, beat, scalar, digest, values] => {
+                let v = &mut answers.get_mut(*key).ok_or_else(bad)?.beats;
+                if beat.parse::<usize>() != Ok(v.len() + 1) {
+                    return Err(bad());
+                }
+                v.push(ExpectedBeat {
+                    scalar: scalar.parse().map_err(|_| bad())?,
+                    digest: digest.to_string(),
+                    preview: values
+                        .split(',')
+                        .map(|s| s.parse().map_err(|_| bad()))
+                        .collect::<Result<_, _>>()?,
+                });
+            }
+            _ => return Err(bad()),
+        }
+    }
+    for (k, n) in [
+        ("hello", 1),
+        ("edited", 1),
+        ("engine", 3),
+        ("fastcut", 3),
+        ("search", 1),
+        ("sort", 1),
+        ("soldiers", 0),
+    ] {
+        if !answers.get(k).is_some_and(|a| {
+            !a.name.is_empty()
+                && (1..=128).contains(&a.lines)
+                && a.beats.len() == n
+                && (1..=8).contains(&a.chunks)
+                && a.sha.len() == 16
+        }) {
+            return Err(format!("missing {k} host answer"));
+        }
+    }
+    let a = &answers["hello"].beats[0];
+    let b = &answers["edited"].beats[0];
+    let mut s = a.clone();
+    s.scalar ^= 1;
+    let mut v = a.clone();
+    v.preview[4] ^= 1;
+    if compare_beat(a, a).is_err()
+        || compare_beat(a, &s) != Err("scalar".into())
+        || compare_beat(a, &v) != Err("output".into())
+        || a.scalar == b.scalar
+        || a.digest == b.digest
+        || answers["hello"].sha == answers["edited"].sha
+    {
+        return Err("S14-N8 comparator control".into());
+    }
+    println!(
+        "PASS [S14-N8] original accepted, scalar/output/chunk mutations rejected\n{}",
+        res.stdout
+    );
+    Ok(answers)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum BlangMode {
+    Release,
+    Invalid,
+    Fault,
+}
+
+pub(crate) fn run_blang(
+    lock: &ToolLock,
+    out: &Path,
+    esp: &str,
+    stem: &str,
+    answers: &Answers,
+    mode: BlangMode,
+) -> Result<(), String> {
+    run_observer(
+        lock,
+        out,
+        esp,
+        stem,
+        Duration::from_secs(100),
+        Some(ConsoleMode::Standard),
+        Some((answers, mode)),
+    )?;
+    Ok(())
+}
+
+fn receipt_value<'a>(line: &'a str, key: &str) -> Result<&'a str, String> {
+    let mut iter = line
+        .split_whitespace()
+        .filter_map(|s| s.strip_prefix(key)?.strip_prefix('='));
+    match (iter.next(), iter.next()) {
+        (Some(v), None) => Ok(v),
+        _ => Err(format!("expected one {key}: {line}")),
+    }
+}
+fn stack14(line: &str) -> Result<(), String> {
+    if !(1..=8600).contains(&number(line, "kstack")?) {
+        return Err(format!("STEP14 stack gate {line}"));
+    }
+    Ok(())
+}
+fn selfhost(line: &str) -> Result<(), String> {
+    if !line.starts_with("STEP14_SELFHOST: PASS compile_us=")
+        || !line.contains(" sha_match=1 neg=OK ")
+        || number(line, "total_us")? > 2_000_000
+        || number(line, "chunks")? != 1
+        || number(line, "scalar")? != 4096
+        || number(line, "pool_free")? != 9
+        || number(line, "pool_free")? != number(line, "pool_before")?
+        || number(line, "v1l_free_before")? != 48
+        || number(line, "v1l_free_after")? != 48
+        || number(line, "compile_us")?.saturating_add(number(line, "run_us")?)
+            > number(line, "total_us")?
+    {
+        return Err(format!("self-host receipt {line}"));
+    }
+    stack14(line)
+}
+fn code14(line: &str, want: &ExpectedCode) -> Result<(), String> {
+    if !line.starts_with("STEP14_COMPILE: OK ")
+        || receipt_value(line, "sha16")? != want.sha
+        || receipt_value(line, "chunks")? != format!("{}/8", want.chunks)
+        || number(line, "window_cut")? != 0
+        || receipt_value(line, "name")? != want.name
+        || number(line, "insns")? == 0
+        || number(line, "bytes")? == 0
+    {
+        return Err(format!("compile {}: {line}", want.name));
+    }
+    for key in ["us", "ro", "rw", "out"] {
+        number(line, key)?;
+    }
+    stack14(line)
+}
+fn match14(
+    line: &str,
+    out: &str,
+    expected: &ExpectedBeat,
+    n: usize,
+    reference: &str,
+) -> Result<(), String> {
+    if !line.starts_with("STEP14_RUN: OK ")
+        || number(line, "beats")? != n as u64
+        || receipt_value(line, "ref")? != reference
+    {
+        return Err(format!("beat {n} ref={reference} {line}"));
+    }
+    stack14(line)?;
+    for key in ["compile_us", "run_us", "smi"] {
+        number(line, key)?;
+    }
+    let values = out
+        .strip_prefix("out[0][0..8] = [")
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| out.to_owned())?;
+    let got = ExpectedBeat {
+        scalar: receipt_value(line, "scalar")?
+            .parse()
+            .map_err(|_| line.to_string())?,
+        digest: receipt_value(line, "digest")?.into(),
+        preview: values
+            .split(", ")
+            .map(|x| x.parse().map_err(|_| out.to_owned()))
+            .collect::<Result<_, _>>()?,
+    };
+    compare_beat(expected, &got)
+        .map_err(|k| format!("beat {n} {k} mismatch: {got:?} expected {expected:?}"))
+}
+
+impl ConsoleProbe<'_> {
+    fn send14(&mut self, key: &str) -> Result<(), String> {
+        self.action(&format!("sendkey {key} 12"))?;
+        self.sent += 1;
+        thread::sleep(Duration::from_millis(38));
+        Ok(())
+    }
+    fn type14(&mut self, text: &str) -> Result<(), String> {
+        for ch in text.chars() {
+            let key = match ch {
+                ' ' => "spc",
+                ':' => "shift-semicolon",
+                ';' => "semicolon",
+                '@' => "shift-2",
+                '{' => "shift-bracket_left",
+                '}' => "shift-bracket_right",
+                '[' => "bracket_left",
+                ']' => "bracket_right",
+                '(' => "shift-9",
+                ')' => "shift-0",
+                '=' => "equal",
+                '+' => "shift-equal",
+                'a'..='z' | '0'..='9' => {
+                    self.send14(&ch.to_string())?;
+                    continue;
+                }
+                _ => return Err(format!("unmapped key {ch}")),
+            };
+            self.send14(key)?;
+        }
+        Ok(())
+    }
+    fn cmd14(&mut self, text: &str) -> Result<(), String> {
+        self.type14(text)?;
+        self.send14("ret")
+    }
+    fn prompt14(&mut self) -> Result<(), String> {
+        self.wait("STEP13_PROMPT", 4).map(|_| ())
+    }
+    fn receipt14(&mut self) -> Result<String, String> {
+        let l = self.wait("STEP14_", 5)?;
+        println!("  {l}");
+        Ok(l)
+    }
+    fn load14(&mut self, key: &str, want: &ExpectedCode) -> Result<(), String> {
+        self.cmd14(&format!("load {key}"))?;
+        let line = self.wait("LOADED ", 3)?;
+        if line != format!("LOADED {key} lines={}", want.lines) {
+            return Err(line);
+        }
+        self.prompt14()
+    }
+    fn compile14(&mut self, key: &str, a: &Answers) -> Result<(), String> {
+        self.load14(key, &a[key])?;
+        self.cmd14("compile")?;
+        code14(&self.receipt14()?, &a[key])?;
+        self.prompt14()
+    }
+    fn edit14(&mut self, insert: &str) -> Result<(), String> {
+        self.cmd14("edit")?;
+        self.wait("EDIT_NORMAL key=28 row=0 col=0 ", 2)?;
+        self.type14("jjj")?;
+        if insert.is_empty() {
+            self.send14("end")?;
+            self.type14("hhxi3")?;
+        } else {
+            self.type14("i")?;
+            self.type14(insert)?;
+        }
+        self.send14("esc")?;
+        self.cmd14(":q")?;
+        self.wait("EDIT_EXIT_OK ", 3)?;
+        self.prompt14()
+    }
+    fn run14(&mut self, want: &ExpectedCode, edited: bool, beats: usize) -> Result<(), String> {
+        if beats == 1 {
+            self.cmd14("run")?;
+        } else {
+            self.cmd14(&format!("live {beats}"))?;
+        }
+        if edited {
+            code14(&self.receipt14()?, want)?;
+        }
+        for n in 1..=beats {
+            let row = self.receipt14()?;
+            let out = self.wait("out[", 3)?;
+            println!("  {out}");
+            let expected = &want.beats[n - 1];
+            let reference = if want.name == "Hello" {
+                "NONE"
+            } else if expected == &want.beats[0] {
+                "MATCH"
+            } else {
+                "MISMATCH"
+            };
+            match14(&row, &out, expected, n, reference)?;
+        }
+        self.prompt14()
+    }
+    fn soldiers14(&mut self) -> Result<(), String> {
+        self.cmd14("soldiers")?;
+        self.wait("STEP12_SOLDIERS: PASS", 5)?;
+        let row = self.wait("SOLDIERS10K cached=0 digest16=0x5351 ", 2)?;
+        if !(1..=8336).contains(&number(&row, "kstack")?) {
+            return Err(format!("soldiers stack {row}"));
+        }
+        println!("  {row}");
+        self.prompt14()
+    }
+    fn trace14(&self) -> Result<Vec<TcgException>, String> {
+        let trace =
+            fs::read_to_string(self.log.with_extension("int.log")).map_err(|e| e.to_string())?;
+        let entries: Vec<_> = parse_tcg_int_log(&trace)?
+            .into_iter()
+            .filter(|e| e.cpl == 3)
+            .collect();
+        if entries.is_empty() {
+            return Err("missing TCG baseline before blang command".into());
+        }
+        Ok(entries)
+    }
+    fn exercise14(&mut self, shot: &Path, a: &Answers, which: BlangMode) -> Result<u64, String> {
+        use BlangMode::*;
+        let boot = self.wait("STEP14_SELFHOST:", 27)?;
+        println!("  {boot}");
+        selfhost(&boot)?;
+        self.wait("STEP13_CONSOLE_READY kbd=polled mode=ready ccb_irq1=0 ccb_irq12=0 aux_dis=1 xlat=1 cols=128 rows=38 pitch=1280 fmt=1 ",2)?;
+        self.action("sendkey shift 40")?;
+        self.wait("STEP13_CONSOLE_INTERACTIVE", 2)?;
+        thread::sleep(Duration::from_millis(90));
+        self.cmd14("apps")?;
+        for key in ["hello", "sort", "engine", "fastcut", "search", "soldiers"] {
+            self.wait(&format!("{key} lines={}", a[key].lines), 2)?;
+        }
+        self.prompt14()?;
+        self.compile14("hello", a)?;
+        if which != Release {
+            let start = self.trace14()?.len();
+            self.cmd14("run")?;
+            let row = self.receipt14()?;
+            self.prompt14()?;
+            stack14(&row)?;
+            let trace = self.trace14()?;
+            let events = trace.get(start..).ok_or("trace truncated")?;
+            if !row.starts_with("STEP14_RUN_ERR ")
+                || number(&row, "uninstalled")? != 1
+                || number(&row, "audit")? != 1
+            {
+                return Err(row);
+            }
+            if which == Invalid {
+                if receipt_value(&row, "kind")? != "Install"
+                    || receipt_value(&row, "reason")? != "Invalid"
+                    || number(&row, "entries")? != 0
+                    || !events.is_empty()
+                {
+                    return Err(format!("N6 {row} TCG={events:?}"));
+                }
+            } else {
+                let [e] = events else {
+                    return Err(format!("N7 TCG {events:?}"));
+                };
+                let cr2 = parse_hex_after(&row, "cr2=0x").ok_or("N7 missing CR2")?;
+                if receipt_value(&row, "kind")? != "Fault"
+                    || number(&row, "vec")? != 14
+                    || number(&row, "err")? & 2 == 0
+                    || number(&row, "entries")? != 1
+                    || number(&row, "withheld")? != 1
+                    || !(BASE + 0x8000..BASE + 0x9000).contains(&cr2)
+                    || e.vec != 14
+                    || e.err != 7
+                    || e.err as u64 != number(&row, "err")?
+                    || e.cr2 != Some(cr2)
+                    || e.ip != BASE + 10
+                    || parse_hex_after(&row, "rip=0x") != Some(e.ip)
+                {
+                    return Err(format!("N7 {row} TCG={e:?}"));
+                }
+            }
+            println!("  variant TCG new CPL3 exits={} {events:x?}", events.len());
+            self.run14(&a["hello"], false, 1)?;
+        } else {
+            self.run14(&a["hello"], false, 1)?;
+            self.edit14("")?;
+            self.run14(&a["edited"], true, 1)?;
+            self.cmd14("inspect")?;
+            self.wait("window_cut=0", 2)?;
+            self.wait("chunk=0 ", 2)?;
+            self.prompt14()?;
+            let file = shot.with_extension("png");
+            let file = file.to_str().ok_or("PNG path")?.replace('\\', "/");
+            self.action(&format!("screendump \"{file}\" -f png"))?;
+            let png = fs::read(&file).map_err(|e| e.to_string())?;
+            if !png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+                || !png.ends_with(b"IEND\xaeB\x60\x82")
+                || png.get(16..24) != Some(&[0, 0, 5, 0, 0, 0, 3, 32][..])
+            {
+                return Err("invalid 1280x800 PNG".into());
+            }
+            println!("  QMP screendump {file}");
+            for (label, insert, msg) in [
+                ("a", "@", "unknown punctuation"),
+                (
+                    "b",
+                    "let b:u8[1]=fill(0);let x=values[b[0]];",
+                    "index width",
+                ),
+                (
+                    "c",
+                    "let c=1;let a:i64[4096]=fill(0);let b:i64[4096]=fill(1);repeat up to 4096 while(c){a=b+1;b=a+2;a=b+3;b=a+4;a=b+5;b=a+6;a=b+7;b=a+8;}",
+                    "Timeout",
+                ),
+            ] {
+                self.edit14(insert)?;
+                let before = self.trace14()?.len();
+                self.cmd14("run")?;
+                let mut row = self.receipt14()?;
+                stack14(&row)?;
+                if label == "c" {
+                    if !row.starts_with("STEP14_COMPILE: OK ") {
+                        return Err(row);
+                    }
+                    row = self.receipt14()?;
+                    if !row.starts_with("STEP14_RUN_ERR kind=Timeout ")
+                        || number(&row, "withheld")? != 1
+                        || number(&row, "uninstalled")? != 1
+                        || number(&row, "audit")? != 1
+                        || number(&row, "entries")? != 1
+                    {
+                        return Err(row);
+                    }
+                    stack14(&row)?;
+                } else if !row.starts_with("STEP14_COMPILE_ERR line=4 col=")
+                    || number(&row, "col")? != if label == "a" { 1 } else { 27 }
+                    || !row.contains(&format!(" msg={msg} "))
+                    || number(&row, "installs")? != 0
+                {
+                    return Err(row);
+                }
+                self.prompt14()?;
+                let trace = self.trace14()?;
+                let extra = trace.get(before..).ok_or("TCG shortened")?;
+                if label == "c" {
+                    if extra.len() != 1 || extra[0].vec != 0x40 || number(&row, "vec")? != 64 {
+                        return Err(format!("N5c missing beat interrupt {extra:x?}"));
+                    }
+                } else if !extra.is_empty() {
+                    return Err(format!("N5{label} unexpected CPL3 entry"));
+                }
+                self.load14("hello", &a["hello"])?;
+                self.edit14("")?;
+                self.run14(&a["edited"], true, 1)?;
+                println!("PASS [S14-N5{label}] {msg} recovered");
+            }
+            self.compile14("engine", a)?;
+            self.run14(&a["engine"], false, 1)?;
+            for key in ["soldiers", "sort", "fastcut", "search"] {
+                self.compile14(key, a)?;
+                if key == "fastcut" {
+                    self.run14(&a[key], false, 3)?;
+                }
+            }
+            self.soldiers14()?;
+            self.run14(&a["search"], false, 1)?;
+            self.soldiers14()?;
+            self.compile14("engine", a)?;
+            self.run14(&a["engine"], false, 3)?;
+        }
+        self.cmd14("reboot")?;
+        Ok(self.sent)
+    }
+}
+
+fn finish14(obs: &HostQemuObservation, sent: u64, which: BlangMode) -> Result<(), String> {
+    let log = &obs.serial_diag;
+    if !obs.shutdown_event_ok
+        || !obs.clean_exit
+        || log.contains("FATAL")
+        || log.contains("PANIC")
+        || log.matches("STEP13_CONSOLE_INTERACTIVE").count() != 1
+        || log.matches("STEP14_SELFHOST:").count() != 1
+        || log.contains("STEP14_SELFHOST: FAIL")
+    {
+        return Err("blang session failure".into());
+    }
+    let mut lines = log.lines();
+    let exit = lines
+        .find(|l| l.starts_with("CONSOLE_REBOOT_CLEAN restore=ok "))
+        .ok_or("blang restore")?;
+    let h = console_hwm(exit)?;
+    if number(exit, "STEP14_KSTACK_HWM")? != h
+        || number(exit, "ring_dropped")? != 0
+        || number(exit, "keys")? != sent
+    {
+        return Err(format!("session receipt expected {sent} {exit}"));
+    }
+    let pool = lines
+        .find(|l| l.starts_with("STEP13_POOL_RETURN "))
+        .ok_or("blang pool")?;
+    if number(pool, "free")? != number(pool, "before")?
+        || number(pool, "before")? != 11
+        || !lines.any(|l| l.starts_with("KERNEL_PT_SWEEP_FINAL: OK "))
+    {
+        return Err(format!("blang reclamation {pool}"));
+    }
+    println!("  {exit}\n  {pool} final_sweep=ok");
+    match which {
+        BlangMode::Release => Ok(()),
+        BlangMode::Invalid => Err(format!(
+            "blang install refused: Invalid entries=0 recovered stack={h}"
+        )),
+        BlangMode::Fault => Err(format!(
+            "blang ring3 fault vec=14 recovered withheld=1 stack={h}"
+        )),
+    }
 }

@@ -4,6 +4,7 @@ mod flagship;
 mod soldier_data;
 mod soldier_bytes;
 mod soldiers;
+pub(crate) mod live;
 pub(crate) use soldiers::run_step12_soldiers_10k;
 pub(super) mod apps;
 mod app_data;

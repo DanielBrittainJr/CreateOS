@@ -4,7 +4,7 @@ use super::app_data::Case;
 use super::*;
 use ElemType::{I64, U32, U8};
 pub(super) type Rows = [[u8; 14]; 7];
-fn value(g: usize, r: usize, i: usize) -> i64 {
+pub(super) fn value(g: usize, r: usize, i: usize) -> i64 {
     let j = i as i64;
     match g {
         0..=2 => match r {

@@ -80,6 +80,18 @@ pub fn sub_halt() -> ! { cpu::panic_halt() }
 #[track_caller]
 #[cold]
 pub fn resumed_halt() -> ! { cpu::panic_halt() }
+#[export_name = "_RNvNtNtCs7uUmbfRqPp3_4core5slice5index16slice_index_fail"]
+#[track_caller]
+#[cold]
+pub fn slice_index_halt(_start: usize, _end: usize, _len: usize) -> ! { cpu::panic_halt() }
+#[export_name = "_RNvNvNtCs7uUmbfRqPp3_4core5slice20copy_from_slice_impl17len_mismatch_fail"]
+#[track_caller]
+#[cold]
+pub fn slice_length_halt(_src: usize, _dst: usize) -> ! { cpu::panic_halt() }
+#[export_name = "_RNvNtNtCs7uUmbfRqPp3_4core9panicking11panic_const23panic_const_div_by_zero"]
+#[track_caller]
+#[cold]
+pub fn div_zero_halt() -> ! { cpu::panic_halt() }
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;

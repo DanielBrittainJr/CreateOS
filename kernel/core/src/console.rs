@@ -9,8 +9,7 @@ use kernel_hal::{
 use term_dirty::{put_run_marked, resize_marked};
 use term_grid::{Cell, BLANK};
 
-const ASCII: &str =
-    r##" !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~"##;
+const ASCII: &str = r##" !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~"##;
 const BG: u32 = 0x09131f;
 const PANEL: u32 = 0x112638;
 const WHITE: u32 = 0xe3eff8;
@@ -117,11 +116,29 @@ struct Console<'a> {
     fence: u64,
 }
 
+fn decimal(bytes: &[u8], max: u32) -> Option<u32> {
+    let mut n = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + (b - 48) as u32;
+        if n > max {
+            return None;
+        }
+    }
+    (n > 0).then_some(n)
+}
 fn glyph(buf: &mut [u32], w: usize, x: usize, y: usize, ch: u8, fg: u32, bg: u32) {
     let glyph = &FONT_8X16[(ch & 127) as usize];
     for (gy, &bits) in glyph.iter().enumerate() {
         let start = (y + gy) * w + x;
-        for (i, p) in buf.get_mut(start..start + 8).unwrap().iter_mut().enumerate() {
+        for (i, p) in buf
+            .get_mut(start..start + 8)
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
             *p = if bits & (128 >> i) != 0 { fg } else { bg };
         }
     }
@@ -143,7 +160,11 @@ impl Console<'_> {
         );
     }
     fn at(&mut self, r: u16, c: u16, s: &str, ink: u16) {
-        for (i, b) in s.bytes().take(self.w.saturating_sub(c) as usize).enumerate() {
+        for (i, b) in s
+            .bytes()
+            .take(self.w.saturating_sub(c) as usize)
+            .enumerate()
+        {
             self.put(r, c + i as u16, b, ink, 1);
         }
     }
@@ -157,7 +178,7 @@ impl Console<'_> {
         self.at(
             5,
             2,
-            "help   info   scroll [n]   soldiers   edit   telemetry   reboot",
+            "help   apps   load <name>   edit   compile   run   live   inspect   soldiers   reboot",
             2,
         );
         self.row = 7;
@@ -249,7 +270,8 @@ impl Console<'_> {
         let w = g.h_res as usize;
         let f = g.pixel_format;
         let m = &mut *self.m;
-        m.tracker.pack_dirty(self.live, self.committed, &mut m.spans);
+        m.tracker
+            .pack_dirty(self.live, self.committed, &mut m.spans);
         let stats = m.sync.plan_frame(&m.meta, &m.spans, &mut m.plan);
         if !stats.ok {
             return;
@@ -266,6 +288,9 @@ impl Console<'_> {
             }
         }
         let mut ticks = 0u64;
+        // The HUD shares the scratch band, so start each frame with a full
+        // clear. Between emitted rows only the rendered prefix can have ink.
+        let mut clear = w;
         for r in 0..self.h {
             let p = m.meta.phys_row(r) as usize;
             #[cfg(not(plant_console_scroll_stale))]
@@ -277,7 +302,14 @@ impl Console<'_> {
             }
             let band = m.band.get_mut(..20 * w).unwrap();
             let bg = color(BG, f);
-            band.fill(bg);
+            if clear == w {
+                band.fill(bg);
+            } else if clear != 0 {
+                for y in 0..20 {
+                    band[y * w..y * w + clear].fill(bg);
+                }
+            }
+            clear = 0;
             // A row band is emitted as one unit, including unchanged cells.
             for c in 0..self.w as usize {
                 let cell = self.committed[p * 512 + c];
@@ -285,6 +317,7 @@ impl Console<'_> {
                 if v == 32 && cell.hl_id != 5 {
                     continue;
                 }
+                clear = (c + 1) * 10;
                 let fg = match cell.hl_id {
                     1 => CYAN,
                     2 => DIM,
@@ -322,12 +355,108 @@ impl Console<'_> {
         self.frames += 1;
     }
 
+    #[inline(never)]
+    fn boot_result(
+        &mut self,
+        mut stage: usize,
+        start: u64,
+        free: usize,
+        before: usize,
+        after: usize,
+    ) {
+        let c = &mut self.m.cc;
+        if before != after
+            || before != self.m.after
+            || free != live::free()
+            || self.m.after + 2 != self.m.before
+        {
+            stage = 9;
+        }
+        c.state[BOOT] = stage as u64;
+        c.state[LOADED] = 0;
+        c.state[DIRTY] = 1;
+        c.state[ERROR] = 0;
+        c.state[live::COUNT] = 0;
+        c.state[LINES] = 1;
+        self.m.lengths.fill(0);
+        self.stack = self.stack.max(kstack_high_water());
+        let elapsed = us(stamp().wrapping_sub(start), self.hz);
+        if stage == 0 {
+            field("STEP14_SELFHOST: PASS compile_us=", c.state[BOOT + 1]);
+            field(" run_us=", c.state[BOOT + 2]);
+            field(" chunks=1 scalar=", c.state[BOOT + 3]);
+            log_str(" sha_match=1 neg=OK");
+        } else {
+            log_str("STEP14_SELFHOST: FAIL stage=");
+            log_str(BOOT_ERRORS[stage]);
+        }
+        field(" kstack=", self.stack);
+        field(" pool_free=", after as u64);
+        field(" pool_before=", before as u64);
+        field(" v1l_free_before=", free as u64);
+        field(" v1l_free_after=", live::free() as u64);
+        field(" total_us=", elapsed);
+        log_str("\n");
+    }
+    fn receipt(&mut self) {
+        let s = &self.m.cc.state;
+        let (stage, compile, run, scalar) =
+            (s[BOOT] as usize, s[BOOT + 1], s[BOOT + 2], s[BOOT + 3]);
+        let mut t = self.line();
+        t.add("BLANG SELF-HOST: ");
+        if stage == 0 {
+            t.val("PASS compile=", compile);
+            t.val("us run=", run);
+            t.val("us chunks=1 scalar=", scalar);
+            t.add(" neg=OK");
+        } else {
+            t.add("FAIL stage=");
+            t.add(BOOT_ERRORS[stage]);
+        }
+        self.paint_line(8, if stage == 0 { 1 } else { 3 });
+    }
+    fn ensure_visible(&mut self) -> bool {
+        let top = self.m.cc.state[TOP] as u16;
+        let next = top.min(self.row).max(self.row.saturating_sub(self.h - 4));
+        if top == next {
+            return false;
+        }
+        self.m.cc.state[TOP] = next as u64;
+        for y in next..next + self.h - 3 {
+            self.draw_line(y);
+        }
+        true
+    }
     fn draw_line(&mut self, y: u16) {
-        let r = y + 2;
+        let top = self.m.cc.state[TOP] as u16;
+        if y < top || y >= top + self.h - 3 || y >= 128 {
+            return;
+        }
+        let r = y - top + 2;
         let len = self.m.lengths[y as usize];
+        let ink = if self.m.cc.state[ERROR] == y as u64 + 1 {
+            3
+        } else {
+            2
+        };
         self.put(r, 0, b' ', 0, self.w as u32);
-        for x in 0..len {
-            self.put(r, x + 2, self.m.lines[y as usize][x as usize], 0, 1);
+        for (i, d) in [100, 10, 1].iter().enumerate() {
+            self.put(r, 1 + i as u16, b'0' + (((y + 1) / d) % 10) as u8, ink, 1);
+        }
+        self.put(r, 5, b'|', ink, 1);
+        let left = if self.row == y {
+            self.col.saturating_sub(self.w - 8)
+        } else {
+            0
+        };
+        for x in left..len.min(self.w - 7 + left) {
+            self.put(
+                r,
+                7 + x - left,
+                self.m.lines[y as usize][x as usize],
+                if ink == 3 { 3 } else { 0 },
+                1,
+            );
         }
         if self.row == y {
             let b = if self.col < len {
@@ -335,7 +464,7 @@ impl Console<'_> {
             } else {
                 b' '
             };
-            self.put(r, self.col + 2, b, 5, 1);
+            self.put(r, 7 + self.col - left, b, 5, 1);
         }
     }
     fn status(&mut self) {
@@ -352,12 +481,13 @@ impl Console<'_> {
     #[inline(never)]
     fn open_editor(&mut self) {
         self.mode = Mode::Normal;
-        self.row = 0;
+        self.row = self.m.cc.state[ERROR].saturating_sub(1).min(127) as u16;
+        self.m.cc.state[TOP] = self.row.saturating_sub(self.h - 4) as u64;
         self.col = 0;
         term_dirty::clear_marked(&mut self.m.meta, &mut self.m.tracker, self.live);
         self.status();
         for i in 0..self.h - 3 {
-            self.draw_line(i);
+            self.draw_line(i + self.m.cc.state[TOP] as u16);
         }
         self.at(
             self.h - 1,
@@ -423,6 +553,7 @@ impl Console<'_> {
                 self.m.lines[y][i] = self.m.lines[y][i + 1];
             }
             self.m.lengths[y] -= 1;
+            self.dirty();
         }
     }
     #[inline(never)]
@@ -431,8 +562,8 @@ impl Console<'_> {
         let y = old as usize;
         let x = self.col as usize;
         let n = self.m.lengths[y] as usize;
-        let cap = (self.w - 4) as usize;
-        let last = (self.h - 4) as usize;
+        let cap = 192;
+        let last = 127;
         // A split or join shifts the occupied suffix by one row. Include
         // the row being vacated, but keep the unchanged blank tail clean.
         let mut tail = last;
@@ -452,6 +583,8 @@ impl Console<'_> {
                     }
                     self.m.lines[y][x] = b;
                     self.m.lengths[y] += 1;
+                    self.dirty();
+                    self.m.cc.state[LINES] = self.m.cc.state[LINES].max(y as u64 + 1);
                     self.col += 1;
                 }
                 8 if x > 0 => {
@@ -469,11 +602,15 @@ impl Console<'_> {
                         self.m.lengths[j] = self.m.lengths[j + 1];
                     }
                     self.m.lengths[tail] = 0;
+                    self.dirty();
+                    self.m.cc.state[LINES] = self.m.cc.state[LINES].saturating_sub(1).max(y as u64);
                     self.row -= 1;
                     self.col = at;
                     reflow_end = Some(tail);
                 }
-                13 if y < last && self.m.lengths[last] == 0 => {
+                13 if y < last && self.m.cc.state[LINES] < 128 => {
+                    self.dirty();
+                    self.m.cc.state[LINES] = (self.m.cc.state[LINES] + 1).max(y as u64 + 2);
                     for j in (y + 1..=tail).rev() {
                         self.m.lines[j + 1] = self.m.lines[j];
                         self.m.lengths[j + 1] = self.m.lengths[j];
@@ -504,6 +641,8 @@ impl Console<'_> {
                 (b'l', _) | (_, kbd_ps2::RIGHT) => self.col += 1,
                 (b'k', _) | (_, kbd_ps2::UP) => self.row = self.row.saturating_sub(1),
                 (b'j', _) | (_, kbd_ps2::DOWN) => self.row = (self.row + 1).min(last as u16),
+                (b'0', _) | (_, kbd_ps2::HOME) => self.col = 0,
+                (b'$', _) | (_, kbd_ps2::END) => self.col = n as u16,
                 (b'i', _) => self.mode = Mode::Insert,
                 (b'x', _) => self.erase(),
                 (b':', _) => self.mode = Mode::Colon,
@@ -513,6 +652,9 @@ impl Console<'_> {
         self.col = self.col.min(self.m.lengths[self.row as usize]);
         if self.mode != mode {
             self.status();
+        }
+        if self.ensure_visible() {
+            return;
         }
         if let Some(end) = reflow_end {
             for i in old.min(self.row)..=end as u16 {
@@ -535,8 +677,16 @@ impl Console<'_> {
     }
     fn rotate(&mut self) -> u32 {
         let m = &mut *self.m;
-        let (_, stats, _) =
-            term_dirty::scroll_marked(&mut m.meta, &mut m.tracker, self.live, 0, self.h, 0, self.w, 1);
+        let (_, stats, _) = term_dirty::scroll_marked(
+            &mut m.meta,
+            &mut m.tracker,
+            self.live,
+            0,
+            self.h,
+            0,
+            self.w,
+            1,
+        );
         put_run_marked(
             &mut m.meta,
             &mut m.tracker,
@@ -736,39 +886,64 @@ impl Console<'_> {
         log_str("\n");
     }
     #[inline(never)]
-    fn dispatch(&mut self, rt: &mut KernelRuntime) -> bool {
+    fn dispatch(&mut self, rt: &mut KernelRuntime) -> Action {
         let n = (self.col - 12) as usize;
         self.put(self.row, self.col, b' ', 0, 1);
-        match self.m.command.get(..n).unwrap() {
-            b"reboot" => return true,
+        match &self.m.command[..n] {
+            b"reboot" => return Action::Reboot,
             b"edit" => {
                 self.open_editor();
-                return false;
+                return Action::None;
             }
             b"info" => self.info(rt),
             b"scroll" => {
                 self.scroll(rt, 200);
-                return false;
+                return Action::None;
             }
             cmd if cmd.starts_with(b"scroll ") => {
-                let mut count = 0u32;
-                for b in cmd.iter().skip(7) {
-                    if !b.is_ascii_digit() || count > 999 {
-                        count = 0;
-                        break;
-                    }
-                    count = count * 10 + (b - b'0') as u32;
-                }
-                if count > 0 {
-                    self.scroll(rt, count);
-                    return false;
+                if let Some(n) = decimal(&cmd[7..], 9999) {
+                    self.scroll(rt, n);
+                    return Action::None;
                 }
                 self.msg("Usage: scroll [1..9999]", 3);
             }
             b"telemetry" => self.telemetry(rt),
-            b"soldiers" => self.soldiers(rt),
+            b"soldiers" => return Action::Soldiers,
+            b"apps" => self.apps(),
+            cmd if cmd.starts_with(b"load ") => {
+                if let Some(id) = APPS.iter().position(|a| a.0.as_bytes() == &cmd[5..]) {
+                    self.load(id, true);
+                } else {
+                    self.msg("Unknown template. Type apps.", 3);
+                }
+            }
+            b"inspect" => self.inspect(),
+            b"compile" => return Action::Compile,
+            cmd if cmd == b"run"
+                || cmd == b"live"
+                || cmd.starts_with(b"run ")
+                || cmd.starts_with(b"live ") =>
+            {
+                let live = cmd[0] == b'l';
+                let count = cmd
+                    .iter()
+                    .position(|&b| b == 32)
+                    .map_or(Some(1), |i| decimal(&cmd[i + 1..], 64));
+                if let Some(n) = count {
+                    return if live {
+                        Action::Live(n as u8)
+                    } else {
+                        Action::Run(n as u8)
+                    };
+                }
+                self.msg("Usage: run [1..64] or live [1..64]", 3);
+            }
             b"help" => {
-                self.msg("info   scroll [n]   soldiers   edit   telemetry   reboot", 0);
+                self.msg(
+                    "apps   load <name>   edit   compile   inspect   run [n]   live [n]",
+                    1,
+                );
+                self.msg("info   scroll [n]   soldiers   telemetry   reboot", 0);
                 self.msg(
                     "Editor   h j k l / arrows   i insert   Esc normal   x delete   :q Enter quit",
                     2,
@@ -783,13 +958,13 @@ impl Console<'_> {
         }
         self.down();
         self.prompt();
-        false
+        Action::None
     }
     #[inline(never)]
-    fn input(&mut self, rt: &mut KernelRuntime, e: kbd_ps2::KeyEvent) -> bool {
+    fn input(&mut self, rt: &mut KernelRuntime, e: kbd_ps2::KeyEvent) -> Action {
         if self.mode != Mode::Shell {
             self.edit_key(rt, e);
-            return false;
+            return Action::None;
         }
         match e.ascii {
             13 => return self.dispatch(rt),
@@ -805,65 +980,80 @@ impl Console<'_> {
             _ => {}
         }
         self.put(self.row, self.col, b' ', 5, 1);
-        false
+        Action::None
     }
     #[inline(never)]
-    fn interact(&mut self, rt: &mut KernelRuntime) -> bool {
+    fn after_command(&mut self, rt: &KernelRuntime, heavy: bool) {
+        let p = &self.m.cc.state[PENDING..];
+        let (t, smi, old, frames, ascii, code) = (p[0], p[1], p[2], p[3], p[4], p[5]);
+        if heavy {
+            self.down();
+            self.prompt();
+        }
+        if heavy || frames == self.frames {
+            self.present(rt);
+        }
+        self.key = us(self.fence.wrapping_sub(t), self.hz);
+        self.smi = read_smi_count(self.hv).wrapping_sub(smi);
+        if ascii != 13 || old == Mode::Insert as u64 {
+            self.m.samples[self.samples % 256] = self.key;
+            self.samples += 1;
+        }
+        if self.mode != Mode::Shell {
+            log_str(match self.mode {
+                Mode::Normal => "EDIT_NORMAL",
+                Mode::Insert => "EDIT_INSERT",
+                Mode::Colon => "EDIT_COLON",
+                _ => "EDIT_QUIT",
+            });
+            field(" key=", code);
+            field(" row=", self.row as u64);
+            field(" col=", self.col as u64);
+            field(" line0_len=", self.m.lengths[0] as u64);
+            log_str("\n");
+        } else if ascii == 13 {
+            if old == Mode::Quit as u64 {
+                log_str("EDIT_EXIT_OK line0=\"");
+                for &b in self.m.lines[0].iter().take(self.m.lengths[0] as usize) {
+                    if let Some(s) = ASCII.get(b as usize - 32..b as usize - 31) {
+                        log_str(s);
+                    }
+                }
+                log_str("\"\n");
+            }
+            log_str("STEP13_PROMPT\n");
+        }
+        self.stack = self.stack.max(kstack_high_water());
+    }
+    #[inline(never)]
+    fn interact(&mut self, rt: &mut KernelRuntime) -> Action {
         let mut last = stamp();
         let idle = self.hz.saturating_mul(if self.hv { 30 } else { 300 });
         let period = (self.hz / 1_000_000) * kernel_hal::kbd::POLL_PERIOD_US;
         let mut target = last.saturating_add(period);
         let mut clock = boot_guards::MonotonicClock::new(last);
-        log_str("STEP13_CONSOLE_INTERACTIVE\n");
         loop {
             if self.m.keys.reboot {
-                return true;
+                return Action::Reboot;
             }
             while let Some((e, t, smi)) = self.m.keys.pop() {
-                let old = self.mode;
-                let frames = self.frames;
-                if self.input(rt, e) {
-                    return true;
+                self.m.cc.state[PENDING..PENDING + 6].copy_from_slice(&[
+                    t,
+                    smi,
+                    self.mode as u64,
+                    self.frames,
+                    e.ascii as u64,
+                    e.code as u64,
+                ]);
+                let act = self.input(rt, e);
+                if act != Action::None {
+                    return act;
                 }
-                if frames == self.frames {
-                    self.present(rt);
-                }
-                self.key = us(self.fence.wrapping_sub(t), self.hz);
-                self.smi = read_smi_count(self.hv).wrapping_sub(smi);
-                // Include editing and navigation, exclude command submissions.
-                if e.ascii != 13 || old == Mode::Insert {
-                    self.m.samples[self.samples % 256] = self.key;
-                    self.samples += 1;
-                }
-                if self.mode != Mode::Shell {
-                    log_str(match self.mode {
-                        Mode::Normal => "EDIT_NORMAL",
-                        Mode::Insert => "EDIT_INSERT",
-                        Mode::Colon => "EDIT_COLON",
-                        _ => "EDIT_QUIT",
-                    });
-                    field(" key=", e.code as u64);
-                    field(" row=", self.row as u64);
-                    field(" col=", self.col as u64);
-                    field(" line0_len=", self.m.lengths[0] as u64);
-                    log_str("\n");
-                } else if e.ascii == 13 {
-                    if old == Mode::Quit {
-                        log_str("EDIT_EXIT_OK line0=\"");
-                        for &b in self.m.lines[0].iter().take(self.m.lengths[0] as usize) {
-                            if let Some(s) = ASCII.get(b as usize - 32..b as usize - 31) {
-                                log_str(s);
-                            }
-                        }
-                        log_str("\"\n");
-                    }
-                    log_str("STEP13_PROMPT\n");
-                }
-                self.stack = self.stack.max(kstack_high_water());
+                self.after_command(rt, false);
             }
             let t = stamp();
             if t.wrapping_sub(last) >= idle {
-                return false;
+                return Action::Idle;
             }
             if t < target {
                 rt.wait_for_beat_target(&mut clock, target);
@@ -913,6 +1103,7 @@ impl Console<'_> {
         t.val("KSTACK: ", stack);
         t.add(" B");
         self.paint_line(7, 0);
+        self.receipt();
         if let Some(result) = restore {
             self.at(9, 2, "KBD RESTORE: ", 3);
             self.at(9, 15, result, 3);
@@ -925,7 +1116,7 @@ impl Console<'_> {
     }
 
     #[inline(never)]
-    fn arm(&mut self, rt: &mut KernelRuntime) -> bool {
+    fn arm(&mut self, rt: &mut KernelRuntime) -> ArmResult {
         let seconds = if self.hv { 1 } else { 10 };
         // On an unattended hypervisor boot leave the Step 12 GOP intact.
         if !self.hv {
@@ -941,7 +1132,7 @@ impl Console<'_> {
             if elapsed >= self.hz.saturating_mul(seconds) {
                 field("STEP13_ARM_TIMEOUT us=", us(elapsed, self.hz));
                 log_str("\n");
-                return false;
+                return ArmResult::AutoExit;
             }
             if t < next {
                 pause_spin();
@@ -964,7 +1155,11 @@ impl Console<'_> {
             self.start();
         }
         self.present(rt);
-        self.interact(rt)
+        if self.m.keys.reboot {
+            ArmResult::Reboot
+        } else {
+            ArmResult::Interactive
+        }
     }
 }
 #[inline(never)]
@@ -1007,20 +1202,133 @@ fn session(
         con.present(rt);
     }
     con.m.keys.start(hz, hv);
-    log_str("STEP13_CONSOLE_READY kbd=polled mode=");
-    log_str(con.m.keys.mode());
-    let c = con.m.keys.config() as u64;
-    field(" ccb_irq1=", c & 1);
-    field(" ccb_irq12=", (c >> 1) & 1);
-    field(" aux_dis=", (c >> 5) & 1);
-    field(" xlat=", (c >> 6) & 1);
-    field(" cols=", w as u64);
-    field(" rows=", h as u64);
-    field(" pitch=", rt.info().gop.ppsl as u64);
-    field(" fmt=", rt.info().gop.pixel_format as u64);
-    field(" smi_delta=", con.m.keys.smi_delta);
-    log_str("\n");
-    let reboot = con.arm(rt);
+    let begin = stamp();
+    let pool_before = rt.protected_free();
+    let free = live::reset(rt);
+    let mut request = if con.load(1, false) {
+        Action::Run(1)
+    } else {
+        Action::None
+    };
+    let mut boot = true;
+    let reboot = loop {
+        let mut stage = 0;
+        match request {
+            Action::Reboot => break true,
+            Action::Idle => break false,
+            Action::Soldiers => con.soldiers(rt),
+            Action::Compile => {
+                con.compile(true);
+            }
+            Action::Run(n) | Action::Live(n) => {
+                if con.m.cc.state[DIRTY] != 0 && !con.compile(!boot) {
+                    stage = con.m.cc.state[STAGE] as usize;
+                } else if boot && (con.m.cc.state[live::COUNT] != 1 || !live::parity(&con.m.cc)) {
+                    stage = 4;
+                } else if con.m.cc.state[LOADED] == 6 {
+                    con.msg("Use soldiers for the tiled 10,000-row run.", 3);
+                } else {
+                    let streaming = matches!(request, Action::Live(_));
+                    con.m.cc.state[START] = stamp();
+                    con.m.cc.state[BEFORE] = con.m.cc.state[live::ENTRIES];
+                    let mut result = live::install(rt, &mut con.m.cc);
+                    let mut report = RunReport::new();
+                    let mut finished = 0;
+                    if result.is_ok() {
+                        for beat in 1..=n {
+                            result = live::beat(rt, &mut con.m.cc, &mut report, beat);
+                            if result.is_err() {
+                                break;
+                            }
+                            finished = beat;
+                            con.m.cc.state[TOTAL_US] =
+                                us(stamp().wrapping_sub(con.m.cc.state[START]), hz);
+                            if streaming {
+                                con.result(beat, &report);
+                                con.present(rt);
+                                report.smi = 0;
+                                con.m.cc.state[START] = stamp();
+                            }
+                            if !boot {
+                                con.m.keys.poll();
+                                let mut stop = con.m.keys.reboot;
+                                while let Some((e, _, _)) = con.m.keys.pop() {
+                                    stop |= matches!(e.ascii, 27 | b'q');
+                                }
+                                if stop {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Err(e) = live::detach(rt) {
+                        result = Err(e);
+                    }
+                    con.m.cc.state[TOTAL_US] = us(stamp().wrapping_sub(con.m.cc.state[START]), hz);
+                    if boot {
+                        let s = &mut con.m.cc.state;
+                        s[BOOT + 1] = s[COMPILE_US];
+                        s[BOOT + 2] = s[TOTAL_US];
+                        s[BOOT + 3] = report.scalar as u64;
+                        stage = match result {
+                            Err(RunErr::Install(_)) => 5,
+                            Err(_) => 6,
+                            Ok(()) if report.reference != "MATCH" => 7,
+                            Ok(()) => 0,
+                        };
+                    } else if let Err(e) = result {
+                        let entries = con.m.cc.state[live::ENTRIES] - con.m.cc.state[BEFORE];
+                        con.run_error(e, &report, entries);
+                    } else if !streaming {
+                        con.result(finished, &report);
+                    }
+                }
+            }
+            Action::None => {
+                stage = 1;
+            }
+        }
+        if boot {
+            if stage == 0 {
+                let before = con.m.cc.state[live::INSTALLS];
+                if let Some(i) = con.m.lines[0].iter().position(|&b| b == b';') {
+                    con.m.lines[0][i] = b'@';
+                    con.dirty();
+                    if con.compile(false)
+                        || con.m.cc.state[STAGE] != 1
+                        || con.m.cc.state[live::INSTALLS] != before
+                    {
+                        stage = 8;
+                    }
+                } else {
+                    stage = 8;
+                }
+            }
+            con.boot_result(stage, begin, free, pool_before, rt.protected_free());
+            boot = false;
+            log_str("STEP13_CONSOLE_READY kbd=polled mode=");
+            log_str(con.m.keys.mode());
+            let c = con.m.keys.config() as u64;
+            field(" ccb_irq1=", c & 1);
+            field(" ccb_irq12=", (c >> 1) & 1);
+            field(" aux_dis=", (c >> 5) & 1);
+            field(" xlat=", (c >> 6) & 1);
+            field(" cols=", w as u64);
+            field(" rows=", h as u64);
+            field(" pitch=", rt.info().gop.ppsl as u64);
+            field(" fmt=", rt.info().gop.pixel_format as u64);
+            field(" smi_delta=", con.m.keys.smi_delta);
+            log_str("\n");
+            match con.arm(rt) {
+                ArmResult::AutoExit => break false,
+                ArmResult::Reboot => break true,
+                ArmResult::Interactive => log_str("STEP13_CONSOLE_INTERACTIVE\n"),
+            }
+        } else {
+            con.after_command(rt, true);
+        }
+        request = con.interact(rt);
+    };
     let restore = con.m.keys.restore();
     if !hv {
         con.boot_status(rt, Some(restore));
@@ -1041,6 +1349,7 @@ fn session(
     field(" keys=", con.m.keys.key_makes);
     field(" ring_dropped=", con.m.keys.ring_dropped);
     field(" STEP13_KSTACK_HWM=", con.stack);
+    field(" STEP14_KSTACK_HWM=", con.stack);
     field(" mod_makes=", con.m.keys.mod_makes);
     field(" typing=", con.samples as u64);
     field(" key_to_fb_us_p50=", p50);
@@ -1058,4 +1367,377 @@ fn session(
 #[inline(never)]
 pub fn run(rt: &mut KernelRuntime) -> bool {
     rt.with_console(session)
+}
+use crate::beat_v1l::live::{self, RunErr, RunReport};
+use crate::blang_v3_front::{self, pack, CompileErr, Scratch};
+use kernel_hal::types::{CompilerSlab, V1LCacheError};
+
+const APPS: [(&str, &str, &str); 6] = [
+    (
+        "hello",
+        include_str!("../../../blockc/examples/hello_v3.block"),
+        "",
+    ),
+    (
+        "sort",
+        include_str!("../../../blockc/examples/sort4096_v3.block"),
+        "ascending",
+    ),
+    (
+        "engine",
+        include_str!("../../../blockc/examples/create_engine_v3.block"),
+        "uniform",
+    ),
+    (
+        "fastcut",
+        include_str!("../../../blockc/examples/fastcut_play_v3.block"),
+        "playback",
+    ),
+    (
+        "search",
+        include_str!("../../../blockc/examples/fast_search_v3.block"),
+        "alphabet32",
+    ),
+    (
+        "soldiers",
+        include_str!("../../../blockc/examples/soldiers_10k_v3.block"),
+        "",
+    ),
+];
+
+const TOP: usize = live::EDITOR;
+const ERROR: usize = TOP + 1;
+const DIRTY: usize = TOP + 2;
+const LOADED: usize = TOP + 3;
+const LINES: usize = TOP + 4;
+const PENDING: usize = TOP + 5; // timestamp, SMI count, old mode, frames, ASCII, code
+const COMPILE_US: usize = PENDING + 6;
+const BOOT: usize = COMPILE_US + 1; // stage, compile, run, scalar
+const TOTAL_US: usize = BOOT + 4;
+const START: usize = TOTAL_US + 1;
+const BEFORE: usize = START + 1;
+const STAGE: usize = BEFORE + 1;
+
+const BOOT_ERRORS: [&str; 10] = [
+    "", "lex", "lower", "pack", "sha", "install", "run", "ref", "neg", "restore",
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    None,
+    Reboot,
+    Idle,
+    Soldiers,
+    Compile,
+    Run(u8),
+    Live(u8),
+}
+enum ArmResult {
+    AutoExit,
+    Reboot,
+    Interactive,
+}
+
+fn flatten(m: &mut ConsoleMemory) -> usize {
+    let mut at = 0;
+    for i in 0..m.cc.state[LINES].max(1) as usize {
+        let n = m.lengths[i] as usize;
+        for j in 0..n {
+            m.cc.src[at + j] = m.lines[i][j];
+        }
+        m.cc.src[at + n] = b'\n';
+        at += n + 1;
+    }
+    at
+}
+
+#[inline(never)]
+fn translate(c: &mut CompilerSlab, n: usize, case: &str) -> Result<(), CompileErr> {
+    let mut scratch = Scratch {
+        tok: &mut c.tok,
+        expr: &mut c.expr,
+        args: &mut c.args,
+        vars: &mut c.vars,
+        undo: &mut c.undo,
+        stmt: &mut c.stmt,
+        ops: &mut c.ops,
+        expected: "",
+    };
+    let raw = blang_v3_front::lower(&c.src[..n], &mut scratch)?;
+    c.state[STAGE] = 3;
+    let mut w = pack::Workspace {
+        main: &mut c.main,
+        tmp: &mut c.tmp,
+        flat: &mut c.flat,
+        pc: &mut c.pc,
+        chunks: &mut c.chunks,
+        lens: &mut c.lens,
+        insns: &mut c.insns,
+        cuts: &mut c.cuts,
+    };
+    let packed = pack::pack_program_into(&raw, &mut w)?;
+    live::shape(&mut c.pc, &mut c.state, &c.src[..n], &raw, case);
+    c.state[live::WINDOW] = packed.window_cut as u64;
+    c.state[live::COUNT] = packed.count as u64;
+    Ok(())
+}
+
+impl Text<'_> {
+    fn signed(&mut self, x: i64) {
+        if x < 0 {
+            self.byte(b'-');
+        }
+        self.dec(x.unsigned_abs());
+    }
+    fn hex(&mut self, x: u64, n: usize) {
+        for i in (0..n).rev() {
+            self.byte(b"0123456789abcdef"[((x >> (4 * i)) & 15) as usize]);
+        }
+    }
+}
+impl Console<'_> {
+    fn send(&mut self, ink: u16) {
+        let end = self.m.hud[2..]
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(192, |i| i + 2);
+        for &b in &self.m.hud[2..end] {
+            let i = b.wrapping_sub(32) as usize;
+            log_str(ASCII.get(i..i + 1).unwrap_or("?"));
+        }
+        log_str("\n");
+        let mut i = 2;
+        while i < end {
+            self.down();
+            for x in 2..self.w {
+                if i >= end {
+                    break;
+                }
+                self.put(self.row, x, self.m.hud[i], ink, 1);
+                i += 1;
+            }
+        }
+    }
+    fn lines(src: &str) -> impl Iterator<Item = &[u8]> {
+        let bytes = src.as_bytes();
+        bytes
+            .strip_suffix(b"\n")
+            .unwrap_or(bytes)
+            .split(|&b| b == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+    }
+    fn apps(&mut self) {
+        for (name, source, _) in APPS {
+            let mut t = self.line();
+            t.add(name);
+            t.val(" lines=", Self::lines(source).count() as u64);
+            self.send(2);
+        }
+    }
+    fn dirty(&mut self) {
+        self.m.cc.state[DIRTY] = 1;
+        self.m.cc.state[LOADED] = 0;
+        self.m.cc.state[ERROR] = 0;
+        self.m.cc.state[live::COUNT] = 0;
+    }
+    #[inline(never)]
+    fn load(&mut self, id: usize, show: bool) -> bool {
+        let (name, src, _) = APPS[id];
+        let count = Self::lines(src).count();
+        if count > 128 || Self::lines(src).any(|s| s.len() > 192 || s.iter().any(|&b| b > 127)) {
+            if show {
+                self.msg("Template exceeds editor limits", 3);
+            }
+            return false;
+        }
+        self.dirty();
+        self.m.lengths.fill(0);
+        for (i, line) in Self::lines(src).enumerate() {
+            for (j, &b) in line.iter().enumerate() {
+                self.m.lines[i][j] = b;
+            }
+            self.m.lengths[i] = line.len() as u16;
+        }
+        self.m.cc.state[TOP] = 0;
+        self.m.cc.state[LINES] = count as u64;
+        self.m.cc.state[LOADED] = (id + 1) as u64;
+        if show {
+            let mut t = self.line();
+            t.add("LOADED ");
+            t.add(name);
+            t.val(" lines=", count as u64);
+            self.send(1);
+        }
+        true
+    }
+    #[inline(never)]
+    fn inspect(&mut self) {
+        let count = self.m.cc.state[live::COUNT] as usize;
+        if count == 0 {
+            self.msg("Compile the current source first.", 3);
+            return;
+        }
+        let window = self.m.cc.state[live::WINDOW];
+        self.line().val("window_cut=", window);
+        self.send(1);
+        for i in 0..count {
+            let c = &self.m.cc;
+            let (n, b, h, a, z) = (c.insns[i], c.lens[i], c.sha[i][0], c.cuts[i], c.cuts[i + 1]);
+            let mut t = self.line();
+            t.val("chunk=", i as u64);
+            t.val(" insns=", n as u64);
+            t.val("/512 bytes=", b as u64);
+            t.add("/4096 sha8=");
+            t.hex(h as u64, 8);
+            t.val(" cut=", a as u64);
+            t.val("..", z as u64);
+            self.send(0);
+        }
+        for i in 0..32 {
+            let c = &self.m.cc;
+            if i % 16 >= c.state[if i < 16 { live::RO } else { live::RW }] as usize {
+                continue;
+            }
+            self.m.hud.fill(0);
+            let mut t = Text(&mut self.m.hud, 2);
+            t.val(if i < 16 { "RO " } else { "RW " }, i as u64);
+            t.add(" ");
+            for &b in live::name(c, i) {
+                t.byte(b);
+            }
+            t.add(" ");
+            t.add(live::ty(c, i));
+            t.val(" ", c.pc[i] as u64);
+            self.send(2);
+        }
+    }
+    #[inline(never)]
+    fn compile(&mut self, show: bool) -> bool {
+        let start = stamp();
+        let n = flatten(self.m);
+        let c = &mut self.m.cc;
+        c.state[live::COUNT] = 0;
+        c.state[DIRTY] = 1;
+        c.state[STAGE] = 2;
+        let case = (c.state[LOADED] as usize)
+            .checked_sub(1)
+            .map_or("", |i| APPS[i].2);
+        let installs = c.state[live::INSTALLS];
+        if let Err(e) = translate(c, n, case) {
+            c.state[ERROR] = e.line as u64;
+            if e.msg == "unknown punctuation" {
+                c.state[STAGE] = 1;
+            }
+            if show {
+                field("STEP14_COMPILE_ERR line=", e.line as u64);
+                field(" col=", e.col as u64);
+                log_str(" msg=");
+                log_str(e.msg);
+                field(" installs=", c.state[live::INSTALLS] - installs);
+                field(" kstack=", kstack_high_water());
+                log_str("\n");
+                let mut t = self.line();
+                t.val("COMPILE ERR line ", e.line as u64);
+                t.val(" col ", e.col as u64);
+                t.add(": ");
+                t.add(e.msg);
+                self.emit(3);
+            }
+            return false;
+        }
+        live::sha(c);
+        let s = &mut c.state;
+        s[COMPILE_US] = us(stamp().wrapping_sub(start), self.hz);
+        s[ERROR] = 0;
+        s[DIRTY] = 0;
+        s[STAGE] = 0;
+        if show {
+            let count = s[live::COUNT] as usize;
+            let insns = c.insns[..count].iter().map(|&x| x as u64).sum();
+            let bytes = c.lens[..count].iter().map(|&x| x as u64).sum();
+            self.m.hud.fill(0);
+            let mut t = Text(&mut self.m.hud, 2);
+            t.add("STEP14_COMPILE: OK name=");
+            for &b in live::name(c, 32) {
+                t.byte(b);
+            }
+            let s = &c.state;
+            t.val(" ro=", s[live::RO]);
+            t.val(" rw=", s[live::RW]);
+            t.val(" out=", s[live::OUT]);
+            t.val(" chunks=", s[live::COUNT]);
+            t.val("/8 insns=", insns);
+            t.val(" bytes=", bytes);
+            t.add(" sha16=");
+            t.hex(s[live::SHA16], 16);
+            t.val(" window_cut=", s[live::WINDOW]);
+            t.val(" us=", s[COMPILE_US]);
+            t.val(" kstack=", kstack_high_water());
+            self.send(1);
+        }
+        true
+    }
+    fn result(&mut self, n: u8, r: &RunReport) {
+        let (compile, run) = (self.m.cc.state[COMPILE_US], self.m.cc.state[TOTAL_US]);
+        let mut t = self.line();
+        t.val("STEP14_RUN: OK beats=", n as u64);
+        t.add(" scalar=");
+        t.signed(r.scalar);
+        t.add(" digest=");
+        t.hex(r.digest, 16);
+        t.add(" ref=");
+        t.add(r.reference);
+        t.val(" compile_us=", compile);
+        t.val(" run_us=", run);
+        t.val(" smi=", r.smi);
+        t.val(" kstack=", kstack_high_water());
+        self.send(if r.reference == "MISMATCH" { 3 } else { 1 });
+        self.m.hud.fill(0);
+        let mut t = Text(&mut self.m.hud, 2);
+        t.add("out[0][0..8] = [");
+        for i in 0..r.len.min(8) {
+            if i > 0 {
+                t.add(", ");
+            }
+            t.signed(self.m.cc.preview[i]);
+        }
+        t.byte(b']');
+        self.send(4);
+    }
+    fn run_error(&mut self, e: RunErr, r: &RunReport, entries: u64) {
+        let kind = match e {
+            RunErr::Shape => "Shape",
+            RunErr::Install(_) => "Install",
+            RunErr::Fault => "Fault",
+            RunErr::Timeout => "Timeout",
+            RunErr::Fuel => "Fuel",
+            RunErr::Stack => "Stack",
+        };
+        let mut t = self.line();
+        t.add("STEP14_RUN_ERR kind=");
+        t.add(kind);
+        t.val(" vec=", r.vec);
+        t.add(" rip=0x");
+        t.hex(r.rip, 16);
+        t.add(" cr2=0x");
+        t.hex(r.cr2, 16);
+        t.val(" withheld=", r.withheld as u64);
+        t.add(" uninstalled=1 audit=1");
+        t.val(" err=", r.err);
+        t.val(" entries=", entries);
+        if let RunErr::Install(why) = e {
+            t.add(" reason=");
+            t.add(match why {
+                V1LCacheError::Invalid => "Invalid",
+                V1LCacheError::Busy => "Busy",
+                V1LCacheError::Linked => "Linked",
+                V1LCacheError::WrongSha => "WrongSha",
+                V1LCacheError::Empty => "Empty",
+                V1LCacheError::OutOfRange => "OutOfRange",
+                V1LCacheError::Identity => "Identity",
+            });
+        }
+        t.val(" kstack=", kstack_high_water());
+        self.send(3);
+    }
 }

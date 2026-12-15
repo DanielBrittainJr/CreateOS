@@ -539,6 +539,128 @@ fn common_kernel_rustc_args() -> Vec<String> {
     ]
 }
 
+const BLANG_TEMPLATES: [&str; 6] = [
+    "hello_v3.block",
+    "sort4096_v3.block",
+    "create_engine_v3.block",
+    "fastcut_play_v3.block",
+    "fast_search_v3.block",
+    "soldiers_10k_v3.block",
+];
+
+// Check length-prefixed Rust symbols and exact demangled names. In
+// particular assemble_into and s1_packed_with are legal.
+fn check_blang_map(path: &Path) -> Result<(), String> {
+    let map = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if !["Preferred load address", "efi_main", ".text"]
+        .iter()
+        .all(|s| map.contains(s))
+    {
+        return Err(format!("L8 missing link map contents {}", path.display()));
+    }
+    let forbidden = [
+        "block_ir",
+        "block_emit",
+        "block_emit_v1",
+        "block_rewrite_v1",
+        "block_rewrite_v2",
+        "block_algebra_v1",
+        "block_q16_v2",
+        "block_ir_v2",
+        "block_emit_v2_isa",
+        "block_emit_v2_ops",
+        "system_isolation_v1",
+        "eval_sort",
+        "eval_program_v3",
+        "pack_program_v3",
+        "pack_chunk_v3",
+        "s1_packed",
+        "assemble",
+        "emit_v3",
+    ];
+    for line in map.lines() {
+        let Some((section, offset)) = line
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.split_once(':'))
+        else {
+            continue;
+        };
+        if section.is_empty()
+            || offset.is_empty()
+            || !section
+                .bytes()
+                .chain(offset.bytes())
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        let has = |s: &str| {
+            line.match_indices(s).any(|(i, _)| {
+                let prefix = &line[..i];
+                let digits = prefix.trim_end_matches(|c: char| c.is_ascii_digit());
+                let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                prefix[digits.len()..].parse::<usize>() == Ok(s.len())
+                    || (!prefix.ends_with(ident) && !line[i + s.len()..].starts_with(ident))
+                    || (prefix.ends_with("lib") && line[i + s.len()..].starts_with([':', '.']))
+            })
+        };
+        if line.contains("__divti3") || line.contains("__chkstk") || line.contains("ntdll")
+            || forbidden.iter().any(|n| has(n))
+            || has("Tape") && (has("new") || has("finish"))
+            || has("block_emit_v3_ctrl") && has("append")
+        {
+            return Err(format!("L8 forbidden symbol {}: {line}", path.display()));
+        }
+    }
+    // A stale pre-14 map has no forbidden symbols either.
+    for required in ["blang_v3_front", "pack_program_into", "pack_chunk_into"] {
+        if !map.contains(required) {
+            return Err(format!("L8 missing {required} in {}", path.display()));
+        }
+    }
+    println!("PASS [L8] {} forbidden=0 __divti3=0", path.display());
+    Ok(())
+}
+
+// COFF resolves even the host packers' references before discarding their
+// COMDATs. Generate just the import declaration with the pinned linker.
+// No CRT implementation is linked. A single live use must fail both the
+// import-directory check below and the symbol gate, even on cache hits.
+fn stack_probe_declaration(lock: &ToolLock, dir: &Path) -> Result<PathBuf, String> {
+    let def = dir.join("dead-stack.def");
+    let lib = dir.join("dead-stack.lib");
+    fs::write(&def, b"LIBRARY ntdll.dll\nEXPORTS\n    __chkstk\n").map_err(|e| e.to_string())?;
+    let args = vec!["-flavor".into(), "link".into(), "/lib".into(), "/machine:x64".into(),
+        format!("/def:{}", def.display()), format!("/out:{}", lib.display())];
+    let res = runner::run_command_with_timeout(&lock.lld_exe()?.path, &args, Some(dir),
+        &[], Duration::from_secs(10))?;
+    if res.timed_out || res.exit_code != Some(0)
+        || sha256_file(&lib).map_err(|e| e.to_string())? != "a84c01a227d7ba417c2188a378854e0bba0a9d25988e6c8af1fa98cfc00bd55f" {
+        return Err(format!("unexpected stack probe declaration {}", res.stderr));
+    }
+    Ok(lib)
+}
+
+fn check_no_imports(efi: &Path) -> Result<(), String> {
+    let image = fs::read(efi).map_err(|e| e.to_string())?;
+    let pe = image.get(60..64).ok_or("short DOS header")?;
+    let pe = u32::from_le_bytes(pe.try_into().map_err(|_| "PE offset")?) as usize;
+    let optional = pe + 24;
+    let dirs = optional + 112;
+    if image.get(pe..pe + 4) != Some(b"PE\0\0")
+        || image.get(optional..optional + 2) != Some(&[11, 2])
+        || image.get(dirs-4..dirs) != Some(&16u32.to_le_bytes())
+        || [1, 11, 12, 13].iter().any(|&index| {
+            let i = dirs + index * 8;
+            image.get(i..i + 8) != Some(&[0; 8])
+        }) {
+        return Err(format!("not a freestanding PE32+ image: {}", efi.display()));
+    }
+    println!("PASS PE32+ imports=0 bound=0 IAT=0 delayed=0");
+    Ok(())
+}
+
 fn build_kernel_variant(
     lock: &ToolLock,
     root: &Path,
@@ -581,6 +703,7 @@ fn build_kernel_variant(
     for (cname, rpath) in rlibs {
         if !matches!(
             cname.as_str(),
+            "block_ir_v3" | "block_emit_v3_ops" | "block_emit_v3_isa" |
             "kbd_ps2" | "term_grid" | "term_dirty" | "term_fb" | "boot_guards" | "ptable" | "cap_pt" | "vtd" | "sha256" | "huge_pool" | "vtd_nvme" | "nvme_ro" | "sha256_stream" | "airlock_pack"
                 | "validator" | "sched" | "sys_gov" | "beat_pub" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2"
         ) {
@@ -641,12 +764,16 @@ fn build_kernel_variant(
         .filter(|p| *p != &core_root)
         .cloned()
         .collect();
-    for cname in ["kbd_ps2", "term_grid", "term_dirty", "term_fb", "huge_pool", "vtd_nvme", "nvme_ro", "sha256_stream", "airlock_pack", "boot_guards", "slots", "sha256", "cap_pt", "validator", "sched", "beat_pub", "beat_pub_v2_geom", "beat_pub_v2", "block_ir_v1"] {
+    for cname in ["kbd_ps2", "term_grid", "term_dirty", "term_fb", "huge_pool", "vtd_nvme", "nvme_ro", "sha256_stream", "airlock_pack", "boot_guards", "slots", "sha256", "cap_pt", "validator", "sched", "beat_pub", "beat_pub_v2_geom", "beat_pub_v2", "block_ir_v1",
+        "block_ir_v3", "block_emit_v3_isa", "block_emit_v3_ops", "block_emit_v3_ctrl", "block_emit_v3_sem"] {
         if let Some(rpath) = rlibs.get(cname) {
             core_args.push("--extern".into());
             core_args.push(format!("{cname}={}", rpath.display()));
             core_inputs.push(rpath.clone());
         }
+    }
+    for file in BLANG_TEMPLATES {
+        core_inputs.push(root.join("blockc/examples").join(file));
     }
     core_args.push("--extern".into());
     core_args.push(format!("kernel_hal={}", hal_rlib.display()));
@@ -711,7 +838,9 @@ fn build_kernel_variant(
         "-C".into(), format!("link-arg=/map:{}", map_out.display()),
     ]);
 
-    let mut extra_inputs: Vec<PathBuf> = Vec::new();
+    let probe = stack_probe_declaration(lock, &klib_dir)?;
+    args.push(format!("-Clink-arg={}", probe.display()));
+    let mut extra_inputs: Vec<PathBuf> = vec![probe];
     args.push("--extern".into());
     args.push(format!("kernel_hal={}", hal_rlib.display()));
     extra_inputs.push(hal_rlib.clone());
@@ -761,6 +890,8 @@ fn build_kernel_variant(
     } else {
         metrics.rustc_executed += 1;
     }
+    check_no_imports(&efi_out)?;
+    check_blang_map(&map_out)?;
     Ok((efi_out, map_out))
 }
 
@@ -926,7 +1057,7 @@ fn run_pipeline_inner(
     collect_rs_recursive(&root.join("build").join("verified"), &mut all_source_files)?;
     collect_rs_recursive(&root.join("verified"), &mut all_source_files)?;
     collect_rs_recursive(&root.join("blockc/src"), &mut all_source_files)?;
-    for name in ["sourcebeat_canonical.block", "blackhole_q16_count.block", "create_engine_v3.block", "fastcut_play_v3.block", "fastcut_edit_v3.block", "fast_search_v3.block", "sort4096_v3.block", "soldiers_10k_v3.block"] {
+    for name in ["sourcebeat_canonical.block", "blackhole_q16_count.block", "hello_v3.block", "create_engine_v3.block", "fastcut_play_v3.block", "fastcut_edit_v3.block", "fast_search_v3.block", "sort4096_v3.block", "soldiers_10k_v3.block"] {
         all_source_files.push(root.join("blockc/examples").join(name));
     }
     all_source_files.extend(hal_rs_files.iter().cloned());
@@ -973,7 +1104,7 @@ fn run_pipeline_inner(
             .map_err(|e| format!("ECS register verified/{name} failed: {e:?}"))?;
         os_job_by_name.insert((*name).to_string(), (jid, out_fid));
         // Keep proof-only crates out of both kernel manifests.
-        if !matches!(*name, "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_q16_v2" | "block_rewrite_v2") {
+        if !matches!(*name, "system_isolation_v1" | "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_q16_v2" | "block_rewrite_v2") {
             os_job_ids.push(jid);
             os_rlib_fids.push(out_fid);
         }
@@ -996,6 +1127,9 @@ fn run_pipeline_inner(
     for p in &core_rs_files {
         let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
         core_fids.push(intern_file(&mut graph, &rel)?);
+    }
+    for file in BLANG_TEMPLATES {
+        core_fids.push(intern_file(&mut graph, &format!("blockc/examples/{file}"))?);
     }
     let core_out_fid = intern_file(&mut graph, "out/kernel-libs/esp/libkernel_core.rlib")?;
     let mut core_inputs = core_fids;
@@ -1406,7 +1540,7 @@ fn run_pipeline_inner(
             counts.push((cname.to_string(), r.verified_count));
             // Only this map flows to build_kernel_variant, including the final
             // EFI depfile inputs. Proof snapshots use counts and os_ver_out.
-            if !matches!(cname, "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "block_q16_v2" | "block_rewrite_v2") {
+            if !matches!(cname, "block_ir_v2" | "block_emit_v2_isa" | "block_emit_v2_ops" | "block_q16_v2" | "block_rewrite_v2") {
                 rlibs.insert(cname.to_string(), os_ver_out.join(format!("lib{cname}.rlib")));
             }
         }
@@ -1694,7 +1828,19 @@ fn run_pipeline_inner(
         core_violations.push("kernel/core/src/lib.rs missing #![forbid(unsafe_code)]".into());
     }
     for src_f in &core_rs_files {
-        let (v, asm_n) = scan_trust_file(src_f, true, true, &core_allow)?;
+        // E8 still rejects every other include, even in console.rs. Match only
+        // the six literal text inputs also registered in both build manifests.
+        let (v, asm_n) = if src_f == &core_src_dir.join("console.rs") {
+            let mut raw = fs::read_to_string(src_f).map_err(|e| e.to_string())?;
+            for file in BLANG_TEMPLATES {
+                let needle = format!("include_str!(\"../../../blockc/examples/{file}\")");
+                if raw.matches(&needle).count() != 1 { return Err(format!("template input {file}")); }
+                raw = raw.replace(&needle, "\"\"");
+            }
+            gates::scan_trust_str(&src_f.display().to_string(), &raw, true, true, &core_allow)
+        } else {
+            scan_trust_file(src_f, true, true, &core_allow)?
+        };
         if !v.is_empty() || asm_n > 0 {
             core_violations.push(format!("{}: trust={v:?} asm={asm_n}", src_f.display()));
         }
@@ -2229,10 +2375,13 @@ fn run_pipeline_inner(
         }
 
         qmp_oracle::check_console_control()?;
+        let answers=qmp_oracle::blang_answers(lock,&out_dir)?;
         let mut images=vec![efi_bytes_sha];
         for (name,esp,cfg,reason) in [
             ("N13","esp-console-stale","plant_console_scroll_stale","console pixel mismatch scroll=38 skip=2 "),
             ("N14","esp-console-drop","plant_kbd_drop","input receipt: "),
+            ("S14-N6","esp-blang-invalid","plant_s14_bad_insn","blang install refused: Invalid "),
+            ("S14-N7","esp-blang-fault","plant_s14_ring3_fault","blang ring3 fault vec=14 recovered "),
         ] {
             let (efi,map)=build_kernel_variant(lock,root,&out_dir,&rlibs,esp,&[cfg],&cache_dir,&mut metrics)?;
             let digest=sha256_file_bytes(&efi).map_err(|e|e.to_string())?;
@@ -2245,7 +2394,14 @@ fn run_pipeline_inner(
                 return Err(format!("{name} binary gate or image identity"));
             }
             images.push(digest);
-            let test=qmp_oracle::run_console(lock,&out_dir,esp,&format!("qemu-{esp}"),qmp_oracle::ConsoleMode::Standard);
+            let stem=format!("qemu-{esp}");
+            println!("  {name} Gates 5/5b/6 .kpti={}B max_frame={}B size={}B",
+                code.kpti_vsize.unwrap_or(0),frames.max_single_frame_bytes,fs::metadata(&efi).map_err(|e|e.to_string())?.len());
+            let test=match name {
+                "S14-N6"=>qmp_oracle::run_blang(lock,&out_dir,esp,&stem,&answers,qmp_oracle::BlangMode::Invalid),
+                "S14-N7"=>qmp_oracle::run_blang(lock,&out_dir,esp,&stem,&answers,qmp_oracle::BlangMode::Fault),
+                _=>qmp_oracle::run_console(lock,&out_dir,esp,&stem,qmp_oracle::ConsoleMode::Standard),
+            };
             metrics.qemu_runs+=1;
             let rejection=test.err().unwrap_or_default();
             let same=sha256_file_bytes(&efi).map_err(|e|e.to_string())?==digest;
@@ -2265,6 +2421,13 @@ fn run_pipeline_inner(
             let (w, h) = mode.size();
             println!("PASS [Host Oracle #13] release image_sha256={} {w}x{h}", to_hex(&efi_bytes_sha));
         }
+        let live=qmp_oracle::run_blang(lock,&out_dir,"esp","qemu_step14_console",&answers,qmp_oracle::BlangMode::Release);
+        metrics.qemu_runs+=1;
+        let same=sha256_file_bytes(&efi_out).map_err(|e|e.to_string())?==efi_bytes_sha;
+        run_gated(&mut supplemental,live.is_ok() && same)?;
+        live?;
+        if !same {return Err("Oracle 14 release image drift".into());}
+        println!("PASS [Host Oracle #14] release image_sha256={} 1280x800",to_hex(&efi_bytes_sha));
     } else {
         println!("=== [5/6] QEMU Host-Oracle Suite Skipped (--no-qemu) ===");
     }
@@ -2303,7 +2466,7 @@ fn run_pipeline_inner(
     let final_efi_key = digest_to_key(
         &sha256_file_bytes(&efi_out).map_err(|e| format!("final hash failed: {e}"))?,
     );
-    let required_extra = if run_qemu { 9 } else { 3 };
+    let required_extra = if run_qemu { 12 } else { 3 };
     let extra_ok = supplemental.slot_count() == required_extra
         && can_publish(&source_gate, source_key, 1, &supplemental, final_efi_key, 1);
     println!("  Additional EFI checks={} (blocking={})",supplemental.slot_count(),supplemental.blocking_count());
@@ -2961,6 +3124,8 @@ fn print_usage() {
          \x20 prove\n\
          \x20 map\n\
          \x20 console-check\n\
+         \x20 blang-reference\n\
+         \x20 blang-check\n\
          \x20 build [--no-qemu] [--crimson-test]\n\
          \x20 probe-m1b [--no-qemu]\n\
          \x20 spike-ring3 [--no-qemu]\n\
@@ -3012,6 +3177,25 @@ fn real_main() -> Result<(), String> {
     let lock = ToolLock::load(&lock_path, &canon_lock_path)?;
 
     match cmd {
+        "blang-check" => {
+            let errors=lock.check_all();
+            if !errors.is_empty() {return Err(errors.join("\n"));}
+            let out=root.join("out");
+            let path=out.join("esp/EFI/BOOT/BOOTX64.EFI");
+            let before=sha256_file_bytes(&path).map_err(|e|e.to_string())?;
+            check_no_imports(&path)?;
+            check_blang_map(&out.join("kernel-esp.map"))?;
+            let answers=qmp_oracle::blang_answers(&lock,&out)?;
+            qmp_oracle::run_blang(&lock,&out,"esp","qemu_step14_console",&answers,qmp_oracle::BlangMode::Release)?;
+            if sha256_file_bytes(&path).map_err(|e|e.to_string())?!=before {return Err("release image drift".into());}
+            println!("PASS [Host Oracle #14] standalone image_sha256={} 1280x800",to_hex(&before));
+            Ok(())
+        }
+        "blang-reference" => {
+            let errors=lock.check_all();
+            if !errors.is_empty() {return Err(errors.join("\n"));}
+            qmp_oracle::blang_answers(&lock,&root.join("out")).map(|_|())
+        }
         "console-check" => {
             let errors=lock.check_all();
             if !errors.is_empty() {return Err(errors.join("\n"));}

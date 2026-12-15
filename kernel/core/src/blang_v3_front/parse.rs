@@ -9,7 +9,7 @@ pub(super) const CALL: u32 = 3;
 pub(super) const IF: u32 = 4;
 
 pub(super) struct Tokens<'a, 's> {
-    pub src: &'s str,
+    pub src: &'s [u8],
     pub tokens: &'a [u32],
     pub nodes: &'a mut [[u32; 4]; MAX_EXPRS],
     pub args: &'a mut [u16; MAX_ARGS],
@@ -27,10 +27,10 @@ impl<'s> Tokens<'_, 's> {
                 .unwrap_or(self.src.len() as u32 * 65537),
         )
     }
-    pub fn peek(&self) -> &'s str {
-        self.span().text(self.src)
+    pub fn peek(&self) -> &'s [u8] {
+        self.span().bytes(self.src)
     }
-    pub fn take(&mut self) -> Check<&'s str> {
+    pub fn take(&mut self) -> Check<&'s [u8]> {
         self.fault = self.span().start();
         let s = self.peek();
         ensure(!s.is_empty(), "unexpected end")?;
@@ -38,7 +38,7 @@ impl<'s> Tokens<'_, 's> {
         Ok(s)
     }
     pub fn eat(&mut self, x: &str) -> bool {
-        if self.peek() != x {
+        if self.peek() != x.as_bytes() {
             return false;
         }
         self.fault = self.span().start();
@@ -57,24 +57,24 @@ impl<'s> Tokens<'_, 's> {
         let span = self.span();
         let t = self.take()?;
         ensure(
-            t.as_bytes()[0].is_ascii_alphabetic()
-                && !t.contains('.')
+            t[0].is_ascii_alphabetic()
+                && !t.iter().any(|&c| c == b'.')
                 && !matches!(
                     t,
-                    "const"
-                        | "let"
-                        | "for"
-                        | "each"
-                        | "if"
-                        | "else"
-                        | "table"
-                        | "input"
-                        | "output"
-                        | "repeat"
-                        | "while"
-                        | "carry"
-                        | "export"
-                        | "beat"
+                    b"const"
+                        | b"let"
+                        | b"for"
+                        | b"each"
+                        | b"if"
+                        | b"else"
+                        | b"table"
+                        | b"input"
+                        | b"output"
+                        | b"repeat"
+                        | b"while"
+                        | b"carry"
+                        | b"export"
+                        | b"beat"
                 ),
             "invalid identifier",
         )?;
@@ -82,10 +82,10 @@ impl<'s> Tokens<'_, 's> {
     }
     pub fn ty(&mut self) -> Check<Ty> {
         match self.take()? {
-            "i64" => Ok(Long),
-            "q16" => Ok(Fixed),
-            "u32" => Ok(Word),
-            "u8" => Ok(Byte),
+            b"i64" => Ok(Long),
+            b"q16" => Ok(Fixed),
+            b"u32" => Ok(Word),
+            b"u8" => Ok(Byte),
             _ => Err("unknown type"),
         }
     }
@@ -152,14 +152,14 @@ impl<'s> Tokens<'_, 's> {
         let mut count = 0;
         loop {
             let prec = match self.peek() {
-                "||" | "|" => 1,
-                "^" => 2,
-                "&&" | "&" => 3,
-                "==" | "!=" => 4,
-                "<" | "<=" | ">" | ">=" => 5,
-                "<<" | ">>" => 6,
-                "+" | "-" => 7,
-                "*" | "/" | "%" => 8,
+                b"||" | b"|" => 1,
+                b"^" => 2,
+                b"&&" | b"&" => 3,
+                b"==" | b"!=" => 4,
+                b"<" | b"<=" | b">" | b">=" => 5,
+                b"<<" | b">>" => 6,
+                b"+" | b"-" => 7,
+                b"*" | b"/" | b"%" => 8,
                 _ => break,
             };
             if prec < min {
@@ -176,17 +176,37 @@ impl<'s> Tokens<'_, 's> {
     }
 }
 
+fn decimal(s: &[u8]) -> Option<u64> {
+    let digits = s.strip_prefix(b"+").unwrap_or(s);
+    if digits.is_empty() {
+        return None;
+    }
+    let mut n = 0u64;
+    for &d in digits {
+        if !d.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(u64::from(d - b'0'))?;
+    }
+    Some(n)
+}
+
 // A separate sign preserves the spelling "- 1" without allocating a token.
-pub(crate) fn literal(s: &str, negative: bool) -> Check<(i64, Option<Ty>)> {
-    let (v, ty) = if let Some((whole, frac)) = s.split_once('.') {
+pub(crate) fn literal(s: impl AsRef<[u8]>, negative: bool) -> Check<(i64, Option<Ty>)> {
+    let s = s.as_ref();
+    let (v, ty) = if let Some(i) = s.iter().position(|&d| d == b'.') {
+        let (whole, frac) = (&s[..i], &s[i + 1..]);
         ensure(
-            !frac.is_empty() && frac.len() <= 9 && frac.bytes().all(|b| b.is_ascii_digit()),
+            !frac.is_empty() && frac.len() <= 9 && frac.iter().all(u8::is_ascii_digit),
             "q16 fraction",
         )?;
-        let den = 10u64.pow(frac.len() as u32);
-        let whole = whole.parse::<u64>().map_err(|_| "q16 whole")?;
-        let frac = frac.parse::<u64>().map_err(|_| "fraction")?;
-        let r = (frac * 65536 + den / 2) / den;
+        let mut den = 1u64;
+        for _ in frac {
+            den *= 10;
+        }
+        let whole = decimal(whole).ok_or("q16 whole")?;
+        let frac = decimal(frac).ok_or("fraction")?;
+        let r = (frac * 65536 + den / 2).checked_div(den).ok_or("q16 fraction")?;
         (
             whole
                 .checked_mul(65536)
@@ -195,7 +215,7 @@ pub(crate) fn literal(s: &str, negative: bool) -> Check<(i64, Option<Ty>)> {
             Some(Fixed),
         )
     } else {
-        (s.parse::<u64>().map_err(|_| "unknown value")?, None)
+        (decimal(s).ok_or("unknown value")?, None)
     };
     ensure(
         v <= (i64::MAX as u64) + u64::from(negative),

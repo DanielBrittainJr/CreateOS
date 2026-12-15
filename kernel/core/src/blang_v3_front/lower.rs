@@ -112,15 +112,15 @@ fn same(a: Value, b: Value) -> Check<()> {
     }
     Ok(())
 }
-fn red(s: &str) -> Check<RedOp> {
+fn red(s: &[u8]) -> Check<RedOp> {
     match s {
-        "add" => Ok(RedOp::Add),
-        "xor" => Ok(RedOp::Xor),
-        "or" => Ok(RedOp::Or),
-        "and" => Ok(RedOp::And),
-        "mul" => Ok(RedOp::Mul),
-        "min" => Ok(RedOp::MinS),
-        "max" => Ok(RedOp::MaxS),
+        b"add" => Ok(RedOp::Add),
+        b"xor" => Ok(RedOp::Xor),
+        b"or" => Ok(RedOp::Or),
+        b"and" => Ok(RedOp::And),
+        b"mul" => Ok(RedOp::Mul),
+        b"min" => Ok(RedOp::MinS),
+        b"max" => Ok(RedOp::MaxS),
         _ => Err("invalid reduction"),
     }
 }
@@ -133,15 +133,15 @@ impl Builder<'_, '_> {
         Ok(())
     }
     fn find(&self, name: Span) -> Option<usize> {
-        let key = name.text(self.t.src);
+        let key = name.bytes(self.t.src);
         self.vars[..self.nvars]
             .iter()
-            .position(|v| Span(v[0] as u32).text(self.t.src) == key)
+            .position(|v| Span(v[0] as u32).bytes(self.t.src) == key)
     }
     fn value(&self, name: Span) -> Check<Value> {
-        let s = name.text(self.t.src);
+        let s = name.bytes(self.t.src);
         let neg = name.0 >> 31 != 0;
-        if !neg && s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+        if !neg && s.first().is_some_and(u8::is_ascii_alphabetic) {
             if let Some(i) = self.find(name) {
                 let v = Var::from_words(self.vars[i]);
                 ensure(v.ready, "uninitialized variable")?;
@@ -152,7 +152,7 @@ impl Builder<'_, '_> {
         Ok(Value(Imm(n), t))
     }
     fn size(&mut self) -> Check<u16> {
-        ensure(self.t.peek() != "-", "constant outside 0..4096")?;
+        ensure(self.t.peek() != b"-", "constant outside 0..4096")?;
         let n = self.t.span();
         self.t.take()?;
         match self.value(n)? {
@@ -225,7 +225,7 @@ impl Builder<'_, '_> {
     fn def(&mut self) -> Check<()> {
         let kind = self.t.take()?;
         let name = self.t.id()?;
-        if kind == "const" {
+        if kind == b"const" {
             self.t.need("=")?;
             let v = literal(self.t.take()?, false)?;
             self.put(
@@ -236,25 +236,25 @@ impl Builder<'_, '_> {
                     write: None,
                 },
             )?;
-        } else if kind == "carry" {
+        } else if kind == b"carry" {
             let x = col(self.value(name)?)?;
             ensure(
                 self.p.tables[..self.p.n_tables].iter().any(|&(r, _)| r == x),
                 "carry requires table",
             )?;
-            ensure(!self.p.carry[..self.p.n_carry].contains(&x), "duplicate carry")?;
+            ensure(!self.p.carry[..self.p.n_carry].iter().any(|&v| v == x), "duplicate carry")?;
             ensure(self.p.n_carry < MAX_CARRY, "carry limit")?;
             self.p.carry[self.p.n_carry] = x;
             self.p.n_carry += 1;
         } else {
-            ensure(matches!(kind, "table" | "input" | "output"), "declaration")?;
+            ensure(matches!(kind, b"table" | b"input" | b"output"), "declaration")?;
             self.t.need(":")?;
             let ty = self.t.ty()?;
             self.t.need("[")?;
             let n = self.size()?;
             self.t.need("]")?;
-            let r = self.region(name, ty, n, kind != "output", false)?;
-            if kind == "table" {
+            let r = self.region(name, ty, n, kind != b"output", false)?;
+            if kind == b"table" {
                 ensure(self.p.n_tables < MAX_TABLES, "table limit")?;
                 self.p.tables[self.p.n_tables] = (r, None);
                 self.p.n_tables += 1;
@@ -263,8 +263,8 @@ impl Builder<'_, '_> {
                 name,
                 Var {
                     read: Value(Col(r), Some(ty)),
-                    write: (kind == "output").then_some(r),
-                    ready: kind != "output",
+                    write: (kind == b"output").then_some(r),
+                    ready: kind != b"output",
                 },
             )?;
         }
@@ -296,7 +296,7 @@ impl Builder<'_, '_> {
             if kind != parse::IF {
                 self.t.fault = Span(a).start();
             }
-            let name = Span(a).text(self.t.src);
+            let name = Span(a).bytes(self.t.src);
             let value = match kind {
                 parse::NAME => self.value(Span(a))?,
                 parse::INDEX => {
@@ -352,16 +352,16 @@ impl Builder<'_, '_> {
             Ok(Value(Reg(dst), Some(ty)))
         }
     }
-    fn call(&mut self, op: &str, vs: &[Value], out: Option<u8>) -> Check<Value> {
+    fn call(&mut self, op: &[u8], vs: &[Value], out: Option<u8>) -> Check<Value> {
         match (op, vs) {
-            ("iota", []) => {
+            (b"iota", []) => {
                 let dst = out.ok_or("iota destination")?;
                 let ty = self.p.types[dst as usize];
                 ensure(ty.index(), "iota type")?;
                 self.emit(OpV3::Iota { dst })?;
                 Ok(Value(Col(dst), Some(ty)))
             }
-            ("fill", [v]) => {
+            (b"fill", [v]) => {
                 let dst = out.ok_or("fill destination")?;
                 let t = Some(self.p.types[dst as usize]);
                 same(Value(Col(dst), t), *v)?;
@@ -371,15 +371,15 @@ impl Builder<'_, '_> {
             }
             // Signed Q16.16 bits in i64 columns. Keep explicit
             // numeric casts between fixed and integer types illegal.
-            ("q16_mul", [a, b]) => {
+            (b"q16_mul", [a, b]) => {
                 ensure(a.1 == Some(Long) && matches!(a.0, Col(_)), "q16_mul i64 column")?;
-                self.binary("q16_mul", *a, *b, out)
+                self.binary(b"q16_mul", *a, *b, out)
             }
-            ("max" | "min", [a, b]) => self.binary(op, *a, *b, out),
-            ("u32" | "i64" | "u8", [a]) => {
+            (b"max" | b"min", [a, b]) => self.binary(op, *a, *b, out),
+            (b"u32" | b"i64" | b"u8", [a]) => {
                 let t = match op {
-                    "u32" => Word,
-                    "u8" => Byte,
+                    b"u32" => Word,
+                    b"u8" => Byte,
                     _ => Long,
                 };
                 ensure(a.1 != Some(Fixed), "fixed cast")?;
@@ -403,7 +403,7 @@ impl Builder<'_, '_> {
                     Ok(Value(Reg(dst), Some(t)))
                 }
             }
-            ("len", [v]) => {
+            (b"len", [v]) => {
                 let dst = self.reg(true)?;
                 self.emit(OpV3::SetRegionLen {
                     dst,
@@ -411,7 +411,7 @@ impl Builder<'_, '_> {
                 })?;
                 Ok(Value(Reg(dst), Some(Long)))
             }
-            (s, [v]) if s.starts_with("reduce_") => {
+            (s, [v]) if s.starts_with(b"reduce_") => {
                 let dst_reg = self.reg(true)?;
                 self.emit(OpV3::Reduce {
                     dst_reg,
@@ -420,7 +420,7 @@ impl Builder<'_, '_> {
                 })?;
                 Ok(Value(Reg(dst_reg), Some(Long)))
             }
-            ("scan_add", [v]) => {
+            (b"scan_add", [v]) => {
                 let src = col(*v)?;
                 let dst = self.target(v.1.ok_or("column type")?, src, out)?;
                 self.emit(OpV3::Scan {
@@ -432,7 +432,7 @@ impl Builder<'_, '_> {
                 })?;
                 Ok(Value(Col(dst), v.1))
             }
-            ("gather", [a, b]) => {
+            (b"gather", [a, b]) => {
                 let table = col(*a)?;
                 let idx = col(*b)?;
                 ensure(b.1.ok_or("column type")?.index(), "gather index")?;
@@ -440,7 +440,7 @@ impl Builder<'_, '_> {
                 self.emit(OpV3::Gather { dst, table, idx })?;
                 Ok(Value(Col(dst), a.1))
             }
-            ("compact", [a, b]) => {
+            (b"compact", [a, b]) => {
                 ensure(!self.in_loop, "repeat shape change")?;
                 let src = col(*a)?;
                 let mask = col(*b)?;
@@ -465,17 +465,17 @@ impl Builder<'_, '_> {
             _ => Err("invalid call"),
         }
     }
-    fn binary(&mut self, s: &str, a: Value, b: Value, out: Option<u8>) -> Check<Value> {
-        if !matches!(s, "<<" | ">>") {
+    fn binary(&mut self, s: &[u8], a: Value, b: Value, out: Option<u8>) -> Check<Value> {
+        if !matches!(s, b"<<" | b">>") {
             same(a, b)?;
             same(b, a)?;
         }
         let ty = a.1.or(b.1).unwrap_or(Long);
         let (op, invert) = match s {
-            "q16_mul" => (BinOpV1::Q16MulWide, false),
-            "+" => (BinOpV1::Add, false),
-            "-" => (BinOpV1::Sub, false),
-            "*" => (
+            b"q16_mul" => (BinOpV1::Q16MulWide, false),
+            b"+" => (BinOpV1::Add, false),
+            b"-" => (BinOpV1::Sub, false),
+            b"*" => (
                 if ty == Fixed {
                     BinOpV1::Q16MulWide
                 } else {
@@ -483,24 +483,24 @@ impl Builder<'_, '_> {
                 },
                 false,
             ),
-            "/" if ty != Fixed => (BinOpV1::DivS, false),
-            "%" if ty != Fixed => (BinOpV1::RemS, false),
-            "<<" => (BinOpV1::Shl, false),
-            ">>" => (if ty == Long { BinOpV1::ShrS } else { BinOpV1::ShrU }, false),
-            "&" | "&&" => (BinOpV1::And, false),
-            "|" | "||" => (BinOpV1::Or, false),
-            "^" => (BinOpV1::Xor, false),
-            "<" => (BinOpV1::LtS, false),
-            "<=" => (BinOpV1::LeS, false),
-            ">" => (BinOpV1::LeS, true),
-            ">=" => (BinOpV1::LtS, true),
-            "==" => (BinOpV1::Eq, false),
-            "!=" => (BinOpV1::Ne, false),
-            "max" => (BinOpV1::MaxS, false),
-            "min" => (BinOpV1::MinS, false),
+            b"/" if ty != Fixed => (BinOpV1::DivS, false),
+            b"%" if ty != Fixed => (BinOpV1::RemS, false),
+            b"<<" => (BinOpV1::Shl, false),
+            b">>" => (if ty == Long { BinOpV1::ShrS } else { BinOpV1::ShrU }, false),
+            b"&" | b"&&" => (BinOpV1::And, false),
+            b"|" | b"||" => (BinOpV1::Or, false),
+            b"^" => (BinOpV1::Xor, false),
+            b"<" => (BinOpV1::LtS, false),
+            b"<=" => (BinOpV1::LeS, false),
+            b">" => (BinOpV1::LeS, true),
+            b">=" => (BinOpV1::LtS, true),
+            b"==" => (BinOpV1::Eq, false),
+            b"!=" => (BinOpV1::Ne, false),
+            b"max" => (BinOpV1::MaxS, false),
+            b"min" => (BinOpV1::MinS, false),
             _ => return Err("operator"),
         };
-        if matches!(s, "<<" | ">>") {
+        if matches!(s, b"<<" | b">>") {
             ensure(matches!(b.0, Imm(0..=63) | Reg(_)), "shift amount")?;
         }
         let t = if matches!(op, BinOpV1::LtS | BinOpV1::LeS | BinOpV1::Eq | BinOpV1::Ne) {
@@ -666,7 +666,7 @@ impl Builder<'_, '_> {
         .to_words(Span(self.vars[slot][0] as u32));
         Ok(())
     }
-    fn bulk(&mut self, s: &str) -> Check<()> {
+    fn bulk(&mut self, s: &[u8]) -> Check<()> {
         self.t.need("(")?;
         let mut vs = [Value(Imm(0), None); 4];
         let mut n = 0;
@@ -682,7 +682,7 @@ impl Builder<'_, '_> {
         }
         let args = &vs[..n];
         match (s, args) {
-            ("sort_by", [a, b, ..]) if args.len() <= 3 => {
+            (b"sort_by", [a, b, ..]) if args.len() <= 3 => {
                 ensure(
                     !self.in_loop && a.1.unwrap_or(Byte).index() && b.1.unwrap_or(Byte).index(),
                     "sort widths or nesting",
@@ -704,8 +704,8 @@ impl Builder<'_, '_> {
                     self.line,
                 )?;
             }
-            ("scatter" | "scatter_add" | "scatter_fetch_add", [a, b, v, ..])
-                if args.len() == if s == "scatter_fetch_add" { 4 } else { 3 } =>
+            (b"scatter" | b"scatter_add" | b"scatter_fetch_add", [a, b, v, ..])
+                if args.len() == if s == b"scatter_fetch_add" { 4 } else { 3 } =>
             {
                 let dst = col(*a)?;
                 let idx = col(*b)?;
@@ -718,7 +718,7 @@ impl Builder<'_, '_> {
                         "scatter length",
                     )?;
                 }
-                let k = if s == "scatter_fetch_add" {
+                let k = if s == b"scatter_fetch_add" {
                     let prev_dst = col(args[3])?;
                     ensure(
                         a.1.ok_or("column type")?.index()
@@ -742,7 +742,7 @@ impl Builder<'_, '_> {
                             prev_dst,
                         }
                     }
-                } else if s == "scatter_add" {
+                } else if s == b"scatter_add" {
                     if let Imm(imm) = val {
                         OpV3::ScatterAddImm { dst, idx, imm }
                     } else {
@@ -770,8 +770,8 @@ impl Builder<'_, '_> {
         while self.nvars > base {
             let mut first = base;
             for j in base + 1..self.nvars {
-                if Span(self.vars[j][0] as u32).text(self.t.src)
-                    < Span(self.vars[first][0] as u32).text(self.t.src)
+                if Span(self.vars[j][0] as u32).bytes(self.t.src)
+                    < Span(self.vars[first][0] as u32).bytes(self.t.src)
                 {
                     first = j;
                 }
@@ -786,7 +786,7 @@ impl Builder<'_, '_> {
     }
     fn mark_statement(&mut self) {
         let start = self.t.span().start();
-        for &b in &self.t.src.as_bytes()[self.line_cursor..start] {
+        for &b in &self.t.src[self.line_cursor..start] {
             self.line_count += u16::from(b == b'\n');
         }
         self.line_cursor = start;
@@ -847,7 +847,7 @@ impl Builder<'_, '_> {
         while !self.t.eat("}") {
             self.reset()?;
             self.mark_statement();
-            if self.t.peek() == "{" {
+            if self.t.peek() == b"{" {
                 self.body(depth + 1)?;
                 continue;
             }
@@ -874,13 +874,13 @@ impl Builder<'_, '_> {
                 let src = self.scalar(v)?;
                 self.emit(OpV3::ExportScalar { src })?;
                 self.t.need(";")?;
-                ensure(self.t.peek() == "}", "export must finish beat")?;
+                ensure(self.t.peek() == b"}", "export must finish beat")?;
                 continue;
             }
             let fresh = self.t.eat("let");
             let name = self.t.id()?;
-            if !fresh && self.t.peek() == "(" {
-                self.bulk(name.text(self.t.src))?;
+            if !fresh && self.t.peek() == b"(" {
+                self.bulk(name.bytes(self.t.src))?;
             } else {
                 self.assign(name, fresh)?;
             }
@@ -900,7 +900,7 @@ impl Builder<'_, '_> {
         self.p.name = self.t.id()?;
         for i in 0..self.p.n_tables {
             let r = self.p.tables[i].0;
-            if self.p.carry[..self.p.n_carry].contains(&r) {
+            if self.p.carry[..self.p.n_carry].iter().any(|&v| v == r) {
                 continue;
             }
             let name = self.p.names[r as usize];

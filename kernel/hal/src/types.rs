@@ -2221,10 +2221,11 @@ pub struct ConsoleMemory {
     pub sync: term_fb::FbSync,
     pub keys: crate::kbd::Keyboard,
     pub command: [u8; 192],
-    pub lines: [[u8; 192]; 58],
+    pub lines: [[u8; 192]; 128],
+    pub cc: CompilerSlab,
     pub history: [[u8; 128]; 8],
     pub history_len: usize,
-    pub lengths: [u16; 58],
+    pub lengths: [u16; 128],
     pub previous: [u8; 192],
     pub samples: [u64; 256],
     pub sorted: [u64; 256],
@@ -2233,6 +2234,29 @@ pub struct ConsoleMemory {
     pub after: usize,
 }
 
+pub struct CompilerSlab {
+    pub src: [u8; 24_704],
+    pub tok: [u32; 4096],
+    pub expr: [[u32; 4]; 512],
+    pub args: [u16; 512],
+    pub vars: [[u64; 6]; 256],
+    pub undo: [[u64; 7]; 256],
+    pub stmt: [[u64; 5]; 512],
+    pub ops: [block_ir_v3::OpV3; 1024],
+    pub main: block_emit_v3_ops::Tape,
+    pub tmp: block_emit_v3_ops::Tape,
+    pub flat: [block_ir_v3::OpV3; 512],
+    pub pc: [usize; 513],
+    pub chunks: [[u8; 4096]; 8],
+    pub lens: [u16; 8],
+    pub insns: [u16; 8],
+    pub cuts: [u16; 9],
+    pub sha: [[u32; 8]; 8],
+    pub state: [u64; 64],
+    pub preview: [i64; 256],
+}
+
+const _: () = assert!(core::mem::size_of::<ConsoleMemory>() <= 1_048_576);
 const _: () = assert!(core::mem::size_of::<ConsoleMemory>() <= HUGE_PAGE_BYTES as usize);
 const _: () =
     assert!(core::mem::size_of::<term_grid::Cell>() * term_grid::GRID_CAP * 2 == HUGE_PAGE_BYTES as usize);
@@ -2251,6 +2275,8 @@ fn slab_base(data: &HugeData) -> u64 {
 }
 
 impl KernelRuntime {
+    pub fn protected_free(&self) -> usize { protected_free() }
+
     // Pins never escape and the pool cell is free during the entire callback.
     #[inline(never)]
     pub fn with_console(
@@ -2313,6 +2339,21 @@ unsafe fn init_console(m: *mut ConsoleMemory, g: GopInfo, before: usize, after: 
     ptr::addr_of_mut!((*m).meta).write(term_grid::GridMeta::new());
     ptr::addr_of_mut!((*m).tracker).write(term_dirty::DirtyTracker::new());
     ptr::addr_of_mut!((*m).keys).write(crate::kbd::Keyboard::empty());
+    // The backing bytes are zero. Initialize all typed slots in place before
+    // taking a reference, including the two tapes' scalar fields.
+    let zero = block_ir_v3::OpV3::Const { dst: 0, val: 0 };
+    for i in 0..1024 {
+        ptr::addr_of_mut!((*m).cc.ops[i]).write(zero);
+    }
+    for i in 0..512 {
+        ptr::addr_of_mut!((*m).cc.flat[i]).write(zero);
+        ptr::addr_of_mut!((*m).cc.main.ins[i]).write(block_emit_v3_isa::MachInst::Ud2);
+        ptr::addr_of_mut!((*m).cc.tmp.ins[i]).write(block_emit_v3_isa::MachInst::Ud2);
+    }
+    ptr::addr_of_mut!((*m).cc.main.n).write(0);
+    ptr::addr_of_mut!((*m).cc.tmp.n).write(0);
+    ptr::addr_of_mut!((*m).cc.main.bad).write(false);
+    ptr::addr_of_mut!((*m).cc.tmp.bad).write(false);
     ptr::addr_of_mut!((*m).before).write(before);
     ptr::addr_of_mut!((*m).after).write(after);
     if let Some(sync) = term_fb::FbSync::init(g.h_res, g.v_res, g.ppsl, 10, 20, 40, 58, 192) {

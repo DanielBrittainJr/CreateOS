@@ -17,6 +17,7 @@ extern crate slots;
 extern crate validator;
 
 pub mod beat;
+pub mod blang_v3_front;
 mod beat_v1;
 mod beat_v1l;
 mod beat_v1_blobs;

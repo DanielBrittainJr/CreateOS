@@ -9,6 +9,13 @@ impl Span {
     pub(super) fn start(self) -> usize {
         self.0 as u16 as usize
     }
+    pub fn bytes(self, src: &[u8]) -> &[u8] {
+        if self.0 == Self::TEMP.0 {
+            return b"$tmp";
+        }
+        src.get(self.start()..((self.0 >> 16) & 32767) as usize)
+            .unwrap_or(&[])
+    }
     pub fn text(self, src: &str) -> &str {
         if self.0 == Self::TEMP.0 {
             return "$tmp";
@@ -32,14 +39,13 @@ pub(super) fn location(s: &[u8], offset: usize, msg: &'static str) -> CompileErr
     CompileErr { msg, line, col }
 }
 
-pub(super) fn scan<'a>(s: &'a [u8], tok: &mut [u32; MAX_TOKENS]) -> Result<(&'a str, usize), CompileErr> {
+pub(super) fn scan<'a>(s: &'a [u8], tok: &mut [u32; MAX_TOKENS]) -> Result<(&'a [u8], usize), CompileErr> {
     if s.len() > MAX_SRC {
         return Err(location(s, MAX_SRC, "source limit"));
     }
     if let Some(i) = s.iter().position(|b| !b.is_ascii()) {
         return Err(location(s, i, "expected ASCII source"));
     }
-    let src = core::str::from_utf8(s).map_err(|e| location(s, e.valid_up_to(), "expected ASCII source"))?;
     let (mut i, mut n) = (0, 0);
     while i < s.len() {
         let c = s[i];
@@ -66,7 +72,7 @@ pub(super) fn scan<'a>(s: &'a [u8], tok: &mut [u32; MAX_TOKENS]) -> Result<(&'a 
             .any(|t| s[i..].starts_with(*t))
         {
             i += 2;
-        } else if b";,{}()[]:+-*/%&|^=<>".contains(&c) {
+        } else if b";,{}()[]:+-*/%&|^=<>".iter().any(|&p| p == c) {
             i += 1;
         } else {
             return Err(location(s, i, "unknown punctuation"));
@@ -74,5 +80,5 @@ pub(super) fn scan<'a>(s: &'a [u8], tok: &mut [u32; MAX_TOKENS]) -> Result<(&'a 
         tok[n] = start as u32 | ((i as u32) << 16);
         n += 1;
     }
-    Ok((src, n))
+    Ok((s, n))
 }

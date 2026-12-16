@@ -58,6 +58,12 @@ const SYS_V2_DEPS: &[&str] = &[
     "cap_pt", "sha256", "validator", "beat_pub", "block_ir_v1", "block_emit_v1", "block_rewrite_v1",
     "block_q16_v2", "block_rewrite_v2", "system_isolation_v1", "beat_pub_v2_geom", "beat_pub_v2", "validator_v2", "v1l_cache_audit_v2",
 ];
+pub(crate) const SYS_THM_V2_DEPS: &[&str] = &[
+    "nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2",
+    "nuc_init_v2", "nuc_syscall_v2", "nuc_if_v2", "prod_display_v2",
+    "lba_wall", "vtd_nvme_rw", "aead_chacha20", "nvme_rw_walled",
+    "tpm2_aem", "boot_parse_v2", "pci_seal_v2",
+];
 type OsCrate = (&'static str, PathBuf, usize, &'static [&'static str]);
 
 /// Each reader holds the pins until its last compiler process has exited.
@@ -707,7 +713,7 @@ fn build_kernel_variant(
         if !matches!(
             cname.as_str(),
             "block_ir_v3" | "block_emit_v3_ops" | "block_emit_v3_isa" |
-            "auth_fsm" | "membrane_cap" | "noninterference_lock" | "shadow_fb" | "nuc_policy_v2" | "prod_display_v2" | "boot_parse_v2" |
+            "auth_fsm" | "membrane_cap" | "noninterference_lock" | "shadow_fb" | "nuc_policy_v2" | "prod_display_v2" | "boot_parse_v2" | "pci_seal_v2" |
             "aead_chacha20" | "argon2id_mem" | "tpm2_aem" | "lba_wall" | "vtd_nvme_rw" | "nvme_rw_walled" |
             "kbd_ps2" | "term_grid" | "term_dirty" | "term_fb" | "boot_guards" | "ptable" | "cap_pt" | "vtd" | "sha256" | "huge_pool" | "vtd_nvme" | "nvme_ro" | "sha256_stream" | "airlock_pack"
                 | "validator" | "sched" | "sys_gov" | "beat_pub" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2"
@@ -943,11 +949,11 @@ fn build_prod_kernel(
         .cloned()
         .collect();
     for cname in [
-        "boot_guards", "boot_parse_v2", "sha256",
+        "boot_guards", "boot_parse_v2", "pci_seal_v2", "sha256",
         "nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2",
         "nuc_init_v2", "nuc_syscall_v2", "nuc_if_v2",
         "aead_chacha20", "argon2id_mem", "lba_wall", "vtd_nvme_rw", "nvme_rw_walled",
-        "tpm2_aem", "prod_display_v2",
+        "tpm2_aem", "prod_display_v2", "sys_theorem_v2",
     ] {
         let rpath = rlibs
             .get(cname)
@@ -1171,7 +1177,7 @@ fn run_pipeline_inner(
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), floor("build/cost_gate")?),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), floor("build/ecs_graph")?),
     ];
-    let os_verified_crates: [OsCrate; 64] = [
+    let os_verified_crates: [OsCrate; 66] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), floor("boot_guards")?, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), floor("ptable")?, &[]),
         ("slots", root.join("verified").join("slots.rs"), floor("slots")?, &[]),
@@ -1228,6 +1234,8 @@ fn run_pipeline_inner(
         ("nuc_if_v2", root.join("verified/nuc_if_v2.rs"), floor("nuc_if_v2")?, &["nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2", "nuc_init_v2", "nuc_syscall_v2"]),
         ("prod_display_v2", root.join("verified/prod_display_v2.rs"), floor("prod_display_v2")?, &["nuc_policy_v2"]),
         ("boot_parse_v2", root.join("verified/boot_parse_v2.rs"), floor("boot_parse_v2")?, &[]),
+        ("pci_seal_v2", root.join("verified/pci_seal_v2.rs"), floor("pci_seal_v2")?, &[]),
+        ("sys_theorem_v2", root.join("verified/sys_theorem_v2.rs"), floor("sys_theorem_v2")?, SYS_THM_V2_DEPS),
         ("term_fb", root.join("verified/term_fb.rs"), floor("term_fb")?, &["term_grid", "term_dirty"]),
         ("cfnt_cov", root.join("verified/cfnt_cov.rs"), floor("cfnt_cov")?, &[]),
         ("ui_view_proj", root.join("verified/ui_view_proj.rs"), floor("ui_view_proj")?, &[]),
@@ -1797,13 +1805,13 @@ fn run_pipeline_inner(
     verified_counts.extend(prove_wave(&os_verified_crates[40..43])?);
     verified_counts.extend(prove_wave(&os_verified_crates[43..46])?);
     verified_counts.extend(prove_wave(&os_verified_crates[46..50])?);
-    // Publish grid, tracker, all 7 Phase-1 nuc_*_v2 + 6 Phase-2 + Phase-3 prod_display_v2 + Phase-4 boot_parse_v2 in Wave3 before Suite 9c & seed-check!
+    // Publish grid, tracker, all 7 Phase-1 nuc_*_v2 + 6 Phase-2 + Phase-3 prod_display_v2 + Phase-4 boot_parse_v2 + Phase-5 pci_seal_v2 in Wave3 before Suite 9c & seed-check!
     verified_counts.extend(prove_wave(&os_verified_crates[50..52])?);
-    verified_counts.extend(prove_wave(&os_verified_crates[52..56])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[52..57])?);
     if let Some(tx) = &snapshots {
         publish_snapshot("Wave3", &os_ver_out, verified_counts.clone(), &[], &tx.wave3, session_start)?;
     }
-    verified_counts.extend(prove_wave(&os_verified_crates[56..])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[57..])?);
     if let Some(tx) = snapshots {
         publish_snapshot("Base14", &os_ver_out, verified_counts, &[], &[tx.witness], session_start)?;
     }
@@ -1879,6 +1887,8 @@ fn run_pipeline_inner(
                 "extern crate nvme_rw_walled;\n",
                 "extern crate prod_display_v2;\n",
                 "extern crate boot_parse_v2;\n",
+                "extern crate pci_seal_v2;\n",
+                "extern crate sys_theorem_v2;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
                 "extern crate v1l_cache_audit_v2;\n",
@@ -1936,6 +1946,8 @@ fn run_pipeline_inner(
                 "    nvme_rw_walled::lemma_nvme_rw_walled_non_vacuous();\n",
                 "    prod_display_v2::theorem_display_gate_non_vacuous();\n",
                 "    boot_parse_v2::theorem_boot_parse_non_vacuous();\n",
+                "    pci_seal_v2::theorem_pci_seal_non_vacuous();\n",
+                "    sys_theorem_v2::theorem_sys_theorem_non_vacuous();\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
                 "    let _ = validator_v2::spec_decode_one_insn_v2(Seq::empty(), 0);\n",
                 "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
@@ -2023,6 +2035,8 @@ fn run_pipeline_inner(
                 "extern crate nvme_rw_walled;\n",
                 "extern crate prod_display_v2;\n",
                 "extern crate boot_parse_v2;\n",
+                "extern crate pci_seal_v2;\n",
+                "extern crate sys_theorem_v2;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
                 "extern crate v1l_cache_audit_v2;\n",
@@ -2080,6 +2094,8 @@ fn run_pipeline_inner(
                 "    nvme_rw_walled::lemma_nvme_rw_walled_non_vacuous();\n",
                 "    prod_display_v2::theorem_display_gate_non_vacuous();\n",
                 "    boot_parse_v2::theorem_boot_parse_non_vacuous();\n",
+                "    pci_seal_v2::theorem_pci_seal_non_vacuous();\n",
+                "    sys_theorem_v2::theorem_sys_theorem_non_vacuous();\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
                 "    let _ = validator_v2::spec_decode_one_insn_v2(Seq::empty(), 0);\n",
                 "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
@@ -2423,7 +2439,7 @@ fn run_pipeline_inner(
     let prod_image_key = digest_to_key(&prod_efi_sha);
     let mut prod_gate = Gate::new(prod_image_key, 1);
 
-    let prod_bloat = check_prod_map_zero_bloat(&prod_efi_out, &prod_map_out, 256_000, 90_000)?;
+    let prod_bloat = check_prod_map_zero_bloat(&prod_efi_out, &prod_map_out, 256_000, 75_000)?;
     run_gated(&mut prod_gate, true)?;
     let prod_stack_rep = inspect_efi_stack(&prod_efi_out, 4096)?;
     let prod_disasm = audit_efi_disasm(lock, &prod_efi_out, 0, true)?;
@@ -2465,7 +2481,7 @@ fn run_pipeline_inner(
         ));
     }
     println!(
-        "Built PROD: {} ({} bytes, .text={}B <= 256000B [strict HAL={}B <= 90000B, Verus={}B, SafeCore={}B], .rdata={}B, .data={}B, .kpti={}B, syms={}, sha256={})",
+        "Built PROD: {} ({} bytes, .text={}B <= 256000B [strict HAL={}B <= 75000B, Verus={}B, SafeCore={}B], .rdata={}B, .data={}B, .kpti={}B, syms={}, sha256={})",
         prod_efi_out.display(),
         prod_bloat.file_bytes,
         prod_bloat.text_vsize,
@@ -2496,13 +2512,17 @@ fn run_pipeline_inner(
         && prod_asmref.tpm2_uc_proved
         && prod_asmref.flip_ro_proved
         && prod_asmref.wm_zero_px_proved
-        && prod_asmref.total_proved_fns == 8;
+        && prod_asmref.reset_xsave_proved
+        && prod_asmref.audit_pml4_proved
+        && prod_asmref.present_clip_proved
+        && prod_asmref.revoke_barrier_proved
+        && prod_asmref.total_proved_fns == 12;
     run_gated(&mut prod_gate, prod_asmref_ok)?;
     if !prod_asmref_ok {
         return Err(format!("FAIL Prod Micro-asmrefine: {prod_asmref:?}"));
     }
     println!(
-        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/8 fns, {} insns, {}B): ct32={}, ct16={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={} ({}ms).",
+        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/12 fns, {} insns, {}B): ct32={}, ct16={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={} ({}ms).",
         prod_asmref.total_proved_fns,
         prod_asmref.total_proved_insns,
         prod_asmref.total_proved_bytes,
@@ -2515,6 +2535,10 @@ fn run_pipeline_inner(
         prod_asmref.tpm2_uc_insns,
         prod_asmref.flip_ro_insns,
         prod_asmref.wm_zero_px_insns,
+        prod_asmref.reset_xsave_insns,
+        prod_asmref.audit_pml4_insns,
+        prod_asmref.present_clip_insns,
+        prod_asmref.revoke_barrier_insns,
         prod_asmref.elapsed_ms
     );
 
@@ -3021,6 +3045,32 @@ fn run_pipeline_inner(
             &nvme24.disk_sha_hex[..16],
             nvme24.kstack_hwm
         );
+        // Host Oracle #25: Phase 5 Adversarial Multi-Bus PCIe Quarantine (`pci_seal_v2`) + Live `sys_theorem_v2`!
+        let adv25_res = qmp_oracle::run_prod_phase5_adv_oracle(
+            lock,
+            &out_dir,
+            &prod_efi_out,
+        );
+        metrics.qemu_runs += 1;
+        let prod_same_25 = sha256_file_bytes(&prod_efi_out).map_err(|e| e.to_string())? == prod_efi_sha;
+        let adv25_ok = adv25_res.is_ok() && prod_same_25;
+        run_gated(&mut prod_gate, adv25_ok)?;
+        let adv25 = adv25_res.map_err(|e| format!("FAIL [Prod Phase 5 Host Oracle #25 Adv PCIe + SysTheorem]: {e}"))?;
+        if !prod_same_25 {
+            return Err("Prod Phase 5 Oracle #25 release image drift".into());
+        }
+        prod_oracle22_ok = prod_oracle22_ok && adv25.all_adv_bme_zero && adv25.gdt_sro_hw_ok;
+        println!(
+            "PASS [Host Oracle #25 — PROD Phase 5 Adv PCIe DMA Quarantine + SysTheoremV2] sha256={} TCG_CPL3(int80={}, pf={}) e1000e({:#06x})/xhci({:#06x})/virtio-rng({:#06x}) ALL BME=0 INTx=1 MSI/MSIX_off={} GDT_SRO=1 PROD_KSTACK_HWM={}B <= 8600B.",
+            prod_efi_hex,
+            adv25.r3_syscalls,
+            adv25.r3_pfs,
+            adv25.nic_vid,
+            adv25.xhci_vid,
+            adv25.rng_vid,
+            adv25.msi_caps_audited,
+            adv25.kstack_hwm
+        );
     } else {
         println!("=== [5/6] QEMU Host-Oracle Suite Skipped (--no-qemu) ===");
     }
@@ -3064,7 +3114,7 @@ fn run_pipeline_inner(
         &sha256_file_bytes(&prod_efi_out).map_err(|e| format!("final prod hash failed: {e}"))?,
     );
     let required_extra = if run_qemu { 14 } else { 5 };
-    let required_prod = if run_qemu { 9 } else { 6 };
+    let required_prod = if run_qemu { 10 } else { 6 };
     let extra_ok = supplemental.slot_count() == required_extra
         && can_publish(&source_gate, source_key, 1, &supplemental, final_efi_key, 1);
     let prod_ok = prod_gate.slot_count() == required_prod
@@ -3473,6 +3523,8 @@ fn run_seed_check_inner(
         "nvme_rw_walled" => (root.join("verified/nvme_rw_walled.rs"), &["lba_wall", "vtd_nvme_rw", "aead_chacha20"], floor("nvme_rw_walled")?),
         "prod_display_v2" => (root.join("verified/prod_display_v2.rs"), &["nuc_policy_v2"], floor("prod_display_v2")?),
         "boot_parse_v2" => (root.join("verified/boot_parse_v2.rs"), &[], floor("boot_parse_v2")?),
+        "pci_seal_v2" => (root.join("verified/pci_seal_v2.rs"), &[], floor("pci_seal_v2")?),
+        "sys_theorem_v2" => (root.join("verified/sys_theorem_v2.rs"), SYS_THM_V2_DEPS, floor("sys_theorem_v2")?),
         "beat_pub_v2" => (root.join("verified/beat_pub_v2.rs"), PUB_V2_DEPS, floor("beat_pub_v2")?),
         "v1l_cache_audit_v2" => (root.join("verified/v1l_cache_audit_v2.rs"), CACHE_V2_DEPS, floor("v1l_cache_audit_v2")?),
         "system_isolation_v2" => (root.join("verified/system_isolation_v2.rs"), SYS_V2_DEPS, floor("system_isolation_v2")?),
@@ -3698,8 +3750,8 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
     ) = std::thread::scope(|s| {
         let h_seed = s.spawn(move || {
             let snap = match crate_name {
-                "block_ir" | "block_ir_v1" | "build/release_gate" | "build/release_gate_v2" | "huge_pool" | "nuc_policy_v2" | "aead_chacha20" | "argon2id_mem" | "tpm2_aem" | "lba_wall" | "boot_parse_v2" => None,
-                "cfnt_cov" | "ui_view_proj" | "aux_ps2" | "auth_fsm" | "membrane_cap" | "noninterference_lock" | "shadow_fb" | "term_dirty" | "term_fb" | "airlock_pack" | "nvme_ro" | "vtd_nvme" | "vtd_nvme_rw" | "nvme_rw_walled" | "prod_display_v2" | "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "nuc_cspace_v2" | "nuc_vspace_v2" | "nuc_ipc_sched_v2" | "nuc_init_v2" | "nuc_syscall_v2" | "nuc_if_v2" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
+                "block_ir" | "block_ir_v1" | "build/release_gate" | "build/release_gate_v2" | "huge_pool" | "nuc_policy_v2" | "aead_chacha20" | "argon2id_mem" | "tpm2_aem" | "lba_wall" | "boot_parse_v2" | "pci_seal_v2" => None,
+                "cfnt_cov" | "ui_view_proj" | "aux_ps2" | "auth_fsm" | "membrane_cap" | "noninterference_lock" | "shadow_fb" | "term_dirty" | "term_fb" | "airlock_pack" | "nvme_ro" | "vtd_nvme" | "vtd_nvme_rw" | "nvme_rw_walled" | "prod_display_v2" | "sys_theorem_v2" | "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "nuc_cspace_v2" | "nuc_vspace_v2" | "nuc_ipc_sched_v2" | "nuc_init_v2" | "nuc_syscall_v2" | "nuc_if_v2" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
                 _ if needs_wave2 => Some(seed_w2_rx.recv().map_err(|_| "Wave2 proof inputs unavailable")?),
                 _ => Some(seed_rx.recv().map_err(|_| "Base12 proof inputs unavailable")?),
             };

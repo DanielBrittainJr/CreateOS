@@ -1149,6 +1149,36 @@ impl ProdRuntime {
         unsafe { paging::verify_tpm2_mmio_uc() }
     }
 
+    /// Returns the live hardware `VtdSealSummary` measured across ACPI DMAR DRHD units for
+    /// Layer-0 `sys_theorem_v2::verify_workstation_posture_pure`.
+    #[inline(never)]
+    pub fn vtd_seal_summary(&self) -> pci_seal_v2::VtdSealSummary {
+        let acpi = unsafe { boot_acpi() };
+        let hv = self.info.features.is_hypervisor;
+        let nvme_units = self.vtd_report.nvme_slpt_units;
+        let nvme_mask = nvme_units << (if hv { 0 } else { 1 });
+        pci_seal_v2::VtdSealSummary {
+            is_hypervisor: hv,
+            dmar0_present: acpi.dmar0_base != 0,
+            dmar0_incl_all: acpi.dmar0_incl_all,
+            dmar1_present: acpi.dmar1_base != 0,
+            dmar1_incl_all: acpi.dmar1_incl_all,
+            dmar_total_drhds: acpi.dmar_total_drhds,
+            units: self.vtd_report.units,
+            tes_mask: self.vtd_report.tes_mask,
+            deny_all_mask: self.vtd_report.deny_all_mask,
+            nvme_mask,
+            igpu_kernel_slpt_units: u32::from(self.vtd_report.igpu_slpt.installed_on_hw),
+            nvme_slpt_units: nvme_units,
+        }
+    }
+
+    /// Reads the live 4 KiB PTE and virtual address of `KPTI_GDT_PAGE` from active Kernel CR3.
+    #[inline(never)]
+    pub fn gdt_sro_pte_and_va(&self) -> (u64, u64) {
+        unsafe { paging::gdt_sro_pte_and_va() }
+    }
+
     /// Exercises constant-time digest verification (`ct_eq_32`), salted 4,096-round KDF
     /// (`hal_verify_passphrase_ct`), volatile stack/vault zeroing (`hal_scrub_stack_below`,
     /// `SecretLease::scrub_now`, `hal_scrub_all_secret_cells`) so `createos-prod.efi` retains

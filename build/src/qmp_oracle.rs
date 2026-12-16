@@ -4109,3 +4109,337 @@ pub fn run_prod_phase4_nvme_novault_oracle(
         disk_sha_hex: crate::sha256::to_hex(&sha_after),
     })
 }
+
+#[derive(Debug, Clone)]
+pub struct ProdPhase5AdvReport {
+    pub r3_syscalls: usize,
+    pub r3_pfs: usize,
+    pub kstack_hwm: u64,
+    pub nic_vid: u16,
+    pub xhci_vid: u16,
+    pub rng_vid: u16,
+    pub msi_caps_audited: usize,
+    pub all_adv_bme_zero: bool,
+    pub gdt_sro_hw_ok: bool,
+}
+
+/// Host Oracle `#25` — Phase 5 Adversarial Multi-Device PCIe DMA Quarantine (`pci_seal_v2`) +
+/// Live `sys_theorem_v2` Top-Level Workstation Security Proof Oracle!
+///
+/// Boots `createos-prod.efi` on Q35 + Intel VT-d with 3 distinct adversarial PCIe DMA controllers:
+///   - `00:05.0`: Intel `e1000e` GbE DMA NIC (`VID=0x8086`),
+///   - `00:06.0`: `qemu-xhci` USB 3.0 xHCI DMA controller,
+///   - `00:07.0`: `virtio-rng-pci` VirtIO PCIe DMA device.
+/// Independently verifies via host QMP (`xp` directly on physical ECAM + PCI capability list +
+/// Kernel `CR3` walk + VT-d `GSTS`/`FSTS`/`IRT` + live GOP pixels) and TCG `-d int`:
+///   1. ALL 3 adversarial PCIe DMA controllers are present in hardware AND have `CMD.BME == 0`,
+///      `CMD.INTx_DISABLE == 1`, `MSI.Enable == 0`, and `MSI-X.Enable == 0`,
+///   2. `DMAR` (`0xfed90000`) & `ECAM` (`0xe0000000`) are `Unmapped` in active Kernel `CR3`,
+///   3. `GDT` page at `gdt_base` is hardware-sealed `S_RO` (`XD|1`, `RW==0`) in active `CR3`,
+///   4. `PCI_SEAL_V2: OK vtd_valid=1 gdt_sro=1 units=1` AND
+///      `PROD_SYS_THEOREM_V2: OK live_inv=1 trace_inv=1 session_gen=3 neg_rej=2` pass live,
+///   5. Full 6-domain Ring-3 + `Super+L` GOP pixels exact, `r0_faults == 0`, `PROD_KSTACK_HWM <= 8,600 B`.
+pub fn run_prod_phase5_adv_oracle(
+    lock: &ToolLock,
+    out_dir: &Path,
+    prod_efi: &Path,
+) -> Result<ProdPhase5AdvReport, String> {
+    let esp_dir = out_dir.join("esp-prod-phase5-adv");
+    let esp_boot = esp_dir.join("EFI").join("BOOT");
+    fs::create_dir_all(&esp_boot).map_err(|e| e.to_string())?;
+    fs::copy(prod_efi, esp_boot.join("BOOTX64.EFI"))
+        .map_err(|e| format!("Oracle #25 copy prod EFI: {e}"))?;
+
+    let serial_log = out_dir.join("qemu-prod-phase5-adv.log");
+    let int_log = out_dir.join("qemu-prod-phase5-adv.int.log");
+    let _ = fs::remove_file(&serial_log);
+    let _ = fs::remove_file(&int_log);
+
+    let port = allocate_ephemeral_port()?;
+    let qmp_arg = format!("tcp:127.0.0.1:{port},server=on,wait=off");
+    let timeout = Duration::from_secs(45);
+
+    let mut child = Command::new(&lock.qemu_exe()?.path)
+        .args([
+            "-machine", "q35,kernel-irqchip=split",
+            "-device", "intel-iommu,aw-bits=48",
+            "-cpu", "max,phys-bits=36",
+            "-m", "256M",
+            "-drive", &format!("if=pflash,format=raw,readonly=on,file={}", lock.ovmf_fd()?.path.display()),
+            "-drive", &format!("format=raw,file=fat:rw:{}", esp_dir.display()),
+            "-device", "e1000e,bus=pcie.0,addr=0x05",
+            "-device", "qemu-xhci,bus=pcie.0,addr=0x06",
+            "-device", "virtio-rng-pci,bus=pcie.0,addr=0x07",
+            "-serial", &format!("file:{}", serial_log.display()),
+            "-display", "none",
+            "-no-reboot",
+            "-no-shutdown",
+            "-d", "int",
+            "-D", &int_log.to_string_lossy(),
+            "-qmp", &qmp_arg,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Oracle #25 spawn QEMU: {e}"))?;
+
+    let start = Instant::now();
+    let mut stream_opt: Option<TcpStream> = None;
+    while start.elapsed() < Duration::from_secs(5) {
+        if let Ok(s) = TcpStream::connect_timeout(
+            &format!("127.0.0.1:{port}").parse().unwrap(),
+            Duration::from_millis(200),
+        ) {
+            stream_opt = Some(s);
+            break;
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(format!("Oracle #25 QEMU exited before QMP (status={st})"));
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    let mut writer = match stream_opt {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Oracle #25 QMP connect timeout".into());
+        }
+    };
+    let _ = writer.set_read_timeout(Some(timeout));
+    let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(writer.try_clone().map_err(|e| e.to_string())?);
+
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| format!("Oracle #25 QMP greeting: {e}"))?;
+    writer.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").map_err(|e| e.to_string())?;
+    line.clear();
+    reader.read_line(&mut line).map_err(|e| format!("Oracle #25 QMP cap ack: {e}"))?;
+
+    let mut shutdown_ok = false;
+    while start.elapsed() < timeout {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.contains("\"event\": \"SHUTDOWN\"") || line.contains("\"event\":\"SHUTDOWN\"") {
+                    shutdown_ok = line.contains("guest-shutdown");
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    println!(
+        "  QEMU esp-prod-phase5-adv: launch to shutdown {}ms (guest_shutdown={shutdown_ok})",
+        start.elapsed().as_millis()
+    );
+
+    let mut nic_vid_out = 0u16;
+    let mut xhci_vid_out = 0u16;
+    let mut rng_vid_out = 0u16;
+    let mut msi_caps_audited = 0usize;
+    let mut gdt_sro_hw_ok = false;
+
+    let frozen_res = if shutdown_ok {
+        let _ = writer.set_read_timeout(Some(Duration::from_secs(10)));
+        (|| -> Result<(), String> {
+            let regs = qmp_hmp(&mut writer, &mut reader, "info registers")?;
+            let cr0 = parse_hex_after(&regs, "CR0=").ok_or("Oracle #25 missing CR0")?;
+            let cr3 = parse_hex_after(&regs, "CR3=").ok_or("Oracle #25 missing CR3")?;
+            let cr4 = parse_hex_after(&regs, "CR4=").ok_or("Oracle #25 missing CR4")?;
+            let efer = parse_hex_after(&regs, "EFER=").ok_or("Oracle #25 missing EFER")?;
+            let (gdt_base, gdt_lim) = parse_desc_table(&regs, "GDT=").ok_or("Oracle #25 missing GDT")?;
+            let (idt_base, idt_lim) = parse_desc_table(&regs, "IDT=").ok_or("Oracle #25 missing IDT")?;
+
+            let cr0_req = (1u64 << 31) | (1u64 << 16) | (1u64 << 5) | 1u64;
+            let cr4_req = (1u64 << 21) | (1u64 << 20) | (1u64 << 18) | (1u64 << 11) | (1u64 << 5);
+            let cr4_forbid = (1u64 << 17) | (1u64 << 12) | (1u64 << 7);
+            let efer_req = (1u64 << 11) | (1u64 << 10) | (1u64 << 8);
+            if (cr0 & cr0_req) != cr0_req
+                || (cr4 & cr4_req) != cr4_req
+                || (cr4 & cr4_forbid) != 0
+                || (efer & efer_req) != efer_req
+                || (efer & 1) != 0
+                || gdt_lim != 0x37
+                || gdt_base == 0
+                || idt_lim != 0x0fff
+                || idt_base == 0
+            {
+                return Err(format!("Oracle #25 CPU seal fail CR0={cr0:#x} CR4={cr4:#x} EFER={efer:#x}"));
+            }
+            if !qmp_hmp(&mut writer, &mut reader, "gva2gpa 0xfed90000")?.contains("Unmapped")
+                || !qmp_hmp(&mut writer, &mut reader, "gva2gpa 0xe0000000")?.contains("Unmapped")
+            {
+                return Err("Oracle #25 DMAR or ECAM still mapped in active CR3".into());
+            }
+
+            let mut mem = |a: u64, n: usize, fmt: &str| -> Result<Vec<u64>, String> {
+                let v = parse_xp_values(&qmp_hmp(&mut writer, &mut reader, &format!("xp /{n}{fmt}x 0x{a:x}"))?);
+                if v.len() != n {
+                    return Err(format!("Oracle #25 short QMP read at {a:#x}"));
+                }
+                Ok(v)
+            };
+
+            // Hardware walk of active Kernel CR3 verifying GDT page is sealed S_RO (XD|1, RW=0)!
+            let gdt_page = gdt_base & !0xFFFu64;
+            let mut t = cr3 & PA;
+            for shift in [39u64, 30, 21] {
+                let w = mem(t + ((gdt_page >> shift) & 511) * 8, 1, "g")?[0];
+                if (w & !PA & !0x20) != 3 || (w & PA) == 0 {
+                    return Err(format!("Oracle #25 bad KPT link for GDT page {gdt_page:#x}"));
+                }
+                t = w & PA;
+            }
+            let gdt_leaf = mem(t + ((gdt_page >> 12) & 511) * 8, 1, "g")?[0];
+            if (gdt_leaf & !0x60) != (gdt_page | XD | 1) {
+                return Err(format!("Oracle #25 GDT page {gdt_page:#x} not sealed S_RO: {gdt_leaf:#x}"));
+            }
+            gdt_sro_hw_ok = true;
+
+            // VT-d GSTS locked + FSTS==0 + IRT all-zero
+            let gsts = mem(0xfed9_001c, 1, "w")?[0] as u32;
+            let fsts = mem(0xfed9_0034, 1, "w")?[0] as u32;
+            let irta = mem(0xfed9_00b8, 1, "g")?[0];
+            if (gsts & 0xC780_0000) != 0xC700_0000 || (fsts & 0x7F) != 0 || (irta & 0xF) != 7 {
+                return Err(format!("Oracle #25 VT-d GSTS={gsts:#x} FSTS={fsts:#x} IRTA={irta:#x}"));
+            }
+            let irt_entries = mem(irta & !0xFFFu64, 512, "g")?;
+            if !irt_entries.iter().all(|&x| x == 0) {
+                return Err("Oracle #25 non-empty IRT".into());
+            }
+
+            // Hardware ECAM inspection of ALL THREE adversarial PCIe DMA devices (BME==0, INTx_DIS==1, MSI/MSI-X==0)!
+            let mut check_adv_dev = |dev: u64, label: &str, want_vid: Option<u16>| -> Result<u16, String> {
+                let cfg = 0xe000_0000u64 + (dev << 15);
+                let hdr = mem(cfg, 16, "w")?;
+                let vid = (hdr[0] & 0xFFFF) as u16;
+                let cmd = (hdr[1] & 0xFFFF) as u16;
+                let status = ((hdr[1] >> 16) & 0xFFFF) as u16;
+                if vid == 0xFFFF || want_vid.is_some_and(|w| w != vid) {
+                    return Err(format!("Oracle #25 {label} missing/wrong VID={vid:#x}"));
+                }
+                if (cmd & 0x0404) != 0x0400 {
+                    return Err(format!("Oracle #25 {label} not quarantined: cmd={cmd:#x} (want BME=0, INTx_DIS=1)"));
+                }
+                if (status & 0x0010) != 0 {
+                    let mut cap_off = (hdr[13] & 0xFC) as u64;
+                    let mut hops = 0usize;
+                    while cap_off >= 0x40 && cap_off < 0xFC && hops < 48 {
+                        let cw = mem(cfg + cap_off, 1, "w")?[0];
+                        let cid = (cw & 0xFF) as u8;
+                        let next = ((cw >> 8) & 0xFC) as u64;
+                        let ctl = ((cw >> 16) & 0xFFFF) as u16;
+                        if cid == 0x05 {
+                            if (ctl & 0x0001) != 0 {
+                                return Err(format!("Oracle #25 {label} MSI still enabled! ctl={ctl:#x}"));
+                            }
+                            msi_caps_audited += 1;
+                        } else if cid == 0x11 {
+                            if (ctl & 0x8000) != 0 {
+                                return Err(format!("Oracle #25 {label} MSI-X still enabled! ctl={ctl:#x}"));
+                            }
+                            msi_caps_audited += 1;
+                        }
+                        if next == cap_off { break; }
+                        cap_off = next;
+                        hops += 1;
+                    }
+                }
+                Ok(vid)
+            };
+            nic_vid_out = check_adv_dev(5, "e1000e(00:05.0)", Some(0x8086))?;
+            xhci_vid_out = check_adv_dev(6, "qemu-xhci(00:06.0)", None)?;
+            rng_vid_out = check_adv_dev(7, "virtio-rng(00:07.0)", None)?;
+            if msi_caps_audited < 3 {
+                return Err(format!("Oracle #25 expected >=3 quarantined MSI/MSI-X caps, found {msi_caps_audited}"));
+            }
+
+            // Post-Super+L live GOP framebuffer pixels exact!
+            let want_px = [0x00D8_962Eu32, 0x0011_161Cu32, 0x002B_3746u32, 0x000A_0D12u32];
+            let got_px = read_prod_gop_super_l_pixels(&serial_log, &mut writer, &mut reader);
+            if got_px != Some(want_px) {
+                return Err(format!("Oracle #25 GOP pixels mismatch: got {got_px:08x?}"));
+            }
+            println!(
+                "  [QMP #25] Adversarial PCIe quarantine verified: e1000e(00:05.0 vid={nic_vid_out:#x}), xhci(00:06.0 vid={xhci_vid_out:#x}), virtio-rng(00:07.0 vid={rng_vid_out:#x}) -> ALL BME=0/INTx=1, {msi_caps_audited} MSI/MSI-X caps disabled, GDT_SRO=1, VT-d_FSTS=0, GOP_SuperL=OK"
+            );
+            Ok(())
+        })()
+    } else {
+        Err("Oracle #25 missing genuine QMP guest-shutdown event".into())
+    };
+
+    if shutdown_ok {
+        let _ = writer.write_all(b"{\"execute\":\"quit\"}\n");
+    } else {
+        let _ = child.kill();
+    }
+    drop(reader);
+    drop(writer);
+    let mut clean_exit = false;
+    let ws = Instant::now();
+    while ws.elapsed() < Duration::from_secs(5) {
+        if let Ok(Some(st)) = child.try_wait() {
+            clean_exit = st.code() == Some(0);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    if !clean_exit {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let serial = fs::read_to_string(&serial_log).unwrap_or_default();
+    if let Err(e) = frozen_res {
+        return Err(format!("{e}\n{serial}"));
+    }
+    if !clean_exit {
+        return Err(format!("Oracle #25 QEMU non-zero exit\n{serial}"));
+    }
+
+    let int_txt = fs::read_to_string(&int_log).unwrap_or_default();
+    let exceptions = parse_tcg_int_log(&int_txt)?;
+    let r0_faults = exceptions.iter().filter(|e| e.cpl == 0 && e.vec < 32).count();
+    let r3_syscalls = exceptions.iter().filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80).count();
+    let r3_pfs = exceptions.iter().filter(|e| e.cpl == 3 && e.vec == 14).count();
+    if r0_faults != 0 || r3_syscalls < 16 || r3_pfs != 2 {
+        return Err(format!("Oracle #25 TCG counts bad: r0_faults={r0_faults} r3_syscalls={r3_syscalls} r3_pfs={r3_pfs}\n{serial}"));
+    }
+    if serial.contains("FATAL") || serial.contains("PANIC") {
+        return Err(format!("Oracle #25 serial FATAL/PANIC:\n{serial}"));
+    }
+    for marker in [
+        "BOOT_MODE: prod_microkernel_v2_phase3",
+        "PCI_SEAL_V2: OK vtd_valid=1 gdt_sro=1 units=1",
+        "PROD_SYS_THEOREM_V2: OK live_inv=1 trace_inv=1 session_gen=3 neg_rej=2",
+        "PROD_SUPER_L_DISPLAYGATE: OK lockart_dom2=1 kdf_pause=1 wm_ai_0px=1 dispsrv_crash_survived=1 super_l_gen=2 bar_preserved=1 ws_wiped=1",
+        "=== CREATEOS MICROKERNEL V2 PHASE3 PROD COMPLETE ===",
+    ] {
+        if !serial.contains(marker) {
+            return Err(format!("Oracle #25 missing marker `{marker}`\n{serial}"));
+        }
+    }
+    let kstack_hwm = serial
+        .lines()
+        .find_map(|s| s.strip_prefix("PROD_KSTACK_HWM: ")?.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if !(1..=8600).contains(&kstack_hwm) {
+        return Err(format!("Oracle #25 invalid PROD_KSTACK_HWM={kstack_hwm}\n{serial}"));
+    }
+
+    Ok(ProdPhase5AdvReport {
+        r3_syscalls,
+        r3_pfs,
+        kstack_hwm,
+        nic_vid: nic_vid_out,
+        xhci_vid: xhci_vid_out,
+        rng_vid: rng_vid_out,
+        msi_caps_audited,
+        all_adv_bme_zero: true,
+        gdt_sro_hw_ok,
+    })
+}

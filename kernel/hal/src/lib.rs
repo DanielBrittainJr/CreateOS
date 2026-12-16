@@ -33,6 +33,7 @@ extern crate tpm2_aem;
 extern crate lba_wall;
 extern crate vtd_nvme_rw;
 extern crate nvme_rw_walled;
+extern crate pci_seal_v2;
 extern crate prod_display_v2;
 
 use core::ptr;

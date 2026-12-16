@@ -835,68 +835,50 @@ unsafe fn seal_intel_vtd_and_unmap_dmar_impl(
     let mut igpu_kernel_slpt_units = 0u32;
     let mut used_clflush = false;
 
-    if acpi.dmar0_base != 0 {
-        let (te, da, ir, igpu_slpt, clf) = seal_one_vtd_unit(
-            acpi.dmar0_base,
-            acpi.dmar0_incl_all,
-            acpi.dmar0_igpu_only_scope,
-            ptr::addr_of_mut!(VTD_IQ0_PAGE),
-            root_pa,
-            igpu_root_pa,
-            if nvme_mask & 1 != 0 { nvme_root } else { 0 },
-            irt_pa,
-            status_pa,
-            is_hypervisor,
-        );
-        units = units.wrapping_add(1);
-        if te { tes_mask |= 1; }
-        if da { deny_all_mask |= 1; }
-        if ir { ires_mask |= 1; }
-        if igpu_slpt {
-            igpu_kernel_slpt_units = igpu_kernel_slpt_units.wrapping_add(1);
-            igpu_rep.installed_on_hw = true;
+    let drhds = [
+        (acpi.dmar0_base, acpi.dmar0_incl_all, acpi.dmar0_igpu_only_scope, ptr::addr_of_mut!(VTD_IQ0_PAGE), 1u32),
+        (acpi.dmar1_base, acpi.dmar1_incl_all, acpi.dmar1_igpu_only_scope, ptr::addr_of_mut!(VTD_IQ1_PAGE), 2u32),
+    ];
+    for &(base, incl_all, igpu_only, iq_page, bit) in &drhds {
+        if base != 0 {
+            let (te, da, ir, igpu_slpt, clf) = seal_one_vtd_unit(
+                base,
+                incl_all,
+                igpu_only,
+                iq_page,
+                root_pa,
+                igpu_root_pa,
+                if nvme_mask & bit != 0 { nvme_root } else { 0 },
+                irt_pa,
+                status_pa,
+                is_hypervisor,
+            );
+            units = units.wrapping_add(1);
+            if te { tes_mask |= bit; }
+            if da { deny_all_mask |= bit; }
+            if ir { ires_mask |= bit; }
+            if igpu_slpt {
+                igpu_kernel_slpt_units = igpu_kernel_slpt_units.wrapping_add(1);
+                igpu_rep.installed_on_hw = true;
+            }
+            if clf { used_clflush = true; }
         }
-        if clf { used_clflush = true; }
     }
-    if acpi.dmar1_base != 0 {
-        let (te, da, ir, igpu_slpt, clf) = seal_one_vtd_unit(
-            acpi.dmar1_base,
-            acpi.dmar1_incl_all,
-            acpi.dmar1_igpu_only_scope,
-            ptr::addr_of_mut!(VTD_IQ1_PAGE),
-            root_pa,
-            igpu_root_pa,
-            if nvme_mask & 2 != 0 { nvme_root } else { 0 },
-            irt_pa,
-            status_pa,
-            is_hypervisor,
-        );
-        units = units.wrapping_add(1);
-        if te { tes_mask |= 2; }
-        if da { deny_all_mask |= 2; }
-        if ir { ires_mask |= 2; }
-        if igpu_slpt {
-            igpu_kernel_slpt_units = igpu_kernel_slpt_units.wrapping_add(1);
-            igpu_rep.installed_on_hw = true;
-        }
-        if clf { used_clflush = true; }
-    }
-    let expected_deny_mask: u32 = if is_hypervisor {
-        (if acpi.dmar0_base != 0 { 1 } else { 0 }) | (if acpi.dmar1_base != 0 { 2 } else { 0 })
-    } else {
-        (if acpi.dmar0_base != 0 && acpi.dmar0_incl_all { 1 } else { 0 })
-            | (if acpi.dmar1_base != 0 && acpi.dmar1_incl_all { 2 } else { 0 })
+    let vtd_summary = pci_seal_v2::VtdSealSummary {
+        is_hypervisor,
+        dmar0_present: acpi.dmar0_base != 0,
+        dmar0_incl_all: acpi.dmar0_incl_all,
+        dmar1_present: acpi.dmar1_base != 0,
+        dmar1_incl_all: acpi.dmar1_incl_all,
+        dmar_total_drhds: acpi.dmar_total_drhds,
+        units,
+        tes_mask,
+        deny_all_mask,
+        nvme_mask,
+        igpu_kernel_slpt_units,
+        nvme_slpt_units,
     };
-    if units == 0
-        || acpi.dmar_total_drhds != units
-        || igpu_kernel_slpt_units > 1
-        || nvme_slpt_units > 1
-        || (deny_all_mask | nvme_mask) != expected_deny_mask
-        || deny_all_mask & nvme_mask != 0
-        || tes_mask & nvme_mask != nvme_mask
-        || (!is_hypervisor && igpu_kernel_slpt_units != 1)
-        || deny_all_mask.count_ones() + igpu_kernel_slpt_units + nvme_slpt_units != units
-    {
+    if !pci_seal_v2::validate_vtd_seal_summary_pure(vtd_summary) {
         fatal_halt("FATAL: unsealed, missing, or non-kernel-owned ACPI DMAR DRHD units\n");
     }
 

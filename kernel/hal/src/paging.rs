@@ -223,6 +223,7 @@ pub(crate) unsafe fn ensure_split_pt(
     Some(pt)
 }
 
+#[inline(never)]
 pub(crate) unsafe fn split_range_to_4k(
     start: u64,
     size: u64,
@@ -294,6 +295,7 @@ pub(crate) unsafe fn lookup_pte_4k(va: u64) -> Option<*mut u64> {
     Some((*pt).0.as_mut_ptr().add(pt_index(va)))
 }
 
+#[inline(never)]
 pub(crate) unsafe fn set_4k_pte_and_invlpg(va: u64, new_pte: u64) -> bool {
     match lookup_pte_4k(va) {
         Some(ptr_pte) => {
@@ -486,9 +488,7 @@ pub(crate) unsafe fn setup_m2b_paging_and_pat(
         pe,
         pool,
     ) {
-        serial_str("FATAL: failed to split kernel PE image into 4 KiB PTs\n");
-        maybe_qemu_shutdown();
-        halt_forever();
+        fatal_halt("FATAL: failed to split kernel PE image into 4 KiB PTs\n");
     }
 
     let mmio_pages = [lapic_base, acpi.ioapic_base, acpi.dmar0_base, acpi.dmar1_base];
@@ -510,9 +510,7 @@ pub(crate) unsafe fn setup_m2b_paging_and_pat(
                 pe,
                 pool,
             ) {
-                serial_str("FATAL: failed to split MMIO page into 4 KiB PT\n");
-                maybe_qemu_shutdown();
-                halt_forever();
+                fatal_halt("FATAL: failed to split MMIO page into 4 KiB PT\n");
             }
         }
         mi = mi.wrapping_add(1);
@@ -572,9 +570,7 @@ pub(crate) unsafe fn setup_m2b_paging_and_pat(
                 pe,
                 pool,
             ) {
-                serial_str("FATAL: failed to split GOP start boundary\n");
-                maybe_qemu_shutdown();
-                halt_forever();
+                fatal_halt("FATAL: failed to split GOP start boundary\n");
             }
             if fb_gi != usize::MAX && fb_gi >= LOW_GIB_COUNT {
                 // Unmap any unbacked prefix `[align_down_2m(fb_base), align_down_4k(fb_base))` in high PD_FB (P=0)
@@ -604,9 +600,7 @@ pub(crate) unsafe fn setup_m2b_paging_and_pat(
                 pe,
                 pool,
             ) {
-                serial_str("FATAL: failed to split GOP end boundary\n");
-                maybe_qemu_shutdown();
-                halt_forever();
+                fatal_halt("FATAL: failed to split GOP end boundary\n");
             }
             // LOW-4: Unmap the unbacked tail `[align_up_4k(fb_end), align_up_2m(fb_end))` (P=0)
             let mut tail_va = last_page.wrapping_add(PAGE_SIZE_4K);
@@ -673,9 +667,7 @@ pub(crate) unsafe fn setup_m2b_paging_and_pat(
         || lookup_pte_4k(col_a_phys).is_none()
         || lookup_pte_4k(col_b_phys).is_none()
     {
-        serial_str("FATAL: Hardware-Wall 4 KiB pages missing 4 KiB PTEs\n");
-        maybe_qemu_shutdown();
-        halt_forever();
+        fatal_halt("FATAL: Hardware-Wall 4 KiB pages missing 4 KiB PTEs\n");
     }
 
     // 5. Full Pre-CR3 Verus-Proved Audit of EVERY leaf entry (2 MiB + 4 KiB)
@@ -692,9 +684,7 @@ pub(crate) unsafe fn setup_m2b_paging_and_pat(
                     let base_2m = ((g as u64) << 30).wrapping_add((d as u64) << 21);
                     if (pde & PTE_PS) != 0 {
                         if !audit_leaf_entry(base_2m, true, pde) {
-                            serial_str("FATAL: 2M leaf failed Verus audit_leaf_entry\n");
-                            maybe_qemu_shutdown();
-                            halt_forever();
+                            fatal_halt("FATAL: 2M leaf failed Verus audit_leaf_entry\n");
                         }
                         audited_leaves = audited_leaves.wrapping_add(1);
                     } else {
@@ -704,9 +694,7 @@ pub(crate) unsafe fn setup_m2b_paging_and_pat(
                             let pte = *(*pt).0.as_ptr().add(t);
                             let expected_4k = base_2m.wrapping_add((t as u64) << 12);
                             if !audit_leaf_entry(expected_4k, false, pte) {
-                                serial_str("FATAL: 4K leaf failed Verus audit_leaf_entry\n");
-                                maybe_qemu_shutdown();
-                                halt_forever();
+                                fatal_halt("FATAL: 4K leaf failed Verus audit_leaf_entry\n");
                             }
                             audited_leaves = audited_leaves.wrapping_add(1);
                             t = t.wrapping_add(1);
@@ -739,9 +727,7 @@ pub(crate) unsafe fn setup_m2b_paging_and_pat(
     let cr0_rb = read_cr0();
     let efer_rb = rdmsr(0xC000_0080);
     if (cr0_rb & (1u64 << 16)) == 0 || (efer_rb & (1u64 << 11)) == 0 {
-        serial_str("FATAL: CR0.WP or EFER.NXE not locked after CR3 switch\n");
-        maybe_qemu_shutdown();
-        halt_forever();
+        fatal_halt("FATAL: CR0.WP or EFER.NXE not locked after CR3 switch\n");
     }
 
     (audited_leaves, ptr::read_volatile(ptr::addr_of!(PT_POOL_USED)) as u64, cap_audited)
@@ -1306,17 +1292,19 @@ unsafe fn assert_kernel_page_unmapped(va: u64, msg: &str) {
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 unsafe fn assert_kernel_page_sro(va: u64, msg: &str) {
     let pte = match lookup_pte_4k(va & !0xFFFu64) { Some(p) => ptr::read_volatile(p), None => 0 };
-    let is_sro = (pte & PTE_P) != 0
-        && (pte & PHYS_ADDR_MASK_4K) == (va & !0xfff)
-        && (pte & (1u64 << 1)) == 0
-        && (pte & (1u64 << 2)) == 0
-        && (pte & (1u64 << 63)) != 0;
-    if !is_sro {
+    if !pci_seal_v2::is_valid_kernel_sro_pte_pure(pte, va) {
         fatal_halt(msg);
     }
+}
+
+#[inline(never)]
+pub(crate) unsafe fn gdt_sro_pte_and_va() -> (u64, u64) {
+    let va = ptr::addr_of!(KPTI_GDT_PAGE) as u64;
+    let pte = match lookup_pte_4k(va & !0xFFFu64) { Some(p) => ptr::read_volatile(p), None => 0 };
+    (pte, va)
 }
 
 #[inline(never)]

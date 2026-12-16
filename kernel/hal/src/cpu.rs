@@ -742,6 +742,7 @@ pub fn perf_counters() -> Option<(u64, u64)> {
     Some(unsafe { (rdmsr(0xe8), rdmsr(0xe7)) })
 }
 
+#[inline(never)]
 pub(crate) unsafe fn serial_byte(b: u8) {
     if ptr::read_volatile(ptr::addr_of!(SERIAL_DEAD)) {
         return;
@@ -757,6 +758,7 @@ pub(crate) unsafe fn serial_byte(b: u8) {
     outb(COM1, b);
 }
 
+#[inline(never)]
 pub(crate) unsafe fn serial_str(s: &str) {
     let p = s.as_ptr();
     let len = s.len();
@@ -771,6 +773,7 @@ pub(crate) unsafe fn serial_str(s: &str) {
     }
 }
 
+#[inline(never)]
 pub(crate) unsafe fn serial_dec(mut v: u64) {
     if v == 0 {
         serial_byte(b'0');
@@ -791,6 +794,7 @@ pub(crate) unsafe fn serial_dec(mut v: u64) {
     }
 }
 
+#[inline(never)]
 pub(crate) unsafe fn serial_hex(mut v: u64) {
     const DIG: &[u8; 16] = b"0123456789abcdef";
     serial_str("0x");

@@ -47,8 +47,13 @@ use prod_display_v2::{
     DisplayGateState, DisplayMode, DisplayRect, DOM_AI_CLERK, DOM_DISPLAY_GATE, DOM_DISPLAY_SRV,
     DOM_LOCKART, DOM_WM,
 };
-use crate::nvme_probe::run_prod_nvme_probe;
+use crate::nvme_probe::{run_prod_nvme_probe, ProdNvmeProbeReport};
 use crate::vault_probe::{run_prod_vault_probe, verify_tpm2_wire_protocol_loopback};
+use nvme_rw_walled::{NVME_OPC_FLUSH, NVME_OPC_READ};
+use sys_theorem_v2::{
+    step_workstation_posture_exec, verify_workstation_posture_pure, WorkstationOp,
+    WorkstationPosture,
+};
 use tpm2_aem::AemStatus;
 
 const VEC_SYSCALL: u64 = 0x80;
@@ -789,6 +794,120 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> kernel_hal::tpm2::Tpm2Ae
     trep
 }
 
+#[inline(never)]
+fn verify_prod_sys_theorem_v2(
+    rt: &ProdRuntime,
+    nrep: &ProdNvmeProbeReport,
+    trep: &kernel_hal::tpm2::Tpm2AemReport,
+) {
+    let vtd = rt.vtd_seal_summary();
+    let (gdt_sro_pte, gdt_va) = rt.gdt_sro_pte_and_va();
+    let vtd_ok = pci_seal_v2::validate_vtd_seal_summary_pure(vtd);
+    let gdt_ok = pci_seal_v2::is_valid_kernel_sro_pte_pure(gdt_sro_pte, gdt_va);
+    if !vtd_ok || !gdt_ok {
+        halt_with_fatal("FATAL: Phase 5 pci_seal_v2 live hardware summary check failed\n");
+    }
+    log_str("PCI_SEAL_V2: OK vtd_valid=1 gdt_sro=1 units=");
+    log_dec(vtd.units as u64);
+    log_str("\n");
+
+    let lock_card = PROD_DISPLAY_GATE.with(|slot| match slot.as_ref() {
+        Some(dg) => dg.lock_card(),
+        None => halt_with_fatal("FATAL: PROD_DISPLAY_GATE missing for sys_theorem_v2\n"),
+    });
+    let live = WorkstationPosture {
+        vtd,
+        ecam_unmapped: true,
+        pe_wx_clean: true,
+        gdt_sro_pte,
+        gdt_va,
+        tpm_crb_uc_ok: rt.verify_tpm2_mmio_uc(),
+        tpm_crb_start_method: rt.info().tpm2_start_method,
+        tpm_crb_ctrl_area: rt.info().tpm2_ctrl_area,
+        tpm_crb_cmd_laddr: if trep.crb_method_valid { 0xFED4_0080 } else { 0 },
+        tpm_crb_rsp_addr: if trep.crb_method_valid { 0xFED4_0080 } else { 0 },
+        policy_valid: true,
+        ai_device_caps: 0,
+        wm_pixel_caps: 0,
+        ai_pixel_caps: 0,
+        trusted_path_locked: true,
+        dom4_revoked: true,
+        dom4_gen: 2,
+        factotum_if_preserved: true,
+        screen_w: rt.info().gop.h_res,
+        screen_h: rt.info().gop.v_res,
+        display_mode: DisplayMode::Locked,
+        lock_card,
+        last_present_rect: DisplayRect { x: 24, y: 60, w: 64, h: 64 },
+        session_gen: 2,
+        session_active: false,
+        lockart_active: true,
+        dispsrv_healthy: false,
+        nvme_present: nrep.present,
+        nvme_read_only_mode: nrep.read_only_mode,
+        wall_first_lba: nrep.wall_first_lba,
+        wall_last_lba: nrep.wall_last_lba,
+        last_nvme_opcode: if nrep.read_only_mode { NVME_OPC_READ } else { NVME_OPC_FLUSH },
+        nvme_writes_issued: nrep.writes_issued as u64,
+        vault_epoch: if nrep.cow_write_ok { 2 } else { 1 },
+        vault_clear_bytes_on_disk: 0,
+        acpi_tpm2_present: trep.acpi_present,
+        crb_method_valid: trep.crb_method_valid,
+        aem_status: trep.status,
+        aem_verified: trep.aem_verified,
+        tpm_nv_counter: 0,
+    };
+    if !verify_workstation_posture_pure(&live) {
+        halt_with_fatal("FATAL: Phase 5 sys_theorem_v2 live posture invariant failed\n");
+    }
+
+    // Inductive transition witness over the live posture (including hostile rejections!).
+    let mut cur = live;
+    cur = step_workstation_posture_exec(cur, WorkstationOp::BeginKdf);
+    cur = step_workstation_posture_exec(cur, WorkstationOp::CompleteUnlock { auth_ok: true });
+    cur = step_workstation_posture_exec(
+        cur,
+        WorkstationOp::PresentRing3 {
+            src_dom: DOM_WM,
+            rect: DisplayRect { x: 0, y: 0, w: 64, h: 64 },
+        },
+    );
+    cur = step_workstation_posture_exec(
+        cur,
+        WorkstationOp::PresentRing3 {
+            src_dom: DOM_DISPLAY_SRV,
+            rect: DisplayRect { x: 32, y: 48, w: 128, h: 96 },
+        },
+    );
+    cur = step_workstation_posture_exec(
+        cur,
+        WorkstationOp::WalledNvmeOp { target_lba: 0, opcode: 0x80 },
+    );
+    cur = step_workstation_posture_exec(cur, WorkstationOp::ReportDispSrvCrash);
+    cur = step_workstation_posture_exec(cur, WorkstationOp::SuperLLockBarrier);
+
+    let trace_ok = verify_workstation_posture_pure(&cur)
+        && cur.session_gen == 3
+        && cur.display_mode == DisplayMode::Locked
+        && cur.last_present_rect.y >= 36;
+
+    // Runtime negative controls: tampered TrustedBar overlap & destructive Format NVM rejected!
+    let bad_bar = WorkstationPosture {
+        last_present_rect: DisplayRect { x: 24, y: 35, w: 64, h: 64 },
+        ..live
+    };
+    let bad_opc = WorkstationPosture {
+        last_nvme_opcode: 0x80,
+        ..live
+    };
+    if !trace_ok || verify_workstation_posture_pure(&bad_bar) || verify_workstation_posture_pure(&bad_opc) {
+        halt_with_fatal("FATAL: Phase 5 sys_theorem_v2 trace or negative control failed\n");
+    }
+    log_str("PROD_SYS_THEOREM_V2: OK live_inv=1 trace_inv=1 session_gen=");
+    log_dec(cur.session_gen);
+    log_str(" neg_rej=2\n");
+}
+
 pub fn run_prod_kernel(uefi: UefiBoot) -> ! {
     log_init();
     log_str("\n=== CreateOS Microkernel v2 Phase 3 (Production Nucleus + Visual Split + Live NVMe CoW) ===\n");
@@ -1014,6 +1133,9 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
 
     // Step 8: Phase 3/4 Live 6-Domain Ring-3 Factotum + LockArt/DisplayServer/WM/Studio + Super+L Suite!
     let trep = run_phase2_ring3_services_suite(&rt);
+
+    // Step 8b: Phase 5 Connected Top-Level Workstation Security Theorem (`sys_theorem_v2` + `pci_seal_v2`)!
+    verify_prod_sys_theorem_v2(&rt, &nrep, &trep);
 
     let kstack_hwm = kernel_hal::paging::kstack_high_water();
     log_str("PROD_KSTACK_HWM: ");

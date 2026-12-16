@@ -20,8 +20,10 @@ extern crate nuc_policy_v2;
 extern crate nuc_syscall_v2;
 extern crate nuc_vspace_v2;
 extern crate nvme_rw_walled;
+extern crate pci_seal_v2;
 extern crate prod_display_v2;
 extern crate sha256;
+extern crate sys_theorem_v2;
 extern crate tpm2_aem;
 extern crate vtd_nvme_rw;
 

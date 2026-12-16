@@ -147,7 +147,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 98] = [
+const CANARIES: [Canary; 100] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -891,6 +891,16 @@ const CANARIES: [Canary; 98] = [
         name: "P3-N2", krate: "prod_display_v2", deps: &["nuc_policy_v2"], scope: None,
         target: "super_l_lock", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("super_l_lock", "session_gen: self.session_gen + 1u64,", "session_gen: self.session_gen,")],
+    },
+    Canary {
+        name: "P4-N1", krate: "boot_parse_v2", deps: &[], scope: None,
+        target: "is_valid_tpm2_crb_config", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("is_valid_tpm2_crb_config", "if start_method != TPM2_METHOD_CRB || ctrl_area != TPM2_CRB_CTRL_AREA_STD {", "if ctrl_area != TPM2_CRB_CTRL_AREA_STD {")],
+    },
+    Canary {
+        name: "P4-N2", krate: "boot_parse_v2", deps: &[], scope: None,
+        target: "validate_nvme_bar0_pure", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("validate_nvme_bar0_pure", "if !ranges_disjoint(raw_bar, bar_end, ex.pe_start, ex.pe_end) {", "if false {")],
     },
 ];
 
@@ -2304,14 +2314,14 @@ fn run_temp_tests(
             "  140001314: 0f 94 c0\tsete\tal\n",
             "  140001317: c3\tret\n",
         );
-        verify_micro_asmrefine_str(z3_path, mref_clean_disasm, mref_map, true)
+        verify_micro_asmrefine_str(z3_path, mref_clean_disasm, mref_map, false)
             .map_err(|e| format!("FAIL [Micro-asmrefine clean control]: {e}"))?;
         // G5c-N7: 24-byte truncated `ct_eq_32` (ignores bytes 24..31) MUST be caught by Z3 (`sat`)!
         let mref_n7 = mref_clean_disasm.replace(
             "  140001224: 4c 09 c0\tor\trax, r8\n",
             "  140001224: 90\tnop\n",
         );
-        if verify_micro_asmrefine_str(z3_path, &mref_n7, mref_map, true).is_ok() {
+        if verify_micro_asmrefine_str(z3_path, &mref_n7, mref_map, false).is_ok() {
             return Err("FAIL [G5c-N7 Micro-asmrefine]: 24-byte truncated ct_eq_32 was NOT caught by Z3!".into());
         }
         // G5c-N10: `hal_scrub_stack_below` passing `edx = 0x400` (< 0xC00) despite 0xC30 frame MUST be caught by Z3 (`sat`)!
@@ -2319,10 +2329,155 @@ fn run_temp_tests(
             "  140001117: ba 00 0c 00 00\tmov\tedx, 0xc00\n",
             "  140001117: ba 00 04 00 00\tmov\tedx, 0x400\n",
         );
-        if verify_micro_asmrefine_str(z3_path, &mref_n10, mref_map, true).is_ok() {
+        if verify_micro_asmrefine_str(z3_path, &mref_n10, mref_map, false).is_ok() {
             return Err("FAIL [G5c-N10 Micro-asmrefine]: undersized 0x400 scrub length was NOT caught by Z3!".into());
         }
-        println!("  PASS [Micro-asmrefine G5c-N7/G5c-N10] Z3 QF_BV proved clean ct_eq_32/ct_eq_16/scrub unsat and rejected 24B truncation & 0x400 scrub length (sat).");
+        // Phase 4 Z3 `QF_BV` `Micro-asmrefine` positive + negative controls (`G5c-N11`, `G5c-N12`, `G5c-N13`)!
+        let mref_p4_map = concat!(
+            "Preferred load address is 0000000140000000\n",
+            " 0001:00001000       hal_explicit_zero          0000000140001000 f\n",
+            " 0001:00001100       hal_scrub_stack_below      0000000140001100 f\n",
+            " 0001:00001200       ct_eq_32                   0000000140001200 f\n",
+            " 0001:00001300       ct_eq_16                   0000000140001300 f\n",
+            " 0001:00001400       hal_scrub_all_secret_cells 0000000140001400 f\n",
+            " 0001:00001500       _RNvNtCs0_10kernel_hal6paging19verify_tpm2_mmio_uc 0000000140001500 f\n",
+            " 0001:00001600       _RNvNtCs0_10kernel_hal9prod_kpti20flip_prod_surface_ro 0000000140001600 f\n",
+            " 0001:00001700       _RNvNtCs0_10kernel_hal9prod_kpti22audit_prod_domain_pml4 0000000140001700 f\n",
+            " 0001:00001800       end_sentinel               0000000140001800 f\n",
+        );
+        let mref_p4_clean = format!(
+            "{mref_clean_disasm}\
+              140001400: 56\tpush\trsi\n\
+              140001401: 48 83 ec 20\tsub\trsp, 0x20\n\
+              140001405: 48 8d 35 f4 eb 0d 00\tlea\trsi, [rip + 0xdeb00] # 0x1400e0000\n\
+              14000140c: ba 00 02 00 00\tmov\tedx, 0x200\n\
+              140001411: 48 89 f1\tmov\trcx, rsi\n\
+              140001414: e8 e7 fb ff ff\tcall\t0x140001000\n\
+              140001419: 0f ae 3e\tclflush\tbyte ptr [rsi]\n\
+              14000141c: 48 8d 46 40\tlea\trax, [rsi + 0x40]\n\
+              140001420: 0f ae 38\tclflush\tbyte ptr [rax]\n\
+              140001423: 48 8d 46 80\tlea\trax, [rsi + 0x80]\n\
+              140001427: 0f ae 38\tclflush\tbyte ptr [rax]\n\
+              14000142a: 48 8d 86 c0 00 00 00\tlea\trax, [rsi + 0xc0]\n\
+              140001431: 0f ae 38\tclflush\tbyte ptr [rax]\n\
+              140001434: 48 8d 86 00 01 00 00\tlea\trax, [rsi + 0x100]\n\
+              14000143b: 0f ae 38\tclflush\tbyte ptr [rax]\n\
+              14000143e: 48 8d 86 40 01 00 00\tlea\trax, [rsi + 0x140]\n\
+              140001445: 0f ae 38\tclflush\tbyte ptr [rax]\n\
+              140001448: 48 8d 86 80 01 00 00\tlea\trax, [rsi + 0x180]\n\
+              14000144f: 0f ae 38\tclflush\tbyte ptr [rax]\n\
+              140001452: 48 8d 86 c0 01 00 00\tlea\trax, [rsi + 0x1c0]\n\
+              140001459: 0f ae 38\tclflush\tbyte ptr [rax]\n\
+              14000145c: 0f ae f0\tmfence\n\
+              14000145f: 48 83 c4 20\tadd\trsp, 0x20\n\
+              140001463: 5e\tpop\trsi\n\
+              140001464: c3\tret\n\
+              140001500: 48 8b 05 00 00 00 00\tmov\trax, qword ptr [rip + 0x1000] # 0x140002507\n\
+              140001507: a8 01\ttest\tal, 0x1\n\
+              140001509: 74 50\tje\t0x14000155b\n\
+              14000150b: 48 ba 00 f0 ff ff ff 0f 00 00\tmovabs\trdx, 0xffffffffff000\n\
+              140001515: 48 21 d0\tand\trax, rdx\n\
+              140001518: 48 8b 40 18\tmov\trax, qword ptr [rax + 0x18]\n\
+              14000151c: 89 c1\tmov\tecx, eax\n\
+              14000151e: 81 e1 81 00 00 00\tand\tecx, 0x81\n\
+              140001524: 83 f9 01\tcmp\tecx, 0x1\n\
+              140001527: 75 32\tjne\t0x14000155b\n\
+              140001529: 48 21 d0\tand\trax, rdx\n\
+              14000152c: 48 8b 80 b0 0f 00 00\tmov\trax, qword ptr [rax + 0xfb0]\n\
+              140001533: 89 c1\tmov\tecx, eax\n\
+              140001535: 81 e1 81 00 00 00\tand\tecx, 0x81\n\
+              14000153b: 83 f9 01\tcmp\tecx, 0x1\n\
+              14000153e: 75 1b\tjne\t0x14000155b\n\
+              140001540: 48 b9 7b 00 d4 fe 00 00 00 80\tmovabs\trcx, -0x7fffffff012bff85\n\
+              14000154a: 48 21 d0\tand\trax, rdx\n\
+              14000154d: 48 8b 90 00 0a 00 00\tmov\trdx, qword ptr [rax + 0xa00]\n\
+              14000154e: 48 39 ca\tcmp\trdx, rcx\n\
+              14000154f: 75 0a\tjne\t0x14000155b\n\
+              140001550: 48 8b 90 08 0a 00 00\tmov\trdx, qword ptr [rax + 0xa08]\n\
+              140001551: 4c 8d 81 00 10 00 00\tlea\tr8, [rcx + 0x1000]\n\
+              140001552: 4c 39 c2\tcmp\trdx, r8\n\
+              140001553: 75 06\tjne\t0x14000155b\n\
+              140001554: 48 8b 90 10 0a 00 00\tmov\trdx, qword ptr [rax + 0xa10]\n\
+              140001555: 4c 8d 81 00 20 00 00\tlea\tr8, [rcx + 0x2000]\n\
+              140001556: 4c 39 c2\tcmp\trdx, r8\n\
+              140001557: 75 02\tjne\t0x14000155b\n\
+              140001558: 48 8b 90 18 0a 00 00\tmov\trdx, qword ptr [rax + 0xa18]\n\
+              140001559: 4c 8d 81 00 30 00 00\tlea\tr8, [rcx + 0x3000]\n\
+              14000155a: 4c 39 c2\tcmp\trdx, r8\n\
+              14000155b: 31 c0\txor\teax, eax\n\
+              14000155c: c3\tret\n"
+        );
+        // Clean 5-page verify_tpm2_mmio_uc fixture (exact addresses for G5c-N11!)
+        let mref_p4_ok = mref_p4_clean.replace(
+            "14000155a: 4c 39 c2\tcmp\trdx, r8\n14000155b: 31 c0\txor\teax, eax\n14000155c: c3\tret\n",
+            "14000155a: 4c 39 c2\tcmp\trdx, r8\n\
+             14000155b: 75 10\tjne\t0x14000156b\n\
+             14000155d: 48 8b 80 20 0a 00 00\tmov\trax, qword ptr [rax + 0xa20]\n\
+             140001564: 48 81 c1 00 40 00 00\tadd\trcx, 0x4000\n\
+             140001567: 48 39 c8\tcmp\trax, rcx\n\
+             140001569: 0f 94 c0\tsete\tal\n\
+             14000156a: c3\tret\n\
+             14000156b: 31 c0\txor\teax, eax\n\
+             14000156c: c3\tret\n",
+        )
+        .replace("0x14000155b", "0x14000156b");
+        let mref_p4_full = format!(
+            "{mref_p4_ok}\
+              140001600: 48 83 ec 28\tsub\trsp, 0x28\n\
+              140001604: 48 83 f9 0f\tcmp\trcx, 0xf\n\
+              140001608: 77 40\tja\t0x14000164a\n\
+              14000160a: 48 83 f9 05\tcmp\trcx, 0x5\n\
+              14000160e: 74 3a\tje\t0x14000164a\n\
+              140001610: 48 83 fa 05\tcmp\trdx, 0x5\n\
+              140001614: 75 34\tjne\t0x14000164a\n\
+              140001616: 48 89 ca\tmov\trdx, rcx\n\
+              140001619: 48 c1 e2 0e\tshl\trdx, 0xe\n\
+              14000161d: 48 8d 05 00 00 00 00\tlea\trax, [rip + 0xe9dc] # 0x140010000\n\
+              140001624: 48 83 7c 02 10 00\tcmp\tqword ptr [rdx + rax + 0x10], 0x0\n\
+              14000162a: 74 1e\tje\t0x14000164a\n\
+              14000162c: 48 83 3d 00 00 00 00 00\tcmp\tqword ptr [rip + 0x1e9cc], 0x0 # 0x140020000\n\
+              140001634: 74 14\tje\t0x14000164a\n\
+              140001635: 4c 8d 05 00 00 00 00\tlea\tr8, [rip + 0x2e9ca] # 0x140030000\n\
+              140001636: 49 01 d0\tadd\tr8, rdx\n\
+              140001637: 49 81 c0 00 20 00 00\tadd\tr8, 0x2000\n\
+              140001638: 48 01 d0\tadd\trax, rdx\n\
+              140001639: 48 ba 25 00 00 00 00 00 00 80\tmovabs\trdx, -0x7fffffffffffffdb\n\
+              14000163a: 49 09 d0\tor\tr8, rdx\n\
+              14000163b: 4c 89 80 20 30 00 00\tmov\tqword ptr [rax + 0x3020], r8\n\
+              14000163c: 4c 89 05 00 00 00 00\tmov\tqword ptr [rip + 0x3e9c3], r8 # 0x140040000\n\
+              14000163d: 0f 20 d8\tmov\trax, cr3\n\
+              14000163e: 0f 22 d8\tmov\tcr3, rax\n\
+              14000163f: 31 d2\txor\tedx, edx\n\
+              140001640: e8 bb 00 00 00\tcall\t0x140001700\n\
+              140001641: 84 c0\ttest\tal, al\n\
+              140001642: 74 06\tje\t0x14000164a\n\
+              140001643: b9 05 00 00 00\tmov\tecx, 0x5\n\
+              140001644: 31 d2\txor\tedx, edx\n\
+              140001645: 48 83 c4 28\tadd\trsp, 0x28\n\
+              140001646: e9 b5 00 00 00\tjmp\t0x140001700\n\
+              14000164a: 31 c0\txor\teax, eax\n\
+              14000164c: 48 83 c4 28\tadd\trsp, 0x28\n\
+              14000164e: c3\tret\n\
+              140001700: c3\tret\n"
+        );
+        verify_micro_asmrefine_str(z3_path, &mref_p4_full, mref_p4_map, false)
+            .map_err(|e| format!("FAIL [Phase 4 Micro-asmrefine clean control]: {e}"))?;
+        // G5c-N11: Tampering TPM2 UC PTE constant (`0x7B` -> `0x63` WB!) MUST be caught by Z3 (`sat`)!
+        let mref_n11 = mref_p4_full.replace("-0x7fffffff012bff85", "-0x7fffffff012bff9d");
+        if verify_micro_asmrefine_str(z3_path, &mref_n11, mref_p4_map, false).is_ok() {
+            return Err("FAIL [G5c-N11 Micro-asmrefine]: WB-mapped TPM2 MMIO PTE was NOT caught by Z3!".into());
+        }
+        // G5c-N12: Tampering DisplayServer `flip_prod_surface_ro` PTE from `U_RO|NX` (`0x25`) to `U_RW|NX` (`0x27`) MUST be caught by Z3 (`sat`)!
+        let mref_n12 = mref_p4_full.replace("-0x7fffffffffffffdb", "-0x7fffffffffffffd9");
+        if verify_micro_asmrefine_str(z3_path, &mref_n12, mref_p4_map, false).is_ok() {
+            return Err("FAIL [G5c-N12 Micro-asmrefine]: writable U_RW DisplayServer PTE was NOT caught by Z3!".into());
+        }
+        // G5c-N13: Dropping one `clflush` cache line in `hal_scrub_all_secret_cells` MUST be caught by Z3 (`sat`)!
+        let mref_n13 = mref_p4_full.replace("140001459: 0f ae 38\tclflush\tbyte ptr [rax]\n", "140001459: 90\tnop\n");
+        if verify_micro_asmrefine_str(z3_path, &mref_n13, mref_p4_map, false).is_ok() {
+            return Err("FAIL [G5c-N13 Micro-asmrefine]: missing 8th clflush line was NOT caught by Z3!".into());
+        }
+        println!("  PASS [Micro-asmrefine G5c-N7/N10/N11/N12/N13] Z3 QF_BV proved clean controls unsat and rejected 24B truncation, 0x400 scrub, WB TPM2 PTE, U_RW DisplayServer PTE, & missing clflush (sat).");
 
         // Real .efi compilation for Gate 5 SSE plant & Gate 6 .pdata ceiling plant
         let efi_src = tdir.join("efi_test.rs");

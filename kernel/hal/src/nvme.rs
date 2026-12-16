@@ -1083,57 +1083,124 @@ pub(crate) unsafe fn run(hz: u64, info: &BootInfo) {
 }
 
 // ===========================================================================
-// Phase 3: Live PCIe NVMe Anti-Brick 4-Partition GPT `LbaWall` + Asymmetric
-//          VT-d (`RxInSlabs WO 0x82` / `TxOutSlab RO 0x81`) + Real Hardware
-//          AEAD Dual-Superblock CoW Commit & Clean `SHST=2` Shutdown (`+0` asm)
+// Phase 4: Thin Audited PCIe NVMe Session Primitives for Safe `kernel_prod_core`
+//          (Zero test orchestration inside `unsafe` HAL; double-locked Read-Only
+//           on bare-metal `!is_hypervisor` + mandatory clean `SHST=2` shutdown!)
 // ===========================================================================
 
-#[derive(Copy, Clone)]
-pub struct ProdNvmeRwReport {
-    pub present: bool,
-    pub identified: bool,
-    pub nsze: u64,
-    pub lba_bytes: u32,
-    pub unsafe_shdn: u64,
-    pub gpt_wall_minted: bool,
-    pub wall_first_lba: u64,
-    pub wall_last_lba: u64,
-    pub bad_writes_rejected: u32,
-    pub bad_opcs_rejected: u32,
-    pub cow_write_ok: bool,
-    pub flush_count: u32,
-    pub readback_decrypt_ok: bool,
-    pub tx_scrubbed: bool,
-    pub shutdown_ok: bool,
+pub struct ProdNvmeSession {
+    c: Controller,
+    io_tail: u16,
+    io_head: u16,
+    rx_lo: u64,
+    rx_hi: u64,
+    tx_lo: u64,
+    tx_hi: u64,
+    unsafe_shdn: u64,
+    allow_write: bool,
 }
 
-#[repr(C, align(64))]
-struct ProdNvmeWork {
-    mbr: [u8; 512],
-    pri_gpt: [u8; 512],
-    bak_gpt: [u8; 512],
-    gpt_entries: [u8; 16384],
-    data_buf: [u8; 4096],
-    sb_page: [u8; 4096],
-    read_buf: [u8; 4096],
-}
+impl ProdNvmeSession {
+    pub fn nsze(&self) -> u64 {
+        self.c.nsze
+    }
+    pub fn lba_bytes(&self) -> u32 {
+        self.c.bytes
+    }
+    pub fn unsafe_shdn(&self) -> u64 {
+        self.unsafe_shdn
+    }
+    pub fn allow_write(&self) -> bool {
+        self.allow_write
+    }
+    pub fn dma_bounds(&self) -> (u64, u64, u64, u64) {
+        (self.rx_lo, self.rx_hi, self.tx_lo, self.tx_hi)
+    }
 
-struct ProdNvmeCell {
-    inner: core::cell::UnsafeCell<ProdNvmeWork>,
-}
-unsafe impl Sync for ProdNvmeCell {}
+    /// Strictly read-only hardware NVMe DMA read into `RxInSlabs` (`WO 0x82`) -> copies into `dst`.
+    #[inline(never)]
+    pub fn read_bytes(&mut self, byte_off: u64, dst: &mut [u8]) -> bool {
+        if dst.is_empty() || dst.len() > (CHUNK as usize) {
+            return false;
+        }
+        let ok = unsafe {
+            self.c
+                .post(0, byte_off, dst.len() as u32)
+                .and_then(|_| self.c.wait(1))
+                .is_some()
+        };
+        if ok {
+            unsafe {
+                copy_volatile_from_dma(self.rx_lo, dst);
+            }
+            self.io_tail = self.c.io.tail();
+            self.io_head = self.c.io.head();
+        }
+        ok
+    }
 
-static PROD_NVME_WORK: ProdNvmeCell = ProdNvmeCell {
-    inner: core::cell::UnsafeCell::new(ProdNvmeWork {
-        mbr: [0u8; 512],
-        pri_gpt: [0u8; 512],
-        bak_gpt: [0u8; 512],
-        gpt_entries: [0u8; 16384],
-        data_buf: [0u8; 4096],
-        sb_page: [0u8; 4096],
-        read_buf: [0u8; 4096],
-    }),
-};
+    /// Stages a single 4 KiB ciphertext/superblock page into `TxOutSlab` (`RO 0x81`).
+    /// Hard-refused (`false`) whenever `!allow_write` (bare-metal `Boot A`!).
+    #[inline(never)]
+    pub fn stage_tx_4k(&self, src: &[u8; 4096]) -> bool {
+        if !self.allow_write {
+            return false;
+        }
+        unsafe {
+            copy_volatile_to_dma(src, self.tx_lo);
+        }
+        true
+    }
+
+    /// Explicitly zeroes + CLFLUSHes the 4 KiB `TxOutSlab` window and verifies zero readback.
+    #[inline(never)]
+    pub fn scrub_tx_4k(&self) -> bool {
+        if !self.allow_write {
+            return true;
+        }
+        unsafe {
+            crate::secret::hal_explicit_zero(self.tx_lo as *mut u8, 4096);
+            crate::cpu::clflush_range(self.tx_lo, 4096);
+            mfence();
+            read_volatile(self.tx_lo as *const u64) == 0
+        }
+    }
+
+    /// Copies the latest `RxInSlabs` readback into `dst` (bounded to `<= 4096 B`).
+    #[inline(never)]
+    pub fn read_rx_bytes(&self, dst: &mut [u8]) -> bool {
+        if dst.is_empty() || dst.len() > 4096 {
+            return false;
+        }
+        unsafe {
+            copy_volatile_from_dma(self.rx_lo, dst);
+        }
+        true
+    }
+
+    /// Submits one Verus-audited (`audit_walled_io_sqe`) I/O command and waits for CQE.
+    /// Hard-refuses ANY non-Read opcode (`opc != 0x02`) when `!allow_write` (bare-metal `Boot A`)!
+    #[inline(never)]
+    pub fn submit_walled_io(&mut self, wall: &lba_wall::LbaWall, cmd: &[u32; 16]) -> bool {
+        let opc = cmd[0] & 0xFF;
+        if !self.allow_write && opc != 0x02 {
+            return false;
+        }
+        unsafe {
+            submit_walled_io_and_wait(
+                &self.c,
+                &mut self.io_tail,
+                &mut self.io_head,
+                wall,
+                self.rx_lo,
+                self.rx_hi,
+                self.tx_lo,
+                self.tx_hi,
+                cmd,
+            )
+        }
+    }
+}
 
 #[inline(never)]
 unsafe fn submit_walled_io_and_wait(
@@ -1225,247 +1292,51 @@ unsafe fn copy_volatile_to_dma(src: &[u8], dst_pa: u64) {
     mfence();
 }
 
+/// Runs a scoped hardware PCIe NVMe session (Identify + SMART + caller closure) and
+/// **unconditionally** executes clean `SHST=2` shutdown + `set_ready(false)` + stack scrub on exit!
+/// Returns `None` if no NVMe controller is attached/ready; otherwise `Some((Some(result), shdn_ok))`
+/// or `Some((None, shdn_ok))` if `nvme_init_ro` failed.
 #[inline(never)]
-unsafe fn run_prod_nvme_rw_antibrick_inner(hz: u64) -> ProdNvmeRwReport {
-    let mut rep = ProdNvmeRwReport {
-        present: false,
-        identified: false,
-        nsze: 0,
-        lba_bytes: 0,
-        unsafe_shdn: 0,
-        gpt_wall_minted: false,
-        wall_first_lba: 0,
-        wall_last_lba: 0,
-        bad_writes_rejected: 0,
-        bad_opcs_rejected: 0,
-        cow_write_ok: false,
-        flush_count: 0,
-        readback_decrypt_ok: false,
-        tx_scrubbed: false,
-        shutdown_ok: false,
-    };
-    let Some(dev) = device() else {
-        return rep;
-    };
+pub(crate) unsafe fn with_prod_nvme_session<R>(
+    hz: u64,
+    allow_write: bool,
+    f: impl FnOnce(&mut ProdNvmeSession) -> R,
+) -> Option<(Option<R>, bool)> {
+    let dev = device()?;
     if !is_ready() {
-        return rep;
+        return None;
     }
-    rep.present = true;
-
     let (base, n) = crate::types::nvme_layout();
     if n < 2 {
-        return rep;
+        return None;
     }
     let rx_lo = base + CHUNK;
     let rx_hi = base + (n as u64) * CHUNK;
     let tx_lo = rx_hi;
     let tx_hi = tx_lo + CHUNK;
 
-    let ws = &mut *PROD_NVME_WORK.inner.get();
-    let ws_ptr = (ws as *mut ProdNvmeWork) as *mut u8;
-    let ws_len = core::mem::size_of::<ProdNvmeWork>();
-    crate::secret::hal_explicit_zero(ws_ptr, ws_len);
-
     let mut m = MediaReport::default();
-    if let Some(mut c) = nvme_init_ro(dev, hz, &mut m) {
-        rep.identified = true;
-        rep.nsze = c.nsze;
-        rep.lba_bytes = c.bytes;
-        rep.unsafe_shdn = m.unsafe_shdn;
+    let out = if let Some(c) = nvme_init_ro(dev, hz, &mut m) {
+        let io_tail = c.io.tail();
+        let io_head = c.io.head();
+        let mut sess = ProdNvmeSession {
+            c,
+            io_tail,
+            io_head,
+            rx_lo,
+            rx_hi,
+            tx_lo,
+            tx_hi,
+            unsafe_shdn: m.unsafe_shdn,
+            allow_write,
+        };
+        Some(f(&mut sess))
+    } else {
+        None
+    };
 
-        if c.bytes == 512 && c.nsze >= 65_536 {
-            // 1. Read real Protective MBR (LBA 0), Primary GPT (LBA 1), 128 GPT Entries (LBA 2..33),
-            //    and Backup GPT (LBA nsze-1) via hardware PCIe NVMe Read into RxInSlabs (`WO` 0x82)!
-            let r0 = c.post(0, 0, 512).and_then(|_| c.wait(1)).is_some();
-            if r0 { copy_volatile_from_dma(rx_lo, &mut ws.mbr); }
-            let r1 = r0 && c.post(0, 512, 512).and_then(|_| c.wait(1)).is_some();
-            if r1 { copy_volatile_from_dma(rx_lo, &mut ws.pri_gpt); }
-            let r2 = r1 && c.post(0, 1024, 16384).and_then(|_| c.wait(1)).is_some();
-            if r2 { copy_volatile_from_dma(rx_lo, &mut ws.gpt_entries); }
-            let r3 = r2 && c.post(0, (c.nsze - 1) * 512, 512).and_then(|_| c.wait(1)).is_some();
-            if r3 { copy_volatile_from_dma(rx_lo, &mut ws.bak_gpt); }
-
-            // 2. Mint Verus linear `LbaWall` strictly inside Partition 4 (`CREATEOS_VAULT_TYPE_GUID`)!
-            if r3 {
-                if let Some(wall) = lba_wall::LbaWall::verify_gpt_and_mint(
-                    &ws.mbr,
-                    &ws.pri_gpt,
-                    &ws.bak_gpt,
-                    &ws.gpt_entries,
-                    c.nsze,
-                    512,
-                ) {
-                    rep.gpt_wall_minted = true;
-                    rep.wall_first_lba = wall.first_lba();
-                    rep.wall_last_lba = wall.last_lba();
-
-                    // 3. Reject ALL 9 out-of-wall write attempts & 4 destructive opcodes (0 doorbells rung!)
-                    let bad_lbas: [u64; 9] = [
-                        0, 1, 2048, 6144, 8192,
-                        rep.wall_first_lba - 1,
-                        rep.wall_last_lba + 1,
-                        u64::MAX,
-                        c.nsze - 1,
-                    ];
-                    let mut bi = 0usize;
-                    while bi < 9 {
-                        let slba = bad_lbas[bi];
-                        let forged: [u32; 16] = [
-                            (10u32 << 16) | 0x01u32, 1, 0, 0, 0, 0,
-                            tx_lo as u32, (tx_lo >> 32) as u32, 0, 0,
-                            slba as u32, (slba >> 32) as u32, 0, 0, 0, 0,
-                        ];
-                        if !wall.check_write_range(slba, 1)
-                            && nvme_rw_walled::build_walled_write_sqe(10, 1, &wall, slba, 1, tx_lo, tx_lo).is_none()
-                            && !nvme_rw_walled::audit_walled_io_sqe(&forged, &wall, rx_lo, rx_hi, tx_lo, tx_hi)
-                        {
-                            rep.bad_writes_rejected += 1;
-                        }
-                        bi += 1;
-                    }
-                    let bad_opcs: [u32; 4] = [0x80, 0x84, 0x09, 0x08];
-                    let mut oi = 0usize;
-                    while oi < 4 {
-                        let forged: [u32; 16] = [
-                            (11u32 << 16) | bad_opcs[oi], 1, 0, 0, 0, 0,
-                            tx_lo as u32, (tx_lo >> 32) as u32, 0, 0,
-                            rep.wall_first_lba as u32, (rep.wall_first_lba >> 32) as u32, 7, 0, 0, 0,
-                        ];
-                        if !nvme_rw_walled::audit_walled_io_sqe(&forged, &wall, rx_lo, rx_hi, tx_lo, tx_hi) {
-                            rep.bad_opcs_rejected += 1;
-                        }
-                        oi += 1;
-                    }
-
-                    // 4. Live Hardware AEAD Dual-Superblock CoW Commit inside `LbaWall` via `TxOutSlab` (`RO` 0x81)!
-                    let mut io_tail = c.io.tail();
-                    let mut io_head = c.io.head();
-                    let sb_a = nvme_rw_walled::VaultSuperblock {
-                        epoch: 1,
-                        active_data_slot: 0,
-                        tpm_nv_counter: 1,
-                        nonce_counter: 1,
-                        root_tag: [0x11u8; 16],
-                    };
-                    if let Some(plan) = nvme_rw_walled::next_cow_plan(true, &sb_a, &wall) {
-                        let vmk: [u8; 32] = [0x7Eu8; 32];
-                        let marker = b"FACTOTUM_VMK_VAULT_SECRET_PAYLOAD_V2";
-                        let mut mi = 0usize;
-                        while mi < marker.len() {
-                            ws.data_buf[mi] = marker[mi];
-                            mi += 1;
-                        }
-                        let aad = aead_chacha20::encode_vault_aad(aead_chacha20::VaultAad {
-                            version: 2,
-                            epoch: plan.new_epoch,
-                            lba: plan.target_data_lba,
-                            slot_id: plan.target_data_slot as u32,
-                            payload_len: 4096,
-                            flags: 1,
-                        });
-                        if let Some(mut nsrc) = aead_chacha20::AeadNonceSource::new(1u32) {
-                            if let Some(nonce) = nsrc.next_nonce() {
-                                if let Some(tag) = aead_chacha20::aead_encrypt_in_place(&vmk, &nonce, &aad, &mut ws.data_buf) {
-                                    // Step A: Copy ciphertext ONLY to `TxOutSlab` (`RO` in DMAR1) -> Write -> Scrub -> Flush!
-                                    copy_volatile_to_dma(&ws.data_buf, tx_lo);
-                                    let w_data_ok = nvme_rw_walled::build_walled_write_sqe(
-                                        20, 1, &wall, plan.target_data_lba, plan.nlb_per_4k, tx_lo, tx_lo,
-                                    ).is_some_and(|sqe| {
-                                        submit_walled_io_and_wait(&c, &mut io_tail, &mut io_head, &wall, rx_lo, rx_hi, tx_lo, tx_hi, &sqe)
-                                    });
-                                    crate::secret::hal_explicit_zero(tx_lo as *mut u8, 4096);
-                                    crate::cpu::clflush_range(tx_lo, 4096);
-                                    mfence();
-
-                                    let fl1_ok = w_data_ok && nvme_rw_walled::build_flush_sqe(21, 1).is_some_and(|sqe| {
-                                        submit_walled_io_and_wait(&c, &mut io_tail, &mut io_head, &wall, rx_lo, rx_hi, tx_lo, tx_hi, &sqe)
-                                    });
-                                    if fl1_ok { rep.flush_count += 1; }
-
-                                    // Step B: Encode `SB_B` (epoch=2) -> `TxOutSlab` -> Write -> Scrub -> Flush!
-                                    let sb_b = nvme_rw_walled::VaultSuperblock {
-                                        epoch: plan.new_epoch,
-                                        active_data_slot: plan.target_data_slot,
-                                        tpm_nv_counter: 2,
-                                        nonce_counter: 2,
-                                        root_tag: tag,
-                                    };
-                                    let sb_bytes = nvme_rw_walled::encode_superblock(&sb_b);
-                                    crate::secret::hal_explicit_zero(ws.sb_page.as_mut_ptr(), 4096);
-                                    let mut si = 0usize;
-                                    while si < 56 {
-                                        ws.sb_page[si] = sb_bytes[si];
-                                        si += 1;
-                                    }
-                                    copy_volatile_to_dma(&ws.sb_page, tx_lo);
-                                    let w_sb_ok = fl1_ok && nvme_rw_walled::build_walled_write_sqe(
-                                        22, 1, &wall, plan.target_sb_lba, plan.nlb_per_4k, tx_lo, tx_lo,
-                                    ).is_some_and(|sqe| {
-                                        submit_walled_io_and_wait(&c, &mut io_tail, &mut io_head, &wall, rx_lo, rx_hi, tx_lo, tx_hi, &sqe)
-                                    });
-                                    crate::secret::hal_explicit_zero(tx_lo as *mut u8, 4096);
-                                    crate::cpu::clflush_range(tx_lo, 4096);
-                                    mfence();
-                                    rep.tx_scrubbed = read_volatile(tx_lo as *const u64) == 0;
-
-                                    let fl2_ok = w_sb_ok && nvme_rw_walled::build_flush_sqe(23, 1).is_some_and(|sqe| {
-                                        submit_walled_io_and_wait(&c, &mut io_tail, &mut io_head, &wall, rx_lo, rx_hi, tx_lo, tx_hi, &sqe)
-                                    });
-                                    if fl2_ok { rep.flush_count += 1; }
-                                    rep.cow_write_ok = fl2_ok;
-
-                                    // Step C: Live Hardware Readback of `SB_B` + Ciphertext into `RxInSlabs` (`WO` 0x82) -> AEAD Decrypt!
-                                    if fl2_ok {
-                                        let rd_sb_sqe: [u32; 16] = [
-                                            (24u32 << 16) | 0x02u32, 1, 0, 0, 0, 0,
-                                            rx_lo as u32, (rx_lo >> 32) as u32, 0, 0,
-                                            plan.target_sb_lba as u32, (plan.target_sb_lba >> 32) as u32,
-                                            (plan.nlb_per_4k - 1) as u32, 0, 0, 0,
-                                        ];
-                                        let rd_sb_ok = submit_walled_io_and_wait(&c, &mut io_tail, &mut io_head, &wall, rx_lo, rx_hi, tx_lo, tx_hi, &rd_sb_sqe);
-                                        let mut sb_chk = [0u8; 56];
-                                        if rd_sb_ok {
-                                            copy_volatile_from_dma(rx_lo, &mut sb_chk);
-                                        }
-                                        let sb_dec = nvme_rw_walled::decode_superblock_checked(&sb_chk);
-
-                                        let rd_data_sqe: [u32; 16] = [
-                                            (25u32 << 16) | 0x02u32, 1, 0, 0, 0, 0,
-                                            rx_lo as u32, (rx_lo >> 32) as u32, 0, 0,
-                                            plan.target_data_lba as u32, (plan.target_data_lba >> 32) as u32,
-                                            (plan.nlb_per_4k - 1) as u32, 0, 0, 0,
-                                        ];
-                                        let rd_data_ok = rd_sb_ok && submit_walled_io_and_wait(&c, &mut io_tail, &mut io_head, &wall, rx_lo, rx_hi, tx_lo, tx_hi, &rd_data_sqe);
-                                        if rd_data_ok {
-                                            copy_volatile_from_dma(rx_lo, &mut ws.read_buf);
-                                        }
-                                        let dec_ok = rd_data_ok
-                                            && matches!(sb_dec, Some(sb) if sb.epoch == 2 && sb.root_tag == tag)
-                                            && aead_chacha20::aead_decrypt_in_place(&vmk, &nonce, &aad, &mut ws.read_buf, &tag)
-                                            && ws.read_buf[0] == b'F'
-                                            && ws.read_buf[7] == b'M'
-                                            && ws.read_buf[35] == b'2';
-                                        rep.readback_decrypt_ok = dec_ok;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    rep.shutdown_ok = shutdown_nvme_clean();
+    let shdn_ok = shutdown_nvme_clean();
     set_ready(false);
-    crate::secret::hal_explicit_zero(ws_ptr, ws_len);
-    crate::cpu::clflush_range(ws_ptr as u64, ws_len);
-    rep
-}
-
-#[inline(never)]
-pub(crate) unsafe fn run_prod_nvme_rw_antibrick(hz: u64) -> ProdNvmeRwReport {
-    let rep = run_prod_nvme_rw_antibrick_inner(hz);
     crate::secret::hal_scrub_stack_below();
-    rep
+    Some((out, shdn_ok))
 }

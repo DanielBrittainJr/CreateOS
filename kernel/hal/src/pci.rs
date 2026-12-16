@@ -2,10 +2,10 @@
 
 use core::ptr;
 
+use boot_parse_v2::{validate_nvme_bar0_pure, BootExclusionSet};
 use cap_pt::PtPool;
 use ptable::{
     encode_leaf_4k, pd_index, pdpt_index, MemType, PageRights, ECAM_SIZE_256M, PAGE_SIZE_2M,
-    PAGE_SIZE_4K,
 };
 use vtd::dmar_bus0_scope_contains;
 
@@ -16,17 +16,6 @@ use crate::kpti::PageTable;
 use crate::paging::{set_4k_pte_and_invlpg, split_range_to_4k, LOW_GIB_COUNT, PD_LOW};
 use crate::uefi::{is_uefi_mmio_safe_range, AcpiInfo, PeLayout};
 
-#[inline(always)]
-fn ranges_overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
-    a0 < b1 && b0 < a1
-}
-
-/// Validates an NVMe controller BAR0 register value fail-closed BEFORE mapping/writing UC MMIO:
-/// - Memory BAR (`bar0_lo & 1 == 0`) with valid type `0` (32-bit) or `2` (64-bit)
-/// - 4 KiB aligned (`raw_bar & 0xFFF == 0`), `>= 1 MiB` (excludes ISA/VGA/BIOS/null hole)
-/// - 16 KiB NVMe MMIO window `[raw_bar, raw_bar + 0x4000)` does not overflow and fits `< LOW_GIB_COUNT GiB`
-/// - Strictly disjoint from PE image, GOP framebuffer, LAPIC, IOAPIC, ECAM (256 MiB), and DMAR0/DMAR1
-/// - Passes fail-closed UEFI memory-map check (unlisted MMIO hole or `EfiMemoryMappedIO` type 11 ONLY).
 #[inline(never)]
 unsafe fn validate_nvme_bar0(
     cfg: u64,
@@ -38,70 +27,32 @@ unsafe fn validate_nvme_bar0(
     pe: &PeLayout,
 ) -> Option<u64> {
     let bar0_lo = ptr::read_volatile((cfg.wrapping_add(0x10)) as *const u32);
-    if (bar0_lo & 1) != 0 {
-        return None; // I/O space BAR, invalid for NVMe
-    }
     let bar_type = (bar0_lo >> 1) & 3;
-    let bar0_hi = match bar_type {
-        0 => 0u32,
-        2 => ptr::read_volatile((cfg.wrapping_add(0x14)) as *const u32),
-        _ => return None, // Reserved PCI BAR type (1 or 3)
+    let bar0_hi = if bar_type == 2 {
+        ptr::read_volatile((cfg.wrapping_add(0x14)) as *const u32)
+    } else {
+        0u32
     };
-    let raw_bar = ((bar0_hi as u64) << 32) | ((bar0_lo & !0xFu32) as u64);
-    if (raw_bar & 0xFFF) != 0 || raw_bar < 0x10_0000 {
-        return None;
-    }
-    const NVME_MMIO_MIN_WINDOW: u64 = 0x4000;
-    let bar_end = raw_bar.checked_add(NVME_MMIO_MIN_WINDOW)?;
     let (pool, n) = crate::types::nvme_layout();
-    let end = pool + if n == 4 { 32 << 20 } else { 128 << 20 };
-    if ranges_overlap(raw_bar, bar_end, pool, end) {
-        return None;
-    }
+    let pool_end = pool + if n == 4 { 32 << 20 } else { 128 << 20 };
+    let ex = BootExclusionSet {
+        pe_start: pe.image_base,
+        pe_end: pe.image_end,
+        fb_base,
+        fb_size,
+        lapic_base,
+        ioapic_base: acpi.ioapic_base,
+        ecam_base,
+        dmar0_base: acpi.dmar0_base,
+        dmar1_base: acpi.dmar1_base,
+        smrr_base: 0,
+        smrr_end: 0,
+        pool_base: pool,
+        pool_end,
+    };
     let max_mapped = (LOW_GIB_COUNT as u64) << 30;
-    if bar_end > max_mapped {
-        return None;
-    }
-    if ranges_overlap(raw_bar, bar_end, pe.image_base, pe.image_end) {
-        return None;
-    }
-    if fb_base != 0 && fb_size != 0 {
-        let fb_end = fb_base.saturating_add(fb_size);
-        if ranges_overlap(raw_bar, bar_end, fb_base, fb_end) {
-            return None;
-        }
-    }
-    if lapic_base != 0 {
-        let la = lapic_base & !0xFFFu64;
-        if ranges_overlap(raw_bar, bar_end, la, la.saturating_add(PAGE_SIZE_4K)) {
-            return None;
-        }
-    }
-    if acpi.ioapic_base != 0 {
-        let ioa = acpi.ioapic_base & !0xFFFu64;
-        if ranges_overlap(raw_bar, bar_end, ioa, ioa.saturating_add(PAGE_SIZE_4K)) {
-            return None;
-        }
-    }
-    if ecam_base != 0 {
-        let ecam_end = ecam_base.saturating_add(ECAM_SIZE_256M);
-        if ranges_overlap(raw_bar, bar_end, ecam_base, ecam_end) {
-            return None;
-        }
-    }
-    if acpi.dmar0_base != 0 {
-        let d0 = acpi.dmar0_base & !0xFFFu64;
-        if ranges_overlap(raw_bar, bar_end, d0, d0.saturating_add(PAGE_SIZE_4K)) {
-            return None;
-        }
-    }
-    if acpi.dmar1_base != 0 {
-        let d1 = acpi.dmar1_base & !0xFFFu64;
-        if ranges_overlap(raw_bar, bar_end, d1, d1.saturating_add(PAGE_SIZE_4K)) {
-            return None;
-        }
-    }
-    if !is_uefi_mmio_safe_range(raw_bar, NVME_MMIO_MIN_WINDOW) {
+    let raw_bar = validate_nvme_bar0_pure(bar0_lo, bar0_hi, max_mapped, &ex)?;
+    if !is_uefi_mmio_safe_range(raw_bar, boot_parse_v2::NVME_BAR_WIN) {
         return None;
     }
     Some(raw_bar)

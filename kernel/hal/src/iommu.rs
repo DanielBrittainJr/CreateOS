@@ -19,6 +19,7 @@ use vtd::{
     VTD_REG_RTADDR,
 };
 
+use boot_parse_v2::{check_igpu_range_disjoint_pure, BootExclusionSet};
 use ptable::{encode_leaf_4k, MemType, PageRights};
 use crate::cpu::{clflush_line, clflush_range, cpu_pause, fatal_halt, mfence, rdtsc, read_cr3, write_cr3};
 use crate::kpti::Page4K;
@@ -216,60 +217,24 @@ unsafe fn check_igpu_range_exclusions(
     apic_phys_base: u64,
     acpi: &AcpiInfo,
 ) {
-    let overlaps = |b0: u64, b1: u64| -> bool { lo < b1 && b0 < hi };
-    if let Some((smrr_b, smrr_e)) = crate::cpu::smrr_range() {
-        if overlaps(smrr_b, smrr_e) {
-            fatal_halt("FATAL: iGPU VT-d SLPT range overlaps SMRR/SMRAM\n");
-        }
-    }
-    if overlaps(0xFEE0_0000u64, 0xFEF0_0000u64) {
-        fatal_halt("FATAL: iGPU VT-d SLPT range overlaps x86 1 MiB MSI/LAPIC aperture\n");
-    }
-    if apic_phys_base != 0 {
-        let la = apic_phys_base & !0xFFFu64;
-        let la_end = match la.checked_add(0x1000) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: LAPIC phys_base overflow\n"),
-        };
-        if overlaps(la, la_end) {
-            fatal_halt("FATAL: iGPU VT-d SLPT range overlaps live relocated LAPIC MMIO\n");
-        }
-    }
-    if overlaps(0xFED0_0000u64, 0xFED5_0000u64) {
-        fatal_halt("FATAL: iGPU VT-d SLPT range overlaps HPET/TPM/TXT MMIO aperture\n");
-    }
-    if acpi.ioapic_base != 0 {
-        let ioa = acpi.ioapic_base & !0xFFFu64;
-        if let Some(ioa_end) = ioa.checked_add(0x1000) {
-            if overlaps(ioa, ioa_end) {
-                fatal_halt("FATAL: iGPU VT-d SLPT range overlaps IOAPIC MMIO\n");
-            }
-        }
-    }
-    if acpi.ecam_base != 0 {
-        let ecam_end = match acpi.ecam_base.checked_add(ptable::ECAM_SIZE_256M) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: ECAM base overflow\n"),
-        };
-        if overlaps(acpi.ecam_base, ecam_end) {
-            fatal_halt("FATAL: iGPU VT-d SLPT range overlaps PCIe ECAM\n");
-        }
-    }
-    if acpi.dmar0_base != 0 {
-        let d0 = acpi.dmar0_base & !0xFFFu64;
-        if let Some(d0_end) = d0.checked_add(0x1000) {
-            if overlaps(d0, d0_end) {
-                fatal_halt("FATAL: iGPU VT-d SLPT range overlaps DMAR0 MMIO\n");
-            }
-        }
-    }
-    if acpi.dmar1_base != 0 {
-        let d1 = acpi.dmar1_base & !0xFFFu64;
-        if let Some(d1_end) = d1.checked_add(0x1000) {
-            if overlaps(d1, d1_end) {
-                fatal_halt("FATAL: iGPU VT-d SLPT range overlaps DMAR1 MMIO\n");
-            }
-        }
+    let (smrr_base, smrr_end) = crate::cpu::smrr_range().unwrap_or((0, 0));
+    let ex = BootExclusionSet {
+        pe_start: 0,
+        pe_end: 0,
+        fb_base: 0,
+        fb_size: 0,
+        lapic_base: apic_phys_base,
+        ioapic_base: acpi.ioapic_base,
+        ecam_base: acpi.ecam_base,
+        dmar0_base: acpi.dmar0_base,
+        dmar1_base: acpi.dmar1_base,
+        smrr_base,
+        smrr_end,
+        pool_base: 0,
+        pool_end: 0,
+    };
+    if !check_igpu_range_disjoint_pure(lo, hi, &ex) {
+        fatal_halt("FATAL: iGPU VT-d SLPT range overlaps forbidden platform MMIO/SMRR aperture\n");
     }
 }
 

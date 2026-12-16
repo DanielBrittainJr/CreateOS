@@ -698,6 +698,16 @@ pub(crate) unsafe fn clflush_range(start: u64, len: usize) {
     mfence();
 }
 
+/// Safe wrapper over `clflush_range` for `#![forbid(unsafe_code)]` Layer-2 `kernel_prod_core` (`+0` asm).
+#[inline(never)]
+pub fn clflush_slice(buf: &[u8]) {
+    if !buf.is_empty() {
+        unsafe {
+            clflush_range(buf.as_ptr() as u64, buf.len());
+        }
+    }
+}
+
 
 
 const COM1: u16 = 0x3F8;

@@ -793,6 +793,8 @@ impl KernelRuntime {
     }
 }
 
+pub use crate::nvme::ProdNvmeSession;
+
 impl KStackSealed {
     pub fn boot_mode(&self) -> BootMode {
         self.info.boot_mode
@@ -842,13 +844,14 @@ impl KStackSealed {
         }
     }
 
-    /// Phase 3 Production Microkernel v2 VT-d seal: installs Verus-audited asymmetric `DMAR1`
-    /// SLPT (`RxInSlabs = WO 0x82`, `TxOutSlab = RO 0x81`, `ProtectedPool = P=0`) when a single
-    /// PCIe NVMe controller is attached, or full deny-all when absent; seals all VT-d pages `S_RO`
-    /// and unmaps DMAR MMIO.
+    /// Phase 4 Production Microkernel v2 VT-d seal: installs Verus-audited asymmetric `DMAR1`
+/// SLPT (`RxInSlabs = WO 0x82`, `TxOutSlab = RO 0x81`, `ProtectedPool = P=0`) on QEMU hypervisor,
+/// or strictly `Rx-only` (`WO 0x82`, zero `TxOutSlab` write window!) on bare-metal `Boot A`;
+/// seals all VT-d pages `S_RO` and unmaps DMAR MMIO.
     pub fn seal_vtd_and_unmap_dmar_prod_rw(mut self) -> (VtdLocked, VtdSealReport) {
         unsafe {
             carve_huge_pool(&self.info, boot_acpi(), self.apic_phys_base);
+            let asymmetric_rw = self.info.features.is_hypervisor;
             let (units, tes_mask, deny_all_mask, ires_mask, igpu_bios_te, clflush, igpu_slpt) =
                 seal_intel_vtd_and_unmap_dmar_prod_rw(
                     boot_acpi(),
@@ -859,7 +862,7 @@ impl KStackSealed {
                     &mut self.pt_pool,
                     self.info.features.crystal_tsc_hz,
                     self.info.features.is_hypervisor,
-                    true,
+                    asymmetric_rw,
                 );
             let rep = VtdSealReport {
                 units,
@@ -1315,19 +1318,38 @@ impl ProdRuntime {
         unsafe { crate::tpm2::probe_and_attest_tpm2_aem(&self.info, disk_epoch) }
     }
 
-    /// Runs the Phase 2 off-stack `Factotum` crypto KATs (RFC 8439 + RFC 7693 + RFC 9106),
-    /// 4-partition GPT `LbaWall` minting, 9/9 out-of-wall write rejections, 4/4 destructive opcode
-    /// rejections, asymmetric VT-d SLPT audit, and AEAD dual-superblock CoW power-cut recovery test!
+    /// Phase 4 Scoped PCIe NVMe Session for `#![forbid(unsafe_code)]` `kernel_prod_core`.
+    /// Double-locked Read-Only (`allow_write = is_hypervisor`) so bare-metal `Boot A` can never
+    /// issue NVMe write commands; unconditionally executes clean `SHST=2` shutdown on exit!
     #[inline(never)]
-    pub fn run_prod_vault_probe(&self) -> crate::prod_vault::ProdVaultProbeReport {
-        unsafe { crate::prod_vault::run_prod_vault_probe() }
+    pub fn with_prod_nvme_session<R>(
+        &self,
+        f: impl FnOnce(&mut crate::nvme::ProdNvmeSession) -> R,
+    ) -> Option<(Option<R>, bool)> {
+        unsafe {
+            crate::nvme::with_prod_nvme_session(
+                self.timer_report.tsc_hz,
+                self.info.features.is_hypervisor,
+                f,
+            )
+        }
     }
 
-    /// Phase 3 Live PCIe NVMe Anti-Brick 4-Partition GPT `LbaWall` + Asymmetric VT-d + Real Hardware
-    /// AEAD Dual-Superblock CoW Commit & Clean `SHST=2` Shutdown (returns `present=false` when no NVMe attached).
+    /// Phase 4 Bare-Metal Optical Telemetry Bar (reuses already-linked `paint_optical_telemetry_bar`,
+    /// `+0 B` HAL graphics code; called strictly on `!is_hypervisor` right before `hold_and_cold_reboot`).
     #[inline(never)]
-    pub fn run_prod_nvme_rw_antibrick(&self) -> crate::nvme::ProdNvmeRwReport {
-        unsafe { crate::nvme::run_prod_nvme_rw_antibrick(self.timer_report.tsc_hz) }
+    pub fn paint_prod_optical_telemetry(&self, payload: &[u8; 7]) {
+        let g = self.info.gop;
+        unsafe {
+            crate::ring3::paint_optical_telemetry_bar(
+                g.fb_base.raw(),
+                g.fb_size,
+                g.ppsl,
+                g.h_res,
+                g.v_res,
+                payload,
+            );
+        }
     }
 
     /// Phase 3 Layer-0 `DisplayGate`: paints `36 px` `TrustedBar` + centered Ring-0 Lock Card.

@@ -1,24 +1,24 @@
 //! Layer 1 HAL — Verified TPM 2.0 CRB MMIO Driver & Anti-Evil-Maid Attestation (`+0` asm!).
 //!
 //! Operates strictly on the `MemType::Uc`-mapped TCG TPM 2.0 CRB aperture (`0xFED4_0000..0xFED4_5000`)
-//! driven by architecture-independent Verus crate `verified/tpm2_aem.rs`.
+//! validated by Verus `boot_parse_v2::is_valid_tpm2_crb_config` and driven by Verus `tpm2_aem`.
 //!
-//! Honest Degradation Rule:
-//!   - NEVER emulates a fake TPM when ACPI `TPM2` is absent (e.g., pinned QEMU without `-tpmdev`).
-//!   - Reports `AemStatus::DegradedNoTpm` (`is_aem_verified() == false`) when `!info.tpm2_present`,
-//!     while still exercising 100% of Verus `tpm2_aem` CRB wire-protocol encoders, response parsers,
-//!     policy-mismatch secret zeroing, and NV monotonic anti-rollback rejection!
-//!   - The SOLE module in CreateOS permitted to call `AemSealState::from_verified_aem`
-//!     (Gate-2-banned in `kernel/core` and `kernel/prod_core`).
+//! Phase 4 Hardening:
+//!   - Evicted zero-MMIO wire loopback self-test (`912 B`) to `#![forbid(unsafe_code)]` `kernel_prod_core`.
+//!   - Validates ACPI `tpm2_start_method == 7` (TCG CRB) and `tpm2_ctrl_area == 0xFED4_0040` BEFORE
+//!     writing any CRB MMIO register (refuses FIFO `6` or unknown methods fail-closed).
+//!   - Reads hardware `CRB_CTRL_CMD_LADDR`/`HADDR` (`0x5C`/`0x60`) and `CRB_CTRL_RSP_ADDR` (`0x68`/`0x6C`),
+//!     verifies both lie inside `[0xFED4_0000, 0xFED4_5000)` via Verus `is_valid_tpm2_crb_config`, and
+//!     executes read-only `TPM2_GetCapability(PT_FIXED)` + `TPM2_PCR_Read(PCR 0, 2, 4, 7)`.
+//!   - The SOLE module in CreateOS permitted to call `AemSealState::from_verified_aem`.
 
 use core::cell::UnsafeCell;
 use core::ptr;
 
+use boot_parse_v2::{is_valid_tpm2_crb_config, TPM2_CRB_CTRL_AREA_STD, TPM2_METHOD_CRB};
 use tpm2_aem::{
-    check_nv_monotonic_counter, encode_flush_context, encode_get_capability, encode_nv_increment,
-    encode_nv_read, encode_pcr_read_0247, encode_policy_pcr_0247, encode_start_auth_session,
-    encode_unseal, parse_crb_response_header, parse_unseal_response, AemSealState, AemStatus,
-    TPM2_RC_SUCCESS, TPM2_ST_SESSIONS,
+    encode_get_capability, encode_pcr_read_0247, parse_crb_response_header, AemSealState,
+    AemStatus, TPM2_RC_SUCCESS,
 };
 
 use crate::cpu::mfence;
@@ -32,7 +32,11 @@ const CRB_LOC_STS: usize = 0x0C;
 const CRB_CTRL_REQ: usize = 0x40;
 const CRB_CTRL_STS: usize = 0x44;
 const CRB_CTRL_START: usize = 0x4C;
-const CRB_DATA_BUF: usize = 0x80;
+const CRB_CTRL_CMD_LADDR: usize = 0x5C;
+const CRB_CTRL_CMD_HADDR: usize = 0x60;
+const CRB_CTRL_RSP_LADDR: usize = 0x68;
+const CRB_CTRL_RSP_HADDR: usize = 0x6C;
+const CRB_DATA_BUF_DEFAULT: u64 = 0xFED4_0080;
 const CRB_POLL_LIMIT: u32 = 200_000;
 
 struct Tpm2ScratchCell {
@@ -47,13 +51,14 @@ static TPM2_SCRATCH: Tpm2ScratchCell = Tpm2ScratchCell {
 #[derive(Copy, Clone)]
 pub struct Tpm2AemReport {
     pub acpi_present: bool,
+    pub crb_method_valid: bool,
     pub crb_ready: bool,
     pub status: AemStatus,
     pub aem_verified: bool,
-    pub wire_encoders_ok: bool,
-    pub policy_fail_zeroed: bool,
-    pub rollback_blocked: bool,
     pub hw_cap_rc: u32,
+    pub pcr_read_rc: u32,
+    pub pcr_read_ok: bool,
+    pub pcr0_prefix: u32,
 }
 
 #[inline(always)]
@@ -100,11 +105,23 @@ unsafe fn crb_submit_cmd(cmd: &[u8], resp_out: &mut [u8]) -> Option<usize> {
         return None;
     }
 
-    // 3. Copy command into CRB data buffer & ring START
-    let data_ptr = (TPM2_CRB_BASE + CRB_DATA_BUF) as *mut u8;
+    // 3. Validate hardware CRB command/response buffer addresses strictly inside UC [0xFED4_0000, 0xFED4_5000)!
+    let hw_cmd_pa = (crb_read32(CRB_CTRL_CMD_LADDR) as u64)
+        | ((crb_read32(CRB_CTRL_CMD_HADDR) as u64) << 32);
+    let hw_rsp_pa = (crb_read32(CRB_CTRL_RSP_LADDR) as u64)
+        | ((crb_read32(CRB_CTRL_RSP_HADDR) as u64) << 32);
+    let cmd_pa = if hw_cmd_pa == 0 { CRB_DATA_BUF_DEFAULT } else { hw_cmd_pa };
+    let rsp_pa = if hw_rsp_pa == 0 { CRB_DATA_BUF_DEFAULT } else { hw_rsp_pa };
+    if !is_valid_tpm2_crb_config(TPM2_METHOD_CRB, TPM2_CRB_CTRL_AREA_STD, cmd_pa, rsp_pa) {
+        crb_write32(CRB_LOC_CTRL, 2u32);
+        return None;
+    }
+
+    // 4. Copy command into verified CRB command buffer & ring START
+    let cmd_ptr = cmd_pa as *mut u8;
     let mut i = 0usize;
     while i < cmd.len() {
-        ptr::write_volatile(data_ptr.add(i), cmd[i]);
+        ptr::write_volatile(cmd_ptr.add(i), cmd[i]);
         i += 1;
     }
     mfence();
@@ -122,11 +139,12 @@ unsafe fn crb_submit_cmd(cmd: &[u8], resp_out: &mut [u8]) -> Option<usize> {
         return None;
     }
 
-    // 4. Read 10-byte response header, validate bounds via Verus, copy payload
+    // 5. Read 10-byte response header from verified CRB response buffer, validate bounds, copy payload
+    let rsp_ptr = rsp_pa as *const u8;
     let mut hdr10 = [0u8; 10];
     let mut h = 0usize;
     while h < 10 {
-        hdr10[h] = ptr::read_volatile(data_ptr.add(h));
+        hdr10[h] = ptr::read_volatile(rsp_ptr.add(h));
         h += 1;
     }
     let resp_sz = u32::from_be_bytes([hdr10[2], hdr10[3], hdr10[4], hdr10[5]]) as usize;
@@ -136,7 +154,7 @@ unsafe fn crb_submit_cmd(cmd: &[u8], resp_out: &mut [u8]) -> Option<usize> {
     }
     let mut k = 0usize;
     while k < resp_sz {
-        resp_out[k] = ptr::read_volatile(data_ptr.add(k));
+        resp_out[k] = ptr::read_volatile(rsp_ptr.add(k));
         k += 1;
     }
     // Relinquish Locality 0
@@ -145,75 +163,19 @@ unsafe fn crb_submit_cmd(cmd: &[u8], resp_out: &mut [u8]) -> Option<usize> {
     Some(resp_sz)
 }
 
-/// Deterministic loopback verification of ALL 8 Verus `tpm2_aem` CRB wire encoders,
-/// unseal secret zeroing on `TPM_RC_POLICY_FAIL`, and NV monotonic anti-rollback rejection!
-#[inline(never)]
-unsafe fn verify_tpm2_wire_protocol_loopback() -> (bool, bool, bool) {
-    let buf = &mut *TPM2_SCRATCH.buf.get();
-    hal_explicit_zero(buf.as_mut_ptr(), 256);
-
-    let nonce = [0xA5u8; 32];
-    let pcr_digest = [0x5Au8; 32];
-    let enc_ok = encode_get_capability(buf, 6, 0x100, 1) == Some(22)
-        && encode_pcr_read_0247(buf) == Some(20)
-        && encode_start_auth_session(buf, &nonce) == Some(59)
-        && encode_policy_pcr_0247(buf, 0x0300_0000, &pcr_digest) == Some(58)
-        && encode_unseal(buf, 0x8101_0001, 0x0300_0000) == Some(27)
-        && encode_flush_context(buf, 0x0300_0000) == Some(14)
-        && encode_nv_read(buf, 0x0140_0001, 8) == Some(35)
-        && encode_nv_increment(buf, 0x0140_0001) == Some(31);
-
-    // Construct a synthetic TPM2_Unseal response with TPM_RC_POLICY_FAIL (0x0000_099D):
-    // parser MUST return `false` AND zero 100% of pre-seeded `secret_out`!
-    hal_explicit_zero(buf.as_mut_ptr(), 64);
-    buf[0] = (TPM2_ST_SESSIONS >> 8) as u8;
-    buf[1] = (TPM2_ST_SESSIONS & 0xFF) as u8;
-    buf[5] = 48u8;
-    buf[8] = 0x09u8;
-    buf[9] = 0x9Du8;
-    let mut secret_out = [0xCCu8; 32];
-    let fail_ok = !parse_unseal_response(&buf[..48], &mut secret_out);
-    let mut all_zero = true;
-    let mut i = 0usize;
-    while i < 32 {
-        if secret_out[i] != 0u8 {
-            all_zero = false;
-        }
-        i += 1;
-    }
-
-    // Valid TPM2_RC_SUCCESS unseal response MUST recover exact 32-byte payload
-    buf[8] = 0u8;
-    buf[9] = 0u8;
-    buf[13] = 34u8; // paramSize = 34
-    buf[15] = 32u8; // outData.size = 32
-    let mut k = 0usize;
-    while k < 32 {
-        buf[16 + k] = (k as u8) ^ 0x55u8;
-        k += 1;
-    }
-    let good_ok = parse_unseal_response(&buf[..48], &mut secret_out)
-        && secret_out[0] == 0x55u8
-        && secret_out[31] == (31u8 ^ 0x55u8);
-
-    // Anti-rollback check: disk_epoch=4 < nv=5 MUST fail; disk_epoch=5 >= nv=5 MUST pass; nv=0 MUST fail!
-    let rb_ok = !check_nv_monotonic_counter(5, 4)
-        && !check_nv_monotonic_counter(0, 10)
-        && check_nv_monotonic_counter(5, 5)
-        && check_nv_monotonic_counter(5, 6);
-
-    hal_explicit_zero(secret_out.as_mut_ptr(), 32);
-    hal_explicit_zero(buf.as_mut_ptr(), 256);
-    (enc_ok && good_ok, fail_ok && all_zero, rb_ok)
-}
-
-/// Probes ACPI `TPM2` + CRB MMIO (`0xFED4_0000` `UC`), runs Verus wire-protocol/rollback checks,
-/// and constructs the sealed `AemSealState` honestly (`DegradedNoTpm` when hardware TPM2 is absent).
+/// Probes ACPI `TPM2` + CRB MMIO (`0xFED4_0000` `UC`), validates `start_method == 7` & `ctrl_area == 0xFED4_0040`
+/// via Verus `boot_parse_v2`, runs read-only `TPM2_GetCapability` + `TPM2_PCR_Read(0, 2, 4, 7)` on real silicon,
+/// and constructs the sealed `AemSealState` honestly (`DegradedNoTpm` when absent or non-CRB).
 #[inline(never)]
 pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64) -> Tpm2AemReport {
-    let (wire_encoders_ok, policy_fail_zeroed, rollback_blocked) = verify_tpm2_wire_protocol_loopback();
-
-    if !info.tpm2_present {
+    let crb_method_valid = info.tpm2_present
+        && is_valid_tpm2_crb_config(
+            info.tpm2_start_method,
+            info.tpm2_ctrl_area,
+            CRB_DATA_BUF_DEFAULT,
+            CRB_DATA_BUF_DEFAULT,
+        );
+    if !crb_method_valid {
         let st = AemSealState::from_verified_aem(
             false,
             false,
@@ -223,23 +185,27 @@ pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64)
             disk_epoch,
         );
         return Tpm2AemReport {
-            acpi_present: false,
+            acpi_present: info.tpm2_present,
+            crb_method_valid: false,
             crb_ready: false,
             status: st.status(),
             aem_verified: st.is_aem_verified(),
-            wire_encoders_ok,
-            policy_fail_zeroed,
-            rollback_blocked,
             hw_cap_rc: 0xFFFF_FFFF,
+            pcr_read_rc: 0xFFFF_FFFF,
+            pcr_read_ok: false,
+            pcr0_prefix: 0,
         };
     }
 
-    // Bare-metal hardware TPM 2.0 CRB probe (safe UC volatile MMIO on 0xFED4_0000)
+    // Bare-metal hardware TPM 2.0 CRB probe (read-only GetCapability + PCR_Read(0, 2, 4, 7))
     let buf = &mut *TPM2_SCRATCH.buf.get();
     hal_explicit_zero(buf.as_mut_ptr(), 256);
-    let mut resp = [0u8; 128];
+    let mut resp = [0u8; 256];
     let mut crb_ready = false;
     let mut hw_cap_rc = 0xFFFF_FFFFu32;
+    let mut pcr_read_rc = 0xFFFF_FFFFu32;
+    let mut pcr_read_ok = false;
+    let mut pcr0_prefix = 0u32;
 
     if let Some(len) = encode_get_capability(buf, 6, 0x100, 1) {
         if let Some(rlen) = crb_submit_cmd(&buf[..len], &mut resp) {
@@ -249,11 +215,26 @@ pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64)
             }
         }
     }
+    if crb_ready {
+        hal_explicit_zero(buf.as_mut_ptr(), 256);
+        hal_explicit_zero(resp.as_mut_ptr(), 256);
+        if let Some(len) = encode_pcr_read_0247(buf) {
+            if let Some(rlen) = crb_submit_cmd(&buf[..len], &mut resp) {
+                if let Some(hdr) = parse_crb_response_header(&resp[..rlen]) {
+                    pcr_read_rc = hdr.rc;
+                    pcr_read_ok = hdr.rc == TPM2_RC_SUCCESS && rlen >= 34;
+                    if pcr_read_ok {
+                        pcr0_prefix = u32::from_be_bytes([resp[30], resp[31], resp[32], resp[33]]);
+                    }
+                }
+            }
+        }
+    }
     hal_explicit_zero(buf.as_mut_ptr(), 256);
-    hal_explicit_zero(resp.as_mut_ptr(), 128);
+    hal_explicit_zero(resp.as_mut_ptr(), 256);
 
-    // Note: without a provisioned persistent AEM NV/seal handle yet, unseal_rc stays non-zero
-    // so bare-metal honestly reports HardwareTpm2PolicyMismatch until Phase 3 provisioning!
+    // Without a provisioned persistent AEM NV/seal handle yet, unseal_rc stays non-zero so bare-metal
+    // honestly reports HardwareTpm2PolicyMismatch (never fakes `aem_verified = true`).
     let st = AemSealState::from_verified_aem(
         true,
         crb_ready,
@@ -264,12 +245,13 @@ pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64)
     );
     Tpm2AemReport {
         acpi_present: true,
+        crb_method_valid: true,
         crb_ready,
         status: st.status(),
         aem_verified: st.is_aem_verified(),
-        wire_encoders_ok,
-        policy_fail_zeroed,
-        rollback_blocked,
         hw_cap_rc,
+        pcr_read_rc,
+        pcr_read_ok,
+        pcr0_prefix,
     }
 }

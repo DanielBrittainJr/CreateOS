@@ -7,6 +7,7 @@
 #![no_std]
 
 extern crate boot_guards;
+extern crate boot_parse_v2;
 extern crate beat_pub;
 extern crate cap_pt;
 extern crate ptable;
@@ -53,7 +54,6 @@ pub mod kbd;
 pub mod secret;
 pub mod prod_kpti;
 pub mod tpm2;
-pub mod prod_vault;
 
 // The pinned MSVC libcore packages all panic paths in one object. Its bounds
 // diagnostic brings in an SSE formatter even though our panic handler ignores
@@ -155,6 +155,50 @@ impl<T> KCell<T> {
     }
 }
 
+/// Zero-initialized `.bss` byte workspace with exclusive borrow lock (`0 B` `.data`, `0 B` stack copy).
+pub struct StaticBuf<const N: usize> {
+    held: AtomicBool,
+    buf: UnsafeCell<[u8; N]>,
+}
+unsafe impl<const N: usize> Sync for StaticBuf<N> {}
+
+impl<const N: usize> StaticBuf<N> {
+    pub const fn new() -> Self {
+        Self { held: AtomicBool::new(false), buf: UnsafeCell::new([0u8; N]) }
+    }
+    #[inline(always)]
+    pub fn with<R>(&'static self, f: impl FnOnce(&mut [u8; N]) -> R) -> R {
+        while self.held.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        let res = f(unsafe { &mut *self.buf.get() });
+        self.held.store(false, Ordering::Release);
+        res
+    }
+}
+
+/// Zero-initialized `.bss` `u64` workspace with exclusive borrow lock (`0 B` `.data`, `0 B` stack copy).
+pub struct StaticU64Buf<const N: usize> {
+    held: AtomicBool,
+    buf: UnsafeCell<[u64; N]>,
+}
+unsafe impl<const N: usize> Sync for StaticU64Buf<N> {}
+
+impl<const N: usize> StaticU64Buf<N> {
+    pub const fn new() -> Self {
+        Self { held: AtomicBool::new(false), buf: UnsafeCell::new([0u64; N]) }
+    }
+    #[inline(always)]
+    pub fn with<R>(&'static self, f: impl FnOnce(&mut [u64; N]) -> R) -> R {
+        while self.held.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        let res = f(unsafe { &mut *self.buf.get() });
+        self.held.store(false, Ordering::Release);
+        res
+    }
+}
+
 #[repr(C, align(16))]
 struct InitSpace([u8; 4096]);
 static INIT_SPACE: KCell<MaybeUninit<InitSpace>> = KCell::new();
@@ -235,12 +279,14 @@ unsafe fn copy_volatile(backward: bool, mut d: *mut u8, mut s: *const u8, mut n:
         d = d.add(n);
         s = s.add(n);
     }
-    // Only equal residues can be aligned together. With unequal residues
-    // the final byte loop handles the entire range, including any overlap.
+    // Keep `memcpy`/`memmove` leaf functions (no call-frame/shadow-space stack bloat!)
+    // and check the common 8-byte aligned fast path before the byte-alignment prologue.
     if (d.addr() ^ s.addr()) & 7 == 0 {
-        while n != 0 && d.addr() & 7 != 0 {
-            copy_unit::<u8>(backward, &mut d, &mut s);
-            n -= 1;
+        if d.addr() & 7 != 0 {
+            while n != 0 && d.addr() & 7 != 0 {
+                copy_unit::<u8>(backward, &mut d, &mut s);
+                n -= 1;
+            }
         }
         while n >= 8 {
             copy_unit::<u64>(backward, &mut d, &mut s);
@@ -264,8 +310,12 @@ pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut 
 #[allow(suspicious_runtime_symbol_definitions)]
 #[no_mangle]
 pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-    // Start at the high end when a write could clobber an unread higher byte.
-    copy_volatile(dst.addr() > src.addr(), dst, src, n);
+    // Start at the high end when a write could clobber an unread higher byte;
+    // otherwise reuse `memcpy` directly so forward copy loops are not duplicated.
+    if dst.addr() <= src.addr() {
+        return memcpy(dst, src, n);
+    }
+    copy_volatile(true, dst, src, n);
     dst
 }
 

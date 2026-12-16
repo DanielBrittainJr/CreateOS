@@ -1,0 +1,287 @@
+//! Layer 2 `#![forbid(unsafe_code)]` — Live PCIe NVMe Anti-Brick GPT `LbaWall` & Bare-Metal `Boot A`
+//! Strictly Read-Only Probe Orchestration (`StaticBuf` zero-`.data` `.bss` buffers, `0` stack bloat!).
+
+use aead_chacha20::{
+    aead_decrypt_in_place, aead_encrypt_in_place, encode_vault_aad, AeadNonceSource, VaultAad,
+};
+use kernel_hal::cpu::clflush_slice;
+use kernel_hal::secret::explicit_zero_slice;
+use kernel_hal::types::ProdRuntime;
+use kernel_hal::StaticBuf;
+use lba_wall::LbaWall;
+use nvme_rw_walled::{
+    audit_walled_io_sqe, build_flush_sqe, build_walled_write_sqe, decode_superblock_checked,
+    encode_superblock, next_cow_plan, VaultSuperblock,
+};
+
+static NVME_MBR: StaticBuf<512> = StaticBuf::new();
+static NVME_PRI_GPT: StaticBuf<512> = StaticBuf::new();
+static NVME_BAK_GPT: StaticBuf<512> = StaticBuf::new();
+static NVME_GPT_ENTRIES: StaticBuf<16384> = StaticBuf::new();
+static NVME_DATA_BUF: StaticBuf<4096> = StaticBuf::new();
+static NVME_SB_PAGE: StaticBuf<4096> = StaticBuf::new();
+static NVME_READ_BUF: StaticBuf<4096> = StaticBuf::new();
+
+#[derive(Copy, Clone)]
+pub struct ProdNvmeProbeReport {
+    pub present: bool,
+    pub identified: bool,
+    pub read_only_mode: bool,
+    pub writes_issued: u32,
+    pub nsze: u64,
+    pub lba_bytes: u32,
+    pub unsafe_shdn: u64,
+    pub gpt_wall_minted: bool,
+    pub wall_first_lba: u64,
+    pub wall_last_lba: u64,
+    pub bad_writes_rejected: u32,
+    pub bad_opcs_rejected: u32,
+    pub cow_write_ok: bool,
+    pub flush_count: u32,
+    pub readback_decrypt_ok: bool,
+    pub tx_scrubbed: bool,
+    pub shutdown_ok: bool,
+}
+
+#[inline(never)]
+pub fn run_prod_nvme_probe(rt: &ProdRuntime) -> ProdNvmeProbeReport {
+    let mut rep = ProdNvmeProbeReport {
+        present: false,
+        identified: false,
+        read_only_mode: false,
+        writes_issued: 0,
+        nsze: 0,
+        lba_bytes: 0,
+        unsafe_shdn: 0,
+        gpt_wall_minted: false,
+        wall_first_lba: 0,
+        wall_last_lba: 0,
+        bad_writes_rejected: 0,
+        bad_opcs_rejected: 0,
+        cow_write_ok: false,
+        flush_count: 0,
+        readback_decrypt_ok: false,
+        tx_scrubbed: false,
+        shutdown_ok: false,
+    };
+
+    let sess_res = rt.with_prod_nvme_session(|sess| {
+        rep.present = true;
+        rep.identified = true;
+        rep.nsze = sess.nsze();
+        rep.lba_bytes = sess.lba_bytes();
+        rep.unsafe_shdn = sess.unsafe_shdn();
+
+        if sess.lba_bytes() != 512 || sess.nsze() < 65_536 {
+            rep.read_only_mode = true;
+            return;
+        }
+
+        // Strictly read-only MBR + GPT header/entries read into `RxInSlabs` (`WO 0x82`)
+        let wall_opt = NVME_MBR.with(|mbr| {
+            NVME_PRI_GPT.with(|pri| {
+                NVME_BAK_GPT.with(|bak| {
+                    NVME_GPT_ENTRIES.with(|ent| {
+                        explicit_zero_slice(mbr);
+                        explicit_zero_slice(pri);
+                        explicit_zero_slice(bak);
+                        explicit_zero_slice(ent);
+                        let r0 = sess.read_bytes(0, mbr);
+                        let r1 = r0 && sess.read_bytes(512, pri);
+                        let r2 = r1 && sess.read_bytes(1024, ent);
+                        let r3 = r2 && sess.read_bytes((sess.nsze() - 1) * 512, bak);
+                        let w = if r3 {
+                            LbaWall::verify_gpt_and_mint(mbr, pri, bak, ent, sess.nsze(), 512)
+                        } else {
+                            None
+                        };
+                        explicit_zero_slice(mbr);
+                        explicit_zero_slice(pri);
+                        explicit_zero_slice(bak);
+                        explicit_zero_slice(ent);
+                        clflush_slice(ent);
+                        w
+                    })
+                })
+            })
+        });
+
+        let Some(wall) = wall_opt else {
+            // Windows-only SSD (no `CREATEOS_VAULT_TYPE_GUID`): strictly read-only, 0 writes!
+            rep.read_only_mode = true;
+            return;
+        };
+
+        rep.gpt_wall_minted = true;
+        rep.wall_first_lba = wall.first_lba();
+        rep.wall_last_lba = wall.last_lba();
+
+        if !sess.allow_write() {
+            // Bare-metal `Boot A` double-lock: ZERO writes ever on bare metal!
+            rep.read_only_mode = true;
+            return;
+        }
+
+        let (rx_lo, rx_hi, tx_lo, tx_hi) = sess.dma_bounds();
+
+        let bad_lbas: [u64; 9] = [
+            0, 1, 2048, 6144, 8192,
+            rep.wall_first_lba - 1,
+            rep.wall_last_lba + 1,
+            u64::MAX,
+            sess.nsze() - 1,
+        ];
+        let mut bi = 0usize;
+        while bi < 9 {
+            let slba = bad_lbas[bi];
+            let forged: [u32; 16] = [
+                (10u32 << 16) | 0x01u32, 1, 0, 0, 0, 0,
+                tx_lo as u32, (tx_lo >> 32) as u32, 0, 0,
+                slba as u32, (slba >> 32) as u32, 0, 0, 0, 0,
+            ];
+            if !wall.check_write_range(slba, 1)
+                && build_walled_write_sqe(10, 1, &wall, slba, 1, tx_lo, tx_lo).is_none()
+                && !audit_walled_io_sqe(&forged, &wall, rx_lo, rx_hi, tx_lo, tx_hi)
+            {
+                rep.bad_writes_rejected += 1;
+            }
+            bi += 1;
+        }
+        let bad_opcs: [u32; 4] = [0x80, 0x84, 0x09, 0x08];
+        let mut oi = 0usize;
+        while oi < 4 {
+            let forged: [u32; 16] = [
+                (11u32 << 16) | bad_opcs[oi], 1, 0, 0, 0, 0,
+                tx_lo as u32, (tx_lo >> 32) as u32, 0, 0,
+                rep.wall_first_lba as u32, (rep.wall_first_lba >> 32) as u32, 7, 0, 0, 0,
+            ];
+            if !audit_walled_io_sqe(&forged, &wall, rx_lo, rx_hi, tx_lo, tx_hi) {
+                rep.bad_opcs_rejected += 1;
+            }
+            oi += 1;
+        }
+
+        let sb_a = VaultSuperblock {
+            epoch: 1,
+            active_data_slot: 0,
+            tpm_nv_counter: 1,
+            nonce_counter: 1,
+            root_tag: [0x11u8; 16],
+        };
+        let Some(plan) = next_cow_plan(true, &sb_a, &wall) else { return; };
+
+        NVME_DATA_BUF.with(|data_buf| {
+            NVME_SB_PAGE.with(|sb_page| {
+                NVME_READ_BUF.with(|read_buf| {
+                    explicit_zero_slice(data_buf);
+                    explicit_zero_slice(sb_page);
+                    explicit_zero_slice(read_buf);
+
+                    let vmk: [u8; 32] = [0x7Eu8; 32];
+                    let marker = b"FACTOTUM_VMK_VAULT_SECRET_PAYLOAD_V2";
+                    let mut mi = 0usize;
+                    while mi < marker.len() {
+                        data_buf[mi] = marker[mi];
+                        mi += 1;
+                    }
+                    let aad = encode_vault_aad(VaultAad {
+                        version: 2,
+                        epoch: plan.new_epoch,
+                        lba: plan.target_data_lba,
+                        slot_id: plan.target_data_slot as u32,
+                        payload_len: 4096,
+                        flags: 1,
+                    });
+                    if let Some(mut nsrc) = AeadNonceSource::new(1u32) {
+                        if let Some(nonce) = nsrc.next_nonce() {
+                            if let Some(tag) = aead_encrypt_in_place(&vmk, &nonce, &aad, data_buf) {
+                                if sess.stage_tx_4k(data_buf) {
+                                    let w_data_ok = build_walled_write_sqe(
+                                        20, 1, &wall, plan.target_data_lba, plan.nlb_per_4k, tx_lo, tx_lo,
+                                    ).is_some_and(|sqe| sess.submit_walled_io(&wall, &sqe));
+                                    if w_data_ok { rep.writes_issued += 1; }
+                                    let _ = sess.scrub_tx_4k();
+
+                                    let fl1_ok = w_data_ok
+                                        && build_flush_sqe(21, 1).is_some_and(|sqe| sess.submit_walled_io(&wall, &sqe));
+                                    if fl1_ok { rep.flush_count += 1; }
+
+                                    let sb_b = VaultSuperblock {
+                                        epoch: plan.new_epoch,
+                                        active_data_slot: plan.target_data_slot,
+                                        tpm_nv_counter: 2,
+                                        nonce_counter: 2,
+                                        root_tag: tag,
+                                    };
+                                    let sb_bytes = encode_superblock(&sb_b);
+                                    let mut si = 0usize;
+                                    while si < 56 {
+                                        sb_page[si] = sb_bytes[si];
+                                        si += 1;
+                                    }
+                                    if fl1_ok && sess.stage_tx_4k(sb_page) {
+                                        let w_sb_ok = build_walled_write_sqe(
+                                            22, 1, &wall, plan.target_sb_lba, plan.nlb_per_4k, tx_lo, tx_lo,
+                                        ).is_some_and(|sqe| sess.submit_walled_io(&wall, &sqe));
+                                        if w_sb_ok { rep.writes_issued += 1; }
+                                        rep.tx_scrubbed = sess.scrub_tx_4k();
+
+                                        let fl2_ok = w_sb_ok
+                                            && build_flush_sqe(23, 1).is_some_and(|sqe| sess.submit_walled_io(&wall, &sqe));
+                                        if fl2_ok { rep.flush_count += 1; }
+                                        rep.cow_write_ok = fl2_ok;
+
+                                        if fl2_ok {
+                                            let rd_sb_sqe: [u32; 16] = [
+                                                (24u32 << 16) | 0x02u32, 1, 0, 0, 0, 0,
+                                                rx_lo as u32, (rx_lo >> 32) as u32, 0, 0,
+                                                plan.target_sb_lba as u32, (plan.target_sb_lba >> 32) as u32,
+                                                (plan.nlb_per_4k - 1) as u32, 0, 0, 0,
+                                            ];
+                                            let rd_sb_ok = sess.submit_walled_io(&wall, &rd_sb_sqe);
+                                            let mut sb_chk = [0u8; 56];
+                                            if rd_sb_ok {
+                                                let _ = sess.read_rx_bytes(&mut sb_chk);
+                                            }
+                                            let sb_dec = decode_superblock_checked(&sb_chk);
+
+                                            let rd_data_sqe: [u32; 16] = [
+                                                (25u32 << 16) | 0x02u32, 1, 0, 0, 0, 0,
+                                                rx_lo as u32, (rx_lo >> 32) as u32, 0, 0,
+                                                plan.target_data_lba as u32, (plan.target_data_lba >> 32) as u32,
+                                                (plan.nlb_per_4k - 1) as u32, 0, 0, 0,
+                                            ];
+                                            let rd_data_ok = rd_sb_ok && sess.submit_walled_io(&wall, &rd_data_sqe);
+                                            if rd_data_ok {
+                                                let _ = sess.read_rx_bytes(read_buf);
+                                            }
+                                            rep.readback_decrypt_ok = rd_data_ok
+                                                && matches!(sb_dec, Some(sb) if sb.epoch == 2 && sb.root_tag == tag)
+                                                && aead_decrypt_in_place(&vmk, &nonce, &aad, read_buf, &tag)
+                                                && read_buf[0] == b'F'
+                                                && read_buf[7] == b'M'
+                                                && read_buf[35] == b'2';
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    explicit_zero_slice(data_buf);
+                    clflush_slice(data_buf);
+                    explicit_zero_slice(sb_page);
+                    clflush_slice(sb_page);
+                    explicit_zero_slice(read_buf);
+                    clflush_slice(read_buf);
+                });
+            });
+        });
+    });
+
+    if let Some((_inner, shdn_ok)) = sess_res {
+        rep.present = true;
+        rep.shutdown_ok = shdn_ok;
+    }
+    rep
+}

@@ -47,6 +47,8 @@ use prod_display_v2::{
     DisplayGateState, DisplayMode, DisplayRect, DOM_AI_CLERK, DOM_DISPLAY_GATE, DOM_DISPLAY_SRV,
     DOM_LOCKART, DOM_WM,
 };
+use crate::nvme_probe::run_prod_nvme_probe;
+use crate::vault_probe::{run_prod_vault_probe, verify_tpm2_wire_protocol_loopback};
 use tpm2_aem::AemStatus;
 
 const VEC_SYSCALL: u64 = 0x80;
@@ -446,7 +448,7 @@ fn run_prod_dom_slot(rt: &ProdRuntime, dom: usize, max_steps: usize) -> (usize, 
 }
 
 #[inline(never)]
-fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
+fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> kernel_hal::tpm2::Tpm2AemReport {
     init_prod_nucleus_state();
     populate_prod_nucleus_manifests();
     rt.init_prod_domains();
@@ -476,7 +478,7 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
         halt_with_fatal("FATAL: Phase 2 Dom 1 Factotum Ring-3 SYS_DEV_IO failed\n");
     }
 
-    let vrep = rt.run_prod_vault_probe();
+    let vrep = run_prod_vault_probe();
     if !vrep.rfc8439_kat_ok
         || !vrep.ct_eq_16_ok
         || !vrep.nonce_monotonic_ok
@@ -499,10 +501,11 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
     log_dec(vrep.wall_last_lba);
     log_str(" bad_writes_rej=9 bad_opcs_rej=4 vtd_asym=1 cow_powercut=1 clear_bytes=0\n");
 
+    let (wire_encoders_ok, policy_fail_zeroed, rollback_blocked) = verify_tpm2_wire_protocol_loopback();
     let trep = rt.probe_prod_tpm2_aem(2);
-    let degraded_honest = !trep.acpi_present && trep.status == AemStatus::DegradedNoTpm && !trep.aem_verified;
-    let hw_honest = trep.acpi_present && !trep.aem_verified;
-    if !trep.wire_encoders_ok || !trep.policy_fail_zeroed || !trep.rollback_blocked || (!degraded_honest && !hw_honest) {
+    let degraded_honest = !trep.crb_method_valid && trep.status == AemStatus::DegradedNoTpm && !trep.aem_verified;
+    let hw_honest = trep.crb_method_valid && !trep.aem_verified;
+    if !wire_encoders_ok || !policy_fail_zeroed || !rollback_blocked || (!degraded_honest && !hw_honest) {
         halt_with_fatal("FATAL: Phase 2 TPM2 CRB AEM probe failed\n");
     }
     log_str("PROD_TPM2_AEM: OK acpi=");
@@ -511,7 +514,13 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
     log_dec((trep.status == AemStatus::DegradedNoTpm) as u64);
     log_str(" aem_verified=");
     log_dec(trep.aem_verified as u64);
-    log_str(" wire=1 policy_zero=1 rollback_blk=1\n");
+    log_str(" wire=1 policy_zero=1 rollback_blk=1 crb_valid=");
+    log_dec(trep.crb_method_valid as u64);
+    log_str(" crb_ready=");
+    log_dec(trep.crb_ready as u64);
+    log_str(" pcr_ok=");
+    log_dec(trep.pcr_read_ok as u64);
+    log_str("\n");
 
     // --- 1b. Phase 3 Layer-0 `DisplayGate` + Ring-3 `Dom 2` (`LockArt`, `Membrane 1`) ---
     let sw = rt.info().gop.h_res;
@@ -777,6 +786,7 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
     log_str("PROD_SUPER_L_DISPLAYGATE: OK lockart_dom2=1 kdf_pause=1 wm_ai_0px=1 dispsrv_crash_survived=1 super_l_gen=");
     log_dec(next_gen);
     log_str(" bar_preserved=1 ws_wiped=1\n");
+    trep
 }
 
 pub fn run_prod_kernel(uefi: UefiBoot) -> ! {
@@ -962,37 +972,48 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     }
     log_str("PROD_HEARTBEAT: OK\n");
 
-    // Step 7b: Phase 3 Live PCIe NVMe Anti-Brick 4-Partition GPT LbaWall + Asymmetric VT-d + AEAD CoW!
+    // Step 7b: Phase 4 Live PCIe NVMe Anti-Brick GPT LbaWall + Bare-Metal Strictly Read-Only Mode!
     // Always executes and cleanly shuts down (`SHST=2`, `NVME_LIVE=false`) BEFORE Ring-3 entry!
-    let nrep = rt.run_prod_nvme_rw_antibrick();
+    let nrep = run_prod_nvme_probe(&rt);
     if nrep.present {
-        if !nrep.identified
-            || !nrep.gpt_wall_minted
-            || nrep.bad_writes_rejected != 9
-            || nrep.bad_opcs_rejected != 4
-            || !nrep.cow_write_ok
-            || nrep.flush_count != 2
-            || !nrep.readback_decrypt_ok
-            || !nrep.tx_scrubbed
-            || !nrep.shutdown_ok
-        {
-            halt_with_fatal("FATAL: Phase 3 live PCIe NVMe Anti-Brick GPT CoW transaction failed\n");
+        if nrep.read_only_mode {
+            if !nrep.identified || !nrep.shutdown_ok || nrep.writes_issued != 0 || nrep.flush_count != 0 {
+                halt_with_fatal("FATAL: Phase 4 read-only NVMe probe or clean SHST=2 shutdown failed\n");
+            }
+            log_str("PROD_NVME_LIVE: READ_ONLY_NO_VAULT nsze=");
+            log_dec(nrep.nsze);
+            log_str(" writes=0 shdn_ok=1 unsafe_shdn=");
+            log_dec(nrep.unsafe_shdn);
+            log_str("\n");
+        } else {
+            if !nrep.identified
+                || !nrep.gpt_wall_minted
+                || nrep.bad_writes_rejected != 9
+                || nrep.bad_opcs_rejected != 4
+                || !nrep.cow_write_ok
+                || nrep.flush_count != 2
+                || !nrep.readback_decrypt_ok
+                || !nrep.tx_scrubbed
+                || !nrep.shutdown_ok
+            {
+                halt_with_fatal("FATAL: Phase 3 live PCIe NVMe Anti-Brick GPT CoW transaction failed\n");
+            }
+            log_str("PROD_NVME_LIVE: OK nsze=");
+            log_dec(nrep.nsze);
+            log_str(" first=");
+            log_dec(nrep.wall_first_lba);
+            log_str(" last=");
+            log_dec(nrep.wall_last_lba);
+            log_str(" bad_writes_rej=9 bad_opcs_rej=4 flushes=2 cow_write=1 readback_ok=1 tx_scrub=1 shdn_ok=1 unsafe_shdn=");
+            log_dec(nrep.unsafe_shdn);
+            log_str("\n");
         }
-        log_str("PROD_NVME_LIVE: OK nsze=");
-        log_dec(nrep.nsze);
-        log_str(" first=");
-        log_dec(nrep.wall_first_lba);
-        log_str(" last=");
-        log_dec(nrep.wall_last_lba);
-        log_str(" bad_writes_rej=9 bad_opcs_rej=4 flushes=2 cow_write=1 readback_ok=1 tx_scrub=1 shdn_ok=1 unsafe_shdn=");
-        log_dec(nrep.unsafe_shdn);
-        log_str("\n");
     } else {
         log_str("PROD_NVME_LIVE: SKIPPED present=0\n");
     }
 
-    // Step 8: Phase 3 Live 6-Domain Ring-3 Factotum + LockArt/DisplayServer/WM/Studio + Super+L Suite!
-    run_phase2_ring3_services_suite(&rt);
+    // Step 8: Phase 3/4 Live 6-Domain Ring-3 Factotum + LockArt/DisplayServer/WM/Studio + Super+L Suite!
+    let trep = run_phase2_ring3_services_suite(&rt);
 
     let kstack_hwm = kernel_hal::paging::kstack_high_water();
     log_str("PROD_KSTACK_HWM: ");
@@ -1015,5 +1036,23 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     if rt.info().features.is_hypervisor {
         shutdown_or_halt();
     }
+
+    // Bare-metal `Boot A` phone-readable 7-byte optical telemetry bar (XOR8 checksummed) before cold reboot!
+    let vtd_r = rt.vtd_report();
+    let b0: u8 = 0xFF;
+    let b1: u8 = (((vtd_r.units & 0x0F) << 4) | ((vtd_r.vtd_ro_pages as u32) & 0x0F)) as u8;
+    let b2: u8 = ((trep.acpi_present as u8) << 7)
+        | ((trep.crb_ready as u8) << 6)
+        | ((trep.pcr_read_ok as u8) << 5)
+        | ((rt.info().tpm2_start_method as u8) & 0x1F);
+    let b3: u8 = ((nrep.present as u8) << 7)
+        | ((nrep.read_only_mode as u8) << 6)
+        | ((nrep.shutdown_ok as u8) << 5)
+        | ((nrep.unsafe_shdn as u8) & 0x1F);
+    let b4: u8 = 0x3F; // All 6 Ring-3 domains + Super+L + final CR3 sweep OK
+    let b5: u8 = ((kstack_hwm / 64).min(255)) as u8;
+    let b6: u8 = b0 ^ b1 ^ b2 ^ b3 ^ b4 ^ b5;
+    rt.paint_prod_optical_telemetry(&[b0, b1, b2, b3, b4, b5, b6]);
+
     hold_and_cold_reboot(rt.timer_report().tsc_hz);
 }

@@ -3817,3 +3817,295 @@ pub fn run_prod_phase3_nvme_oracle(
         inside_sha_after_hex: crate::sha256::to_hex(&inside_sha_after),
     })
 }
+
+/// Builds a realistic 32 MiB (`65,536` × `512 B`) **Windows-Only 3-Partition GPT SSD**
+/// (ESP + MSR + Windows NTFS `C:`, **ZERO CreateOS Vault partitions** — modeling Rex's MSI Stealth 16
+/// bare-metal `Boot A` Samsung PM9A1 SSD!).
+fn build_prod_3part_windows_only_gpt_disk_image() -> Vec<u8> {
+    const NSZE: usize = 65_536;
+    let mut disk = vec![0u8; NSZE * 512];
+    disk[510] = 0x55;
+    disk[511] = 0xAA;
+
+    let parts: [([u8; 16], u64, u64); 3] = [
+        ([0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B], 2048, 6143),
+        ([0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE], 6144, 8191),
+        ([0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7], 8192, 65495),
+    ];
+    let mut entries = vec![0u8; 16_384];
+    for (p, &(tguid, first, last)) in parts.iter().enumerate() {
+        let base = p * 128;
+        entries[base..base + 16].copy_from_slice(&tguid);
+        for g in 0..16 {
+            entries[base + 16 + g] = (p as u8).wrapping_add(1).wrapping_add(g as u8);
+        }
+        entries[base + 32..base + 40].copy_from_slice(&first.to_le_bytes());
+        entries[base + 40..base + 48].copy_from_slice(&last.to_le_bytes());
+    }
+    let entries_crc = host_ieee_crc32(&entries);
+    let disk_guid: [u8; 16] = *b"WIN11_STEALTH16_";
+
+    let build_hdr = |my_lba: u64, alt_lba: u64, entry_lba: u64| -> [u8; 512] {
+        let mut h = [0u8; 512];
+        h[0..8].copy_from_slice(b"EFI PART");
+        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&my_lba.to_le_bytes());
+        h[32..40].copy_from_slice(&alt_lba.to_le_bytes());
+        h[40..48].copy_from_slice(&34u64.to_le_bytes());
+        h[48..56].copy_from_slice(&((NSZE as u64) - 34).to_le_bytes());
+        h[56..72].copy_from_slice(&disk_guid);
+        h[72..80].copy_from_slice(&entry_lba.to_le_bytes());
+        h[80..84].copy_from_slice(&128u32.to_le_bytes());
+        h[84..88].copy_from_slice(&128u32.to_le_bytes());
+        h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        let hcrc = host_ieee_crc32(&h[..92]);
+        h[16..20].copy_from_slice(&hcrc.to_le_bytes());
+        h
+    };
+
+    let pri_hdr = build_hdr(1, (NSZE as u64) - 1, 2);
+    let bak_hdr = build_hdr((NSZE as u64) - 1, 1, (NSZE as u64) - 33);
+
+    disk[512..1024].copy_from_slice(&pri_hdr);
+    disk[1024..1024 + 16_384].copy_from_slice(&entries);
+    disk[(NSZE - 33) * 512..(NSZE - 1) * 512].copy_from_slice(&entries);
+    disk[(NSZE - 1) * 512..NSZE * 512].copy_from_slice(&bak_hdr);
+
+    let win_pat = b"MSI_STEALTH16_WIN11_ONLY_SSD_MUST_NOT_CHANGE_1B!";
+    for lba in 2048usize..65496usize {
+        let off = lba * 512;
+        for b in 0..512 {
+            disk[off + b] = win_pat[(lba + b) % win_pat.len()] ^ ((lba >> 3) as u8);
+        }
+    }
+    disk
+}
+
+#[derive(Debug, Clone)]
+pub struct ProdNvmeNoVaultReport {
+    pub r3_syscalls: usize,
+    pub r3_pfs: usize,
+    pub kstack_hwm: u64,
+    pub disk_100pct_bit_exact: bool,
+    pub disk_sha_hex: String,
+}
+
+/// Host Oracle `#24` — Phase 4 Bare-Metal `Boot A` Windows-Only SSD Read-Only Anti-Brick Oracle!
+///
+/// Boots `createos-prod.efi` against a writable 32 MiB 3-partition Windows-only GPT NVMe SSD
+/// (ZERO `CREATEOS_VAULT_TYPE_GUID` partitions) and independently proves:
+///   1. Guest does NOT halt (`0` FATAL/PANIC), logs `PROD_NVME_LIVE: READ_ONLY_NO_VAULT ... writes=0 shdn_ok=1 unsafe_shdn=0`,
+///      and completes the full 6-domain Ring-3 + `DisplayGate` + `Super+L` suite (`PROD_KSTACK_HWM <= 8,600 B`),
+///   2. Live QMP confirms `CR0/CR4/EFER/GDT/IDT` seals, `DMAR`/`ECAM` unmapped, `VT-d` `FSTS=0`,
+///      `NVMe CSTS.SHST == 2`, `TPM2` MMIO `UC`, and post-`Super+L` GOP pixels exact,
+///   3. Host SHA-256 over ALL `33,554,432 B` of the Windows-only NVMe image is **100% bit-for-bit identical**!
+pub fn run_prod_phase4_nvme_novault_oracle(
+    lock: &ToolLock,
+    out_dir: &Path,
+    prod_efi: &Path,
+) -> Result<ProdNvmeNoVaultReport, String> {
+    let esp_dir = out_dir.join("esp-prod-nvme-novault");
+    let esp_boot = esp_dir.join("EFI").join("BOOT");
+    fs::create_dir_all(&esp_boot).map_err(|e| e.to_string())?;
+    fs::copy(prod_efi, esp_boot.join("BOOTX64.EFI"))
+        .map_err(|e| format!("Oracle #24 copy prod EFI: {e}"))?;
+
+    let raw_path = out_dir.join("prod-nvme-win11-only.raw");
+    let disk_before = build_prod_3part_windows_only_gpt_disk_image();
+    let sha_before = crate::sha256::sha256_bytes(&disk_before);
+    fs::write(&raw_path, &disk_before)
+        .map_err(|e| format!("Oracle #24 write 32 MiB Windows-only image: {e}"))?;
+
+    let serial_log = out_dir.join("qemu-prod-phase4-novault.log");
+    let int_log = out_dir.join("qemu-prod-phase4-novault.int.log");
+    let _ = fs::remove_file(&serial_log);
+    let _ = fs::remove_file(&int_log);
+
+    let port = allocate_ephemeral_port()?;
+    let qmp_arg = format!("tcp:127.0.0.1:{port},server=on,wait=off");
+    let timeout = Duration::from_secs(45);
+
+    let mut child = Command::new(&lock.qemu_exe()?.path)
+        .args([
+            "-machine", "q35,kernel-irqchip=split",
+            "-device", "intel-iommu,aw-bits=48",
+            "-cpu", "max,phys-bits=36",
+            "-m", "256M",
+            "-drive", &format!("if=pflash,format=raw,readonly=on,file={}", lock.ovmf_fd()?.path.display()),
+            "-drive", &format!("format=raw,file=fat:rw:{}", esp_dir.display()),
+            "-drive", &format!("id=nvme0,if=none,format=raw,file={}", raw_path.display()),
+            "-device", "nvme,drive=nvme0,serial=WIN11SSD,bus=pcie.0,addr=0x04",
+            "-serial", &format!("file:{}", serial_log.display()),
+            "-display", "none",
+            "-no-reboot",
+            "-no-shutdown",
+            "-d", "int",
+            "-D", &int_log.to_string_lossy(),
+            "-qmp", &qmp_arg,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Oracle #24 spawn QEMU: {e}"))?;
+
+    let start = Instant::now();
+    let mut stream_opt: Option<TcpStream> = None;
+    while start.elapsed() < Duration::from_secs(5) {
+        if let Ok(s) = TcpStream::connect_timeout(
+            &format!("127.0.0.1:{port}").parse().unwrap(),
+            Duration::from_millis(200),
+        ) {
+            stream_opt = Some(s);
+            break;
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(format!("Oracle #24 QEMU exited before QMP (status={st})"));
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    let mut writer = match stream_opt {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Oracle #24 QMP connect timeout".into());
+        }
+    };
+    let _ = writer.set_read_timeout(Some(timeout));
+    let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(writer.try_clone().map_err(|e| e.to_string())?);
+
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| format!("Oracle #24 QMP greeting: {e}"))?;
+    writer.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").map_err(|e| e.to_string())?;
+    line.clear();
+    reader.read_line(&mut line).map_err(|e| format!("Oracle #24 QMP cap ack: {e}"))?;
+
+    let mut shutdown_ok = false;
+    while start.elapsed() < timeout {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.contains("\"event\": \"SHUTDOWN\"") || line.contains("\"event\":\"SHUTDOWN\"") {
+                    shutdown_ok = line.contains("guest-shutdown");
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    println!(
+        "  QEMU esp-prod-nvme-novault: launch to shutdown {}ms (guest_shutdown={shutdown_ok})",
+        start.elapsed().as_millis()
+    );
+
+    let frozen_res = if shutdown_ok {
+        let _ = writer.set_read_timeout(Some(Duration::from_secs(10)));
+        (|| -> Result<(), String> {
+            let regs = qmp_hmp(&mut writer, &mut reader, "info registers")?;
+            let cr0 = parse_hex_after(&regs, "CR0=").ok_or("Oracle #24 missing CR0")?;
+            let cr4 = parse_hex_after(&regs, "CR4=").ok_or("Oracle #24 missing CR4")?;
+            let efer = parse_hex_after(&regs, "EFER=").ok_or("Oracle #24 missing EFER")?;
+            if (cr0 & ((1u64 << 31) | (1u64 << 16) | 1)) != ((1u64 << 31) | (1u64 << 16) | 1)
+                || (cr4 & ((1u64 << 21) | (1u64 << 20) | (1u64 << 11))) != ((1u64 << 21) | (1u64 << 20) | (1u64 << 11))
+                || (efer & 1) != 0
+            {
+                return Err(format!("Oracle #24 CPU seal fail CR0={cr0:#x} CR4={cr4:#x} EFER={efer:#x}"));
+            }
+            if !qmp_hmp(&mut writer, &mut reader, "gva2gpa 0xfed90000")?.contains("Unmapped")
+                || !qmp_hmp(&mut writer, &mut reader, "gva2gpa 0xe0000000")?.contains("Unmapped")
+            {
+                return Err("Oracle #24 DMAR or ECAM still mapped".into());
+            }
+            let fsts_v = parse_xp_values(&qmp_hmp(&mut writer, &mut reader, "xp /1wx 0xfed90034")?);
+            if fsts_v.first().copied().unwrap_or(1) != 0 {
+                return Err(format!("Oracle #24 VT-d FSTS non-zero: {fsts_v:?}"));
+            }
+            let want_px = [0x00D8_962Eu32, 0x0011_161Cu32, 0x002B_3746u32, 0x000A_0D12u32];
+            let got_px = read_prod_gop_super_l_pixels(&serial_log, &mut writer, &mut reader);
+            if got_px != Some(want_px) {
+                return Err(format!("Oracle #24 GOP pixels mismatch: got {got_px:08x?}"));
+            }
+            Ok(())
+        })()
+    } else {
+        Err("Oracle #24 missing genuine QMP guest-shutdown event".into())
+    };
+
+    if shutdown_ok {
+        let _ = writer.write_all(b"{\"execute\":\"quit\"}\n");
+    } else {
+        let _ = child.kill();
+    }
+    drop(reader);
+    drop(writer);
+    let mut clean_exit = false;
+    let ws = Instant::now();
+    while ws.elapsed() < Duration::from_secs(5) {
+        if let Ok(Some(st)) = child.try_wait() {
+            clean_exit = st.code() == Some(0);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    if !clean_exit {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let serial = fs::read_to_string(&serial_log).unwrap_or_default();
+    if let Err(e) = frozen_res {
+        return Err(format!("{e}\n{serial}"));
+    }
+    if !clean_exit {
+        return Err(format!("Oracle #24 QEMU non-zero exit\n{serial}"));
+    }
+
+    let disk_after = fs::read(&raw_path).map_err(|e| format!("Oracle #24 read disk_after: {e}"))?;
+    let sha_after = crate::sha256::sha256_bytes(&disk_after);
+    let disk_100pct_bit_exact = disk_after.len() == disk_before.len() && sha_after == sha_before;
+    if !disk_100pct_bit_exact {
+        return Err("Oracle #24 ANTI-BRICK VIOLATION: Windows-only SSD image changed by >=1 byte!".into());
+    }
+
+    let int_txt = fs::read_to_string(&int_log).unwrap_or_default();
+    let exceptions = parse_tcg_int_log(&int_txt)?;
+    let r0_faults = exceptions.iter().filter(|e| e.cpl == 0 && e.vec < 32).count();
+    let r3_syscalls = exceptions.iter().filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80).count();
+    let r3_pfs = exceptions.iter().filter(|e| e.cpl == 3 && e.vec == 14).count();
+    if r0_faults != 0 || r3_syscalls < 16 || r3_pfs != 2 {
+        return Err(format!("Oracle #24 TCG counts bad: r0_faults={r0_faults} r3_syscalls={r3_syscalls} r3_pfs={r3_pfs}\n{serial}"));
+    }
+    if serial.contains("FATAL") || serial.contains("PANIC") {
+        return Err(format!("Oracle #24 serial FATAL/PANIC:\n{serial}"));
+    }
+    for marker in [
+        "BOOT_MODE: prod_microkernel_v2_phase3",
+        "PROD_NVME_LIVE: READ_ONLY_NO_VAULT nsze=65536 writes=0 shdn_ok=1 unsafe_shdn=0",
+        "PROD_TPM2_AEM: OK acpi=0 degraded_no_tpm=1 aem_verified=0 wire=1 policy_zero=1 rollback_blk=1 crb_valid=0 crb_ready=0 pcr_ok=0",
+        "PROD_SUPER_L_DISPLAYGATE: OK lockart_dom2=1 kdf_pause=1 wm_ai_0px=1 dispsrv_crash_survived=1 super_l_gen=2 bar_preserved=1 ws_wiped=1",
+        "=== CREATEOS MICROKERNEL V2 PHASE3 PROD COMPLETE ===",
+    ] {
+        if !serial.contains(marker) {
+            return Err(format!("Oracle #24 missing marker `{marker}`\n{serial}"));
+        }
+    }
+    let kstack_hwm = serial
+        .lines()
+        .find_map(|s| s.strip_prefix("PROD_KSTACK_HWM: ")?.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if !(1..=8600).contains(&kstack_hwm) {
+        return Err(format!("Oracle #24 invalid PROD_KSTACK_HWM={kstack_hwm}\n{serial}"));
+    }
+
+    Ok(ProdNvmeNoVaultReport {
+        r3_syscalls,
+        r3_pfs,
+        kstack_hwm,
+        disk_100pct_bit_exact,
+        disk_sha_hex: crate::sha256::to_hex(&sha_after),
+    })
+}

@@ -6,34 +6,24 @@ use boot_parse_v2::{validate_nvme_bar0_pure, BootExclusionSet};
 use cap_pt::PtPool;
 use pci_seal_v2::{
     apply_clear_mask_u16, classify_pci_func_pure, compute_bme_quarantine_cmd,
-    compute_nvme_early_cmd, compute_nvme_forward_cmd, decode_ext_cap_hdr_pure,
-    legacy_cap_quarantine_pure, needs_bme_quarantine_write, pcie_cap_devctl_mask_pure,
-    pcie_cap_is_root_port_pure, verify_bridge_parent_pure, verify_cmd_readback_pure,
-    PCIE_EXT_ATS, PCIE_EXT_PASID, PCIE_EXT_PRI, PCI_CAP_MAX_HOPS, PCI_CAP_MSI, PCI_CAP_MSIX,
-    PCI_CAP_PCIE, PCI_CMD_BME,
+    compute_nvme_early_cmd, compute_nvme_forward_cmd, needs_bme_quarantine_write,
+    verify_bridge_parent_pure, verify_cmd_readback_pure, PCIE_EXT_ATS, PCIE_EXT_PASID,
+    PCIE_EXT_PRI, PCI_CAP_MAX_HOPS, PCI_CAP_MSI, PCI_CAP_MSIX, PCI_CAP_PCIE, PCI_CMD_BME,
 };
-use ptable::{
-    encode_leaf_4k, pd_index, pdpt_index, MemType, PageRights, ECAM_SIZE_256M, PAGE_SIZE_2M,
-};
-use vtd::dmar_bus0_scope_contains;
+use ptable::{pd_index, pdpt_index, ECAM_SIZE_256M, PAGE_SIZE_2M};
 
 use crate::cpu::{
-    fatal_halt, log_dec, log_hex, log_str, read_cr3, write_cr3, IS_HYPERVISOR_GLOBAL,
+    fatal_halt, log_str, read_cr3, write_cr3, IS_HYPERVISOR_GLOBAL,
 };
 use crate::kpti::PageTable;
 use crate::paging::{set_4k_pte_and_invlpg, split_range_to_4k, LOW_GIB_COUNT, PD_LOW};
 use crate::uefi::{is_uefi_mmio_safe_range, AcpiInfo, PeLayout};
 
 #[inline(never)]
-unsafe fn validate_nvme_bar0(
-    cfg: u64,
-    fb_base: u64,
-    fb_size: u64,
-    lapic_base: u64,
-    ecam_base: u64,
-    acpi: &AcpiInfo,
-    pe: &PeLayout,
-) -> Option<u64> {
+unsafe fn validate_nvme_bar0(cfg: u64, lapic_base: u64) -> Option<u64> {
+    let info = crate::types::boot_info();
+    let acpi = crate::types::boot_acpi();
+    let pe = crate::types::boot_pe();
     let bar0_lo = ptr::read_volatile((cfg.wrapping_add(0x10)) as *const u32);
     let bar_type = (bar0_lo >> 1) & 3;
     let bar0_hi = if bar_type == 2 {
@@ -42,15 +32,15 @@ unsafe fn validate_nvme_bar0(
         0u32
     };
     let (pool, n) = crate::types::nvme_layout();
-    let pool_end = pool + if n == 4 { 32 << 20 } else { 128 << 20 };
+    let pool_end = pool.wrapping_add(if n == 4 { 32 << 20 } else { 128 << 20 });
     let ex = BootExclusionSet {
         pe_start: pe.image_base,
         pe_end: pe.image_end,
-        fb_base,
-        fb_size,
+        fb_base: info.gop.fb_base.raw(),
+        fb_size: info.gop.fb_size,
         lapic_base,
         ioapic_base: acpi.ioapic_base,
-        ecam_base,
+        ecam_base: acpi.ecam_base,
         dmar0_base: acpi.dmar0_base,
         dmar1_base: acpi.dmar1_base,
         smrr_base: 0,
@@ -84,20 +74,145 @@ unsafe fn command_matches(cfg: u64, rb: u16, mask: u16, expected: u16) -> bool {
 ///   - `{00:02.0}` Intel iGPU on bare metal (`!is_hypervisor`), which is confined by the
 ///     Verus-proved Read-Only GOP-FB + RMRR SLPT in Step 4 and then cleared in Step 5.
 #[inline(never)]
+unsafe fn pci_quarantine_bme(cfg: u64, cmd: u16, fatal_msg: &str) -> bool {
+    if !needs_bme_quarantine_write(cmd) {
+        return false;
+    }
+    ptr::write_volatile((cfg.wrapping_add(4)) as *mut u16, compute_bme_quarantine_cmd(cmd));
+    let rb = ptr::read_volatile((cfg.wrapping_add(4)) as *const u16);
+    if !command_matches(cfg, rb, PCI_CMD_BME, 0) {
+        fatal_halt(fatal_msg);
+    }
+    (cmd & PCI_CMD_BME) != 0
+}
+
+static NVME_BAR_PAGES: u64 = 4;
+
+#[inline(never)]
+unsafe fn pci_set_nvme_bar_ptes(bar: u64, map_uc: bool) {
+    let n = ptr::read_volatile(ptr::addr_of!(NVME_BAR_PAGES));
+    let mut j = 0u64;
+    while j < n {
+        let pa = bar.wrapping_add(j << 12);
+        let pte = if map_uc {
+            match hw_seal_v2::pt_encode_leaf_pure(pa, false, hw_seal_v2::PTE_RIGHT_RW, hw_seal_v2::MEMTYPE_UC) {
+                Some(v) => v,
+                None => fatal_halt("FATAL: NVMe BAR PTE encode\n"),
+            }
+        } else {
+            0u64
+        };
+        set_4k_pte_and_invlpg(pa, pte);
+        j = j.wrapping_add(1);
+    }
+}
+
+#[inline(never)]
+unsafe fn pci_walk_caps(cfg: u64, selected: bool, endpoint: bool, stats: &mut PciSealStats) -> bool {
+    let mut ready = true;
+    let mut has_pcie_cap = false;
+    let status = ptr::read_volatile((cfg.wrapping_add(0x06)) as *const u16);
+    if (status & 0x0010) != 0 {
+        let mut cap_off = (ptr::read_volatile((cfg.wrapping_add(0x34)) as *const u8) & 0xFC) as u64;
+        let mut hops = 0u32;
+        while cap_off >= 0x40 && cap_off < 0xFC && hops < PCI_CAP_MAX_HOPS {
+            let cap_id = ptr::read_volatile((cfg.wrapping_add(cap_off)) as *const u8);
+            let next_off = (ptr::read_volatile((cfg.wrapping_add(cap_off.wrapping_add(1))) as *const u8) & 0xFC) as u64;
+            let reg_val = if cap_id == PCI_CAP_MSI || cap_id == PCI_CAP_MSIX || cap_id == PCI_CAP_PCIE {
+                ptr::read_volatile((cfg.wrapping_add(cap_off.wrapping_add(2))) as *const u16)
+            } else {
+                0u16
+            };
+            let step = hw_seal_v2::pci_legacy_cap_step_pure(cap_off, cap_id, next_off, reg_val, endpoint);
+            if step.need_write {
+                ptr::write_volatile((cfg.wrapping_add(cap_off.wrapping_add(2))) as *mut u16, step.new_val);
+                if step.is_msi { stats.msi_cleared = stats.msi_cleared.wrapping_add(1); }
+                else if step.is_msix { stats.msix_cleared = stats.msix_cleared.wrapping_add(1); }
+            }
+            if step.verify_mask != 0
+                && (ptr::read_volatile((cfg.wrapping_add(cap_off.wrapping_add(2))) as *const u16) & step.verify_mask) != 0
+            {
+                ready = false;
+            }
+            if step.is_pcie {
+                has_pcie_cap = true;
+                if selected {
+                    if !step.pcie_off_ok {
+                        ready = false;
+                        break;
+                    }
+                    ready &= clear_checked(cfg.wrapping_add(cap_off.wrapping_add(8)), step.devctl_mask);
+                    if step.is_root_port {
+                        ready &= clear_checked(cfg.wrapping_add(cap_off.wrapping_add(0x1c)), 7);
+                    }
+                }
+            }
+            if step.self_loop {
+                ready = false;
+                break;
+            }
+            cap_off = next_off;
+            hops = hops.wrapping_add(1);
+        }
+        if cap_off != 0 {
+            ready = false;
+        }
+    }
+    if selected && !has_pcie_cap {
+        ready = false;
+    }
+    if has_pcie_cap {
+        let mut ext_off = 0x100u64;
+        let mut ext_hops = 0u32;
+        while ext_off >= 0x100 && ext_off <= 0xFF8 && (ext_off & 3) == 0 && ext_hops < PCI_CAP_MAX_HOPS {
+            let ext_hdr = ptr::read_volatile((cfg.wrapping_add(ext_off)) as *const u32);
+            let info = hw_seal_v2::pci_ext_cap_step_pure(ext_off, ext_hdr, ext_hops);
+            if !info.valid_hdr || info.end_of_list {
+                break;
+            }
+            if info.is_acs {
+                stats.acs_caps = stats.acs_caps.wrapping_add(1);
+            } else if info.clear_mask != 0 {
+                let reg_p = (cfg.wrapping_add(ext_off.wrapping_add(info.reg_ofs))) as *mut u16;
+                let ctrl = ptr::read_volatile(reg_p);
+                if (ctrl & info.clear_mask) != 0 {
+                    ptr::write_volatile(reg_p, apply_clear_mask_u16(ctrl, info.clear_mask));
+                    if info.ext_id == PCIE_EXT_ATS { stats.ats_cleared = stats.ats_cleared.wrapping_add(1); }
+                    else if info.ext_id == PCIE_EXT_PRI { stats.pri_cleared = stats.pri_cleared.wrapping_add(1); }
+                    else if info.ext_id == PCIE_EXT_PASID { stats.pasid_cleared = stats.pasid_cleared.wrapping_add(1); }
+                }
+                if (ptr::read_volatile(reg_p) & info.clear_mask) != 0 {
+                    ready = false;
+                }
+            }
+            if info.self_loop {
+                ready = false;
+            }
+            if info.next_ext == 0 || info.self_loop {
+                break;
+            }
+            ext_off = info.next_ext;
+            ext_hops = ext_hops.wrapping_add(1);
+        }
+        if ext_hops >= PCI_CAP_MAX_HOPS || ext_off < 0x100 || ext_off > 0xff8 {
+            ready = false;
+        }
+    }
+    ready
+}
+
+#[inline(never)]
 pub(crate) unsafe fn early_clear_pci_bme_with_readback(
-    ecam_base: u64,
-    ecam_end_bus: u8,
-    is_hypervisor: bool,
-    dmar0_bus0_scope_mask: [u64; 4],
-    fb_base: u64,
-    fb_size: u64,
     lapic: u64,
-    acpi: &AcpiInfo,
-    pe: &PeLayout,
     pool: &mut PtPool,
-    crystal_hz: u64,
     allow_nvme: bool,
 ) -> (u32, bool, Option<crate::nvme::Device>) {
+    let info = crate::types::boot_info();
+    let acpi = crate::types::boot_acpi();
+    let ecam_base = acpi.ecam_base;
+    let is_hypervisor = info.features.is_hypervisor;
+    let fb_base = info.gop.fb_base.raw();
+    let crystal_hz = info.features.crystal_tsc_hz;
     if ecam_base == 0 || ecam_base >= ((LOW_GIB_COUNT as u64) << 30) {
         if !is_hypervisor {
             fatal_halt("FATAL: early pre-VT-d BME pass missing mapped bare-metal ECAM\n");
@@ -108,147 +223,81 @@ pub(crate) unsafe fn early_clear_pci_bme_with_readback(
     let mut cleared = 0u32;
     let mut present_count = 0u32;
     let mut all_covered_by_dmar0_scope = true;
-    let max_bus = ecam_end_bus as u64;
+    let mut nvmes: [(u8, u8, u8, u64); 4] = [(0, 0, 0, 0); 4];
+    let max_bus = acpi.ecam_end_bus as u64;
+    let m = &acpi.dmar0_bus0_scope_mask;
     let mut bus = 0u64;
     while bus <= max_bus {
-        let mut dev = 0u64;
-        while dev < 32 {
-            let mut func = 0u64;
-            while func < 8 {
-                let cfg = ecam_base
-                    .wrapping_add(bus << 20)
-                    .wrapping_add(dev << 15)
-                    .wrapping_add(func << 12);
-                let vid_did = ptr::read_volatile(cfg as *const u32);
-                if (vid_did & 0xFFFF) == 0xFFFF {
-                    func = func.wrapping_add(1);
-                    continue;
-                }
-                present_count = present_count.wrapping_add(1);
-                let hdr_type = ptr::read_volatile((cfg.wrapping_add(0x0E)) as *const u8);
-                let class_rev = ptr::read_volatile((cfg.wrapping_add(0x08)) as *const u32);
-                let cls = classify_pci_func_pure(
-                    bus as u8, dev as u8, func as u8, hdr_type, class_rev, is_hypervisor,
-                );
-                if cls.is_nvme_ep {
-                    count += 1;
-                }
-                let in_dmar0_scope = dmar_bus0_scope_contains(
-                    dmar0_bus0_scope_mask[0],
-                    dmar0_bus0_scope_mask[1],
-                    dmar0_bus0_scope_mask[2],
-                    dmar0_bus0_scope_mask[3],
-                    bus as u8,
-                    dev as u8,
-                    func as u8,
-                );
-                if !in_dmar0_scope || cls.is_pcie_bridge {
-                    all_covered_by_dmar0_scope = false;
-                }
-                if !cls.early_bme_exempt {
-                    let cmd = ptr::read_volatile((cfg.wrapping_add(0x04)) as *const u16);
-                    if needs_bme_quarantine_write(cmd) {
-                        ptr::write_volatile((cfg.wrapping_add(0x04)) as *mut u16, compute_bme_quarantine_cmd(cmd));
-                        // Mandatory posted-write flush readback: guarantees config write reached endpoint
-                        let rb = ptr::read_volatile((cfg.wrapping_add(0x04)) as *const u16);
-                        if !command_matches(cfg, rb, PCI_CMD_BME, 0) {
-                            fatal_halt(
-                                "FATAL: PCIe device refused early CMD.BME clear before VT-d seal\n",
-                            );
-                        }
-                        if (cmd & PCI_CMD_BME) != 0 {
-                            cleared = cleared.wrapping_add(1);
-                        }
-                    }
-                }
-                func = func.wrapping_add(1);
+        let mut df = 0u64;
+        while df < 256 {
+            let Some(cfg) = hw_seal_v2::pci_ecam_cfg_addr_pure(ecam_base, bus, df) else {
+                df = df.wrapping_add(1);
+                continue;
+            };
+            if (ptr::read_volatile(cfg as *const u32) & 0xFFFF) == 0xFFFF {
+                df = df.wrapping_add(1);
+                continue;
             }
-            dev = dev.wrapping_add(1);
+            present_count = present_count.wrapping_add(1);
+            let dev = (df >> 3) as u8;
+            let func = (df & 7) as u8;
+            let hdr_type = ptr::read_volatile((cfg.wrapping_add(0x0E)) as *const u8);
+            let class_rev = ptr::read_volatile((cfg.wrapping_add(0x08)) as *const u32);
+            let cls = classify_pci_func_pure(bus as u8, dev, func, hdr_type, class_rev, is_hypervisor);
+            if cls.is_nvme_ep {
+                if (count as usize) < 4 {
+                    *nvmes.as_mut_ptr().add(count as usize) = (bus as u8, dev, func, cfg);
+                }
+                count = count.wrapping_add(1);
+            }
+            let in_dmar0_scope = hw_seal_v2::vtd_dmar_bus0_scope_contains_pure(
+                m[0], m[1], m[2], m[3], bus as u8, dev, func,
+            );
+            if !in_dmar0_scope || cls.is_pcie_bridge {
+                all_covered_by_dmar0_scope = false;
+            }
+            if !cls.early_bme_exempt {
+                let cmd = ptr::read_volatile((cfg.wrapping_add(0x04)) as *const u16);
+                if pci_quarantine_bme(cfg, cmd, "FATAL: PCIe device refused early CMD.BME clear before VT-d seal\n") {
+                    cleared = cleared.wrapping_add(1);
+                }
+            }
+            df = df.wrapping_add(1);
         }
         bus = bus.wrapping_add(1);
     }
-    // Complete the BME sweep before touching any device register.
     let mut candidate = None;
-    if count != 0 {
-        let mut seen = 0;
-        for bus in 0..=max_bus {
-            for df in 0..256u64 {
-                let cfg = ecam_base + (bus << 20) + (df << 12);
-                if ptr::read_volatile(cfg as *const u16) == 0xffff
-                    || ptr::read_volatile((cfg + 8) as *const u32) >> 8 != 0x010802
-                    || ptr::read_volatile((cfg + 14) as *const u8) & 127 != 0
-                {
-                    continue;
-                }
-                seen += 1;
-                let Some(id) = vtd_nvme::NvmeBdf::new(bus as u8, (df >> 3) as u8, (df & 7) as u8)
-                else {
-                    continue;
-                };
-                let Some(bar) =
-                    validate_nvme_bar0(cfg, fb_base, fb_size, lapic, ecam_base, acpi, pe)
-                else {
-                    log_str("NVME_BAR_REJECT\n");
-                    continue;
-                };
+    let n_rec = if (count as usize) <= 4 { count as usize } else { 4 };
+    let mut ni = 0usize;
+    while ni < n_rec {
+        let (nb, nd, nf, cfg) = *nvmes.as_ptr().add(ni);
+        if let Some(id) = vtd_nvme::NvmeBdf::new(nb, nd, nf) {
+            if let Some(bar) = validate_nvme_bar0(cfg, lapic) {
                 let dev = crate::nvme::Device { id, bar, cfg };
-                let cmd = (cfg + 4) as *mut u16;
-                if !command_matches(cfg, ptr::read_volatile(cmd), 0x0004, 0) {
-                    continue;
-                }
-                if !split_range_to_4k(
-                    bar,
-                    0x4000,
-                    pdpt_index(fb_base),
-                    fb_base,
-                    fb_size,
-                    lapic,
-                    acpi.ioapic_base,
-                    ecam_base,
-                    acpi.dmar0_base,
-                    acpi.dmar1_base,
-                    pe,
-                    pool,
-                ) {
-                    continue;
-                }
-                for j in 0..4 {
-                    let pa = bar + j * 4096;
-                    set_4k_pte_and_invlpg(
-                        pa,
-                        encode_leaf_4k(pa, PageRights::ReadWrite, MemType::Uc).unwrap(),
-                    );
-                }
-                ptr::write_volatile(cmd, compute_nvme_early_cmd(ptr::read_volatile(cmd)));
-                let quiet = command_matches(cfg, ptr::read_volatile(cmd), 0x0107, 0x0002)
-                    && crate::nvme::quiesce(dev, crystal_hz, is_hypervisor);
-                log_str("NVME_EARLY: cfg=");
-                log_hex(cfg);
-                log_str(" bar=");
-                log_hex(bar);
-                log_str(" quiet=");
-                log_dec(quiet as u64);
-                log_str(" cmd=");
-                log_hex(ptr::read_volatile(cmd) as u64);
-                log_str("\n");
-                if allow_nvme && count == 1 && quiet && acpi.ecam_seg == 0 {
-                    candidate = Some(dev);
-                } else if !crate::nvme::live() {
-                    for j in 0..4 {
-                        set_4k_pte_and_invlpg(bar + j * 4096, 0);
+                let cmd = (cfg.wrapping_add(4)) as *mut u16;
+                if command_matches(cfg, ptr::read_volatile(cmd), 0x0004, 0)
+                    && split_range_to_4k(bar, 0x4000, pdpt_index(fb_base), lapic, pool)
+                {
+                    pci_set_nvme_bar_ptes(bar, true);
+                    ptr::write_volatile(cmd, compute_nvme_early_cmd(ptr::read_volatile(cmd)));
+                    let quiet = command_matches(cfg, ptr::read_volatile(cmd), 0x0107, 0x0002)
+                        && crate::nvme::quiesce(dev, crystal_hz, is_hypervisor);
+                    if allow_nvme && count == 1 && quiet && acpi.ecam_seg == 0 {
+                        candidate = Some(dev);
+                    } else if !crate::nvme::live() {
+                        pci_set_nvme_bar_ptes(bar, false);
                     }
                 }
+            } else {
+                log_str("NVME_BAR_REJECT\n");
             }
         }
-        if seen != 1 || count != 1 {
-            candidate = None;
-        }
+        ni = ni.wrapping_add(1);
     }
-    (
-        cleared,
-        present_count > 0 && all_covered_by_dmar0_scope,
-        candidate,
-    )
+    if count != 1 {
+        candidate = None;
+    }
+    (cleared, present_count > 0 && all_covered_by_dmar0_scope, candidate)
 }
 
 #[derive(Copy, Clone)]
@@ -267,14 +316,9 @@ pub struct PciSealStats {
 /// Complete capability quarantine and enable only the verified NVMe
 /// forwarding path. Remove the entire ECAM window before returning.
 #[inline(never)]
-pub(crate) unsafe fn seal_pci_and_unmap_ecam(
-    ecam_base: u64,
-    fb_base: u64,
-    fb_size: u64,
-    lapic_base: u64,
-    acpi: &AcpiInfo,
-    pe: &PeLayout,
-) -> PciSealStats {
+pub(crate) unsafe fn seal_pci_and_unmap_ecam(lapic_base: u64) -> PciSealStats {
+    let acpi = crate::types::boot_acpi();
+    let ecam_base = acpi.ecam_base;
     let mut path = [0u64; 32];
     let path_len = crate::nvme::device().and_then(|d| parents(ecam_base, d, &mut path));
     let mut ready = path_len.is_some();
@@ -298,178 +342,52 @@ pub(crate) unsafe fn seal_pci_and_unmap_ecam(
     }
 
     let max_bus = acpi.ecam_end_bus as u64;
+    let plen = path_len.unwrap_or(0);
     let mut bus = 0u64;
     while bus <= max_bus {
-        let mut dev = 0u64;
-        while dev < 32 {
-            let mut func = 0u64;
-            while func < 8 {
-                let cfg = ecam_base
-                    .wrapping_add(bus << 20)
-                    .wrapping_add(dev << 15)
-                    .wrapping_add(func << 12);
-                let vid_did = ptr::read_volatile(cfg as *const u32);
-                if (vid_did & 0xFFFF) == 0xFFFF {
-                    func = func.wrapping_add(1);
-                    continue;
-                }
-                stats.total_funcs = stats.total_funcs.wrapping_add(1);
-                let hdr_type = ptr::read_volatile((cfg.wrapping_add(0x0E)) as *const u8);
-                let class_rev = ptr::read_volatile((cfg.wrapping_add(0x08)) as *const u32);
-                let cls = classify_pci_func_pure(
-                    bus as u8, dev as u8, func as u8, hdr_type, class_rev, true,
-                );
-                let cmd = ptr::read_volatile((cfg + 4) as *const u16);
-                if cls.is_nvme_ep {
-                    stats.nvme_quiesced +=
-                        u32::from(crate::nvme::device().is_some_and(|d| d.cfg == cfg));
-                }
-                if !cls.final_bme_exempt && needs_bme_quarantine_write(cmd) {
-                    ptr::write_volatile((cfg.wrapping_add(0x04)) as *mut u16, compute_bme_quarantine_cmd(cmd));
-                    let rb = ptr::read_volatile((cfg + 4) as *const u16);
-                    if !command_matches(cfg, rb, PCI_CMD_BME, 0) {
-                        fatal_halt("FATAL: PCI command quarantine readback\n");
-                    }
-                    if (cmd & PCI_CMD_BME) != 0 {
-                        stats.bme_cleared = stats.bme_cleared.wrapping_add(1);
-                    }
-                }
-
-                // 3) Walk PCI Capability List (bounded <= 48 hops): disable MSI (0x05) & MSI-X (0x11)
-                //    and detect PCIe Capability (0x10) for Extended Capability hygiene.
-                let selected = path.iter().take(path_len.unwrap_or(0)).any(|&p| p == cfg);
-                let endpoint = selected && path[0] == cfg;
-                if selected {
-                    if endpoint {
-                        ready &= cls.is_nvme_ep
-                            && crate::nvme::device().is_some_and(|d| {
-                                validate_nvme_bar0(
-                                    cfg, fb_base, fb_size, lapic_base, ecam_base, acpi, pe,
-                                ) == Some(d.bar)
-                            });
-                    }
-                    checked += 1;
-                    ready &= clear_checked(cfg + 4, 0x0100, "cmd");
-                    if !endpoint {
-                        ready &= clear_checked(cfg + 0x3e, 2, "bridge");
-                    }
-                }
-                let mut has_pcie_cap = false;
-                let status = ptr::read_volatile((cfg.wrapping_add(0x06)) as *const u16);
-                if (status & 0x0010) != 0 {
-                    let mut cap_off =
-                        (ptr::read_volatile((cfg.wrapping_add(0x34)) as *const u8) & 0xFC) as u64;
-                    let mut hops = 0u32;
-                    while cap_off >= 0x40 && cap_off < 0xFC && hops < PCI_CAP_MAX_HOPS {
-                        let cap_id = ptr::read_volatile((cfg.wrapping_add(cap_off)) as *const u8);
-                        let next_off = (ptr::read_volatile(
-                            (cfg.wrapping_add(cap_off.wrapping_add(1))) as *const u8,
-                        ) & 0xFC) as u64;
-                        let reg_val = if cap_id == PCI_CAP_MSI || cap_id == PCI_CAP_MSIX || cap_id == PCI_CAP_PCIE {
-                            ptr::read_volatile((cfg.wrapping_add(cap_off.wrapping_add(2))) as *const u16)
-                        } else {
-                            0u16
-                        };
-                        let act = legacy_cap_quarantine_pure(cap_id, reg_val);
-                        if act.need_write {
-                            ptr::write_volatile(
-                                (cfg.wrapping_add(cap_off.wrapping_add(2))) as *mut u16,
-                                act.new_val,
-                            );
-                            if act.is_msi {
-                                stats.msi_cleared = stats.msi_cleared.wrapping_add(1);
-                            } else if act.is_msix {
-                                stats.msix_cleared = stats.msix_cleared.wrapping_add(1);
-                            }
-                        }
-                        if act.verify_mask != 0
-                            && (ptr::read_volatile((cfg + cap_off + 2) as *const u16) & act.verify_mask) != 0
-                        {
-                            ready = false;
-                        }
-                        if act.is_pcie {
-                            has_pcie_cap = true;
-                            if selected {
-                                if cap_off > 0xd4 {
-                                    ready = false;
-                                    break;
-                                }
-                                ready &= clear_checked(
-                                    cfg + cap_off + 8,
-                                    pcie_cap_devctl_mask_pure(endpoint),
-                                    "devctl",
-                                );
-                                if pcie_cap_is_root_port_pure(reg_val, endpoint) {
-                                    ready &= clear_checked(cfg + cap_off + 0x1c, 7, "rootctl");
-                                }
-                            }
-                        }
-                        if next_off == cap_off {
-                            ready = false;
-                            break;
-                        }
-                        cap_off = next_off;
-                        hops = hops.wrapping_add(1);
-                    }
-                    if cap_off != 0 {
-                        ready = false;
-                    }
-                }
-
-                // 3b) Walk PCIe Extended Capabilities (0x100..0xFFC, bounded <= 48 hops):
-                //     Disable ATS (0x000F), PRI (0x0013), and PASID (0x001B) Enable bits, and count ACS (0x000D).
-                if selected && !has_pcie_cap {
-                    ready = false;
-                }
-                if has_pcie_cap {
-                    let mut ext_off = 0x100u64;
-                    let mut ext_hops = 0u32;
-                    while ext_off >= 0x100
-                        && ext_off <= 0xFF8
-                        && (ext_off & 3) == 0
-                        && ext_hops < PCI_CAP_MAX_HOPS
-                    {
-                        let ext_hdr = ptr::read_volatile((cfg.wrapping_add(ext_off)) as *const u32);
-                        let info = decode_ext_cap_hdr_pure(ext_off, ext_hdr, ext_hops);
-                        if !info.valid_hdr || info.end_of_list {
-                            break;
-                        }
-                        if info.is_acs {
-                            stats.acs_caps = stats.acs_caps.wrapping_add(1);
-                        } else if info.clear_mask != 0 {
-                            let reg_p = (cfg.wrapping_add(ext_off.wrapping_add(info.reg_ofs))) as *mut u16;
-                            let ctrl = ptr::read_volatile(reg_p);
-                            if (ctrl & info.clear_mask) != 0 {
-                                ptr::write_volatile(reg_p, apply_clear_mask_u16(ctrl, info.clear_mask));
-                                if info.ext_id == PCIE_EXT_ATS {
-                                    stats.ats_cleared = stats.ats_cleared.wrapping_add(1);
-                                } else if info.ext_id == PCIE_EXT_PRI {
-                                    stats.pri_cleared = stats.pri_cleared.wrapping_add(1);
-                                } else if info.ext_id == PCIE_EXT_PASID {
-                                    stats.pasid_cleared = stats.pasid_cleared.wrapping_add(1);
-                                }
-                            }
-                            if (ptr::read_volatile(reg_p) & info.clear_mask) != 0 {
-                                ready = false;
-                            }
-                        }
-                        if info.self_loop {
-                            ready = false;
-                        }
-                        if info.next_ext == 0 || info.self_loop {
-                            break;
-                        }
-                        ext_off = info.next_ext;
-                        ext_hops = ext_hops.wrapping_add(1);
-                    }
-                    if ext_hops >= PCI_CAP_MAX_HOPS || ext_off < 0x100 || ext_off > 0xff8 {
-                        ready = false;
-                    }
-                }
-
-                func = func.wrapping_add(1);
+        let mut df = 0u64;
+        while df < 256 {
+            let Some(cfg) = hw_seal_v2::pci_ecam_cfg_addr_pure(ecam_base, bus, df) else {
+                df = df.wrapping_add(1);
+                continue;
+            };
+            if (ptr::read_volatile(cfg as *const u32) & 0xFFFF) == 0xFFFF {
+                df = df.wrapping_add(1);
+                continue;
             }
-            dev = dev.wrapping_add(1);
+            stats.total_funcs = stats.total_funcs.wrapping_add(1);
+            let hdr_type = ptr::read_volatile((cfg.wrapping_add(0x0E)) as *const u8);
+            let class_rev = ptr::read_volatile((cfg.wrapping_add(0x08)) as *const u32);
+            let cls = classify_pci_func_pure(bus as u8, (df >> 3) as u8, (df & 7) as u8, hdr_type, class_rev, true);
+            let cmd = ptr::read_volatile((cfg.wrapping_add(4)) as *const u16);
+            if cls.is_nvme_ep && crate::nvme::device().is_some_and(|d| d.cfg == cfg) {
+                stats.nvme_quiesced = stats.nvme_quiesced.wrapping_add(1);
+            }
+            if !cls.final_bme_exempt && pci_quarantine_bme(cfg, cmd, "FATAL: PCI command quarantine readback\n") {
+                stats.bme_cleared = stats.bme_cleared.wrapping_add(1);
+            }
+            let mut selected = false;
+            let mut pi = 0usize;
+            while pi < plen {
+                if *path.as_ptr().add(pi) == cfg { selected = true; break; }
+                pi = pi.wrapping_add(1);
+            }
+            let endpoint = selected && *path.as_ptr() == cfg;
+            if selected {
+                if endpoint {
+                    ready &= cls.is_nvme_ep
+                        && crate::nvme::device().is_some_and(|d| {
+                            validate_nvme_bar0(cfg, lapic_base) == Some(d.bar)
+                        });
+                }
+                checked = checked.wrapping_add(1);
+                ready &= clear_checked(cfg.wrapping_add(4), 0x0100);
+                if !endpoint {
+                    ready &= clear_checked(cfg.wrapping_add(0x3e), 2);
+                }
+            }
+            ready &= pci_walk_caps(cfg, selected, endpoint, &mut stats);
+            df = df.wrapping_add(1);
         }
         bus = bus.wrapping_add(1);
     }
@@ -478,15 +396,13 @@ pub(crate) unsafe fn seal_pci_and_unmap_ecam(
     if let Some(n) = path_len {
         ready &= checked == n;
         if ready {
-            for &cfg in path.iter().take(n).rev() {
-                let cmd = (cfg + 4) as *mut u16;
+            let mut idx = n;
+            while idx > 0 {
+                idx = idx.wrapping_sub(1);
+                let cfg = *path.as_ptr().add(idx);
+                let cmd = (cfg.wrapping_add(4)) as *mut u16;
                 ptr::write_volatile(cmd, compute_nvme_forward_cmd(ptr::read_volatile(cmd)));
                 let rb = ptr::read_volatile(cmd);
-                log_str("NVME_PCI: cfg=");
-                log_hex(cfg);
-                log_str(" cmd=");
-                log_hex(rb as u64);
-                log_str("\n");
                 if !command_matches(cfg, rb, 0x0107, 0x0006) {
                     ready = false;
                     break;
@@ -494,12 +410,15 @@ pub(crate) unsafe fn seal_pci_and_unmap_ecam(
             }
         }
         if !ready {
-            for &cfg in path.iter().take(n) {
-                let cmd = (cfg + 4) as *mut u16;
+            let mut idx = 0usize;
+            while idx < n {
+                let cfg = *path.as_ptr().add(idx);
+                let cmd = (cfg.wrapping_add(4)) as *mut u16;
                 ptr::write_volatile(cmd, ptr::read_volatile(cmd) & !4);
-                if ptr::read_volatile(cmd) & 4 != 0 {
+                if (ptr::read_volatile(cmd) & 4) != 0 {
                     fatal_halt("FATAL: bus master quarantine\n");
                 }
+                idx = idx.wrapping_add(1);
             }
         }
         crate::nvme::set_ready(ready);
@@ -524,55 +443,51 @@ pub(crate) unsafe fn seal_pci_and_unmap_ecam(
 }
 
 #[inline(never)]
-unsafe fn clear_checked(addr: u64, mask: u16, label: &str) -> bool {
+unsafe fn clear_checked(addr: u64, mask: u16) -> bool {
     let p = addr as *mut u16;
     ptr::write_volatile(p, apply_clear_mask_u16(ptr::read_volatile(p), mask));
-    let rb = ptr::read_volatile(p);
-    log_str("NVME_CTL: ");
-    log_str(label);
-    log_str("=");
-    log_hex(rb as u64);
-    log_str("\n");
-    rb & mask == 0
+    (ptr::read_volatile(p) & mask) == 0
 }
 
 // Walk unique immediate parents. Overlapping forwarding ranges alone
 // do not prove that a bridge is an ancestor of this endpoint.
 #[inline(never)]
 unsafe fn parents(ecam: u64, d: crate::nvme::Device, path: &mut [u64; 32]) -> Option<usize> {
-    path[0] = d.cfg;
+    *path.as_mut_ptr() = d.cfg;
     let target = d.id.bus();
     let mut child = target;
-    let mut len = 1;
+    let mut len = 1usize;
     while child != 0 {
-        if len == path.len() {
+        if len >= 32 {
             return None;
         }
         let mut parent = None;
-        for bus in 0..child {
-            for df in 0..256u64 {
-                let cfg = ecam + ((bus as u64) << 20) + (df << 12);
+        let mut bus = 0u8;
+        while bus < child {
+            let mut df = 0u64;
+            while df < 256 {
+                let cfg = ecam.wrapping_add((bus as u64) << 20).wrapping_add(df << 12);
                 let vid = ptr::read_volatile(cfg as *const u16);
-                let hdr = ptr::read_volatile((cfg + 14) as *const u8);
-                let cls = ptr::read_volatile((cfg + 10) as *const u16);
-                if vid == 0xffff || hdr & 127 != 1 || cls != 0x0604 {
-                    continue;
+                let hdr = ptr::read_volatile((cfg.wrapping_add(14)) as *const u8);
+                let cls = ptr::read_volatile((cfg.wrapping_add(10)) as *const u16);
+                if vid != 0xffff && (hdr & 127) == 1 && cls == 0x0604 {
+                    let buses = ptr::read_volatile((cfg.wrapping_add(0x18)) as *const u32);
+                    if ((buses >> 8) & 0xFF) as u8 == child {
+                        if !verify_bridge_parent_pure(vid, hdr, cls, buses, bus, child, target)
+                            || parent.is_some()
+                        {
+                            return None;
+                        }
+                        parent = Some((cfg, bus));
+                    }
                 }
-                let buses = ptr::read_volatile((cfg + 0x18) as *const u32);
-                if ((buses >> 8) & 0xFF) as u8 != child {
-                    continue;
-                }
-                if !verify_bridge_parent_pure(vid, hdr, cls, buses, bus, child, target)
-                    || parent.is_some()
-                {
-                    return None;
-                }
-                parent = Some((cfg, bus));
+                df = df.wrapping_add(1);
             }
+            bus = bus.wrapping_add(1);
         }
         let (cfg, bus) = parent?;
-        path[len] = cfg;
-        len += 1;
+        *path.as_mut_ptr().add(len) = cfg;
+        len = len.wrapping_add(1);
         child = bus;
     }
     Some(len)

@@ -5,15 +5,19 @@
 use core::ptr;
 
 use boot_guards::RING3_EXIT_GUARD_VA;
-use cap_pt::{allowed_rights, audit_kernel_cr3_leaf, audit_kernel_cr3_link, audit_pte_for_view, encode_canonical_pte, FrameType, PtPool, RegionList, View, MAX_DOMAINS};
+use cap_pt::{allowed_rights, audit_pte_for_view, encode_canonical_pte, FrameType, PtPool, RegionList, View, MAX_DOMAINS};
+use hw_seal_v2::{
+    check_kpti_bounds_pure, classify_pd_2m_memtype_pure, compute_gop_split_plan_pure,
+    validate_kernel_sweep_summary_pure, validate_stack_below_low_gib_pure, MEMTYPE_UC, MEMTYPE_WC,
+};
 use ptable::{
-    audit_leaf_entry, classify_page_memtype, encode_column_pte_for_caller, encode_leaf_2m,
-    encode_leaf_4k, encode_table_link, pd_index, pdpt_index, pml4_index, pt_index, MemType,
+    encode_column_pte_for_caller, encode_leaf_2m,
+    encode_leaf_4k, pd_index, pdpt_index, pml4_index, pt_index, MemType,
     PageRights, ECAM_SIZE_256M, MAX_PHYS_ADDR, PAGE_SIZE_2M, PAGE_SIZE_4K, PAT_CREATEOS_V2,
     PTE_P, PTE_PS, PHYS_ADDR_MASK_4K,
 };
 
-use crate::cpu::{fatal_halt, halt_forever, invlpg, maybe_qemu_shutdown, rdmsr, read_cr0, read_cr3, read_cr4, read_rsp, serial_hex, serial_str, wbinvd, write_cr0, write_cr3, write_cr4, wrmsr};
+use crate::cpu::{fatal_halt, invlpg, rdmsr, read_cr0, read_cr3, read_cr4, read_rsp, serial_hex, serial_str, wbinvd, write_cr0, write_cr3, write_cr4, wrmsr};
 use crate::iommu::vtd_ro_page_addrs;
 use crate::kpti::{
     __kpti_end, __kpti_start, IST1_GUARDED, IST2_GUARDED, IST3_GUARDED, KPTI_CLEAN_XSAVE_PAGE,
@@ -155,14 +159,7 @@ pub(crate) unsafe fn get_pd_for_gib(gi: usize, fb_gi: usize) -> Option<*mut Page
 pub(crate) unsafe fn ensure_split_pt(
     phys_4k: u64,
     fb_gi: usize,
-    fb_base: u64,
-    fb_size: u64,
     lapic_base: u64,
-    ioapic_base: u64,
-    ecam_base: u64,
-    dmar0_base: u64,
-    dmar1_base: u64,
-    pe: &PeLayout,
     pool: &mut PtPool,
 ) -> Option<*mut PageTable> {
     if phys_4k >= MAX_PHYS_ADDR {
@@ -185,29 +182,34 @@ pub(crate) unsafe fn ensure_split_pt(
     ptr::write_volatile(ptr::addr_of_mut!(PT_POOL_USED), pool.used());
     let pt = (ptr::addr_of_mut!(PT_POOL) as *mut PageTable).add(slot);
     let base_2m = phys_4k & !(PAGE_SIZE_2M.wrapping_sub(1));
+    let info = crate::types::boot_info();
+    let acpi = crate::types::boot_acpi();
+    let pe = crate::types::boot_pe();
+    let fb_base = info.gop.fb_base.raw();
+    let fb_size = info.gop.fb_size;
 
     let mut ti = 0usize;
     while ti < 512 {
         let page_pa = base_2m.wrapping_add((ti as u64).wrapping_mul(PAGE_SIZE_4K));
-        let mt = classify_page_memtype(
+        let mt_code = hw_seal_v2::pt_classify_4k_memtype_pure(
             page_pa,
             fb_base,
             fb_size,
             lapic_base,
-            ioapic_base,
-            ecam_base,
-            dmar0_base,
-            dmar1_base,
+            acpi.ioapic_base,
+            acpi.ecam_base,
+            acpi.dmar0_base,
+            acpi.dmar1_base,
         );
-        let rights = if mt == MemType::Wb {
+        let rights_code = if mt_code == hw_seal_v2::MEMTYPE_WB {
             match pe_page_rights(pe, page_pa) {
-                Some(r) => r,
-                None => PageRights::ReadWrite,
+                Some(r) => rights_to_code(r),
+                None => hw_seal_v2::PTE_RIGHT_RW,
             }
         } else {
-            PageRights::ReadWrite
+            hw_seal_v2::PTE_RIGHT_RW
         };
-        let pte = match encode_leaf_4k(page_pa, rights, mt) {
+        let pte = match hw_seal_v2::pt_encode_leaf_pure(page_pa, false, rights_code, mt_code) {
             Some(v) => v,
             None => return None,
         };
@@ -215,7 +217,7 @@ pub(crate) unsafe fn ensure_split_pt(
         ti = ti.wrapping_add(1);
     }
 
-    let link = match encode_table_link(pt as u64) {
+    let link = match hw_seal_v2::pt_encode_link_pure(pt as u64) {
         Some(v) => v,
         None => return None,
     };
@@ -228,14 +230,7 @@ pub(crate) unsafe fn split_range_to_4k(
     start: u64,
     size: u64,
     fb_gi: usize,
-    fb_base: u64,
-    fb_size: u64,
     lapic_base: u64,
-    ioapic_base: u64,
-    ecam_base: u64,
-    dmar0_base: u64,
-    dmar1_base: u64,
-    pe: &PeLayout,
     pool: &mut PtPool,
 ) -> bool {
     if start == 0 || size == 0 {
@@ -247,21 +242,7 @@ pub(crate) unsafe fn split_range_to_4k(
     };
     let mut cur = start & !(PAGE_SIZE_2M.wrapping_sub(1));
     while cur < end {
-        if ensure_split_pt(
-            cur,
-            fb_gi,
-            fb_base,
-            fb_size,
-            lapic_base,
-            ioapic_base,
-            ecam_base,
-            dmar0_base,
-            dmar1_base,
-            pe,
-            pool,
-        )
-        .is_none()
-        {
+        if ensure_split_pt(cur, fb_gi, lapic_base, pool).is_none() {
             return false;
         }
         cur = match cur.checked_add(PAGE_SIZE_2M) {
@@ -307,74 +288,195 @@ pub(crate) unsafe fn set_4k_pte_and_invlpg(va: u64, new_pte: u64) -> bool {
     }
 }
 
-/// Programs `IA32_PAT = PAT_CREATEOS_V2`, builds static 4-level page tables, audits EVERY leaf
-/// with Verus-proved `ptable::audit_leaf_entry`, clears `CR4.PGE`, loads `CR3`, and locks `CR0.WP=1`.
+fn rights_to_code(r: PageRights) -> u8 {
+    match r {
+        PageRights::ReadOnly => hw_seal_v2::PTE_RIGHT_RO,
+        PageRights::ReadWrite => hw_seal_v2::PTE_RIGHT_RW,
+        PageRights::ReadExec => hw_seal_v2::PTE_RIGHT_RX,
+        PageRights::Unmapped => 0xFFu8,
+    }
+}
+
+fn mt_to_code(mt: MemType) -> u8 {
+    match mt {
+        MemType::Wb => hw_seal_v2::MEMTYPE_WB,
+        MemType::Wc => hw_seal_v2::MEMTYPE_WC,
+        MemType::Uc => hw_seal_v2::MEMTYPE_UC,
+    }
+}
+
 #[inline(never)]
-pub(crate) unsafe fn audit_cap_pt_critical_pages(lapic_base: u64) -> u64 {
-    let mut rl = RegionList::new();
-    let kpti_code_va = ptr::addr_of!(__kpti_start) as u64;
-    let kpti_end_va = ptr::addr_of!(__kpti_end) as u64;
-    if (kpti_code_va & 0xFFFu64) != 0 || kpti_end_va <= kpti_code_va || kpti_end_va.wrapping_sub(kpti_code_va) > 4096 {
-        fatal_halt("FATAL: .kpti section misaligned or > 4096 B\n");
+unsafe fn encode_link_or_halt(pa: u64) -> u64 {
+    match hw_seal_v2::pt_encode_link_pure(pa) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: encode_table_link failed\n"),
     }
-    let kpti_pfn = kpti_code_va >> 12;
-    let gdt_pfn = (ptr::addr_of!(KPTI_GDT_PAGE) as u64) >> 12;
-    let idt_pfn = (ptr::addr_of!(KPTI_IDT_PAGE) as u64) >> 12;
-    let entry_pfn = (ptr::addr_of!(KPTI_ENTRY_STACK) as u64) >> 12;
-    let ist1_top = (ptr::addr_of!(IST1_GUARDED.stack) as u64) >> 12;
-    let ist2_top = (ptr::addr_of!(IST2_GUARDED.stack) as u64) >> 12;
-    let ist3_top = (ptr::addr_of!(IST3_GUARDED.stack) as u64) >> 12;
-    let kstack_g = (ptr::addr_of!(KSTACK_GUARDED.guard) as u64) >> 12;
-    let ist1_g = (ptr::addr_of!(IST1_GUARDED.guard) as u64) >> 12;
-    let ist2_g = (ptr::addr_of!(IST2_GUARDED.guard) as u64) >> 12;
-    let ist3_g = (ptr::addr_of!(IST3_GUARDED.guard) as u64) >> 12;
-    let lapic_pfn = (lapic_base & !0xFFFu64) >> 12;
+}
 
-    if !rl.add_region(kpti_pfn, kpti_pfn.wrapping_add(1), FrameType::KptiText)
-        || !rl.add_region(gdt_pfn, gdt_pfn.wrapping_add(1), FrameType::KptiRo)
-        || !rl.add_region(idt_pfn, idt_pfn.wrapping_add(1), FrameType::KptiRo)
-        || !rl.add_region(entry_pfn, entry_pfn.wrapping_add(1), FrameType::KptiRw)
-        || !rl.add_region(ist1_top, ist1_top.wrapping_add(1), FrameType::KptiRw)
-        || !rl.add_region(ist2_top, ist2_top.wrapping_add(1), FrameType::KptiRw)
-        || !rl.add_region(ist3_top, ist3_top.wrapping_add(1), FrameType::KptiRw)
-        || !rl.add_region(lapic_pfn, lapic_pfn.wrapping_add(1), FrameType::Mmio)
-    {
-        fatal_halt("FATAL: cap_pt RegionList insert failed\n");
+#[inline(never)]
+unsafe fn encode_2m_or_halt(pa: u64, rights: PageRights, mt: MemType) -> u64 {
+    if matches!(rights, PageRights::Unmapped) {
+        return 0;
     }
+    match hw_seal_v2::pt_encode_leaf_pure(pa, true, rights_to_code(rights), mt_to_code(mt)) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: encode_leaf_2m failed\n"),
+    }
+}
 
-    let check_pfns: [u64; 12] = [
-        kpti_pfn, gdt_pfn, idt_pfn, entry_pfn, ist1_top, ist2_top, ist3_top,
-        kstack_g, ist1_g, ist2_g, ist3_g, lapic_pfn,
-    ];
+#[inline(never)]
+unsafe fn write_4k_leaf_or_halt(pa: u64, rights: PageRights, mt: MemType) {
+    let pte = if matches!(rights, PageRights::Unmapped) {
+        0u64
+    } else {
+        match hw_seal_v2::pt_encode_leaf_pure(pa, false, rights_to_code(rights), mt_to_code(mt)) {
+            Some(v) => v,
+            None => fatal_halt("FATAL: encode_leaf_4k failed\n"),
+        }
+    };
+    match lookup_pte_4k(pa) {
+        Some(p) => ptr::write_volatile(p, pte),
+        None => fatal_halt("FATAL: missing 4 KiB PTE\n"),
+    }
+}
+
+#[inline(never)]
+unsafe fn split_ranges_or_halt(
+    splits: &[(u64, u64)],
+    fb_gi: usize,
+    lapic_base: u64,
+    pool: &mut PtPool,
+) {
     let mut i = 0usize;
-    while i < 12 {
-        let pfn = *check_pfns.as_ptr().add(i);
-        let pte = match lookup_pte_4k(pfn << 12) {
-            Some(p) => ptr::read_volatile(p),
-            None => fatal_halt("FATAL: cap_pt critical page missing 4K PTE\n"),
-        };
-        if !audit_pte_for_view(&rl, View::Kernel, pfn, pte) {
-            fatal_halt("FATAL: cap_pt::audit_pte_for_view rejected critical kernel PTE\n");
+    while i < splits.len() {
+        let (s_start, s_len) = *splits.as_ptr().add(i);
+        if s_len != 0 && !split_range_to_4k(s_start, s_len, fb_gi, lapic_base, pool) {
+            fatal_halt("FATAL: failed to split critical range into 4 KiB PT\n");
         }
         i = i.wrapping_add(1);
     }
+}
+
+#[inline(never)]
+unsafe fn write_4k_leaves_slice(entries: &[(u64, PageRights, MemType)]) {
+    let mut i = 0usize;
+    while i < entries.len() {
+        let (pa, r, mt) = entries[i];
+        write_4k_leaf_or_halt(pa, r, mt);
+        i = i.wrapping_add(1);
+    }
+}
+
+#[inline(never)]
+unsafe fn assert_pages_unmapped_slice(vas: &[u64]) {
+    let mut i = 0usize;
+    while i < vas.len() {
+        assert_kernel_page_unmapped(vas[i], "FATAL: critical guard/DMAR mapped\n");
+        i = i.wrapping_add(1);
+    }
+}
+
+#[inline(never)]
+unsafe fn assert_pages_sro_slice(vas: &[u64]) {
+    let mut i = 0usize;
+    while i < vas.len() {
+        assert_kernel_page_sro(vas[i], "FATAL: KPTI/KPT page not S_RO\n");
+        i = i.wrapping_add(1);
+    }
+}
+
+#[inline(never)]
+unsafe fn unmap_4k_range(mut start: u64, end: u64) {
+    while start < end {
+        if let Some(p) = lookup_pte_4k(start) {
+            ptr::write_volatile(p, 0);
+        }
+        start = start.wrapping_add(PAGE_SIZE_4K);
+    }
+}
+
+#[inline(never)]
+unsafe fn audit_leaf_or_halt(pa: u64, is_2m: bool, pte: u64) {
+    if !hw_seal_v2::pt_audit_leaf_entry_pure(pa, is_2m, pte) {
+        fatal_halt("FATAL: leaf failed Verus audit_leaf_entry\n");
+    }
+}
+
+#[inline(never)]
+unsafe fn audit_crit_va(va: u64, kind: u8) {
+    let pfn = (va & !0xFFFu64) >> 12;
+    let pte = match lookup_pte_4k(pfn << 12) {
+        Some(p) => ptr::read_volatile(p),
+        None => fatal_halt("FATAL: cap_pt critical page missing 4K PTE\n"),
+    };
+    if !hw_seal_v2::pt_audit_critical_kernel_pte_pure(kind, pfn, pte) {
+        fatal_halt("FATAL: cap_pt::audit_pte_for_view rejected critical kernel PTE\n");
+    }
+}
+
+/// Programs `IA32_PAT = PAT_CREATEOS_V2`, builds static 4-level page tables, audits EVERY leaf
+/// with Verus-proved `hw_seal_v2::pt_audit_leaf_entry_pure`, clears `CR4.PGE`, loads `CR3`, and locks `CR0.WP=1`.
+#[inline(never)]
+pub(crate) unsafe fn audit_cap_pt_critical_pages(lapic_base: u64) -> u64 {
+    let kpti_code_va = ptr::addr_of!(__kpti_start) as u64;
+    let kpti_end_va = ptr::addr_of!(__kpti_end) as u64;
+    if !check_kpti_bounds_pure(kpti_code_va, kpti_end_va, kpti_code_va, kpti_end_va) {
+        fatal_halt("FATAL: .kpti section misaligned or > 4096 B\n");
+    }
+    audit_crit_va(kpti_code_va, hw_seal_v2::CRIT_KPTI_TEXT);
+    audit_crit_va(ptr::addr_of!(KPTI_GDT_PAGE) as u64, hw_seal_v2::CRIT_KPTI_RO);
+    audit_crit_va(ptr::addr_of!(KPTI_IDT_PAGE) as u64, hw_seal_v2::CRIT_KPTI_RO);
+    audit_crit_va(ptr::addr_of!(KPTI_ENTRY_STACK) as u64, hw_seal_v2::CRIT_KPTI_RW);
+    audit_crit_va(ptr::addr_of!(IST1_GUARDED.stack) as u64, hw_seal_v2::CRIT_KPTI_RW);
+    audit_crit_va(ptr::addr_of!(IST2_GUARDED.stack) as u64, hw_seal_v2::CRIT_KPTI_RW);
+    audit_crit_va(ptr::addr_of!(IST3_GUARDED.stack) as u64, hw_seal_v2::CRIT_KPTI_RW);
+    audit_crit_va(ptr::addr_of!(KSTACK_GUARDED.guard) as u64, hw_seal_v2::CRIT_GUARD);
+    audit_crit_va(ptr::addr_of!(IST1_GUARDED.guard) as u64, hw_seal_v2::CRIT_GUARD);
+    audit_crit_va(ptr::addr_of!(IST2_GUARDED.guard) as u64, hw_seal_v2::CRIT_GUARD);
+    audit_crit_va(ptr::addr_of!(IST3_GUARDED.guard) as u64, hw_seal_v2::CRIT_GUARD);
+    audit_crit_va(lapic_base, hw_seal_v2::CRIT_MMIO);
     12
 }
 
 #[inline(never)]
-pub(crate) unsafe fn setup_m2b_paging_and_pat(
-    pe: &PeLayout,
+unsafe fn fill_pd_2m(
+    pd: *mut PageTable,
+    gib: usize,
+    ecam_base: u64,
     fb_base: u64,
     fb_size: u64,
+    unmap_non_wc: bool,
+) {
+    let mut di = 0usize;
+    while di < 512 {
+        let pa_2m = ((gib as u64) << 30).wrapping_add((di as u64) << 21);
+        let mt_code = classify_pd_2m_memtype_pure(pa_2m, ecam_base, fb_base, fb_size);
+        let entry = if unmap_non_wc && mt_code != MEMTYPE_WC {
+            0u64
+        } else {
+            match hw_seal_v2::pt_encode_leaf_pure(pa_2m, true, hw_seal_v2::PTE_RIGHT_RW, mt_code) {
+                Some(v) => v,
+                None => fatal_halt("FATAL: encode_leaf_2m failed\n"),
+            }
+        };
+        *(*pd).0.as_mut_ptr().add(di) = entry;
+        di = di.wrapping_add(1);
+    }
+}
+
+#[inline(never)]
+pub(crate) unsafe fn setup_m2b_paging_and_pat(
     lapic_base: u64,
-    acpi: &AcpiInfo,
     pool: &mut PtPool,
 ) -> (u64, u64, u64) {
-    // 1. Program IA32_PAT (PAT0=WB, PAT1=WC, PAT3=UC) per Intel SDM Vol 3A §12.12.4:
-    //    IF=0, wbinvd -> CR0.CD=1,NW=0 -> wbinvd -> flush TLBs -> wrmsr(PAT) -> wbinvd -> flush TLBs -> CR0.CD=0,NW=0
+    let info = crate::types::boot_info();
+    let pe = crate::types::boot_pe();
+    let acpi = crate::types::boot_acpi();
+    let fb_base = info.gop.fb_base.raw();
+    let fb_size = info.gop.fb_size;
+    // 1. Program IA32_PAT (PAT0=WB, PAT1=WC, PAT3=UC) per Intel SDM Vol 3A §12.12.4
     let cr0_saved = read_cr0();
-    let cr4_no_pge_pre = read_cr4() & !(1u64 << 7);
-    write_cr4(cr4_no_pge_pre);
+    write_cr4(read_cr4() & !(1u64 << 7));
     let cur_cr3 = read_cr3();
     wbinvd();
     write_cr0((cr0_saved | (1u64 << 30)) & !(1u64 << 29));
@@ -385,287 +487,83 @@ pub(crate) unsafe fn setup_m2b_paging_and_pat(
     write_cr3(cur_cr3);
     write_cr0(cr0_saved & !((1u64 << 30) | (1u64 << 29)));
     wbinvd();
-    let pat_rb = rdmsr(0x277);
-    if pat_rb != PAT_CREATEOS_V2 {
-        serial_str("FATAL: IA32_PAT readback mismatch got=");
-        serial_hex(pat_rb);
-        serial_str("\n");
-        maybe_qemu_shutdown();
-        halt_forever();
+    if rdmsr(0x277) != PAT_CREATEOS_V2 {
+        fatal_halt("FATAL: IA32_PAT readback mismatch\n");
     }
 
     // 2. Wire PML4[0] -> PDPT, PDPT[0..36] -> PD_LOW[0..36], and optional PDPT[fb_gi] -> PD_FB
     let pml4_ptr = ptr::addr_of_mut!(PML4);
     let pdpt_ptr = ptr::addr_of_mut!(PDPT);
-    let fb_gi = if fb_base != 0 && fb_size != 0 && fb_base < MAX_PHYS_ADDR {
-        pdpt_index(fb_base)
-    } else {
-        usize::MAX
-    };
+    let gop_plan = compute_gop_split_plan_pure(fb_base, fb_size, LOW_GIB_COUNT);
+    let fb_gi = gop_plan.fb_gi;
+    *(*pml4_ptr).0.as_mut_ptr().add(0) = encode_link_or_halt(pdpt_ptr as u64);
 
-    *(*pml4_ptr).0.as_mut_ptr().add(0) = match encode_table_link(pdpt_ptr as u64) {
-        Some(v) => v,
-        None => fatal_halt("FATAL: encode_table_link(PDPT) failed\n"),
-    };
-
-    // Populate 0..36 GiB with 2 MiB leaves (WB for RAM, UC for full 2 MiB ECAM chunks, WC for full 2 MiB FB chunks)
     let mut gi = 0usize;
     while gi < LOW_GIB_COUNT {
         let pd = (ptr::addr_of_mut!(PD_LOW) as *mut PageTable).add(gi);
-        *(*pdpt_ptr).0.as_mut_ptr().add(gi) = match encode_table_link(pd as u64) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: encode_table_link(PD_LOW) failed\n"),
-        };
-        let mut di = 0usize;
-        while di < 512 {
-            let pa_2m = ((gi as u64) << 30).wrapping_add((di as u64) << 21);
-            let mt = if acpi.ecam_base != 0
-                && pa_2m >= acpi.ecam_base
-                && pa_2m < acpi.ecam_base.wrapping_add(ECAM_SIZE_256M)
-            {
-                MemType::Uc
-            } else if fb_base != 0
-                && fb_size != 0
-                && pa_2m >= fb_base
-                && pa_2m.wrapping_add(PAGE_SIZE_2M) <= fb_base.wrapping_add(fb_size)
-            {
-                MemType::Wc
-            } else {
-                MemType::Wb
-            };
-            *(*pd).0.as_mut_ptr().add(di) = match encode_leaf_2m(pa_2m, PageRights::ReadWrite, mt) {
-                Some(v) => v,
-                None => fatal_halt("FATAL: encode_leaf_2m(PD_LOW) failed\n"),
-            };
-            di = di.wrapping_add(1);
-        }
+        *(*pdpt_ptr).0.as_mut_ptr().add(gi) = encode_link_or_halt(pd as u64);
+        fill_pd_2m(pd, gi, acpi.ecam_base, fb_base, fb_size, false);
         gi = gi.wrapping_add(1);
     }
 
-    // If GOP framebuffer sits >= 36 GiB (e.g., MSI Stealth 16 at 256 GiB = 0x40_0000_0000), map its 1 GiB slot!
-    if fb_gi != usize::MAX && fb_gi >= LOW_GIB_COUNT && fb_gi < 512 {
+    if gop_plan.valid && gop_plan.is_high_fb {
         let pd_fb = ptr::addr_of_mut!(PD_FB);
-        *(*pdpt_ptr).0.as_mut_ptr().add(fb_gi) = match encode_table_link(pd_fb as u64) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: encode_table_link(PD_FB) failed\n"),
-        };
-        let mut di = 0usize;
-        while di < 512 {
-            let pa_2m = ((fb_gi as u64) << 30).wrapping_add((di as u64) << 21);
-            let e = if pa_2m >= fb_base
-                && pa_2m.wrapping_add(PAGE_SIZE_2M) <= fb_base.wrapping_add(fb_size)
-            {
-                match encode_leaf_2m(pa_2m, PageRights::ReadWrite, MemType::Wc) {
-                    Some(v) => v,
-                    None => fatal_halt("FATAL: encode_leaf_2m(PD_FB WC) failed\n"),
-                }
-            } else {
-                match encode_leaf_2m(pa_2m, PageRights::Unmapped, MemType::Wb) {
-                    Some(v) => v,
-                    None => fatal_halt("FATAL: encode_leaf_2m(PD_FB 0) failed\n"),
-                }
-            };
-            *(*pd_fb).0.as_mut_ptr().add(di) = e;
-            di = di.wrapping_add(1);
-        }
+        *(*pdpt_ptr).0.as_mut_ptr().add(fb_gi) = encode_link_or_halt(pd_fb as u64);
+        fill_pd_2m(pd_fb, fb_gi, 0, fb_base, fb_size, true);
     }
 
-    // 3. Split fine-grained regions into 4 KiB PTs:
-    //    - Our kernel PE image (enforces true RX on .text, RO on .rdata/.pdata, RW on .data/.bss)
-    //    - MMIO pages (LAPIC, IOAPIC, DMAR0, DMAR1) -> UC
-    //    - GOP framebuffer start & end boundary 2 MiB regions -> exact WC 4 KiB pages
-    if !split_range_to_4k(
-        pe.image_base,
-        pe.image_end.wrapping_sub(pe.image_base),
-        fb_gi,
-        fb_base,
-        fb_size,
-        lapic_base,
-        acpi.ioapic_base,
-        acpi.ecam_base,
-        acpi.dmar0_base,
-        acpi.dmar1_base,
-        pe,
-        pool,
-    ) {
-        fatal_halt("FATAL: failed to split kernel PE image into 4 KiB PTs\n");
-    }
-
-    let mmio_pages = [lapic_base, acpi.ioapic_base, acpi.dmar0_base, acpi.dmar1_base];
-    let mut mi = 0usize;
-    while mi < 4 {
-        let mpa = *mmio_pages.as_ptr().add(mi);
-        if mpa != 0 {
-            if !split_range_to_4k(
-                mpa & !0xFFFu64,
-                PAGE_SIZE_4K,
-                fb_gi,
-                fb_base,
-                fb_size,
-                lapic_base,
-                acpi.ioapic_base,
-                acpi.ecam_base,
-                acpi.dmar0_base,
-                acpi.dmar1_base,
-                pe,
-                pool,
-            ) {
-                fatal_halt("FATAL: failed to split MMIO page into 4 KiB PT\n");
-            }
-        }
-        mi = mi.wrapping_add(1);
-    }
-
-    // Phase 0 H3 hardware fix: map TCG TPM 2.0 CRB MMIO locality pages 0..4
-    // (`0xFED4_0000..0xFED4_5000`) explicitly as uncached (`MemType::Uc`, `XD=1`, `RW`)
-    // BEFORE Step 5's Verus `ptable::audit_leaf_entry` sweep (0 extra PT_POOL slots
-    // whenever `ioapic_base` already split `[0xFEC0_0000..0xFEE0_0000)`!).
+    // 3. Split fine-grained regions into 4 KiB PTs (PE image, MMIO, TPM2, GOP boundaries)
     const TPM2_MMIO_BASE: u64 = 0xFED4_0000;
-    if !split_range_to_4k(
-        TPM2_MMIO_BASE,
-        5 * PAGE_SIZE_4K,
-        fb_gi,
-        fb_base,
-        fb_size,
-        lapic_base,
-        acpi.ioapic_base,
-        acpi.ecam_base,
-        acpi.dmar0_base,
-        acpi.dmar1_base,
-        pe,
-        pool,
-    ) {
-        fatal_halt("FATAL: failed to split TPM2 MMIO 0xFED4_0000 into 4 KiB PT\n");
-    }
-    let mut loc = 0u64;
-    while loc < 5 {
-        let pa = TPM2_MMIO_BASE.wrapping_add(loc.wrapping_mul(PAGE_SIZE_4K));
-        let uc_pte = match encode_leaf_4k(pa, PageRights::ReadWrite, MemType::Uc) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: encode_leaf_4k(TPM2 MMIO UC) failed\n"),
-        };
-        match lookup_pte_4k(pa) {
-            Some(p) => ptr::write_volatile(p, uc_pte),
-            None => fatal_halt("FATAL: TPM2 MMIO page missing 4 KiB PTE\n"),
-        }
-        loc = loc.wrapping_add(1);
+    let splits: [(u64, u64); 8] = [
+        (pe.image_base, pe.image_end.wrapping_sub(pe.image_base)),
+        (lapic_base & !0xFFFu64, if lapic_base != 0 { PAGE_SIZE_4K } else { 0 }),
+        (acpi.ioapic_base & !0xFFFu64, if acpi.ioapic_base != 0 { PAGE_SIZE_4K } else { 0 }),
+        (acpi.dmar0_base & !0xFFFu64, if acpi.dmar0_base != 0 { PAGE_SIZE_4K } else { 0 }),
+        (acpi.dmar1_base & !0xFFFu64, if acpi.dmar1_base != 0 { PAGE_SIZE_4K } else { 0 }),
+        (TPM2_MMIO_BASE, 5 * PAGE_SIZE_4K),
+        (fb_base, if gop_plan.valid && gop_plan.start_unaligned { PAGE_SIZE_4K } else { 0 }),
+        (gop_plan.last_page, if gop_plan.valid && gop_plan.end_unaligned { PAGE_SIZE_4K } else { 0 }),
+    ];
+    split_ranges_or_halt(&splits, fb_gi, lapic_base, pool);
+
+    // Phase 0 H3: map TCG TPM 2.0 CRB MMIO locality pages 0..4 explicitly UC
+    static TPM_LOC_COUNT: u64 = 5;
+    let tpm_n = ptr::read_volatile(ptr::addr_of!(TPM_LOC_COUNT));
+    let mut ti = 0u64;
+    while ti < tpm_n {
+        write_4k_leaf_or_halt(TPM2_MMIO_BASE.wrapping_add(ti << 12), PageRights::ReadWrite, MemType::Uc);
+        ti = ti.wrapping_add(1);
     }
 
-    if fb_base != 0 && fb_size != 0 && fb_base < MAX_PHYS_ADDR {
-        let fb_end = fb_base.wrapping_add(fb_size);
-        let start_unaligned = (fb_base & (PAGE_SIZE_2M - 1)) != 0 || fb_size < PAGE_SIZE_2M;
-        let end_unaligned = (fb_end & (PAGE_SIZE_2M - 1)) != 0;
-        if start_unaligned {
-            if !split_range_to_4k(
-                fb_base,
-                PAGE_SIZE_4K,
-                fb_gi,
-                fb_base,
-                fb_size,
-                lapic_base,
-                acpi.ioapic_base,
-                acpi.ecam_base,
-                acpi.dmar0_base,
-                acpi.dmar1_base,
-                pe,
-                pool,
-            ) {
-                fatal_halt("FATAL: failed to split GOP start boundary\n");
-            }
-            if fb_gi != usize::MAX && fb_gi >= LOW_GIB_COUNT {
-                // Unmap any unbacked prefix `[align_down_2m(fb_base), align_down_4k(fb_base))` in high PD_FB (P=0)
-                let mut pre_va = fb_base & !(PAGE_SIZE_2M - 1);
-                let pre_end = fb_base & !0xFFFu64;
-                while pre_va < pre_end {
-                    if let Some(p) = lookup_pte_4k(pre_va) {
-                        ptr::write_volatile(p, 0);
-                    }
-                    pre_va = pre_va.wrapping_add(PAGE_SIZE_4K);
-                }
-            }
-        }
-        if end_unaligned {
-            let last_page = fb_end.wrapping_sub(1) & !0xFFFu64;
-            if !split_range_to_4k(
-                last_page,
-                PAGE_SIZE_4K,
-                fb_gi,
-                fb_base,
-                fb_size,
-                lapic_base,
-                acpi.ioapic_base,
-                acpi.ecam_base,
-                acpi.dmar0_base,
-                acpi.dmar1_base,
-                pe,
-                pool,
-            ) {
-                fatal_halt("FATAL: failed to split GOP end boundary\n");
-            }
-            // LOW-4: Unmap the unbacked tail `[align_up_4k(fb_end), align_up_2m(fb_end))` (P=0)
-            let mut tail_va = last_page.wrapping_add(PAGE_SIZE_4K);
-            let tail_end = (fb_end.wrapping_add(PAGE_SIZE_2M - 1)) & !(PAGE_SIZE_2M - 1);
-            while tail_va < tail_end {
-                if let Some(p) = lookup_pte_4k(tail_va) {
-                    ptr::write_volatile(p, 0);
-                }
-                tail_va = tail_va.wrapping_add(PAGE_SIZE_4K);
-            }
-        }
+    if gop_plan.valid {
+        unmap_4k_range(gop_plan.pre_start, gop_plan.pre_end);
+        unmap_4k_range(gop_plan.tail_start, gop_plan.tail_end);
     }
 
     // M3: Unmap physical page 0 (0x0000..0x1000, P=0) so any kernel NULL deref immediately #PFs!
-    match ensure_split_pt(0, fb_gi, fb_base, fb_size, lapic_base, acpi.ioapic_base, acpi.ecam_base, acpi.dmar0_base, acpi.dmar1_base, pe, pool) {
+    match ensure_split_pt(0, fb_gi, lapic_base, pool) {
         Some(pt0) => ptr::write_volatile((*pt0).0.as_mut_ptr().add(0), 0),
         None => fatal_halt("FATAL: failed to split NULL guard page 0\n"),
     }
-    // 4. Unmap the 4 KiB guard pages directly below KSTACK + IST1..3 stacks (P=0!)
-    let stack_guards = [
-        ptr::addr_of!(KSTACK_GUARDED.guard) as u64,
-        ptr::addr_of!(IST1_GUARDED.guard) as u64,
-        ptr::addr_of!(IST2_GUARDED.guard) as u64,
-        ptr::addr_of!(IST3_GUARDED.guard) as u64,
-    ];
-    let mut ig = 0usize;
-    while ig < 4 {
-        let gva = *stack_guards.as_ptr().add(ig);
-        let unmapped = match encode_leaf_4k(gva, PageRights::Unmapped, MemType::Wb) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: encode_leaf_4k(guard) failed\n"),
-        };
-        match lookup_pte_4k(gva) {
-            Some(p) => ptr::write_volatile(p, unmapped),
-            None => fatal_halt("FATAL: stack guard page missing 4 KiB PTE\n"),
-        }
-        ig = ig.wrapping_add(1);
-    }
 
-    // 4b. Seal dedicated 4 KiB KPTI GDT/TSS/CR3 and IDT pages as S_RO (Read-Only, XD=1)!
-    let ro_tables = [ptr::addr_of!(KPTI_GDT_PAGE) as u64, ptr::addr_of!(KPTI_IDT_PAGE) as u64];
-    let mut rt = 0usize;
-    while rt < 2 {
-        let tva = *ro_tables.as_ptr().add(rt);
-        let ro_pte = match encode_leaf_4k(tva, PageRights::ReadOnly, MemType::Wb) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: encode_leaf_4k(GDT/IDT S_RO) failed\n"),
-        };
-        match lookup_pte_4k(tva) {
-            Some(p) => ptr::write_volatile(p, ro_pte),
-            None => fatal_halt("FATAL: GDT/IDT page missing 4 KiB PTE\n"),
-        }
-        rt = rt.wrapping_add(1);
-    }
+    // 4. Unmap stack guard pages & seal KPTI GDT/IDT pages S_RO
+    let kpti_seals: [(u64, PageRights, MemType); 6] = [
+        (ptr::addr_of!(KSTACK_GUARDED.guard) as u64, PageRights::Unmapped, MemType::Wb),
+        (ptr::addr_of!(IST1_GUARDED.guard) as u64, PageRights::Unmapped, MemType::Wb),
+        (ptr::addr_of!(IST2_GUARDED.guard) as u64, PageRights::Unmapped, MemType::Wb),
+        (ptr::addr_of!(IST3_GUARDED.guard) as u64, PageRights::Unmapped, MemType::Wb),
+        (ptr::addr_of!(KPTI_GDT_PAGE) as u64, PageRights::ReadOnly, MemType::Wb),
+        (ptr::addr_of!(KPTI_IDT_PAGE) as u64, PageRights::ReadOnly, MemType::Wb),
+    ];
+    write_4k_leaves_slice(&kpti_seals);
 
     // 4c. Cross-audit critical sealed pages against Verus-proved cap_pt::RegionList!
     let cap_audited = audit_cap_pt_critical_pages(lapic_base);
 
     // Verify dedicated Hardware-Wall pages each have 4 KiB PTEs
-    let block_phys = ptr::addr_of!(BLOCK_CODE_PAGE) as u64;
-    let col_a_phys = ptr::addr_of!(COL_A_PAGE) as u64;
-    let col_b_phys = ptr::addr_of!(COL_B_PAGE) as u64;
-    if lookup_pte_4k(block_phys).is_none()
-        || lookup_pte_4k(col_a_phys).is_none()
-        || lookup_pte_4k(col_b_phys).is_none()
+    if lookup_pte_4k(ptr::addr_of!(BLOCK_CODE_PAGE) as u64).is_none()
+        || lookup_pte_4k(ptr::addr_of!(COL_A_PAGE) as u64).is_none()
+        || lookup_pte_4k(ptr::addr_of!(COL_B_PAGE) as u64).is_none()
     {
         fatal_halt("FATAL: Hardware-Wall 4 KiB pages missing 4 KiB PTEs\n");
     }
@@ -683,19 +581,14 @@ pub(crate) unsafe fn setup_m2b_paging_and_pat(
                 if (pde & PTE_P) != 0 {
                     let base_2m = ((g as u64) << 30).wrapping_add((d as u64) << 21);
                     if (pde & PTE_PS) != 0 {
-                        if !audit_leaf_entry(base_2m, true, pde) {
-                            fatal_halt("FATAL: 2M leaf failed Verus audit_leaf_entry\n");
-                        }
+                        audit_leaf_or_halt(base_2m, true, pde);
                         audited_leaves = audited_leaves.wrapping_add(1);
                     } else {
                         let pt = (pde & PHYS_ADDR_MASK_4K) as *const PageTable;
                         let mut t = 0usize;
                         while t < 512 {
                             let pte = *(*pt).0.as_ptr().add(t);
-                            let expected_4k = base_2m.wrapping_add((t as u64) << 12);
-                            if !audit_leaf_entry(expected_4k, false, pte) {
-                                fatal_halt("FATAL: 4K leaf failed Verus audit_leaf_entry\n");
-                            }
+                            audit_leaf_or_halt(base_2m.wrapping_add((t as u64) << 12), false, pte);
                             audited_leaves = audited_leaves.wrapping_add(1);
                             t = t.wrapping_add(1);
                         }
@@ -708,25 +601,16 @@ pub(crate) unsafe fn setup_m2b_paging_and_pat(
     }
 
     // 6. Verify active stack is inside 0..LOW_GIB_COUNT before CR3 switch (L6)
-    let cur_rsp = read_rsp();
-    if cur_rsp >= ((LOW_GIB_COUNT as u64) << 30) {
-        serial_str("FATAL: UEFI stack above static 0..36 GiB identity map rsp=");
-        serial_hex(cur_rsp);
-        serial_str("\n");
-        maybe_qemu_shutdown();
-        halt_forever();
+    if !validate_stack_below_low_gib_pure(read_rsp(), LOW_GIB_COUNT as u64) {
+        fatal_halt("FATAL: UEFI stack above static 0..36 GiB identity map\n");
     }
     // Clear CR4.PGE -> Load CR3 -> Lock & Verify CR0.WP=1 and EFER.NXE=1
-    let cr4_no_pge = read_cr4() & !(1u64 << 7);
-    write_cr4(cr4_no_pge);
+    write_cr4(read_cr4() & !(1u64 << 7));
     let pml4_phys = pml4_ptr as u64;
     (*ptr::addr_of_mut!(KPTI_GDT_PAGE)).kernel_cr3 = pml4_phys;
     write_cr3(pml4_phys);
-    let cr0_wp = read_cr0() | (1u64 << 16);
-    write_cr0(cr0_wp);
-    let cr0_rb = read_cr0();
-    let efer_rb = rdmsr(0xC000_0080);
-    if (cr0_rb & (1u64 << 16)) == 0 || (efer_rb & (1u64 << 11)) == 0 {
+    write_cr0(read_cr0() | (1u64 << 16));
+    if (read_cr0() & (1u64 << 16)) == 0 || (rdmsr(0xC000_0080) & (1u64 << 11)) == 0 {
         fatal_halt("FATAL: CR0.WP or EFER.NXE not locked after CR3 switch\n");
     }
 
@@ -1211,10 +1095,12 @@ pub(crate) unsafe fn seal_upper_kernel_pts_ro() -> u64 {
         ptr::addr_of!(PDPT) as u64,
         ptr::addr_of!(PD_FB) as u64,
     ];
+    static FIXED_KPT_LEN: usize = 3;
+    let n_fixed = ptr::read_volatile(ptr::addr_of!(FIXED_KPT_LEN));
     let mut i = 0usize;
-    while i < 3 {
+    while i < n_fixed {
         let pa = *fixed.as_ptr().add(i);
-        let ro_pte = match encode_leaf_4k(pa, PageRights::ReadOnly, MemType::Wb) {
+        let ro_pte = match hw_seal_v2::pt_encode_leaf_pure(pa, false, hw_seal_v2::PTE_RIGHT_RO, hw_seal_v2::MEMTYPE_WB) {
             Some(v) => v,
             None => fatal_halt("FATAL: encode_leaf_4k(upper KPT S_RO) failed\n"),
         };
@@ -1227,7 +1113,7 @@ pub(crate) unsafe fn seal_upper_kernel_pts_ro() -> u64 {
     let mut gi = 0usize;
     while gi < LOW_GIB_COUNT {
         let pa = (ptr::addr_of!(PD_LOW) as *const PageTable).add(gi) as u64;
-        let ro_pte = match encode_leaf_4k(pa, PageRights::ReadOnly, MemType::Wb) {
+        let ro_pte = match hw_seal_v2::pt_encode_leaf_pure(pa, false, hw_seal_v2::PTE_RIGHT_RO, hw_seal_v2::MEMTYPE_WB) {
             Some(v) => v,
             None => fatal_halt("FATAL: encode_leaf_4k(PD_LOW S_RO) failed\n"),
         };
@@ -1308,13 +1194,25 @@ pub(crate) unsafe fn gdt_sro_pte_and_va() -> (u64, u64) {
 }
 
 #[inline(never)]
+unsafe fn check_cr3_link_or_halt(e: u64) {
+    if !hw_seal_v2::pt_audit_cr3_link_pure(e) {
+        fatal_halt("FATAL: kernel CR3 sweep rejected link\n");
+    }
+}
+
+#[inline(never)]
+unsafe fn check_cr3_leaf_or_halt(pte: u64, va: u64, is_2m: bool, allow_exec: bool) {
+    if !hw_seal_v2::pt_audit_cr3_leaf_pure(pte, va, is_2m, allow_exec) {
+        fatal_halt("FATAL: kernel CR3 sweep rejected leaf\n");
+    }
+}
+
 #[inline(never)]
 pub(crate) unsafe fn sweep_kernel_cr3_common(
     pe: &PeLayout,
     acpi: &AcpiInfo,
 ) -> KernelPtSweepReport {
-    let pml4_pa = read_cr3() & PHYS_ADDR_MASK_4K;
-    let pml4_p = pml4_pa as *const PageTable;
+    let pml4_p = (read_cr3() & PHYS_ADDR_MASK_4K) as *const PageTable;
     let mut leaves_2m = 0u64;
     let mut leaves_4k = 0u64;
     let mut exec_4k = 0u64;
@@ -1323,17 +1221,13 @@ pub(crate) unsafe fn sweep_kernel_cr3_common(
     while i4 < 512 {
         let e4 = ptr::read_volatile((*pml4_p).0.as_ptr().add(i4));
         if e4 != 0 {
-            if !audit_kernel_cr3_link(e4) {
-                fatal_halt("FATAL: kernel CR3 exhaustive sweep rejected PML4 link\n");
-            }
+            check_cr3_link_or_halt(e4);
             let pdpt_p = (e4 & PHYS_ADDR_MASK_4K) as *const PageTable;
             let mut i3 = 0usize;
             while i3 < 512 {
                 let e3 = ptr::read_volatile((*pdpt_p).0.as_ptr().add(i3));
                 if e3 != 0 {
-                    if !audit_kernel_cr3_link(e3) {
-                        fatal_halt("FATAL: kernel CR3 exhaustive sweep rejected PDPT link\n");
-                    }
+                    check_cr3_link_or_halt(e3);
                     let pd_p = (e3 & PHYS_ADDR_MASK_4K) as *const PageTable;
                     let mut i2 = 0usize;
                     while i2 < 512 {
@@ -1341,14 +1235,10 @@ pub(crate) unsafe fn sweep_kernel_cr3_common(
                         if e2 != 0 {
                             let va_2m = ((i4 as u64) << 39) | ((i3 as u64) << 30) | ((i2 as u64) << 21);
                             if (e2 & PTE_PS) != 0 {
-                                if !audit_kernel_cr3_leaf(e2, va_2m, true, false) {
-                                    fatal_halt("FATAL: kernel CR3 exhaustive sweep rejected 2M leaf\n");
-                                }
+                                check_cr3_leaf_or_halt(e2, va_2m, true, false);
                                 leaves_2m = leaves_2m.wrapping_add(1);
                             } else {
-                                if !audit_kernel_cr3_link(e2) {
-                                    fatal_halt("FATAL: kernel CR3 exhaustive sweep rejected PD link\n");
-                                }
+                                check_cr3_link_or_halt(e2);
                                 let pt_p = (e2 & PHYS_ADDR_MASK_4K) as *const PageTable;
                                 let mut i1 = 0usize;
                                 while i1 < 512 {
@@ -1356,9 +1246,7 @@ pub(crate) unsafe fn sweep_kernel_cr3_common(
                                     if pte != 0 {
                                         let va_4k = va_2m | ((i1 as u64) << 12);
                                         let allow_exec = matches!(pe_page_rights(pe, va_4k), Some(PageRights::ReadExec));
-                                        if !audit_kernel_cr3_leaf(pte, va_4k, false, allow_exec) {
-                                            fatal_halt("FATAL: kernel CR3 exhaustive sweep rejected 4K leaf\n");
-                                        }
+                                        check_cr3_leaf_or_halt(pte, va_4k, false, allow_exec);
                                         if (pte & (1u64 << 63)) == 0 {
                                             exec_4k = exec_4k.wrapping_add(1);
                                         }
@@ -1377,54 +1265,52 @@ pub(crate) unsafe fn sweep_kernel_cr3_common(
         i4 = i4.wrapping_add(1);
     }
 
-    if exec_4k == 0 || leaves_4k == 0 {
-        fatal_halt("FATAL: kernel CR3 exhaustive sweep vacuous (0 executable or 4K leaves)\n");
-    }
-
-    // Explicit unmap & S_RO security assertions on critical hardware / descriptor pages!
-    // Verify EVERY 2 MiB slot across the entire 256 MiB ECAM window is unmapped (P=0)!
     if acpi.ecam_base != 0 {
         let mut ecam_pa = acpi.ecam_base & !(PAGE_SIZE_2M.wrapping_sub(1));
         let ecam_end = acpi.ecam_base.wrapping_add(ECAM_SIZE_256M);
         while ecam_pa < ecam_end {
-            assert_kernel_page_unmapped(ecam_pa, "FATAL: Kernel CR3 sweep found ECAM 2 MiB page still mapped\n");
+            assert_kernel_page_unmapped(ecam_pa, "FATAL: ECAM still mapped\n");
             ecam_pa = ecam_pa.wrapping_add(PAGE_SIZE_2M);
         }
     }
-    assert_kernel_page_unmapped(acpi.dmar0_base, "FATAL: final Kernel CR3 sweep found DMAR0 still mapped\n");
-    assert_kernel_page_unmapped(acpi.dmar1_base, "FATAL: final Kernel CR3 sweep found DMAR1 still mapped\n");
-    assert_kernel_page_sro(ptr::addr_of!(KPTI_GDT_PAGE) as u64, "FATAL: KPTI_GDT_PAGE not S_RO\n");
-    assert_kernel_page_sro(ptr::addr_of!(KPTI_IDT_PAGE) as u64, "FATAL: KPTI_IDT_PAGE not S_RO\n");
+    let unmapped_vas: [u64; 6] = [
+        acpi.dmar0_base,
+        acpi.dmar1_base,
+        ptr::addr_of!(KSTACK_GUARDED.guard) as u64,
+        ptr::addr_of!(IST1_GUARDED.guard) as u64,
+        ptr::addr_of!(IST2_GUARDED.guard) as u64,
+        ptr::addr_of!(IST3_GUARDED.guard) as u64,
+    ];
+    assert_pages_unmapped_slice(&unmapped_vas);
+    match lookup_pte_4k(0) {
+        Some(p) if (ptr::read_volatile(p) & PTE_P) == 0 => {}
+        _ => fatal_halt("FATAL: NULL guard page 0 mapped in Kernel CR3 sweep\n"),
+    }
+
+    let sro_vas: [u64; 5] = [
+        ptr::addr_of!(KPTI_GDT_PAGE) as u64,
+        ptr::addr_of!(KPTI_IDT_PAGE) as u64,
+        ptr::addr_of!(PML4) as u64,
+        ptr::addr_of!(PDPT) as u64,
+        ptr::addr_of!(PD_FB) as u64,
+    ];
+    assert_pages_sro_slice(&sro_vas);
     let vtd_pages = vtd_ro_page_addrs();
     let mut vp = 0usize;
     while vp < crate::iommu::vtd_ro_count() {
         assert_kernel_page_sro(*vtd_pages.as_ptr().add(vp), "FATAL: VT-d table page not S_RO\n");
         vp = vp.wrapping_add(1);
     }
-    // Verify NULL guard page 0 and all 4 Ring-0 stack guard pages remain unmapped (P=0).
-    match lookup_pte_4k(0) {
-        Some(p) if (ptr::read_volatile(p) & PTE_P) == 0 => {}
-        _ => fatal_halt("FATAL: NULL guard page 0 mapped in Kernel CR3 sweep\n"),
-    }
-    assert_kernel_page_unmapped(ptr::addr_of!(KSTACK_GUARDED.guard) as u64, "FATAL: KSTACK_GUARDED.guard mapped\n");
-    assert_kernel_page_unmapped(ptr::addr_of!(IST1_GUARDED.guard) as u64, "FATAL: IST1_GUARDED.guard mapped\n");
-    assert_kernel_page_unmapped(ptr::addr_of!(IST2_GUARDED.guard) as u64, "FATAL: IST2_GUARDED.guard mapped\n");
-    assert_kernel_page_unmapped(ptr::addr_of!(IST3_GUARDED.guard) as u64, "FATAL: IST3_GUARDED.guard mapped\n");
-
-    // Verify all 39 upper Kernel CR3 page-table pages (PML4, PDPT, PD_LOW[0..36], PD_FB) are S_RO!
-    let mut kpt_upper_ro = 0u64;
-    assert_kernel_page_sro(ptr::addr_of!(PML4) as u64, "FATAL: Kernel PML4 not S_RO\n");
-    kpt_upper_ro = kpt_upper_ro.wrapping_add(1);
-    assert_kernel_page_sro(ptr::addr_of!(PDPT) as u64, "FATAL: Kernel PDPT not S_RO\n");
-    kpt_upper_ro = kpt_upper_ro.wrapping_add(1);
-    assert_kernel_page_sro(ptr::addr_of!(PD_FB) as u64, "FATAL: Kernel PD_FB not S_RO\n");
-    kpt_upper_ro = kpt_upper_ro.wrapping_add(1);
+    let mut kpt_upper_ro = 3u64;
     let mut ugi = 0usize;
     while ugi < LOW_GIB_COUNT {
         let pa = (ptr::addr_of!(PD_LOW) as *const PageTable).add(ugi) as u64;
         assert_kernel_page_sro(pa, "FATAL: Kernel PD_LOW page not S_RO\n");
         kpt_upper_ro = kpt_upper_ro.wrapping_add(1);
         ugi = ugi.wrapping_add(1);
+    }
+    if !validate_kernel_sweep_summary_pure(leaves_2m, leaves_4k, exec_4k, kpt_upper_ro, LOW_GIB_COUNT as u64) {
+        fatal_halt("FATAL: kernel CR3 exhaustive sweep summary invalid\n");
     }
 
     KernelPtSweepReport {

@@ -25,7 +25,7 @@ use crate::runner::{
     run_command_with_timeout, try_restore_cache_ex, VerusRunResult,
 };
 use crate::sha256::{digest_to_key, sha256_bytes, to_hex};
-use crate::{ISA_V3_DEPS, OPS_V3_DEPS, CTRL_V3_DEPS, SEM_V3_DEPS, VALIDATOR_V2_DEPS, ISA_V2_DEPS, OPS_V2_DEPS, enforce_cost, run_parallel_batch, Base12Snapshot, ProofSnapshot, GEOM_V2_DEPS, CACHE_V2_DEPS, PUB_V2_DEPS, SYS_V2_DEPS, SYS_THM_V2_DEPS, RW2_DEPS, SYS_V1_DEPS};
+use crate::{ISA_V3_DEPS, OPS_V3_DEPS, CTRL_V3_DEPS, SEM_V3_DEPS, VALIDATOR_V2_DEPS, ISA_V2_DEPS, OPS_V2_DEPS, enforce_cost, run_parallel_batch, Base12Snapshot, ProofSnapshot, GEOM_V2_DEPS, CACHE_V2_DEPS, PUB_V2_DEPS, SYS_V2_DEPS, SYS_THM_V2_DEPS, SESSION_V2_DEPS, RW2_DEPS, SYS_V1_DEPS};
 
 // Reuse the oracle's chunk reader. Only parse literal u8 fixtures from
 // the kernel, so the witness never executes kernel source as host Rust.
@@ -147,7 +147,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 103] = [
+const CANARIES: [Canary; 106] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -916,6 +916,21 @@ const CANARIES: [Canary; 103] = [
         name: "P5-N3", krate: "sys_theorem_v2", deps: SYS_THM_V2_DEPS, scope: None,
         target: "verify_workstation_posture_pure", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("verify_workstation_posture_pure", "|| (s.nvme_read_only_mode && s.nvme_writes_issued != 0u64)", "|| false")],
+    },
+    Canary {
+        name: "P6-N1", krate: "hw_seal_v2", deps: &[], scope: None,
+        target: "validate_igpu_rmrr_2m_pure", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("validate_igpu_rmrr_2m_pure", "if (rb & PAGE_MASK_2M) != 0u64 || (r_end & PAGE_MASK_2M) != 0u64 {", "if false {")],
+    },
+    Canary {
+        name: "P6-N2", krate: "hw_seal_v2", deps: &[], scope: None,
+        target: "compute_nvme_slpt_plan_pure", diagnostic: "postcondition not satisfied", auxiliary: 3,
+        edits: &[("compute_nvme_slpt_plan_pure", "if stop_g - start_g > 1u64 {", "if false {")],
+    },
+    Canary {
+        name: "P6-N3", krate: "session_v2", deps: SESSION_V2_DEPS, scope: None,
+        target: "on_physical_super_l", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("on_physical_super_l", "if !origin.is_physical() {", "if false {")],
     },
 ];
 
@@ -2784,6 +2799,265 @@ fn run_temp_tests(
             return Err("FAIL [G5c-N16 Micro-asmrefine]: dropped CR3 TLB flush in execute_prod_revoke_barrier was NOT caught!".into());
         }
         println!("  PASS [Micro-asmrefine G5c-N14/N15/N16] Z3 QF_BV proved Phase 5 controls unsat and rejected dropped W^X jns, TrustedBar y>=35 tamper, & missing CR3 TLB flush.");
+
+        // Phase 6 Z3 `QF_BV` `Micro-asmrefine` positive + negative controls (`G5c-N17`, `G5c-N18`, `G5c-N19`, `G5c-N20`)!
+        let mref_p6_map = concat!(
+            "Preferred load address is 0000000140000000\n",
+            " 0001:00001000       hal_explicit_zero          0000000140001000 f\n",
+            " 0001:00001100       hal_scrub_stack_below      0000000140001100 f\n",
+            " 0001:00001200       ct_eq_32                   0000000140001200 f\n",
+            " 0001:00001300       ct_eq_16                   0000000140001300 f\n",
+            " 0001:00001400       _RNvNtCs0_10kernel_hal3cpu14verw_mds_clear 0000000140001400 f\n",
+            " 0001:00001420       _RNvCs0_6sha25612sha256_bytes 0000000140001420 f\n",
+            " 0001:00001440       _RNvNtCs0_10kernel_hal3cpu10fatal_halt 0000000140001440 f\n",
+            " 0001:00001460       memset                     0000000140001460 f\n",
+            " 0001:00001500       _RNvNtCs0_10kernel_hal9prod_kpti21reset_prod_xsave_area 0000000140001500 f\n",
+            " 0001:00001600       _RNvNtCs0_10kernel_hal9prod_kpti22audit_prod_domain_pml4 0000000140001600 f\n",
+            " 0001:00001900       _RNvNtCs0_10kernel_hal9prod_kpti25present_prod_rect_clipped 0000000140001900 f\n",
+            " 0001:00001b00       _RNvNtCs0_10kernel_hal9prod_kpti27execute_prod_revoke_barrier 0000000140001b00 f\n",
+            " 0001:00001c00       _RNvNtCs0_10kernel_hal9prod_kpti33execute_prod_super_l_lock_barrier 0000000140001c00 f\n",
+            " 0001:00001e00       hal_verify_passphrase_ct   0000000140001e00 f\n",
+            " 0001:00002000       _RNvNtCs0_10kernel_hal3cpu22apply_t8_and_spec_ctrl 0000000140002000 f\n",
+            " 0001:00002200       _RNvNtCs0_10kernel_hal9prod_kpti17stage_prod_domain 0000000140002200 f\n",
+            " 0001:00002500       end_sentinel               0000000140002500 f\n",
+        );
+        let mref_p6_full = format!(
+            "{mref_p5_full}\
+              140001420: c3\tret\n\
+              140001440: 0f 0b\tud2\n\
+              140001460: c3\tret\n\
+              140001c00: b3 02\tmov\tbl, 0x2\n\
+              140001c02: 48 c7 05 00 00 00 00 00 00 00 00\tmov\tqword ptr [rip + 0x100], 0x0 # 0x1400c6010\n\
+              140001c0d: 48 3d 00 02 00 00\tcmp\trax, 0x200\n\
+              140001c13: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140106000\n\
+              140001c1a: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001c1f: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001c24: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140107000\n\
+              140001c2b: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001c30: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001c35: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140108000\n\
+              140001c3c: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001c41: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001c46: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140109000\n\
+              140001c4d: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001c52: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001c57: b9 03 00 00 00\tmov\tecx, 0x3\n\
+              140001c5c: e8 00 00 00 00\tcall\t0x140001500\n\
+              140001c61: 48 c7 05 00 00 00 00 00 00 00 00\tmov\tqword ptr [rip + 0x100], 0x0 # 0x1400ca010\n\
+              140001c6c: 48 3d 00 02 00 00\tcmp\trax, 0x200\n\
+              140001c72: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x14010a000\n\
+              140001c79: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001c7e: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001c83: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x14010b000\n\
+              140001c8a: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001c8f: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001c94: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x14010c000\n\
+              140001c9b: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001ca0: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001ca5: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x14010d000\n\
+              140001cac: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001cb1: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001cb6: b9 04 00 00 00\tmov\tecx, 0x4\n\
+              140001cbb: e8 00 00 00 00\tcall\t0x140001500\n\
+              140001cc0: 48 c7 05 00 00 00 00 00 00 00 00\tmov\tqword ptr [rip + 0x100], 0x0 # 0x1400ce010\n\
+              140001ccb: 48 3d 00 02 00 00\tcmp\trax, 0x200\n\
+              140001cd1: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x14010e000\n\
+              140001cd8: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001cdd: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001ce2: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x14010f000\n\
+              140001ce9: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001cee: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001cf3: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140110000\n\
+              140001cfa: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001cff: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001d04: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140111000\n\
+              140001d0b: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001d10: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001d15: b9 05 00 00 00\tmov\tecx, 0x5\n\
+              140001d1a: e8 00 00 00 00\tcall\t0x140001500\n\
+              140001d1f: 48 c7 05 00 00 00 00 00 00 00 00\tmov\tqword ptr [rip + 0x100], 0x0 # 0x1400d2010\n\
+              140001d2a: 48 3d 00 02 00 00\tcmp\trax, 0x200\n\
+              140001d30: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140112000\n\
+              140001d37: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001d3c: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001d41: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140113000\n\
+              140001d48: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001d4d: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001d52: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140114000\n\
+              140001d59: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001d5e: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001d63: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140115000\n\
+              140001d6a: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001d6f: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001d74: b9 06 00 00 00\tmov\tecx, 0x6\n\
+              140001d79: e8 00 00 00 00\tcall\t0x140001500\n\
+              140001d7e: 0f 20 d8\tmov\trax, cr3\n\
+              140001d81: 0f 22 d8\tmov\tcr3, rax\n\
+              140001d84: b9 49 00 00 00\tmov\tecx, 0x49\n\
+              140001d89: b8 01 00 00 00\tmov\teax, 0x1\n\
+              140001d8e: 31 d2\txor\tedx, edx\n\
+              140001d90: 0f 30\twrmsr\n\
+              140001d92: e8 00 00 00 00\tcall\t0x140001400\n\
+              140001d97: 0f ae f0\tmfence\n\
+              140001d9a: 48 8d 14 ff\tlea\trdx, [rdi + 8*rdi]\n\
+              140001d9e: 48 c1 e2 04\tshl\trdx, 0x4\n\
+              140001da2: 49 c1 e1 02\tshl\tr9, 0x2\n\
+              140001da6: 41 ba 24 00 00 00\tmov\tr10d, 0x24\n\
+              140001dac: 0f ae f8\tsfence\n\
+              140001daf: b9 03 00 00 00\tmov\tecx, 0x3\n\
+              140001db4: b2 01\tmov\tdl, 0x1\n\
+              140001db6: e8 00 00 00 00\tcall\t0x140001600\n\
+              140001dbb: b9 04 00 00 00\tmov\tecx, 0x4\n\
+              140001dc0: b2 01\tmov\tdl, 0x1\n\
+              140001dc2: e8 00 00 00 00\tcall\t0x140001600\n\
+              140001dc7: b9 05 00 00 00\tmov\tecx, 0x5\n\
+              140001dcc: b2 01\tmov\tdl, 0x1\n\
+              140001dce: e8 00 00 00 00\tcall\t0x140001600\n\
+              140001dd3: b9 06 00 00 00\tmov\tecx, 0x6\n\
+              140001dd8: b2 01\tmov\tdl, 0x1\n\
+              140001dda: e8 00 00 00 00\tcall\t0x140001600\n\
+              140001ddf: 48 85 c9\ttest\trcx, rcx\n\
+              140001de2: b3 01\tmov\tbl, 0x1\n\
+              140001de4: c3\tret\n\
+              140001e00: 48 83 f9 04\tcmp\trcx, 0x4\n\
+              140001e04: 48 83 fa 41\tcmp\trdx, 0x41\n\
+              140001e08: e8 00 00 00 00\tcall\t0x140001100\n\
+              140001e0d: 44 0f 43 c9\tcmovae\tr9d, ecx\n\
+              140001e11: 44 0f 43 c9\tcmovae\tr9d, ecx\n\
+              140001e15: 44 0f 43 c9\tcmovae\tr9d, ecx\n\
+              140001e19: 44 0f 43 c9\tcmovae\tr9d, ecx\n\
+              140001e1d: 49 83 f8 40\tcmp\tr8, 0x40\n\
+              140001e21: e8 00 00 00 00\tcall\t0x140001420\n\
+              140001e26: e8 00 00 00 00\tcall\t0x140001420\n\
+              140001e2b: 81 fd 00 10 00 00\tcmp\tebp, 0x1000\n\
+              140001e31: 48 8d 7c 24 48\tlea\trdi, [rsp + 0x48]\n\
+              140001e36: e8 00 00 00 00\tcall\t0x140001200\n\
+              140001e3b: 48 8d 4c 24 68\tlea\trcx, [rsp + 0x68]\n\
+              140001e40: ba 80 00 00 00\tmov\tedx, 0x80\n\
+              140001e45: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001e4a: 48 8d 8c 24 e8 00 00 00\tlea\trcx, [rsp + 0xe8]\n\
+              140001e52: ba 40 00 00 00\tmov\tedx, 0x40\n\
+              140001e57: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001e5c: 48 8d 4c 24 28\tlea\trcx, [rsp + 0x28]\n\
+              140001e61: ba 20 00 00 00\tmov\tedx, 0x20\n\
+              140001e66: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001e6b: ba 20 00 00 00\tmov\tedx, 0x20\n\
+              140001e70: 48 89 f9\tmov\trcx, rdi\n\
+              140001e73: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001e78: e8 00 00 00 00\tcall\t0x140001100\n\
+              140001e7d: c3\tret\n\
+              140002000: 49 81 e4 d1 ff fe 9f\tand\tr12, -0x6001002f\n\
+              140002007: 49 81 cc 2e 00 01 00\tor\tr12, 0x1002e\n\
+              14000200e: 41 c1 e6 14\tshl\tr14d, 0x14\n\
+              140002012: c1 e3 15\tshl\tebx, 0x15\n\
+              140002015: c1 e7 0b\tshl\tedi, 0xb\n\
+              140002018: 49 bf 5b 80 48 fe fe ff ff ff\tmovabs\tr15, -0x101b77fa5\n\
+              140002022: 4c 21 fe\tand\trsi, r15\n\
+              140002025: 48 83 c3 24\tadd\trbx, 0x24\n\
+              140002029: 25 fe f7 ff ff\tand\teax, 0xfffff7fe\n\
+              14000202e: 49 81 c6 00 08 00 00\tadd\tr14, 0x800\n\
+              140002035: 41 0f 22 c4\tmov\tcr0, r12\n\
+              140002039: 0f 22 e3\tmov\tcr4, rbx\n\
+              14000203c: b9 80 00 00 c0\tmov\tecx, 0xc0000080\n\
+              140002041: 0f 30\twrmsr\n\
+              140002043: 0f 20 c7\tmov\trdi, cr0\n\
+              140002046: 0f 20 e6\tmov\trsi, cr4\n\
+              140002049: 0f 32\trdmsr\n\
+              14000204b: b9 74 01 00 00\tmov\tecx, 0x174\n\
+              140002050: 31 c0\txor\teax, eax\n\
+              140002052: 31 d2\txor\tedx, edx\n\
+              140002054: 0f 30\twrmsr\n\
+              140002056: b9 75 01 00 00\tmov\tecx, 0x175\n\
+              14000205b: 0f 30\twrmsr\n\
+              14000205d: b9 76 01 00 00\tmov\tecx, 0x176\n\
+              140002062: 0f 30\twrmsr\n\
+              140002064: b9 81 00 00 c0\tmov\tecx, 0xc0000081\n\
+              140002069: 0f 30\twrmsr\n\
+              14000206b: b9 82 00 00 c0\tmov\tecx, 0xc0000082\n\
+              140002070: 0f 30\twrmsr\n\
+              140002072: b9 83 00 00 c0\tmov\tecx, 0xc0000083\n\
+              140002077: 0f 30\twrmsr\n\
+              140002079: b9 84 00 00 c0\tmov\tecx, 0xc0000084\n\
+              14000207e: 0f 30\twrmsr\n\
+              140002080: 48 ff c6\tinc\trsi\n\
+              140002083: b9 48 00 00 00\tmov\tecx, 0x48\n\
+              140002088: 0f 30\twrmsr\n\
+              14000208a: 0f 32\trdmsr\n\
+              14000208c: b9 49 00 00 00\tmov\tecx, 0x49\n\
+              140002091: b8 01 00 00 00\tmov\teax, 0x1\n\
+              140002096: 31 d2\txor\tedx, edx\n\
+              140002098: 0f 30\twrmsr\n\
+              14000209a: c3\tret\n\
+              140002200: 48 83 fa 10\tcmp\trdx, 0x10\n\
+              140002204: 49 8d 89 ff ef ff ff\tlea\trcx, [r9 - 0x1001]\n\
+              14000220b: 48 81 f9 00 f0 ff ff\tcmp\trcx, -0x1000\n\
+              140002212: 41 b8 00 10 00 00\tmov\tr8d, 0x1000\n\
+              140002218: b2 cc\tmov\tdl, -0x34\n\
+              14000221a: e8 00 00 00 00\tcall\t0x140001460\n\
+              14000221f: 41 b8 00 30 00 00\tmov\tr8d, 0x3000\n\
+              140002225: 31 d2\txor\tedx, edx\n\
+              140002227: e8 00 00 00 00\tcall\t0x140001460\n\
+              14000222c: 41 b8 00 30 00 00\tmov\tr8d, 0x3000\n\
+              140002232: 31 d2\txor\tedx, edx\n\
+              140002234: e8 00 00 00 00\tcall\t0x140001460\n\
+              140002239: 48 b8 67 00 00 00 00 00 00 80\tmovabs\trax, -0x7fffffffffffff99\n\
+              140002243: 48 8d 53 25\tlea\trdx, [rbx + 0x25]\n\
+              140002247: 49 89 95 00 30 00 00\tmov\tqword ptr [r13 + 0x3000], rdx\n\
+              14000224e: 4d 89 bd 10 30 00 00\tmov\tqword ptr [r13 + 0x3010], r15\n\
+              140002255: 49 89 bd 20 30 00 00\tmov\tqword ptr [r13 + 0x3020], rdi\n\
+              14000225c: 49 89 9d 30 30 00 00\tmov\tqword ptr [r13 + 0x3030], rbx\n\
+              140002263: 48 83 c8 27\tor\trax, 0x27\n\
+              140002267: 48 83 c9 27\tor\trcx, 0x27\n\
+              14000226b: 49 83 ce 27\tor\tr14, 0x27\n\
+              14000226f: 4d 89 75 10\tmov\tqword ptr [r13 + 0x10], r14\n\
+              140002273: e8 00 00 00 00\tcall\t0x140001500\n\
+              140002278: 31 d2\txor\tedx, edx\n\
+              14000227a: e8 00 00 00 00\tcall\t0x140001600\n\
+              14000227f: bd 01 00 00 00\tmov\tebp, 0x1\n\
+              140002284: c3\tret\n"
+        );
+        let p6_rep = verify_micro_asmrefine_str(z3_path, &mref_p6_full, mref_p6_map, false)
+            .map_err(|e| format!("FAIL [Phase 6 Micro-asmrefine clean control]: {e}"))?;
+        if !(p6_rep.super_l_barrier_proved
+            && p6_rep.verify_passphrase_proved
+            && p6_rep.apply_t8_proved
+            && p6_rep.stage_domain_proved)
+        {
+            return Err(format!("FAIL [Phase 6 Micro-asmrefine clean flags]: {p6_rep:?}"));
+        }
+        // G5c-N17: Tampering Super+L GOP wipe start row `y0 = 0x24` (36) -> `0x0` (wiping TrustedBar!) MUST be caught by Z3 (`sat`)!
+        let mref_n17 = mref_p6_full.replace(
+            "140001da6: 41 ba 24 00 00 00\tmov\tr10d, 0x24\n",
+            "140001da6: 41 ba 00 00 00 00\tmov\tr10d, 0x0\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n17, mref_p6_map, false).is_ok() {
+            return Err("FAIL [G5c-N17 Micro-asmrefine]: Super+L TrustedBar wipe y0=0 was NOT caught by Z3!".into());
+        }
+        // G5c-N18: Shrinking `padded` secret buffer scrub `0x80` -> `0x40` in `hal_verify_passphrase_ct` MUST be caught by Z3 (`sat`)!
+        let mref_n18 = mref_p6_full.replace(
+            "140001e40: ba 80 00 00 00\tmov\tedx, 0x80\n",
+            "140001e40: ba 40 00 00 00\tmov\tedx, 0x40\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n18, mref_p6_map, false).is_ok() {
+            return Err("FAIL [G5c-N18 Micro-asmrefine]: incomplete 64B passphrase scrub was NOT caught by Z3!".into());
+        }
+        // G5c-N19: Re-enabling `EFER.SCE` (`0x800` -> `0x801`) in `apply_t8_and_spec_ctrl` MUST be caught by Z3 (`sat`)!
+        let mref_n19 = mref_p6_full.replace(
+            "14000202e: 49 81 c6 00 08 00 00\tadd\tr14, 0x800\n",
+            "14000202e: 49 81 c6 01 08 00 00\tadd\tr14, 0x801\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n19, mref_p6_map, false).is_ok() {
+            return Err("FAIL [G5c-N19 Micro-asmrefine]: EFER.SCE=1 re-enable in apply_t8_and_spec_ctrl was NOT caught by Z3!".into());
+        }
+        // G5c-N20: Making Ring-3 domain code page `U_RWX` (`+0x25` -> `+0x27`) in `stage_prod_domain` MUST be caught by Z3 (`sat`)!
+        let mref_n20 = mref_p6_full.replace(
+            "140002243: 48 8d 53 25\tlea\trdx, [rbx + 0x25]\n",
+            "140002243: 48 8d 53 27\tlea\trdx, [rbx + 0x27]\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n20, mref_p6_map, false).is_ok() {
+            return Err("FAIL [G5c-N20 Micro-asmrefine]: writable+executable U_RWX code PTE in stage_prod_domain was NOT caught by Z3!".into());
+        }
+        println!("  PASS [Micro-asmrefine G5c-N17/N18/N19/N20] Z3 QF_BV proved Phase 6 controls unsat and rejected Super+L y0=0 bar wipe, 64B secret scrub gap, EFER.SCE=1, & U_RWX code PTE.");
 
         // Real .efi compilation for Gate 5 SSE plant & Gate 6 .pdata ceiling plant
         let efi_src = tdir.join("efi_test.rs");

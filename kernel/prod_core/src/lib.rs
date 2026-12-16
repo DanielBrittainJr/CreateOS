@@ -8,8 +8,10 @@
 
 extern crate aead_chacha20;
 extern crate argon2id_mem;
+extern crate auth_fsm;
 extern crate boot_guards;
 extern crate boot_parse_v2;
+extern crate kbd_ps2;
 extern crate kernel_hal;
 extern crate lba_wall;
 extern crate nuc_cspace_v2;
@@ -22,6 +24,7 @@ extern crate nuc_vspace_v2;
 extern crate nvme_rw_walled;
 extern crate pci_seal_v2;
 extern crate prod_display_v2;
+extern crate session_v2;
 extern crate sha256;
 extern crate sys_theorem_v2;
 extern crate tpm2_aem;

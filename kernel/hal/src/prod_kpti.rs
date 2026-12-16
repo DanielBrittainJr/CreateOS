@@ -211,34 +211,42 @@ pub(crate) unsafe fn reset_prod_xsave_area(dom: usize) -> bool {
     audit_clean_xsave_image(slice)
 }
 
+static PROD_SUP_LEN: usize = 7;
+static PROD_DOM_LEN: usize = MAX_DOMAINS;
+
 /// Initializes the shared 7-page KPTI supervisor subtree, all `16` domain page tables,
 /// and all `16` audited clean `XSAVE` state pages.
 #[inline(never)]
 pub(crate) unsafe fn init_prod_kpti_domains() {
-    let sup_pages: [(u64, PageRights); 7] = [
-        (ptr::addr_of!(__kpti_start) as u64, PageRights::ReadExec),
-        (ptr::addr_of!(KPTI_GDT_PAGE) as u64, PageRights::ReadOnly),
-        (ptr::addr_of!(KPTI_IDT_PAGE) as u64, PageRights::ReadOnly),
-        (ptr::addr_of!(KPTI_ENTRY_STACK) as u64, PageRights::ReadWrite),
-        (ptr::addr_of!(IST1_GUARDED.stack) as u64, PageRights::ReadWrite),
-        (ptr::addr_of!(IST2_GUARDED.stack) as u64, PageRights::ReadWrite),
-        (ptr::addr_of!(IST3_GUARDED.stack) as u64, PageRights::ReadWrite),
+    let sup_pages: [(u64, u8); 7] = [
+        (ptr::addr_of!(__kpti_start) as u64, hw_seal_v2::PTE_RIGHT_RX),
+        (ptr::addr_of!(KPTI_GDT_PAGE) as u64, hw_seal_v2::PTE_RIGHT_RO),
+        (ptr::addr_of!(KPTI_IDT_PAGE) as u64, hw_seal_v2::PTE_RIGHT_RO),
+        (ptr::addr_of!(KPTI_ENTRY_STACK) as u64, hw_seal_v2::PTE_RIGHT_RW),
+        (ptr::addr_of!(IST1_GUARDED.stack) as u64, hw_seal_v2::PTE_RIGHT_RW),
+        (ptr::addr_of!(IST2_GUARDED.stack) as u64, hw_seal_v2::PTE_RIGHT_RW),
+        (ptr::addr_of!(IST3_GUARDED.stack) as u64, hw_seal_v2::PTE_RIGHT_RW),
     ];
+    let n_sup = ptr::read_volatile(ptr::addr_of!(PROD_SUP_LEN));
     let mut i = 0usize;
-    while i < 7 {
-        let (pa, rights) = sup_pages[i];
-        let pte = match encode_leaf_4k(pa, rights, MemType::Wb) {
+    while i < n_sup {
+        let (pa, r_code) = *sup_pages.as_ptr().add(i);
+        let pte = match hw_seal_v2::pt_encode_leaf_pure(pa, false, r_code, hw_seal_v2::MEMTYPE_WB) {
             Some(v) => v,
             None => fatal_halt("FATAL: prod KPTI encode_leaf_4k(sup) failed\n"),
         };
         map_shared_sup_page(pa, pte);
-        i += 1;
+        i = i.wrapping_add(1);
     }
 
     let sup_pdpt_pa = ptr::addr_of!(PROD_SUP_PT.sup_pdpt) as u64;
+    let n_dom = ptr::read_volatile(ptr::addr_of!(PROD_DOM_LEN));
     let mut d = 0usize;
-    while d < MAX_DOMAINS {
-        let pt = ptr::addr_of_mut!(PROD_DOMAIN_PTS[d]);
+    while d < n_dom {
+        if d >= MAX_DOMAINS {
+            break;
+        }
+        let pt = (ptr::addr_of_mut!(PROD_DOMAIN_PTS) as *mut ProdDomainPt).add(d);
         memset(pt as *mut u8, 0, core::mem::size_of::<ProdDomainPt>());
         (*pt).pml4.0[0] = sup_pdpt_pa | PTE_SUP_LINK;
         // PML4[1] stays 0 (RING3_EXIT_GUARD_VA unmapped guard!).
@@ -246,7 +254,7 @@ pub(crate) unsafe fn init_prod_kpti_domains() {
         if !reset_prod_xsave_area(d) {
             fatal_halt("FATAL: prod XSAVE area failed Verus audit_clean_xsave_image\n");
         }
-        d += 1;
+        d = d.wrapping_add(1);
     }
     ptr::write_volatile(ptr::addr_of_mut!(PROD_TLB_EPOCH), 1);
     ptr::write_volatile(ptr::addr_of_mut!(PROD_LAST_USER_CR3), 0);
@@ -675,6 +683,62 @@ pub(crate) unsafe fn present_prod_surface_below_bar(src_dom: usize, gop: GopInfo
     true
 }
 
+/// Shared `PAT1=WC` solid rectangle fill helper (`+0` asm).
+#[inline(never)]
+pub(crate) unsafe fn fill_gop_rect(
+    gop: &GopInfo,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    color: u32,
+) {
+    let w = gop.h_res as usize;
+    let h = gop.v_res as usize;
+    let pitch = gop.ppsl as usize;
+    let fb = gop.fb_base.raw() as *mut u32;
+    let xe = if x1 <= w { x1 } else { w };
+    let ye = if y1 <= h { y1 } else { h };
+    let mut y = y0;
+    while y < ye {
+        let row = fb.add(y * pitch);
+        let mut x = x0;
+        while x < xe {
+            ptr::write_volatile(row.add(x), color);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+/// Phase 6 Layer-0 `DisplayGate` workspace rectangle painter (`rect.y >= 36`, NEVER touches `0..36` `TrustedBar`!).
+#[inline(never)]
+pub(crate) unsafe fn draw_prod_workspace_rect(
+    gop: GopInfo,
+    rect: DisplayRect,
+    color: u32,
+) -> bool {
+    if crate::fb::bytes(&gop).is_none()
+        || rect.y < TRUSTED_BAR_H
+        || rect.w == 0
+        || rect.h == 0
+        || (rect.x as u64) + (rect.w as u64) > gop.h_res as u64
+        || (rect.y as u64) + (rect.h as u64) > gop.v_res as u64
+    {
+        return false;
+    }
+    fill_gop_rect(
+        &gop,
+        rect.x as usize,
+        rect.y as usize,
+        (rect.x + rect.w) as usize,
+        (rect.y + rect.h) as usize,
+        color,
+    );
+    sfence();
+    true
+}
+
 /// Phase 3 Layer-0 `DisplayGate`: paints the `36 px` `TrustedBar` (`0..36`) and centered
 /// Ring-0 Lock Card on `PAT1=WC` GOP FB (honest TPM2 badge color: emerald if sealed,
 /// amber `0x00D8_962E` when `DegradedNoTpm`).
@@ -689,62 +753,21 @@ pub(crate) unsafe fn draw_prod_lock_surface_and_bar(
     }
     let w = gop.h_res as usize;
     let h = gop.v_res as usize;
-    let pitch = gop.ppsl as usize;
-    let fb = gop.fb_base.raw() as *mut u32;
-    let bar_bg: u32 = 0x0011_161C;
-    let bar_rule: u32 = 0x002B_3746;
+    let bar_h = TRUSTED_BAR_H as usize;
     let badge: u32 = if tpm_aem_verified { 0x0022_C58B } else { 0x00D8_962E };
-    let body_bg: u32 = 0x000A_0D12;
-    let card_bg: u32 = 0x0017_1E28;
-    let card_border: u32 = 0x0046_5A72;
 
-    let mut y = 0usize;
-    while y < h {
-        let row = fb.add(y * pitch);
-        let px = if y < (TRUSTED_BAR_H as usize) - 1 {
-            bar_bg
-        } else if y == (TRUSTED_BAR_H as usize) - 1 {
-            bar_rule
-        } else {
-            body_bg
-        };
-        let mut x = 0usize;
-        while x < w {
-            ptr::write_volatile(row.add(x), px);
-            x += 1;
-        }
-        y += 1;
-    }
+    fill_gop_rect(&gop, 0, 0, w, bar_h - 1, 0x0011_161C);
+    fill_gop_rect(&gop, 0, bar_h - 1, w, bar_h, 0x002B_3746);
+    fill_gop_rect(&gop, 0, bar_h, w, h, 0x000A_0D12);
+    fill_gop_rect(&gop, 12, 12, 24, 24, badge);
 
-    // 12x12 TPM/Seal badge at (12, 12) strictly inside the 36 px Layer-0 TrustedBar
-    let mut by = 12usize;
-    while by < 24 && by < h {
-        let row = fb.add(by * pitch);
-        let mut bx = 12usize;
-        while bx < 24 && bx < w {
-            ptr::write_volatile(row.add(bx), badge);
-            bx += 1;
-        }
-        by += 1;
-    }
-
-    // Ring-0 Lock Card strictly below y = 36
     let cx0 = card.x as usize;
     let cy0 = card.y as usize;
     let cx1 = (card.x + card.w) as usize;
     let cy1 = (card.y + card.h) as usize;
-    if cy0 >= TRUSTED_BAR_H as usize && cx1 <= w && cy1 <= h {
-        let mut cy = cy0;
-        while cy < cy1 {
-            let row = fb.add(cy * pitch);
-            let mut cx = cx0;
-            while cx < cx1 {
-                let on_edge = cy == cy0 || cy + 1 == cy1 || cx == cx0 || cx + 1 == cx1;
-                ptr::write_volatile(row.add(cx), if on_edge { card_border } else { card_bg });
-                cx += 1;
-            }
-            cy += 1;
-        }
+    if cy0 >= bar_h && cx1 <= w && cy1 <= h && cx1 > cx0 + 2 && cy1 > cy0 + 2 {
+        fill_gop_rect(&gop, cx0, cy0, cx1, cy1, 0x0046_5A72);
+        fill_gop_rect(&gop, cx0 + 1, cy0 + 1, cx1 - 1, cy1 - 1, 0x0017_1E28);
     }
     sfence();
     true

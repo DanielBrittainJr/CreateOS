@@ -51,6 +51,7 @@ pub(crate) fn require_inactive() {
 const CC: u64 = 0x14;
 const CSTS: u64 = 0x1c;
 
+#[inline(never)]
 unsafe fn mmio(bar: u64, stride: u8, off: u64, value: u64) -> Option<()> {
     if !is_allowed_mmio_write_offset(off, stride) {
         return None;
@@ -71,6 +72,7 @@ unsafe fn reg(bar: u64, off: u64) -> u32 {
 fn ticks(ms: u64) -> u64 {
     (HZ.load(SeqCst) / 1000).saturating_mul(ms)
 }
+#[inline(never)]
 unsafe fn poll(bar: u64, mask: u32, value: u32, ms: u64) -> bool {
     let start = rdtsc();
     let budget = ticks(ms);
@@ -90,7 +92,7 @@ unsafe fn poll(bar: u64, mask: u32, value: u32, ms: u64) -> bool {
 fn arm(bar: u64, hz: u64) {
     BAR.store(bar, SeqCst);
     HZ.store(if hz == 0 { 5_000_000_000 } else { hz }, SeqCst);
-    STOP_MS.store(compute_shutdown_timeout_ms(0), SeqCst);
+    STOP_MS.store(hw_seal_v2::nvme_shutdown_timeout_ms_pure(0), SeqCst);
 }
 unsafe fn shutdown_nvme_clean() -> bool {
     if !live() {
@@ -157,6 +159,29 @@ struct Controller {
     nsze: u64,
     pages: u16,
 }
+static SQE_WORDS_LEN: usize = 16;
+
+#[inline(never)]
+unsafe fn write_and_verify_sqe(slot: *mut u32, cmd: &[u32; 16], out: &mut [u32; 16]) -> bool {
+    let n = read_volatile(core::ptr::addr_of!(SQE_WORDS_LEN));
+    let mut i = 0usize;
+    while i < n {
+        write_volatile(slot.add(i), *cmd.as_ptr().add(i));
+        i = i.wrapping_add(1);
+    }
+    mfence();
+    let mut k = 0usize;
+    while k < n {
+        let v = read_volatile(slot.add(k));
+        *out.as_mut_ptr().add(k) = v;
+        if v != *cmd.as_ptr().add(k) {
+            return false;
+        }
+        k = k.wrapping_add(1);
+    }
+    true
+}
+
 impl Controller {
     fn window(&self, cid: u16) -> Option<PhysRange> {
         if cid >= self.chunks {
@@ -182,19 +207,12 @@ impl Controller {
         if !audit_advance(old_tail, new_tail) {
             return None;
         }
-        let db = doorbell_offset(qid, false, self.stride)?;
+        let db = hw_seal_v2::nvme_doorbell_off_pure(qid, false, self.stride)?;
         let sq = self.queue.base + 8192 * qid as u64;
-        let slot = (sq + 64 * old_tail as u64) as *mut u32;
-        for i in 0..16 {
-            write_volatile(slot.add(i), cmd[i]);
-        }
-        mfence();
+        let slot = (sq.wrapping_add((old_tail as u64) << 6)) as *mut u32;
         let mut w = [0u32; 16];
-        for i in 0..16 {
-            w[i] = read_volatile(slot.add(i));
-            if w[i] != cmd[i] {
-                return None;
-            }
+        if !write_and_verify_sqe(slot, cmd, &mut w) {
+            return None;
         }
         match qid {
             0 => {
@@ -280,7 +298,7 @@ impl Controller {
     unsafe fn wait(&mut self, qid: u16) -> Option<u16> {
         let start = rdtsc();
         let budget = ticks(5000);
-        let db = doorbell_offset(qid, true, self.stride)?;
+        let db = hw_seal_v2::nvme_doorbell_off_pure(qid, true, self.stride)?;
         let head = if qid == 0 {
             self.admin.head()
         } else {
@@ -321,12 +339,48 @@ impl Controller {
         }
     }
 
+    #[inline(never)]
     unsafe fn admin_cmd(&mut self, kind: AdminCommand) -> Option<()> {
         let cmd = AdminSqe::new(0, kind, self.queue)?;
         let slot = self.admin.submit_admin(&cmd)?;
-        self.submit_and_ring_doorbell(0, slot, self.admin.tail(), cmd.words())?;
-        self.wait(0)?;
-        Some(())
+        let new_tail = self.admin.tail();
+        if !audit_advance(slot, new_tail) {
+            return None;
+        }
+        let sq_db = hw_seal_v2::nvme_doorbell_off_pure(0, false, self.stride)?;
+        let cq_db = hw_seal_v2::nvme_doorbell_off_pure(0, true, self.stride)?;
+        let sq_slot = (self.queue.base.wrapping_add((slot as u64) << 6)) as *mut u32;
+        let mut w = [0u32; 16];
+        if !write_and_verify_sqe(sq_slot, cmd.words(), &mut w)
+            || !audit_admin_sqe(&w, self.queue, self.queue.base + 81920)
+        {
+            return None;
+        }
+        mfence();
+        mmio(self.bar, self.stride, sq_db, new_tail as u64)?;
+        let head = self.admin.head();
+        let cq = (self.queue.base.wrapping_add(4096).wrapping_add((head as u64) << 4)) as *const u32;
+        let start = rdtsc();
+        let budget = ticks(5000);
+        loop {
+            let dw3 = read_volatile(cq.add(3));
+            core::sync::atomic::compiler_fence(SeqCst);
+            let dw0 = read_volatile(cq);
+            let dw2 = read_volatile(cq.add(2));
+            match self.admin.complete(dw0, dw2, dw3) {
+                CqeStep::Empty => {
+                    if rdtsc().wrapping_sub(start) >= budget {
+                        return None;
+                    }
+                    cpu_pause();
+                }
+                CqeStep::ProtocolFault => return None,
+                CqeStep::Complete { status, .. } => {
+                    mmio(self.bar, self.stride, cq_db, self.admin.head() as u64)?;
+                    return if status == 0 { Some(()) } else { None };
+                }
+            }
+        }
     }
 
     unsafe fn snapshot(&self, len: usize) -> *const u8 {
@@ -375,9 +429,8 @@ static mut IDENTIFY: [u8; 4096] = [0; 4096];
 #[inline(never)]
 unsafe fn nvme_init_ro(dev: Device, hz: u64, m: &mut MediaReport) -> Option<Controller> {
     let bar = dev.bar;
-    let cap = parse_nvme_cap(read_volatile(bar as *const u64))?;
+    let (stride, timeout_ms) = hw_seal_v2::nvme_cap_parse_pure(read_volatile(bar as *const u64))?;
     let (base, n) = crate::types::nvme_layout();
-    let stride = cap.dstrd;
     let mut c = Controller {
         bar,
         stride,
@@ -392,13 +445,12 @@ unsafe fn nvme_init_ro(dev: Device, hz: u64, m: &mut MediaReport) -> Option<Cont
     arm(bar, hz);
     let cc = reg(bar, CC);
     if cc & 1 != 0 {
-        // Reset only the shutdown-complete controller handed off by quiesce.
         if cc == u32::MAX || reg(bar, CSTS) & 12 != 8 {
             return None;
         }
         mmio(bar, stride, CC, (cc & !0xc001) as u64)?;
     }
-    if !poll(bar, 1, 0, cap.timeout_ms) || reg(bar, CC) & 1 != 0 {
+    if !poll(bar, 1, 0, timeout_ms) || reg(bar, CC) & 1 != 0 {
         return None;
     }
     mfence();
@@ -407,7 +459,7 @@ unsafe fn nvme_init_ro(dev: Device, hz: u64, m: &mut MediaReport) -> Option<Cont
     mmio(bar, stride, 0x30, base + 4096)?;
     NVME_LIVE.store(true, SeqCst);
     mmio(bar, stride, CC, 0x00460001)?;
-    if !poll(bar, 3, 1, cap.timeout_ms) {
+    if !poll(bar, 3, 1, timeout_ms) {
         return None;
     }
     #[cfg(plant_nvme_fatal)]
@@ -418,44 +470,35 @@ unsafe fn nvme_init_ro(dev: Device, hz: u64, m: &mut MediaReport) -> Option<Cont
     let ctrl = c.snapshot(4096);
     let mdts = *ctrl.add(77);
     let rtd3e = core::ptr::read_unaligned(ctrl.add(88) as *const u32);
-    STOP_MS.store(compute_shutdown_timeout_ms(rtd3e), SeqCst);
-    c.pages = (compute_max_transfer_bytes(mdts) / 4096) as u16;
+    STOP_MS.store(hw_seal_v2::nvme_shutdown_timeout_ms_pure(rtd3e), SeqCst);
+    c.pages = hw_seal_v2::nvme_max_pages_pure(mdts);
     c.admin_cmd(AdminCommand::IdentifyNamespace)?;
     let ns = c.snapshot(4096);
     let flbas = *ns.add(26);
-    if flbas >= 16 || flbas > *ns.add(25) || *ns.add(29) & 7 != 0 {
-        return None;
-    }
-    let fmt = ns.add(128 + 4 * flbas as usize);
-    c.bytes = parse_lba_bytes(
-        flbas,
+    let fmt = ns.add(128 + 4 * ((flbas & 15) as usize));
+    c.bytes = hw_seal_v2::nvme_lba_bytes_pure(
+        flbas, *ns.add(25), *ns.add(29),
         core::ptr::read_unaligned(fmt as *const u16),
         *fmt.add(2),
     )?;
     c.nsze = core::ptr::read_unaligned(ns as *const u64);
-    if c.bytes == 0 || c.nsze < 4096 / c.bytes as u64 {
+    if c.bytes == 0 || c.nsze.saturating_mul(c.bytes as u64) < 4096 {
         return None;
     }
     c.admin_cmd(AdminCommand::SmartHealth)?;
     let smart = c.snapshot(512);
     m.bdf = ((dev.id.bus() as u16) << 8) | dev.id.devfn() as u16;
     m.lba = c.bytes;
-    m.mdts_kib = c.pages as u32 * 4;
+    m.mdts_kib = (c.pages as u32) << 2;
     m.unsafe_shdn = core::ptr::read_unaligned(smart.add(144) as *const u64);
     m.pwr_cyc = core::ptr::read_unaligned(smart.add(112) as *const u64);
     m.identified = true;
-    log_str("NVME_IDENTIFY: nsze=");
-    log_dec(c.nsze);
-    log_str(" lba_bytes=");
-    log_dec(c.bytes as u64);
-    log_str(" mdts=");
-    log_dec(mdts as u64);
-    log_str(" rtd3e_us=");
-    log_dec(rtd3e as u64);
-    log_str(" unsafe_shdn=");
-    log_dec(m.unsafe_shdn);
-    log_str(" pwr_cyc=");
-    log_dec(m.pwr_cyc);
+    crate::types::log_kv("NVME_IDENTIFY: nsze=", c.nsze);
+    crate::types::log_kv(" lba_bytes=", c.bytes as u64);
+    crate::types::log_kv(" mdts=", mdts as u64);
+    crate::types::log_kv(" rtd3e_us=", rtd3e as u64);
+    crate::types::log_kv(" unsafe_shdn=", m.unsafe_shdn);
+    crate::types::log_kv(" pwr_cyc=", m.pwr_cyc);
     log_str("\n");
     c.admin_cmd(AdminCommand::CreateIoCq)?;
     c.admin_cmd(AdminCommand::CreateIoSq)?;
@@ -1120,21 +1163,43 @@ impl ProdNvmeSession {
     /// Strictly read-only hardware NVMe DMA read into `RxInSlabs` (`WO 0x82`) -> copies into `dst`.
     #[inline(never)]
     pub fn read_bytes(&mut self, byte_off: u64, dst: &mut [u8]) -> bool {
-        if dst.is_empty() || dst.len() > (CHUNK as usize) {
+        let Some((lba, blocks, pages)) = hw_seal_v2::nvme_read_plan_pure(
+            byte_off, dst.len(), self.c.bytes, self.c.nsze, self.c.pages,
+        ) else {
             return false;
-        }
+        };
+        let prp2 = if pages == 1 {
+            0u64
+        } else if pages == 2 {
+            self.rx_lo.wrapping_add(4096)
+        } else {
+            let list = self.c.list(0);
+            unsafe {
+                let mut j = 0u16;
+                while j < pages - 1 {
+                    write_volatile(
+                        (list.wrapping_add((j as u64) << 3)) as *mut u64,
+                        self.rx_lo.wrapping_add(((j as u64) + 1) << 12),
+                    );
+                    j += 1;
+                }
+            }
+            list
+        };
+        let cmd: [u32; 16] = [
+            0x02u32, 1u32, 0, 0, 0, 0,
+            self.rx_lo as u32, (self.rx_lo >> 32) as u32,
+            prp2 as u32, (prp2 >> 32) as u32,
+            lba as u32, (lba >> 32) as u32,
+            blocks - 1, 0, 0, 0,
+        ];
         let ok = unsafe {
-            self.c
-                .post(0, byte_off, dst.len() as u32)
-                .and_then(|_| self.c.wait(1))
-                .is_some()
+            submit_io_sqe_and_wait_raw(&self.c, &mut self.io_tail, &mut self.io_head, &cmd)
         };
         if ok {
             unsafe {
                 copy_volatile_from_dma(self.rx_lo, dst);
             }
-            self.io_tail = self.c.io.tail();
-            self.io_head = self.c.io.head();
         }
         ok
     }
@@ -1186,60 +1251,31 @@ impl ProdNvmeSession {
         if !self.allow_write && opc != 0x02 {
             return false;
         }
-        unsafe {
-            submit_walled_io_and_wait(
-                &self.c,
-                &mut self.io_tail,
-                &mut self.io_head,
-                wall,
-                self.rx_lo,
-                self.rx_hi,
-                self.tx_lo,
-                self.tx_hi,
-                cmd,
-            )
+        if !nvme_rw_walled::audit_walled_io_sqe(cmd, wall, self.rx_lo, self.rx_hi, self.tx_lo, self.tx_hi) {
+            return false;
         }
+        unsafe { submit_io_sqe_and_wait_raw(&self.c, &mut self.io_tail, &mut self.io_head, cmd) }
     }
 }
 
 #[inline(never)]
-unsafe fn submit_walled_io_and_wait(
+unsafe fn submit_io_sqe_and_wait_raw(
     c: &Controller,
     io_tail: &mut u16,
     io_head: &mut u16,
-    wall: &lba_wall::LbaWall,
-    rx_lo: u64,
-    rx_hi: u64,
-    tx_lo: u64,
-    tx_hi: u64,
     cmd: &[u32; 16],
 ) -> bool {
     let old_tail = *io_tail;
     let new_tail = (old_tail + 1) & 63;
-    let Some(sq_db) = doorbell_offset(1, false, c.stride) else {
+    let Some(sq_db) = hw_seal_v2::nvme_doorbell_off_pure(1, false, c.stride) else {
         return false;
     };
-    let Some(cq_db) = doorbell_offset(1, true, c.stride) else {
+    let Some(cq_db) = hw_seal_v2::nvme_doorbell_off_pure(1, true, c.stride) else {
         return false;
     };
-    let sq_slot = (c.queue.base + 8192 + 64 * old_tail as u64) as *mut u32;
-    let mut i = 0usize;
-    while i < 16 {
-        write_volatile(sq_slot.add(i), cmd[i]);
-        i += 1;
-    }
-    mfence();
+    let sq_slot = (c.queue.base.wrapping_add(8192).wrapping_add((old_tail as u64) << 6)) as *mut u32;
     let mut readback = [0u32; 16];
-    let mut k = 0usize;
-    while k < 16 {
-        readback[k] = read_volatile(sq_slot.add(k));
-        if readback[k] != cmd[k] {
-            return false;
-        }
-        k += 1;
-    }
-    // Verus pre-doorbell audit on exact volatile SQE readback!
-    if !nvme_rw_walled::audit_walled_io_sqe(&readback, wall, rx_lo, rx_hi, tx_lo, tx_hi) {
+    if !write_and_verify_sqe(sq_slot, cmd, &mut readback) {
         return false;
     }
     mfence();
@@ -1247,9 +1283,8 @@ unsafe fn submit_walled_io_and_wait(
         return false;
     }
     *io_tail = new_tail;
-
     let head = *io_head;
-    let cq_entry = (c.queue.base + 4096 + 8192 + 16 * head as u64) as *const u32;
+    let cq_entry = (c.queue.base.wrapping_add(4096 + 8192).wrapping_add((head as u64) << 4)) as *const u32;
     let start = rdtsc();
     let budget = ticks(5000);
     loop {
@@ -1274,20 +1309,24 @@ unsafe fn submit_walled_io_and_wait(
 #[inline(never)]
 unsafe fn copy_volatile_from_dma(src_pa: u64, dst: &mut [u8]) {
     let src = src_pa as *const u8;
+    let out = dst.as_mut_ptr();
+    let n = dst.len();
     let mut i = 0usize;
-    while i < dst.len() {
-        dst[i] = read_volatile(src.add(i));
-        i += 1;
+    while i < n {
+        *out.add(i) = read_volatile(src.add(i));
+        i = i.wrapping_add(1);
     }
 }
 
 #[inline(never)]
 unsafe fn copy_volatile_to_dma(src: &[u8], dst_pa: u64) {
     let dst = dst_pa as *mut u8;
+    let inp = src.as_ptr();
+    let n = src.len();
     let mut i = 0usize;
-    while i < src.len() {
-        write_volatile(dst.add(i), src[i]);
-        i += 1;
+    while i < n {
+        write_volatile(dst.add(i), *inp.add(i));
+        i = i.wrapping_add(1);
     }
     mfence();
 }

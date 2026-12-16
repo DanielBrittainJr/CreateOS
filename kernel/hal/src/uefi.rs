@@ -9,7 +9,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use boot_parse_v2::{
-    acpi_checksum_valid, empty_dmar_parsed, empty_pe_layout, parse_dmar_table_into,
+    acpi_checksum_valid, parse_dmar_table_into,
     parse_madt_table, parse_mcfg_table, parse_pe32plus_layout_into, parse_tpm2_acpi_table,
     pe_page_rights_pure, validate_rsdp_v2, DmarParsed, PeLayoutParsed, PE_RIGHT_RO, PE_RIGHT_RW,
     PE_RIGHT_RX,
@@ -48,45 +48,40 @@ const _: () = assert!(core::mem::size_of::<UefiMemoryDescriptor>() == 40);
 /// Allows ONLY ranges that overlap zero UEFI descriptors (unlisted PCI MMIO hole) or strictly
 /// `EfiMemoryMappedIO` (type 11). Rejects `EfiReservedMemoryType` (type 0 — SMRAM/TSEG/stolen RAM)
 /// and ALL RAM, ACPI, runtime, and firmware descriptor types.
+#[inline(always)]
+unsafe fn read_mmap_desc(base: *const u8, off: usize) -> (u32, u64, u64) {
+    let p = base.add(off);
+    (
+        ptr::read_unaligned(p as *const u32),
+        ptr::read_unaligned(p.add(8) as *const u64),
+        ptr::read_unaligned(p.add(24) as *const u64),
+    )
+}
+
 #[inline(never)]
 pub(crate) unsafe fn is_uefi_mmio_safe_range(start: u64, size: u64) -> bool {
     if size == 0 {
         return false;
     }
-    let end = match start.checked_add(size) {
-        Some(v) => v,
-        None => return false,
+    let Some(end) = start.checked_add(size) else {
+        return false;
     };
     let map_size = ptr::read_volatile(ptr::addr_of!(MMAP_SIZE_SAVED));
     let desc_size = ptr::read_volatile(ptr::addr_of!(MMAP_DESC_SIZE_SAVED));
-    let min_desc = core::mem::size_of::<UefiMemoryDescriptor>();
-    if map_size == 0 || map_size > 65536 || desc_size < min_desc || desc_size > map_size {
+    if map_size == 0 || map_size > 65536 || desc_size < 40 || desc_size > map_size {
         return false;
     }
     let base = ptr::addr_of!(MMAP_BUF) as *const u8;
     let mut off = 0usize;
-    while let Some(next_off) = off.checked_add(desc_size) {
-        if next_off > map_size {
-            break;
-        }
-        let d = ptr::read_unaligned(base.add(off) as *const UefiMemoryDescriptor);
-        let d_bytes = match d.num_pages.checked_mul(4096) {
-            Some(v) => v,
-            None => return false,
+    while off.wrapping_add(desc_size) <= map_size {
+        let (d_ty, d_start, d_pages) = read_mmap_desc(base, off);
+        let Some(d_end) = hw_seal_v2::uefi_desc_end_checked_pure(d_start, d_pages) else {
+            return false;
         };
-        if d_bytes != 0 {
-            let d_end = match d.phys_start.checked_add(d_bytes) {
-                Some(v) => v,
-                None => return false,
-            };
-            if start < d_end && d.phys_start < end {
-                // Only EfiMemoryMappedIO (11) is permitted for a PCIe MMIO BAR overlap.
-                if d.ty != 11 {
-                    return false;
-                }
-            }
+        if d_pages != 0 && start < d_end && d_start < end && d_ty != 11 {
+            return false;
         }
-        off = next_off;
+        off = off.wrapping_add(desc_size);
     }
     true
 }
@@ -135,57 +130,36 @@ unsafe fn covered_by(start: u64, end: u64, ty: u32) -> bool {
     }
     let map_size = ptr::read_volatile(ptr::addr_of!(MMAP_SIZE_SAVED));
     let desc_size = ptr::read_volatile(ptr::addr_of!(MMAP_DESC_SIZE_SAVED));
-    let min_desc = core::mem::size_of::<UefiMemoryDescriptor>();
-    if map_size == 0 || map_size > 65536 || desc_size < min_desc || desc_size > map_size {
+    if map_size == 0 || map_size > 65536 || desc_size < 40 || desc_size > map_size {
         return false;
     }
     let base = ptr::addr_of!(MMAP_BUF) as *const u8;
-    if map_size % desc_size != 0 { return false; }
-    // Pass 1: reject invalid arithmetic and every overlapping foreign descriptor.
     let mut off = 0usize;
-    while let Some(next_off) = off.checked_add(desc_size) {
-        if next_off > map_size {
-            break;
-        }
-        let d = ptr::read_unaligned(base.add(off) as *const UefiMemoryDescriptor);
-        let d_bytes = match d.num_pages.checked_mul(4096) {
-            Some(v) => v,
-            None => return false,
+    while off.wrapping_add(desc_size) <= map_size {
+        let (d_ty, d_start, d_pages) = read_mmap_desc(base, off);
+        let Some(d_end) = hw_seal_v2::uefi_desc_end_checked_pure(d_start, d_pages) else {
+            return false;
         };
-        if d_bytes != 0 {
-            let d_end = match d.phys_start.checked_add(d_bytes) {
-                Some(v) => v,
-                None => return false,
-            };
-            if start < d_end && d.phys_start < end && d.ty != ty {
-                return false;
-            }
+        if d_pages != 0 && start < d_end && d_start < end && d_ty != ty {
+            return false;
         }
-        off = next_off;
+        off = off.wrapping_add(desc_size);
     }
-    // Pass 2 (NEON-10): monotonic cursor from `start` to `end` — immune to duplicate/overlapping descriptors.
+    if off != map_size {
+        return false;
+    }
     let mut cur = start;
     while cur < end {
         let mut best = cur;
         let mut scan = 0usize;
-        while let Some(next_scan) = scan.checked_add(desc_size) {
-            if next_scan > map_size {
-                break;
-            }
-            let d = ptr::read_unaligned(base.add(scan) as *const UefiMemoryDescriptor);
-            if d.ty == ty && d.num_pages != 0 {
-                if let Some(d_bytes) = d.num_pages.checked_mul(4096) {
-                    if let Some(d_end) = d.phys_start.checked_add(d_bytes) {
-                        if d.phys_start <= cur && d_end > cur {
-                            let reach = if d_end < end { d_end } else { end };
-                            if reach > best {
-                                best = reach;
-                            }
-                        }
-                    }
+        while scan < map_size {
+            let (d_ty, d_start, d_pages) = read_mmap_desc(base, scan);
+            if d_ty == ty && d_pages != 0 {
+                if let Some(d_end) = hw_seal_v2::uefi_desc_end_checked_pure(d_start, d_pages) {
+                    best = hw_seal_v2::uefi_cover_advance_pure(cur, end, best, d_start, d_end, d_ty, ty);
                 }
             }
-            scan = next_scan;
+            scan = scan.wrapping_add(desc_size);
         }
         if best <= cur {
             return false;
@@ -250,17 +224,20 @@ pub(crate) unsafe fn collect_and_exit_boot(
         pixel_format = info.pixel_format;
     }
 
-    let acpi = find_acpi_info(st);
+    let acpi = crate::types::init_boot_acpi_slot();
+    find_acpi_info_into(st, acpi);
     let features = probe_cpu_features();
 
-    let pe_layout = match parse_pe_layout(image_base, image_size) {
-        Some(l) => l,
-        None => fatal_halt("FATAL: PE layout parse failed or W+X section detected\n"),
-    };
+    let pe_layout = crate::types::init_boot_pe_slot();
+    if !parse_pe_layout_into(image_base, image_size, pe_layout) {
+        fatal_halt("FATAL: PE layout parse failed or W+X section detected\n");
+    }
 
+    static EBS_MAX_ATTEMPTS: usize = 4;
+    let max_att = ptr::read_volatile(ptr::addr_of!(EBS_MAX_ATTEMPTS));
     let mut exited = false;
     let mut attempt = 0usize;
-    while attempt < 4 {
+    while attempt < max_att {
         let mut map_size = 65536usize;
         let mut map_key = 0usize;
         let mut desc_size = 0usize;
@@ -320,7 +297,7 @@ pub(crate) unsafe fn collect_and_exit_boot(
         tpm2_ctrl_area: acpi.tpm2_ctrl_area,
     };
 
-    ExitedBoot::new(boot_info, acpi, pe_layout)
+    ExitedBoot::new_static(boot_info)
 }
 
 #[repr(C)]
@@ -610,36 +587,41 @@ static mut DMAR_PARSE_SCRATCH: DmarParsed = DmarParsed {
     igpu_rmrr_limit: [0u64; boot_parse_v2::MAX_IGPU_RMRR],
 };
 
+impl AcpiInfo {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            ioapic_base: 0,
+            ecam_base: 0,
+            ecam_seg: 0,
+            ecam_start_bus: 0,
+            ecam_end_bus: 255,
+            dmar0_base: 0,
+            dmar1_base: 0,
+            dmar0_seg: 0,
+            dmar1_seg: 0,
+            dmar0_incl_all: false,
+            dmar1_incl_all: false,
+            dmar0_igpu_only_scope: false,
+            dmar1_igpu_only_scope: false,
+            dmar_total_drhds: 0,
+            dmar0_bus0_scope_mask: [0u64; 4],
+            has_pcat_pic: true,
+            has_dmar: false,
+            has_mcfg: false,
+            rmrr: [huge_pool::PhysRange { base: 0, len: 0 }; huge_pool::MAX_EXCLUSIONS],
+            rmrr_count: 0,
+            igpu_rmrr_base: [0; 4],
+            igpu_rmrr_limit: [0; 4],
+            igpu_rmrr_count: 0,
+            has_tpm2: false,
+            tpm2_start_method: 0,
+            tpm2_ctrl_area: 0,
+        }
+    }
+}
+
 #[inline(never)]
-pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
-    let mut info = AcpiInfo {
-        ioapic_base: 0,
-        ecam_base: 0,
-        ecam_seg: 0,
-        ecam_start_bus: 0,
-        ecam_end_bus: 255,
-        dmar0_base: 0,
-        dmar1_base: 0,
-        dmar0_seg: 0,
-        dmar1_seg: 0,
-        dmar0_incl_all: false,
-        dmar1_incl_all: false,
-        dmar0_igpu_only_scope: false,
-        dmar1_igpu_only_scope: false,
-        dmar_total_drhds: 0,
-        dmar0_bus0_scope_mask: [0u64; 4],
-        has_pcat_pic: true,
-        has_dmar: false,
-        has_mcfg: false,
-        rmrr: [huge_pool::PhysRange { base: 0, len: 0 }; huge_pool::MAX_EXCLUSIONS],
-        rmrr_count: 0,
-        igpu_rmrr_base: [0; 4],
-        igpu_rmrr_limit: [0; 4],
-        igpu_rmrr_count: 0,
-        has_tpm2: false,
-        tpm2_start_method: 0,
-        tpm2_ctrl_area: 0,
-    };
+pub(crate) unsafe fn find_acpi_info_into(st: &SystemTable, info: &mut AcpiInfo) {
     let mut rsdp: *const u8 = ptr::null();
     let mut i = 0usize;
     while i < st.number_of_table_entries {
@@ -651,7 +633,7 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
         i = i.wrapping_add(1);
     }
     if rsdp.is_null() {
-        return info;
+        return;
     }
     let rsdp_len_raw = r_u32(rsdp, 20) as usize;
     if rsdp_len_raw < 36 || rsdp_len_raw > 256 {
@@ -688,9 +670,10 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
         if tlen < 36 || tlen > 65536 {
             continue;
         }
+        let sig = r_u32(tbl, 0);
         let s = core::slice::from_raw_parts(tbl, tlen);
-        if s[0] == b'D' && s[1] == b'M' && s[2] == b'A' && s[3] == b'R' {
-            dmar_tables_seen += 1;
+        if sig == u32::from_le_bytes(*b"DMAR") {
+            dmar_tables_seen = dmar_tables_seen.wrapping_add(1);
             if dmar_tables_seen > 1 {
                 fatal_halt("FATAL: ACPI XSDT declared duplicate DMAR tables\n");
             }
@@ -716,14 +699,14 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
                     base: dmar.rmrr_base[ri],
                     len: dmar.rmrr_len[ri],
                 };
-                ri += 1;
+                ri = ri.wrapping_add(1);
             }
             info.igpu_rmrr_count = dmar.igpu_rmrr_count;
             info.igpu_rmrr_base = dmar.igpu_rmrr_base;
             info.igpu_rmrr_limit = dmar.igpu_rmrr_limit;
-            *dmar = empty_dmar_parsed();
-        } else if s[0] == b'M' && s[1] == b'C' && s[2] == b'F' && s[3] == b'G' {
-            mcfg_tables_seen += 1;
+            crate::memset(dmar as *mut DmarParsed as *mut u8, 0, core::mem::size_of::<DmarParsed>());
+        } else if sig == u32::from_le_bytes(*b"MCFG") {
+            mcfg_tables_seen = mcfg_tables_seen.wrapping_add(1);
             if mcfg_tables_seen > 1 {
                 fatal_halt("FATAL: ACPI XSDT declared duplicate MCFG tables\n");
             }
@@ -737,8 +720,8 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
                 info.ecam_start_bus = mcfg.start_bus;
                 info.ecam_end_bus = mcfg.end_bus;
             }
-        } else if s[0] == b'A' && s[1] == b'P' && s[2] == b'I' && s[3] == b'C' {
-            madt_tables_seen += 1;
+        } else if sig == u32::from_le_bytes(*b"APIC") {
+            madt_tables_seen = madt_tables_seen.wrapping_add(1);
             if madt_tables_seen > 1 {
                 fatal_halt("FATAL: ACPI XSDT declared duplicate MADT tables\n");
             }
@@ -747,7 +730,7 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
             };
             info.has_pcat_pic = madt.has_pcat_pic;
             info.ioapic_base = madt.ioapic_base;
-        } else if s[0] == b'T' && s[1] == b'P' && s[2] == b'M' && s[3] == b'2' {
+        } else if sig == u32::from_le_bytes(*b"TPM2") {
             if !info.has_tpm2 {
                 if let Some(tpm) = parse_tpm2_acpi_table(s) {
                     info.has_tpm2 = true;
@@ -757,7 +740,6 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
             }
         }
     }
-    info
 }
 
 pub(crate) struct PeLayout {
@@ -767,22 +749,36 @@ pub(crate) struct PeLayout {
     pub(crate) count: usize,
 }
 
+impl PeLayout {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            image_base: 0,
+            image_end: 0,
+            parsed: PeLayoutParsed {
+                image_base: 0,
+                image_end: 0,
+                count: 0,
+                sections: [boot_parse_v2::PeSecEntry { start: 0, end: 0, rights: PE_RIGHT_RO }; boot_parse_v2::MAX_PE_SECTIONS],
+            },
+            count: 0,
+        }
+    }
+}
+
 #[inline(never)]
-pub(crate) unsafe fn parse_pe_layout(image_base: u64, image_size: u64) -> Option<PeLayout> {
+pub(crate) unsafe fn parse_pe_layout_into(image_base: u64, image_size: u64, out: &mut PeLayout) -> bool {
     if image_base == 0 || (image_base & 0xFFF) != 0 || image_size < 0x1000 || image_size > (64 << 20) {
-        return None;
+        return false;
     }
     let img = core::slice::from_raw_parts(image_base as *const u8, image_size as usize);
-    let mut parsed = empty_pe_layout();
-    if !parse_pe32plus_layout_into(img, image_base, &mut parsed) {
-        return None;
+    crate::memset(&mut out.parsed as *mut PeLayoutParsed as *mut u8, 0, core::mem::size_of::<PeLayoutParsed>());
+    if !parse_pe32plus_layout_into(img, image_base, &mut out.parsed) {
+        return false;
     }
-    Some(PeLayout {
-        image_base: parsed.image_base,
-        image_end: parsed.image_end,
-        count: parsed.count,
-        parsed,
-    })
+    out.image_base = out.parsed.image_base;
+    out.image_end = out.parsed.image_end;
+    out.count = out.parsed.count;
+    true
 }
 
 pub(crate) unsafe fn pe_page_rights(layout: &PeLayout, phys_4k: u64) -> Option<PageRights> {

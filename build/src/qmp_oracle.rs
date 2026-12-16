@@ -4443,3 +4443,398 @@ pub fn run_prod_phase5_adv_oracle(
         gdt_sro_hw_ok,
     })
 }
+
+/// Independent Host Oracle `#26` report for Phase 6 Live Interactive Production Session (`session_v2`).
+#[derive(Debug, Clone)]
+pub struct ProdPhase6SessionReport {
+    pub r3_syscalls: usize,
+    pub r3_pfs: usize,
+    pub kstack_hwm: u64,
+    pub session_kstack_hwm: u64,
+    pub keys_injected: usize,
+    pub pixel_checkpoints: usize,
+    pub hw_seals_ok: bool,
+}
+
+/// Phase 6 Independent Host Oracle `#26` (`esp-prod-phase6-session`):
+///
+/// Boots the EXACT production binary `createos-prod.efi` alongside an empty `\EFI\BOOT\session.cfg`
+/// marker (zero secrets on ESP!) so `createos-prod.efi` completes its full Phase 3/4/5 silicon
+/// self-check and then enters the live interactive `session_v2` PS/2 keyboard loop:
+///   1. Waits for `PROD_SESSION: LOGIN_READY gen=2`, reads live GOP pixels via QMP `xp` confirming
+///      TrustedBar (`y < 36`), workspace background (`0x000A_0D12`), and centered LockCard (`0x0017_1E28`).
+///   2. Injects wrong passphrase `"wrong"` + `ret` via QMP `sendkey`, waits for
+///      `PROD_SESSION: AUTH_REJECT fails=1`, verifies red reject banner (`0x00D8_4A4A`) while workspace
+///      stays strictly dark (`0x000A_0D12`) and TrustedBar stays untouched.
+///   3. Injects valid passphrase `"createos"` + `ret`, waits for `PROD_SESSION: UNLOCKED gen=3`,
+///      verifies Studio workspace tile (`0x003B_D6A0`) at `(24, 48)` + TrustedBar untouched.
+///   4. Injects printable key `'a'`, waits for `PROD_SESSION: WORKSPACE_KEY draws=1`, verifies
+///      activity indicator (`0x004E_A8DE`) at `(248, 56)` + TrustedBar untouched.
+///   5. Injects physical `Super+L` (`meta_l-l`), waits for `PROD_SESSION: SUPER_L_RELOCKED gen=4`,
+///      verifies synchronous hardware wipe of BOTH `(24, 48)` and `(248, 56)` back to `0x000A_0D12`,
+///      LockCard repainted (`0x0017_1E28`), and TrustedBar intact!
+///   6. Injects physical `Ctrl+Alt+Delete` (`ctrl-alt-delete`), waits for genuine QMP `guest-shutdown`
+///      + `PROD_SESSION: REBOOT_CLEAN gen=4 kstack=...`, verifies CPU/VT-d/DMAR/ECAM seals, `0` Ring-0
+///      faults, and `kstack <= 8,600 B`!
+pub fn run_prod_phase6_interactive_oracle(
+    lock: &ToolLock,
+    out_dir: &Path,
+    prod_efi: &Path,
+) -> Result<ProdPhase6SessionReport, String> {
+    let esp_dir = out_dir.join("esp-prod-phase6-session");
+    let esp_boot = esp_dir.join("EFI").join("BOOT");
+    fs::create_dir_all(&esp_boot).map_err(|e| e.to_string())?;
+    fs::copy(prod_efi, esp_boot.join("BOOTX64.EFI"))
+        .map_err(|e| format!("Oracle #26 copy prod EFI: {e}"))?;
+    fs::write(esp_boot.join("session.cfg"), b"")
+        .map_err(|e| format!("Oracle #26 write session.cfg: {e}"))?;
+
+    let serial_log = out_dir.join("qemu-prod-phase6-session.log");
+    let int_log = out_dir.join("qemu-prod-phase6-session.int.log");
+    let _ = fs::remove_file(&serial_log);
+    let _ = fs::remove_file(&int_log);
+
+    let port = allocate_ephemeral_port()?;
+    let qmp_arg = format!("tcp:127.0.0.1:{port},server=on,wait=off");
+
+    let mut child = Command::new(&lock.qemu_exe()?.path)
+        .args([
+            "-machine", "q35,kernel-irqchip=split",
+            "-device", "intel-iommu,aw-bits=48",
+            "-cpu", "max,phys-bits=36",
+            "-m", "256M",
+            "-drive", &format!("if=pflash,format=raw,readonly=on,file={}", lock.ovmf_fd()?.path.display()),
+            "-drive", &format!("format=raw,file=fat:rw:{}", esp_dir.display()),
+            "-serial", &format!("file:{}", serial_log.display()),
+            "-display", "none",
+            "-no-reboot",
+            "-no-shutdown",
+            "-d", "int",
+            "-D", &int_log.to_string_lossy(),
+            "-qmp", &qmp_arg,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Oracle #26 spawn QEMU: {e}"))?;
+
+    let start = Instant::now();
+    let mut stream_opt: Option<TcpStream> = None;
+    while start.elapsed() < Duration::from_secs(5) {
+        if let Ok(s) = TcpStream::connect_timeout(
+            &format!("127.0.0.1:{port}").parse().unwrap(),
+            Duration::from_millis(200),
+        ) {
+            stream_opt = Some(s);
+            break;
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(format!("Oracle #26 QEMU exited before QMP (status={st})"));
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    let mut writer = match stream_opt {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Oracle #26 QMP connect timeout".into());
+        }
+    };
+    let _ = writer.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(writer.try_clone().map_err(|e| e.to_string())?);
+
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| format!("Oracle #26 QMP greeting: {e}"))?;
+    writer.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").map_err(|e| e.to_string())?;
+    line.clear();
+    reader.read_line(&mut line).map_err(|e| format!("Oracle #26 QMP cap ack: {e}"))?;
+
+    let wait_serial = |needle: &str, max_wait: Duration| -> Result<String, String> {
+        let t0 = Instant::now();
+        while t0.elapsed() < max_wait {
+            let txt = fs::read_to_string(&serial_log).unwrap_or_default();
+            if txt.contains("FATAL") || txt.contains("PANIC") {
+                return Err(format!("Oracle #26 guest FATAL/PANIC waiting for `{needle}`:\n{txt}"));
+            }
+            if txt.contains(needle) {
+                return Ok(txt);
+            }
+            thread::sleep(Duration::from_millis(35));
+        }
+        let txt = fs::read_to_string(&serial_log).unwrap_or_default();
+        Err(format!("Oracle #26 timeout waiting for `{needle}`:\n{txt}"))
+    };
+
+    let mut keys_injected = 0usize;
+    let mut pixel_checkpoints = 0usize;
+    let mut shutdown_ok = false;
+    let mut hw_seals_ok = false;
+
+    let session_res = (|| -> Result<(), String> {
+        // Checkpoint 1: Wait for Frame-0 Login Ready
+        let s1 = wait_serial("PROD_SESSION: LOGIN_READY gen=2", Duration::from_secs(30))?;
+        let info_line = s1
+            .lines()
+            .find(|l| l.starts_with("UEFI_INFO:"))
+            .ok_or("Oracle #26 missing UEFI_INFO line")?;
+        let fb_base = parse_hex_after(info_line, "fb=").ok_or("Oracle #26 missing fb=")?;
+        let res_tok = info_line
+            .split_ascii_whitespace()
+            .find_map(|w| w.strip_prefix("res="))
+            .ok_or("Oracle #26 missing res=")?;
+        let (w_s, h_s) = res_tok.split_once('x').ok_or("Oracle #26 bad res=")?;
+        let sw = w_s.parse::<u64>().map_err(|e| e.to_string())?;
+        let sh = h_s.parse::<u64>().map_err(|e| e.to_string())?;
+        if fb_base == 0 || sw < 640 || sh < 480 {
+            return Err(format!("Oracle #26 invalid GOP {sw}x{sh} fb={fb_base:#x}"));
+        }
+        let card_x = (sw - 420) / 2;
+        let card_y = 36 + ((sh - 36) - 220) / 2;
+        let card_mid = (card_x + 210, card_y + 110);
+        let reject_pt = (card_x + 20, card_y + 20);
+
+        let read_px = |w: &mut TcpStream, r: &mut BufReader<TcpStream>, x: u64, y: u64| -> Result<u32, String> {
+            let addr = fb_base + (y * sw + x) * 4;
+            let resp = qmp_hmp(w, r, &format!("xp /1wx 0x{addr:x}"))?;
+            let v = parse_xp_values(&resp)
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("Oracle #26 failed reading pixel ({x},{y})"))?;
+            Ok(v as u32)
+        };
+        let check_bar = |w: &mut TcpStream, r: &mut BufReader<TcpStream>, stage: &str| -> Result<(), String> {
+            let p_badge = read_px(w, r, 12, 12)?;
+            let p_bg = read_px(w, r, 200, 10)?;
+            let p_rule = read_px(w, r, 200, 35)?;
+            if p_badge != 0x00D8_962E || p_bg != 0x0011_161C || p_rule != 0x002B_3746 {
+                return Err(format!(
+                    "Oracle #26 [{stage}] TrustedBar corrupted: badge={p_badge:#010x} bg={p_bg:#010x} rule={p_rule:#010x}"
+                ));
+            }
+            Ok(())
+        };
+        let mut send_key = |w: &mut TcpStream, r: &mut BufReader<TcpStream>, k: &str, hold_ms: u32, wait_ms: u64| -> Result<(), String> {
+            qmp_hmp(w, r, &format!("sendkey {k} {hold_ms}"))?;
+            keys_injected += 1;
+            thread::sleep(Duration::from_millis(wait_ms));
+            Ok(())
+        };
+
+        // Verify Checkpoint 1 pixels (LOGIN_READY)
+        check_bar(&mut writer, &mut reader, "LOGIN_READY")?;
+        let p_ws1 = read_px(&mut writer, &mut reader, 24, 48)?;
+        let p_card1 = read_px(&mut writer, &mut reader, card_mid.0, card_mid.1)?;
+        if p_ws1 != 0x000A_0D12 || p_card1 != 0x0017_1E28 {
+            return Err(format!("Oracle #26 [LOGIN_READY] bad ws={p_ws1:#010x} card={p_card1:#010x}"));
+        }
+        pixel_checkpoints += 1;
+
+        // Checkpoint 2: Wrong passphrase `"wrong"` + Enter -> AUTH_REJECT fails=1
+        for k in ["w", "r", "o", "n", "g", "ret"] {
+            send_key(&mut writer, &mut reader, k, 20, 55)?;
+        }
+        let _ = wait_serial("PROD_SESSION: AUTH_REJECT fails=1", Duration::from_secs(12))?;
+        check_bar(&mut writer, &mut reader, "AUTH_REJECT")?;
+        let p_rej = read_px(&mut writer, &mut reader, reject_pt.0, reject_pt.1)?;
+        let p_ws2 = read_px(&mut writer, &mut reader, 24, 48)?;
+        if p_rej != 0x00D8_4A4A || p_ws2 != 0x000A_0D12 {
+            return Err(format!("Oracle #26 [AUTH_REJECT] bad reject={p_rej:#010x} ws={p_ws2:#010x}"));
+        }
+        pixel_checkpoints += 1;
+
+        // Checkpoint 3: Valid passphrase `"createos"` + Enter -> UNLOCKED gen=3
+        for k in ["c", "r", "e", "a", "t", "e", "o", "s", "ret"] {
+            send_key(&mut writer, &mut reader, k, 20, 55)?;
+        }
+        let _ = wait_serial("PROD_SESSION: UNLOCKED gen=3", Duration::from_secs(12))?;
+        check_bar(&mut writer, &mut reader, "UNLOCKED")?;
+        let p_ws3 = read_px(&mut writer, &mut reader, 24, 48)?;
+        let p_act3 = read_px(&mut writer, &mut reader, 248, 56)?;
+        if p_ws3 != 0x003B_D6A0 || p_act3 != 0x000A_0D12 {
+            return Err(format!("Oracle #26 [UNLOCKED] bad ws={p_ws3:#010x} act={p_act3:#010x}"));
+        }
+        pixel_checkpoints += 1;
+
+        // Checkpoint 4: Printable `'a'` while unlocked -> WORKSPACE_KEY draws=1
+        send_key(&mut writer, &mut reader, "a", 20, 55)?;
+        let _ = wait_serial("PROD_SESSION: WORKSPACE_KEY draws=1", Duration::from_secs(8))?;
+        check_bar(&mut writer, &mut reader, "WORKSPACE_KEY")?;
+        let p_ws4 = read_px(&mut writer, &mut reader, 24, 48)?;
+        let p_act4 = read_px(&mut writer, &mut reader, 248, 56)?;
+        if p_ws4 != 0x003B_D6A0 || p_act4 != 0x004E_A8DE {
+            return Err(format!("Oracle #26 [WORKSPACE_KEY] bad ws={p_ws4:#010x} act={p_act4:#010x}"));
+        }
+        pixel_checkpoints += 1;
+
+        // Checkpoint 5: Physical `Super+L` (`meta_l-l`) -> SUPER_L_RELOCKED gen=4
+        send_key(&mut writer, &mut reader, "meta_l-l", 40, 120)?;
+        let _ = wait_serial("PROD_SESSION: SUPER_L_RELOCKED gen=4", Duration::from_secs(10))?;
+        check_bar(&mut writer, &mut reader, "SUPER_L_RELOCKED")?;
+        let p_ws5 = read_px(&mut writer, &mut reader, 24, 48)?;
+        let p_act5 = read_px(&mut writer, &mut reader, 248, 56)?;
+        let p_card5 = read_px(&mut writer, &mut reader, card_mid.0, card_mid.1)?;
+        if p_ws5 != 0x000A_0D12 || p_act5 != 0x000A_0D12 || p_card5 != 0x0017_1E28 {
+            return Err(format!(
+                "Oracle #26 [SUPER_L_RELOCKED] bad ws={p_ws5:#010x} act={p_act5:#010x} card={p_card5:#010x}"
+            ));
+        }
+        pixel_checkpoints += 1;
+
+        // Checkpoint 6: Physical `Ctrl+Alt+Delete` -> clean `guest-shutdown` (watch QMP directly so no SHUTDOWN race!)
+        writer
+            .write_all(b"{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"sendkey ctrl-alt-delete 40\"}}\n")
+            .map_err(|e| format!("Oracle #26 sendkey ctrl-alt-delete write: {e}"))?;
+        keys_injected += 1;
+        let sd_t0 = Instant::now();
+        while sd_t0.elapsed() < Duration::from_secs(15) {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if line.contains("\"event\": \"SHUTDOWN\"") || line.contains("\"event\":\"SHUTDOWN\"") {
+                        shutdown_ok = line.contains("guest-shutdown");
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if !shutdown_ok {
+            return Err("Oracle #26 missing genuine QMP guest-shutdown after Ctrl+Alt+Delete".into());
+        }
+
+        // Frozen post-shutdown silicon hardware checks via QMP!
+        let regs = qmp_hmp(&mut writer, &mut reader, "info registers")?;
+        let cr0 = parse_hex_after(&regs, "CR0=").ok_or("Oracle #26 missing CR0")?;
+        let cr4 = parse_hex_after(&regs, "CR4=").ok_or("Oracle #26 missing CR4")?;
+        let efer = parse_hex_after(&regs, "EFER=").ok_or("Oracle #26 missing EFER")?;
+        let (gdt_base, gdt_lim) = parse_desc_table(&regs, "GDT=").ok_or("Oracle #26 missing GDT")?;
+        let (idt_base, idt_lim) = parse_desc_table(&regs, "IDT=").ok_or("Oracle #26 missing IDT")?;
+        let cr0_req = (1u64 << 31) | (1u64 << 16) | (1u64 << 5) | 1u64;
+        let cr4_req = (1u64 << 21) | (1u64 << 20) | (1u64 << 18) | (1u64 << 11) | (1u64 << 5);
+        let cr4_forbid = (1u64 << 17) | (1u64 << 12) | (1u64 << 7);
+        let efer_req = (1u64 << 11) | (1u64 << 10) | (1u64 << 8);
+        if (cr0 & cr0_req) != cr0_req
+            || (cr4 & cr4_req) != cr4_req
+            || (cr4 & cr4_forbid) != 0
+            || (efer & efer_req) != efer_req
+            || (efer & 1) != 0
+            || gdt_lim != 0x37
+            || gdt_base == 0
+            || idt_lim != 0x0fff
+            || idt_base == 0
+        {
+            return Err(format!("Oracle #26 CPU seal fail CR0={cr0:#x} CR4={cr4:#x} EFER={efer:#x}"));
+        }
+        if !qmp_hmp(&mut writer, &mut reader, "gva2gpa 0xfed90000")?.contains("Unmapped")
+            || !qmp_hmp(&mut writer, &mut reader, "gva2gpa 0xe0000000")?.contains("Unmapped")
+        {
+            return Err("Oracle #26 DMAR or ECAM still mapped in active CR3".into());
+        }
+        let gsts = parse_xp_values(&qmp_hmp(&mut writer, &mut reader, "xp /1wx 0xfed9001c")?)
+            .into_iter().next().unwrap_or(0) as u32;
+        let fsts = parse_xp_values(&qmp_hmp(&mut writer, &mut reader, "xp /1wx 0xfed90034")?)
+            .into_iter().next().unwrap_or(1) as u32;
+        if (gsts & 0xC780_0000) != 0xC700_0000 || (fsts & 0x7F) != 0 {
+            return Err(format!("Oracle #26 VT-d fail GSTS={gsts:#x} FSTS={fsts:#x}"));
+        }
+        check_bar(&mut writer, &mut reader, "POST_SHUTDOWN")?;
+        let p_ws6 = read_px(&mut writer, &mut reader, 24, 48)?;
+        let p_act6 = read_px(&mut writer, &mut reader, 248, 56)?;
+        if p_ws6 != 0x000A_0D12 || p_act6 != 0x000A_0D12 {
+            return Err(format!("Oracle #26 [POST_SHUTDOWN] workspace not wiped: ws={p_ws6:#010x} act={p_act6:#010x}"));
+        }
+        pixel_checkpoints += 1;
+        hw_seals_ok = true;
+        println!(
+            "  [QMP #26] Live interactive session_v2 verified: {keys_injected} PS/2 keys injected, {pixel_checkpoints}/6 GOP visual checkpoints exact (Login->WrongReject->Unlock->StudioKey->SuperLRelock->CtrlAltDel), VT-d_FSTS=0, DMAR/ECAM unmapped."
+        );
+        Ok(())
+    })();
+
+    println!(
+        "  QEMU esp-prod-phase6-session: launch to shutdown {}ms (guest_shutdown={shutdown_ok})",
+        start.elapsed().as_millis()
+    );
+    if shutdown_ok {
+        let _ = writer.write_all(b"{\"execute\":\"quit\"}\n");
+    } else {
+        let _ = child.kill();
+    }
+    drop(reader);
+    drop(writer);
+    let mut clean_exit = false;
+    let ws = Instant::now();
+    while ws.elapsed() < Duration::from_secs(5) {
+        if let Ok(Some(st)) = child.try_wait() {
+            clean_exit = st.code() == Some(0);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    if !clean_exit {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let serial = fs::read_to_string(&serial_log).unwrap_or_default();
+    if let Err(e) = session_res {
+        return Err(format!("{e}\n{serial}"));
+    }
+    if !clean_exit {
+        return Err(format!("Oracle #26 QEMU non-zero exit\n{serial}"));
+    }
+    if serial.contains("FATAL") || serial.contains("PANIC") {
+        return Err(format!("Oracle #26 serial FATAL/PANIC:\n{serial}"));
+    }
+    for marker in [
+        "=== CREATEOS MICROKERNEL V2 PHASE3 PROD COMPLETE ===",
+        "PROD_SESSION: LOGIN_READY gen=2",
+        "PROD_SESSION: AUTH_REJECT fails=1",
+        "PROD_SESSION: UNLOCKED gen=3",
+        "PROD_SESSION: WORKSPACE_KEY draws=1",
+        "PROD_SESSION: SUPER_L_RELOCKED gen=4",
+        "PROD_SESSION: REBOOT_CLEAN gen=4 kstack=",
+    ] {
+        if !serial.contains(marker) {
+            return Err(format!("Oracle #26 missing marker `{marker}`\n{serial}"));
+        }
+    }
+    let kstack_hwm = serial
+        .lines()
+        .find_map(|s| s.strip_prefix("PROD_KSTACK_HWM: ")?.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let session_kstack_hwm = serial
+        .lines()
+        .find_map(|s| s.strip_prefix("PROD_SESSION: REBOOT_CLEAN gen=4 kstack=")?.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if !(1..=8600).contains(&kstack_hwm) || !(1..=8600).contains(&session_kstack_hwm) {
+        return Err(format!(
+            "Oracle #26 kstack out of bounds: boot={kstack_hwm} session={session_kstack_hwm}\n{serial}"
+        ));
+    }
+
+    let int_txt = fs::read_to_string(&int_log).unwrap_or_default();
+    let exceptions = parse_tcg_int_log(&int_txt)?;
+    let r0_faults = exceptions.iter().filter(|e| e.cpl == 0 && e.vec < 32).count();
+    let r3_syscalls = exceptions.iter().filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80).count();
+    let r3_pfs = exceptions.iter().filter(|e| e.cpl == 3 && e.vec == 14).count();
+    if r0_faults != 0 || r3_syscalls < 16 || r3_pfs != 2 {
+        return Err(format!(
+            "Oracle #26 TCG counts bad: r0_faults={r0_faults} r3_syscalls={r3_syscalls} r3_pfs={r3_pfs}\n{serial}"
+        ));
+    }
+
+    Ok(ProdPhase6SessionReport {
+        r3_syscalls,
+        r3_pfs,
+        kstack_hwm,
+        session_kstack_hwm,
+        keys_injected,
+        pixel_checkpoints,
+        hw_seals_ok,
+    })
+}

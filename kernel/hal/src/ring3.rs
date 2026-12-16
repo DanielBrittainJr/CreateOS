@@ -507,28 +507,17 @@ pub(crate) unsafe fn paint_optical_rows(
     sfence();
 }
 
-// Low 16 bits of FNV-1a/32, over all UTF-8 bytes (including newline).
-fn fatal_payload(msg: &str) -> [u8; 7] {
-    let hash = msg.bytes().fold(0x811c_9dc5u32, |h,b| (h ^ b as u32).wrapping_mul(0x0100_0193));
-    let [hi, lo] = (hash as u16).to_be_bytes();
-    let len = msg.len().min(255) as u8;
-    [0xEE, hi, lo, len, 0xFA, 0x11, 0xEE ^ hi ^ lo ^ len ^ 0xFA ^ 0x11]
-}
-
+#[inline(never)]
 pub(crate) unsafe fn paint_fatal_bar(g: crate::types::GopInfo, msg: &str) -> bool {
-    let base = g.fb_base.raw();
-    let size = (g.v_res as u64 * g.ppsl as u64).checked_mul(4);
-    if base == 0 || base >= MAX_PHYS_ADDR || base % 4 != 0
-        || g.h_res < 640 || g.v_res < 360 || g.ppsl < g.h_res
-        || g.h_res > u32::MAX / 46 || g.v_res > u32::MAX / 92
-        || size.map_or(true, |b| b > g.fb_size || b > MAX_PHYS_ADDR - base) {
+    if hw_seal_v2::telemetry_bar_layout_pure(g.fb_base.raw(), g.fb_size, g.ppsl, g.h_res, g.v_res).is_none() {
         return false;
     }
-    // Cut 8 already fills crimson for non-FF payloads and ends in sfence.
-    paint_optical_telemetry_bar(base, g.fb_size, g.ppsl, g.h_res, g.v_res, &fatal_payload(msg));
+    let payload = hw_seal_v2::fatal_fnv1a_payload_pure(msg.as_bytes());
+    paint_optical_telemetry_bar(g.fb_base.raw(), g.fb_size, g.ppsl, g.h_res, g.v_res, &payload);
     true
 }
 
+#[inline(never)]
 pub(crate) unsafe fn paint_optical_telemetry_bar(
     fb_base: u64,
     fb_size: u64,
@@ -537,54 +526,24 @@ pub(crate) unsafe fn paint_optical_telemetry_bar(
     v_res: u32,
     payload: &[u8; 7],
 ) {
-    if fb_base == 0 || fb_base >= MAX_PHYS_ADDR || h_res < 640 || v_res < 360 || ppsl < h_res {
+    let Some(lay) = hw_seal_v2::telemetry_bar_layout_pure(fb_base, fb_size, ppsl, h_res, v_res) else {
         return;
-    }
-    let need_bytes = (v_res as u64).checked_mul(ppsl as u64).and_then(|p| p.checked_mul(4));
-    if need_bytes.map_or(true, |b| b > fb_size) {
-        return;
-    }
-    let fb = fb_base as *mut u32;
+    };
+    let g = crate::types::GopInfo {
+        fb_base: crate::types::PhysAddr::new(fb_base),
+        fb_size,
+        h_res,
+        v_res,
+        ppsl,
+        pixel_format: 1,
+    };
     let bg_color: u32 = if payload[0] == 0xFF { 0x000A_4A24 } else { 0x006A_1010 };
-    let mut y = 0u32;
-    while y < v_res {
-        let row = (y as usize).wrapping_mul(ppsl as usize);
-        let mut x = 0u32;
-        while x < h_res {
-            ptr::write_volatile(fb.add(row.wrapping_add(x as usize)), bg_color);
-            x = x.wrapping_add(1);
-        }
-        y = y.wrapping_add(1);
-    }
-
-    let margin_x = (h_res.wrapping_mul(38)) / 100;
-    let bar_w = (h_res.wrapping_mul(46)) / 100;
-    let cell_w = bar_w / 62;
-    let y0 = (v_res.wrapping_mul(70)) / 100;
-    let y1 = (v_res.wrapping_mul(92)) / 100;
+    crate::prod_kpti::fill_gop_rect(&g, 0, 0, h_res as usize, v_res as usize, bg_color);
     let mut cell = 0u32;
     while cell < 62 {
-        let bit_on = if cell < 6 {
-            (cell & 1) == 0
-        } else {
-            let bit_idx = (cell.wrapping_sub(6)) as usize;
-            let byte_i = bit_idx >> 3;
-            let bit_i = 7usize.wrapping_sub(bit_idx & 7);
-            ((*payload.as_ptr().add(byte_i) >> bit_i) & 1) != 0
-        };
-        let col: u32 = if bit_on { 0x00FF_FFFF } else { 0x0000_0000 };
-        let x0 = margin_x.wrapping_add(cell.wrapping_mul(cell_w));
-        let x1 = x0.wrapping_add(cell_w);
-        let mut yy = y0;
-        while yy < y1 {
-            let row = (yy as usize).wrapping_mul(ppsl as usize);
-            let mut xx = x0;
-            while xx < x1 {
-                ptr::write_volatile(fb.add(row.wrapping_add(xx as usize)), col);
-                xx = xx.wrapping_add(1);
-            }
-            yy = yy.wrapping_add(1);
-        }
+        let col: u32 = if hw_seal_v2::telemetry_cell_bit_pure(payload, cell) { 0x00FF_FFFF } else { 0 };
+        let x0 = lay.margin_x.wrapping_add((cell as usize).wrapping_mul(lay.cell_w));
+        crate::prod_kpti::fill_gop_rect(&g, x0, lay.y0, x0.wrapping_add(lay.cell_w), lay.y1, col);
         cell = cell.wrapping_add(1);
     }
     sfence();

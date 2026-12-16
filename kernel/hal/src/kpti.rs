@@ -722,6 +722,25 @@ extern "efiapi" {
 }
 
 
+static EXC_FNS: [unsafe extern "efiapi" fn(); 32] = [
+    isr_exc_0,  isr_exc_1,  isr_exc_2,  isr_exc_3,  isr_exc_4,  isr_exc_5,  isr_exc_6,  isr_exc_7,
+    isr_exc_8,  isr_exc_9,  isr_exc_10, isr_exc_11, isr_exc_12, isr_exc_13, isr_exc_14, isr_exc_15,
+    isr_exc_16, isr_exc_17, isr_exc_18, isr_exc_19, isr_exc_20, isr_exc_21, isr_exc_22, isr_exc_23,
+    isr_exc_24, isr_exc_25, isr_exc_26, isr_exc_27, isr_exc_28, isr_exc_29, isr_exc_30, isr_exc_31,
+];
+
+#[inline(never)]
+unsafe fn make_idt_gate_or_halt(handler: u64, ist: u8, dpl3: bool) -> IdtEntry {
+    let (lo, hi) = match encode_idt_interrupt_gate(handler, GDT_KERNEL_CS, ist) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: encode_idt_interrupt_gate failed\n"),
+    };
+    IdtEntry {
+        lo: if dpl3 { lo | (3u64 << 45) } else { lo },
+        hi,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GDT + 64-bit TSS (IST1..3 with Guarded Stacks) + 256-Vector IDT Setup
 // ---------------------------------------------------------------------------
@@ -732,29 +751,18 @@ pub(crate) unsafe fn setup_gdt_tss_idt() -> (u16, usize) {
 
     let gdt_page = ptr::addr_of_mut!(KPTI_GDT_PAGE);
     let gdt_ptr = (*gdt_page).entries.as_mut_ptr();
-    let mut i = 0usize;
-    while i < GDT_MAX_SLOTS {
-        *gdt_ptr.add(i) = 0;
-        i = i.wrapping_add(1);
-    }
+    memset(gdt_ptr as *mut u8, 0, GDT_MAX_SLOTS * 8);
 
     let code64 = encode_gdt_code64();
-    let data64 = encode_gdt_data64();
-    let udata64 = encode_gdt_user_data64();
-    let ucode64 = encode_gdt_user_code64();
-    *gdt_ptr.add(1) = code64;  // 0x08 Ring-0 Code (Accessed=1)
-    *gdt_ptr.add(2) = data64;  // 0x10 Ring-0 Data (Accessed=1)
-    *gdt_ptr.add(5) = udata64; // 0x2B Ring-3 Data (Accessed=1)
-    *gdt_ptr.add(6) = ucode64; // 0x33 Ring-3 Code (Accessed=1)
+    *gdt_ptr.add(1) = code64;                  // 0x08 Ring-0 Code (Accessed=1)
+    *gdt_ptr.add(2) = encode_gdt_data64();     // 0x10 Ring-0 Data (Accessed=1)
+    *gdt_ptr.add(5) = encode_gdt_user_data64();// 0x2B Ring-3 Data (Accessed=1)
+    *gdt_ptr.add(6) = encode_gdt_user_code64();// 0x33 Ring-3 Code (Accessed=1)
 
-    let entry_top = (ptr::addr_of!(KPTI_ENTRY_STACK) as u64).wrapping_add(4096);
-    let ist1_top = (ptr::addr_of!(IST1_GUARDED.stack) as u64).wrapping_add(4096);
-    let ist2_top = (ptr::addr_of!(IST2_GUARDED.stack) as u64).wrapping_add(4096);
-    let ist3_top = (ptr::addr_of!(IST3_GUARDED.stack) as u64).wrapping_add(4096);
-    (*gdt_page).tss.rsp[0] = entry_top;
-    (*gdt_page).tss.ist[0] = ist1_top;
-    (*gdt_page).tss.ist[1] = ist2_top;
-    (*gdt_page).tss.ist[2] = ist3_top;
+    (*gdt_page).tss.rsp[0] = (ptr::addr_of!(KPTI_ENTRY_STACK) as u64).wrapping_add(4096);
+    (*gdt_page).tss.ist[0] = (ptr::addr_of!(IST1_GUARDED.stack) as u64).wrapping_add(4096);
+    (*gdt_page).tss.ist[1] = (ptr::addr_of!(IST2_GUARDED.stack) as u64).wrapping_add(4096);
+    (*gdt_page).tss.ist[2] = (ptr::addr_of!(IST3_GUARDED.stack) as u64).wrapping_add(4096);
     (*gdt_page).tss.iomap_base = 104;
     (*gdt_page).kernel_cr3 = 0;
     (*gdt_page).verw_sel = 0x10;
@@ -780,71 +788,34 @@ pub(crate) unsafe fn setup_gdt_tss_idt() -> (u16, usize) {
 
     // M4: Load our 256-vector IDT BEFORE zeroing UEFI GDT alias so any NMI uses our IDT + CS=0x08!
     let idt_ptr = (*ptr::addr_of_mut!(KPTI_IDT_PAGE)).0.as_mut_ptr();
-    let (ulo, uhi) = match encode_idt_interrupt_gate(
-        isr_unexpected as *const () as usize as u64,
-        GDT_KERNEL_CS,
-        0,
-    ) {
-        Some(v) => v,
-        None => fatal_halt("FATAL: encode_idt_interrupt_gate(unexp) failed\n"),
-    };
-    let unexp_gate = IdtEntry { lo: ulo, hi: uhi };
+    let unexp_gate = make_idt_gate_or_halt(isr_unexpected as *const () as usize as u64, 0, false);
     let mut v = 0usize;
     while v < 256 {
         *idt_ptr.add(v) = unexp_gate;
         v = v.wrapping_add(1);
     }
 
-    let exc_fns: [u64; 32] = [
-        isr_exc_0 as *const () as usize as u64,  isr_exc_1 as *const () as usize as u64,  isr_exc_2 as *const () as usize as u64,  isr_exc_3 as *const () as usize as u64,
-        isr_exc_4 as *const () as usize as u64,  isr_exc_5 as *const () as usize as u64,  isr_exc_6 as *const () as usize as u64,  isr_exc_7 as *const () as usize as u64,
-        isr_exc_8 as *const () as usize as u64,  isr_exc_9 as *const () as usize as u64,  isr_exc_10 as *const () as usize as u64, isr_exc_11 as *const () as usize as u64,
-        isr_exc_12 as *const () as usize as u64, isr_exc_13 as *const () as usize as u64, isr_exc_14 as *const () as usize as u64, isr_exc_15 as *const () as usize as u64,
-        isr_exc_16 as *const () as usize as u64, isr_exc_17 as *const () as usize as u64, isr_exc_18 as *const () as usize as u64, isr_exc_19 as *const () as usize as u64,
-        isr_exc_20 as *const () as usize as u64, isr_exc_21 as *const () as usize as u64, isr_exc_22 as *const () as usize as u64, isr_exc_23 as *const () as usize as u64,
-        isr_exc_24 as *const () as usize as u64, isr_exc_25 as *const () as usize as u64, isr_exc_26 as *const () as usize as u64, isr_exc_27 as *const () as usize as u64,
-        isr_exc_28 as *const () as usize as u64, isr_exc_29 as *const () as usize as u64, isr_exc_30 as *const () as usize as u64, isr_exc_31 as *const () as usize as u64,
-    ];
-    let ep = exc_fns.as_ptr();
+    static EXC_COUNT: usize = 32;
+    let exc_n = ptr::read_volatile(ptr::addr_of!(EXC_COUNT));
     let mut e = 0usize;
-    while e < 32 {
+    while e < exc_n {
         let ist = match e {
             8 => 1u8,  // #DF -> IST1
             2 => 2u8,  // #NMI -> IST2
             18 => 3u8, // #MC -> IST3
             _ => 0u8,
         };
-        let (elo, ehi) = match encode_idt_interrupt_gate(*ep.add(e), GDT_KERNEL_CS, ist) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: encode_idt_interrupt_gate(exc) failed\n"),
-        };
-        *idt_ptr.add(e) = IdtEntry { lo: elo, hi: ehi };
+        *idt_ptr.add(e) = make_idt_gate_or_halt((*EXC_FNS.as_ptr().add(e)) as *const () as usize as u64, ist, false);
         e = e.wrapping_add(1);
     }
 
-    let (blo, bhi) = match encode_idt_interrupt_gate(isr_beat_timer as *const () as usize as u64, GDT_KERNEL_CS, 0) {
-        Some(v) => v,
-        None => fatal_halt("FATAL: encode_idt_interrupt_gate(beat) failed\n"),
-    };
-    *idt_ptr.add(VEC_BEAT_TIMER as usize) = IdtEntry { lo: blo, hi: bhi };
-    let (slo, shi) = match encode_idt_interrupt_gate(isr_spurious as *const () as usize as u64, GDT_KERNEL_CS, 0) {
-        Some(v) => v,
-        None => fatal_halt("FATAL: encode_idt_interrupt_gate(spurious) failed\n"),
-    };
-    *idt_ptr.add(VEC_SPURIOUS as usize) = IdtEntry { lo: slo, hi: shi };
+    *idt_ptr.add(VEC_BEAT_TIMER as usize) =
+        make_idt_gate_or_halt(isr_beat_timer as *const () as usize as u64, 0, false);
+    *idt_ptr.add(VEC_SPURIOUS as usize) =
+        make_idt_gate_or_halt(isr_spurious as *const () as usize as u64, 0, false);
     // Vector 0x80 (128): SOLE DPL=3 Interrupt Gate (clears IF atomically) for Microkernel v2 syscalls.
-    let (sylo, syhi) = match encode_idt_interrupt_gate(
-        isr_prod_syscall as *const () as usize as u64,
-        GDT_KERNEL_CS,
-        0,
-    ) {
-        Some(v) => v,
-        None => fatal_halt("FATAL: encode_idt_interrupt_gate(prod_syscall) failed\n"),
-    };
-    *idt_ptr.add(VEC_PROD_SYSCALL as usize) = IdtEntry {
-        lo: sylo | (3u64 << 45), // DPL=3, P=1, Type=0xE (64-bit Interrupt Gate)
-        hi: syhi,
-    };
+    *idt_ptr.add(VEC_PROD_SYSCALL as usize) =
+        make_idt_gate_or_halt(isr_prod_syscall as *const () as usize as u64, 0, true);
 
     let idtr = DescTablePtr {
         limit: (256 * 16 - 1) as u16,

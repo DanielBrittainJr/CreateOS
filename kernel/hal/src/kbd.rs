@@ -412,25 +412,23 @@ impl Keyboard {
         self.ring.pop().is_none() && (self.stage == Stage::Absent || (status() & 1) == 0 || status() == 0xff)
     }
 
-    #[inline(always)]
-    fn is_held(&self, id: usize) -> bool {
-        (self.held[id / 64] & (1u64 << (id % 64))) != 0
-    }
-
     // Return true only for a fresh make, including a modifier. This shadow
     // tracks releases for idle timing only. The decoder alone chooses actions.
+    #[inline(never)]
     pub fn poll(&mut self) -> bool {
         if self.stage == Stage::Absent {
             return false;
         }
         let mut fresh = false;
-        for _ in 0..16 {
+        let mut iter = 0u32;
+        while iter < 16 {
+            iter = iter.wrapping_add(1);
             let s = status();
             if s == 0xff {
-                self.bus_ff += 1;
+                self.bus_ff = self.bus_ff.wrapping_add(1);
                 break;
             }
-            if s & 1 == 0 {
+            if (s & 1) == 0 {
                 break;
             }
             let t = now();
@@ -438,33 +436,33 @@ impl Keyboard {
             let smi = read_smi_count(self.hv);
             #[cfg(plant_kbd_drop)]
             if s & 0xe0 == 0 {
-                self.clean += 1;
-                if self.clean % 8 == 0 {
+                self.clean = self.clean.wrapping_add(1);
+                if (self.clean & 7) == 0 {
                     continue;
                 }
             }
             let action = self.state.feed_byte(s, d);
-            if s & 32 != 0 {
+            if (s & 32) != 0 {
                 if self.aux_capture {
                     if self.aux_len < 64 {
-                        self.aux_ring[self.aux_tail] = (s, d);
-                        self.aux_tail = (self.aux_tail + 1) % 64;
-                        self.aux_len += 1;
+                        self.aux_ring[self.aux_tail & 63] = (s, d);
+                        self.aux_tail = (self.aux_tail.wrapping_add(1)) & 63;
+                        self.aux_len = self.aux_len.wrapping_add(1);
                     }
                 } else {
-                    self.aux_discarded += 1;
+                    self.aux_discarded = self.aux_discarded.wrapping_add(1);
                 }
                 continue;
             }
-            if s & 192 != 0 {
-                self.err_discarded += 1;
+            if (s & 192) != 0 {
+                self.err_discarded = self.err_discarded.wrapping_add(1);
                 self.prefix = 0;
                 self.held = [0; 4];
                 self.state = ScancodeState::new();
                 continue;
             }
             if self.prefix >= 2 {
-                self.prefix = if self.prefix == 6 { 0 } else { self.prefix + 1 };
+                self.prefix = if self.prefix == 6 { 0 } else { self.prefix.wrapping_add(1) };
                 continue;
             }
             let ext = self.prefix == 1;
@@ -473,48 +471,39 @@ impl Keyboard {
                 continue;
             }
             self.prefix = 0;
-            let id = (d & 127) as usize + (ext as usize) * 128;
-            let word = &mut self.held[id / 64];
-            let bit = 1u64 << (id % 64);
-            if d >= 128 {
-                if *word & bit != 0 && !matches!(d & 127, 0x2a | 0x36 | 0x1d | 0x38 | 0x3a) {
-                    self.released += 1;
+            let flags = hw_seal_v2::kbd_held_chord_step_pure(&mut self.held, ext, d);
+            if (flags & hw_seal_v2::KBD_STEP_IS_BREAK) != 0 {
+                if (flags & hw_seal_v2::KBD_STEP_RELEASE_NONMOD) != 0 {
+                    self.released = self.released.wrapping_add(1);
                 }
-                *word &= !bit;
                 continue;
             }
-            let first = *word & bit == 0;
-            *word |= bit;
-            if first && !ext {
-                let super_held = self.is_held(0x5b + 128) || self.is_held(0x5c + 128);
-                let ctrl_held = self.is_held(0x1d) || self.is_held(0x1d + 128);
-                let alt_held = self.is_held(0x38) || self.is_held(0x38 + 128);
-                let shift_held = self.is_held(0x2a) || self.is_held(0x36);
-                if d == 0x26 && (super_held || (ctrl_held && alt_held)) {
-                    self.lock_req = true;
-                    fresh = true;
-                    continue;
-                }
-                if d == 0x01 && ((super_held && shift_held) || (ctrl_held && alt_held)) {
-                    self.sas_xray_req = true;
-                    fresh = true;
-                    continue;
-                }
+            let first = (flags & hw_seal_v2::KBD_STEP_FRESH) != 0;
+            if (flags & hw_seal_v2::KBD_STEP_LOCK_CHORD) != 0 {
+                self.lock_req = true;
+                fresh = true;
+                continue;
+            }
+            if (flags & hw_seal_v2::KBD_STEP_SAS_CHORD) != 0 {
+                self.sas_xray_req = true;
+                fresh = true;
+                continue;
             }
             match action {
                 KeyAction::Key(ev) => {
                     fresh |= first;
-                    self.key_makes += 1;
+                    self.key_makes = self.key_makes.wrapping_add(1);
                     if self.ring.push(ev) {
-                        self.timestamps[self.tail] = t;
-                        self.smi[self.tail] = smi;
-                        self.tail = (self.tail + 1) % CAP;
+                        let slot = self.tail & (CAP - 1);
+                        self.timestamps[slot] = t;
+                        self.smi[slot] = smi;
+                        self.tail = (slot.wrapping_add(1)) & (CAP - 1);
                     } else {
-                        self.ring_dropped += 1;
+                        self.ring_dropped = self.ring_dropped.wrapping_add(1);
                     }
                 }
                 KeyAction::Reboot => {
-                    self.key_makes += 1;
+                    self.key_makes = self.key_makes.wrapping_add(1);
                     self.reboot = true;
                     break;
                 }
@@ -523,7 +512,7 @@ impl Keyboard {
                         self.studio_f5 = true;
                         fresh = true;
                     } else if matches!(d, 0x1d | 0x38) || (!ext && matches!(d, 0x2a | 0x36 | 0x3a)) {
-                        self.mod_makes += 1;
+                        self.mod_makes = self.mod_makes.wrapping_add(1);
                         fresh |= first;
                     }
                 }

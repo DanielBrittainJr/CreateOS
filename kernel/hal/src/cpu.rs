@@ -153,6 +153,7 @@ pub fn store_fence() {
     unsafe { sfence(); }
 }
 
+#[inline(never)]
 pub(crate) fn probe_cpu_features() -> CpuFeatures {
     let (max_leaf, _, _, _) = cpuid(0, 0);
     let (_, _, ecx1, _) = cpuid(1, 0);

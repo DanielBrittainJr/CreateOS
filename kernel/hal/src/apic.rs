@@ -7,6 +7,9 @@ use boot_guards::{
     encode_lapic_svr, encode_lvt_masked, encode_lvt_oneshot, encode_lvt_tsc_deadline,
     MonotonicClock, Rate, TimerMode, VEC_BEAT_TIMER, VEC_SPURIOUS,
 };
+use hw_seal_v2::{
+    compute_apic_oneshot_count_pure, compute_pit_calibrated_hz_pure, select_effective_tsc_hz_pure,
+};
 
 use crate::cpu::{cpu_pause, drain_irr_pulse, fatal_halt, inb, mfence, outb, rdmsr, rdtsc, wrmsr};
 use crate::kpti::KPTI_ENTRY_STACK;
@@ -31,6 +34,7 @@ pub static mut DRAINED_IRQ_COUNT: u64 = 0;
 // ---------------------------------------------------------------------------
 // Dynamic LAPIC (xAPIC MMIO & x2APIC MSR) + IOAPIC + PIC Masking
 // ---------------------------------------------------------------------------
+#[inline(never)]
 pub(crate) unsafe fn lapic_read(reg_off: u32) -> u32 {
     if ptr::read_volatile(ptr::addr_of!(APIC_IS_X2)) != 0 {
         rdmsr(0x800u32.wrapping_add(reg_off >> 4)) as u32
@@ -40,6 +44,7 @@ pub(crate) unsafe fn lapic_read(reg_off: u32) -> u32 {
     }
 }
 
+#[inline(never)]
 pub(crate) unsafe fn lapic_write(reg_off: u32, val: u32) {
     if ptr::read_volatile(ptr::addr_of!(APIC_IS_X2)) != 0 {
         wrmsr(0x800u32.wrapping_add(reg_off >> 4), val as u64);
@@ -54,6 +59,7 @@ pub(crate) unsafe fn mask_8259_pic() {
     outb(0x21, 0xFF);
 }
 
+#[inline(never)]
 pub(crate) unsafe fn mask_ioapic(ioapic_base: u64) -> u32 {
     if ioapic_base == 0 {
         return 0;
@@ -74,6 +80,7 @@ pub(crate) unsafe fn mask_ioapic(ioapic_base: u64) -> u32 {
     max_redir.wrapping_add(1)
 }
 
+#[inline(never)]
 pub(crate) unsafe fn calibrate_pit_10ms() -> (u64, u64) {
     let spk = inb(0x61);
     outb(0x61, (spk & 0xFD) | 0x01);
@@ -94,9 +101,7 @@ pub(crate) unsafe fn calibrate_pit_10ms() -> (u64, u64) {
 
     let tsc_delta = t1.wrapping_sub(t0);
     let apic_delta = 0xFFFF_FFFFu32.wrapping_sub(apic_rem) as u64;
-    let tsc_hz = if tsc_delta > 0 { tsc_delta.wrapping_mul(100) } else { 1_000_000_000 };
-    let apic_hz = if apic_delta > 0 { apic_delta.wrapping_mul(100) } else { 62_500_000 };
-    (tsc_hz, apic_hz)
+    compute_pit_calibrated_hz_pure(tsc_delta, apic_delta)
 }
 
 
@@ -128,14 +133,12 @@ pub(crate) unsafe fn init_lapic_and_timers(
     }
 
     let masked_lvt = encode_lvt_masked(0xFE);
-    let lapic_ver = lapic_read(0x30);
-    let max_lvt = (lapic_ver >> 16) & 0xFF;
-    lapic_write(0x320, masked_lvt);
-    lapic_write(0x330, masked_lvt);
-    lapic_write(0x340, masked_lvt);
-    lapic_write(0x350, masked_lvt);
-    lapic_write(0x360, masked_lvt);
-    lapic_write(0x370, masked_lvt);
+    let max_lvt = (lapic_read(0x30) >> 16) & 0xFF;
+    let mut off = 0x320u32;
+    while off <= 0x370 {
+        lapic_write(off, masked_lvt);
+        off += 0x10;
+    }
     if max_lvt >= 6 {
         lapic_write(0x2F0, masked_lvt);
     }
@@ -149,11 +152,10 @@ pub(crate) unsafe fn init_lapic_and_timers(
     lapic_write(0x0F0, svr);
 
     let (tsc_hz, lapic_hz) = if timer_mode == TimerMode::TscDeadline && crystal_tsc_hz >= 60 {
-        (crystal_tsc_hz, 0u64)
+        (select_effective_tsc_hz_pure(true, crystal_tsc_hz, 0), 0u64)
     } else {
         let (pit_tsc, pit_lapic) = calibrate_pit_10ms();
-        let final_tsc = if crystal_tsc_hz >= 60 { crystal_tsc_hz } else { pit_tsc };
-        (final_tsc, pit_lapic)
+        (select_effective_tsc_hz_pure(false, crystal_tsc_hz, pit_tsc), pit_lapic)
     };
     let beat_rate = match Rate::new(60, 1, tsc_hz) {
         Ok(r) => r,
@@ -226,11 +228,8 @@ pub(crate) unsafe fn wait_until_beat_target(
             if !is_x2apic { mfence(); }
             wrmsr(0x6E0, target);
         } else {
-            let rem_tsc = target.wrapping_sub(now_pre);
-            let mut apic_cnt = if tsc_hz > 0 { (rem_tsc.wrapping_mul(lapic_hz)) / tsc_hz } else { 1 };
-            if apic_cnt == 0 { apic_cnt = 1; }
-            if apic_cnt > 0xFFFF_FFFF { apic_cnt = 0xFFFF_FFFF; }
-            lapic_write(0x380, apic_cnt as u32);
+            let apic_cnt = compute_apic_oneshot_count_pure(now_pre, target, tsc_hz, lapic_hz);
+            lapic_write(0x380, apic_cnt);
         }
         while ptr::read_volatile(ptr::addr_of!(BEAT_FIRED)) == 0 {
             asm!("sti", "hlt", "cli", options(nomem, nostack));

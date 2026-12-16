@@ -73,38 +73,42 @@ unsafe fn crb_write32(off: usize, val: u32) {
 }
 
 #[inline(never)]
+unsafe fn crb_wait_mask(off: usize, mask: u32, want: u32) -> bool {
+    let mut tries = 0u32;
+    while tries < CRB_POLL_LIMIT {
+        if (crb_read32(off) & mask) == want {
+            return true;
+        }
+        tries = tries.wrapping_add(1);
+    }
+    (crb_read32(off) & mask) == want
+}
+
+#[inline(never)]
 unsafe fn crb_submit_cmd(cmd: &[u8], resp_out: &mut [u8]) -> Option<usize> {
-    if cmd.len() < 10 || cmd.len() > 256 || resp_out.len() < 10 {
+    let clen = cmd.len();
+    let rcap = resp_out.len();
+    if clen < 10 || clen > 256 || rcap < 10 {
         return None;
     }
     // 1. Request Locality 0
     crb_write32(CRB_LOC_CTRL, 1u32);
-    let mut tries = 0u32;
-    while tries < CRB_POLL_LIMIT {
-        let st = crb_read32(CRB_LOC_STS);
-        if (st & 0x3) == 0x3 {
-            break;
-        }
-        tries += 1;
-    }
-    if (crb_read32(CRB_LOC_STS) & 0x3) != 0x3 {
+    if !crb_wait_mask(CRB_LOC_STS, 0x3, 0x3) {
         return None;
     }
-
     // 2. Request cmdReady
     crb_write32(CRB_CTRL_REQ, 1u32);
-    tries = 0;
+    let mut tries = 0u32;
     while tries < CRB_POLL_LIMIT {
         if (crb_read32(CRB_CTRL_REQ) & 1u32) == 0 && (crb_read32(CRB_CTRL_STS) & 1u32) == 0 {
             break;
         }
-        tries += 1;
+        tries = tries.wrapping_add(1);
     }
     if (crb_read32(CRB_CTRL_STS) & 1u32) != 0 {
         crb_write32(CRB_LOC_CTRL, 2u32);
         return None;
     }
-
     // 3. Validate hardware CRB command/response buffer addresses strictly inside UC [0xFED4_0000, 0xFED4_5000)!
     let hw_cmd_pa = (crb_read32(CRB_CTRL_CMD_LADDR) as u64)
         | ((crb_read32(CRB_CTRL_CMD_HADDR) as u64) << 32);
@@ -116,48 +120,37 @@ unsafe fn crb_submit_cmd(cmd: &[u8], resp_out: &mut [u8]) -> Option<usize> {
         crb_write32(CRB_LOC_CTRL, 2u32);
         return None;
     }
-
     // 4. Copy command into verified CRB command buffer & ring START
     let cmd_ptr = cmd_pa as *mut u8;
+    let src_ptr = cmd.as_ptr();
     let mut i = 0usize;
-    while i < cmd.len() {
-        ptr::write_volatile(cmd_ptr.add(i), cmd[i]);
-        i += 1;
+    while i < clen {
+        ptr::write_volatile(cmd_ptr.add(i), *src_ptr.add(i));
+        i = i.wrapping_add(1);
     }
     mfence();
     crb_write32(CRB_CTRL_START, 1u32);
-
-    tries = 0;
-    while tries < CRB_POLL_LIMIT {
-        if (crb_read32(CRB_CTRL_START) & 1u32) == 0 {
-            break;
-        }
-        tries += 1;
-    }
-    if (crb_read32(CRB_CTRL_START) & 1u32) != 0 {
+    if !crb_wait_mask(CRB_CTRL_START, 1u32, 0u32) {
         crb_write32(CRB_LOC_CTRL, 2u32);
         return None;
     }
-
     // 5. Read 10-byte response header from verified CRB response buffer, validate bounds, copy payload
     let rsp_ptr = rsp_pa as *const u8;
-    let mut hdr10 = [0u8; 10];
-    let mut h = 0usize;
-    while h < 10 {
-        hdr10[h] = ptr::read_volatile(rsp_ptr.add(h));
-        h += 1;
-    }
-    let resp_sz = u32::from_be_bytes([hdr10[2], hdr10[3], hdr10[4], hdr10[5]]) as usize;
-    if resp_sz < 10 || resp_sz > resp_out.len() || resp_sz > 256 {
+    let b2 = ptr::read_volatile(rsp_ptr.add(2));
+    let b3 = ptr::read_volatile(rsp_ptr.add(3));
+    let b4 = ptr::read_volatile(rsp_ptr.add(4));
+    let b5 = ptr::read_volatile(rsp_ptr.add(5));
+    let resp_sz = u32::from_be_bytes([b2, b3, b4, b5]) as usize;
+    if resp_sz < 10 || resp_sz > rcap || resp_sz > 256 {
         crb_write32(CRB_LOC_CTRL, 2u32);
         return None;
     }
+    let dst_ptr = resp_out.as_mut_ptr();
     let mut k = 0usize;
     while k < resp_sz {
-        resp_out[k] = ptr::read_volatile(rsp_ptr.add(k));
-        k += 1;
+        *dst_ptr.add(k) = ptr::read_volatile(rsp_ptr.add(k));
+        k = k.wrapping_add(1);
     }
-    // Relinquish Locality 0
     crb_write32(CRB_LOC_CTRL, 2u32);
     let _ = crb_read32(CRB_LOC_STATE);
     Some(resp_sz)

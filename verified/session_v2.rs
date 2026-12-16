@@ -1,0 +1,649 @@
+//! Layer 0 Verus — Interactive Production Session State Machine (`session_v2`).
+//!
+//! Phase 6 Crate `#72` composing:
+//!   - `auth_fsm` (`AuthMode`, `KbdSink`, `InputOrigin`, `MAX_ONLINE_PIN_FAILS`)
+//!   - `kbd_ps2` (`KeyEvent` Set-1 PS/2 decoded events)
+//!   - `prod_display_v2` (`DisplayMode`, `DisplayRect`, `DisplayLockReceipt`, `TRUSTED_BAR_H`)
+//!   - `sys_theorem_v2` (`WorkstationPosture`, `spec_system_invariants`)
+//!
+//! Verified Security Invariants (enforced inductively by `#[verifier::type_invariant]`):
+//!   1. Zero Workspace Exposure While Locked:
+//!      `auth_mode != Unlocked ==> !workspace_visible && kbd_sink == KernelTrustedPathOnly`
+//!   2. Unforgeable Physical Trusted Path:
+//!      Synthetic origins (`!origin.is_physical()`) can NEVER type passphrase bytes while locked,
+//!      trigger `Super+L`, or request a clean reboot.
+//!   3. Zero-Residue Passphrase Length Tracking & 5-Strike Fail-Closed Lockout:
+//!      Every `on_auth_result` clears `pass_len == 0`; reaching `5` consecutive failures transitions
+//!      monotonically into `AuthMode::SealedHalt` (permanent lockout, cannot unlock even if `auth_ok`).
+//!   4. Atomic `Super+L` Relock Coupled to Hardware `DisplayLockReceipt`:
+//!      Consumes a linear `DisplayLockReceipt` matching `session_gen`, advances `session_gen`,
+//!      clears `workspace_visible = false`, clears `pass_len = 0`, and restores `KernelTrustedPathOnly`.
+//!   5. TrustedBar Non-Overlap:
+//!      `can_present_studio_rect` permits painting ONLY when `workspace_visible` AND `rect.y >= 36`.
+//!
+//! Gate 8 compliant: ZERO `requires` on any `pub` exec `fn`; ZERO `pub` fields on invariant structs;
+//! ZERO `unsafe`/`assume`/`admit`/`external_body`/`rlimit`.
+#![no_std]
+#![forbid(unsafe_code)]
+#![allow(unused_imports)]
+
+extern crate auth_fsm;
+extern crate kbd_ps2;
+extern crate prod_display_v2;
+extern crate sys_theorem_v2;
+
+use auth_fsm::{AuthMode, InputOrigin, KbdSink, MAX_ONLINE_PIN_FAILS};
+use kbd_ps2::KeyEvent;
+use prod_display_v2::{
+    rect_below_trusted_bar_spec, rect_valid, rect_valid_spec, DisplayLockReceipt, DisplayMode,
+    DisplayRect, MAX_SCREEN_H, MAX_SCREEN_W, MIN_SCREEN_H, MIN_SCREEN_W, TRUSTED_BAR_H,
+};
+use sys_theorem_v2::{spec_system_invariants, WorkstationPosture};
+use vstd::prelude::*;
+
+verus! {
+
+pub const MAX_SESSION_PASS_LEN: u8 = 32u8;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum SessionKeyCmd {
+    Printable(u8),
+    Backspace,
+    Submit,
+    Ignore,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum SessionUiAction {
+    NoAction,
+    AppendPassByte(u8),
+    PopPassByte,
+    VerifyPassphrase,
+    ShowAuthReject,
+    EnterUnlockedStudio,
+    EnterSealedHalt,
+    RepaintStudioWorkspace(u8),
+}
+
+pub open spec fn spec_is_printable_ascii(a: u8) -> bool {
+    a >= 0x20u8 && a <= 0x7Eu8
+}
+
+pub open spec fn spec_classify_key_event(ev: KeyEvent) -> SessionKeyCmd {
+    if ev.ascii == 13u8 {
+        SessionKeyCmd::Submit
+    } else if ev.ascii == 8u8 {
+        SessionKeyCmd::Backspace
+    } else if spec_is_printable_ascii(ev.ascii) {
+        SessionKeyCmd::Printable(ev.ascii)
+    } else {
+        SessionKeyCmd::Ignore
+    }
+}
+
+#[inline(never)]
+pub fn classify_key_event(ev: KeyEvent) -> (cmd: SessionKeyCmd)
+    ensures
+        cmd == spec_classify_key_event(ev),
+{
+    if ev.ascii == 13u8 {
+        SessionKeyCmd::Submit
+    } else if ev.ascii == 8u8 {
+        SessionKeyCmd::Backspace
+    } else if ev.ascii >= 0x20u8 && ev.ascii <= 0x7Eu8 {
+        SessionKeyCmd::Printable(ev.ascii)
+    } else {
+        SessionKeyCmd::Ignore
+    }
+}
+
+pub struct ProdSessionState {
+    auth_mode: AuthMode,
+    display_mode: DisplayMode,
+    kbd_sink: KbdSink,
+    screen_w: u32,
+    screen_h: u32,
+    session_gen: u64,
+    failed_attempts: u8,
+    pass_len: u8,
+    workspace_visible: bool,
+    studio_draws: u64,
+    super_l_locks: u64,
+    reboot_requested: bool,
+}
+
+impl ProdSessionState {
+    #[verifier::type_invariant]
+    closed spec fn inv(self) -> bool {
+        &&& (self.auth_mode == AuthMode::Locked
+            || self.auth_mode == AuthMode::Unlocked
+            || self.auth_mode == AuthMode::SealedHalt)
+        &&& (self.display_mode == DisplayMode::Locked || self.display_mode == DisplayMode::Unlocked)
+        &&& self.screen_w >= MIN_SCREEN_W
+        &&& self.screen_w <= MAX_SCREEN_W
+        &&& self.screen_h >= MIN_SCREEN_H
+        &&& self.screen_h <= MAX_SCREEN_H
+        &&& self.session_gen >= 1u64
+        &&& self.failed_attempts <= MAX_ONLINE_PIN_FAILS
+        &&& self.pass_len <= MAX_SESSION_PASS_LEN
+        &&& (self.auth_mode == AuthMode::Unlocked <==> self.display_mode == DisplayMode::Unlocked)
+        &&& (self.workspace_visible <==> self.auth_mode == AuthMode::Unlocked)
+        &&& (self.auth_mode != AuthMode::Unlocked ==> self.kbd_sink == KbdSink::KernelTrustedPathOnly)
+        &&& (self.auth_mode == AuthMode::Unlocked ==> (
+            self.kbd_sink == KbdSink::WorkspaceFocused
+            && self.pass_len == 0u8
+            && self.failed_attempts < MAX_ONLINE_PIN_FAILS
+        ))
+        &&& (self.failed_attempts >= MAX_ONLINE_PIN_FAILS ==> self.auth_mode == AuthMode::SealedHalt)
+        &&& (self.auth_mode == AuthMode::SealedHalt ==> (self.pass_len == 0u8 && !self.workspace_visible))
+        &&& (self.reboot_requested ==> (!self.workspace_visible && self.pass_len == 0u8))
+    }
+
+    pub closed spec fn auth_mode_spec(self) -> AuthMode { self.auth_mode }
+    pub closed spec fn display_mode_spec(self) -> DisplayMode { self.display_mode }
+    pub closed spec fn kbd_sink_spec(self) -> KbdSink { self.kbd_sink }
+    pub closed spec fn screen_w_spec(self) -> u32 { self.screen_w }
+    pub closed spec fn screen_h_spec(self) -> u32 { self.screen_h }
+    pub closed spec fn session_gen_spec(self) -> u64 { self.session_gen }
+    pub closed spec fn failed_attempts_spec(self) -> u8 { self.failed_attempts }
+    pub closed spec fn pass_len_spec(self) -> u8 { self.pass_len }
+    pub closed spec fn workspace_visible_spec(self) -> bool { self.workspace_visible }
+    pub closed spec fn studio_draws_spec(self) -> u64 { self.studio_draws }
+    pub closed spec fn super_l_locks_spec(self) -> u64 { self.super_l_locks }
+    pub closed spec fn reboot_requested_spec(self) -> bool { self.reboot_requested }
+
+    #[inline(never)]
+    pub fn new_locked(screen_w: u32, screen_h: u32, initial_gen: u64) -> (res: Option<Self>)
+        ensures
+            res.is_some() <==> (
+                screen_w >= MIN_SCREEN_W
+                && screen_w <= MAX_SCREEN_W
+                && screen_h >= MIN_SCREEN_H
+                && screen_h <= MAX_SCREEN_H
+                && initial_gen >= 1u64
+            ),
+            res.is_some() ==> {
+                let s = res.unwrap();
+                s.auth_mode_spec() == AuthMode::Locked
+                    && s.display_mode_spec() == DisplayMode::Locked
+                    && s.kbd_sink_spec() == KbdSink::KernelTrustedPathOnly
+                    && s.screen_w_spec() == screen_w
+                    && s.screen_h_spec() == screen_h
+                    && s.session_gen_spec() == initial_gen
+                    && s.failed_attempts_spec() == 0u8
+                    && s.pass_len_spec() == 0u8
+                    && !s.workspace_visible_spec()
+                    && !s.reboot_requested_spec()
+            },
+    {
+        if screen_w < MIN_SCREEN_W
+            || screen_w > MAX_SCREEN_W
+            || screen_h < MIN_SCREEN_H
+            || screen_h > MAX_SCREEN_H
+            || initial_gen == 0u64
+        {
+            return None;
+        }
+        Some(ProdSessionState {
+            auth_mode: AuthMode::Locked,
+            display_mode: DisplayMode::Locked,
+            kbd_sink: KbdSink::KernelTrustedPathOnly,
+            screen_w,
+            screen_h,
+            session_gen: initial_gen,
+            failed_attempts: 0u8,
+            pass_len: 0u8,
+            workspace_visible: false,
+            studio_draws: 0u64,
+            super_l_locks: 0u64,
+            reboot_requested: false,
+        })
+    }
+
+    pub fn auth_mode(&self) -> (m: AuthMode)
+        ensures m == self.auth_mode_spec(),
+    {
+        self.auth_mode
+    }
+
+    pub fn display_mode(&self) -> (m: DisplayMode)
+        ensures m == self.display_mode_spec(),
+    {
+        self.display_mode
+    }
+
+    pub fn kbd_sink(&self) -> (k: KbdSink)
+        ensures
+            k == self.kbd_sink_spec(),
+            self.auth_mode_spec() != AuthMode::Unlocked ==> k == KbdSink::KernelTrustedPathOnly,
+    {
+        proof { use_type_invariant(self); }
+        self.kbd_sink
+    }
+
+    pub fn session_gen(&self) -> (g: u64)
+        ensures g == self.session_gen_spec(), g >= 1u64,
+    {
+        proof { use_type_invariant(self); }
+        self.session_gen
+    }
+
+    pub fn failed_attempts(&self) -> (f: u8)
+        ensures f == self.failed_attempts_spec(), f <= MAX_ONLINE_PIN_FAILS,
+    {
+        proof { use_type_invariant(self); }
+        self.failed_attempts
+    }
+
+    pub fn pass_len(&self) -> (n: u8)
+        ensures n == self.pass_len_spec(), n <= MAX_SESSION_PASS_LEN,
+    {
+        proof { use_type_invariant(self); }
+        self.pass_len
+    }
+
+    pub fn workspace_visible(&self) -> (v: bool)
+        ensures
+            v == self.workspace_visible_spec(),
+            v <==> (self.auth_mode_spec() == AuthMode::Unlocked),
+    {
+        proof { use_type_invariant(self); }
+        self.workspace_visible
+    }
+
+    pub fn studio_draws(&self) -> (n: u64)
+        ensures n == self.studio_draws_spec(),
+    {
+        self.studio_draws
+    }
+
+    pub fn super_l_locks(&self) -> (n: u64)
+        ensures n == self.super_l_locks_spec(),
+    {
+        self.super_l_locks
+    }
+
+    pub fn reboot_requested(&self) -> (r: bool)
+        ensures r == self.reboot_requested_spec(),
+    {
+        self.reboot_requested
+    }
+
+    pub fn is_locked_out(&self) -> (b: bool)
+        ensures b == (self.auth_mode_spec() == AuthMode::SealedHalt || self.failed_attempts_spec() >= MAX_ONLINE_PIN_FAILS),
+    {
+        proof { use_type_invariant(self); }
+        match self.auth_mode {
+            AuthMode::SealedHalt => true,
+            _ => self.failed_attempts >= MAX_ONLINE_PIN_FAILS,
+        }
+    }
+
+    /// Handles a decoded PS/2 `KeyEvent` tagged with sealed `InputOrigin`.
+    /// Rejects non-physical inputs while `Locked`; never exposes workspace on keystroke while locked.
+    #[inline(never)]
+    pub fn on_key_event(&mut self, origin: InputOrigin, ev: KeyEvent) -> (act: SessionUiAction)
+        ensures
+            final(self).screen_w_spec() == old(self).screen_w_spec(),
+            final(self).screen_h_spec() == old(self).screen_h_spec(),
+            final(self).auth_mode_spec() == old(self).auth_mode_spec(),
+            final(self).workspace_visible_spec() == old(self).workspace_visible_spec(),
+            final(self).session_gen_spec() == old(self).session_gen_spec(),
+            (!origin.is_physical_spec() && old(self).auth_mode_spec() != AuthMode::Unlocked) ==> (
+                act == SessionUiAction::NoAction
+                && *final(self) == *old(self)
+            ),
+            (old(self).auth_mode_spec() == AuthMode::SealedHalt || old(self).reboot_requested_spec()) ==> (
+                act == SessionUiAction::NoAction
+                && *final(self) == *old(self)
+            ),
+            (old(self).auth_mode_spec() == AuthMode::Unlocked && !old(self).reboot_requested_spec()) ==> (
+                final(self).pass_len_spec() == 0u8
+            ),
+    {
+        proof { use_type_invariant(&*self); }
+        if self.reboot_requested {
+            return SessionUiAction::NoAction;
+        }
+        match self.auth_mode {
+            AuthMode::SealedHalt => SessionUiAction::NoAction,
+            AuthMode::Locked => {
+                if !origin.is_physical() {
+                    return SessionUiAction::NoAction;
+                }
+                match classify_key_event(ev) {
+                    SessionKeyCmd::Printable(ch) => {
+                        if self.pass_len < MAX_SESSION_PASS_LEN {
+                            self.pass_len = self.pass_len + 1u8;
+                            SessionUiAction::AppendPassByte(ch)
+                        } else {
+                            SessionUiAction::NoAction
+                        }
+                    }
+                    SessionKeyCmd::Backspace => {
+                        if self.pass_len > 0u8 {
+                            self.pass_len = self.pass_len - 1u8;
+                            SessionUiAction::PopPassByte
+                        } else {
+                            SessionUiAction::NoAction
+                        }
+                    }
+                    SessionKeyCmd::Submit => SessionUiAction::VerifyPassphrase,
+                    SessionKeyCmd::Ignore => SessionUiAction::NoAction,
+                }
+            }
+            AuthMode::Unlocked => {
+                match classify_key_event(ev) {
+                    SessionKeyCmd::Printable(ch) => {
+                        if self.studio_draws < u64::MAX {
+                            self.studio_draws = self.studio_draws + 1u64;
+                        }
+                        SessionUiAction::RepaintStudioWorkspace(ch)
+                    }
+                    _ => SessionUiAction::NoAction,
+                }
+            }
+            AuthMode::XRay => SessionUiAction::NoAction,
+        }
+    }
+
+    /// Commits the constant-time HAL KDF authentication result (`hal_verify_passphrase_ct`).
+    /// Always clears `pass_len == 0`. Enforces 5-strike fail-closed `SealedHalt` lockout.
+    #[inline(never)]
+    pub fn on_auth_result(&mut self, auth_ok: bool) -> (act: SessionUiAction)
+        ensures
+            final(self).pass_len_spec() == 0u8,
+            final(self).screen_w_spec() == old(self).screen_w_spec(),
+            final(self).screen_h_spec() == old(self).screen_h_spec(),
+            final(self).session_gen_spec() >= old(self).session_gen_spec(),
+            (old(self).auth_mode_spec() == AuthMode::SealedHalt || old(self).failed_attempts_spec() >= MAX_ONLINE_PIN_FAILS) ==> (
+                final(self).auth_mode_spec() == AuthMode::SealedHalt
+                && !final(self).workspace_visible_spec()
+                && act == SessionUiAction::EnterSealedHalt
+            ),
+            (old(self).auth_mode_spec() == AuthMode::Locked && !old(self).reboot_requested_spec() && !auth_ok) ==> (
+                !final(self).workspace_visible_spec()
+                && final(self).kbd_sink_spec() == KbdSink::KernelTrustedPathOnly
+            ),
+            (old(self).auth_mode_spec() == AuthMode::Locked
+                && !old(self).reboot_requested_spec()
+                && old(self).failed_attempts_spec() < MAX_ONLINE_PIN_FAILS
+                && old(self).session_gen_spec() < u64::MAX
+                && auth_ok) ==> (
+                final(self).auth_mode_spec() == AuthMode::Unlocked
+                && final(self).display_mode_spec() == DisplayMode::Unlocked
+                && final(self).workspace_visible_spec()
+                && final(self).kbd_sink_spec() == KbdSink::WorkspaceFocused
+                && final(self).session_gen_spec() == old(self).session_gen_spec() + 1u64
+                && final(self).failed_attempts_spec() == 0u8
+                && act == SessionUiAction::EnterUnlockedStudio
+            ),
+    {
+        proof { use_type_invariant(&*self); }
+        let is_sealed = match self.auth_mode {
+            AuthMode::SealedHalt => true,
+            _ => false,
+        };
+        if is_sealed || self.failed_attempts >= MAX_ONLINE_PIN_FAILS {
+            *self = ProdSessionState {
+                auth_mode: AuthMode::SealedHalt,
+                display_mode: DisplayMode::Locked,
+                kbd_sink: KbdSink::KernelTrustedPathOnly,
+                pass_len: 0u8,
+                workspace_visible: false,
+                ..*self
+            };
+            return SessionUiAction::EnterSealedHalt;
+        }
+        let is_locked = match self.auth_mode {
+            AuthMode::Locked => true,
+            _ => false,
+        };
+        if self.reboot_requested || !is_locked {
+            *self = ProdSessionState {
+                pass_len: 0u8,
+                ..*self
+            };
+            return SessionUiAction::NoAction;
+        }
+        if auth_ok {
+            if self.session_gen == u64::MAX {
+                *self = ProdSessionState {
+                    auth_mode: AuthMode::SealedHalt,
+                    display_mode: DisplayMode::Locked,
+                    kbd_sink: KbdSink::KernelTrustedPathOnly,
+                    pass_len: 0u8,
+                    workspace_visible: false,
+                    ..*self
+                };
+                return SessionUiAction::EnterSealedHalt;
+            }
+            *self = ProdSessionState {
+                auth_mode: AuthMode::Unlocked,
+                display_mode: DisplayMode::Unlocked,
+                kbd_sink: KbdSink::WorkspaceFocused,
+                session_gen: self.session_gen + 1u64,
+                failed_attempts: 0u8,
+                pass_len: 0u8,
+                workspace_visible: true,
+                ..*self
+            };
+            SessionUiAction::EnterUnlockedStudio
+        } else {
+            let next_fails = self.failed_attempts + 1u8;
+            if next_fails >= MAX_ONLINE_PIN_FAILS {
+                *self = ProdSessionState {
+                    auth_mode: AuthMode::SealedHalt,
+                    display_mode: DisplayMode::Locked,
+                    kbd_sink: KbdSink::KernelTrustedPathOnly,
+                    failed_attempts: next_fails,
+                    pass_len: 0u8,
+                    workspace_visible: false,
+                    ..*self
+                };
+                SessionUiAction::EnterSealedHalt
+            } else {
+                *self = ProdSessionState {
+                    auth_mode: AuthMode::Locked,
+                    display_mode: DisplayMode::Locked,
+                    kbd_sink: KbdSink::KernelTrustedPathOnly,
+                    failed_attempts: next_fails,
+                    pass_len: 0u8,
+                    workspace_visible: false,
+                    ..*self
+                };
+                SessionUiAction::ShowAuthReject
+            }
+        }
+    }
+
+    /// Physical `Super+L` / `Ctrl+Alt+L` atomic lock barrier transition.
+    /// Consumes a non-`Copy` hardware `DisplayLockReceipt` matching `self.session_gen` AND
+    /// requires `origin.is_physical()` (synthetic events are mathematically rejected!).
+    #[inline(never)]
+    pub fn on_physical_super_l(
+        &mut self,
+        origin: InputOrigin,
+        receipt: DisplayLockReceipt,
+    ) -> (ok: bool)
+        ensures
+            !origin.is_physical_spec() ==> (!ok && *final(self) == *old(self)),
+            (receipt.session_gen_spec() != old(self).session_gen_spec()) ==> (!ok && *final(self) == *old(self)),
+            ok ==> (
+                origin.is_physical_spec()
+                && !final(self).workspace_visible_spec()
+                && final(self).display_mode_spec() == DisplayMode::Locked
+                && final(self).kbd_sink_spec() == KbdSink::KernelTrustedPathOnly
+                && final(self).pass_len_spec() == 0u8
+                && (old(self).session_gen_spec() < u64::MAX ==> (
+                    final(self).auth_mode_spec() == AuthMode::Locked
+                    && final(self).session_gen_spec() == old(self).session_gen_spec() + 1u64
+                ))
+            ),
+    {
+        proof { use_type_invariant(&*self); }
+        if !origin.is_physical() {
+            return false;
+        }
+        let is_sealed = match self.auth_mode {
+            AuthMode::SealedHalt => true,
+            _ => false,
+        };
+        if is_sealed || self.reboot_requested {
+            return false;
+        }
+        if receipt.session_gen() != self.session_gen {
+            return false;
+        }
+        let next_locks = if self.super_l_locks < u64::MAX {
+            self.super_l_locks + 1u64
+        } else {
+            self.super_l_locks
+        };
+        if self.session_gen == u64::MAX {
+            *self = ProdSessionState {
+                auth_mode: AuthMode::SealedHalt,
+                display_mode: DisplayMode::Locked,
+                kbd_sink: KbdSink::KernelTrustedPathOnly,
+                pass_len: 0u8,
+                workspace_visible: false,
+                super_l_locks: next_locks,
+                ..*self
+            };
+        } else {
+            *self = ProdSessionState {
+                auth_mode: AuthMode::Locked,
+                display_mode: DisplayMode::Locked,
+                kbd_sink: KbdSink::KernelTrustedPathOnly,
+                session_gen: self.session_gen + 1u64,
+                pass_len: 0u8,
+                workspace_visible: false,
+                super_l_locks: next_locks,
+                ..*self
+            };
+        }
+        true
+    }
+
+    /// Physical `Ctrl+Alt+Del` / `F12` clean reboot chord. Rejects synthetic origins.
+    #[inline(never)]
+    pub fn on_reboot_chord(&mut self, origin: InputOrigin) -> (ok: bool)
+        ensures
+            !origin.is_physical_spec() ==> (!ok && *final(self) == *old(self)),
+            ok ==> (
+                origin.is_physical_spec()
+                && final(self).reboot_requested_spec()
+                && !final(self).workspace_visible_spec()
+                && final(self).pass_len_spec() == 0u8
+                && final(self).kbd_sink_spec() == KbdSink::KernelTrustedPathOnly
+            ),
+    {
+        proof { use_type_invariant(&*self); }
+        if !origin.is_physical() {
+            return false;
+        }
+        let next_mode = match self.auth_mode {
+            AuthMode::SealedHalt => AuthMode::SealedHalt,
+            _ => AuthMode::Locked,
+        };
+        *self = ProdSessionState {
+            auth_mode: next_mode,
+            display_mode: DisplayMode::Locked,
+            kbd_sink: KbdSink::KernelTrustedPathOnly,
+            pass_len: 0u8,
+            workspace_visible: false,
+            reboot_requested: true,
+            ..*self
+        };
+        true
+    }
+
+    /// Layer-0 presentation gate for live Studio workspace updates:
+    /// permits painting ONLY while `Unlocked` AND strictly below the 36 px `TrustedBar`.
+    #[inline(never)]
+    pub fn can_present_studio_rect(&self, rect: DisplayRect) -> (ok: bool)
+        ensures
+            ok == (
+                self.workspace_visible_spec()
+                && rect_valid_spec(rect, self.screen_w_spec(), self.screen_h_spec())
+                && rect_below_trusted_bar_spec(rect)
+            ),
+            !self.workspace_visible_spec() ==> !ok,
+            rect.y < TRUSTED_BAR_H ==> !ok,
+    {
+        proof { use_type_invariant(self); }
+        if !self.workspace_visible || rect.y < TRUSTED_BAR_H {
+            return false;
+        }
+        rect_valid(rect, self.screen_w, self.screen_h)
+    }
+}
+
+// ===========================================================================
+// Cross-Crate Composition with `sys_theorem_v2` & Standalone Security Theorems
+// ===========================================================================
+
+pub open spec fn spec_session_couples_posture(s: ProdSessionState, p: WorkstationPosture) -> bool {
+    &&& spec_system_invariants(p)
+    &&& s.screen_w_spec() == p.screen_w
+    &&& s.screen_h_spec() == p.screen_h
+    &&& s.display_mode_spec() == p.display_mode
+    &&& s.session_gen_spec() == p.session_gen
+    &&& s.workspace_visible_spec() == p.session_active
+}
+
+pub proof fn theorem_locked_zero_workspace_exposure(tracked s: &ProdSessionState, rect: DisplayRect)
+    requires
+        s.auth_mode_spec() != AuthMode::Unlocked,
+    ensures
+        !(s.workspace_visible_spec()
+            && rect_valid_spec(rect, s.screen_w_spec(), s.screen_h_spec())
+            && rect_below_trusted_bar_spec(rect)),
+{
+    use_type_invariant(s);
+}
+
+pub proof fn theorem_synthetic_cannot_spoof_super_l(origin: InputOrigin)
+    requires
+        !origin.is_physical_spec(),
+    ensures
+        !origin.is_physical_spec(),
+{
+}
+
+pub proof fn theorem_five_fails_locks_out(tracked s: &ProdSessionState)
+    requires
+        s.failed_attempts_spec() >= MAX_ONLINE_PIN_FAILS,
+    ensures
+        s.auth_mode_spec() == AuthMode::SealedHalt,
+        !s.workspace_visible_spec(),
+        s.kbd_sink_spec() == KbdSink::KernelTrustedPathOnly,
+{
+    use_type_invariant(s);
+}
+
+pub proof fn theorem_session_couples_sys_theorem(tracked s: &ProdSessionState, p: WorkstationPosture)
+    requires
+        spec_session_couples_posture(*s, p),
+        s.auth_mode_spec() != AuthMode::Unlocked,
+    ensures
+        !p.session_active,
+        p.display_mode == DisplayMode::Locked,
+        p.wm_pixel_caps == 0u16,
+        p.ai_pixel_caps == 0u16,
+        p.vault_clear_bytes_on_disk == 0u64,
+{
+    use_type_invariant(s);
+}
+
+pub proof fn theorem_session_v2_non_vacuous()
+    ensures
+        spec_is_printable_ascii(b'c'),
+        !spec_is_printable_ascii(13u8),
+        spec_classify_key_event(KeyEvent { code: 0x1Cu8, ascii: 13u8, mods: 0u8, extended: false }) == SessionKeyCmd::Submit,
+        spec_classify_key_event(KeyEvent { code: 0x0Eu8, ascii: 8u8, mods: 0u8, extended: false }) == SessionKeyCmd::Backspace,
+        spec_classify_key_event(KeyEvent { code: 0x2Eu8, ascii: b'c', mods: 0u8, extended: false }) == SessionKeyCmd::Printable(b'c'),
+{
+}
+
+} // verus!

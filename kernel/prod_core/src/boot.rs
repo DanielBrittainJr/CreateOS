@@ -24,14 +24,17 @@
 //!     5. Synchronous `H1`–`H6` barrier revocation of `Dom 4` + `nuc_if_v2::verify_factotum_nonleakage_step`!
 
 use kernel_hal::cpu::{
-    halt_with_fatal, hold_and_cold_reboot, log_dec, log_hex, log_init, log_str, shutdown_or_halt,
+    halt_with_fatal, hold_and_cold_reboot, log_dec, log_hex, log_init, log_str, pause_spin,
+    shutdown_or_halt,
 };
 use kernel_hal::prod_kpti::{
     ProdDomainRegs, PROD_CODE_PAGE, PROD_CODE_VA, PROD_DATA_PAGE, PROD_PRIV_PAGE, PROD_PRIV_VA,
     PROD_SHARED_RO_PAGE, PROD_STACK_PAGE,
 };
-use kernel_hal::types::{KStackReport, KStackSealed, ProdRuntime, UefiBoot};
+use kernel_hal::secret::{hal_scrub_all_secret_cells, SecretLease};
+use kernel_hal::types::{BootMode, KStackReport, KStackSealed, ProdRuntime, UefiBoot};
 use kernel_hal::KCell;
+use session_v2::{ProdSessionState, SessionUiAction};
 
 use nuc_cspace_v2::{CapKind, CapSlot};
 use nuc_if_v2::verify_factotum_nonleakage_step;
@@ -68,6 +71,18 @@ const SURF_PIXEL_COLOR: u32 = 0x003B_D6A0;
 const SURF_MAGIC: u64 = 0x5355_5246_0000_0002;
 const LOCKART_PIXEL_COLOR: u32 = 0x0024_3C58;
 const WORKSPACE_WIPE_COLOR: u32 = 0x000A_0D12;
+const SESSION_WORKSPACE_COLOR: u32 = 0x003B_D6A0;
+const SESSION_REJECT_COLOR: u32 = 0x00D8_4A4A;
+const SESSION_CARD_BG_COLOR: u32 = 0x0017_1E28;
+const SESSION_ACTIVITY_COLOR: u32 = 0x004E_A8DE;
+
+// Salted 4,096-round domain-separated SHA-256 KDF digest (zero plaintext passphrase in kernel RAM).
+const PROD_EXPECTED_AUTH_DIGEST: [u8; 32] = [
+    0x51, 0x53, 0x6a, 0xbe, 0xb8, 0x27, 0x40, 0x55,
+    0x4e, 0xd3, 0x2d, 0x38, 0xe0, 0x5f, 0xdc, 0x31,
+    0x22, 0xf3, 0x8e, 0xf9, 0x95, 0xb4, 0xe6, 0x99,
+    0xa6, 0x71, 0xca, 0x23, 0x83, 0xd3, 0x90, 0x37,
+];
 
 static PROD_NUCLEUS: KCell<NucleusState> = KCell::new();
 static PROD_DISPLAY_GATE: KCell<DisplayGateState> = KCell::new();
@@ -1079,9 +1094,27 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     }
     log_str("TPM2_MMIO_UC: OK base=0xfed40000 pages=5\n");
 
-    // Verify Gate 5c secret-hygiene primitives execute cleanly
-    if !rt.verify_secret_hygiene_smoke() {
-        halt_with_fatal("FATAL: prod secret-hygiene smoke check failed\n");
+    // Verify Gate 5c secret-hygiene primitives execute cleanly (100% safe Layer-2 Rust!)
+    {
+        let a = [0x5Au8; 32];
+        let b = [0x5Au8; 32];
+        let c = [0x5Bu8; 32];
+        let mut ok = kernel_hal::secret::ct_eq_32(&a, &b) && !kernel_hal::secret::ct_eq_32(&a, &c);
+        if ok {
+            if let Some(mut lease) = kernel_hal::secret::SecretLease::acquire() {
+                let zero_digest = [0u8; 32];
+                let bogus_match = lease.verify_sha256_padded_ct(&zero_digest);
+                lease.scrub_now();
+                drop(lease);
+                kernel_hal::secret::hal_scrub_all_secret_cells();
+                ok = !bogus_match;
+            } else {
+                ok = false;
+            }
+        }
+        if !ok {
+            halt_with_fatal("FATAL: prod secret-hygiene smoke check failed\n");
+        }
     }
     log_str("PROD_SECRET_HYGIENE: OK\n");
 
@@ -1155,6 +1188,10 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     log_dec(final_sweep.kpt_upper_ro);
     log_str("\n=== CREATEOS MICROKERNEL V2 PHASE3 PROD COMPLETE ===\n");
 
+    if rt.info().features.is_hypervisor && rt.info().boot_mode == BootMode::Session {
+        run_prod_interactive_session(&rt, &trep);
+    }
+
     if rt.info().features.is_hypervisor {
         shutdown_or_halt();
     }
@@ -1177,4 +1214,122 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     rt.paint_prod_optical_telemetry(&[b0, b1, b2, b3, b4, b5, b6]);
 
     hold_and_cold_reboot(rt.timer_report().tsc_hz);
+}
+
+/// Phase 6 Live Interactive Production Session (`\EFI\BOOT\session.cfg` -> `BootMode::Session`):
+/// Drives Verus Crate `#72` (`session_v2::ProdSessionState`) from physical PS/2 keyboard input
+/// (`InputOrigin::physical_ps2`), verifying passphrases in constant time via `SecretLease` /
+/// `hal_verify_passphrase_ct`, painting strictly below `y = 36`, executing live hardware
+/// `Super+L` barrier relock (`DisplayLockReceipt`), and shutting down cleanly on `Ctrl+Alt+Del`.
+#[inline(never)]
+fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2AemReport) -> ! {
+    let sw = rt.info().gop.h_res;
+    let sh = rt.info().gop.v_res;
+    let lock_card = PROD_DISPLAY_GATE.with(|slot| match slot.as_ref() {
+        Some(dg) => dg.lock_card(),
+        None => halt_with_fatal("FATAL: PROD_DISPLAY_GATE missing for interactive session\n"),
+    });
+    let mut sess = match ProdSessionState::new_locked(sw, sh, 2) {
+        Some(s) => s,
+        None => halt_with_fatal("FATAL: ProdSessionState::new_locked failed\n"),
+    };
+    let mut lease = match SecretLease::acquire() {
+        Some(l) => l,
+        None => halt_with_fatal("FATAL: SecretLease::acquire failed for interactive session\n"),
+    };
+
+    if !rt.draw_prod_lock_surface_and_bar(lock_card, trep.aem_verified) {
+        halt_with_fatal("FATAL: failed painting Frame-0 Login screen\n");
+    }
+    rt.start_prod_session_keyboard();
+    log_str("PROD_SESSION: LOGIN_READY gen=");
+    log_dec(sess.session_gen());
+    log_str("\n");
+
+    let ws_rect = DisplayRect { x: 24, y: 48, w: 200, h: 120 };
+    let act_rect = DisplayRect { x: 240, y: 48, w: 64, h: 64 };
+    let reject_rect = DisplayRect {
+        x: lock_card.x + 16,
+        y: lock_card.y + 16,
+        w: 24,
+        h: 24,
+    };
+
+    loop {
+        let poll = rt.poll_prod_session_keyboard();
+        if let Some(origin) = poll.lock_origin {
+            lease.scrub_now();
+            let gen_now = sess.session_gen();
+            let receipt = match rt.execute_prod_super_l_lock_barrier(gen_now, WORKSPACE_WIPE_COLOR) {
+                Some(r) => r,
+                None => halt_with_fatal("FATAL: live Super+L hardware lock barrier failed\n"),
+            };
+            if sess.on_physical_super_l(origin, receipt) {
+                let _ = rt.draw_prod_workspace_rect(lock_card, SESSION_CARD_BG_COLOR);
+                log_str("PROD_SESSION: SUPER_L_RELOCKED gen=");
+                log_dec(sess.session_gen());
+                log_str("\n");
+            }
+        }
+        if let Some(origin) = poll.reboot_origin {
+            if sess.on_reboot_chord(origin) {
+                lease.scrub_now();
+                drop(lease);
+                hal_scrub_all_secret_cells();
+                rt.drain_and_restore_prod_keyboard();
+                let hwm = kernel_hal::paging::kstack_high_water();
+                log_str("PROD_SESSION: REBOOT_CLEAN gen=");
+                log_dec(sess.session_gen());
+                log_str(" kstack=");
+                log_dec(hwm);
+                log_str("\n");
+                shutdown_or_halt();
+            }
+        }
+        if let Some((origin, kev)) = poll.key {
+            match sess.on_key_event(origin, kev) {
+                SessionUiAction::AppendPassByte(ch) => {
+                    let _ = lease.push_byte(ch);
+                }
+                SessionUiAction::PopPassByte => {
+                    let _ = lease.pop_byte();
+                }
+                SessionUiAction::VerifyPassphrase => {
+                    let ok = lease.verify_sha256_padded_ct(&PROD_EXPECTED_AUTH_DIGEST);
+                    lease.scrub_now();
+                    match sess.on_auth_result(ok) {
+                        SessionUiAction::EnterUnlockedStudio => {
+                            if sess.can_present_studio_rect(ws_rect) {
+                                let _ = rt.draw_prod_workspace_rect(ws_rect, SESSION_WORKSPACE_COLOR);
+                            }
+                            log_str("PROD_SESSION: UNLOCKED gen=");
+                            log_dec(sess.session_gen());
+                            log_str("\n");
+                        }
+                        SessionUiAction::ShowAuthReject => {
+                            let _ = rt.draw_prod_workspace_rect(reject_rect, SESSION_REJECT_COLOR);
+                            log_str("PROD_SESSION: AUTH_REJECT fails=");
+                            log_dec(sess.failed_attempts() as u64);
+                            log_str("\n");
+                        }
+                        SessionUiAction::EnterSealedHalt => {
+                            hal_scrub_all_secret_cells();
+                            log_str("PROD_SESSION: SEALED_HALT\n");
+                        }
+                        _ => {}
+                    }
+                }
+                SessionUiAction::RepaintStudioWorkspace(_) => {
+                    if sess.can_present_studio_rect(act_rect) {
+                        let _ = rt.draw_prod_workspace_rect(act_rect, SESSION_ACTIVITY_COLOR);
+                    }
+                    log_str("PROD_SESSION: WORKSPACE_KEY draws=");
+                    log_dec(sess.studio_draws());
+                    log_str("\n");
+                }
+                _ => {}
+            }
+        }
+        pause_spin();
+    }
 }

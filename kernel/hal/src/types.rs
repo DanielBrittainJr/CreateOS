@@ -16,7 +16,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use boot_guards::{
-    check_boot_cpu_guards, parse_apic_base, BootGuardErr, Rate, TimerMode,
+    check_boot_cpu_guards, parse_apic_base, Rate, TimerMode,
 };
 use cap_pt::PtPool;
 use beat_pub::{AttemptCap, AttemptPhase};
@@ -63,11 +63,24 @@ use crate::ring3::{
 };
 use crate::uefi::{collect_and_exit_boot, AcpiInfo, PeLayout};
 
-static mut BOOT_ACPI_STORAGE: Option<AcpiInfo> = None;
-static mut BOOT_PE_STORAGE: Option<PeLayout> = None;
+static mut BOOT_ACPI_STORAGE: AcpiInfo = AcpiInfo::empty();
+static mut BOOT_PE_STORAGE: PeLayout = PeLayout::empty();
+static mut BOOT_INFO_STORAGE: Option<BootInfo> = None;
+static mut BOOT_SPEC_STORAGE: Option<SpecCtrlReport> = None;
+static mut BOOT_VTD_STORAGE: Option<VtdSealReport> = None;
+static mut BOOT_PCI_STORAGE: Option<PciSealStats> = None;
+static mut BOOT_TIMER_STORAGE: Option<TimerInitReport> = None;
 static KSTACK_ENTERED: AtomicBool = AtomicBool::new(false);
 static mut KSTACK_HANDOFF: Option<KStackSealed> = None;
 static mut KSTACK_CONT: Option<fn(KStackSealed, KStackReport) -> !> = None;
+
+pub(crate) unsafe fn init_boot_acpi_slot() -> &'static mut AcpiInfo {
+    &mut *ptr::addr_of_mut!(BOOT_ACPI_STORAGE)
+}
+
+pub(crate) unsafe fn init_boot_pe_slot() -> &'static mut PeLayout {
+    &mut *ptr::addr_of_mut!(BOOT_PE_STORAGE)
+}
 
 extern "efiapi" fn kstack_entry_trampoline() -> ! {
     unsafe {
@@ -92,22 +105,41 @@ extern "efiapi" fn kstack_entry_trampoline() -> ! {
 }
 
 #[inline(always)]
-unsafe fn boot_acpi() -> &'static AcpiInfo {
-    match (*core::ptr::addr_of!(BOOT_ACPI_STORAGE)).as_ref() {
-        Some(a) => a,
-        None => crate::cpu::fatal_halt("FATAL: BOOT_ACPI_STORAGE uninitialized\n"),
-    }
+pub(crate) unsafe fn boot_acpi() -> &'static AcpiInfo {
+    &*core::ptr::addr_of!(BOOT_ACPI_STORAGE)
 }
 
 #[inline(always)]
-unsafe fn boot_pe() -> &'static PeLayout {
-    match (*core::ptr::addr_of!(BOOT_PE_STORAGE)).as_ref() {
-        Some(p) => p,
-        None => crate::cpu::fatal_halt("FATAL: BOOT_PE_STORAGE uninitialized\n"),
-    }
+pub(crate) unsafe fn boot_pe() -> &'static PeLayout {
+    &*core::ptr::addr_of!(BOOT_PE_STORAGE)
+}
+
+#[inline(always)]
+pub(crate) unsafe fn boot_info() -> &'static BootInfo {
+    (*core::ptr::addr_of!(BOOT_INFO_STORAGE)).as_ref().unwrap_unchecked()
+}
+
+#[inline(always)]
+unsafe fn boot_spec() -> &'static SpecCtrlReport {
+    (*core::ptr::addr_of!(BOOT_SPEC_STORAGE)).as_ref().unwrap_unchecked()
+}
+
+#[inline(always)]
+unsafe fn boot_vtd() -> &'static VtdSealReport {
+    (*core::ptr::addr_of!(BOOT_VTD_STORAGE)).as_ref().unwrap_unchecked()
+}
+
+#[inline(always)]
+unsafe fn boot_pci() -> &'static PciSealStats {
+    (*core::ptr::addr_of!(BOOT_PCI_STORAGE)).as_ref().unwrap_unchecked()
+}
+
+#[inline(always)]
+unsafe fn boot_timer() -> &'static TimerInitReport {
+    (*core::ptr::addr_of!(BOOT_TIMER_STORAGE)).as_ref().unwrap_unchecked()
 }
 use crate::iommu::{
-    seal_intel_vtd_and_unmap_dmar, seal_intel_vtd_and_unmap_dmar_prod_rw, IgpuSlptReport,
+    seal_intel_vtd_and_unmap_dmar_into, IgpuSlptReport,
 };
 
 /// Distinct physical address newtype (no `Default`).
@@ -366,27 +398,27 @@ impl UefiBoot {
 
 /// Phase 1: UEFI BootServices exited (`IF=0`), ACPI + GOP + PE W^X layout parsed.
 pub struct ExitedBoot {
-    info: BootInfo,
     _sealed: (),
 }
 
 impl ExitedBoot {
-    pub(crate) fn new(info: BootInfo, acpi: AcpiInfo, pe: PeLayout) -> Self {
+    #[inline(always)]
+    pub(crate) fn new_static(info: BootInfo) -> Self {
         unsafe {
-            *core::ptr::addr_of_mut!(BOOT_ACPI_STORAGE) = Some(acpi);
-            *core::ptr::addr_of_mut!(BOOT_PE_STORAGE) = Some(pe);
+            *core::ptr::addr_of_mut!(BOOT_INFO_STORAGE) = Some(info);
         }
-        Self { info, _sealed: () }
+        Self { _sealed: () }
     }
 
     pub fn info(&self) -> &BootInfo {
-        &self.info
+        unsafe { boot_info() }
     }
 
     /// Consumes `ExitedBoot`, verifies Verus `boot_guards`, enforces SMEP/SMAP/UMIP + `.kpti`
     /// bounds, clears debug registers, and seals the two-step GDT + TSS + 256-vector IDT.
     pub fn seal_cpu_and_gdt(self) -> (CpuSealed, GdtSealReport) {
         unsafe {
+            let info = boot_info();
             let cr0 = read_cr0();
             let cr4 = read_cr4();
             let efer = rdmsr(0xC000_0080);
@@ -394,31 +426,18 @@ impl ExitedBoot {
                 cr0,
                 cr4,
                 efer,
-                self.info.features.has_inv_tsc,
-                self.info.features.has_tsc_deadline,
-                self.info.features.is_hypervisor,
+                info.features.has_inv_tsc,
+                info.features.has_tsc_deadline,
+                info.features.is_hypervisor,
             ) {
                 Ok(m) => m,
-                Err(err) => {
-                    let msg = match err {
-                        BootGuardErr::Cr0NotPagedOrProtected => "FATAL: Verus boot_guards err=1 (CR0)\n",
-                        BootGuardErr::Cr4UnsupportedLA57 => "FATAL: Verus boot_guards err=2 (LA57)\n",
-                        BootGuardErr::Cr4UnsupportedPCIDE => "FATAL: Verus boot_guards err=9 (PCIDE)\n",
-                        BootGuardErr::Cr4UnsupportedCET => "FATAL: Verus boot_guards err=3 (CET)\n",
-                        BootGuardErr::Cr4UnsupportedPKS => "FATAL: Verus boot_guards err=4 (PKS)\n",
-                        BootGuardErr::Cr4UnsupportedFRED => "FATAL: Verus boot_guards err=5 (FRED)\n",
-                        BootGuardErr::EferNotLongMode => "FATAL: Verus boot_guards err=6 (EFER)\n",
-                        BootGuardErr::MissingInvariantTscOnBareMetal => "FATAL: Verus boot_guards err=7 (InvTSC)\n",
-                        BootGuardErr::MissingTscDeadlineOnBareMetal => "FATAL: Verus boot_guards err=8 (TscDeadline)\n",
-                    };
-                    fatal_halt(msg);
-                }
+                Err(_) => fatal_halt("FATAL: Verus boot_guards rejected CPU state\n"),
             };
 
             apply_pre_cr3_minimal_bits();
-            if !self.info.features.has_smep
-                || !self.info.features.has_smap
-                || !self.info.features.has_umip
+            if !info.features.has_smep
+                || !info.features.has_smap
+                || !info.features.has_umip
             {
                 fatal_halt("FATAL: CPU missing mandatory SMEP/SMAP/UMIP hardware isolation\n");
             }
@@ -433,7 +452,6 @@ impl ExitedBoot {
             };
             (
                 CpuSealed {
-                    info: self.info,
                     timer_mode,
                     _sealed: (),
                 },
@@ -445,20 +463,20 @@ impl ExitedBoot {
 
 /// Phase 2: CPU guards checked + GDT/TSS/IDT sealed.
 pub struct CpuSealed {
-    info: BootInfo,
     timer_mode: TimerMode,
     _sealed: (),
 }
 
 impl CpuSealed {
     pub fn info(&self) -> &BootInfo {
-        &self.info
+        unsafe { boot_info() }
     }
 
     /// Consumes `CpuSealed`, builds 4-level kernel page tables + PAT1=WC + `cap_pt` audit,
     /// loads CR3, pins T8 control regs, zeroes SYSCALL/SYSENTER MSRs, and locks `IA32_SPEC_CTRL`.
     pub fn seal_paging_and_t8(self) -> (PagingSealed, PagingReport, T8SealReport, SpecCtrlReport) {
         unsafe {
+            let info = boot_info();
             let apic_info = parse_apic_base(rdmsr(0x1B));
             if !apic_info.is_enabled {
                 fatal_halt("FATAL: LAPIC not enabled\n");
@@ -468,11 +486,7 @@ impl CpuSealed {
 
             let mut pt_pool = PtPool::new(PT_POOL_COUNT);
             let (audited_leaves, split_pts, cap_audited) = setup_m2b_paging_and_pat(
-                boot_pe(),
-                self.info.gop.fb_base.raw(),
-                self.info.gop.fb_size,
                 apic_info.phys_base,
-                boot_acpi(),
                 &mut pt_pool,
             );
             let pg_rep = PagingReport {
@@ -482,16 +496,15 @@ impl CpuSealed {
                 split_pts,
                 cap_audited,
             };
-            let (t8_rep, spec_rep) = apply_t8_and_spec_ctrl(&self.info.features);
+            let (t8_rep, spec_rep) = apply_t8_and_spec_ctrl(&info.features);
+            *ptr::addr_of_mut!(BOOT_SPEC_STORAGE) = Some(spec_rep);
 
             (
                 PagingSealed {
-                    info: self.info,
                     timer_mode: self.timer_mode,
                     apic_phys_base: apic_info.phys_base,
                     is_x2apic: apic_info.is_x2apic,
                     pt_pool,
-                    spec_rep,
                     _sealed: (),
                 },
                 pg_rep,
@@ -504,12 +517,10 @@ impl CpuSealed {
 
 /// Phase 3: Kernel page tables, CR0.WP, T8, and `IA32_SPEC_CTRL` sealed (still on UEFI stack).
 pub struct PagingSealed {
-    info: BootInfo,
     timer_mode: TimerMode,
     apic_phys_base: u64,
     is_x2apic: bool,
     pt_pool: PtPool,
-    spec_rep: SpecCtrlReport,
     _sealed: (),
 }
 
@@ -522,12 +533,10 @@ impl PagingSealed {
                 fatal_halt("FATAL: enter_guarded_kstack called more than once\n");
             }
             *ptr::addr_of_mut!(KSTACK_HANDOFF) = Some(KStackSealed {
-                info: self.info,
                 timer_mode: self.timer_mode,
                 apic_phys_base: self.apic_phys_base,
                 is_x2apic: self.is_x2apic,
                 pt_pool: self.pt_pool,
-                spec_rep: self.spec_rep,
                 _sealed: (),
             });
             *ptr::addr_of_mut!(KSTACK_CONT) = Some(cont);
@@ -538,12 +547,10 @@ impl PagingSealed {
 
 /// Phase 3b: Executing on `KSTACK_GUARDED.stack` above unmapped `P=0` guard page.
 pub struct KStackSealed {
-    info: BootInfo,
     timer_mode: TimerMode,
     apic_phys_base: u64,
     is_x2apic: bool,
     pt_pool: PtPool,
-    spec_rep: SpecCtrlReport,
     _sealed: (),
 }
 
@@ -557,6 +564,7 @@ use huge_pool::{
 static HUGE_POOL: crate::KCell<HugePool> = crate::KCell::populated(HugePool::EMPTY);
 static HUGE_ZERO: crate::KCell<(u64, u64, usize, usize)> = crate::KCell::new();
 
+#[inline(never)]
 fn exclude(table: &mut ExclusionTable, base: u64, len: u64) {
     if !table.add_exclusion(PhysRange { base, len }) {
         crate::cpu::halt_with_fatal("FATAL: pool exclusion range or capacity\n");
@@ -564,80 +572,94 @@ fn exclude(table: &mut ExclusionTable, base: u64, len: u64) {
 }
 
 #[inline(never)]
+fn exclude_slice(table: &mut ExclusionTable, ranges: &[(u64, u64)]) {
+    let mut i = 0usize;
+    while i < ranges.len() {
+        let (b, l) = ranges[i];
+        if (i == 0 || b != 0) && l != 0 {
+            exclude(table, b, l);
+        }
+        i = i.wrapping_add(1);
+    }
+}
+
+#[inline(never)]
 unsafe fn carve_huge_pool(info: &BootInfo, acpi: &AcpiInfo, lapic: u64) {
-    let (slabs, staging) = if info.features.is_hypervisor {
-        if info.boot_mode == BootMode::Session {
-            (24usize, 4usize) // 19 ProtectedPool -> 17 free after console (fits up to 3840x2160 16 slabs!)
-        } else {
-            (16usize, 4usize) // Pinned Mode::Verify hypervisor layout (protected=11, pool_free=9)
-        }
-    } else {
-        (64, 8)
-    };
-    let size = slabs as u64 * HUGE_PAGE_BYTES;
+    let (slabs, staging) = hw_seal_v2::select_huge_pool_profile_pure(
+        info.features.is_hypervisor,
+        info.boot_mode == BootMode::Session,
+    );
+    let size = (slabs as u64) << 21;
     let mut ex = ExclusionTable::new();
-    exclude(&mut ex, 0, HUGE_PAGE_BYTES);
-    exclude(&mut ex, info.image_base.raw(), info.image_size);
-    if info.gop.fb_size != 0 {
-        exclude(&mut ex, info.gop.fb_base.raw(), info.gop.fb_size);
-    }
-    for page in [lapic, acpi.ioapic_base, acpi.dmar0_base, acpi.dmar1_base] {
-        if page != 0 {
-            exclude(&mut ex, page, 4096);
-        }
-    }
-    if acpi.ecam_base != 0 {
-        exclude(&mut ex, acpi.ecam_base, ptable::ECAM_SIZE_256M);
-    }
-    if let Some((base, end)) = crate::cpu::smrr_range() {
-        exclude(&mut ex, base, end - base);
-    }
-    exclude(&mut ex, 0xfee0_0000, 0x10_0000);
-    for r in acpi.rmrr.iter().take(acpi.rmrr_count) {
-        exclude(&mut ex, r.base, r.len);
+    let (smrr_b, smrr_e) = crate::cpu::smrr_range().unwrap_or((0, 0));
+    let base_ex: [(u64, u64); 10] = [
+        (0, HUGE_PAGE_BYTES),
+        (info.image_base.raw(), info.image_size),
+        (info.gop.fb_base.raw(), info.gop.fb_size),
+        (lapic, 4096),
+        (acpi.ioapic_base, 4096),
+        (acpi.dmar0_base, 4096),
+        (acpi.dmar1_base, 4096),
+        (0xfee0_0000, 0x10_0000),
+        (acpi.ecam_base, ptable::ECAM_SIZE_256M),
+        (smrr_b, smrr_e.wrapping_sub(smrr_b)),
+    ];
+    exclude_slice(&mut ex, &base_ex);
+    let mut ri = 0usize;
+    let rcnt = acpi.rmrr_count;
+    while ri < rcnt {
+        let rr = *acpi.rmrr.as_ptr().add(ri);
+        exclude(&mut ex, rr.base, rr.len);
+        ri = ri.wrapping_add(1);
     }
 
-    // Highest eligible contiguous window, including windows spanning descriptors.
     let mut end = crate::uefi::conventional_ceiling(MAX_LOW_RAM_PHYS) & !huge_pool::HUGE_PAGE_MASK;
     let base = loop {
-        if end < size + HUGE_PAGE_BYTES {
+        if end < size.wrapping_add(HUGE_PAGE_BYTES) {
             fatal_halt("FATAL: conventional huge run\n");
         }
-        let start = end - size;
-        if ex.allows(start, size)
+        let start = end.wrapping_sub(size);
+        if hw_seal_v2::validate_huge_pool_window_pure(start, slabs, MAX_LOW_RAM_PHYS)
+            && ex.allows(start, size)
             && crate::uefi::is_uefi_conventional_range(start, end)
             && paging::huge_leaves_ok(start, end)
         {
             break start;
         }
-        end -= HUGE_PAGE_BYTES;
+        end = end.wrapping_sub(HUGE_PAGE_BYTES);
     };
-    exclude(&mut ex, base, HUGE_PAGE_BYTES); // QueueSlab never enters the data pool.
+    exclude(&mut ex, base, HUGE_PAGE_BYTES);
     let before = crate::cpu::rdtsc_serialized().raw();
-    for slab in 0..slabs {
-        let addr = base + slab as u64 * HUGE_PAGE_BYTES;
+    let mut slab = 0usize;
+    while slab < slabs {
+        let addr = base.wrapping_add((slab as u64) << 21);
         crate::memset(addr as *mut u8, 0, HUGE_PAGE_BYTES as usize);
         if ptr::read_volatile(addr as *const u64) != 0
-            || ptr::read_volatile((addr + HUGE_PAGE_BYTES - 8) as *const u64) != 0
+            || ptr::read_volatile(addr.wrapping_add(HUGE_PAGE_BYTES - 8) as *const u64) != 0
         {
             fatal_halt("FATAL: huge zero readback\n");
         }
+        slab = slab.wrapping_add(1);
     }
     let elapsed = crate::cpu::rdtsc_serialized().raw().wrapping_sub(before);
     HUGE_POOL.with(|cell| {
-        let p = cell.as_mut().unwrap();
+        let Some(p) = cell.as_mut() else {
+            fatal_halt("FATAL: huge pool cell empty\n");
+        };
         if !p.init_in_place(end, ex) {
             fatal_halt("FATAL: huge pool init\n");
         }
-        for slab in 1..slabs {
-            let zone = if slab <= staging {
-                PoolZone::DmaStaging
-            } else {
-                PoolZone::ProtectedPool
+        let mut s = 1usize;
+        while s < slabs {
+            let zone = match hw_seal_v2::classify_slab_zone_pure(s, staging, slabs) {
+                hw_seal_v2::SLAB_ZONE_DMA_STAGING => PoolZone::DmaStaging,
+                hw_seal_v2::SLAB_ZONE_PROTECTED => PoolZone::ProtectedPool,
+                _ => fatal_halt("FATAL: huge slab zone invalid\n"),
             };
-            if !p.register(base + slab as u64 * HUGE_PAGE_BYTES, zone) {
+            if !p.register(base.wrapping_add((s as u64) << 21), zone) {
                 fatal_halt("FATAL: huge registration\n");
             }
+            s = s.wrapping_add(1);
         }
     });
     HUGE_ZERO.with(|cell| *cell = Some((base, elapsed, slabs, staging)));
@@ -670,27 +692,26 @@ pub(crate) fn save_input(index: usize, pin: PoolPin) {
     MEDIA_INPUT.with(|slot| *slot = Some(HugeData { index, pin }));
 }
 
+#[inline(never)]
+pub(crate) fn log_kv(label: &str, val: u64) {
+    crate::cpu::log_str(label);
+    crate::cpu::log_dec(val);
+}
+
 // The TSC is calibrated in Phase 6, after the Phase 3b zero.
+#[inline(never)]
 fn log_huge_pool(hz: u64) {
-    use crate::cpu::{log_dec, log_hex, log_str};
+    use crate::cpu::{log_hex, log_str};
     HUGE_ZERO.with(|cell| {
-        let (base, ticks, slabs, staging) = (*cell).unwrap();
-        log_str("HUGE_POOL: OK base=");
-        log_hex(base);
-        log_str(" size_mib=");
-        log_dec(slabs as u64 * 2);
-        log_str(" staging=");
-        log_dec(staging as u64);
-        log_str(" protected=");
-        log_dec((slabs - staging - 1) as u64);
-        log_str(" zero_us=");
-        log_dec(
-            ticks
-                .checked_mul(1_000_000)
-                .and_then(|v| v.checked_div(hz))
-                .unwrap(),
-        );
-        log_str(" queue=1 splits=0\n");
+        if let Some((base, ticks, slabs, staging)) = *cell {
+            log_str("HUGE_POOL: OK base=");
+            log_hex(base);
+            log_kv(" size_mib=", (slabs as u64) << 1);
+            log_kv(" staging=", staging as u64);
+            log_kv(" protected=", slabs.wrapping_sub(staging).wrapping_sub(1) as u64);
+            log_kv(" zero_us=", ticks.saturating_mul(1_000_000) / hz.max(1));
+            log_str(" queue=1 splits=0\n");
+        }
     });
 }
 
@@ -797,46 +818,50 @@ pub use crate::nvme::ProdNvmeSession;
 
 impl KStackSealed {
     pub fn boot_mode(&self) -> BootMode {
-        self.info.boot_mode
+        unsafe { boot_info().boot_mode }
     }
 
-    /// Phase 4: Consumes `KStackSealed`, locks Intel VT-d deny-all DMA + empty `IRE=1` (`CFI=0`,
-    /// `FECTL.IM=1` masked beforehand), seals all 13 kernel-owned VT-d pages `S_RO`, and unmaps
-    /// DMAR MMIO BEFORE scanning PCIe/ECAM so active firmware DMA is blocked at the IOMMU first.
-    pub fn seal_vtd_and_unmap_dmar(mut self) -> (VtdLocked, VtdSealReport) {
+    #[inline(never)]
+    fn seal_vtd_common(mut self, prod_rw: bool) -> (VtdLocked, VtdSealReport) {
         unsafe {
-            carve_huge_pool(&self.info, boot_acpi(), self.apic_phys_base);
-            let (units, tes_mask, deny_all_mask, ires_mask, igpu_bios_te, clflush, igpu_slpt) =
-                seal_intel_vtd_and_unmap_dmar(
-                    boot_acpi(),
-                    boot_pe(),
-                    self.info.gop.fb_base.raw(),
-                    self.info.gop.fb_size,
-                    self.apic_phys_base,
-                    &mut self.pt_pool,
-                self.info.features.crystal_tsc_hz,
-                self.info.features.is_hypervisor,
-                self.info.boot_mode != BootMode::Session,
-                );
-            let rep = VtdSealReport {
-                units,
-                tes_mask,
-                deny_all_mask,
-                nvme_slpt_units: crate::nvme::device().is_some() as u32,
-                vtd_ro_pages: crate::iommu::vtd_ro_count(),
-                ires_mask,
-                igpu_bios_te,
-                clflush,
-                igpu_slpt,
+            let info = boot_info();
+            carve_huge_pool(info, boot_acpi(), self.apic_phys_base);
+            let allow_nvme = if prod_rw {
+                info.features.is_hypervisor
+            } else {
+                info.boot_mode != BootMode::Session
             };
+            let mut rep = VtdSealReport {
+                units: 0,
+                tes_mask: 0,
+                deny_all_mask: 0,
+                nvme_slpt_units: 0,
+                vtd_ro_pages: 0,
+                ires_mask: 0,
+                igpu_bios_te: 0,
+                clflush: false,
+                igpu_slpt: IgpuSlptReport {
+                    agaw_levels: 0,
+                    fb_2m_pages: 0,
+                    rmrr_ranges: 0,
+                    installed_on_hw: false,
+                    fsts_clean: false,
+                    fsts_raw: 0,
+                },
+            };
+            seal_intel_vtd_and_unmap_dmar_into(
+                self.apic_phys_base,
+                &mut self.pt_pool,
+                allow_nvme,
+                prod_rw,
+                &mut rep,
+            );
+            *ptr::addr_of_mut!(BOOT_VTD_STORAGE) = Some(rep);
             (
                 VtdLocked {
-                    info: self.info,
                     timer_mode: self.timer_mode,
                     apic_phys_base: self.apic_phys_base,
                     is_x2apic: self.is_x2apic,
-                    vtd_report: rep,
-                    spec_rep: self.spec_rep,
                     _sealed: (),
                 },
                 rep,
@@ -844,104 +869,43 @@ impl KStackSealed {
         }
     }
 
-    /// Phase 4 Production Microkernel v2 VT-d seal: installs Verus-audited asymmetric `DMAR1`
-/// SLPT (`RxInSlabs = WO 0x82`, `TxOutSlab = RO 0x81`, `ProtectedPool = P=0`) on QEMU hypervisor,
-/// or strictly `Rx-only` (`WO 0x82`, zero `TxOutSlab` write window!) on bare-metal `Boot A`;
-/// seals all VT-d pages `S_RO` and unmaps DMAR MMIO.
-    pub fn seal_vtd_and_unmap_dmar_prod_rw(mut self) -> (VtdLocked, VtdSealReport) {
-        unsafe {
-            carve_huge_pool(&self.info, boot_acpi(), self.apic_phys_base);
-            let asymmetric_rw = self.info.features.is_hypervisor;
-            let (units, tes_mask, deny_all_mask, ires_mask, igpu_bios_te, clflush, igpu_slpt) =
-                seal_intel_vtd_and_unmap_dmar_prod_rw(
-                    boot_acpi(),
-                    boot_pe(),
-                    self.info.gop.fb_base.raw(),
-                    self.info.gop.fb_size,
-                    self.apic_phys_base,
-                    &mut self.pt_pool,
-                    self.info.features.crystal_tsc_hz,
-                    self.info.features.is_hypervisor,
-                    asymmetric_rw,
-                );
-            let rep = VtdSealReport {
-                units,
-                tes_mask,
-                deny_all_mask,
-                nvme_slpt_units: crate::nvme::device().is_some() as u32,
-                vtd_ro_pages: crate::iommu::vtd_ro_count(),
-                ires_mask,
-                igpu_bios_te,
-                clflush,
-                igpu_slpt,
-            };
-            (
-                VtdLocked {
-                    info: self.info,
-                    timer_mode: self.timer_mode,
-                    apic_phys_base: self.apic_phys_base,
-                    is_x2apic: self.is_x2apic,
-                    vtd_report: rep,
-                    spec_rep: self.spec_rep,
-                    _sealed: (),
-                },
-                rep,
-            )
-        }
+    #[inline(always)]
+    pub fn seal_vtd_and_unmap_dmar(self) -> (VtdLocked, VtdSealReport) {
+        self.seal_vtd_common(false)
+    }
+
+    #[inline(always)]
+    pub fn seal_vtd_and_unmap_dmar_prod_rw(self) -> (VtdLocked, VtdSealReport) {
+        self.seal_vtd_common(true)
     }
 }
 
 /// Phase 4: Intel VT-d DMA & Interrupt Remapping locked and DMAR MMIO unmapped (prior to PCIe sweep).
 pub struct VtdLocked {
-    info: BootInfo,
     timer_mode: TimerMode,
     apic_phys_base: u64,
     is_x2apic: bool,
-    vtd_report: VtdSealReport,
-    spec_rep: SpecCtrlReport,
     _sealed: (),
 }
 
 impl VtdLocked {
-    /// Phase 5: Disables optional PCIe facilities, enables only the sealed NVMe path,
-    /// unmaps 256 MiB ECAM, seals all 39 upper Kernel CR3 page-table pages `S_RO`, and executes the
-    /// exhaustive 4-level Verus Kernel CR3 sweep covering DMAR unmap + VT-d RO + ECAM unmap + upper KPT RO.
     pub fn seal_pci_and_unmap_ecam(self) -> (PciSealed, PciSealStats, u64, KernelPtSweepReport) {
         unsafe {
-            let fb_base = self.info.gop.fb_base.raw();
-            let fb_size = self.info.gop.fb_size;
-            let stats = seal_pci_and_unmap_ecam(
-                boot_acpi().ecam_base,
-                fb_base,
-                fb_size,
-                self.apic_phys_base,
-                boot_acpi(),
-                boot_pe(),
-            );
+            let stats = seal_pci_and_unmap_ecam(self.apic_phys_base);
+            *ptr::addr_of_mut!(BOOT_PCI_STORAGE) = Some(stats);
             let upper_ro = seal_upper_kernel_pts_ro();
             if upper_ro != 39 {
                 fatal_halt("FATAL: upper Kernel PT S_RO seal count != 39\n");
             }
-
-            // Exhaustive 4-level Verus-proved hardware sweep of live Kernel CR3 AFTER DMAR & ECAM unmap!
             let sweep_rep = paging::sweep_kernel_cr3_common(boot_pe(), boot_acpi());
-
-            // Keep the same GDT write and #PF checks, with the deny-all
-            // root now visible to QMP at the fault checkpoint too.
             faults::maybe_trigger_gdt_ro_fault();
-            // Planted Fault #5 (DMAR) and #3 (ECAM) hooks (no-ops in normal builds)
             faults::maybe_trigger_dmar_fault(boot_acpi().dmar0_base);
             faults::maybe_trigger_ecam_fault(boot_acpi().ecam_base);
-
             (
                 PciSealed {
-                    info: self.info,
                     timer_mode: self.timer_mode,
                     apic_phys_base: self.apic_phys_base,
                     is_x2apic: self.is_x2apic,
-                    pci_stats: stats,
-                    vtd_report: self.vtd_report,
-                    spec_rep: self.spec_rep,
                     _sealed: (),
                 },
                 stats,
@@ -955,39 +919,31 @@ impl VtdLocked {
 /// Phase 5: PCIe bus masters/interrupts quiesced, ECAM unmapped, 39 upper Kernel PT pages `S_RO`,
 /// and exhaustive Kernel CR3 sweep verified (with VT-d already locked in Phase 4).
 pub struct PciSealed {
-    info: BootInfo,
     timer_mode: TimerMode,
     apic_phys_base: u64,
     is_x2apic: bool,
-    pci_stats: PciSealStats,
-    vtd_report: VtdSealReport,
-    spec_rep: SpecCtrlReport,
     _sealed: (),
 }
 
 impl PciSealed {
-    /// Consumes `PciSealed`, masks 8259/IOAPIC/LAPIC LVTs, and calibrates beat timers.
     pub fn init_apic_and_timer(self) -> (TimerReady, TimerInitReport, Rate) {
         unsafe {
+            let info = boot_info();
             let (rep, rate) = init_lapic_and_timers(
                 boot_acpi(),
                 self.apic_phys_base,
                 self.is_x2apic,
                 self.timer_mode,
-                self.info.features.crystal_tsc_hz,
+                info.features.crystal_tsc_hz,
             );
-            crate::cpu::arm_fatal_display(self.info.gop, rep.tsc_hz, self.info.features.is_hypervisor);
+            *ptr::addr_of_mut!(BOOT_TIMER_STORAGE) = Some(rep);
+            crate::cpu::arm_fatal_display(info.gop, rep.tsc_hz, info.features.is_hypervisor);
             log_huge_pool(rep.tsc_hz);
             (
                 TimerReady {
-                    info: self.info,
                     timer_mode: self.timer_mode,
                     apic_phys_base: self.apic_phys_base,
                     is_x2apic: self.is_x2apic,
-                    pci_stats: self.pci_stats,
-                    vtd_report: self.vtd_report,
-                    timer_report: rep,
-                    spec_rep: self.spec_rep,
                     _sealed: (),
                 },
                 rep,
@@ -999,27 +955,17 @@ impl PciSealed {
 
 /// Phase 6: Timers calibrated, ready to construct audited KPTI Ring-3 domains.
 pub struct TimerReady {
-    info: BootInfo,
     timer_mode: TimerMode,
     apic_phys_base: u64,
     is_x2apic: bool,
-    pci_stats: PciSealStats,
-    vtd_report: VtdSealReport,
-    timer_report: TimerInitReport,
-    spec_rep: SpecCtrlReport,
     _sealed: (),
 }
 
 /// Phase 8 linear typestate: KPTI domain page tables built & audited, awaiting the
 /// one-shot initial `ud2`-validated DOM1 block admission (`admit_initial_dom1`).
 pub struct KptiDomainsBuilt {
-    info: BootInfo,
     timer_mode: TimerMode,
     is_x2apic: bool,
-    pci_stats: PciSealStats,
-    vtd_report: VtdSealReport,
-    timer_report: TimerInitReport,
-    spec_rep: SpecCtrlReport,
     dom1_cr3: DomainCr3,
     dom2_cr3: DomainCr3,
     v1_cr3: DomainCr3,
@@ -1048,16 +994,15 @@ impl Dom2SelfTestCap {
 }
 
 impl TimerReady {
-    /// Consumes `TimerReady`, builds & audits Domain 1 and Domain 2 KPTI page tables,
-    /// and yields `KptiDomainsBuilt` for one-shot initial DOM1 block admission.
     pub fn build_kpti_domains(self) -> (KptiDomainsBuilt, KptiDomainsReport) {
         unsafe {
+            let info = boot_info();
             let (d1, d2, v1, v1l, audited_entries) =
-                build_and_audit_kpti_domains(self.apic_phys_base, self.info.gop.fb_base.raw());
-            if !self.info.features.is_hypervisor && !self.info.features.has_md_clear {
+                build_and_audit_kpti_domains(self.apic_phys_base, info.gop.fb_base.raw());
+            if !info.features.is_hypervisor && !info.features.has_md_clear {
                 fatal_halt("FATAL: bare-metal CPU lacks MD_CLEAR for mandatory VERW scrub\n");
             }
-            let do_verw = if self.info.features.has_md_clear { 1 } else { 0 };
+            let do_verw = if info.features.has_md_clear { 1 } else { 0 };
             let rep = KptiDomainsReport {
                 dom1_cr3: DomainCr3::new(d1),
                 dom2_cr3: DomainCr3::new(d2),
@@ -1066,13 +1011,8 @@ impl TimerReady {
             };
             (
                 KptiDomainsBuilt {
-                    info: self.info,
                     timer_mode: self.timer_mode,
                     is_x2apic: self.is_x2apic,
-                    pci_stats: self.pci_stats,
-                    vtd_report: self.vtd_report,
-                    timer_report: self.timer_report,
-                    spec_rep: self.spec_rep,
                     dom1_cr3: rep.dom1_cr3,
                     dom2_cr3: rep.dom2_cr3,
                     v1_cr3: DomainCr3::new(v1),
@@ -1085,32 +1025,17 @@ impl TimerReady {
         }
     }
 
-    /// Microkernel v2 Production Nucleus handoff: consumes `TimerReady` AFTER all Steps 1–6
-    /// hardware walls are sealed identically, enforces bare-metal `MD_CLEAR`, seals AVX2/XSAVE
-    /// (`S_RO` clean XSAVE page), and enters the thin `ProdRuntime` WITHOUT constructing or
-    /// linking legacy `DOM1`/`DOM2`/`V1`/`V1L` static domain tables!
     #[inline(never)]
     pub fn enter_prod_nucleus(self) -> (ProdRuntime, Avx2SealReport) {
         unsafe {
-            if !self.info.features.is_hypervisor && !self.info.features.has_md_clear {
+            let info = boot_info();
+            if !info.features.is_hypervisor && !info.features.has_md_clear {
                 fatal_halt("FATAL: bare-metal CPU lacks MD_CLEAR for mandatory VERW scrub\n");
             }
-            let (xcr0, xsave_sz) = enable_avx2_xcr0(&self.info.features);
+            let (xcr0, xsave_sz) = enable_avx2_xcr0(&info.features);
             let (mxcsr, xstate_bv) = build_and_seal_clean_xsave_page();
-            let avx = Avx2SealReport {
-                xcr0,
-                xsave_sz,
-                mxcsr,
-                xstate_bv,
-            };
-            let rt = ProdRuntime {
-                info: self.info,
-                vtd_report: self.vtd_report,
-                timer_report: self.timer_report,
-                spec_rep: self.spec_rep,
-                _sealed: (),
-            };
-            (rt, avx)
+            let avx = Avx2SealReport { xcr0, xsave_sz, mxcsr, xstate_bv };
+            (ProdRuntime { _sealed: () }, avx)
         }
     }
 }
@@ -1118,44 +1043,41 @@ impl TimerReady {
 /// Phase 0 Thin Production Microkernel v2 Runtime (`createos-prod.efi`).
 /// Zero legacy `DOM1`/`DOM2`/`V1`/`V1L`, zero Ring-0 UI/editor/parser/selftest coupling.
 pub struct ProdRuntime {
-    info: BootInfo,
-    vtd_report: VtdSealReport,
-    timer_report: TimerInitReport,
-    spec_rep: SpecCtrlReport,
     _sealed: (),
 }
 
 impl ProdRuntime {
+    #[inline(always)]
     pub fn info(&self) -> &BootInfo {
-        &self.info
+        unsafe { boot_info() }
     }
 
+    #[inline(always)]
     pub fn vtd_report(&self) -> &VtdSealReport {
-        &self.vtd_report
+        unsafe { boot_vtd() }
     }
 
+    #[inline(always)]
     pub fn timer_report(&self) -> &TimerInitReport {
-        &self.timer_report
+        unsafe { boot_timer() }
     }
 
+    #[inline(always)]
     pub fn spec_rep(&self) -> &SpecCtrlReport {
-        &self.spec_rep
+        unsafe { boot_spec() }
     }
 
-    /// Verifies all 5 TCG TPM 2.0 CRB MMIO locality pages (`0xFED4_0000..0xFED4_5000`) are
-    /// mapped strictly `MemType::Uc` (`P|RW|A|D|XD|PWT|PCD`) in active Kernel CR3.
-    #[inline(never)]
+    #[inline(always)]
     pub fn verify_tpm2_mmio_uc(&self) -> bool {
         unsafe { paging::verify_tpm2_mmio_uc() }
     }
 
-    /// Returns the live hardware `VtdSealSummary` measured across ACPI DMAR DRHD units for
-    /// Layer-0 `sys_theorem_v2::verify_workstation_posture_pure`.
-    #[inline(never)]
     pub fn vtd_seal_summary(&self) -> pci_seal_v2::VtdSealSummary {
         let acpi = unsafe { boot_acpi() };
-        let hv = self.info.features.is_hypervisor;
-        let nvme_units = self.vtd_report.nvme_slpt_units;
+        let info = self.info();
+        let vtd_r = self.vtd_report();
+        let hv = info.features.is_hypervisor;
+        let nvme_units = vtd_r.nvme_slpt_units;
         let nvme_mask = nvme_units << (if hv { 0 } else { 1 });
         pci_seal_v2::VtdSealSummary {
             is_hypervisor: hv,
@@ -1164,106 +1086,102 @@ impl ProdRuntime {
             dmar1_present: acpi.dmar1_base != 0,
             dmar1_incl_all: acpi.dmar1_incl_all,
             dmar_total_drhds: acpi.dmar_total_drhds,
-            units: self.vtd_report.units,
-            tes_mask: self.vtd_report.tes_mask,
-            deny_all_mask: self.vtd_report.deny_all_mask,
+            units: vtd_r.units,
+            tes_mask: vtd_r.tes_mask,
+            deny_all_mask: vtd_r.deny_all_mask,
             nvme_mask,
-            igpu_kernel_slpt_units: u32::from(self.vtd_report.igpu_slpt.installed_on_hw),
+            igpu_kernel_slpt_units: u32::from(vtd_r.igpu_slpt.installed_on_hw),
             nvme_slpt_units: nvme_units,
         }
     }
 
-    /// Reads the live 4 KiB PTE and virtual address of `KPTI_GDT_PAGE` from active Kernel CR3.
-    #[inline(never)]
+    #[inline(always)]
     pub fn gdt_sro_pte_and_va(&self) -> (u64, u64) {
         unsafe { paging::gdt_sro_pte_and_va() }
     }
 
-    /// Exercises constant-time digest verification (`ct_eq_32`), salted 4,096-round KDF
-    /// (`hal_verify_passphrase_ct`), volatile stack/vault zeroing (`hal_scrub_stack_below`,
-    /// `SecretLease::scrub_now`, `hal_scrub_all_secret_cells`) so `createos-prod.efi` retains
-    /// and executes 100% of Gate 5c secret-hygiene primitives without UI coupling.
-    #[inline(never)]
-    pub fn verify_secret_hygiene_smoke(&self) -> bool {
-        let a = [0x5Au8; 32];
-        let b = [0x5Au8; 32];
-        let c = [0x5Bu8; 32];
-        if !crate::secret::ct_eq_32(&a, &b) || crate::secret::ct_eq_32(&a, &c) {
-            return false;
-        }
-        let mut lease = match crate::secret::SecretLease::acquire() {
-            Some(l) => l,
-            None => return false,
-        };
-        let zero_digest = [0u8; 32];
-        let bogus_match = lease.verify_sha256_padded_ct(&zero_digest);
-        lease.scrub_now();
-        drop(lease);
-        crate::secret::hal_scrub_all_secret_cells();
-        !bogus_match
-    }
-
-    /// Paints the minimal Phase-0 Layer-0 `DisplayGate` 36 px `TrustedBar` + heartbeat mark
-    /// directly via `PAT1=WC` GOP + `sfence()` (zero Ring-0 font/UI/editor tables).
     #[inline(never)]
     pub fn draw_prod_heartbeat(&self) -> bool {
-        let g = self.info.gop;
+        let g = self.info().gop;
         if crate::fb::bytes(&g).is_none() {
             return false;
         }
         let w = g.h_res as usize;
         let h = g.v_res as usize;
-        let pitch = g.ppsl as usize;
         let bg: u32 = if g.pixel_format == 1 { 0x0009_0D14 } else { 0x0014_0D09 };
         let bar: u32 = if g.pixel_format == 1 { 0x0012_1C2B } else { 0x002B_1C12 };
         let accent: u32 = if g.pixel_format == 1 { 0x003B_D6A0 } else { 0x00A0_D63B };
         unsafe {
-            let fb = g.fb_base.raw() as *mut u32;
-            let mut y = 0usize;
-            while y < h {
-                let row = fb.add(y * pitch);
-                let px = if y < 35 {
-                    bar
-                } else if y == 35 {
-                    accent
-                } else {
-                    bg
-                };
-                let mut x = 0usize;
-                while x < w {
-                    ptr::write_volatile(row.add(x), px);
-                    x += 1;
-                }
-                y += 1;
-            }
-            // 12x12 emerald heartbeat badge at (12, 12) inside the 36 px TrustedBar
-            let mut by = 12usize;
-            while by < 24 && by < h {
-                let row = fb.add(by * pitch);
-                let mut bx = 12usize;
-                while bx < 24 && bx < w {
-                    ptr::write_volatile(row.add(bx), accent);
-                    bx += 1;
-                }
-                by += 1;
-            }
+            crate::prod_kpti::fill_gop_rect(&g, 0, 0, w, 35, bar);
+            crate::prod_kpti::fill_gop_rect(&g, 0, 35, w, 36, accent);
+            crate::prod_kpti::fill_gop_rect(&g, 0, 36, w, h, bg);
+            crate::prod_kpti::fill_gop_rect(&g, 12, 12, 24, 24, accent);
             crate::cpu::sfence();
         }
         true
     }
 
-    /// Initializes the uniform `N = 16` Microkernel v2 KPTI domain page tables (`PML4[0]` shared
-    /// supervisor subtree, `PML4[1]` exit guard, `PML4[2]` per-domain user space) and all `16`
-    /// Verus-audited `XSAVE` state pages (`H1`/`H2`).
-    #[inline(never)]
+    #[inline(always)]
+    pub fn draw_prod_workspace_rect(
+        &self,
+        rect: prod_display_v2::DisplayRect,
+        color: u32,
+    ) -> bool {
+        unsafe { crate::prod_kpti::draw_prod_workspace_rect(self.info().gop, rect, color) }
+    }
+
+    pub fn start_prod_session_keyboard(&self) {
+        let hz = self.timer_report().tsc_hz;
+        let hv = self.info().features.is_hypervisor;
+        PROD_SESSION_KBD.with(|cell| {
+            let kbd = cell.get_or_insert_with(crate::kbd::Keyboard::empty);
+            kbd.start(hz, hv);
+        });
+    }
+
+    pub fn poll_prod_session_keyboard(&self) -> ProdSessionKbdPoll {
+        PROD_SESSION_KBD.with(|cell| {
+            let Some(kbd) = cell.as_mut() else {
+                return ProdSessionKbdPoll {
+                    lock_origin: None,
+                    reboot_origin: None,
+                    key: None,
+                };
+            };
+            kbd.poll();
+            let lock_origin = kbd.take_physical_lock();
+            let reboot_origin = if kbd.reboot {
+                kbd.reboot = false;
+                Some(auth_fsm::InputOrigin::physical_ps2())
+            } else {
+                None
+            };
+            let key = kbd.pop().map(|(ev, _, _)| (auth_fsm::InputOrigin::physical_ps2(), ev));
+            ProdSessionKbdPoll {
+                lock_origin,
+                reboot_origin,
+                key,
+            }
+        })
+    }
+
+    pub fn drain_and_restore_prod_keyboard(&self) {
+        let hz = self.timer_report().tsc_hz;
+        PROD_SESSION_KBD.with(|cell| {
+            if let Some(kbd) = cell.as_mut() {
+                let _ = kbd.drain_queues(hz);
+                kbd.scrub_secrets();
+                kbd.restore();
+            }
+        });
+    }
+
+    #[inline(always)]
     pub fn init_prod_domains(&self) {
         unsafe { crate::prod_kpti::init_prod_kpti_domains() }
     }
 
-    /// Stages Ring-3 machine code into `dom` (`U_RX` code, `U_RW` stack/data, optional `U_RW` priv)
-    /// using Verus `ptable::encode_leaf_4k` (`W^X`), audits the 4-level domain PML4, and returns
-    /// safe `ProdDomainRegs` for `int 0x80` / Ring-3 execution.
-    #[inline(never)]
+    #[inline(always)]
     pub fn stage_prod_domain(
         &self,
         dom: usize,
@@ -1273,103 +1191,84 @@ impl ProdRuntime {
         unsafe { crate::prod_kpti::stage_prod_domain(dom, code, map_priv) }
     }
 
-    /// Executes one Ring-3 step of `regs` via `.kpti` `kpti_prod_run_user` (`iretq` -> `int 0x80` / trap)
-    /// with eager `xrstor64`/`xsave64`, clean CPU FPU/SSE/AVX2 reset, `IBPB` on cross-domain CR3 switch,
-    /// and `VERW` immediately before `iretq`.
-    #[inline(never)]
+    #[inline(always)]
     pub fn run_prod_domain(&self, regs: &mut crate::prod_kpti::ProdDomainRegs) {
+        let f = self.info().features;
         unsafe {
-            crate::prod_kpti::run_prod_domain_once(
-                regs,
-                self.info.features.has_md_clear,
-                self.info.features.has_ibrs_ibpb,
-            );
+            crate::prod_kpti::run_prod_domain_once(regs, f.has_md_clear, f.has_ibrs_ibpb);
         }
     }
 
-    /// Exhaustive 4-level hardware audit of `dom`'s KPTI page table (`W^X`, `PS=0`, `PML4[1]=0`,
-    /// zero supervisor leaks, and full teardown check when `expect_revoked == true`).
-    #[inline(never)]
+    #[inline(always)]
     pub fn audit_prod_domain_pml4(&self, dom: usize, expect_revoked: bool) -> bool {
         unsafe { crate::prod_kpti::audit_prod_domain_pml4(dom, expect_revoked) }
     }
 
-    #[inline(never)]
+    #[inline(always)]
     pub fn write_prod_frame_u64(&self, dom: usize, frame_slot: usize, byte_off: usize, val: u64) -> bool {
         unsafe { crate::prod_kpti::write_prod_frame_u64(dom, frame_slot, byte_off, val) }
     }
 
-    #[inline(never)]
+    #[inline(always)]
     pub fn read_prod_frame_u64(&self, dom: usize, frame_slot: usize, byte_off: usize) -> Option<u64> {
         unsafe { crate::prod_kpti::read_prod_frame_u64(dom, frame_slot, byte_off) }
     }
 
-    /// Executes ALL five Intel x86-64 `H1`–`H6` revocation barriers synchronously for `target_dom`
-    /// and mints a non-`Copy` Layer-A `VerifiedBarrierBundle` for `NucleusState::dispatch_syscall`.
-    #[inline(never)]
+    #[inline(always)]
     pub fn execute_prod_revoke_barrier(
         &self,
         target_dom: usize,
         fill_pixel: u32,
     ) -> Option<nuc_policy_v2::VerifiedBarrierBundle> {
+        let info = self.info();
         unsafe {
             crate::prod_kpti::execute_prod_revoke_barrier(
                 target_dom,
-                self.info.gop,
-                self.info.features.has_md_clear,
-                self.info.features.has_ibrs_ibpb,
+                info.gop,
+                info.features.has_md_clear,
+                info.features.has_ibrs_ibpb,
                 fill_pixel,
             )
         }
     }
 
-    /// Zero-copy hardware `SYS_SURFACE_COMMIT` PTE flip (`src_dom` `U_RW -> U_RO` + `dst_dom == 5` `U_RO`).
-    #[inline(never)]
+    #[inline(always)]
     pub fn flip_prod_surface_ro(&self, src_dom: usize, dst_dom: usize) -> bool {
         unsafe { crate::prod_kpti::flip_prod_surface_ro(src_dom, dst_dom) }
     }
 
-    /// Walks all 512 user PTEs of `dom` proving zero foreign/pixel-surface mappings in hardware CR3.
-    #[inline(never)]
+    #[inline(always)]
     pub fn verify_prod_dom_zero_pixel_mappings(&self, dom: usize) -> bool {
         unsafe { crate::prod_kpti::verify_prod_dom_zero_pixel_mappings(dom) }
     }
 
-    /// Layer-0 `DisplayGate` clipped surface presentation strictly below `y = 36` (`TrustedBar` untouched!).
-    #[inline(never)]
+    #[inline(always)]
     pub fn present_prod_surface_below_bar(&self, src_dom: usize) -> bool {
-        unsafe { crate::prod_kpti::present_prod_surface_below_bar(src_dom, self.info.gop) }
+        unsafe { crate::prod_kpti::present_prod_surface_below_bar(src_dom, self.info().gop) }
     }
 
-    /// Probes ACPI `TPM2` + CRB MMIO (`0xFED4_0000` `UC`), runs Verus wire-protocol/rollback checks,
-    /// and returns an honest `Tpm2AemReport` (`DegradedNoTpm` when hardware TPM2 is absent).
-    #[inline(never)]
+    #[inline(always)]
     pub fn probe_prod_tpm2_aem(&self, disk_epoch: u64) -> crate::tpm2::Tpm2AemReport {
-        unsafe { crate::tpm2::probe_and_attest_tpm2_aem(&self.info, disk_epoch) }
+        unsafe { crate::tpm2::probe_and_attest_tpm2_aem(self.info(), disk_epoch) }
     }
 
-    /// Phase 4 Scoped PCIe NVMe Session for `#![forbid(unsafe_code)]` `kernel_prod_core`.
-    /// Double-locked Read-Only (`allow_write = is_hypervisor`) so bare-metal `Boot A` can never
-    /// issue NVMe write commands; unconditionally executes clean `SHST=2` shutdown on exit!
-    #[inline(never)]
+    #[inline(always)]
     pub fn with_prod_nvme_session<R>(
         &self,
         f: impl FnOnce(&mut crate::nvme::ProdNvmeSession) -> R,
     ) -> Option<(Option<R>, bool)> {
         unsafe {
             crate::nvme::with_prod_nvme_session(
-                self.timer_report.tsc_hz,
-                self.info.features.is_hypervisor,
+                self.timer_report().tsc_hz,
+                self.info().features.is_hypervisor,
                 f,
             )
         }
     }
 
-    /// Phase 4 Bare-Metal Optical Telemetry Bar (reuses already-linked `paint_optical_telemetry_bar`,
-    /// `+0 B` HAL graphics code; called strictly on `!is_hypervisor` right before `hold_and_cold_reboot`).
-    #[inline(never)]
+    #[inline(always)]
     pub fn paint_prod_optical_telemetry(&self, payload: &[u8; 7]) {
-        let g = self.info.gop;
+        let g = self.info().gop;
         unsafe {
             crate::ring3::paint_optical_telemetry_bar(
                 g.fb_base.raw(),
@@ -1382,59 +1281,49 @@ impl ProdRuntime {
         }
     }
 
-    /// Phase 3 Layer-0 `DisplayGate`: paints `36 px` `TrustedBar` + centered Ring-0 Lock Card.
-    #[inline(never)]
+    #[inline(always)]
     pub fn draw_prod_lock_surface_and_bar(
         &self,
         card: prod_display_v2::DisplayRect,
         tpm_aem_verified: bool,
     ) -> bool {
-        unsafe { crate::prod_kpti::draw_prod_lock_surface_and_bar(self.info.gop, card, tpm_aem_verified) }
+        unsafe { crate::prod_kpti::draw_prod_lock_surface_and_bar(self.info().gop, card, tpm_aem_verified) }
     }
 
-    /// Phase 3 Clipped Presenter: paints an already-admitted `DisplayRect` (`y >= 36`) from `src_dom`.
-    #[inline(never)]
+    #[inline(always)]
     pub fn present_prod_rect_clipped(
         &self,
         src_dom: usize,
         rect: prod_display_v2::DisplayRect,
     ) -> bool {
-        unsafe { crate::prod_kpti::present_prod_rect_clipped(src_dom, rect, self.info.gop) }
+        unsafe { crate::prod_kpti::present_prod_rect_clipped(src_dom, rect, self.info().gop) }
     }
 
-    /// Phase 3 Unconditional Physical `Super+L` Barrier: revokes all Membrane 0 domains (`3,4,5,6`),
-    /// flushes TLB + IBPB + VERW, wipes GOP workspace rows strictly below `y = 36` (`TrustedBar` preserved!),
-    /// and mints linear `prod_display_v2::DisplayLockReceipt`.
-    #[inline(never)]
+    #[inline(always)]
     pub fn execute_prod_super_l_lock_barrier(
         &self,
         session_gen: u64,
         fill_pixel: u32,
     ) -> Option<prod_display_v2::DisplayLockReceipt> {
+        let info = self.info();
         unsafe {
             crate::prod_kpti::execute_prod_super_l_lock_barrier(
                 session_gen,
-                self.info.gop,
-                self.info.features.has_md_clear,
-                self.info.features.has_ibrs_ibpb,
+                info.gop,
+                info.features.has_md_clear,
+                info.features.has_ibrs_ibpb,
                 fill_pixel,
             )
         }
     }
 
-    /// Runs the full 4-level Verus `audit_kernel_cr3_leaf`/`audit_kernel_cr3_link` sweep +
-    /// ECAM/DMAR/IOAPIC/NULL/Guard unmap + GDT/IDT/VT-d/KPT/XSAVE `S_RO` + TPM2 `UC` audit.
-    #[inline(never)]
+    #[inline(always)]
     pub fn audit_final_kernel_cr3(&self) -> KernelPtSweepReport {
         unsafe { paging::sweep_kernel_cr3_prod(boot_pe(), boot_acpi()) }
     }
 }
 
 impl KptiDomainsBuilt {
-    /// One-shot linear admission of the initial `ud2`-terminated DOM1 block through Verus
-    /// `LiveSwapSlot` + post-seal `validate_block` on `U_RX` memory. Also runs planted-fault #1 (WP).
-    ///
-    /// Consuming `self` guarantees at most ONE `ValidatedDom1Slot` can ever be minted.
     pub fn admit_initial_dom1(
         self,
         bytes: &[u8],
@@ -1446,33 +1335,35 @@ impl KptiDomainsBuilt {
             stage_dom1_code_sealed(bytes, &slot);
             faults::maybe_trigger_wp_fault();
         }
-        let rt = KernelRuntime {
-            info: self.info,
-            timer_mode: self.timer_mode,
-            is_x2apic: self.is_x2apic,
-            pci_stats: self.pci_stats,
-            vtd_report: self.vtd_report,
-            timer_report: self.timer_report,
-            spec_rep: self.spec_rep,
-            dom1_cr3: self.dom1_cr3,
-            dom2_cr3: self.dom2_cr3,
-            v1_cr3: self.v1_cr3,
-            v1l_cr3: self.v1l_cr3,
-            v1l_owner: [0; 3],
-            v1l_patrol: 0,
-            v1l_slow_audits: 0,
-            v1l_patrol_slot_checks: 0,
-            v1l_patrol_sweeps: 0,
-            v1l_mapped: false,
-            v1l_staged: false,
-            v1l_first_map: false,
-            v1_owner: None,
-            v1_inputs: 0,
-            v1_mapped: false,
-            v1_staged: false,
-            do_verw: self.do_verw,
-            avx2_enabled: false,
-            _sealed: (),
+        let rt = unsafe {
+            KernelRuntime {
+                info: *boot_info(),
+                timer_mode: self.timer_mode,
+                is_x2apic: self.is_x2apic,
+                pci_stats: *boot_pci(),
+                vtd_report: *boot_vtd(),
+                timer_report: *boot_timer(),
+                spec_rep: *boot_spec(),
+                dom1_cr3: self.dom1_cr3,
+                dom2_cr3: self.dom2_cr3,
+                v1_cr3: self.v1_cr3,
+                v1l_cr3: self.v1l_cr3,
+                v1l_owner: [0; 3],
+                v1l_patrol: 0,
+                v1l_slow_audits: 0,
+                v1l_patrol_slot_checks: 0,
+                v1l_patrol_sweeps: 0,
+                v1l_mapped: false,
+                v1l_staged: false,
+                v1l_first_map: false,
+                v1_owner: None,
+                v1_inputs: 0,
+                v1_mapped: false,
+                v1_staged: false,
+                do_verw: self.do_verw,
+                avx2_enabled: false,
+                _sealed: (),
+            }
         };
         Ok((
             rt,
@@ -2964,6 +2855,14 @@ struct ShadowBackbuf {
 }
 
 static SHADOW_FB: crate::KCell<ShadowBackbuf> = crate::KCell::new();
+static PROD_SESSION_KBD: crate::KCell<crate::kbd::Keyboard> = crate::KCell::new();
+
+#[derive(Copy, Clone)]
+pub struct ProdSessionKbdPoll {
+    pub lock_origin: Option<auth_fsm::InputOrigin>,
+    pub reboot_origin: Option<auth_fsm::InputOrigin>,
+    pub key: Option<(auth_fsm::InputOrigin, kbd_ps2::KeyEvent)>,
+}
 
 // Release constructor temporaries before calling the command loop.
 #[inline(never)]

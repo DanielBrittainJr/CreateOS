@@ -4481,6 +4481,9 @@ pub fn run_prod_phase6_interactive_oracle(
     out_dir: &Path,
     prod_efi: &Path,
 ) -> Result<ProdPhase6SessionReport, String> {
+    const VAULT_START_BYTE: usize = 40_960 * 512;
+    const VAULT_END_BYTE: usize = 65_496 * 512;
+
     let esp_dir = out_dir.join("esp-prod-phase6-session");
     let esp_boot = esp_dir.join("EFI").join("BOOT");
     fs::create_dir_all(&esp_boot).map_err(|e| e.to_string())?;
@@ -4488,6 +4491,19 @@ pub fn run_prod_phase6_interactive_oracle(
         .map_err(|e| format!("Oracle #26 copy prod EFI: {e}"))?;
     fs::write(esp_boot.join("session.cfg"), b"")
         .map_err(|e| format!("Oracle #26 write session.cfg: {e}"))?;
+
+    let raw_path = out_dir.join("prod-phase8d-vault.raw");
+    let disk_before = build_prod_4part_gpt_disk_image();
+    let hash_outside = |d: &[u8]| -> [u8; 32] {
+        let mut h = crate::sha256::Sha256::new();
+        h.update(&d[..VAULT_START_BYTE]);
+        h.update(&d[VAULT_END_BYTE..]);
+        h.finalize()
+    };
+    let outside_sha_before = hash_outside(&disk_before);
+    let inside_sha_before = crate::sha256::sha256_bytes(&disk_before[VAULT_START_BYTE..VAULT_END_BYTE]);
+    fs::write(&raw_path, &disk_before)
+        .map_err(|e| format!("Oracle #26 write 32 MiB GPT Vault image: {e}"))?;
 
     let serial_log = out_dir.join("qemu-prod-phase6-session.log");
     let int_log = out_dir.join("qemu-prod-phase6-session.int.log");
@@ -4505,6 +4521,8 @@ pub fn run_prod_phase6_interactive_oracle(
             "-m", "256M",
             "-drive", &format!("if=pflash,format=raw,readonly=on,file={}", lock.ovmf_fd()?.path.display()),
             "-drive", &format!("format=raw,file=fat:rw:{}", esp_dir.display()),
+            "-drive", &format!("id=nvme0,if=none,format=raw,file={}", raw_path.display()),
+            "-device", "nvme,drive=nvme0,serial=VAULTSESS,bus=pcie.0,addr=0x04",
             "-serial", &format!("file:{}", serial_log.display()),
             "-vga", "none",
             "-device", "VGA,edid=on,xres=1920,yres=1200",
@@ -4650,7 +4668,7 @@ pub fn run_prod_phase6_interactive_oracle(
         if p_ws1 != 0x000A_0D12 || p_card1 != 0x0017_1E28 {
             return Err(format!("Oracle #26 [LOGIN_READY] bad ws={p_ws1:#010x} card={p_card1:#010x}"));
         }
-        dump_shot(&mut writer, &mut reader, "phase8c_01_login_1920x1200.png")?;
+        dump_shot(&mut writer, &mut reader, "phase8d_01_login_1920x1200.png")?;
         pixel_checkpoints += 1;
 
         // Checkpoint 2: Wrong passphrase `"wrong"` + Enter -> AUTH_REJECT fails=1
@@ -4682,7 +4700,7 @@ pub fn run_prod_phase6_interactive_oracle(
         }
         pixel_checkpoints += 1;
 
-        // Checkpoint 4: Live Ring-3 Run #1 via WorkShell `"run"` (default GAIN=3 -> scalar=6512, out0=13, out1=28, out2=43)!
+        // Checkpoint 4: Live Ring-3 Run #1 via WorkShell `"run"` (default GAIN=3 -> scalar=6512, out0=13)!
         for k in ["r", "u", "n", "ret"] {
             send_key(&mut writer, &mut reader, k, 20, 60)?;
         }
@@ -4700,10 +4718,8 @@ pub fn run_prod_phase6_interactive_oracle(
             .find_map(|w| w.strip_prefix("sha8="))
             .ok_or("Oracle #26 Run #1 missing sha8=")?
             .to_string();
-        check_bar(&mut writer, &mut reader, "R3_RUN1")?;
-        dump_shot(&mut writer, &mut reader, "phase8c_02_r3_run1_1920x1200.png")?;
 
-        // Checkpoint 5: Live PS/2 Edit inside Editor (`Tab` -> edit `const GAIN = 3;` to `const GAIN = 9;` -> `Ctrl+R`)!
+        // Checkpoint 5: Live PS/2 Edit inside Editor (`Tab` -> `const GAIN = 9;` -> `Ctrl+R`)!
         send_key(&mut writer, &mut reader, "tab", 25, 80)?;
         let _ = wait_serial("PROD_SESSION: FOCUS pane=editor", Duration::from_secs(15))?;
         for k in ["backspace", "backspace", "9", "semicolon"] {
@@ -4725,12 +4741,93 @@ pub fn run_prod_phase6_interactive_oracle(
         if sha8_2 == sha8_1 || sha8_2.len() != 8 {
             return Err(format!("Oracle #26 Run #2 sha8 unchanged or invalid: `{sha8_1}` vs `{sha8_2}`"));
         }
-        check_bar(&mut writer, &mut reader, "R3_RUN2_EDITED")?;
-        dump_shot(&mut writer, &mut reader, "phase8c_03_edited_r3_run2_1920x1200.png")?;
 
-        // Checkpoint 6: Switch back to WorkShell (`Tab`) + Dead Space RIG theme showing edited Ring-3 output!
+        // Checkpoint 6: Save edited `engine.block` (`const GAIN = 9;`) into ChaCha20-Poly1305 CoW NVMe Vault!
         send_key(&mut writer, &mut reader, "tab", 25, 80)?;
         let _ = wait_serial("PROD_SESSION: FOCUS pane=shell", Duration::from_secs(15))?;
+        for k in ["s", "a", "v", "e", "ret"] {
+            send_key(&mut writer, &mut reader, k, 20, 60)?;
+        }
+        let s_save = wait_serial("PROD_VAULT_FS: SAVE OK name=engine.block epoch=3 slot=0 lines=16 ", Duration::from_secs(20))?;
+        let save_line = s_save
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("PROD_VAULT_FS: SAVE OK "))
+            .ok_or("Oracle #26 missing SAVE OK line")?
+            .to_string();
+        let vault_sha8_save = save_line
+            .split_ascii_whitespace()
+            .find_map(|w| w.strip_prefix("sha8="))
+            .ok_or("Oracle #26 SAVE OK missing sha8=")?
+            .to_string();
+        check_bar(&mut writer, &mut reader, "VAULT_SAVED")?;
+        dump_shot(&mut writer, &mut reader, "phase8d_02_vault_saved_1920x1200.png")?;
+
+        // Checkpoint 7: Physical `Super+L` hardware wipe (zeroes RAM, Editor, VMK, Dom 3, screen y>=36 -> GEN #4)!
+        send_key(&mut writer, &mut reader, "meta_l-l", 40, 140)?;
+        let _ = wait_serial("PROD_SESSION: SUPER_L_RELOCKED gen=4", Duration::from_secs(20))?;
+        check_bar(&mut writer, &mut reader, "SUPER_L_WIPED")?;
+        let p_ws4 = read_px(&mut writer, &mut reader, 24, 48)?;
+        let p_tab4 = read_px(&mut writer, &mut reader, tab_pt.0, tab_pt.1)?;
+        let p_card4 = read_px(&mut writer, &mut reader, card_body.0, card_body.1)?;
+        if p_ws4 != 0x000A_0D12 || p_tab4 != 0x000A_0D12 || p_card4 != 0x0017_1E28 {
+            return Err(format!(
+                "Oracle #26 [SUPER_L_WIPED] bad ws={p_ws4:#010x} tab={p_tab4:#010x} card={p_card4:#010x}"
+            ));
+        }
+        dump_shot(&mut writer, &mut reader, "phase8d_03_super_l_wiped_1920x1200.png")?;
+        pixel_checkpoints += 1;
+
+        // Checkpoint 8: Re-unlock (`GEN #5`, Editor reset to default `GAIN=3`), run `ls`, `load` from NVMe,
+        // and execute Ring-3 Run #3 (`Ctrl+R`) proving `const GAIN = 9;` (`scalar=19088`) survived via NVMe!
+        for k in ["c", "r", "e", "a", "t", "e", "o", "s", "ret"] {
+            send_key(&mut writer, &mut reader, k, 20, 65)?;
+        }
+        let _ = wait_serial("PROD_SESSION: UNLOCKED gen=5", Duration::from_secs(20))?;
+        for k in ["l", "s", "ret"] {
+            send_key(&mut writer, &mut reader, k, 20, 60)?;
+        }
+        let _ = wait_serial("PROD_VAULT_FS: LS OK epoch=3 files=1", Duration::from_secs(20))?;
+        for k in ["l", "o", "a", "d", "ret"] {
+            send_key(&mut writer, &mut reader, k, 20, 60)?;
+        }
+        let s_load = wait_serial("PROD_VAULT_FS: LOAD OK name=engine.block epoch=3 slot=0 lines=16 ", Duration::from_secs(20))?;
+        let load_line = s_load
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("PROD_VAULT_FS: LOAD OK "))
+            .ok_or("Oracle #26 missing LOAD OK line")?
+            .to_string();
+        let vault_sha8_load = load_line
+            .split_ascii_whitespace()
+            .find_map(|w| w.strip_prefix("sha8="))
+            .ok_or("Oracle #26 LOAD OK missing sha8=")?
+            .to_string();
+        if vault_sha8_load != vault_sha8_save {
+            return Err(format!("Oracle #26 LOAD sha8 mismatch: save=`{vault_sha8_save}` load=`{vault_sha8_load}`"));
+        }
+        send_key(&mut writer, &mut reader, "ctrl-r", 30, 100)?;
+        let r3_t0 = Instant::now();
+        let mut run3_line = String::new();
+        while r3_t0.elapsed() < Duration::from_secs(20) {
+            let txt = fs::read_to_string(&serial_log).unwrap_or_default();
+            if txt.contains("FATAL") || txt.contains("PANIC") {
+                return Err(format!("Oracle #26 guest FATAL/PANIC waiting for Run #3:\n{txt}"));
+            }
+            let r3_lines: Vec<&str> = txt.lines().filter(|l| l.starts_with("PROD_R3_RUN: OK ")).collect();
+            if r3_lines.len() >= 3 {
+                run3_line = r3_lines[2].to_string();
+                break;
+            }
+            thread::sleep(Duration::from_millis(35));
+        }
+        if !run3_line.contains(&format!("scalar=19088 out0=25 out1=70 out2=115 sha8={sha8_2}")) {
+            return Err(format!("Oracle #26 Run #3 (post-SuperL NVMe load) mismatch: `{run3_line}`"));
+        }
+        check_bar(&mut writer, &mut reader, "VAULT_LOADED_AND_RAN")?;
+        dump_shot(&mut writer, &mut reader, "phase8d_04_loaded_and_ran_r3_1920x1200.png")?;
+
+        // Checkpoint 9: Dead Space RIG theme showing live Vault + Ring-3 receipts, then final `Super+L` (`GEN #6`)!
         for k in ["t", "h", "e", "m", "e", "spc", "d", "e", "a", "d", "s", "p", "a", "c", "e", "ret"] {
             send_key(&mut writer, &mut reader, k, 20, 55)?;
         }
@@ -4740,24 +4837,21 @@ pub fn run_prod_phase6_interactive_oracle(
         if p_tab_ds != 0x00C8_3E3B {
             return Err(format!("Oracle #26 [THEME_DEADSPACE] bad tab={p_tab_ds:#010x}"));
         }
-        dump_shot(&mut writer, &mut reader, "phase8c_04_deadspace_r3_1920x1200.png")?;
+        dump_shot(&mut writer, &mut reader, "phase8d_05_deadspace_vault_1920x1200.png")?;
         pixel_checkpoints += 1;
 
-        // Checkpoint 7: Physical `Super+L` (`meta_l-l`) -> SUPER_L_RELOCKED gen=4 (wipes workspace + editor + Dom 3!)
         send_key(&mut writer, &mut reader, "meta_l-l", 40, 140)?;
-        let _ = wait_serial("PROD_SESSION: SUPER_L_RELOCKED gen=4", Duration::from_secs(20))?;
-        check_bar(&mut writer, &mut reader, "SUPER_L_RELOCKED")?;
-        let p_ws5 = read_px(&mut writer, &mut reader, 24, 48)?;
-        let p_tab5 = read_px(&mut writer, &mut reader, tab_pt.0, tab_pt.1)?;
-        let p_c6_5 = read_px(&mut writer, &mut reader, caret6_pt.0, caret6_pt.1)?;
-        let p_card5 = read_px(&mut writer, &mut reader, card_body.0, card_body.1)?;
-        if p_ws5 != 0x000A_0D12 || p_tab5 != 0x000A_0D12 || p_c6_5 == 0x00C8_3E3B || p_card5 != 0x0017_1E28 {
+        let _ = wait_serial("PROD_SESSION: SUPER_L_RELOCKED gen=6", Duration::from_secs(20))?;
+        check_bar(&mut writer, &mut reader, "SUPER_L_FINAL")?;
+        let p_ws6f = read_px(&mut writer, &mut reader, 24, 48)?;
+        let p_tab6f = read_px(&mut writer, &mut reader, tab_pt.0, tab_pt.1)?;
+        let p_c6_6f = read_px(&mut writer, &mut reader, caret6_pt.0, caret6_pt.1)?;
+        let p_card6f = read_px(&mut writer, &mut reader, card_body.0, card_body.1)?;
+        if p_ws6f != 0x000A_0D12 || p_tab6f != 0x000A_0D12 || p_c6_6f == 0x00C8_3E3B || p_card6f != 0x0017_1E28 {
             return Err(format!(
-                "Oracle #26 [SUPER_L_RELOCKED] bad ws={p_ws5:#010x} tab={p_tab5:#010x} c6={p_c6_5:#010x} card={p_card5:#010x}"
+                "Oracle #26 [SUPER_L_FINAL] bad ws={p_ws6f:#010x} tab={p_tab6f:#010x} c6={p_c6_6f:#010x} card={p_card6f:#010x}"
             ));
         }
-        dump_shot(&mut writer, &mut reader, "phase8c_05_super_l_relocked_1920x1200.png")?;
-        pixel_checkpoints += 1;
 
         // Checkpoint 6: Physical `Ctrl+Alt+Delete` -> clean `guest-shutdown` (watch QMP directly so no SHUTDOWN race!)
         writer
@@ -4817,6 +4911,20 @@ pub fn run_prod_phase6_interactive_oracle(
         if (gsts & 0xC780_0000) != 0xC700_0000 || (fsts & 0x7F) != 0 {
             return Err(format!("Oracle #26 VT-d fail GSTS={gsts:#x} FSTS={fsts:#x}"));
         }
+        // Verify NVMe PCI BAR0 cleanly shut down (`CSTS.SHST == 2`, `CC.EN == 1`) after interactive vault ops!
+        let nvme_cfg = 0xe000_0000u64 + (0x20u64 << 12);
+        let pci_d = parse_xp_values(&qmp_hmp(&mut writer, &mut reader, &format!("xp /6wx 0x{nvme_cfg:x}"))?);
+        if pci_d.len() < 6 || (pci_d[2] >> 8) != 0x010802 {
+            return Err(format!("Oracle #26 NVMe PCI config bad: {pci_d:x?}"));
+        }
+        let bar0 = (pci_d[4] & !15) | (pci_d[5] << 32);
+        let csts = parse_xp_values(&qmp_hmp(&mut writer, &mut reader, &format!("xp /1wx 0x{:x}", bar0 + 0x1c))?)
+            .into_iter().next().unwrap_or(0);
+        let cc = parse_xp_values(&qmp_hmp(&mut writer, &mut reader, &format!("xp /1wx 0x{:x}", bar0 + 0x14))?)
+            .into_iter().next().unwrap_or(0);
+        if (csts & 0xC) != 8 || (cc & 0xC001) != 0x4001 {
+            return Err(format!("Oracle #26 NVMe not cleanly shut down CC={cc:#x} CSTS={csts:#x}"));
+        }
         check_bar(&mut writer, &mut reader, "POST_SHUTDOWN")?;
         let p_ws6 = read_px(&mut writer, &mut reader, 24, 48)?;
         let p_tab6 = read_px(&mut writer, &mut reader, tab_pt.0, tab_pt.1)?;
@@ -4872,8 +4980,13 @@ pub fn run_prod_phase6_interactive_oracle(
         "PROD_SESSION: AUTH_REJECT fails=1",
         "PROD_SESSION: UNLOCKED gen=3",
         "PROD_SESSION: WORKSPACE_KEY draws=1",
+        "PROD_VAULT_FS: SAVE OK name=engine.block epoch=3 slot=0 lines=16 ",
         "PROD_SESSION: SUPER_L_RELOCKED gen=4",
-        "PROD_SESSION: REBOOT_CLEAN gen=4 kstack=",
+        "PROD_SESSION: UNLOCKED gen=5",
+        "PROD_VAULT_FS: LS OK epoch=3 files=1",
+        "PROD_VAULT_FS: LOAD OK name=engine.block epoch=3 slot=0 lines=16 ",
+        "PROD_SESSION: SUPER_L_RELOCKED gen=6",
+        "PROD_SESSION: REBOOT_CLEAN gen=6 kstack=",
     ] {
         if !serial.contains(marker) {
             return Err(format!("Oracle #26 missing marker `{marker}`\n{serial}"));
@@ -4885,7 +4998,7 @@ pub fn run_prod_phase6_interactive_oracle(
         .unwrap_or(0);
     let session_kstack_hwm = serial
         .lines()
-        .find_map(|s| s.strip_prefix("PROD_SESSION: REBOOT_CLEAN gen=4 kstack=")?.trim().parse::<u64>().ok())
+        .find_map(|s| s.strip_prefix("PROD_SESSION: REBOOT_CLEAN gen=6 kstack=")?.trim().parse::<u64>().ok())
         .unwrap_or(0);
     if !(1..=8600).contains(&kstack_hwm) || !(1..=8600).contains(&session_kstack_hwm) {
         return Err(format!(
@@ -4893,12 +5006,41 @@ pub fn run_prod_phase6_interactive_oracle(
         ));
     }
 
+    // Independent Host Post-Exit 32 MiB Disk Anti-Brick & Zero-Cleartext Forensics!
+    let disk_after = fs::read(&raw_path).map_err(|e| format!("Oracle #26 read disk_after: {e}"))?;
+    if disk_after.len() != disk_before.len() {
+        return Err("Oracle #26 NVMe disk size changed!".into());
+    }
+    let outside_sha_after = hash_outside(&disk_after);
+    let inside_sha_after = crate::sha256::sha256_bytes(&disk_after[VAULT_START_BYTE..VAULT_END_BYTE]);
+    if outside_sha_after != outside_sha_before {
+        return Err("Oracle #26 ANTI-BRICK VIOLATION: bytes OUTSIDE [40960..=65495] changed during session!".into());
+    }
+    if inside_sha_after == inside_sha_before {
+        return Err("Oracle #26 NO-OP VIOLATION: Vault partition [40960..=65495] did NOT update!".into());
+    }
+    for forbidden in [
+        &b"CreateEngine"[..],
+        &b"GAIN = 9"[..],
+        &b"engine.block"[..],
+        &b"const GAIN"[..],
+        &b"CRVFS001"[..],
+        &b"FACTOTUM"[..],
+    ] {
+        if disk_after.windows(forbidden.len()).any(|w| w == forbidden) {
+            return Err(format!(
+                "Oracle #26 CLEARTEXT LEAK: found `{}` in raw 32 MiB NVMe image!",
+                String::from_utf8_lossy(forbidden)
+            ));
+        }
+    }
+
     let int_txt = fs::read_to_string(&int_log).unwrap_or_default();
     let exceptions = parse_tcg_int_log(&int_txt)?;
     let r0_faults = exceptions.iter().filter(|e| e.cpl == 0 && e.vec < 32).count();
     let r3_syscalls = exceptions.iter().filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80).count();
     let r3_pfs = exceptions.iter().filter(|e| e.cpl == 3 && e.vec == 14).count();
-    if r0_faults != 0 || r3_syscalls < 18 || r3_pfs != 2 {
+    if r0_faults != 0 || r3_syscalls < 19 || r3_pfs != 2 {
         return Err(format!(
             "Oracle #26 TCG counts bad: r0_faults={r0_faults} r3_syscalls={r3_syscalls} r3_pfs={r3_pfs}\n{serial}"
         ));

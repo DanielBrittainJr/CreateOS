@@ -1354,6 +1354,11 @@ pub(crate) unsafe fn with_prod_nvme_session<R>(
     let tx_lo = rx_hi;
     let tx_hi = tx_lo + CHUNK;
 
+    // Zero ASQ/ACQ/IOSQ/IOCQ (16 KiB) before each scoped NVMe init so AdminRing/IoRing start
+    // with clean phase-0 completion entries on repeat session calls (e.g., Phase 8D save/load/ls).
+    crate::secret::hal_explicit_zero(base as *mut u8, 16_384);
+    mfence();
+
     let mut m = MediaReport::default();
     let out = if let Some(c) = nvme_init_ro(dev, hz, &mut m) {
         let io_tail = c.io.tail();
@@ -1375,7 +1380,9 @@ pub(crate) unsafe fn with_prod_nvme_session<R>(
     };
 
     let shdn_ok = shutdown_nvme_clean();
-    set_ready(false);
+    if !shdn_ok {
+        set_ready(false);
+    }
     crate::secret::hal_scrub_stack_below();
     Some((out, shdn_ok))
 }

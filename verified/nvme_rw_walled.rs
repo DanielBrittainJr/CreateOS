@@ -37,7 +37,7 @@ pub const NVME_OPC_READ: u16  = 0x02u16;
 
 pub const VAULT_SB_MAGIC: u64 = 0x4352_4541_5445_5632u64; // "CREATEV2"
 pub const VAULT_SB_VERSION: u32 = 2u32;
-pub const VAULT_SB_SERIALIZED_BYTES: usize = 56;
+pub const VAULT_SB_SERIALIZED_BYTES: usize = 60;
 
 pub open spec fn addr64(lo: u32, hi: u32) -> u64 {
     (lo as u64) | ((hi as u64) << 32u64)
@@ -237,7 +237,14 @@ pub struct VaultSuperblock {
 
 fn put_u32_le(buf: &mut [u8], off: usize, v: u32)
     requires off + 4 <= old(buf).len(),
-    ensures final(buf).len() == old(buf).len(),
+    ensures
+        final(buf).len() == old(buf).len(),
+        final(buf)[off as int] == (v & 0xFFu32) as u8,
+        final(buf)[off + 1] == ((v >> 8u32) & 0xFFu32) as u8,
+        final(buf)[off + 2] == ((v >> 16u32) & 0xFFu32) as u8,
+        final(buf)[off + 3] == ((v >> 24u32) & 0xFFu32) as u8,
+        forall|i: int| 0 <= i < old(buf).len() && (i < off as int || i >= off as int + 4)
+            ==> final(buf)[i] == old(buf)[i],
 {
     buf[off] = (v & 0xFFu32) as u8;
     buf[off + 1] = ((v >> 8u32) & 0xFFu32) as u8;
@@ -247,7 +254,18 @@ fn put_u32_le(buf: &mut [u8], off: usize, v: u32)
 
 fn put_u64_le(buf: &mut [u8], off: usize, v: u64)
     requires off + 8 <= old(buf).len(),
-    ensures final(buf).len() == old(buf).len(),
+    ensures
+        final(buf).len() == old(buf).len(),
+        final(buf)[off as int] == (v & 0xFFu64) as u8,
+        final(buf)[off + 1] == ((v >> 8u64) & 0xFFu64) as u8,
+        final(buf)[off + 2] == ((v >> 16u64) & 0xFFu64) as u8,
+        final(buf)[off + 3] == ((v >> 24u64) & 0xFFu64) as u8,
+        final(buf)[off + 4] == ((v >> 32u64) & 0xFFu64) as u8,
+        final(buf)[off + 5] == ((v >> 40u64) & 0xFFu64) as u8,
+        final(buf)[off + 6] == ((v >> 48u64) & 0xFFu64) as u8,
+        final(buf)[off + 7] == ((v >> 56u64) & 0xFFu64) as u8,
+        forall|i: int| 0 <= i < old(buf).len() && (i < off as int || i >= off as int + 8)
+            ==> final(buf)[i] == old(buf)[i],
 {
     buf[off] = (v & 0xFFu64) as u8;
     buf[off + 1] = ((v >> 8u64) & 0xFFu64) as u8;
@@ -259,8 +277,65 @@ fn put_u64_le(buf: &mut [u8], off: usize, v: u64)
     buf[off + 7] = ((v >> 56u64) & 0xFFu64) as u8;
 }
 
+pub open spec fn le32_at_spec(buf: Seq<u8>, off: int) -> u32 {
+    (buf[off] as u32)
+        | ((buf[off + 1] as u32) << 8u32)
+        | ((buf[off + 2] as u32) << 16u32)
+        | ((buf[off + 3] as u32) << 24u32)
+}
+
+pub open spec fn le64_at_spec(buf: Seq<u8>, off: int) -> u64 {
+    (buf[off] as u64)
+        | ((buf[off + 1] as u64) << 8u64)
+        | ((buf[off + 2] as u64) << 16u64)
+        | ((buf[off + 3] as u64) << 24u64)
+        | ((buf[off + 4] as u64) << 32u64)
+        | ((buf[off + 5] as u64) << 40u64)
+        | ((buf[off + 6] as u64) << 48u64)
+        | ((buf[off + 7] as u64) << 56u64)
+}
+
+proof fn lemma_le32_roundtrip_sb(v: u32)
+    ensures
+        ((((v & 0xFFu32) as u8) as u32)
+            | ((((v >> 8u32) & 0xFFu32) as u8 as u32) << 8u32)
+            | ((((v >> 16u32) & 0xFFu32) as u8 as u32) << 16u32)
+            | ((((v >> 24u32) & 0xFFu32) as u8 as u32) << 24u32)) == v,
+{
+    assert(
+        ((((v & 0xFFu32) as u8) as u32)
+            | ((((v >> 8u32) & 0xFFu32) as u8 as u32) << 8u32)
+            | ((((v >> 16u32) & 0xFFu32) as u8 as u32) << 16u32)
+            | ((((v >> 24u32) & 0xFFu32) as u8 as u32) << 24u32)) == v
+    ) by (bit_vector);
+}
+
+proof fn lemma_le64_roundtrip_sb(v: u64)
+    ensures
+        ((((v & 0xFFu64) as u8) as u64)
+            | ((((v >> 8u64) & 0xFFu64) as u8 as u64) << 8u64)
+            | ((((v >> 16u64) & 0xFFu64) as u8 as u64) << 16u64)
+            | ((((v >> 24u64) & 0xFFu64) as u8 as u64) << 24u64)
+            | ((((v >> 32u64) & 0xFFu64) as u8 as u64) << 32u64)
+            | ((((v >> 40u64) & 0xFFu64) as u8 as u64) << 40u64)
+            | ((((v >> 48u64) & 0xFFu64) as u8 as u64) << 48u64)
+            | ((((v >> 56u64) & 0xFFu64) as u8 as u64) << 56u64)) == v,
+{
+    assert(
+        ((((v & 0xFFu64) as u8) as u64)
+            | ((((v >> 8u64) & 0xFFu64) as u8 as u64) << 8u64)
+            | ((((v >> 16u64) & 0xFFu64) as u8 as u64) << 16u64)
+            | ((((v >> 24u64) & 0xFFu64) as u8 as u64) << 24u64)
+            | ((((v >> 32u64) & 0xFFu64) as u8 as u64) << 32u64)
+            | ((((v >> 40u64) & 0xFFu64) as u8 as u64) << 40u64)
+            | ((((v >> 48u64) & 0xFFu64) as u8 as u64) << 48u64)
+            | ((((v >> 56u64) & 0xFFu64) as u8 as u64) << 56u64)) == v
+    ) by (bit_vector);
+}
+
 fn get_u32_le(buf: &[u8], off: usize) -> (v: u32)
     requires off + 4 <= buf.len(),
+    ensures v == le32_at_spec(buf@, off as int),
 {
     (buf[off] as u32)
         | ((buf[off + 1] as u32) << 8u32)
@@ -270,6 +345,7 @@ fn get_u32_le(buf: &[u8], off: usize) -> (v: u32)
 
 fn get_u64_le(buf: &[u8], off: usize) -> (v: u64)
     requires off + 8 <= buf.len(),
+    ensures v == le64_at_spec(buf@, off as int),
 {
     (buf[off] as u64)
         | ((buf[off + 1] as u64) << 8u64)
@@ -281,9 +357,21 @@ fn get_u64_le(buf: &[u8], off: usize) -> (v: u64)
         | ((buf[off + 7] as u64) << 56u64)
 }
 
-/// Serializes `sb` into a 56-byte buffer with magic, version, fields, and trailing IEEE CRC32.
-pub fn encode_superblock(sb: &VaultSuperblock) -> (out: [u8; 56]) {
-    let mut b: [u8; 56] = [0u8; 56];
+/// Serializes `sb` into a non-overlapping 60-byte buffer with magic, version, fields, and trailing IEEE CRC32:
+///   `[0..8]` magic, `[8..12]` version, `[12]` active_data_slot, `[16..24]` epoch,
+///   `[24..32]` tpm_nv_counter, `[32..40]` nonce_counter, `[40..56]` root_tag, `[56..60]` crc32.
+/// Proves every serialized field decodes back bit-for-bit without overlap!
+pub fn encode_superblock(sb: &VaultSuperblock) -> (out: [u8; 60])
+    ensures
+        le64_at_spec(out@, 0) == VAULT_SB_MAGIC,
+        le32_at_spec(out@, 8) == VAULT_SB_VERSION,
+        out@[12] == (sb.active_data_slot & 1u8),
+        le64_at_spec(out@, 16) == sb.epoch,
+        le64_at_spec(out@, 24) == sb.tpm_nv_counter,
+        le64_at_spec(out@, 32) == sb.nonce_counter,
+        forall|j: int| 0 <= j < 16 ==> out@[40 + j] == sb.root_tag@[j],
+{
+    let mut b: [u8; 60] = [0u8; 60];
     put_u64_le(&mut b, 0, VAULT_SB_MAGIC);
     put_u32_le(&mut b, 8, VAULT_SB_VERSION);
     b[12] = sb.active_data_slot & 1u8;
@@ -292,30 +380,86 @@ pub fn encode_superblock(sb: &VaultSuperblock) -> (out: [u8; 56]) {
     put_u64_le(&mut b, 32, sb.nonce_counter);
     let mut i: usize = 0;
     while i < 16
-        invariant 0 <= i <= 16,
+        invariant
+            0 <= i <= 16,
+            b@[0] == (VAULT_SB_MAGIC & 0xFFu64) as u8,
+            b@[1] == ((VAULT_SB_MAGIC >> 8u64) & 0xFFu64) as u8,
+            b@[2] == ((VAULT_SB_MAGIC >> 16u64) & 0xFFu64) as u8,
+            b@[3] == ((VAULT_SB_MAGIC >> 24u64) & 0xFFu64) as u8,
+            b@[4] == ((VAULT_SB_MAGIC >> 32u64) & 0xFFu64) as u8,
+            b@[5] == ((VAULT_SB_MAGIC >> 40u64) & 0xFFu64) as u8,
+            b@[6] == ((VAULT_SB_MAGIC >> 48u64) & 0xFFu64) as u8,
+            b@[7] == ((VAULT_SB_MAGIC >> 56u64) & 0xFFu64) as u8,
+            b@[8] == (VAULT_SB_VERSION & 0xFFu32) as u8,
+            b@[9] == ((VAULT_SB_VERSION >> 8u32) & 0xFFu32) as u8,
+            b@[10] == ((VAULT_SB_VERSION >> 16u32) & 0xFFu32) as u8,
+            b@[11] == ((VAULT_SB_VERSION >> 24u32) & 0xFFu32) as u8,
+            b@[12] == (sb.active_data_slot & 1u8),
+            b@[16] == (sb.epoch & 0xFFu64) as u8,
+            b@[17] == ((sb.epoch >> 8u64) & 0xFFu64) as u8,
+            b@[18] == ((sb.epoch >> 16u64) & 0xFFu64) as u8,
+            b@[19] == ((sb.epoch >> 24u64) & 0xFFu64) as u8,
+            b@[20] == ((sb.epoch >> 32u64) & 0xFFu64) as u8,
+            b@[21] == ((sb.epoch >> 40u64) & 0xFFu64) as u8,
+            b@[22] == ((sb.epoch >> 48u64) & 0xFFu64) as u8,
+            b@[23] == ((sb.epoch >> 56u64) & 0xFFu64) as u8,
+            b@[24] == (sb.tpm_nv_counter & 0xFFu64) as u8,
+            b@[25] == ((sb.tpm_nv_counter >> 8u64) & 0xFFu64) as u8,
+            b@[26] == ((sb.tpm_nv_counter >> 16u64) & 0xFFu64) as u8,
+            b@[27] == ((sb.tpm_nv_counter >> 24u64) & 0xFFu64) as u8,
+            b@[28] == ((sb.tpm_nv_counter >> 32u64) & 0xFFu64) as u8,
+            b@[29] == ((sb.tpm_nv_counter >> 40u64) & 0xFFu64) as u8,
+            b@[30] == ((sb.tpm_nv_counter >> 48u64) & 0xFFu64) as u8,
+            b@[31] == ((sb.tpm_nv_counter >> 56u64) & 0xFFu64) as u8,
+            b@[32] == (sb.nonce_counter & 0xFFu64) as u8,
+            b@[33] == ((sb.nonce_counter >> 8u64) & 0xFFu64) as u8,
+            b@[34] == ((sb.nonce_counter >> 16u64) & 0xFFu64) as u8,
+            b@[35] == ((sb.nonce_counter >> 24u64) & 0xFFu64) as u8,
+            b@[36] == ((sb.nonce_counter >> 32u64) & 0xFFu64) as u8,
+            b@[37] == ((sb.nonce_counter >> 40u64) & 0xFFu64) as u8,
+            b@[38] == ((sb.nonce_counter >> 48u64) & 0xFFu64) as u8,
+            b@[39] == ((sb.nonce_counter >> 56u64) & 0xFFu64) as u8,
+            forall|j: int| 0 <= j < i ==> b@[40 + j] == sb.root_tag@[j],
         decreases 16 - i,
     {
-        b[36 + i] = sb.root_tag[i];
+        b[40 + i] = sb.root_tag[i];
         i = i + 1;
     }
-    let mut prefix: [u8; 52] = [0u8; 52];
+    let mut prefix: [u8; 56] = [0u8; 56];
     let mut k: usize = 0;
-    while k < 52
-        invariant 0 <= k <= 52,
-        decreases 52 - k,
+    while k < 56
+        invariant
+            0 <= k <= 56,
+            forall|j: int| 0 <= j < k ==> prefix@[j] == b@[j],
+        decreases 56 - k,
     {
         prefix[k] = b[k];
         k = k + 1;
     }
     let crc = ieee_crc32(&prefix);
-    put_u32_le(&mut b, 52, crc);
+    put_u32_le(&mut b, 56, crc);
+    proof {
+        lemma_le64_roundtrip_sb(VAULT_SB_MAGIC);
+        lemma_le32_roundtrip_sb(VAULT_SB_VERSION);
+        lemma_le64_roundtrip_sb(sb.epoch);
+        lemma_le64_roundtrip_sb(sb.tpm_nv_counter);
+        lemma_le64_roundtrip_sb(sb.nonce_counter);
+    }
     b
 }
 
-/// Decodes and IEEE-CRC32-verifies a serialized superblock. Fails closed on magic/version/slot/CRC mismatch.
-pub fn decode_superblock_checked(buf: &[u8; 56]) -> (res: Option<VaultSuperblock>)
+/// Decodes and IEEE-CRC32-verifies a 60-byte serialized superblock. Fails closed on magic/version/slot/CRC mismatch.
+pub fn decode_superblock_checked(buf: &[u8; 60]) -> (res: Option<VaultSuperblock>)
     ensures
-        res.is_some() ==> (res.unwrap().active_data_slot == 0u8 || res.unwrap().active_data_slot == 1u8),
+        res.is_some() ==> ({
+            let sb = res.unwrap();
+            &&& (sb.active_data_slot == 0u8 || sb.active_data_slot == 1u8)
+            &&& sb.active_data_slot == buf@[12]
+            &&& sb.epoch == le64_at_spec(buf@, 16)
+            &&& sb.tpm_nv_counter == le64_at_spec(buf@, 24)
+            &&& sb.nonce_counter == le64_at_spec(buf@, 32)
+            &&& forall|j: int| 0 <= j < 16 ==> sb.root_tag@[j] == buf@[40 + j]
+        }),
 {
     if get_u64_le(buf, 0) != VAULT_SB_MAGIC || get_u32_le(buf, 8) != VAULT_SB_VERSION {
         return None;
@@ -324,25 +468,27 @@ pub fn decode_superblock_checked(buf: &[u8; 56]) -> (res: Option<VaultSuperblock
     if slot > 1u8 {
         return None;
     }
-    let mut prefix: [u8; 52] = [0u8; 52];
+    let mut prefix: [u8; 56] = [0u8; 56];
     let mut k: usize = 0;
-    while k < 52
-        invariant 0 <= k <= 52,
-        decreases 52 - k,
+    while k < 56
+        invariant 0 <= k <= 56,
+        decreases 56 - k,
     {
         prefix[k] = buf[k];
         k = k + 1;
     }
-    if ieee_crc32(&prefix) != get_u32_le(buf, 52) {
+    if ieee_crc32(&prefix) != get_u32_le(buf, 56) {
         return None;
     }
     let mut tag: [u8; 16] = [0u8; 16];
     let mut i: usize = 0;
     while i < 16
-        invariant 0 <= i <= 16,
+        invariant
+            0 <= i <= 16,
+            forall|j: int| 0 <= j < i ==> tag@[j] == buf@[40 + j],
         decreases 16 - i,
     {
-        tag[i] = buf[36 + i];
+        tag[i] = buf[40 + i];
         i = i + 1;
     }
     Some(VaultSuperblock {

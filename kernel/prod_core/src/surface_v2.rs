@@ -282,8 +282,8 @@ impl ShellLog {
         let mut kbuf = [0u8; 48];
         let klen = build_pill_u64(b"PASS  KSTACK ", info.kstack_hwm, b" B <= 8600 B | SUPER+L ARMED", &mut kbuf);
         self.push(COL_SAGE, &kbuf[..klen]);
-        self.push(COL_MUTED, b"READY Dom 3 Ring-3 JIT (U_RX + W^X + own CR3)");
-        self.push(COL_DIM, b"cmds: run | edit | reset | theme rain|deadspace|obsidian");
+        self.push(COL_MUTED, b"READY Dom 3 Ring-3 JIT + AEAD CoW NVMe Vault");
+        self.push(COL_DIM, b"cmds: run | save | load | ls | edit | reset | theme");
         self.push(COL_DIM, b"keys: Tab switch pane | Ctrl+R compile & run in Ring-3");
     }
 }

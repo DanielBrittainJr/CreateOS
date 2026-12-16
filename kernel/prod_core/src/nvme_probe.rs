@@ -18,9 +18,45 @@ static NVME_MBR: StaticBuf<512> = StaticBuf::new();
 static NVME_PRI_GPT: StaticBuf<512> = StaticBuf::new();
 static NVME_BAK_GPT: StaticBuf<512> = StaticBuf::new();
 static NVME_GPT_ENTRIES: StaticBuf<16384> = StaticBuf::new();
-static NVME_DATA_BUF: StaticBuf<4096> = StaticBuf::new();
-static NVME_SB_PAGE: StaticBuf<4096> = StaticBuf::new();
-static NVME_READ_BUF: StaticBuf<4096> = StaticBuf::new();
+pub(crate) static NVME_DATA_BUF: StaticBuf<4096> = StaticBuf::new();
+pub(crate) static NVME_SB_PAGE: StaticBuf<4096> = StaticBuf::new();
+pub(crate) static NVME_READ_BUF: StaticBuf<4096> = StaticBuf::new();
+
+/// Reads MBR + primary/backup GPT headers + partition table strictly read-only into `RxInSlabs`
+/// and mints a verified `LbaWall` (scrubbing & CLFLUSHing all GPT scratch pages before returning).
+#[inline(never)]
+pub(crate) fn mint_session_lba_wall(sess: &mut kernel_hal::ProdNvmeSession) -> Option<LbaWall> {
+    if sess.lba_bytes() != 512 || sess.nsze() < 65_536 {
+        return None;
+    }
+    NVME_MBR.with(|mbr| {
+        NVME_PRI_GPT.with(|pri| {
+            NVME_BAK_GPT.with(|bak| {
+                NVME_GPT_ENTRIES.with(|ent| {
+                    explicit_zero_slice(mbr);
+                    explicit_zero_slice(pri);
+                    explicit_zero_slice(bak);
+                    explicit_zero_slice(ent);
+                    let r0 = sess.read_bytes(0, mbr);
+                    let r1 = r0 && sess.read_bytes(512, pri);
+                    let r2 = r1 && sess.read_bytes(1024, ent);
+                    let r3 = r2 && sess.read_bytes((sess.nsze() - 1) * 512, bak);
+                    let w = if r3 {
+                        LbaWall::verify_gpt_and_mint(mbr, pri, bak, ent, sess.nsze(), 512)
+                    } else {
+                        None
+                    };
+                    explicit_zero_slice(mbr);
+                    explicit_zero_slice(pri);
+                    explicit_zero_slice(bak);
+                    explicit_zero_slice(ent);
+                    clflush_slice(ent);
+                    w
+                })
+            })
+        })
+    })
+}
 
 #[derive(Copy, Clone)]
 pub struct ProdNvmeProbeReport {
@@ -78,33 +114,7 @@ pub fn run_prod_nvme_probe(rt: &ProdRuntime) -> ProdNvmeProbeReport {
         }
 
         // Strictly read-only MBR + GPT header/entries read into `RxInSlabs` (`WO 0x82`)
-        let wall_opt = NVME_MBR.with(|mbr| {
-            NVME_PRI_GPT.with(|pri| {
-                NVME_BAK_GPT.with(|bak| {
-                    NVME_GPT_ENTRIES.with(|ent| {
-                        explicit_zero_slice(mbr);
-                        explicit_zero_slice(pri);
-                        explicit_zero_slice(bak);
-                        explicit_zero_slice(ent);
-                        let r0 = sess.read_bytes(0, mbr);
-                        let r1 = r0 && sess.read_bytes(512, pri);
-                        let r2 = r1 && sess.read_bytes(1024, ent);
-                        let r3 = r2 && sess.read_bytes((sess.nsze() - 1) * 512, bak);
-                        let w = if r3 {
-                            LbaWall::verify_gpt_and_mint(mbr, pri, bak, ent, sess.nsze(), 512)
-                        } else {
-                            None
-                        };
-                        explicit_zero_slice(mbr);
-                        explicit_zero_slice(pri);
-                        explicit_zero_slice(bak);
-                        explicit_zero_slice(ent);
-                        clflush_slice(ent);
-                        w
-                    })
-                })
-            })
-        });
+        let wall_opt = mint_session_lba_wall(sess);
 
         let Some(wall) = wall_opt else {
             // Windows-only SSD (no `CREATEOS_VAULT_TYPE_GUID`): strictly read-only, 0 writes!
@@ -215,7 +225,7 @@ pub fn run_prod_nvme_probe(rt: &ProdRuntime) -> ProdNvmeProbeReport {
                                     };
                                     let sb_bytes = encode_superblock(&sb_b);
                                     let mut si = 0usize;
-                                    while si < 56 {
+                                    while si < 60 {
                                         sb_page[si] = sb_bytes[si];
                                         si += 1;
                                     }
@@ -239,7 +249,7 @@ pub fn run_prod_nvme_probe(rt: &ProdRuntime) -> ProdNvmeProbeReport {
                                                 (plan.nlb_per_4k - 1) as u32, 0, 0, 0,
                                             ];
                                             let rd_sb_ok = sess.submit_walled_io(&wall, &rd_sb_sqe);
-                                            let mut sb_chk = [0u8; 56];
+                                            let mut sb_chk = [0u8; 60];
                                             if rd_sb_ok {
                                                 let _ = sess.read_rx_bytes(&mut sb_chk);
                                             }
@@ -256,7 +266,7 @@ pub fn run_prod_nvme_probe(rt: &ProdRuntime) -> ProdNvmeProbeReport {
                                                 let _ = sess.read_rx_bytes(read_buf);
                                             }
                                             rep.readback_decrypt_ok = rd_data_ok
-                                                && matches!(sb_dec, Some(sb) if sb.epoch == 2 && sb.root_tag == tag)
+                                                && matches!(sb_dec, Some(sb) if sb.epoch == 2 && sb.nonce_counter == 2 && sb.root_tag == tag)
                                                 && aead_decrypt_in_place(&vmk, &nonce, &aad, read_buf, &tag)
                                                 && read_buf[0] == b'F'
                                                 && read_buf[7] == b'M'

@@ -51,6 +51,7 @@ pub mod types;
 pub mod uefi;
 mod iommu;
 mod nvme;
+pub use nvme::ProdNvmeSession;
 mod fb;
 pub mod kbd;
 pub mod secret;

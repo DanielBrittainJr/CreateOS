@@ -37,4 +37,5 @@ pub mod nvme_probe;
 pub mod r3_jit_v2;
 pub mod spring_v2;
 pub mod surface_v2;
+pub mod vault_fs_v2;
 pub mod vault_probe;

@@ -373,8 +373,8 @@ fn run_prod_vault_probe_inner() -> ProdVaultProbeReport {
                             && data_slot1[7] == b'M';
 
                         cow_powercut_ok = sqes_ok
-                            && matches!(cut_before, Some((true, sb)) if sb.epoch == 1)
-                            && matches!(cut_after, Some((false, sb)) if sb.epoch == 2)
+                            && matches!(cut_before, Some((true, sb)) if sb.epoch == 1 && sb.nonce_counter == 1)
+                            && matches!(cut_after, Some((false, sb)) if sb.epoch == 2 && sb.nonce_counter == 3)
                             && rollback_denied
                             && dec_payload_ok;
 

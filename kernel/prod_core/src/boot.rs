@@ -34,7 +34,11 @@ use kernel_hal::prod_kpti::{
 use kernel_hal::secret::{hal_scrub_all_secret_cells, SecretLease};
 use kernel_hal::types::{BootMode, KStackReport, KStackSealed, ProdRuntime, UefiBoot};
 use kernel_hal::KCell;
-use session_v2::{ProdSessionState, SessionUiAction};
+use session_v2::{
+    ProdSessionState, SessionUiAction, UNLOCKED_KEY_CTRL_R, UNLOCKED_KEY_DELETE,
+    UNLOCKED_KEY_DOWN, UNLOCKED_KEY_END, UNLOCKED_KEY_ESC, UNLOCKED_KEY_HOME, UNLOCKED_KEY_LEFT,
+    UNLOCKED_KEY_RIGHT, UNLOCKED_KEY_TAB, UNLOCKED_KEY_UP,
+};
 
 use nuc_cspace_v2::{CapKind, CapSlot};
 use nuc_if_v2::verify_factotum_nonleakage_step;
@@ -83,6 +87,8 @@ const PROD_EXPECTED_AUTH_DIGEST: [u8; 32] = [
 static PROD_NUCLEUS: KCell<NucleusState> = KCell::new();
 static PROD_DISPLAY_GATE: KCell<DisplayGateState> = KCell::new();
 static PROD_DOM_REGS: KCell<[Option<ProdDomainRegs>; 7]> = KCell::new();
+static PROD_EDIT_BUF: KCell<crate::edit_buf_v2::EditBuf> = KCell::new();
+static PROD_JIT_SCRATCH: KCell<crate::r3_jit_v2::JitScratch> = KCell::new();
 
 /// Ring-3 machine code for `Dom 2` (`PART_LOCK_ART`, `Membrane 1`, `r8 = PROD_DATA_VA`):
 ///   mov dword ptr [r8 + 64], 0x00243C58   // LockArt ambient tile pixel
@@ -1225,21 +1231,232 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     hold_and_cold_reboot(rt.timer_report().tsc_hz);
 }
 
-/// Phase 6 + 8B Live Interactive Production Session (`\EFI\BOOT\session.cfg` -> `BootMode::Session`):
+#[inline(never)]
+fn init_prod_editor_and_jit() {
+    PROD_EDIT_BUF.with(|slot| {
+        if slot.is_none() {
+            *slot = Some(crate::edit_buf_v2::EditBuf::empty());
+        }
+        if let Some(eb) = slot.as_mut() {
+            eb.reset_default();
+        }
+    });
+    PROD_JIT_SCRATCH.with(|slot| {
+        if slot.is_none() {
+            *slot = Some(crate::r3_jit_v2::JitScratch::empty());
+        }
+        if let Some(sc) = slot.as_mut() {
+            sc.scrub_zero();
+        }
+    });
+}
+
+#[inline(never)]
+fn scrub_prod_editor_and_jit(rt: &ProdRuntime) {
+    PROD_EDIT_BUF.with(|slot| {
+        if let Some(eb) = slot.as_mut() {
+            eb.scrub_zero();
+        }
+    });
+    PROD_JIT_SCRATCH.with(|slot| {
+        if let Some(sc) = slot.as_mut() {
+            sc.scrub_zero();
+        }
+    });
+    // Re-stage Dom 3 with 2-byte `ud2` so all 4 backing frames (code/stack/data/priv) + XSAVE are zeroed!
+    let _ = rt.stage_prod_domain(3, &[0x0F, 0x0B], false);
+}
+
+#[inline(never)]
+fn log_i64_serial(v: i64) {
+    if v < 0 {
+        log_str("-");
+        log_dec(0u64.wrapping_sub(v as u64));
+    } else {
+        log_dec(v as u64);
+    }
+}
+
+#[inline(never)]
+fn log_hex8_serial(v: u32) {
+    const HEX_CH: [&str; 16] = [
+        "0", "1", "2", "3", "4", "5", "6", "7",
+        "8", "9", "a", "b", "c", "d", "e", "f",
+    ];
+    let mut i = 0usize;
+    while i < 8 {
+        let shift = (7 - i) * 4;
+        log_str(HEX_CH[((v >> shift) & 0xF) as usize]);
+        i += 1;
+    }
+}
+
+#[inline(never)]
+fn log_r3_run_result(res: &Result<crate::r3_jit_v2::R3RunReceipt, crate::r3_jit_v2::R3CompileErr>) {
+    match res {
+        Ok(rec) => {
+            log_str("PROD_R3_RUN: OK n=");
+            log_dec(rec.n as u64);
+            log_str(" insns=");
+            log_dec(rec.insns as u64);
+            log_str(" bytes=");
+            log_dec(rec.code_bytes as u64);
+            log_str(" scalar=");
+            log_i64_serial(rec.scalar);
+            log_str(" out0=");
+            log_i64_serial(rec.out8[0]);
+            log_str(" out1=");
+            log_i64_serial(rec.out8[1]);
+            log_str(" out2=");
+            log_i64_serial(rec.out8[2]);
+            log_str(" sha8=");
+            log_hex8_serial(rec.sha_word0);
+            log_str(" compile_us=");
+            log_dec(rec.compile_us);
+            log_str(" run_us=");
+            log_dec(rec.run_us);
+            log_str("\n");
+        }
+        Err(err) => {
+            log_str("PROD_R3_RUN: ERR line=");
+            log_dec(err.line as u64);
+            log_str("\n");
+        }
+    }
+}
+
+#[inline(never)]
+fn execute_live_r3_run(
+    rt: &ProdRuntime,
+    shell_log: &mut crate::surface_v2::ShellLog,
+) -> Result<crate::r3_jit_v2::R3RunReceipt, crate::r3_jit_v2::R3CompileErr> {
+    use crate::r3_jit_v2::{
+        append_bytes, append_i64, append_u64, compile_and_run_dom3, format_u32_hex8, R3CompileErr,
+    };
+    use crate::surface_v2::{COL_IVORY, COL_MUTED, COL_REJECT_BG, COL_SAGE, SHELL_LINE_CAP};
+
+    let res = PROD_EDIT_BUF.with(|eb_slot| {
+        let Some(edit) = eb_slot.as_mut() else {
+            return Err(R3CompileErr { line: 1, msg: b"editor uninitialized" });
+        };
+        let r = PROD_JIT_SCRATCH.with(|sc_slot| {
+            let Some(sc) = sc_slot.as_mut() else {
+                return Err(R3CompileErr { line: 1, msg: b"jit scratch uninitialized" });
+            };
+            compile_and_run_dom3(rt, edit, sc)
+        });
+        match &r {
+            Ok(_) => {
+                edit.err_line = 0;
+                edit.dirty = false;
+            }
+            Err(e) => {
+                edit.err_line = e.line;
+            }
+        }
+        r
+    });
+
+    match &res {
+        Ok(rec) => {
+            let mut l1 = [0u8; SHELL_LINE_CAP];
+            let mut p1 = 0usize;
+            append_bytes(&mut l1, &mut p1, b"PASS  compile ");
+            append_u64(&mut l1, &mut p1, rec.compile_us);
+            append_bytes(&mut l1, &mut p1, b" us | run ");
+            append_u64(&mut l1, &mut p1, rec.run_us);
+            append_bytes(&mut l1, &mut p1, b" us | scalar ");
+            append_i64(&mut l1, &mut p1, rec.scalar);
+            shell_log.push(COL_SAGE, &l1[..p1]);
+
+            let mut l2 = [0u8; SHELL_LINE_CAP];
+            let mut p2 = 0usize;
+            let show_n = rec.n.min(8);
+            append_bytes(&mut l2, &mut p2, b"out[0..");
+            append_u64(&mut l2, &mut p2, show_n as u64);
+            append_bytes(&mut l2, &mut p2, b"] = [");
+            let mut k = 0usize;
+            while k < show_n {
+                if k > 0 {
+                    append_bytes(&mut l2, &mut p2, b", ");
+                }
+                if p2 + 6 >= SHELL_LINE_CAP {
+                    append_bytes(&mut l2, &mut p2, b"..");
+                    break;
+                }
+                append_i64(&mut l2, &mut p2, rec.out8[k]);
+                k += 1;
+            }
+            append_bytes(&mut l2, &mut p2, b"]");
+            shell_log.push(COL_IVORY, &l2[..p2]);
+
+            let mut l3 = [0u8; SHELL_LINE_CAP];
+            let mut p3 = 0usize;
+            let mut hex = [0u8; 8];
+            format_u32_hex8(rec.sha_word0, &mut hex);
+            append_bytes(&mut l3, &mut p3, b"Dom3 CPL=3 | N=");
+            append_u64(&mut l3, &mut p3, rec.n as u64);
+            append_bytes(&mut l3, &mut p3, b" | insns ");
+            append_u64(&mut l3, &mut p3, rec.insns as u64);
+            append_bytes(&mut l3, &mut p3, b" | sha256 ");
+            append_bytes(&mut l3, &mut p3, &hex);
+            shell_log.push(COL_MUTED, &l3[..p3]);
+        }
+        Err(err) => {
+            let mut le = [0u8; SHELL_LINE_CAP];
+            let mut pe = 0usize;
+            append_bytes(&mut le, &mut pe, b"ERR   line ");
+            append_u64(&mut le, &mut pe, err.line as u64);
+            append_bytes(&mut le, &mut pe, b": ");
+            append_bytes(&mut le, &mut pe, err.msg);
+            shell_log.push(COL_REJECT_BG, &le[..pe]);
+        }
+    }
+    res
+}
+
+#[inline(never)]
+fn paint_workstation_from_cell(
+    rt: &ProdRuntime,
+    winfo: crate::surface_v2::WorkViewInfo,
+    shell_log: &crate::surface_v2::ShellLog,
+    typed_cmd: &[u8],
+) {
+    PROD_EDIT_BUF.with(|slot| {
+        if let Some(edit) = slot.as_ref() {
+            crate::surface_v2::paint_unlocked_workstation(rt, winfo, edit, shell_log, typed_cmd);
+        }
+    });
+}
+
+#[inline(never)]
+fn paint_editor_from_cell(
+    rt: &ProdRuntime,
+    theme: crate::surface_v2::ThemeId,
+    focus: crate::surface_v2::FocusPane,
+) {
+    PROD_EDIT_BUF.with(|slot| {
+        if let Some(edit) = slot.as_ref() {
+            crate::surface_v2::paint_editor_pane(rt, theme, focus, edit);
+        }
+    });
+}
+
+/// Phase 6 + 8C Live Interactive Production Session (`\EFI\BOOT\session.cfg` -> `BootMode::Session`):
 /// Drives Verus Crate `#72` (`session_v2::ProdSessionState`) from physical PS/2 keyboard input
 /// (`InputOrigin::physical_ps2`), verifying passphrases in constant time via `SecretLease` /
-/// `hal_verify_passphrase_ct`, rendering the Layer-0 `36 px` `TrustedBar`, realistic Rain-on-Glass
-/// Lock Screen (zero RoseIce!), Q16 critically damped transitions, 3-pane unlocked workstation
-/// (`Obsidian` / `Rain` / `DeadSpace` themes), live WorkShell commands (`help`, `status`,
-/// `theme obsidian|rain|deadspace`, `motion smooth|off`, `clear`, `lock`), hardware `Super+L`
-/// barrier relock (`DisplayLockReceipt`), and clean `Ctrl+Alt+Del` shutdown.
+/// `hal_verify_passphrase_ct`, rendering the Layer-0 `36 px` `TrustedBar`, Rain-on-Glass Lock
+/// Screen (zero RoseIce), Q16 transitions, 3-pane unlocked workstation (`Obsidian` / `Rain` /
+/// `DeadSpace` themes), LIVE editable `engine.block` editor + REAL native x86-64 Ring-3 `Dom 3`
+/// compiler & runner (`run` / `Ctrl+R`), hardware `Super+L` barrier relock (`DisplayLockReceipt`),
+/// and clean `Ctrl+Alt+Del` shutdown.
 #[inline(never)]
 fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2AemReport) -> ! {
     use crate::spring_v2::MotionMode;
     use crate::surface_v2::{
         build_pill_u64, paint_lock_card, paint_lock_screen, paint_shell_body,
-        paint_shell_prompt_line, paint_unlocked_workstation, LockBanner, LockViewInfo, ShellLog,
-        ThemeId, WorkViewInfo, COL_AMBER, COL_DIM, COL_IVORY, COL_SAGE,
+        paint_shell_prompt_line, FocusPane, LockBanner, LockViewInfo, ShellLog, ThemeId,
+        WorkViewInfo, COL_AMBER, COL_DIM, COL_IVORY, COL_SAGE,
     };
 
     let sw = rt.info().gop.h_res;
@@ -1257,10 +1474,14 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
         None => halt_with_fatal("FATAL: SecretLease::acquire failed for interactive session\n"),
     };
 
+    init_prod_editor_and_jit();
+
     let mut lock_banner = LockBanner::Ready;
     let art_seed: u32 = 0x8B01_C4E5;
     let mut theme = ThemeId::Obsidian;
     let mut motion = MotionMode::Smooth;
+    let mut focus = FocusPane::WorkShell;
+    let mut last_run_err = false;
     let mut shell_cmd = [0u8; 48];
     let mut shell_len: usize = 0;
     let mut shell_log = ShellLog::new();
@@ -1296,6 +1517,9 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
             }
             shell_len = 0;
             shell_log.clear();
+            scrub_prod_editor_and_jit(rt);
+            focus = FocusPane::WorkShell;
+            last_run_err = false;
             let gen_now = sess.session_gen();
             let receipt = match rt.execute_prod_super_l_lock_barrier(gen_now, WORKSPACE_WIPE_COLOR) {
                 Some(r) => r,
@@ -1331,6 +1555,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                     z += 1;
                 }
                 shell_log.clear();
+                scrub_prod_editor_and_jit(rt);
                 hal_scrub_all_secret_cells();
                 rt.drain_and_restore_prod_keyboard();
                 let hwm = kernel_hal::paging::kstack_high_water();
@@ -1381,10 +1606,15 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                         SessionUiAction::EnterUnlockedStudio => {
                             lock_banner = LockBanner::Ready;
                             shell_len = 0;
+                            focus = FocusPane::WorkShell;
+                            last_run_err = false;
+                            init_prod_editor_and_jit();
                             let hwm = kernel_hal::paging::kstack_high_water();
                             let winfo = WorkViewInfo {
                                 theme,
                                 motion,
+                                focus,
+                                last_run_err,
                                 tpm_aem_verified: trep.aem_verified,
                                 tpm_crb_ready: trep.crb_ready,
                                 vtd_units: rt.vtd_report().units,
@@ -1393,7 +1623,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             };
                             shell_log.seed_boot_receipts(winfo);
                             if sess.can_present_studio_rect(ws_rect) {
-                                paint_unlocked_workstation(rt, winfo, &shell_log, &shell_cmd[..shell_len]);
+                                paint_workstation_from_cell(rt, winfo, &shell_log, &shell_cmd[..shell_len]);
                             }
                             log_str("PROD_SESSION: UNLOCKED gen=");
                             log_dec(sess.session_gen());
@@ -1438,7 +1668,59 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                     }
                 }
                 SessionUiAction::RepaintStudioWorkspace(ch) => {
-                    if ch == 8u8 {
+                    if ch == UNLOCKED_KEY_TAB {
+                        focus = match focus {
+                            FocusPane::WorkShell => FocusPane::Editor,
+                            FocusPane::Editor => FocusPane::WorkShell,
+                        };
+                        if sess.can_present_studio_rect(ws_rect) {
+                            paint_editor_from_cell(rt, theme, focus);
+                            paint_shell_body(rt, theme, focus, last_run_err, &shell_log, &shell_cmd[..shell_len]);
+                        }
+                        match focus {
+                            FocusPane::Editor => log_str("PROD_SESSION: FOCUS pane=editor\n"),
+                            FocusPane::WorkShell => log_str("PROD_SESSION: FOCUS pane=shell\n"),
+                        }
+                    } else if ch == UNLOCKED_KEY_ESC {
+                        if focus != FocusPane::WorkShell {
+                            focus = FocusPane::WorkShell;
+                            if sess.can_present_studio_rect(ws_rect) {
+                                paint_editor_from_cell(rt, theme, focus);
+                                paint_shell_body(rt, theme, focus, last_run_err, &shell_log, &shell_cmd[..shell_len]);
+                            }
+                            log_str("PROD_SESSION: FOCUS pane=shell\n");
+                        }
+                    } else if ch == UNLOCKED_KEY_CTRL_R {
+                        shell_log.push_prompt_cmd(b"run engine.block");
+                        let r3_res = execute_live_r3_run(rt, &mut shell_log);
+                        last_run_err = r3_res.is_err();
+                        if sess.can_present_studio_rect(ws_rect) {
+                            paint_editor_from_cell(rt, theme, focus);
+                            paint_shell_body(rt, theme, focus, last_run_err, &shell_log, &shell_cmd[..shell_len]);
+                        }
+                        log_r3_run_result(&r3_res);
+                    } else if focus == FocusPane::Editor {
+                        PROD_EDIT_BUF.with(|slot| {
+                            if let Some(edit) = slot.as_mut() {
+                                match ch {
+                                    UNLOCKED_KEY_UP => edit.move_up(),
+                                    UNLOCKED_KEY_DOWN => edit.move_down(),
+                                    UNLOCKED_KEY_LEFT => edit.move_left(),
+                                    UNLOCKED_KEY_RIGHT => edit.move_right(),
+                                    UNLOCKED_KEY_HOME => edit.move_home(),
+                                    UNLOCKED_KEY_END => edit.move_end(),
+                                    UNLOCKED_KEY_DELETE => edit.delete_char(),
+                                    8u8 => edit.backspace(),
+                                    13u8 => edit.newline(),
+                                    0x20u8..=0x7Eu8 => edit.insert_char(ch),
+                                    _ => {}
+                                }
+                            }
+                        });
+                        if sess.can_present_studio_rect(ws_rect) {
+                            paint_editor_from_cell(rt, theme, focus);
+                        }
+                    } else if ch == 8u8 {
                         if shell_len > 0 {
                             shell_len -= 1;
                             shell_cmd[shell_len] = 0;
@@ -1449,13 +1731,31 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                     } else if ch == 13u8 {
                         let cmd = &shell_cmd[..shell_len];
                         let mut full_repaint = false;
+                        let mut repaint_editor = false;
                         let mut theme_logged: Option<&'static str> = None;
+                        let mut focus_logged: Option<&'static str> = None;
+                        let mut r3_logged: Option<Result<crate::r3_jit_v2::R3RunReceipt, crate::r3_jit_v2::R3CompileErr>> = None;
                         let mut do_lock = false;
                         if !cmd.is_empty() {
                             shell_log.push_prompt_cmd(cmd);
                             if cmd == b"help" {
-                                shell_log.push(COL_IVORY, b"cmds: status | clear | lock | motion smooth|off");
-                                shell_log.push(COL_AMBER, b"themes: theme obsidian | theme rain | theme deadspace");
+                                shell_log.push(COL_IVORY, b"cmds: run | edit | reset | status | clear | lock");
+                                shell_log.push(COL_AMBER, b"themes: theme obsidian | rain | deadspace | motion");
+                            } else if cmd == b"run" || cmd == b"run engine.block" {
+                                let r3_res = execute_live_r3_run(rt, &mut shell_log);
+                                last_run_err = r3_res.is_err();
+                                repaint_editor = true;
+                                r3_logged = Some(r3_res);
+                            } else if cmd == b"edit" {
+                                focus = FocusPane::Editor;
+                                shell_log.push(COL_SAGE, b"OK    focus -> engine.block (arrows edit, Ctrl+R run)");
+                                repaint_editor = true;
+                                focus_logged = Some("PROD_SESSION: FOCUS pane=editor\n");
+                            } else if cmd == b"reset" {
+                                init_prod_editor_and_jit();
+                                last_run_err = false;
+                                shell_log.push(COL_SAGE, b"OK    engine.block reset to default Ring-3 kernel");
+                                repaint_editor = true;
                             } else if cmd == b"status" {
                                 let hwm = kernel_hal::paging::kstack_high_water();
                                 shell_log.push(COL_SAGE, b"PASS  Verus 72/72 (4845) | Z3 QF_BV 16/16");
@@ -1488,7 +1788,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             } else if cmd == b"lock" {
                                 do_lock = true;
                             } else {
-                                shell_log.push(COL_DIM, b"unknown cmd (try: help, status, theme rain|deadspace)");
+                                shell_log.push(COL_DIM, b"unknown cmd (try: run, edit, reset, help, theme)");
                             }
                         }
                         let mut z = 0usize;
@@ -1500,6 +1800,9 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                         if do_lock {
                             lease.scrub_now();
                             shell_log.clear();
+                            scrub_prod_editor_and_jit(rt);
+                            focus = FocusPane::WorkShell;
+                            last_run_err = false;
                             let gen_now = sess.session_gen();
                             let receipt = match rt.execute_prod_super_l_lock_barrier(gen_now, WORKSPACE_WIPE_COLOR) {
                                 Some(r) => r,
@@ -1527,11 +1830,13 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                         } else if sess.can_present_studio_rect(ws_rect) {
                             if full_repaint {
                                 let hwm = kernel_hal::paging::kstack_high_water();
-                                paint_unlocked_workstation(
+                                paint_workstation_from_cell(
                                     rt,
                                     WorkViewInfo {
                                         theme,
                                         motion,
+                                        focus,
+                                        last_run_err,
                                         tpm_aem_verified: trep.aem_verified,
                                         tpm_crb_ready: trep.crb_ready,
                                         vtd_units: rt.vtd_report().units,
@@ -1545,10 +1850,19 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                                     log_str(msg);
                                 }
                             } else {
-                                paint_shell_body(rt, theme, &shell_log, &shell_cmd[..shell_len]);
+                                if repaint_editor {
+                                    paint_editor_from_cell(rt, theme, focus);
+                                }
+                                paint_shell_body(rt, theme, focus, last_run_err, &shell_log, &shell_cmd[..shell_len]);
+                                if let Some(msg) = focus_logged {
+                                    log_str(msg);
+                                }
+                                if let Some(ref r3_res) = r3_logged {
+                                    log_r3_run_result(r3_res);
+                                }
                             }
                         }
-                    } else {
+                    } else if ch >= 0x20u8 && ch <= 0x7Eu8 {
                         if shell_len < shell_cmd.len() {
                             shell_cmd[shell_len] = ch;
                             shell_len += 1;

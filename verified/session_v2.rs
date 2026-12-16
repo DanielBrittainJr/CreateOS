@@ -45,6 +45,17 @@ verus! {
 
 pub const MAX_SESSION_PASS_LEN: u8 = 32u8;
 
+pub const UNLOCKED_KEY_TAB: u8 = 9u8;
+pub const UNLOCKED_KEY_CTRL_R: u8 = 18u8;
+pub const UNLOCKED_KEY_ESC: u8 = 27u8;
+pub const UNLOCKED_KEY_UP: u8 = 0x80u8;
+pub const UNLOCKED_KEY_DOWN: u8 = 0x81u8;
+pub const UNLOCKED_KEY_LEFT: u8 = 0x82u8;
+pub const UNLOCKED_KEY_RIGHT: u8 = 0x83u8;
+pub const UNLOCKED_KEY_HOME: u8 = 0x84u8;
+pub const UNLOCKED_KEY_END: u8 = 0x85u8;
+pub const UNLOCKED_KEY_DELETE: u8 = 0x86u8;
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum SessionKeyCmd {
     Printable(u8),
@@ -94,6 +105,90 @@ pub fn classify_key_event(ev: KeyEvent) -> (cmd: SessionKeyCmd)
         SessionKeyCmd::Printable(ev.ascii)
     } else {
         SessionKeyCmd::Ignore
+    }
+}
+
+pub open spec fn spec_classify_unlocked_key(ev: KeyEvent) -> u8 {
+    if (ev.mods & 12u8) != 0u8 {
+        if ev.ascii == 114u8 || ev.ascii == 82u8 {
+            UNLOCKED_KEY_CTRL_R
+        } else {
+            0u8
+        }
+    } else if ev.extended && ev.ascii == 0u8 {
+        if ev.code == kbd_ps2::UP {
+            UNLOCKED_KEY_UP
+        } else if ev.code == kbd_ps2::DOWN {
+            UNLOCKED_KEY_DOWN
+        } else if ev.code == kbd_ps2::LEFT {
+            UNLOCKED_KEY_LEFT
+        } else if ev.code == kbd_ps2::RIGHT {
+            UNLOCKED_KEY_RIGHT
+        } else if ev.code == kbd_ps2::HOME {
+            UNLOCKED_KEY_HOME
+        } else if ev.code == kbd_ps2::END {
+            UNLOCKED_KEY_END
+        } else if ev.code == kbd_ps2::DELETE {
+            UNLOCKED_KEY_DELETE
+        } else {
+            0u8
+        }
+    } else if ev.ascii == 9u8 {
+        UNLOCKED_KEY_TAB
+    } else if ev.ascii == 27u8 {
+        UNLOCKED_KEY_ESC
+    } else if ev.ascii == 8u8 {
+        8u8
+    } else if ev.ascii == 13u8 {
+        13u8
+    } else if spec_is_printable_ascii(ev.ascii) {
+        ev.ascii
+    } else {
+        0u8
+    }
+}
+
+#[inline(never)]
+pub fn classify_unlocked_key(ev: KeyEvent) -> (code: u8)
+    ensures
+        code == spec_classify_unlocked_key(ev),
+{
+    if (ev.mods & 12u8) != 0u8 {
+        if ev.ascii == 114u8 || ev.ascii == 82u8 {
+            UNLOCKED_KEY_CTRL_R
+        } else {
+            0u8
+        }
+    } else if ev.extended && ev.ascii == 0u8 {
+        if ev.code == kbd_ps2::UP {
+            UNLOCKED_KEY_UP
+        } else if ev.code == kbd_ps2::DOWN {
+            UNLOCKED_KEY_DOWN
+        } else if ev.code == kbd_ps2::LEFT {
+            UNLOCKED_KEY_LEFT
+        } else if ev.code == kbd_ps2::RIGHT {
+            UNLOCKED_KEY_RIGHT
+        } else if ev.code == kbd_ps2::HOME {
+            UNLOCKED_KEY_HOME
+        } else if ev.code == kbd_ps2::END {
+            UNLOCKED_KEY_END
+        } else if ev.code == kbd_ps2::DELETE {
+            UNLOCKED_KEY_DELETE
+        } else {
+            0u8
+        }
+    } else if ev.ascii == 9u8 {
+        UNLOCKED_KEY_TAB
+    } else if ev.ascii == 27u8 {
+        UNLOCKED_KEY_ESC
+    } else if ev.ascii == 8u8 {
+        8u8
+    } else if ev.ascii == 13u8 {
+        13u8
+    } else if ev.ascii >= 0x20u8 && ev.ascii <= 0x7Eu8 {
+        ev.ascii
+    } else {
+        0u8
     }
 }
 
@@ -333,26 +428,14 @@ impl ProdSessionState {
                 }
             }
             AuthMode::Unlocked => {
-                match classify_key_event(ev) {
-                    SessionKeyCmd::Printable(ch) => {
-                        if self.studio_draws < u64::MAX {
-                            self.studio_draws = self.studio_draws + 1u64;
-                        }
-                        SessionUiAction::RepaintStudioWorkspace(ch)
+                let code = classify_unlocked_key(ev);
+                if code != 0u8 {
+                    if self.studio_draws < u64::MAX {
+                        self.studio_draws = self.studio_draws + 1u64;
                     }
-                    SessionKeyCmd::Backspace => {
-                        if self.studio_draws < u64::MAX {
-                            self.studio_draws = self.studio_draws + 1u64;
-                        }
-                        SessionUiAction::RepaintStudioWorkspace(8u8)
-                    }
-                    SessionKeyCmd::Submit => {
-                        if self.studio_draws < u64::MAX {
-                            self.studio_draws = self.studio_draws + 1u64;
-                        }
-                        SessionUiAction::RepaintStudioWorkspace(13u8)
-                    }
-                    SessionKeyCmd::Ignore => SessionUiAction::NoAction,
+                    SessionUiAction::RepaintStudioWorkspace(code)
+                } else {
+                    SessionUiAction::NoAction
                 }
             }
             AuthMode::XRay => SessionUiAction::NoAction,
@@ -655,7 +738,14 @@ pub proof fn theorem_session_v2_non_vacuous()
         spec_classify_key_event(KeyEvent { code: 0x1Cu8, ascii: 13u8, mods: 0u8, extended: false }) == SessionKeyCmd::Submit,
         spec_classify_key_event(KeyEvent { code: 0x0Eu8, ascii: 8u8, mods: 0u8, extended: false }) == SessionKeyCmd::Backspace,
         spec_classify_key_event(KeyEvent { code: 0x2Eu8, ascii: b'c', mods: 0u8, extended: false }) == SessionKeyCmd::Printable(b'c'),
+        spec_classify_unlocked_key(KeyEvent { code: 0x0Fu8, ascii: 9u8, mods: 0u8, extended: false }) == UNLOCKED_KEY_TAB,
+        spec_classify_unlocked_key(KeyEvent { code: 0x13u8, ascii: b'r', mods: 4u8, extended: false }) == UNLOCKED_KEY_CTRL_R,
+        spec_classify_unlocked_key(KeyEvent { code: kbd_ps2::UP, ascii: 0u8, mods: 0u8, extended: true }) == UNLOCKED_KEY_UP,
+        spec_classify_unlocked_key(KeyEvent { code: kbd_ps2::END, ascii: 0u8, mods: 0u8, extended: true }) == UNLOCKED_KEY_END,
+        spec_classify_unlocked_key(KeyEvent { code: kbd_ps2::DELETE, ascii: 0u8, mods: 0u8, extended: true }) == UNLOCKED_KEY_DELETE,
 {
+    assert((0u8 & 12u8) == 0u8) by (bit_vector);
+    assert((4u8 & 12u8) == 4u8) by (bit_vector);
 }
 
 } // verus!

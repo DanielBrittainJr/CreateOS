@@ -4650,7 +4650,7 @@ pub fn run_prod_phase6_interactive_oracle(
         if p_ws1 != 0x000A_0D12 || p_card1 != 0x0017_1E28 {
             return Err(format!("Oracle #26 [LOGIN_READY] bad ws={p_ws1:#010x} card={p_card1:#010x}"));
         }
-        dump_shot(&mut writer, &mut reader, "phase8b_01_login_rain_1920x1200.png")?;
+        dump_shot(&mut writer, &mut reader, "phase8c_01_login_1920x1200.png")?;
         pixel_checkpoints += 1;
 
         // Checkpoint 2: Wrong passphrase `"wrong"` + Enter -> AUTH_REJECT fails=1
@@ -4664,7 +4664,6 @@ pub fn run_prod_phase6_interactive_oracle(
         if p_rej != 0x00D8_4A4A || p_ws2 != 0x000A_0D12 {
             return Err(format!("Oracle #26 [AUTH_REJECT] bad reject={p_rej:#010x} ws={p_ws2:#010x}"));
         }
-        dump_shot(&mut writer, &mut reader, "phase8b_02_auth_reject_1920x1200.png")?;
         pixel_checkpoints += 1;
 
         // Checkpoint 3: Valid passphrase `"createos"` + Enter -> UNLOCKED gen=3 (Obsidian Leica theme)
@@ -4681,10 +4680,57 @@ pub fn run_prod_phase6_interactive_oracle(
                 "Oracle #26 [UNLOCKED] bad tab={p_tab3:#010x} c0={p_c0_3:#010x} c6={p_c6_3:#010x}"
             ));
         }
-        dump_shot(&mut writer, &mut reader, "phase8b_03_obsidian_1920x1200.png")?;
         pixel_checkpoints += 1;
 
-        // Checkpoint 4: Live WorkShell commands switching to Dead Space RIG Crimson Steel + Heavy Rain Storm-Glass!
+        // Checkpoint 4: Live Ring-3 Run #1 via WorkShell `"run"` (default GAIN=3 -> scalar=6512, out0=13, out1=28, out2=43)!
+        for k in ["r", "u", "n", "ret"] {
+            send_key(&mut writer, &mut reader, k, 20, 60)?;
+        }
+        let s_run1 = wait_serial("PROD_R3_RUN: OK n=32 ", Duration::from_secs(20))?;
+        let run1_line = s_run1
+            .lines()
+            .find(|l| l.starts_with("PROD_R3_RUN: OK "))
+            .ok_or("Oracle #26 missing PROD_R3_RUN #1 line")?
+            .to_string();
+        if !run1_line.contains("scalar=6512 out0=13 out1=28 out2=43 sha8=") {
+            return Err(format!("Oracle #26 Run #1 mathematical mismatch: `{run1_line}`"));
+        }
+        let sha8_1 = run1_line
+            .split_ascii_whitespace()
+            .find_map(|w| w.strip_prefix("sha8="))
+            .ok_or("Oracle #26 Run #1 missing sha8=")?
+            .to_string();
+        check_bar(&mut writer, &mut reader, "R3_RUN1")?;
+        dump_shot(&mut writer, &mut reader, "phase8c_02_r3_run1_1920x1200.png")?;
+
+        // Checkpoint 5: Live PS/2 Edit inside Editor (`Tab` -> edit `const GAIN = 3;` to `const GAIN = 9;` -> `Ctrl+R`)!
+        send_key(&mut writer, &mut reader, "tab", 25, 80)?;
+        let _ = wait_serial("PROD_SESSION: FOCUS pane=editor", Duration::from_secs(15))?;
+        for k in ["backspace", "backspace", "9", "semicolon"] {
+            send_key(&mut writer, &mut reader, k, 20, 70)?;
+        }
+        send_key(&mut writer, &mut reader, "ctrl-r", 30, 100)?;
+        let s_run2 = wait_serial("scalar=19088 out0=25 out1=70 out2=115 sha8=", Duration::from_secs(20))?;
+        let run2_line = s_run2
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("PROD_R3_RUN: OK "))
+            .ok_or("Oracle #26 missing PROD_R3_RUN #2 line")?
+            .to_string();
+        let sha8_2 = run2_line
+            .split_ascii_whitespace()
+            .find_map(|w| w.strip_prefix("sha8="))
+            .ok_or("Oracle #26 Run #2 missing sha8=")?
+            .to_string();
+        if sha8_2 == sha8_1 || sha8_2.len() != 8 {
+            return Err(format!("Oracle #26 Run #2 sha8 unchanged or invalid: `{sha8_1}` vs `{sha8_2}`"));
+        }
+        check_bar(&mut writer, &mut reader, "R3_RUN2_EDITED")?;
+        dump_shot(&mut writer, &mut reader, "phase8c_03_edited_r3_run2_1920x1200.png")?;
+
+        // Checkpoint 6: Switch back to WorkShell (`Tab`) + Dead Space RIG theme showing edited Ring-3 output!
+        send_key(&mut writer, &mut reader, "tab", 25, 80)?;
+        let _ = wait_serial("PROD_SESSION: FOCUS pane=shell", Duration::from_secs(15))?;
         for k in ["t", "h", "e", "m", "e", "spc", "d", "e", "a", "d", "s", "p", "a", "c", "e", "ret"] {
             send_key(&mut writer, &mut reader, k, 20, 55)?;
         }
@@ -4694,21 +4740,10 @@ pub fn run_prod_phase6_interactive_oracle(
         if p_tab_ds != 0x00C8_3E3B {
             return Err(format!("Oracle #26 [THEME_DEADSPACE] bad tab={p_tab_ds:#010x}"));
         }
-        dump_shot(&mut writer, &mut reader, "phase8b_04_deadspace_1920x1200.png")?;
-
-        for k in ["t", "h", "e", "m", "e", "spc", "r", "a", "i", "n", "ret"] {
-            send_key(&mut writer, &mut reader, k, 20, 55)?;
-        }
-        let _ = wait_serial("PROD_SESSION: THEME name=rain", Duration::from_secs(20))?;
-        check_bar(&mut writer, &mut reader, "THEME_RAIN")?;
-        let p_tab_rn = read_px(&mut writer, &mut reader, tab_pt.0, tab_pt.1)?;
-        if p_tab_rn != 0x007E_A8C8 {
-            return Err(format!("Oracle #26 [THEME_RAIN] bad tab={p_tab_rn:#010x}"));
-        }
-        dump_shot(&mut writer, &mut reader, "phase8b_05_rain_theme_1920x1200.png")?;
+        dump_shot(&mut writer, &mut reader, "phase8c_04_deadspace_r3_1920x1200.png")?;
         pixel_checkpoints += 1;
 
-        // Checkpoint 5: Physical `Super+L` (`meta_l-l`) -> SUPER_L_RELOCKED gen=4
+        // Checkpoint 7: Physical `Super+L` (`meta_l-l`) -> SUPER_L_RELOCKED gen=4 (wipes workspace + editor + Dom 3!)
         send_key(&mut writer, &mut reader, "meta_l-l", 40, 140)?;
         let _ = wait_serial("PROD_SESSION: SUPER_L_RELOCKED gen=4", Duration::from_secs(20))?;
         check_bar(&mut writer, &mut reader, "SUPER_L_RELOCKED")?;
@@ -4716,12 +4751,12 @@ pub fn run_prod_phase6_interactive_oracle(
         let p_tab5 = read_px(&mut writer, &mut reader, tab_pt.0, tab_pt.1)?;
         let p_c6_5 = read_px(&mut writer, &mut reader, caret6_pt.0, caret6_pt.1)?;
         let p_card5 = read_px(&mut writer, &mut reader, card_body.0, card_body.1)?;
-        if p_ws5 != 0x000A_0D12 || p_tab5 != 0x000A_0D12 || p_c6_5 == 0x007E_A8C8 || p_card5 != 0x0017_1E28 {
+        if p_ws5 != 0x000A_0D12 || p_tab5 != 0x000A_0D12 || p_c6_5 == 0x00C8_3E3B || p_card5 != 0x0017_1E28 {
             return Err(format!(
                 "Oracle #26 [SUPER_L_RELOCKED] bad ws={p_ws5:#010x} tab={p_tab5:#010x} c6={p_c6_5:#010x} card={p_card5:#010x}"
             ));
         }
-        dump_shot(&mut writer, &mut reader, "phase8b_06_super_l_relocked_1920x1200.png")?;
+        dump_shot(&mut writer, &mut reader, "phase8c_05_super_l_relocked_1920x1200.png")?;
         pixel_checkpoints += 1;
 
         // Checkpoint 6: Physical `Ctrl+Alt+Delete` -> clean `guest-shutdown` (watch QMP directly so no SHUTDOWN race!)
@@ -4863,7 +4898,7 @@ pub fn run_prod_phase6_interactive_oracle(
     let r0_faults = exceptions.iter().filter(|e| e.cpl == 0 && e.vec < 32).count();
     let r3_syscalls = exceptions.iter().filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80).count();
     let r3_pfs = exceptions.iter().filter(|e| e.cpl == 3 && e.vec == 14).count();
-    if r0_faults != 0 || r3_syscalls < 16 || r3_pfs != 2 {
+    if r0_faults != 0 || r3_syscalls < 18 || r3_pfs != 2 {
         return Err(format!(
             "Oracle #26 TCG counts bad: r0_faults={r0_faults} r3_syscalls={r3_syscalls} r3_pfs={r3_pfs}\n{serial}"
         ));

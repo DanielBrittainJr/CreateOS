@@ -31,8 +31,10 @@ extern crate tpm2_aem;
 extern crate vtd_nvme_rw;
 
 pub mod boot;
+pub mod edit_buf_v2;
 pub mod glyphs_v2;
 pub mod nvme_probe;
+pub mod r3_jit_v2;
 pub mod spring_v2;
 pub mod surface_v2;
 pub mod vault_probe;

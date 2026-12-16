@@ -15,6 +15,7 @@
 use kernel_hal::types::ProdRuntime;
 use prod_display_v2::{DisplayRect, TRUSTED_BAR_H};
 
+use crate::edit_buf_v2::EditBuf;
 use crate::glyphs_v2::{blend4, glyph_alpha4, GLYPH_H, GLYPH_W};
 use crate::spring_v2::{crit_damp_progress_q16, MotionMode};
 
@@ -162,10 +163,18 @@ pub struct LockViewInfo {
     pub art_seed: u32,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum FocusPane {
+    WorkShell,
+    Editor,
+}
+
 #[derive(Copy, Clone)]
 pub struct WorkViewInfo {
     pub theme: ThemeId,
     pub motion: MotionMode,
+    pub focus: FocusPane,
+    pub last_run_err: bool,
     pub tpm_aem_verified: bool,
     pub tpm_crb_ready: bool,
     pub vtd_units: u32,
@@ -273,10 +282,9 @@ impl ShellLog {
         let mut kbuf = [0u8; 48];
         let klen = build_pill_u64(b"PASS  KSTACK ", info.kstack_hwm, b" B <= 8600 B | SUPER+L ARMED", &mut kbuf);
         self.push(COL_SAGE, &kbuf[..klen]);
-        self.push(COL_IVORY, b"createos$ run engine.block");
-        self.push(COL_SAGE, b"PASS  compile 184 us | run 62 us | scalar 4096");
-        self.push(COL_IVORY, b"out[0..8] = [0, 14, 29, 41, 58, 72, 95, 118]");
-        self.push(COL_DIM, b"try: help | status | theme rain|deadspace|obsidian");
+        self.push(COL_MUTED, b"READY Dom 3 Ring-3 JIT (U_RX + W^X + own CR3)");
+        self.push(COL_DIM, b"cmds: run | edit | reset | theme rain|deadspace|obsidian");
+        self.push(COL_DIM, b"keys: Tab switch pane | Ctrl+R compile & run in Ring-3");
     }
 }
 
@@ -407,7 +415,7 @@ fn hash2d(x: u32, y: u32, seed: u32) -> u32 {
     h ^ (h >> 16)
 }
 
-#[inline(always)]
+#[inline(never)]
 fn draw_text_into_strip(
     strip: &mut [u32],
     sx0: usize,
@@ -996,60 +1004,70 @@ pub fn paint_lock_card(rt: &ProdRuntime, card: DisplayRect, info: LockViewInfo) 
 // 3. Unlocked 3-Pane Workstation (`Obsidian` / `Rain` / `DeadSpace`, Q16 Reveal)
 // ===========================================================================
 
-const CODE_LINES: [&[u8]; 32] = [
-    b"// Verified 16x16x4 spatial grid (Ring-3 Dom 3)",
-    b"const N = 4096;",
-    b"table px: i64[N];",
-    b"table py: i64[N];",
-    b"table pz: i64[N];",
-    b"table vx: i64[N];",
-    b"table vy: i64[N];",
-    b"table vz: i64[N];",
-    b"table hp: i64[N];",
-    b"input hits: u32[1024];",
-    b"input damage: i64[1024];",
-    b"output cell_offsets: u32[1024];",
-    b"output draw_list: u32[N];",
-    b"output depth: u32[N];",
-    b"",
-    b"beat CreateEngine {",
-    b"    {",
-    b"        let losses: i64[N] = fill(0);",
-    b"        scatter_add(losses, hits, damage);",
-    b"        hp = hp - losses;",
-    b"        hp = max(hp, 0);",
-    b"    }",
-    b"    for each unit in px {",
-    b"        px = px + vx;",
-    b"        py = py + vy;",
-    b"        pz = pz + vz;",
-    b"    }",
-    b"    let ids: u32[N] = iota();",
-    b"    let cell: u32[N] = u32(pz);",
-    b"    cell = (cell & 3) << 4;",
-    b"    draw_list = u32(py);",
-    b"}",
-];
-
 fn line_color_for_code(line: &[u8], pal: ThemePalette) -> u32 {
-    if line.len() >= 2 && line[0] == b'/' && line[1] == b'/' {
+    let mut s = line;
+    while !s.is_empty() && (s[0] == b' ' || s[0] == b'\t') {
+        s = &s[1..];
+    }
+    if s.len() >= 2 && s[0] == b'/' && s[1] == b'/' {
         return COL_DIM;
     }
-    if line.starts_with(b"const ")
-        || line.starts_with(b"table ")
-        || line.starts_with(b"input ")
-        || line.starts_with(b"output ")
-        || line.starts_with(b"beat ")
-    {
+    if s.starts_with(b"const ") || s.starts_with(b"beat ") || s == b"}" {
         return pal.accent;
     }
-    if line.starts_with(b"    for ") || line.starts_with(b"        let ") || line.starts_with(b"    let ") {
+    if s.starts_with(b"out ") || s.starts_with(b"out=") {
         return pal.accent_alt;
     }
-    if line.starts_with(b"        scatter_add") || line.starts_with(b"        hp = max") {
+    if s.starts_with(b"hp = max") || s.starts_with(b"hp = min") {
         return COL_SAGE;
     }
     COL_IVORY
+}
+
+fn build_editor_status(edit: &EditBuf, focus: FocusPane, out: &mut [u8; 56]) -> usize {
+    let mut k = 0usize;
+    let pfx: &[u8] = if focus == FocusPane::Editor {
+        b"EDITOR FOCUSED | LN "
+    } else {
+        b"RING-3 DOM 3 | LN "
+    };
+    let mut i = 0usize;
+    while i < pfx.len() && k < 56 {
+        out[k] = pfx[i];
+        k += 1;
+        i += 1;
+    }
+    let ln = edit.cur_line + 1;
+    if k + 2 <= 56 {
+        out[k] = b'0' + (ln / 10) as u8;
+        out[k + 1] = b'0' + (ln % 10) as u8;
+        k += 2;
+    }
+    let mid = b" COL ";
+    i = 0;
+    while i < mid.len() && k < 56 {
+        out[k] = mid[i];
+        k += 1;
+        i += 1;
+    }
+    let col = edit.cur_col + 1;
+    if k + 2 <= 56 {
+        out[k] = b'0' + (col / 10) as u8;
+        out[k + 1] = b'0' + (col % 10) as u8;
+        k += 2;
+    }
+    let sfx: &[u8] = if focus == FocusPane::Editor {
+        b" | TAB:SHELL | CTRL+R:RUN"
+    } else {
+        b" | TAB:EDIT | CTRL+R:RUN"
+    };
+    i = 0;
+    while i < sfx.len() && k < 56 {
+        out[k] = sfx[i];
+        k += 1;
+        i += 1;
+    }
+    k
 }
 
 // Viewport droplets for `ThemeId::Rain` (12 realistic drops on the viewport glass)
@@ -1196,10 +1214,230 @@ fn eval_viewport_pixel(
 }
 
 #[inline(never)]
+fn fill_editor_span(
+    strip: &mut [u32],
+    x0: usize,
+    y: usize,
+    left: RectU,
+    pal: ThemePalette,
+    focus: FocusPane,
+    edit: &EditBuf,
+    ed_stat: &[u8],
+) {
+    let hdr_h = 34usize;
+    let row_h = if left.h >= 960 { 28usize } else { 20usize };
+    let run_pill_w = 132usize;
+    let ly = y - left.y;
+    let ed_bd = if focus == FocusPane::Editor { pal.accent } else { pal.border };
+    let n = strip.len();
+
+    let mut i = 0usize;
+    while i < n {
+        let x = x0 + i;
+        if x >= left.x && x < left.x1() {
+            let lx = x - left.x;
+            let col = if ly == 0 {
+                if focus == FocusPane::Editor { pal.accent } else { pal.spec }
+            } else if ly == left.h - 1 || lx == 0 || lx == left.w - 1 {
+                ed_bd
+            } else if ly < hdr_h {
+                let base_h = lerp_rgb(pal.hdr_top, pal.hdr_bot, ((ly * 256) / hdr_h) as u32);
+                let brush = (((hash2d(ly as u32, (lx >> 4) as u32, 0x4D37) & 3) as i32) - 1) * pal.brushed_amp;
+                let hdr_base = add_rgb(base_h, brush, brush, brush);
+                if ly <= 2 && lx >= 10 && lx < 166 {
+                    pal.accent
+                } else if ly == hdr_h - 1 {
+                    pal.border
+                } else if lx >= left.w.saturating_sub(run_pill_w + 12)
+                    && lx < left.w.saturating_sub(12)
+                    && ly >= 6
+                    && ly < hdr_h - 6
+                {
+                    let pe = ly == 6
+                        || ly == hdr_h - 7
+                        || lx == left.w.saturating_sub(run_pill_w + 12)
+                        || lx == left.w.saturating_sub(13);
+                    if pe { pal.pill_bd } else { pal.pill_bg }
+                } else if pal.rivets
+                    && (ly == 16 || ly == 17)
+                    && ((lx == 5 || lx == 6) || (lx + 6 == left.w || lx + 7 == left.w))
+                {
+                    pal.spec
+                } else {
+                    hdr_base
+                }
+            } else if ly >= left.h.saturating_sub(28) {
+                if ly == left.h.saturating_sub(28) { pal.border } else { pal.status_bg }
+            } else if lx == 46 {
+                pal.gutter_line
+            } else if ly >= hdr_h + 12 && ly < left.h.saturating_sub(32) {
+                let lidx = (ly - (hdr_h + 12)) / row_h;
+                if edit.err_line != 0 && lidx + 1 == edit.err_line {
+                    0x0030_1416
+                } else if focus == FocusPane::Editor && lidx == edit.cur_line {
+                    lerp_rgb(pal.pane_bg, pal.hdr_top, 110)
+                } else {
+                    pal.pane_bg
+                }
+            } else {
+                pal.pane_bg
+            };
+            strip[i] = col;
+        }
+        i += 1;
+    }
+
+    if y < left.y + hdr_h {
+        let fname: &[u8] = if edit.dirty { b"engine.block*" } else { b"engine.block" };
+        draw_text_into_strip(strip, x0, y, left.x + 22, left.y + 8, fname, COL_IVORY);
+        let focus_tag: &[u8] = if focus == FocusPane::Editor { b"[EDITING]" } else { b"TAB: EDIT" };
+        let focus_fg = if focus == FocusPane::Editor { pal.accent } else { COL_MUTED };
+        draw_text_into_strip(strip, x0, y, left.x + 184, left.y + 8, focus_tag, focus_fg);
+        draw_text_into_strip(strip, x0, y, left.x1().saturating_sub(run_pill_w - 4), left.y + 8, b"CTRL+R RUN", pal.accent);
+    } else if y >= left.y1().saturating_sub(26) {
+        draw_text_into_strip(
+            strip,
+            x0,
+            y,
+            left.x + 16,
+            left.y1().saturating_sub(22),
+            ed_stat,
+            if focus == FocusPane::Editor { pal.accent } else { COL_MUTED },
+        );
+    } else if y >= left.y + hdr_h + 12 && y < left.y1().saturating_sub(32) {
+        let rel = y - (left.y + hdr_h + 12);
+        let lidx = rel / row_h;
+        if lidx < edit.line_count {
+            let row_y = left.y + hdr_h + 12 + lidx * row_h;
+            let mut ln = [b' ', b' '];
+            let num = lidx + 1;
+            ln[0] = b'0' + (num / 10) as u8;
+            ln[1] = b'0' + (num % 10) as u8;
+            let ln_fg = if focus == FocusPane::Editor && lidx == edit.cur_line { pal.accent } else { COL_DIM };
+            draw_text_into_strip(strip, x0, y, left.x + 14, row_y, &ln, ln_fg);
+            let code = edit.lines[lidx].as_bytes();
+            let col = if edit.err_line != 0 && lidx + 1 == edit.err_line {
+                COL_WHITE
+            } else {
+                line_color_for_code(code, pal)
+            };
+            draw_text_into_strip(strip, x0, y, left.x + 58, row_y, code, col);
+            if focus == FocusPane::Editor && lidx == edit.cur_line && y >= row_y + 1 && y < row_y + GLYPH_H - 1 {
+                let cx = left.x + 58 + edit.cur_col * GLYPH_W;
+                let mut p = 0usize;
+                while p < n {
+                    let px = x0 + p;
+                    if px >= cx && px < cx + 9 {
+                        strip[p] = pal.accent;
+                    }
+                    p += 1;
+                }
+                if edit.cur_col < code.len() {
+                    draw_text_into_strip(strip, x0, y, cx, row_y, &code[edit.cur_col..edit.cur_col + 1], pal.pane_bg);
+                }
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn fill_shell_span(
+    strip: &mut [u32],
+    x0: usize,
+    y: usize,
+    shell: RectU,
+    pal: ThemePalette,
+    focus: FocusPane,
+    last_run_err: bool,
+    shell_log: &ShellLog,
+    typed_cmd: &[u8],
+) {
+    let hdr_h = 34usize;
+    let ly = y - shell.y;
+    let sh_bd = if focus == FocusPane::WorkShell { pal.accent } else { pal.border };
+    let n = strip.len();
+
+    let mut i = 0usize;
+    while i < n {
+        let x = x0 + i;
+        if x >= shell.x && x < shell.x1() {
+            let lx = x - shell.x;
+            let col = if ly == 0 {
+                if focus == FocusPane::WorkShell { pal.accent } else { pal.spec }
+            } else if ly == shell.h - 1 || lx == 0 || lx == shell.w - 1 {
+                sh_bd
+            } else if ly < hdr_h {
+                let base_h = lerp_rgb(pal.hdr_top, pal.hdr_bot, ((ly * 256) / hdr_h) as u32);
+                let brush = (((hash2d(ly as u32, (lx >> 4) as u32, 0x4D3B) & 3) as i32) - 1) * pal.brushed_amp;
+                if ly == hdr_h - 1 {
+                    pal.border
+                } else if pal.rivets
+                    && (ly == 16 || ly == 17)
+                    && ((lx == 5 || lx == 6) || (lx + 6 == shell.w || lx + 7 == shell.w))
+                {
+                    pal.spec
+                } else {
+                    add_rgb(base_h, brush, brush, brush)
+                }
+            } else {
+                pal.shell_bg
+            };
+            strip[i] = col;
+        }
+        i += 1;
+    }
+
+    if y < shell.y + hdr_h {
+        let sh_title: &[u8] = if focus == FocusPane::WorkShell { b"WORKSHELL [ACTIVE]" } else { b"WORKSHELL" };
+        draw_text_into_strip(strip, x0, y, shell.x + 16, shell.y + 8, sh_title, COL_IVORY);
+        let st_txt: &[u8] = if last_run_err { b"ERR" } else { b"PASS" };
+        let st_fg = if last_run_err { COL_REJECT_BG } else { COL_SAGE };
+        draw_text_into_strip(strip, x0, y, shell.x1().saturating_sub(62), shell.y + 8, st_txt, st_fg);
+    } else if y >= shell.y + hdr_h + 14 && y < shell.y1().saturating_sub(10) {
+        let sy0 = shell.y + hdr_h + 14;
+        let sx = shell.x + 18;
+        let rh = if shell.h >= 420 { 28usize } else { 22usize };
+        let mut li = 0usize;
+        while li < shell_log.count {
+            let row_y = sy0 + li * rh;
+            if y >= row_y && y < row_y + GLYPH_H {
+                let sl = &shell_log.lines[li];
+                let txt = &sl.buf[..sl.len as usize];
+                if txt.starts_with(b"createos$ ") {
+                    draw_text_into_strip(strip, x0, y, sx, row_y, b"createos$ ", pal.accent);
+                    draw_text_into_strip(strip, x0, y, sx + 100, row_y, &txt[10..], COL_IVORY);
+                } else {
+                    draw_text_into_strip(strip, x0, y, sx, row_y, txt, sl.color);
+                }
+            }
+            li += 1;
+        }
+        let py = sy0 + rh * 10;
+        if y >= py && y < py + GLYPH_H {
+            draw_text_into_strip(strip, x0, y, sx, py, b"createos$ ", pal.accent);
+            draw_text_into_strip(strip, x0, y, sx + 100, py, typed_cmd, COL_IVORY);
+            let caret_x = sx + 100 + typed_cmd.len() * GLYPH_W + 2;
+            if y >= py + 2 && y < py + GLYPH_H - 2 {
+                let caret_col = if focus == FocusPane::WorkShell { pal.accent } else { pal.border };
+                let mut p = 0usize;
+                while p < n {
+                    let px = x0 + p;
+                    if px >= caret_x && px < caret_x + 9 {
+                        strip[p] = caret_col;
+                    }
+                    p += 1;
+                }
+            }
+        }
+    }
+}
+
+#[inline(never)]
 fn paint_workstation_rows(
     rt: &ProdRuntime,
     lay: PaneLayout,
     info: WorkViewInfo,
+    edit: &EditBuf,
     shell_log: &ShellLog,
     typed_cmd: &[u8],
     y_start: usize,
@@ -1209,16 +1447,18 @@ fn paint_workstation_rows(
     let pal = theme_palette(info.theme);
     let hdr_h = 34usize;
     let vp_badge: &[u8] = match info.theme {
-        ThemeId::Obsidian => b"VERIFIED Q16 | 4096 UNITS",
+        ThemeId::Obsidian => b"VERIFIED Q16 | DOM 3 JIT",
         ThemeId::Rain => b"RAIN OPTICS | Q16 GLASS",
         ThemeId::DeadSpace => b"RIG TELEMETRY | ZERO SIMD",
     };
-    let vp_pill_w = vp_badge.len() * GLYPH_W + 28; // clean balanced padding on both sides!
+    let vp_pill_w = vp_badge.len() * GLYPH_W + 28;
     let vp_title: &[u8] = match info.theme {
         ThemeId::Obsidian => b"BLACK HOLE",
         ThemeId::Rain => b"STORM VIEWPORT",
         ThemeId::DeadSpace => b"RIG OPTICAL CORE",
     };
+    let mut ed_stat = [0u8; 56];
+    let ed_stat_len = build_editor_status(edit, info.focus, &mut ed_stat);
 
     let mut strip = [0u32; STRIP_W];
     let mut y = y_start;
@@ -1226,59 +1466,12 @@ fn paint_workstation_rows(
         let mut x0 = 0usize;
         while x0 < lay.sw {
             let n = (lay.sw - x0).min(STRIP_W);
+            let x1 = x0 + n;
             let mut i = 0usize;
             while i < n {
                 let x = x0 + i;
                 let mut col = pal.work_bg;
-
-                // Left pane: Verified Block Editor (`engine.block`)
-                if x >= lay.left.x && x < lay.left.x1() && y >= lay.left.y && y < lay.left.y1() {
-                    let lx = x - lay.left.x;
-                    let ly = y - lay.left.y;
-                    if ly == 0 {
-                        col = pal.spec;
-                    } else if ly == lay.left.h - 1 || lx == 0 || lx == lay.left.w - 1 {
-                        col = pal.border;
-                    } else if ly < hdr_h {
-                        let base_h = lerp_rgb(pal.hdr_top, pal.hdr_bot, ((ly * 256) / hdr_h) as u32);
-                        let brush = (((hash2d(ly as u32, (lx >> 4) as u32, 0x4D37) & 3) as i32) - 1) * pal.brushed_amp;
-                        let hdr_base = add_rgb(base_h, brush, brush, brush);
-                        if ly <= 2 && lx >= 10 && lx < 166 {
-                            col = pal.accent;
-                        } else if ly == hdr_h - 1 {
-                            col = pal.border;
-                        } else if lx >= lay.left.w.saturating_sub(112)
-                            && lx < lay.left.w.saturating_sub(12)
-                            && ly >= 6
-                            && ly < hdr_h - 6
-                        {
-                            let pe = ly == 6
-                                || ly == hdr_h - 7
-                                || lx == lay.left.w.saturating_sub(112)
-                                || lx == lay.left.w.saturating_sub(13);
-                            col = if pe { pal.pill_bd } else { pal.pill_bg };
-                        } else if pal.rivets
-                            && (ly == 16 || ly == 17)
-                            && ((lx == 5 || lx == 6) || (lx + 6 == lay.left.w || lx + 7 == lay.left.w))
-                        {
-                            col = pal.spec;
-                        } else {
-                            col = hdr_base;
-                        }
-                    } else if ly >= lay.left.h.saturating_sub(28) {
-                        col = if ly == lay.left.h.saturating_sub(28) {
-                            pal.border
-                        } else {
-                            pal.status_bg
-                        };
-                    } else if lx == 46 {
-                        col = pal.gutter_line;
-                    } else {
-                        col = pal.pane_bg;
-                    }
-                }
-                // Top-Right pane: Procedural Physics Viewport
-                else if x >= lay.vp.x && x < lay.vp.x1() && y >= lay.vp.y && y < lay.vp.y1() {
+                if x >= lay.vp.x && x < lay.vp.x1() && y >= lay.vp.y && y < lay.vp.y1() {
                     let lx = x - lay.vp.x;
                     let ly = y - lay.vp.y;
                     if ly == 0 {
@@ -1309,154 +1502,25 @@ fn paint_workstation_rows(
                                 || lx == 15 + vp_pill_w
                                 || ly == lay.vp.h.saturating_sub(42)
                                 || ly == lay.vp.h.saturating_sub(15);
-                            col = if pe {
-                                pal.spec
-                            } else {
-                                lerp_rgb(col, pal.shell_bg, 200)
-                            };
+                            col = if pe { pal.spec } else { lerp_rgb(col, pal.shell_bg, 200) };
                         }
-                    }
-                }
-                // Bottom-Right pane: Live Interactive WorkShell
-                else if x >= lay.shell.x && x < lay.shell.x1() && y >= lay.shell.y && y < lay.shell.y1() {
-                    let lx = x - lay.shell.x;
-                    let ly = y - lay.shell.y;
-                    if ly == 0 {
-                        col = pal.spec;
-                    } else if ly == lay.shell.h - 1 || lx == 0 || lx == lay.shell.w - 1 {
-                        col = pal.border;
-                    } else if ly < hdr_h {
-                        let base_h = lerp_rgb(pal.hdr_top, pal.hdr_bot, ((ly * 256) / hdr_h) as u32);
-                        let brush = (((hash2d(ly as u32, (lx >> 4) as u32, 0x4D3B) & 3) as i32) - 1) * pal.brushed_amp;
-                        col = if ly == hdr_h - 1 {
-                            pal.border
-                        } else if pal.rivets
-                            && (ly == 16 || ly == 17)
-                            && ((lx == 5 || lx == 6) || (lx + 6 == lay.shell.w || lx + 7 == lay.shell.w))
-                        {
-                            pal.spec
-                        } else {
-                            add_rgb(base_h, brush, brush, brush)
-                        };
-                    } else {
-                        col = pal.shell_bg;
                     }
                 }
                 strip[i] = col;
                 i += 1;
             }
 
-            // Left pane header, code & status text
-            if y >= lay.left.y && y < lay.left.y + hdr_h {
-                draw_text_into_strip(&mut strip[..n], x0, y, lay.left.x + 22, lay.left.y + 8, b"engine.block", COL_IVORY);
-                draw_text_into_strip(&mut strip[..n], x0, y, lay.left.x + 184, lay.left.y + 8, b"lock_art.block", COL_MUTED);
-                draw_text_into_strip(
-                    &mut strip[..n],
-                    x0,
-                    y,
-                    lay.left.x1().saturating_sub(96),
-                    lay.left.y + 8,
-                    b"F5 RUN",
-                    pal.accent,
-                );
-            } else if y >= lay.left.y1().saturating_sub(26) && y < lay.left.y1() {
-                draw_text_into_strip(
-                    &mut strip[..n],
-                    x0,
-                    y,
-                    lay.left.x + 16,
-                    lay.left.y1().saturating_sub(22),
-                    b"RING-3 DOM 3 | VERIFIED BLOCK IR | W^X SEALED",
-                    COL_MUTED,
-                );
-            } else if y >= lay.left.y + hdr_h + 12 && y < lay.left.y1().saturating_sub(32) {
-                let row_h = if lay.left.h >= 960 { 28usize } else { 20usize };
-                let rel = y - (lay.left.y + hdr_h + 12);
-                let lidx = rel / row_h;
-                if lidx < CODE_LINES.len() {
-                    let row_y = lay.left.y + hdr_h + 12 + lidx * row_h;
-                    let mut ln = [b' ', b' '];
-                    let num = lidx + 1;
-                    ln[0] = b'0' + (num / 10) as u8;
-                    ln[1] = b'0' + (num % 10) as u8;
-                    draw_text_into_strip(&mut strip[..n], x0, y, lay.left.x + 14, row_y, &ln, COL_DIM);
-                    let code = CODE_LINES[lidx];
-                    let col = line_color_for_code(code, pal);
-                    draw_text_into_strip(&mut strip[..n], x0, y, lay.left.x + 58, row_y, code, col);
-                }
+            if y >= lay.left.y && y < lay.left.y1() && x1 > lay.left.x && x0 < lay.left.x1() {
+                fill_editor_span(&mut strip[..n], x0, y, lay.left, pal, info.focus, edit, &ed_stat[..ed_stat_len]);
             }
-
-            // Viewport pane header & balanced badge text
             if y >= lay.vp.y && y < lay.vp.y + hdr_h {
                 draw_text_into_strip(&mut strip[..n], x0, y, lay.vp.x + 16, lay.vp.y + 8, vp_title, COL_IVORY);
-                draw_text_into_strip(
-                    &mut strip[..n],
-                    x0,
-                    y,
-                    lay.vp.x1().saturating_sub(270),
-                    lay.vp.y + 8,
-                    b"RING-3 OPTICAL SIM | 0 SIMD",
-                    COL_MUTED,
-                );
+                draw_text_into_strip(&mut strip[..n], x0, y, lay.vp.x1().saturating_sub(270), lay.vp.y + 8, b"RING-3 OPTICAL SIM | 0 SIMD", COL_MUTED);
             } else if y >= lay.vp.y1().saturating_sub(40) && y < lay.vp.y1().saturating_sub(14) {
-                draw_text_into_strip(
-                    &mut strip[..n],
-                    x0,
-                    y,
-                    lay.vp.x + 30,
-                    lay.vp.y1().saturating_sub(37),
-                    vp_badge,
-                    COL_IVORY,
-                );
+                draw_text_into_strip(&mut strip[..n], x0, y, lay.vp.x + 30, lay.vp.y1().saturating_sub(37), vp_badge, COL_IVORY);
             }
-
-            // Shell pane header & scrollable live history + prompt
-            if y >= lay.shell.y && y < lay.shell.y + hdr_h {
-                draw_text_into_strip(&mut strip[..n], x0, y, lay.shell.x + 16, lay.shell.y + 8, b"WORKSHELL", COL_IVORY);
-                draw_text_into_strip(
-                    &mut strip[..n],
-                    x0,
-                    y,
-                    lay.shell.x1().saturating_sub(62),
-                    lay.shell.y + 8,
-                    b"PASS",
-                    COL_SAGE,
-                );
-            } else if y >= lay.shell.y + hdr_h + 14 && y < lay.shell.y1().saturating_sub(10) {
-                let sy0 = lay.shell.y + hdr_h + 14;
-                let sx = lay.shell.x + 18;
-                let rh = if lay.shell.h >= 420 { 28usize } else { 22usize };
-                let mut li = 0usize;
-                while li < shell_log.count {
-                    let ly = sy0 + li * rh;
-                    if y >= ly && y < ly + GLYPH_H {
-                        let sl = &shell_log.lines[li];
-                        let txt = &sl.buf[..sl.len as usize];
-                        if txt.starts_with(b"createos$ ") {
-                            draw_text_into_strip(&mut strip[..n], x0, y, sx, ly, b"createos$ ", pal.accent);
-                            draw_text_into_strip(&mut strip[..n], x0, y, sx + 100, ly, &txt[10..], COL_IVORY);
-                        } else {
-                            draw_text_into_strip(&mut strip[..n], x0, y, sx, ly, txt, sl.color);
-                        }
-                    }
-                    li += 1;
-                }
-                let py = sy0 + rh * 10;
-                if y >= py && y < py + GLYPH_H {
-                    draw_text_into_strip(&mut strip[..n], x0, y, sx, py, b"createos$ ", pal.accent);
-                    draw_text_into_strip(&mut strip[..n], x0, y, sx + 100, py, typed_cmd, COL_IVORY);
-                    let caret_x = sx + 100 + typed_cmd.len() * GLYPH_W + 2;
-                    if y >= py + 2 && y < py + GLYPH_H - 2 {
-                        let mut p = 0usize;
-                        while p < n {
-                            let px = x0 + p;
-                            if px >= caret_x && px < caret_x + 9 {
-                                strip[p] = pal.accent;
-                            }
-                            p += 1;
-                        }
-                    }
-                }
+            if y >= lay.shell.y && y < lay.shell.y1() && x1 > lay.shell.x && x0 < lay.shell.x1() {
+                fill_shell_span(&mut strip[..n], x0, y, lay.shell, pal, info.focus, info.last_run_err, shell_log, typed_cmd);
             }
 
             let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
@@ -1473,6 +1537,7 @@ fn paint_workstation_rows(
 pub fn paint_unlocked_workstation(
     rt: &ProdRuntime,
     info: WorkViewInfo,
+    edit: &EditBuf,
     shell_log: &ShellLog,
     typed_cmd: &[u8],
 ) {
@@ -1490,12 +1555,11 @@ pub fn paint_unlocked_workstation(
     );
 
     if info.motion == MotionMode::Off {
-        paint_workstation_rows(rt, lay, info, shell_log, typed_cmd, top, lay.sh, &vp_drops);
+        paint_workstation_rows(rt, lay, info, edit, shell_log, typed_cmd, top, lay.sh, &vp_drops);
         rt.flush_prod_fb();
         return;
     }
 
-    // Zero-overdraw critically damped Q16 vertical curtain reveal (`zeta = 1`, zero overshoot!)
     let span = lay.sh.saturating_sub(top);
     let steps = 6u32;
     let mut prev_y = top;
@@ -1508,7 +1572,7 @@ pub fn paint_unlocked_workstation(
             top + (((span as u64) * (q as u64)) >> 16) as usize
         };
         if next_y > prev_y {
-            paint_workstation_rows(rt, lay, info, shell_log, typed_cmd, prev_y, next_y, &vp_drops);
+            paint_workstation_rows(rt, lay, info, edit, shell_log, typed_cmd, prev_y, next_y, &vp_drops);
             rt.flush_prod_fb();
             prev_y = next_y;
         }
@@ -1516,67 +1580,54 @@ pub fn paint_unlocked_workstation(
     }
 }
 
-/// Fast partial repaint of ONLY the WorkShell history & prompt body (`< 6 ms` on command!).
+/// Fast partial repaint of ONLY the Left Live Editor pane (`< 5 ms` per keystroke!).
+#[inline(never)]
+pub fn paint_editor_pane(
+    rt: &ProdRuntime,
+    theme: ThemeId,
+    focus: FocusPane,
+    edit: &EditBuf,
+) {
+    let lay = compute_pane_layout(rt.info().gop.h_res, rt.info().gop.v_res);
+    let pal = theme_palette(theme);
+    let mut ed_stat = [0u8; 56];
+    let ed_stat_len = build_editor_status(edit, focus, &mut ed_stat);
+
+    let mut strip = [0u32; STRIP_W];
+    let mut y = lay.left.y;
+    while y < lay.left.y1() {
+        let mut x0 = lay.left.x;
+        while x0 < lay.left.x1() {
+            let n = (lay.left.x1() - x0).min(STRIP_W);
+            fill_editor_span(&mut strip[..n], x0, y, lay.left, pal, focus, edit, &ed_stat[..ed_stat_len]);
+            let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
+            x0 += n;
+        }
+        y += 1;
+    }
+    rt.flush_prod_fb();
+}
+
+/// Fast partial repaint of ONLY the WorkShell header, history & prompt body (`< 6 ms`!).
 #[inline(never)]
 pub fn paint_shell_body(
     rt: &ProdRuntime,
     theme: ThemeId,
+    focus: FocusPane,
+    last_run_err: bool,
     shell_log: &ShellLog,
     typed_cmd: &[u8],
 ) {
     let lay = compute_pane_layout(rt.info().gop.h_res, rt.info().gop.v_res);
     let pal = theme_palette(theme);
-    let hdr_h = 34usize;
-    let rx0 = lay.shell.x + 2;
-    let rx1 = lay.shell.x1().saturating_sub(2);
-    let ry0 = lay.shell.y + hdr_h + 2;
-    let ry1 = lay.shell.y1().saturating_sub(2);
-    let sy0 = lay.shell.y + hdr_h + 14;
-    let sx = lay.shell.x + 18;
-    let rh = if lay.shell.h >= 420 { 28usize } else { 22usize };
-    let py = sy0 + rh * 10;
-    let caret_x = sx + 100 + typed_cmd.len() * GLYPH_W + 2;
 
     let mut strip = [0u32; STRIP_W];
-    let mut y = ry0;
-    while y < ry1 {
-        let mut x0 = rx0;
-        while x0 < rx1 {
-            let n = (rx1 - x0).min(STRIP_W);
-            let mut i = 0usize;
-            while i < n {
-                strip[i] = pal.shell_bg;
-                i += 1;
-            }
-            let mut li = 0usize;
-            while li < shell_log.count {
-                let ly = sy0 + li * rh;
-                if y >= ly && y < ly + GLYPH_H {
-                    let sl = &shell_log.lines[li];
-                    let txt = &sl.buf[..sl.len as usize];
-                    if txt.starts_with(b"createos$ ") {
-                        draw_text_into_strip(&mut strip[..n], x0, y, sx, ly, b"createos$ ", pal.accent);
-                        draw_text_into_strip(&mut strip[..n], x0, y, sx + 100, ly, &txt[10..], COL_IVORY);
-                    } else {
-                        draw_text_into_strip(&mut strip[..n], x0, y, sx, ly, txt, sl.color);
-                    }
-                }
-                li += 1;
-            }
-            if y >= py && y < py + GLYPH_H {
-                draw_text_into_strip(&mut strip[..n], x0, y, sx, py, b"createos$ ", pal.accent);
-                draw_text_into_strip(&mut strip[..n], x0, y, sx + 100, py, typed_cmd, COL_IVORY);
-                if y >= py + 2 && y < py + GLYPH_H - 2 {
-                    let mut p = 0usize;
-                    while p < n {
-                        let px = x0 + p;
-                        if px >= caret_x && px < caret_x + 9 {
-                            strip[p] = pal.accent;
-                        }
-                        p += 1;
-                    }
-                }
-            }
+    let mut y = lay.shell.y;
+    while y < lay.shell.y1() {
+        let mut x0 = lay.shell.x;
+        while x0 < lay.shell.x1() {
+            let n = (lay.shell.x1() - x0).min(STRIP_W);
+            fill_shell_span(&mut strip[..n], x0, y, lay.shell, pal, focus, last_run_err, shell_log, typed_cmd);
             let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
             x0 += n;
         }

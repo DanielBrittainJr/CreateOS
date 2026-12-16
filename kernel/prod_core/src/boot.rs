@@ -540,6 +540,8 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> kernel_hal::tpm2::Tpm2Ae
     log_dec(trep.crb_ready as u64);
     log_str(" pcr_ok=");
     log_dec(trep.pcr_read_ok as u64);
+    log_str(" crb_stage=");
+    log_dec(trep.crb_fail_stage as u64);
     log_str("\n");
 
     // --- 1b. Phase 3 Layer-0 `DisplayGate` + Ring-3 `Dom 2` (`LockArt`, `Membrane 1`) ---
@@ -1200,10 +1202,21 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     let vtd_r = rt.vtd_report();
     let b0: u8 = 0xFF;
     let b1: u8 = (((vtd_r.units & 0x0F) << 4) | ((vtd_r.vtd_ro_pages as u32) & 0x0F)) as u8;
+    let tpm_low5: u8 = if trep.crb_method_valid && !trep.crb_ready {
+        let bucket: u8 = match trep.crb_fail_stage {
+            1 | 2 => 1, // Locality 0 grant or cmdReady failed
+            3 => 2,     // hw cmd_pa/rsp_pa outside [0xFED4_0000, 0xFED4_5000)
+            4 | 5 | 6 => 3, // CRB_CTRL_START timeout, resp bounds, or non-zero GetCap RC
+            _ => 0,
+        };
+        (bucket << 3) | 7
+    } else {
+        (rt.info().tpm2_start_method as u8) & 0x1F
+    };
     let b2: u8 = ((trep.acpi_present as u8) << 7)
         | ((trep.crb_ready as u8) << 6)
         | ((trep.pcr_read_ok as u8) << 5)
-        | ((rt.info().tpm2_start_method as u8) & 0x1F);
+        | tpm_low5;
     let b3: u8 = ((nrep.present as u8) << 7)
         | ((nrep.read_only_mode as u8) << 6)
         | ((nrep.shutdown_ok as u8) << 5)

@@ -340,7 +340,19 @@ impl ProdSessionState {
                         }
                         SessionUiAction::RepaintStudioWorkspace(ch)
                     }
-                    _ => SessionUiAction::NoAction,
+                    SessionKeyCmd::Backspace => {
+                        if self.studio_draws < u64::MAX {
+                            self.studio_draws = self.studio_draws + 1u64;
+                        }
+                        SessionUiAction::RepaintStudioWorkspace(8u8)
+                    }
+                    SessionKeyCmd::Submit => {
+                        if self.studio_draws < u64::MAX {
+                            self.studio_draws = self.studio_draws + 1u64;
+                        }
+                        SessionUiAction::RepaintStudioWorkspace(13u8)
+                    }
+                    SessionKeyCmd::Ignore => SessionUiAction::NoAction,
                 }
             }
             AuthMode::XRay => SessionUiAction::NoAction,

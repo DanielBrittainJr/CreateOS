@@ -1291,6 +1291,21 @@ impl ProdRuntime {
     }
 
     #[inline(always)]
+    pub fn present_prod_workspace_span(&self, x: u32, y: u32, pixels: &[u32]) -> bool {
+        unsafe { crate::prod_kpti::present_prod_workspace_span(self.info().gop, x, y, pixels) }
+    }
+
+    #[inline(always)]
+    pub fn present_prod_bar_span(&self, x: u32, y: u32, pixels: &[u32]) -> bool {
+        unsafe { crate::prod_kpti::present_prod_bar_span(self.info().gop, x, y, pixels) }
+    }
+
+    #[inline(always)]
+    pub fn flush_prod_fb(&self) {
+        unsafe { crate::prod_kpti::flush_prod_fb() }
+    }
+
+    #[inline(always)]
     pub fn present_prod_rect_clipped(
         &self,
         src_dom: usize,

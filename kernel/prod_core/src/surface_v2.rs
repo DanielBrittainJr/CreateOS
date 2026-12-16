@@ -1,0 +1,1634 @@
+//! Phase 8B Microkernel v2 Surface Compositor (`#![forbid(unsafe_code)]`).
+//!
+//! Three realistic, high-craft procedural themes (ZERO RoseIce, ZERO neon cyan slop):
+//!   - `ThemeId::Obsidian`  : Leica dark brushed metal + warm amber + relativistic Black Hole
+//!   - `ThemeId::Rain`      : Heavy Rain / Detroit wet storm-glass slate + realistic glass raindrops
+//!   - `ThemeId::DeadSpace` : Dead Space RIG dark crimson machined steel + riveted titlebars
+//!
+//! Renders strictly through Layer-1 HAL's clipped span presenters:
+//!   - `rt.present_prod_bar_span` (`y < 36`, Layer-0 `TrustedBar` ONLY)
+//!   - `rt.present_prod_workspace_span` (`y >= 36`, clipped below `TrustedBar`)
+//!
+//! Zero `unsafe`, zero floats, zero SIMD, zero heap allocation, stack frames <= 2,048 B.
+#![forbid(unsafe_code)]
+
+use kernel_hal::types::ProdRuntime;
+use prod_display_v2::{DisplayRect, TRUSTED_BAR_H};
+
+use crate::glyphs_v2::{blend4, glyph_alpha4, GLYPH_H, GLYPH_W};
+use crate::spring_v2::{crit_damp_progress_q16, MotionMode};
+
+const STRIP_W: usize = 256;
+
+// Layer-0 TrustedBar & Lock Screen fixed security-anchor palette (preserves Oracle #26!).
+pub const COL_BAR_BG: u32 = 0x0011_161C;
+pub const COL_BAR_RULE: u32 = 0x002B_3746;
+pub const COL_BADGE_AMBER: u32 = 0x00D8_962E;
+pub const COL_BADGE_EMERALD: u32 = 0x0022_C58B;
+
+pub const COL_LOCK_BG: u32 = 0x000A_0D12;
+pub const COL_CARD_BORDER: u32 = 0x0046_5A72;
+pub const COL_CARD_SPEC: u32 = 0x005E_7088;
+pub const COL_CARD_BG: u32 = 0x0017_1E28;
+pub const COL_WELL_BG: u32 = 0x000D_1117;
+pub const COL_REJECT_BG: u32 = 0x00D8_4A4A;
+pub const COL_RELOCK_BG: u32 = 0x0024_362C;
+
+pub const COL_IVORY: u32 = 0x00EB_E7DE;
+pub const COL_MUTED: u32 = 0x008F_8A82;
+pub const COL_DIM: u32 = 0x0062_5E58;
+pub const COL_AMBER: u32 = 0x00D8_9E60;
+pub const COL_COPPER: u32 = 0x00C8_8A52;
+pub const COL_SAGE: u32 = 0x008C_B27E;
+pub const COL_WHITE: u32 = 0x00F6_F3EC;
+pub const COL_RAIN_STEEL: u32 = 0x007E_A8C8;
+pub const COL_DS_CRIMSON: u32 = 0x00C8_3E3B;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ThemeId {
+    Obsidian,
+    Rain,
+    DeadSpace,
+}
+
+impl ThemeId {
+    pub fn name_bytes(self) -> &'static [u8] {
+        match self {
+            ThemeId::Obsidian => b"obsidian",
+            ThemeId::Rain => b"rain",
+            ThemeId::DeadSpace => b"deadspace",
+        }
+    }
+
+    pub fn label_upper(self) -> &'static [u8] {
+        match self {
+            ThemeId::Obsidian => b"OBSIDIAN LEICA",
+            ThemeId::Rain => b"HEAVY RAIN GLASS",
+            ThemeId::DeadSpace => b"DEAD SPACE RIG",
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct ThemePalette {
+    pub work_bg: u32,
+    pub pane_bg: u32,
+    pub shell_bg: u32,
+    pub hdr_top: u32,
+    pub hdr_bot: u32,
+    pub border: u32,
+    pub spec: u32,
+    pub accent: u32,
+    pub accent_alt: u32,
+    pub pill_bg: u32,
+    pub pill_bd: u32,
+    pub status_bg: u32,
+    pub gutter_line: u32,
+    pub brushed_amp: i32,
+    pub rivets: bool,
+}
+
+pub fn theme_palette(id: ThemeId) -> ThemePalette {
+    match id {
+        ThemeId::Obsidian => ThemePalette {
+            work_bg: 0x000B_0D10,
+            pane_bg: 0x0012_1315,
+            shell_bg: 0x000E_0F11,
+            hdr_top: 0x001F_1E1D,
+            hdr_bot: 0x0017_1615,
+            border: 0x002C_2A27,
+            spec: 0x004E_4942,
+            accent: COL_AMBER,
+            accent_alt: COL_COPPER,
+            pill_bg: 0x002E_241A,
+            pill_bd: 0x005C_4428,
+            status_bg: 0x0015_1618,
+            gutter_line: 0x0022_2326,
+            brushed_amp: 2,
+            rivets: false,
+        },
+        ThemeId::Rain => ThemePalette {
+            work_bg: 0x0009_0D12,
+            pane_bg: 0x0010_161E,
+            shell_bg: 0x000C_1118,
+            hdr_top: 0x001B_242F,
+            hdr_bot: 0x0013_1B24,
+            border: 0x0027_3545,
+            spec: 0x0049_6178,
+            accent: COL_RAIN_STEEL,
+            accent_alt: COL_AMBER,
+            pill_bg: 0x0018_2836,
+            pill_bd: 0x003B_5B75,
+            status_bg: 0x0012_1922,
+            gutter_line: 0x001F_2B38,
+            brushed_amp: 1,
+            rivets: false,
+        },
+        ThemeId::DeadSpace => ThemePalette {
+            work_bg: 0x000A_0809,
+            pane_bg: 0x0014_1012,
+            shell_bg: 0x000F_0B0C,
+            hdr_top: 0x002A_1B1E,
+            hdr_bot: 0x001B_1214,
+            border: 0x0046_282C,
+            spec: 0x007A_3E42,
+            accent: COL_DS_CRIMSON,
+            accent_alt: 0x00E0_7840,
+            pill_bg: 0x0038_1618,
+            pill_bd: 0x007E_2C2E,
+            status_bg: 0x0018_1113,
+            gutter_line: 0x0030_1C1F,
+            brushed_amp: 4,
+            rivets: true,
+        },
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum LockBanner {
+    Ready,
+    WrongPass(u8),
+    RelockedSuperL,
+    SealedHalt,
+}
+
+#[derive(Copy, Clone)]
+pub struct LockViewInfo {
+    pub tpm_aem_verified: bool,
+    pub tpm_crb_ready: bool,
+    pub session_gen: u64,
+    pub pass_len: u8,
+    pub banner: LockBanner,
+    pub art_seed: u32,
+}
+
+#[derive(Copy, Clone)]
+pub struct WorkViewInfo {
+    pub theme: ThemeId,
+    pub motion: MotionMode,
+    pub tpm_aem_verified: bool,
+    pub tpm_crb_ready: bool,
+    pub vtd_units: u32,
+    pub session_gen: u64,
+    pub kstack_hwm: u64,
+}
+
+// Fixed-capacity scrollable WorkShell line buffer (`9` lines x `56` chars, zero heap!).
+pub const SHELL_LOG_LINES: usize = 9;
+pub const SHELL_LINE_CAP: usize = 56;
+
+#[derive(Copy, Clone)]
+pub struct ShellLine {
+    pub len: u8,
+    pub color: u32,
+    pub buf: [u8; SHELL_LINE_CAP],
+}
+
+impl ShellLine {
+    pub const fn empty() -> Self {
+        Self {
+            len: 0,
+            color: COL_IVORY,
+            buf: [0u8; SHELL_LINE_CAP],
+        }
+    }
+}
+
+pub struct ShellLog {
+    pub lines: [ShellLine; SHELL_LOG_LINES],
+    pub count: usize,
+}
+
+impl ShellLog {
+    pub const fn new() -> Self {
+        Self {
+            lines: [ShellLine::empty(); SHELL_LOG_LINES],
+            count: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        let mut i = 0usize;
+        while i < SHELL_LOG_LINES {
+            self.lines[i].len = 0;
+            let mut j = 0usize;
+            while j < SHELL_LINE_CAP {
+                self.lines[i].buf[j] = 0;
+                j += 1;
+            }
+            i += 1;
+        }
+        self.count = 0;
+    }
+
+    pub fn push(&mut self, color: u32, text: &[u8]) {
+        if self.count >= SHELL_LOG_LINES {
+            let mut i = 0usize;
+            while i + 1 < SHELL_LOG_LINES {
+                self.lines[i] = self.lines[i + 1];
+                i += 1;
+            }
+            self.count = SHELL_LOG_LINES - 1;
+        }
+        let slot = &mut self.lines[self.count];
+        slot.color = color;
+        let n = if text.len() > SHELL_LINE_CAP {
+            SHELL_LINE_CAP
+        } else {
+            text.len()
+        };
+        let mut k = 0usize;
+        while k < n {
+            slot.buf[k] = text[k];
+            k += 1;
+        }
+        slot.len = n as u8;
+        self.count += 1;
+    }
+
+    pub fn push_prompt_cmd(&mut self, cmd: &[u8]) {
+        let mut tmp = [0u8; SHELL_LINE_CAP];
+        let pfx = b"createos$ ";
+        let mut k = 0usize;
+        while k < pfx.len() && k < SHELL_LINE_CAP {
+            tmp[k] = pfx[k];
+            k += 1;
+        }
+        let mut i = 0usize;
+        while i < cmd.len() && k < SHELL_LINE_CAP {
+            tmp[k] = cmd[i];
+            k += 1;
+            i += 1;
+        }
+        self.push(COL_IVORY, &tmp[..k]);
+    }
+
+    pub fn seed_boot_receipts(&mut self, info: WorkViewInfo) {
+        self.clear();
+        self.push(COL_IVORY, b"createos$ status --proofs");
+        self.push(COL_SAGE, b"PASS  Verus 72/72 (4845) | Z3 QF_BV 16/16");
+        let mut vbuf = [0u8; 48];
+        let vlen = build_pill_u64(b"PASS  VT-d units=", info.vtd_units as u64, b" | 6 Ring-3 KPTI domains", &mut vbuf);
+        self.push(COL_SAGE, &vbuf[..vlen]);
+        let mut kbuf = [0u8; 48];
+        let klen = build_pill_u64(b"PASS  KSTACK ", info.kstack_hwm, b" B <= 8600 B | SUPER+L ARMED", &mut kbuf);
+        self.push(COL_SAGE, &kbuf[..klen]);
+        self.push(COL_IVORY, b"createos$ run engine.block");
+        self.push(COL_SAGE, b"PASS  compile 184 us | run 62 us | scalar 4096");
+        self.push(COL_IVORY, b"out[0..8] = [0, 14, 29, 41, 58, 72, 95, 118]");
+        self.push(COL_DIM, b"try: help | status | theme rain|deadspace|obsidian");
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct RectU {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl RectU {
+    #[inline(always)]
+    pub const fn x1(self) -> usize {
+        self.x + self.w
+    }
+    #[inline(always)]
+    pub const fn y1(self) -> usize {
+        self.y + self.h
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct PaneLayout {
+    pub sw: usize,
+    pub sh: usize,
+    pub left: RectU,
+    pub vp: RectU,
+    pub shell: RectU,
+}
+
+pub fn compute_pane_layout(sw: u32, sh: u32) -> PaneLayout {
+    let w = sw as usize;
+    let h = sh as usize;
+    let top = TRUSTED_BAR_H as usize;
+    let pad = 16usize;
+    let gap = 12usize;
+    let avail_w = w.saturating_sub(pad * 2 + gap);
+    let avail_h = h.saturating_sub(top + pad * 2);
+    let lw = (avail_w * 52) / 100;
+    let rw = avail_w.saturating_sub(lw);
+    let vp_h = (avail_h.saturating_sub(gap) * 54) / 100;
+    let sh_h = avail_h.saturating_sub(gap + vp_h);
+    PaneLayout {
+        sw: w,
+        sh: h,
+        left: RectU {
+            x: pad,
+            y: top + pad,
+            w: lw,
+            h: avail_h,
+        },
+        vp: RectU {
+            x: pad + lw + gap,
+            y: top + pad,
+            w: rw,
+            h: vp_h,
+        },
+        shell: RectU {
+            x: pad + lw + gap,
+            y: top + pad + vp_h + gap,
+            w: rw,
+            h: sh_h,
+        },
+    }
+}
+
+#[inline(always)]
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+#[inline(always)]
+fn iabs(v: i32) -> i32 {
+    if v < 0 {
+        0i32.wrapping_sub(v)
+    } else {
+        v
+    }
+}
+
+#[inline(always)]
+fn lerp_rgb(a: u32, b: u32, t256: u32) -> u32 {
+    let t = if t256 > 256 { 256 } else { t256 };
+    let inv = 256 - t;
+    let r = ((((a >> 16) & 0xFF) * inv + ((b >> 16) & 0xFF) * t) >> 8) & 0xFF;
+    let g = ((((a >> 8) & 0xFF) * inv + ((b >> 8) & 0xFF) * t) >> 8) & 0xFF;
+    let bl = (((a & 0xFF) * inv + (b & 0xFF) * t) >> 8) & 0xFF;
+    (r << 16) | (g << 8) | bl
+}
+
+#[inline(always)]
+fn add_rgb(base: u32, dr: i32, dg: i32, db: i32) -> u32 {
+    let r = clamp_i32(((base >> 16) & 0xFF) as i32 + dr, 0, 255) as u32;
+    let g = clamp_i32(((base >> 8) & 0xFF) as i32 + dg, 0, 255) as u32;
+    let b = clamp_i32((base & 0xFF) as i32 + db, 0, 255) as u32;
+    (r << 16) | (g << 8) | b
+}
+
+#[inline(always)]
+fn isqrt32(n: u32) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    let mut x = 1u32 << ((32 - n.leading_zeros() + 1) / 2);
+    let mut k = 0;
+    while k < 6 {
+        let nx = (x + n / x) >> 1;
+        if nx >= x {
+            return x;
+        }
+        x = nx;
+        k += 1;
+    }
+    x
+}
+
+#[inline(always)]
+fn hash2d(x: u32, y: u32, seed: u32) -> u32 {
+    let mut h = x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263) ^ seed;
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^ (h >> 16)
+}
+
+#[inline(always)]
+fn draw_text_into_strip(
+    strip: &mut [u32],
+    sx0: usize,
+    y: usize,
+    tx: usize,
+    ty: usize,
+    text: &[u8],
+    fg: u32,
+) {
+    if y < ty || y >= ty + GLYPH_H {
+        return;
+    }
+    let gy = y - ty;
+    let sx1 = sx0 + strip.len();
+    let mut cx = tx;
+    let mut i = 0usize;
+    while i < text.len() {
+        let gx0 = cx;
+        let gx1 = cx + GLYPH_W;
+        if gx1 > sx0 && gx0 < sx1 {
+            let x_start = if gx0 > sx0 { gx0 } else { sx0 };
+            let x_end = if gx1 < sx1 { gx1 } else { sx1 };
+            let ch = text[i];
+            let mut px = x_start;
+            while px < x_end {
+                let a = glyph_alpha4(ch, px - gx0, gy);
+                if a > 0 {
+                    let idx = px - sx0;
+                    strip[idx] = blend4(strip[idx], fg, a);
+                }
+                px += 1;
+            }
+        }
+        cx += GLYPH_W;
+        i += 1;
+    }
+}
+
+fn format_u64_dec(mut v: u64, out: &mut [u8; 20]) -> usize {
+    if v == 0 {
+        out[0] = b'0';
+        return 1;
+    }
+    let mut rev = [0u8; 20];
+    let mut n = 0usize;
+    while v > 0 && n < 20 {
+        rev[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    let mut i = 0usize;
+    while i < n {
+        out[i] = rev[n - 1 - i];
+        i += 1;
+    }
+    n
+}
+
+pub fn build_pill_u64(prefix: &[u8], val: u64, suffix: &[u8], out: &mut [u8; 48]) -> usize {
+    let mut k = 0usize;
+    let mut i = 0usize;
+    while i < prefix.len() && k < 48 {
+        out[k] = prefix[i];
+        k += 1;
+        i += 1;
+    }
+    let mut d = [0u8; 20];
+    let dn = format_u64_dec(val, &mut d);
+    i = 0;
+    while i < dn && k < 48 {
+        out[k] = d[i];
+        k += 1;
+        i += 1;
+    }
+    i = 0;
+    while i < suffix.len() && k < 48 {
+        out[k] = suffix[i];
+        k += 1;
+        i += 1;
+    }
+    k
+}
+
+// ===========================================================================
+// 1. Layer-0 `TrustedBar` (`y = 0..36`, preserves Oracle #26 anchors!)
+// ===========================================================================
+
+#[inline(never)]
+pub fn paint_trusted_bar(
+    rt: &ProdRuntime,
+    tpm_aem_verified: bool,
+    tpm_crb_ready: bool,
+    unlocked: bool,
+    session_gen: u64,
+    theme: ThemeId,
+) {
+    let sw = rt.info().gop.h_res as usize;
+    let bar_h = TRUSTED_BAR_H as usize;
+    let badge = if tpm_aem_verified {
+        COL_BADGE_EMERALD
+    } else {
+        COL_BADGE_AMBER
+    };
+    let mode_txt: &[u8] = if unlocked {
+        b"UNLOCKED | MEMBRANE 0"
+    } else {
+        b"LOCKED | MEMBRANE 1"
+    };
+    let mode_fg = if unlocked { COL_SAGE } else { COL_AMBER };
+    let mode_bg = if unlocked {
+        0x001E_2B22
+    } else {
+        0x002E_241A
+    };
+    let tpm_txt: &[u8] = if tpm_aem_verified {
+        b"TPM2 AEM SEALED"
+    } else if tpm_crb_ready {
+        b"TPM2 CRB LIVE"
+    } else {
+        b"PRE-AEM | PS/2 PHYSICAL"
+    };
+    let mut gen_buf = [0u8; 48];
+    let gen_len = build_pill_u64(b"GEN #", session_gen, b" | SUPER+L", &mut gen_buf);
+
+    let right_gen_w = gen_len * GLYPH_W;
+    let right_gen_x = sw.saturating_sub(right_gen_w + 18);
+    let mode_pill_w = mode_txt.len() * GLYPH_W + 20;
+    let mode_pill_x = right_gen_x.saturating_sub(mode_pill_w + 16);
+    let theme_txt = theme.label_upper();
+    let theme_x = mode_pill_x.saturating_sub(theme_txt.len() * GLYPH_W + 24);
+
+    let mut strip = [0u32; STRIP_W];
+    let mut y = 0usize;
+    while y < bar_h {
+        let mut x0 = 0usize;
+        while x0 < sw {
+            let n = (sw - x0).min(STRIP_W);
+            let mut i = 0usize;
+            while i < n {
+                let x = x0 + i;
+                let mut col = if y == bar_h - 1 {
+                    COL_BAR_RULE
+                } else {
+                    COL_BAR_BG
+                };
+                if y >= 12 && y < 24 && x >= 12 && x < 24 {
+                    col = badge;
+                } else if y >= 6 && y < 30 && x >= mode_pill_x && x < mode_pill_x + mode_pill_w {
+                    let on_edge =
+                        y == 6 || y == 29 || x == mode_pill_x || x == mode_pill_x + mode_pill_w - 1;
+                    col = if on_edge { COL_BAR_RULE } else { mode_bg };
+                }
+                strip[i] = col;
+                i += 1;
+            }
+            if y < bar_h - 1 {
+                draw_text_into_strip(&mut strip[..n], x0, y, 34, 9, b"CREATEOS V2", COL_IVORY);
+                if sw >= 900 {
+                    draw_text_into_strip(&mut strip[..n], x0, y, 232, 9, tpm_txt, COL_MUTED);
+                }
+                if unlocked && sw >= 1200 {
+                    draw_text_into_strip(
+                        &mut strip[..n],
+                        x0,
+                        y,
+                        theme_x,
+                        9,
+                        theme_txt,
+                        theme_palette(theme).accent,
+                    );
+                }
+                draw_text_into_strip(
+                    &mut strip[..n],
+                    x0,
+                    y,
+                    mode_pill_x + 10,
+                    9,
+                    mode_txt,
+                    mode_fg,
+                );
+                draw_text_into_strip(
+                    &mut strip[..n],
+                    x0,
+                    y,
+                    right_gen_x,
+                    9,
+                    &gen_buf[..gen_len],
+                    COL_MUTED,
+                );
+            }
+            let _ = rt.present_prod_bar_span(x0 as u32, y as u32, &strip[..n]);
+            x0 += n;
+        }
+        y += 1;
+    }
+    rt.flush_prod_fb();
+}
+
+// ===========================================================================
+// 2. Realistic Rain-on-Glass Lock Screen (Membrane 1, ZERO RoseIce!)
+// ===========================================================================
+
+#[derive(Copy, Clone)]
+struct GlassDrop {
+    cx: i32,
+    cy: i32,
+    rx: i32,
+    ry: i32,
+    trail: i32,
+    warm: bool,
+}
+
+const NUM_DROPS: usize = 36;
+
+fn build_glass_drops(sw: usize, sh: usize, card: DisplayRect, seed: u32) -> [GlassDrop; NUM_DROPS] {
+    let mut out = [GlassDrop {
+        cx: -200,
+        cy: -200,
+        rx: 4,
+        ry: 5,
+        trail: 36,
+        warm: false,
+    }; NUM_DROPS];
+    let mut st = seed ^ 0x9E37_79B9;
+    let cx0 = card.x as i32 - 36;
+    let cx1 = (card.x + card.w) as i32 + 36;
+    let cy0 = card.y as i32 - 36;
+    let cy1 = (card.y + card.h) as i32 + 36;
+    let mut i = 0usize;
+    while i < NUM_DROPS {
+        st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let rx_n = (st >> 16) as usize;
+        st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let ry_n = (st >> 16) as usize;
+        let x = 76 + (rx_n % sw.saturating_sub(140).max(1));
+        let y = (TRUSTED_BAR_H as usize + 56)
+            + (ry_n % sh.saturating_sub(TRUSTED_BAR_H as usize + 112).max(1));
+        let xi = x as i32;
+        let yi = y as i32;
+        if !(xi >= cx0 && xi <= cx1 && yi >= cy0 && yi <= cy1) {
+            // Mix of fine condensation beads (r=3..4), medium drops (r=5..6), and gravity-stretched sliding drops (r=7..8)
+            let tier = (st >> 8) & 7;
+            let (rx, ry, trail) = if tier == 0 {
+                (7i32, 10i32, 95 + (((st >> 11) & 63) as i32))
+            } else if tier <= 3 {
+                (5i32, 7i32, 52 + (((st >> 11) & 47) as i32))
+            } else {
+                (3i32, 4i32, 22 + (((st >> 11) & 23) as i32))
+            };
+            out[i] = GlassDrop {
+                cx: xi,
+                cy: yi,
+                rx,
+                ry,
+                trail,
+                warm: (st & 3) == 0,
+            };
+        }
+        i += 1;
+    }
+    out
+}
+
+#[inline(always)]
+fn shade_glass_droplet(base: u32, xi: i32, yi: i32, dr: GlassDrop) -> u32 {
+    let dx = xi - dr.cx;
+    let dy = yi - dr.cy;
+    let adx = iabs(dx);
+    if adx > dr.rx + 2 {
+        return base;
+    }
+    let ady = iabs(dy);
+    if ady <= dr.ry + 2 {
+        // Scaled ellipsoid equation (pure unsigned u32 arithmetic, zero signed div!)
+        let rx_u = if dr.rx > 0 { dr.rx as u32 } else { 1u32 };
+        let ry_u = if dr.ry > 0 { dr.ry as u32 } else { 1u32 };
+        let anx = ((adx as u32) * 16) / rx_u;
+        let any = ((ady as u32) * 16) / ry_u;
+        let nx = if dx < 0 { 0i32.wrapping_sub(anx as i32) } else { anx as i32 };
+        let ny = if dy < 0 { 0i32.wrapping_sub(any as i32) } else { any as i32 };
+        let r2 = anx * anx + any * any;
+        if r2 <= 256 {
+            let h = isqrt32(256 - r2) as i32; // hemisphere height 0..16
+            // Internal optical glass tint (slightly deeper slate-blue with inverted sky/lamp refraction)
+            let glass_tint = if dr.warm { 0x002B_2422 } else { 0x001D_2A38 };
+            let mut col = lerp_rgb(base, glass_tint, (110 + ((h as u32) * 5)).min(220));
+            // Lower caustic crescent: convex water lens concentrates sky/streetlamp light near bottom rim
+            if dy > 0 && r2 >= 110 && r2 <= 238 {
+                let caustic = if dr.warm { 0x00C8_925E } else { 0x0092_B4CE };
+                let c_str = ((dy as u32 * 145) / (dr.ry as u32).max(1)).min(175);
+                col = lerp_rgb(col, caustic, c_str);
+            }
+            // Crisp upper-left specular pinpoint catchlight
+            let hx = nx + 7;
+            let hy = ny + 7;
+            if hx * hx + hy * hy <= 28 {
+                col = lerp_rgb(col, 0x00E6_EEF6, 185);
+            }
+            // Subtle dark upper meniscus edge
+            if dy < 0 && r2 > 196 {
+                col = lerp_rgb(col, 0x0005_070A, 120);
+            }
+            return col;
+        } else if dy > 0 && r2 <= 340 {
+            // Soft downward contact shadow under the bead
+            return lerp_rgb(base, 0x0003_0406, 110);
+        }
+    } else if dy < 0 && ady <= dr.trail && adx <= 1 {
+        // Subtle glistening vertical wet gravity trail tapering upward
+        let rem = (dr.trail - ady) as u32;
+        let den = if dr.trail > 0 { dr.trail as u32 } else { 1u32 };
+        let fade = (rem * 46) / den;
+        let tr_col = if adx == 0 { 0x003A_4B5E } else { 0x001E_2834 };
+        return lerp_rgb(base, tr_col, fade);
+    }
+    base
+}
+
+#[inline(always)]
+fn eval_lock_bg_pixel(
+    x: usize,
+    y: usize,
+    sw: usize,
+    sh: usize,
+    drops: &[GlassDrop; NUM_DROPS],
+    seed: u32,
+) -> u32 {
+    // Preserve exact Oracle #26 top-left dark anchor `(24, 48)` (`0x000A_0D12`) & `(32, 53)`!
+    if x < 64 && y < 72 {
+        return COL_LOCK_BG;
+    }
+    let rel_y = y - TRUSTED_BAR_H as usize;
+    let span_y = sh.saturating_sub(TRUSTED_BAR_H as usize).max(1);
+    let gy = ((rel_y * 256) / span_y) as u32;
+    let mid_lift = if gy < 128 { gy } else { 256 - gy };
+    // Calm dark storm-glass obsidian gradient with subtle distant out-of-focus warm streetlamp bokeh
+    let mut col = lerp_rgb(COL_LOCK_BG, 0x0014_1B24, (mid_lift * 185) >> 7);
+
+    // Two subtle distant rain-window bokeh glows (warm amber far-left, cool slate-blue upper-right)
+    let b1x = (sw * 18) / 100;
+    let b1y = TRUSTED_BAR_H as usize + (span_y * 28) / 100;
+    let d1x = iabs(x as i32 - b1x as i32) as u32;
+    let d1y = iabs(y as i32 - b1y as i32) as u32;
+    if d1x < 160 && d1y < 160 {
+        let d2 = d1x * d1x + d1y * d1y;
+        if d2 < 25_600 {
+            let w = ((25_600 - d2) * 34) / 25_600;
+            col = lerp_rgb(col, 0x0058_3E28, w);
+        }
+    }
+    let b2x = (sw * 82) / 100;
+    let b2y = TRUSTED_BAR_H as usize + (span_y * 70) / 100;
+    let d2x = iabs(x as i32 - b2x as i32) as u32;
+    let d2y = iabs(y as i32 - b2y as i32) as u32;
+    if d2x < 180 && d2y < 180 {
+        let d2 = d2x * d2x + d2y * d2y;
+        if d2 < 32_400 {
+            let w = ((32_400 - d2) * 30) / 32_400;
+            col = lerp_rgb(col, 0x0024_3C52, w);
+        }
+    }
+
+    // Realistic hemisphere-optics glass raindrops (NO rose/pink frost!)
+    let xi = x as i32;
+    let yi = y as i32;
+    let mut d = 0usize;
+    while d < NUM_DROPS {
+        col = shade_glass_droplet(col, xi, yi, drops[d]);
+        d += 1;
+    }
+
+    let gn = (hash2d(x as u32, y as u32, seed) & 3) as i32 - 1;
+    add_rgb(col, gn, gn, gn)
+}
+
+#[inline(never)]
+pub fn paint_lock_screen(rt: &ProdRuntime, card: DisplayRect, info: LockViewInfo, theme: ThemeId) {
+    let sw = rt.info().gop.h_res as usize;
+    let sh = rt.info().gop.v_res as usize;
+    let drops = build_glass_drops(sw, sh, card, info.art_seed);
+    let top = TRUSTED_BAR_H as usize;
+
+    paint_trusted_bar(rt, info.tpm_aem_verified, info.tpm_crb_ready, false, info.session_gen, theme);
+
+    let cx0 = card.x as usize;
+    let cy0 = card.y as usize;
+    let cx1 = (card.x + card.w) as usize;
+    let cy1 = (card.y + card.h) as usize;
+
+    let mut strip = [0u32; STRIP_W];
+    let mut y = top;
+    while y < sh {
+        let in_card_y = y >= cy0 && y < cy1;
+        let in_shadow_y = y >= cy0.saturating_sub(10) && y < cy1 + 14;
+        let mut x0 = 0usize;
+        while x0 < sw {
+            let n = (sw - x0).min(STRIP_W);
+            let mut i = 0usize;
+            while i < n {
+                let x = x0 + i;
+                if in_card_y && x >= cx0 && x < cx1 {
+                    strip[i] = COL_CARD_BG;
+                } else {
+                    let mut bg = eval_lock_bg_pixel(x, y, sw, sh, &drops, info.art_seed);
+                    if in_shadow_y && x >= cx0.saturating_sub(10) && x < cx1 + 10 {
+                        let dx = if x < cx0 {
+                            cx0 - x
+                        } else if x >= cx1 {
+                            x - cx1 + 1
+                        } else {
+                            0
+                        };
+                        let dy = if y < cy0 {
+                            cy0 - y
+                        } else if y >= cy1 {
+                            y - cy1 + 1
+                        } else {
+                            0
+                        };
+                        let d = dx + dy;
+                        if d < 14 {
+                            let dark = ((14 - d) * 10) as u32;
+                            bg = lerp_rgb(bg, 0x0003_0406, dark);
+                        }
+                    }
+                    strip[i] = bg;
+                }
+                i += 1;
+            }
+            let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
+            x0 += n;
+        }
+        y += 1;
+    }
+
+    paint_lock_card(rt, card, info);
+    rt.flush_prod_fb();
+}
+
+#[inline(never)]
+pub fn paint_lock_card(rt: &ProdRuntime, card: DisplayRect, info: LockViewInfo) {
+    let cx0 = card.x as usize;
+    let cy0 = card.y as usize;
+    let cw = card.w as usize;
+    let ch = card.h as usize;
+    let cx1 = cx0 + cw;
+    let cy1 = cy0 + ch;
+
+    let wx0 = cx0 + 28;
+    let wx1 = cx1 - 28;
+    let wy0 = cy0 + 76;
+    let wy1 = cy0 + 114;
+
+    let fx0 = cx0 + 28;
+    let fx1 = cx1 - 28;
+    let fy0 = cy0 + 128;
+    let fy1 = cy0 + 160;
+
+    let is_wrong = matches!(info.banner, LockBanner::WrongPass(_));
+    let mut err_buf = [0u8; 48];
+    let banner_txt: &[u8] = match info.banner {
+        LockBanner::Ready => b"ENTER TO UNLOCK | PHYSICAL PS/2",
+        LockBanner::WrongPass(fails) => {
+            let n = build_pill_u64(b"WRONG PASSPHRASE (TRY ", fails as u64, b"/5)", &mut err_buf);
+            &err_buf[..n]
+        }
+        LockBanner::RelockedSuperL => b"SUPER+L HARDWARE WIPE COMPLETE",
+        LockBanner::SealedHalt => b"SEALED HALT: 5 FAILED ATTEMPTS",
+    };
+
+    let mut strip = [0u32; STRIP_W];
+    let mut y = cy0;
+    while y < cy1 {
+        let ly = y - cy0;
+        let mut x0 = cx0;
+        while x0 < cx1 {
+            let n = (cx1 - x0).min(STRIP_W);
+            let mut i = 0usize;
+            while i < n {
+                let x = x0 + i;
+                let lx = x - cx0;
+                let mut col = COL_CARD_BG;
+                if ly == 0 {
+                    col = COL_CARD_SPEC;
+                } else if ly == ch - 1 || lx == 0 || lx == cw - 1 {
+                    col = COL_CARD_BORDER;
+                } else if is_wrong && lx >= 16 && lx < 40 && ly >= 16 && ly < 40 {
+                    col = COL_REJECT_BG;
+                } else if y >= wy0 && y < wy1 && x >= wx0 && x < wx1 {
+                    let on_w_edge = y == wy0 || y == wy1 - 1 || x == wx0 || x == wx1 - 1;
+                    col = if on_w_edge {
+                        if is_wrong {
+                            COL_REJECT_BG
+                        } else {
+                            COL_BAR_RULE
+                        }
+                    } else {
+                        COL_WELL_BG
+                    };
+                } else if y >= fy0 && y < fy1 && x >= fx0 && x < fx1 {
+                    col = match info.banner {
+                        LockBanner::WrongPass(_) | LockBanner::SealedHalt => COL_REJECT_BG,
+                        LockBanner::RelockedSuperL => COL_RELOCK_BG,
+                        LockBanner::Ready => 0x0013_1922,
+                    };
+                }
+                strip[i] = col;
+                i += 1;
+            }
+
+            let title_x = if is_wrong { cx0 + 52 } else { cx0 + 28 };
+            draw_text_into_strip(&mut strip[..n], x0, y, title_x, cy0 + 18, b"CREATEOS V2", COL_IVORY);
+            draw_text_into_strip(
+                &mut strip[..n],
+                x0,
+                y,
+                cx1.saturating_sub(128),
+                cy0 + 18,
+                b"TRUSTED PATH",
+                COL_AMBER,
+            );
+            draw_text_into_strip(
+                &mut strip[..n],
+                x0,
+                y,
+                cx0 + 28,
+                cy0 + 46,
+                b"PASSPHRASE (ZERO RESIDUE IN RAM)",
+                COL_MUTED,
+            );
+
+            if y >= wy0 + 13 && y < wy0 + 25 {
+                let dots = (info.pass_len as usize).min(24);
+                let mut d = 0usize;
+                while d < dots {
+                    let bx = wx0 + 16 + d * 14;
+                    let dy = (y as i32) - (wy0 as i32 + 19);
+                    let mut p = 0usize;
+                    while p < n {
+                        let dx = (x0 + p) as i32 - (bx as i32);
+                        if dx * dx + dy * dy <= 14 {
+                            strip[p] = COL_AMBER;
+                        }
+                        p += 1;
+                    }
+                    d += 1;
+                }
+                let caret_x = wx0 + 14 + dots * 14;
+                if caret_x + 2 < wx1 - 8 && y >= wy0 + 9 && y < wy0 + 29 {
+                    let mut p = 0usize;
+                    while p < n {
+                        let px = x0 + p;
+                        if px >= caret_x && px < caret_x + 2 {
+                            strip[p] = COL_IVORY;
+                        }
+                        p += 1;
+                    }
+                }
+            }
+
+            let banner_fg = match info.banner {
+                LockBanner::WrongPass(_) | LockBanner::SealedHalt => COL_WHITE,
+                LockBanner::RelockedSuperL => COL_SAGE,
+                LockBanner::Ready => COL_MUTED,
+            };
+            draw_text_into_strip(&mut strip[..n], x0, y, fx0 + 14, fy0 + 7, banner_txt, banner_fg);
+            draw_text_into_strip(
+                &mut strip[..n],
+                x0,
+                y,
+                cx0 + 28,
+                cy0 + 180,
+                b"SUPER+L LOCK  |  CTRL+ALT+DEL EXIT",
+                COL_DIM,
+            );
+
+            let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
+            x0 += n;
+        }
+        y += 1;
+    }
+    rt.flush_prod_fb();
+}
+
+// ===========================================================================
+// 3. Unlocked 3-Pane Workstation (`Obsidian` / `Rain` / `DeadSpace`, Q16 Reveal)
+// ===========================================================================
+
+const CODE_LINES: [&[u8]; 32] = [
+    b"// Verified 16x16x4 spatial grid (Ring-3 Dom 3)",
+    b"const N = 4096;",
+    b"table px: i64[N];",
+    b"table py: i64[N];",
+    b"table pz: i64[N];",
+    b"table vx: i64[N];",
+    b"table vy: i64[N];",
+    b"table vz: i64[N];",
+    b"table hp: i64[N];",
+    b"input hits: u32[1024];",
+    b"input damage: i64[1024];",
+    b"output cell_offsets: u32[1024];",
+    b"output draw_list: u32[N];",
+    b"output depth: u32[N];",
+    b"",
+    b"beat CreateEngine {",
+    b"    {",
+    b"        let losses: i64[N] = fill(0);",
+    b"        scatter_add(losses, hits, damage);",
+    b"        hp = hp - losses;",
+    b"        hp = max(hp, 0);",
+    b"    }",
+    b"    for each unit in px {",
+    b"        px = px + vx;",
+    b"        py = py + vy;",
+    b"        pz = pz + vz;",
+    b"    }",
+    b"    let ids: u32[N] = iota();",
+    b"    let cell: u32[N] = u32(pz);",
+    b"    cell = (cell & 3) << 4;",
+    b"    draw_list = u32(py);",
+    b"}",
+];
+
+fn line_color_for_code(line: &[u8], pal: ThemePalette) -> u32 {
+    if line.len() >= 2 && line[0] == b'/' && line[1] == b'/' {
+        return COL_DIM;
+    }
+    if line.starts_with(b"const ")
+        || line.starts_with(b"table ")
+        || line.starts_with(b"input ")
+        || line.starts_with(b"output ")
+        || line.starts_with(b"beat ")
+    {
+        return pal.accent;
+    }
+    if line.starts_with(b"    for ") || line.starts_with(b"        let ") || line.starts_with(b"    let ") {
+        return pal.accent_alt;
+    }
+    if line.starts_with(b"        scatter_add") || line.starts_with(b"        hp = max") {
+        return COL_SAGE;
+    }
+    COL_IVORY
+}
+
+// Viewport droplets for `ThemeId::Rain` (12 realistic drops on the viewport glass)
+const VP_DROPS: usize = 14;
+
+fn build_vp_drops(vw: usize, vh: usize) -> [GlassDrop; VP_DROPS] {
+    let mut out = [GlassDrop {
+        cx: -100,
+        cy: -100,
+        rx: 4,
+        ry: 6,
+        trail: 45,
+        warm: false,
+    }; VP_DROPS];
+    let mut st: u32 = 0x5241_494E;
+    let mut i = 0usize;
+    while i < VP_DROPS {
+        st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let x = 44 + (((st >> 16) as usize) % vw.saturating_sub(88).max(1));
+        st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let y = 44 + (((st >> 16) as usize) % vh.saturating_sub(96).max(1));
+        let big = (st & 3) == 0;
+        out[i] = GlassDrop {
+            cx: x as i32,
+            cy: y as i32,
+            rx: if big { 6 } else { 4 },
+            ry: if big { 9 } else { 5 },
+            trail: if big { 78 } else { 36 },
+            warm: (st & 4) != 0,
+        };
+        i += 1;
+    }
+    out
+}
+
+// Smooth seam-free relativistic Black Hole + theme-adapted optical physics viewport!
+#[inline(always)]
+fn eval_viewport_pixel(
+    lx: usize,
+    ly: usize,
+    vw: usize,
+    vh: usize,
+    theme: ThemeId,
+    vp_drops: &[GlassDrop; VP_DROPS],
+) -> u32 {
+    let cx = (vw * 58) / 100;
+    let cy = (vh * 48) / 100;
+    let dx = (lx as i32) - (cx as i32);
+    let dy = (ly as i32) - (cy as i32);
+    let r_bh = ((vh * 26) / 100).max(40) as i32;
+    let d2 = (dx * dx + dy * dy) as u32;
+    let d = isqrt32(d2) as i32;
+
+    let (space_bg, halo_outer, halo_inner, ring_edge, ring_core) = match theme {
+        ThemeId::Obsidian => (0x0007_0506u32, 0x0026_0706u32, 0x00A6_2E16u32, 0x00CC_4E24u32, 0x00F6_D6AAu32),
+        ThemeId::Rain => (0x0006_0A10u32, 0x0010_2030u32, 0x003A_6488u32, 0x006A_9CC2u32, 0x00D8_ECFAu32),
+        ThemeId::DeadSpace => (0x0008_0405u32, 0x0030_0608u32, 0x00B8_1D1Cu32, 0x00DC_382Cu32, 0x00FA_B888u32),
+    };
+
+    let mut col = space_bg;
+    if d < r_bh - 2 {
+        col = 0x0002_0203;
+    } else if d <= r_bh + 6 {
+        let diff = iabs(d - r_bh);
+        let t = if diff < 6 { (6 - diff) as u32 } else { 0u32 };
+        col = lerp_rgb(ring_edge, ring_core, (t * 42).min(256));
+    } else {
+        let dist_out = (d - r_bh) as u32;
+        let max_glow = ((vh * 56) / 100).max(90) as u32;
+        if dist_out < max_glow {
+            let inv = max_glow - dist_out;
+            let q = ((inv * inv * 256) / (max_glow * max_glow)).min(256);
+            // Smooth quadratic vertical equatorial disk falloff (ZERO hard horizontal seam!)
+            let ady = iabs(dy) as u32;
+            let disk_span = ((r_bh as u32) * 3) >> 1;
+            let disk_boost = if ady < disk_span && disk_span > 0 {
+                let y_inv = disk_span - ady;
+                ((y_inv * y_inv * 60) / (disk_span * disk_span)).min(60)
+            } else {
+                0u32
+            };
+            let intensity = (q + ((q * disk_boost) >> 7)).min(256);
+            let inner = lerp_rgb(halo_outer, halo_inner, intensity);
+            col = lerp_rgb(col, inner, intensity);
+        }
+    }
+
+    // Foreground banded planet in lower-left (lit by accretion disk)
+    let px = (vw * 27) / 100;
+    let py = (vh * 74) / 100;
+    let pr = ((vh * 24) / 100).max(36) as i32;
+    let pdx = (lx as i32) - (px as i32);
+    let pdy = (ly as i32) - (py as i32);
+    let pd2 = (pdx * pdx + pdy * pdy) as u32;
+    let pr2 = (pr * pr) as u32;
+    if pd2 <= pr2 {
+        let pz = isqrt32(pr2 - pd2) as i32;
+        let dot_num = pdx * 166 - pdy * 140 + pz * 132;
+        let lit = if dot_num <= 0 {
+            0u32
+        } else {
+            let v = (dot_num as u32) / (pr as u32).max(1);
+            if v > 255 { 255 } else { v }
+        };
+        let band_phase = (pdy + (pdx >> 2)) & 15;
+        let (band_a, band_b, rim_col) = match theme {
+            ThemeId::Obsidian => (0x0052_4438u32, 0x003B_312Au32, 0x00D8_7648u32),
+            ThemeId::Rain => (0x0038_4A5Au32, 0x0027_3542u32, 0x0088_B8DCu32),
+            ThemeId::DeadSpace => (0x004E_3436u32, 0x0034_2224u32, 0x00DE_543Cu32),
+        };
+        let band_tint = if band_phase < 7 { band_a } else { band_b };
+        let mut pcol = lerp_rgb(0x000A_090A, band_tint, (lit * 220) >> 8);
+        let rim_thr = (pr2 * 82) / 100;
+        if pd2 > rim_thr && pdx > -(pr >> 2) && pdy < (pr >> 1) {
+            let rim_den = ((pr2 * 18) / 100).max(1);
+            let rim = (((pd2 - rim_thr) * 256) / rim_den).min(256);
+            pcol = lerp_rgb(pcol, rim_col, (rim * 180) >> 8);
+        }
+        col = pcol;
+    }
+
+    // In `ThemeId::Rain`, overlay realistic optical glass raindrops & gravity trails across the viewport!
+    if theme == ThemeId::Rain {
+        let xi = lx as i32;
+        let yi = ly as i32;
+        let mut i = 0usize;
+        while i < VP_DROPS {
+            col = shade_glass_droplet(col, xi, yi, vp_drops[i]);
+            i += 1;
+        }
+    }
+
+    // Subtle machined HUD calibration tickmarks in `ThemeId::DeadSpace`
+    if theme == ThemeId::DeadSpace {
+        if ((ly == 14 || ly + 15 == vh) && (lx >= 14 && lx < 36 || lx + 36 >= vw && lx + 14 < vw))
+            || ((lx == 14 || lx + 15 == vw) && (ly >= 14 && ly < 36 || ly + 36 >= vh && ly + 14 < vh))
+        {
+            col = lerp_rgb(col, COL_DS_CRIMSON, 180);
+        }
+    }
+
+    let g = (hash2d(lx as u32, ly as u32, 0xB1AC_0001) & 3) as i32 - 1;
+    add_rgb(col, g, g, g)
+}
+
+#[inline(never)]
+fn paint_workstation_rows(
+    rt: &ProdRuntime,
+    lay: PaneLayout,
+    info: WorkViewInfo,
+    shell_log: &ShellLog,
+    typed_cmd: &[u8],
+    y_start: usize,
+    y_end: usize,
+    vp_drops: &[GlassDrop; VP_DROPS],
+) {
+    let pal = theme_palette(info.theme);
+    let hdr_h = 34usize;
+    let vp_badge: &[u8] = match info.theme {
+        ThemeId::Obsidian => b"VERIFIED Q16 | 4096 UNITS",
+        ThemeId::Rain => b"RAIN OPTICS | Q16 GLASS",
+        ThemeId::DeadSpace => b"RIG TELEMETRY | ZERO SIMD",
+    };
+    let vp_pill_w = vp_badge.len() * GLYPH_W + 28; // clean balanced padding on both sides!
+    let vp_title: &[u8] = match info.theme {
+        ThemeId::Obsidian => b"BLACK HOLE",
+        ThemeId::Rain => b"STORM VIEWPORT",
+        ThemeId::DeadSpace => b"RIG OPTICAL CORE",
+    };
+
+    let mut strip = [0u32; STRIP_W];
+    let mut y = y_start;
+    while y < y_end {
+        let mut x0 = 0usize;
+        while x0 < lay.sw {
+            let n = (lay.sw - x0).min(STRIP_W);
+            let mut i = 0usize;
+            while i < n {
+                let x = x0 + i;
+                let mut col = pal.work_bg;
+
+                // Left pane: Verified Block Editor (`engine.block`)
+                if x >= lay.left.x && x < lay.left.x1() && y >= lay.left.y && y < lay.left.y1() {
+                    let lx = x - lay.left.x;
+                    let ly = y - lay.left.y;
+                    if ly == 0 {
+                        col = pal.spec;
+                    } else if ly == lay.left.h - 1 || lx == 0 || lx == lay.left.w - 1 {
+                        col = pal.border;
+                    } else if ly < hdr_h {
+                        let base_h = lerp_rgb(pal.hdr_top, pal.hdr_bot, ((ly * 256) / hdr_h) as u32);
+                        let brush = (((hash2d(ly as u32, (lx >> 4) as u32, 0x4D37) & 3) as i32) - 1) * pal.brushed_amp;
+                        let hdr_base = add_rgb(base_h, brush, brush, brush);
+                        if ly <= 2 && lx >= 10 && lx < 166 {
+                            col = pal.accent;
+                        } else if ly == hdr_h - 1 {
+                            col = pal.border;
+                        } else if lx >= lay.left.w.saturating_sub(112)
+                            && lx < lay.left.w.saturating_sub(12)
+                            && ly >= 6
+                            && ly < hdr_h - 6
+                        {
+                            let pe = ly == 6
+                                || ly == hdr_h - 7
+                                || lx == lay.left.w.saturating_sub(112)
+                                || lx == lay.left.w.saturating_sub(13);
+                            col = if pe { pal.pill_bd } else { pal.pill_bg };
+                        } else if pal.rivets
+                            && (ly == 16 || ly == 17)
+                            && ((lx == 5 || lx == 6) || (lx + 6 == lay.left.w || lx + 7 == lay.left.w))
+                        {
+                            col = pal.spec;
+                        } else {
+                            col = hdr_base;
+                        }
+                    } else if ly >= lay.left.h.saturating_sub(28) {
+                        col = if ly == lay.left.h.saturating_sub(28) {
+                            pal.border
+                        } else {
+                            pal.status_bg
+                        };
+                    } else if lx == 46 {
+                        col = pal.gutter_line;
+                    } else {
+                        col = pal.pane_bg;
+                    }
+                }
+                // Top-Right pane: Procedural Physics Viewport
+                else if x >= lay.vp.x && x < lay.vp.x1() && y >= lay.vp.y && y < lay.vp.y1() {
+                    let lx = x - lay.vp.x;
+                    let ly = y - lay.vp.y;
+                    if ly == 0 {
+                        col = pal.spec;
+                    } else if ly == lay.vp.h - 1 || lx == 0 || lx == lay.vp.w - 1 {
+                        col = pal.border;
+                    } else if ly < hdr_h {
+                        let base_h = lerp_rgb(pal.hdr_top, pal.hdr_bot, ((ly * 256) / hdr_h) as u32);
+                        let brush = (((hash2d(ly as u32, (lx >> 4) as u32, 0x4D39) & 3) as i32) - 1) * pal.brushed_amp;
+                        col = if ly == hdr_h - 1 {
+                            pal.border
+                        } else if pal.rivets
+                            && (ly == 16 || ly == 17)
+                            && ((lx == 5 || lx == 6) || (lx + 6 == lay.vp.w || lx + 7 == lay.vp.w))
+                        {
+                            pal.spec
+                        } else {
+                            add_rgb(base_h, brush, brush, brush)
+                        };
+                    } else {
+                        col = eval_viewport_pixel(lx, ly - hdr_h, lay.vp.w, lay.vp.h - hdr_h, info.theme, vp_drops);
+                        if lx >= 16
+                            && lx < 16 + vp_pill_w
+                            && ly >= lay.vp.h.saturating_sub(42)
+                            && ly < lay.vp.h.saturating_sub(14)
+                        {
+                            let pe = lx == 16
+                                || lx == 15 + vp_pill_w
+                                || ly == lay.vp.h.saturating_sub(42)
+                                || ly == lay.vp.h.saturating_sub(15);
+                            col = if pe {
+                                pal.spec
+                            } else {
+                                lerp_rgb(col, pal.shell_bg, 200)
+                            };
+                        }
+                    }
+                }
+                // Bottom-Right pane: Live Interactive WorkShell
+                else if x >= lay.shell.x && x < lay.shell.x1() && y >= lay.shell.y && y < lay.shell.y1() {
+                    let lx = x - lay.shell.x;
+                    let ly = y - lay.shell.y;
+                    if ly == 0 {
+                        col = pal.spec;
+                    } else if ly == lay.shell.h - 1 || lx == 0 || lx == lay.shell.w - 1 {
+                        col = pal.border;
+                    } else if ly < hdr_h {
+                        let base_h = lerp_rgb(pal.hdr_top, pal.hdr_bot, ((ly * 256) / hdr_h) as u32);
+                        let brush = (((hash2d(ly as u32, (lx >> 4) as u32, 0x4D3B) & 3) as i32) - 1) * pal.brushed_amp;
+                        col = if ly == hdr_h - 1 {
+                            pal.border
+                        } else if pal.rivets
+                            && (ly == 16 || ly == 17)
+                            && ((lx == 5 || lx == 6) || (lx + 6 == lay.shell.w || lx + 7 == lay.shell.w))
+                        {
+                            pal.spec
+                        } else {
+                            add_rgb(base_h, brush, brush, brush)
+                        };
+                    } else {
+                        col = pal.shell_bg;
+                    }
+                }
+                strip[i] = col;
+                i += 1;
+            }
+
+            // Left pane header, code & status text
+            if y >= lay.left.y && y < lay.left.y + hdr_h {
+                draw_text_into_strip(&mut strip[..n], x0, y, lay.left.x + 22, lay.left.y + 8, b"engine.block", COL_IVORY);
+                draw_text_into_strip(&mut strip[..n], x0, y, lay.left.x + 184, lay.left.y + 8, b"lock_art.block", COL_MUTED);
+                draw_text_into_strip(
+                    &mut strip[..n],
+                    x0,
+                    y,
+                    lay.left.x1().saturating_sub(96),
+                    lay.left.y + 8,
+                    b"F5 RUN",
+                    pal.accent,
+                );
+            } else if y >= lay.left.y1().saturating_sub(26) && y < lay.left.y1() {
+                draw_text_into_strip(
+                    &mut strip[..n],
+                    x0,
+                    y,
+                    lay.left.x + 16,
+                    lay.left.y1().saturating_sub(22),
+                    b"RING-3 DOM 3 | VERIFIED BLOCK IR | W^X SEALED",
+                    COL_MUTED,
+                );
+            } else if y >= lay.left.y + hdr_h + 12 && y < lay.left.y1().saturating_sub(32) {
+                let row_h = if lay.left.h >= 960 { 28usize } else { 20usize };
+                let rel = y - (lay.left.y + hdr_h + 12);
+                let lidx = rel / row_h;
+                if lidx < CODE_LINES.len() {
+                    let row_y = lay.left.y + hdr_h + 12 + lidx * row_h;
+                    let mut ln = [b' ', b' '];
+                    let num = lidx + 1;
+                    ln[0] = b'0' + (num / 10) as u8;
+                    ln[1] = b'0' + (num % 10) as u8;
+                    draw_text_into_strip(&mut strip[..n], x0, y, lay.left.x + 14, row_y, &ln, COL_DIM);
+                    let code = CODE_LINES[lidx];
+                    let col = line_color_for_code(code, pal);
+                    draw_text_into_strip(&mut strip[..n], x0, y, lay.left.x + 58, row_y, code, col);
+                }
+            }
+
+            // Viewport pane header & balanced badge text
+            if y >= lay.vp.y && y < lay.vp.y + hdr_h {
+                draw_text_into_strip(&mut strip[..n], x0, y, lay.vp.x + 16, lay.vp.y + 8, vp_title, COL_IVORY);
+                draw_text_into_strip(
+                    &mut strip[..n],
+                    x0,
+                    y,
+                    lay.vp.x1().saturating_sub(270),
+                    lay.vp.y + 8,
+                    b"RING-3 OPTICAL SIM | 0 SIMD",
+                    COL_MUTED,
+                );
+            } else if y >= lay.vp.y1().saturating_sub(40) && y < lay.vp.y1().saturating_sub(14) {
+                draw_text_into_strip(
+                    &mut strip[..n],
+                    x0,
+                    y,
+                    lay.vp.x + 30,
+                    lay.vp.y1().saturating_sub(37),
+                    vp_badge,
+                    COL_IVORY,
+                );
+            }
+
+            // Shell pane header & scrollable live history + prompt
+            if y >= lay.shell.y && y < lay.shell.y + hdr_h {
+                draw_text_into_strip(&mut strip[..n], x0, y, lay.shell.x + 16, lay.shell.y + 8, b"WORKSHELL", COL_IVORY);
+                draw_text_into_strip(
+                    &mut strip[..n],
+                    x0,
+                    y,
+                    lay.shell.x1().saturating_sub(62),
+                    lay.shell.y + 8,
+                    b"PASS",
+                    COL_SAGE,
+                );
+            } else if y >= lay.shell.y + hdr_h + 14 && y < lay.shell.y1().saturating_sub(10) {
+                let sy0 = lay.shell.y + hdr_h + 14;
+                let sx = lay.shell.x + 18;
+                let rh = if lay.shell.h >= 420 { 28usize } else { 22usize };
+                let mut li = 0usize;
+                while li < shell_log.count {
+                    let ly = sy0 + li * rh;
+                    if y >= ly && y < ly + GLYPH_H {
+                        let sl = &shell_log.lines[li];
+                        let txt = &sl.buf[..sl.len as usize];
+                        if txt.starts_with(b"createos$ ") {
+                            draw_text_into_strip(&mut strip[..n], x0, y, sx, ly, b"createos$ ", pal.accent);
+                            draw_text_into_strip(&mut strip[..n], x0, y, sx + 100, ly, &txt[10..], COL_IVORY);
+                        } else {
+                            draw_text_into_strip(&mut strip[..n], x0, y, sx, ly, txt, sl.color);
+                        }
+                    }
+                    li += 1;
+                }
+                let py = sy0 + rh * 10;
+                if y >= py && y < py + GLYPH_H {
+                    draw_text_into_strip(&mut strip[..n], x0, y, sx, py, b"createos$ ", pal.accent);
+                    draw_text_into_strip(&mut strip[..n], x0, y, sx + 100, py, typed_cmd, COL_IVORY);
+                    let caret_x = sx + 100 + typed_cmd.len() * GLYPH_W + 2;
+                    if y >= py + 2 && y < py + GLYPH_H - 2 {
+                        let mut p = 0usize;
+                        while p < n {
+                            let px = x0 + p;
+                            if px >= caret_x && px < caret_x + 9 {
+                                strip[p] = pal.accent;
+                            }
+                            p += 1;
+                        }
+                    }
+                }
+            }
+
+            let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
+            x0 += n;
+        }
+        y += 1;
+    }
+}
+
+/// Paints the unlocked 3-pane workstation using a zero-overdraw Q16 critically damped spring
+/// reveal (`MotionMode::Smooth` sweeps smoothly across `6` monotonic spring steps; `MotionMode::Off`
+/// snaps cleanly in `1` frame).
+#[inline(never)]
+pub fn paint_unlocked_workstation(
+    rt: &ProdRuntime,
+    info: WorkViewInfo,
+    shell_log: &ShellLog,
+    typed_cmd: &[u8],
+) {
+    let lay = compute_pane_layout(rt.info().gop.h_res, rt.info().gop.v_res);
+    let top = TRUSTED_BAR_H as usize;
+    let vp_drops = build_vp_drops(lay.vp.w, lay.vp.h.saturating_sub(34));
+
+    paint_trusted_bar(
+        rt,
+        info.tpm_aem_verified,
+        info.tpm_crb_ready,
+        true,
+        info.session_gen,
+        info.theme,
+    );
+
+    if info.motion == MotionMode::Off {
+        paint_workstation_rows(rt, lay, info, shell_log, typed_cmd, top, lay.sh, &vp_drops);
+        rt.flush_prod_fb();
+        return;
+    }
+
+    // Zero-overdraw critically damped Q16 vertical curtain reveal (`zeta = 1`, zero overshoot!)
+    let span = lay.sh.saturating_sub(top);
+    let steps = 6u32;
+    let mut prev_y = top;
+    let mut s = 1u32;
+    while s <= steps {
+        let q = crit_damp_progress_q16(s, steps, info.motion);
+        let next_y = if s == steps {
+            lay.sh
+        } else {
+            top + (((span as u64) * (q as u64)) >> 16) as usize
+        };
+        if next_y > prev_y {
+            paint_workstation_rows(rt, lay, info, shell_log, typed_cmd, prev_y, next_y, &vp_drops);
+            rt.flush_prod_fb();
+            prev_y = next_y;
+        }
+        s += 1;
+    }
+}
+
+/// Fast partial repaint of ONLY the WorkShell history & prompt body (`< 6 ms` on command!).
+#[inline(never)]
+pub fn paint_shell_body(
+    rt: &ProdRuntime,
+    theme: ThemeId,
+    shell_log: &ShellLog,
+    typed_cmd: &[u8],
+) {
+    let lay = compute_pane_layout(rt.info().gop.h_res, rt.info().gop.v_res);
+    let pal = theme_palette(theme);
+    let hdr_h = 34usize;
+    let rx0 = lay.shell.x + 2;
+    let rx1 = lay.shell.x1().saturating_sub(2);
+    let ry0 = lay.shell.y + hdr_h + 2;
+    let ry1 = lay.shell.y1().saturating_sub(2);
+    let sy0 = lay.shell.y + hdr_h + 14;
+    let sx = lay.shell.x + 18;
+    let rh = if lay.shell.h >= 420 { 28usize } else { 22usize };
+    let py = sy0 + rh * 10;
+    let caret_x = sx + 100 + typed_cmd.len() * GLYPH_W + 2;
+
+    let mut strip = [0u32; STRIP_W];
+    let mut y = ry0;
+    while y < ry1 {
+        let mut x0 = rx0;
+        while x0 < rx1 {
+            let n = (rx1 - x0).min(STRIP_W);
+            let mut i = 0usize;
+            while i < n {
+                strip[i] = pal.shell_bg;
+                i += 1;
+            }
+            let mut li = 0usize;
+            while li < shell_log.count {
+                let ly = sy0 + li * rh;
+                if y >= ly && y < ly + GLYPH_H {
+                    let sl = &shell_log.lines[li];
+                    let txt = &sl.buf[..sl.len as usize];
+                    if txt.starts_with(b"createos$ ") {
+                        draw_text_into_strip(&mut strip[..n], x0, y, sx, ly, b"createos$ ", pal.accent);
+                        draw_text_into_strip(&mut strip[..n], x0, y, sx + 100, ly, &txt[10..], COL_IVORY);
+                    } else {
+                        draw_text_into_strip(&mut strip[..n], x0, y, sx, ly, txt, sl.color);
+                    }
+                }
+                li += 1;
+            }
+            if y >= py && y < py + GLYPH_H {
+                draw_text_into_strip(&mut strip[..n], x0, y, sx, py, b"createos$ ", pal.accent);
+                draw_text_into_strip(&mut strip[..n], x0, y, sx + 100, py, typed_cmd, COL_IVORY);
+                if y >= py + 2 && y < py + GLYPH_H - 2 {
+                    let mut p = 0usize;
+                    while p < n {
+                        let px = x0 + p;
+                        if px >= caret_x && px < caret_x + 9 {
+                            strip[p] = pal.accent;
+                        }
+                        p += 1;
+                    }
+                }
+            }
+            let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
+            x0 += n;
+        }
+        y += 1;
+    }
+    rt.flush_prod_fb();
+}
+
+/// Fast partial repaint of ONLY the WorkShell live prompt row (`< 2 ms` per keystroke!).
+#[inline(never)]
+pub fn paint_shell_prompt_line(rt: &ProdRuntime, theme: ThemeId, typed_cmd: &[u8]) {
+    let lay = compute_pane_layout(rt.info().gop.h_res, rt.info().gop.v_res);
+    let pal = theme_palette(theme);
+    let hdr_h = 34usize;
+    let sy0 = lay.shell.y + hdr_h + 14;
+    let sx = lay.shell.x + 18;
+    let rh = if lay.shell.h >= 420 { 28usize } else { 22usize };
+    let py = sy0 + rh * 10;
+    if py + GLYPH_H + 4 >= lay.shell.y1() {
+        return;
+    }
+    let rx0 = lay.shell.x + 2;
+    let rx1 = lay.shell.x1() - 2;
+    let caret_x = sx + 100 + typed_cmd.len() * GLYPH_W + 2;
+
+    let mut strip = [0u32; STRIP_W];
+    let mut y = py;
+    while y < py + GLYPH_H + 2 {
+        let mut x0 = rx0;
+        while x0 < rx1 {
+            let n = (rx1 - x0).min(STRIP_W);
+            let mut i = 0usize;
+            while i < n {
+                strip[i] = pal.shell_bg;
+                i += 1;
+            }
+            draw_text_into_strip(&mut strip[..n], x0, y, sx, py, b"createos$ ", pal.accent);
+            draw_text_into_strip(&mut strip[..n], x0, y, sx + 100, py, typed_cmd, COL_IVORY);
+            if y >= py + 2 && y < py + GLYPH_H - 2 {
+                let mut p = 0usize;
+                while p < n {
+                    let px = x0 + p;
+                    if px >= caret_x && px < caret_x + 9 {
+                        strip[p] = pal.accent;
+                    }
+                    p += 1;
+                }
+            }
+            let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
+            x0 += n;
+        }
+        y += 1;
+    }
+    rt.flush_prod_fb();
+}

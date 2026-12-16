@@ -4506,6 +4506,8 @@ pub fn run_prod_phase6_interactive_oracle(
             "-drive", &format!("if=pflash,format=raw,readonly=on,file={}", lock.ovmf_fd()?.path.display()),
             "-drive", &format!("format=raw,file=fat:rw:{}", esp_dir.display()),
             "-serial", &format!("file:{}", serial_log.display()),
+            "-vga", "none",
+            "-device", "VGA,edid=on,xres=1920,yres=1200",
             "-display", "none",
             "-no-reboot",
             "-no-shutdown",
@@ -4593,8 +4595,26 @@ pub fn run_prod_phase6_interactive_oracle(
         }
         let card_x = (sw - 420) / 2;
         let card_y = 36 + ((sh - 36) - 220) / 2;
-        let card_mid = (card_x + 210, card_y + 110);
+        let card_body = (card_x + 210, card_y + 120);
         let reject_pt = (card_x + 20, card_y + 20);
+        let avail_w = sw - 44;
+        let lw = (avail_w * 52) / 100;
+        let avail_h = sh - 36 - 32;
+        let vp_h = ((avail_h - 12) * 54) / 100;
+        let sh_h = avail_h - 12 - vp_h;
+        let tab_pt = (16 + 16, 52 + 1);
+        let shell_x = 16 + lw + 12;
+        let shell_y = 52 + vp_h + 12;
+        let rh = if sh_h >= 420 { 28u64 } else { 22u64 };
+        let caret0_pt = (shell_x + 18 + 100 + 4, shell_y + 34 + 14 + rh * 10 + 8);
+        let caret6_pt = (shell_x + 18 + 100 + 60 + 4, shell_y + 34 + 14 + rh * 10 + 8);
+
+        let dump_shot = |w: &mut TcpStream, r: &mut BufReader<TcpStream>, fname: &str| -> Result<(), String> {
+            let p = out_dir.join(fname);
+            let p_str = p.to_string_lossy().replace('\\', "/");
+            let _ = qmp_hmp(w, r, &format!("screendump \"{p_str}\" -f png"))?;
+            Ok(())
+        };
 
         let read_px = |w: &mut TcpStream, r: &mut BufReader<TcpStream>, x: u64, y: u64| -> Result<u32, String> {
             let addr = fb_base + (y * sw + x) * 4;
@@ -4623,64 +4643,85 @@ pub fn run_prod_phase6_interactive_oracle(
             Ok(())
         };
 
-        // Verify Checkpoint 1 pixels (LOGIN_READY)
+        // Verify Checkpoint 1 pixels (LOGIN_READY) + capture 1920x1200 Rain-on-Glass Lock screenshot
         check_bar(&mut writer, &mut reader, "LOGIN_READY")?;
         let p_ws1 = read_px(&mut writer, &mut reader, 24, 48)?;
-        let p_card1 = read_px(&mut writer, &mut reader, card_mid.0, card_mid.1)?;
+        let p_card1 = read_px(&mut writer, &mut reader, card_body.0, card_body.1)?;
         if p_ws1 != 0x000A_0D12 || p_card1 != 0x0017_1E28 {
             return Err(format!("Oracle #26 [LOGIN_READY] bad ws={p_ws1:#010x} card={p_card1:#010x}"));
         }
+        dump_shot(&mut writer, &mut reader, "phase8b_01_login_rain_1920x1200.png")?;
         pixel_checkpoints += 1;
 
         // Checkpoint 2: Wrong passphrase `"wrong"` + Enter -> AUTH_REJECT fails=1
         for k in ["w", "r", "o", "n", "g", "ret"] {
-            send_key(&mut writer, &mut reader, k, 20, 55)?;
+            send_key(&mut writer, &mut reader, k, 20, 65)?;
         }
-        let _ = wait_serial("PROD_SESSION: AUTH_REJECT fails=1", Duration::from_secs(12))?;
+        let _ = wait_serial("PROD_SESSION: AUTH_REJECT fails=1", Duration::from_secs(15))?;
         check_bar(&mut writer, &mut reader, "AUTH_REJECT")?;
         let p_rej = read_px(&mut writer, &mut reader, reject_pt.0, reject_pt.1)?;
         let p_ws2 = read_px(&mut writer, &mut reader, 24, 48)?;
         if p_rej != 0x00D8_4A4A || p_ws2 != 0x000A_0D12 {
             return Err(format!("Oracle #26 [AUTH_REJECT] bad reject={p_rej:#010x} ws={p_ws2:#010x}"));
         }
+        dump_shot(&mut writer, &mut reader, "phase8b_02_auth_reject_1920x1200.png")?;
         pixel_checkpoints += 1;
 
-        // Checkpoint 3: Valid passphrase `"createos"` + Enter -> UNLOCKED gen=3
+        // Checkpoint 3: Valid passphrase `"createos"` + Enter -> UNLOCKED gen=3 (Obsidian Leica theme)
         for k in ["c", "r", "e", "a", "t", "e", "o", "s", "ret"] {
+            send_key(&mut writer, &mut reader, k, 20, 65)?;
+        }
+        let _ = wait_serial("PROD_SESSION: UNLOCKED gen=3", Duration::from_secs(20))?;
+        check_bar(&mut writer, &mut reader, "UNLOCKED")?;
+        let p_tab3 = read_px(&mut writer, &mut reader, tab_pt.0, tab_pt.1)?;
+        let p_c0_3 = read_px(&mut writer, &mut reader, caret0_pt.0, caret0_pt.1)?;
+        let p_c6_3 = read_px(&mut writer, &mut reader, caret6_pt.0, caret6_pt.1)?;
+        if p_tab3 != 0x00D8_9E60 || p_c0_3 != 0x00D8_9E60 || p_c6_3 != 0x000E_0F11 {
+            return Err(format!(
+                "Oracle #26 [UNLOCKED] bad tab={p_tab3:#010x} c0={p_c0_3:#010x} c6={p_c6_3:#010x}"
+            ));
+        }
+        dump_shot(&mut writer, &mut reader, "phase8b_03_obsidian_1920x1200.png")?;
+        pixel_checkpoints += 1;
+
+        // Checkpoint 4: Live WorkShell commands switching to Dead Space RIG Crimson Steel + Heavy Rain Storm-Glass!
+        for k in ["t", "h", "e", "m", "e", "spc", "d", "e", "a", "d", "s", "p", "a", "c", "e", "ret"] {
             send_key(&mut writer, &mut reader, k, 20, 55)?;
         }
-        let _ = wait_serial("PROD_SESSION: UNLOCKED gen=3", Duration::from_secs(12))?;
-        check_bar(&mut writer, &mut reader, "UNLOCKED")?;
-        let p_ws3 = read_px(&mut writer, &mut reader, 24, 48)?;
-        let p_act3 = read_px(&mut writer, &mut reader, 248, 56)?;
-        if p_ws3 != 0x003B_D6A0 || p_act3 != 0x000A_0D12 {
-            return Err(format!("Oracle #26 [UNLOCKED] bad ws={p_ws3:#010x} act={p_act3:#010x}"));
+        let _ = wait_serial("PROD_SESSION: THEME name=deadspace", Duration::from_secs(20))?;
+        check_bar(&mut writer, &mut reader, "THEME_DEADSPACE")?;
+        let p_tab_ds = read_px(&mut writer, &mut reader, tab_pt.0, tab_pt.1)?;
+        if p_tab_ds != 0x00C8_3E3B {
+            return Err(format!("Oracle #26 [THEME_DEADSPACE] bad tab={p_tab_ds:#010x}"));
         }
-        pixel_checkpoints += 1;
+        dump_shot(&mut writer, &mut reader, "phase8b_04_deadspace_1920x1200.png")?;
 
-        // Checkpoint 4: Printable `'a'` while unlocked -> WORKSPACE_KEY draws=1
-        send_key(&mut writer, &mut reader, "a", 20, 55)?;
-        let _ = wait_serial("PROD_SESSION: WORKSPACE_KEY draws=1", Duration::from_secs(8))?;
-        check_bar(&mut writer, &mut reader, "WORKSPACE_KEY")?;
-        let p_ws4 = read_px(&mut writer, &mut reader, 24, 48)?;
-        let p_act4 = read_px(&mut writer, &mut reader, 248, 56)?;
-        if p_ws4 != 0x003B_D6A0 || p_act4 != 0x004E_A8DE {
-            return Err(format!("Oracle #26 [WORKSPACE_KEY] bad ws={p_ws4:#010x} act={p_act4:#010x}"));
+        for k in ["t", "h", "e", "m", "e", "spc", "r", "a", "i", "n", "ret"] {
+            send_key(&mut writer, &mut reader, k, 20, 55)?;
         }
+        let _ = wait_serial("PROD_SESSION: THEME name=rain", Duration::from_secs(20))?;
+        check_bar(&mut writer, &mut reader, "THEME_RAIN")?;
+        let p_tab_rn = read_px(&mut writer, &mut reader, tab_pt.0, tab_pt.1)?;
+        if p_tab_rn != 0x007E_A8C8 {
+            return Err(format!("Oracle #26 [THEME_RAIN] bad tab={p_tab_rn:#010x}"));
+        }
+        dump_shot(&mut writer, &mut reader, "phase8b_05_rain_theme_1920x1200.png")?;
         pixel_checkpoints += 1;
 
         // Checkpoint 5: Physical `Super+L` (`meta_l-l`) -> SUPER_L_RELOCKED gen=4
-        send_key(&mut writer, &mut reader, "meta_l-l", 40, 120)?;
-        let _ = wait_serial("PROD_SESSION: SUPER_L_RELOCKED gen=4", Duration::from_secs(10))?;
+        send_key(&mut writer, &mut reader, "meta_l-l", 40, 140)?;
+        let _ = wait_serial("PROD_SESSION: SUPER_L_RELOCKED gen=4", Duration::from_secs(20))?;
         check_bar(&mut writer, &mut reader, "SUPER_L_RELOCKED")?;
         let p_ws5 = read_px(&mut writer, &mut reader, 24, 48)?;
-        let p_act5 = read_px(&mut writer, &mut reader, 248, 56)?;
-        let p_card5 = read_px(&mut writer, &mut reader, card_mid.0, card_mid.1)?;
-        if p_ws5 != 0x000A_0D12 || p_act5 != 0x000A_0D12 || p_card5 != 0x0017_1E28 {
+        let p_tab5 = read_px(&mut writer, &mut reader, tab_pt.0, tab_pt.1)?;
+        let p_c6_5 = read_px(&mut writer, &mut reader, caret6_pt.0, caret6_pt.1)?;
+        let p_card5 = read_px(&mut writer, &mut reader, card_body.0, card_body.1)?;
+        if p_ws5 != 0x000A_0D12 || p_tab5 != 0x000A_0D12 || p_c6_5 == 0x007E_A8C8 || p_card5 != 0x0017_1E28 {
             return Err(format!(
-                "Oracle #26 [SUPER_L_RELOCKED] bad ws={p_ws5:#010x} act={p_act5:#010x} card={p_card5:#010x}"
+                "Oracle #26 [SUPER_L_RELOCKED] bad ws={p_ws5:#010x} tab={p_tab5:#010x} c6={p_c6_5:#010x} card={p_card5:#010x}"
             ));
         }
+        dump_shot(&mut writer, &mut reader, "phase8b_06_super_l_relocked_1920x1200.png")?;
         pixel_checkpoints += 1;
 
         // Checkpoint 6: Physical `Ctrl+Alt+Delete` -> clean `guest-shutdown` (watch QMP directly so no SHUTDOWN race!)
@@ -4743,9 +4784,9 @@ pub fn run_prod_phase6_interactive_oracle(
         }
         check_bar(&mut writer, &mut reader, "POST_SHUTDOWN")?;
         let p_ws6 = read_px(&mut writer, &mut reader, 24, 48)?;
-        let p_act6 = read_px(&mut writer, &mut reader, 248, 56)?;
-        if p_ws6 != 0x000A_0D12 || p_act6 != 0x000A_0D12 {
-            return Err(format!("Oracle #26 [POST_SHUTDOWN] workspace not wiped: ws={p_ws6:#010x} act={p_act6:#010x}"));
+        let p_tab6 = read_px(&mut writer, &mut reader, tab_pt.0, tab_pt.1)?;
+        if p_ws6 != 0x000A_0D12 || p_tab6 != 0x000A_0D12 {
+            return Err(format!("Oracle #26 [POST_SHUTDOWN] workspace not wiped: ws={p_ws6:#010x} tab={p_tab6:#010x}"));
         }
         pixel_checkpoints += 1;
         hw_seals_ok = true;

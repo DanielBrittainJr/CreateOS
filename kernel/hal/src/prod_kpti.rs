@@ -739,6 +739,67 @@ pub(crate) unsafe fn draw_prod_workspace_rect(
     true
 }
 
+/// Phase 8A Clipped Workspace Span Presenter: blits `pixels` strictly below the `36 px`
+/// Layer-0 `TrustedBar` (`y >= TRUSTED_BAR_H`) onto `PAT1=WC` GOP framebuffer.
+#[inline(never)]
+pub(crate) unsafe fn present_prod_workspace_span(
+    gop: GopInfo,
+    x: u32,
+    y: u32,
+    pixels: &[u32],
+) -> bool {
+    let n = pixels.len();
+    if n == 0
+        || crate::fb::bytes(&gop).is_none()
+        || y < TRUSTED_BAR_H
+        || y >= gop.v_res
+        || (x as u64) + (n as u64) > gop.h_res as u64
+    {
+        return false;
+    }
+    let fb = gop.fb_base.raw() as *mut u32;
+    let row = fb.add((y as usize) * (gop.ppsl as usize) + (x as usize));
+    let mut i = 0usize;
+    while i < n {
+        ptr::write_volatile(row.add(i), pixels[i]);
+        i += 1;
+    }
+    true
+}
+
+/// Phase 8A Layer-0 `TrustedBar` Span Presenter: blits `pixels` strictly inside `y < 36`.
+#[inline(never)]
+pub(crate) unsafe fn present_prod_bar_span(
+    gop: GopInfo,
+    x: u32,
+    y: u32,
+    pixels: &[u32],
+) -> bool {
+    let n = pixels.len();
+    if n == 0
+        || crate::fb::bytes(&gop).is_none()
+        || y >= TRUSTED_BAR_H
+        || y >= gop.v_res
+        || (x as u64) + (n as u64) > gop.h_res as u64
+    {
+        return false;
+    }
+    let fb = gop.fb_base.raw() as *mut u32;
+    let row = fb.add((y as usize) * (gop.ppsl as usize) + (x as usize));
+    let mut i = 0usize;
+    while i < n {
+        ptr::write_volatile(row.add(i), pixels[i]);
+        i += 1;
+    }
+    true
+}
+
+/// Flushes buffered `PAT1=WC` framebuffer writes cleanly (`sfence`).
+#[inline(always)]
+pub(crate) unsafe fn flush_prod_fb() {
+    sfence();
+}
+
 /// Phase 3 Layer-0 `DisplayGate`: paints the `36 px` `TrustedBar` (`0..36`) and centered
 /// Ring-0 Lock Card on `PAT1=WC` GOP FB (honest TPM2 badge color: emerald if sealed,
 /// amber `0x00D8_962E` when `DegradedNoTpm`).

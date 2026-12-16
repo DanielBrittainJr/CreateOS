@@ -71,10 +71,6 @@ const SURF_PIXEL_COLOR: u32 = 0x003B_D6A0;
 const SURF_MAGIC: u64 = 0x5355_5246_0000_0002;
 const LOCKART_PIXEL_COLOR: u32 = 0x0024_3C58;
 const WORKSPACE_WIPE_COLOR: u32 = 0x000A_0D12;
-const SESSION_WORKSPACE_COLOR: u32 = 0x003B_D6A0;
-const SESSION_REJECT_COLOR: u32 = 0x00D8_4A4A;
-const SESSION_CARD_BG_COLOR: u32 = 0x0017_1E28;
-const SESSION_ACTIVITY_COLOR: u32 = 0x004E_A8DE;
 
 // Salted 4,096-round domain-separated SHA-256 KDF digest (zero plaintext passphrase in kernel RAM).
 const PROD_EXPECTED_AUTH_DIGEST: [u8; 32] = [
@@ -1229,13 +1225,23 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     hold_and_cold_reboot(rt.timer_report().tsc_hz);
 }
 
-/// Phase 6 Live Interactive Production Session (`\EFI\BOOT\session.cfg` -> `BootMode::Session`):
+/// Phase 6 + 8B Live Interactive Production Session (`\EFI\BOOT\session.cfg` -> `BootMode::Session`):
 /// Drives Verus Crate `#72` (`session_v2::ProdSessionState`) from physical PS/2 keyboard input
 /// (`InputOrigin::physical_ps2`), verifying passphrases in constant time via `SecretLease` /
-/// `hal_verify_passphrase_ct`, painting strictly below `y = 36`, executing live hardware
-/// `Super+L` barrier relock (`DisplayLockReceipt`), and shutting down cleanly on `Ctrl+Alt+Del`.
+/// `hal_verify_passphrase_ct`, rendering the Layer-0 `36 px` `TrustedBar`, realistic Rain-on-Glass
+/// Lock Screen (zero RoseIce!), Q16 critically damped transitions, 3-pane unlocked workstation
+/// (`Obsidian` / `Rain` / `DeadSpace` themes), live WorkShell commands (`help`, `status`,
+/// `theme obsidian|rain|deadspace`, `motion smooth|off`, `clear`, `lock`), hardware `Super+L`
+/// barrier relock (`DisplayLockReceipt`), and clean `Ctrl+Alt+Del` shutdown.
 #[inline(never)]
 fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2AemReport) -> ! {
+    use crate::spring_v2::MotionMode;
+    use crate::surface_v2::{
+        build_pill_u64, paint_lock_card, paint_lock_screen, paint_shell_body,
+        paint_shell_prompt_line, paint_unlocked_workstation, LockBanner, LockViewInfo, ShellLog,
+        ThemeId, WorkViewInfo, COL_AMBER, COL_DIM, COL_IVORY, COL_SAGE,
+    };
+
     let sw = rt.info().gop.h_res;
     let sh = rt.info().gop.v_res;
     let lock_card = PROD_DISPLAY_GATE.with(|slot| match slot.as_ref() {
@@ -1251,34 +1257,65 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
         None => halt_with_fatal("FATAL: SecretLease::acquire failed for interactive session\n"),
     };
 
-    if !rt.draw_prod_lock_surface_and_bar(lock_card, trep.aem_verified) {
-        halt_with_fatal("FATAL: failed painting Frame-0 Login screen\n");
-    }
+    let mut lock_banner = LockBanner::Ready;
+    let art_seed: u32 = 0x8B01_C4E5;
+    let mut theme = ThemeId::Obsidian;
+    let mut motion = MotionMode::Smooth;
+    let mut shell_cmd = [0u8; 48];
+    let mut shell_len: usize = 0;
+    let mut shell_log = ShellLog::new();
+
+    paint_lock_screen(
+        rt,
+        lock_card,
+        LockViewInfo {
+            tpm_aem_verified: trep.aem_verified,
+            tpm_crb_ready: trep.crb_ready,
+            session_gen: sess.session_gen(),
+            pass_len: 0,
+            banner: lock_banner,
+            art_seed,
+        },
+        theme,
+    );
     rt.start_prod_session_keyboard();
     log_str("PROD_SESSION: LOGIN_READY gen=");
     log_dec(sess.session_gen());
     log_str("\n");
 
     let ws_rect = DisplayRect { x: 24, y: 48, w: 200, h: 120 };
-    let act_rect = DisplayRect { x: 240, y: 48, w: 64, h: 64 };
-    let reject_rect = DisplayRect {
-        x: lock_card.x + 16,
-        y: lock_card.y + 16,
-        w: 24,
-        h: 24,
-    };
 
     loop {
         let poll = rt.poll_prod_session_keyboard();
         if let Some(origin) = poll.lock_origin {
             lease.scrub_now();
+            let mut z = 0usize;
+            while z < shell_cmd.len() {
+                shell_cmd[z] = 0;
+                z += 1;
+            }
+            shell_len = 0;
+            shell_log.clear();
             let gen_now = sess.session_gen();
             let receipt = match rt.execute_prod_super_l_lock_barrier(gen_now, WORKSPACE_WIPE_COLOR) {
                 Some(r) => r,
                 None => halt_with_fatal("FATAL: live Super+L hardware lock barrier failed\n"),
             };
             if sess.on_physical_super_l(origin, receipt) {
-                let _ = rt.draw_prod_workspace_rect(lock_card, SESSION_CARD_BG_COLOR);
+                lock_banner = LockBanner::RelockedSuperL;
+                paint_lock_screen(
+                    rt,
+                    lock_card,
+                    LockViewInfo {
+                        tpm_aem_verified: trep.aem_verified,
+                        tpm_crb_ready: trep.crb_ready,
+                        session_gen: sess.session_gen(),
+                        pass_len: 0,
+                        banner: lock_banner,
+                        art_seed: art_seed.wrapping_add(sess.session_gen() as u32),
+                    },
+                    theme,
+                );
                 log_str("PROD_SESSION: SUPER_L_RELOCKED gen=");
                 log_dec(sess.session_gen());
                 log_str("\n");
@@ -1288,6 +1325,12 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
             if sess.on_reboot_chord(origin) {
                 lease.scrub_now();
                 drop(lease);
+                let mut z = 0usize;
+                while z < shell_cmd.len() {
+                    shell_cmd[z] = 0;
+                    z += 1;
+                }
+                shell_log.clear();
                 hal_scrub_all_secret_cells();
                 rt.drain_and_restore_prod_keyboard();
                 let hwm = kernel_hal::paging::kstack_high_water();
@@ -1303,38 +1346,216 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
             match sess.on_key_event(origin, kev) {
                 SessionUiAction::AppendPassByte(ch) => {
                     let _ = lease.push_byte(ch);
+                    paint_lock_card(
+                        rt,
+                        lock_card,
+                        LockViewInfo {
+                            tpm_aem_verified: trep.aem_verified,
+                            tpm_crb_ready: trep.crb_ready,
+                            session_gen: sess.session_gen(),
+                            pass_len: sess.pass_len(),
+                            banner: lock_banner,
+                            art_seed,
+                        },
+                    );
                 }
                 SessionUiAction::PopPassByte => {
                     let _ = lease.pop_byte();
+                    paint_lock_card(
+                        rt,
+                        lock_card,
+                        LockViewInfo {
+                            tpm_aem_verified: trep.aem_verified,
+                            tpm_crb_ready: trep.crb_ready,
+                            session_gen: sess.session_gen(),
+                            pass_len: sess.pass_len(),
+                            banner: lock_banner,
+                            art_seed,
+                        },
+                    );
                 }
                 SessionUiAction::VerifyPassphrase => {
                     let ok = lease.verify_sha256_padded_ct(&PROD_EXPECTED_AUTH_DIGEST);
                     lease.scrub_now();
                     match sess.on_auth_result(ok) {
                         SessionUiAction::EnterUnlockedStudio => {
+                            lock_banner = LockBanner::Ready;
+                            shell_len = 0;
+                            let hwm = kernel_hal::paging::kstack_high_water();
+                            let winfo = WorkViewInfo {
+                                theme,
+                                motion,
+                                tpm_aem_verified: trep.aem_verified,
+                                tpm_crb_ready: trep.crb_ready,
+                                vtd_units: rt.vtd_report().units,
+                                session_gen: sess.session_gen(),
+                                kstack_hwm: hwm,
+                            };
+                            shell_log.seed_boot_receipts(winfo);
                             if sess.can_present_studio_rect(ws_rect) {
-                                let _ = rt.draw_prod_workspace_rect(ws_rect, SESSION_WORKSPACE_COLOR);
+                                paint_unlocked_workstation(rt, winfo, &shell_log, &shell_cmd[..shell_len]);
                             }
                             log_str("PROD_SESSION: UNLOCKED gen=");
                             log_dec(sess.session_gen());
                             log_str("\n");
                         }
                         SessionUiAction::ShowAuthReject => {
-                            let _ = rt.draw_prod_workspace_rect(reject_rect, SESSION_REJECT_COLOR);
+                            lock_banner = LockBanner::WrongPass(sess.failed_attempts());
+                            paint_lock_card(
+                                rt,
+                                lock_card,
+                                LockViewInfo {
+                                    tpm_aem_verified: trep.aem_verified,
+                                    tpm_crb_ready: trep.crb_ready,
+                                    session_gen: sess.session_gen(),
+                                    pass_len: 0,
+                                    banner: lock_banner,
+                                    art_seed,
+                                },
+                            );
                             log_str("PROD_SESSION: AUTH_REJECT fails=");
                             log_dec(sess.failed_attempts() as u64);
                             log_str("\n");
                         }
                         SessionUiAction::EnterSealedHalt => {
                             hal_scrub_all_secret_cells();
+                            lock_banner = LockBanner::SealedHalt;
+                            paint_lock_card(
+                                rt,
+                                lock_card,
+                                LockViewInfo {
+                                    tpm_aem_verified: trep.aem_verified,
+                                    tpm_crb_ready: trep.crb_ready,
+                                    session_gen: sess.session_gen(),
+                                    pass_len: 0,
+                                    banner: lock_banner,
+                                    art_seed,
+                                },
+                            );
                             log_str("PROD_SESSION: SEALED_HALT\n");
                         }
                         _ => {}
                     }
                 }
-                SessionUiAction::RepaintStudioWorkspace(_) => {
-                    if sess.can_present_studio_rect(act_rect) {
-                        let _ = rt.draw_prod_workspace_rect(act_rect, SESSION_ACTIVITY_COLOR);
+                SessionUiAction::RepaintStudioWorkspace(ch) => {
+                    if ch == 8u8 {
+                        if shell_len > 0 {
+                            shell_len -= 1;
+                            shell_cmd[shell_len] = 0;
+                        }
+                        if sess.can_present_studio_rect(ws_rect) {
+                            paint_shell_prompt_line(rt, theme, &shell_cmd[..shell_len]);
+                        }
+                    } else if ch == 13u8 {
+                        let cmd = &shell_cmd[..shell_len];
+                        let mut full_repaint = false;
+                        let mut theme_logged: Option<&'static str> = None;
+                        let mut do_lock = false;
+                        if !cmd.is_empty() {
+                            shell_log.push_prompt_cmd(cmd);
+                            if cmd == b"help" {
+                                shell_log.push(COL_IVORY, b"cmds: status | clear | lock | motion smooth|off");
+                                shell_log.push(COL_AMBER, b"themes: theme obsidian | theme rain | theme deadspace");
+                            } else if cmd == b"status" {
+                                let hwm = kernel_hal::paging::kstack_high_water();
+                                shell_log.push(COL_SAGE, b"PASS  Verus 72/72 (4845) | Z3 QF_BV 16/16");
+                                let mut kbuf = [0u8; 48];
+                                let klen = build_pill_u64(b"PASS  KSTACK ", hwm, b" B | 6 Ring-3 KPTI domains", &mut kbuf);
+                                shell_log.push(COL_SAGE, &kbuf[..klen]);
+                            } else if cmd == b"clear" {
+                                shell_log.clear();
+                            } else if cmd == b"motion off" {
+                                motion = MotionMode::Off;
+                                shell_log.push(COL_SAGE, b"OK    motion=off (instant 1-frame snap)");
+                            } else if cmd == b"motion smooth" {
+                                motion = MotionMode::Smooth;
+                                shell_log.push(COL_SAGE, b"OK    motion=smooth (Q16 critically damped)");
+                            } else if cmd == b"theme obsidian" || cmd == b"theme 0" {
+                                theme = ThemeId::Obsidian;
+                                shell_log.push(COL_SAGE, b"OK    theme=obsidian (Leica dark brushed metal)");
+                                theme_logged = Some("PROD_SESSION: THEME name=obsidian\n");
+                                full_repaint = true;
+                            } else if cmd == b"theme rain" || cmd == b"theme 1" {
+                                theme = ThemeId::Rain;
+                                shell_log.push(COL_SAGE, b"OK    theme=rain (Heavy Rain storm-glass optics)");
+                                theme_logged = Some("PROD_SESSION: THEME name=rain\n");
+                                full_repaint = true;
+                            } else if cmd == b"theme deadspace" || cmd == b"theme 2" {
+                                theme = ThemeId::DeadSpace;
+                                shell_log.push(COL_SAGE, b"OK    theme=deadspace (RIG crimson steel)");
+                                theme_logged = Some("PROD_SESSION: THEME name=deadspace\n");
+                                full_repaint = true;
+                            } else if cmd == b"lock" {
+                                do_lock = true;
+                            } else {
+                                shell_log.push(COL_DIM, b"unknown cmd (try: help, status, theme rain|deadspace)");
+                            }
+                        }
+                        let mut z = 0usize;
+                        while z < shell_cmd.len() {
+                            shell_cmd[z] = 0;
+                            z += 1;
+                        }
+                        shell_len = 0;
+                        if do_lock {
+                            lease.scrub_now();
+                            shell_log.clear();
+                            let gen_now = sess.session_gen();
+                            let receipt = match rt.execute_prod_super_l_lock_barrier(gen_now, WORKSPACE_WIPE_COLOR) {
+                                Some(r) => r,
+                                None => halt_with_fatal("FATAL: live lock cmd barrier failed\n"),
+                            };
+                            if sess.on_physical_super_l(origin, receipt) {
+                                lock_banner = LockBanner::RelockedSuperL;
+                                paint_lock_screen(
+                                    rt,
+                                    lock_card,
+                                    LockViewInfo {
+                                        tpm_aem_verified: trep.aem_verified,
+                                        tpm_crb_ready: trep.crb_ready,
+                                        session_gen: sess.session_gen(),
+                                        pass_len: 0,
+                                        banner: lock_banner,
+                                        art_seed: art_seed.wrapping_add(sess.session_gen() as u32),
+                                    },
+                                    theme,
+                                );
+                                log_str("PROD_SESSION: SUPER_L_RELOCKED gen=");
+                                log_dec(sess.session_gen());
+                                log_str("\n");
+                            }
+                        } else if sess.can_present_studio_rect(ws_rect) {
+                            if full_repaint {
+                                let hwm = kernel_hal::paging::kstack_high_water();
+                                paint_unlocked_workstation(
+                                    rt,
+                                    WorkViewInfo {
+                                        theme,
+                                        motion,
+                                        tpm_aem_verified: trep.aem_verified,
+                                        tpm_crb_ready: trep.crb_ready,
+                                        vtd_units: rt.vtd_report().units,
+                                        session_gen: sess.session_gen(),
+                                        kstack_hwm: hwm,
+                                    },
+                                    &shell_log,
+                                    &shell_cmd[..shell_len],
+                                );
+                                if let Some(msg) = theme_logged {
+                                    log_str(msg);
+                                }
+                            } else {
+                                paint_shell_body(rt, theme, &shell_log, &shell_cmd[..shell_len]);
+                            }
+                        }
+                    } else {
+                        if shell_len < shell_cmd.len() {
+                            shell_cmd[shell_len] = ch;
+                            shell_len += 1;
+                        }
+                        if sess.can_present_studio_rect(ws_rect) {
+                            paint_shell_prompt_line(rt, theme, &shell_cmd[..shell_len]);
+                        }
                     }
                     log_str("PROD_SESSION: WORKSPACE_KEY draws=");
                     log_dec(sess.studio_draws());

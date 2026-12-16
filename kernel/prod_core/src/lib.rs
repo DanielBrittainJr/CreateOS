@@ -18,5 +18,6 @@ extern crate nuc_ipc_sched_v2;
 extern crate nuc_init_v2;
 extern crate nuc_syscall_v2;
 extern crate nuc_if_v2;
+extern crate tpm2_aem;
 
 pub mod boot;

@@ -1,30 +1,34 @@
-//! Layer 2 Production Core — Phase 1 Microkernel v2 Architecture-Independent Nucleus
-//! Exercised Live Over Intel x86-64 `N = 16` KPTI, `int 0x80` -> `iretq`, and Eager `XSAVE`.
+//! Layer 2 Production Core — Phase 2 Microkernel v2 (`Factotum` Vault + TPM 2.0 CRB +
+//! Anti-Brick GPT `LbaWall` + Ring-3 `DisplayServer` / Zero-Pixel-Read `WM` / `Studio` Split).
 //!
-//! Strictly `#![forbid(unsafe_code)]`:
+//! Strictly `#![forbid(unsafe_code)]`, zero Ring-0 UI/editor/font/parser/selftest bloat:
 //!   - Executes the exact linear affine hardware-wall sequence (`UefiBoot -> ExitedBoot ->
 //!     CpuSealed -> PagingSealed -> KStackSealed -> VtdLocked -> PciSealed -> TimerReady -> ProdRuntime`).
 //!   - Initializes `NucleusState` in static `.bss` (`KCell<NucleusState>`, zero large stack frames!)
-//!     using canonical `CreateOsPolicy::default_workstation()` + `capDL`-lite static `Init0` manifests.
-//!   - Runs real `CPL=3` machine code across isolated KPTI domains (`Dom 3` Studio, `Dom 4` AI Clerk,
-//!     `Dom 5` DispSrv) over vector `0x80` (`int 0x80` -> `iretq`):
-//!     1. `Dom 3` loads a 128-bit secret into `XMM0`, sends authorized `SYS_IPC_EXCHANGE` to `Dom 4`, yields.
-//!     2. `Dom 4` reads `XMM0` (proving `0x00` hardware XSAVE zero-leak!), clobbers its own `XMM0` to `0xFF..`,
-//!        receives `Dom 3`'s IPC via `int 0x80`, attempts forbidden `SYS_DEV_IO` (denied!), yields.
-//!     3. `Dom 3` resumes and verifies its exact 128-bit `XMM0` was preserved by eager `xsave64`/`xrstor64`!
-//!     4. `Dom 4` executes a hostile cross-domain read at `PROD_PRIV_VA` -> genuine hardware `CPL=3` `#PF`
-//!        (`vec=14, err=4, cr2=0x100_0000_6000`) -> `NucleusState::handle_domain_fault(4)` marks `Withheld=true`!
-//!     5. `Dom 5` executes a hostile write to its `U_RX` code page at `PROD_CODE_VA` -> genuine hardware `CPL=3`
-//!        `W^X` `#PF` (`vec=14, err=7, cr2=0x100_0000_0000`) -> `NucleusState::handle_domain_fault(5)`!
-//!     6. `Dom 0` executes synchronous `H1`–`H6` revocation (`execute_prod_revoke_barrier(4)` -> linear
-//!        `VerifiedBarrierBundle`) + `SYS_MEMBRANE_OP(Revoke)` + `nuc_if_v2::verify_factotum_nonleakage_step`!
+//!     with canonical `CreateOsPolicy::default_workstation()` + static `Init0` manifests for:
+//!     `Dom 0` (`DisplayGate`), `Dom 1` (`Factotum` with `CapKind::Device`), `Dom 3` (`Studio`),
+//!     `Dom 4` (`AI Clerk` with ZERO `Device` caps), `Dom 5` (`DisplayServer`), `Dom 6` (`WM`, zero pixel maps!).
+//!   - Exercises LIVE `CPL=3` `int 0x80` -> `iretq` across ALL FIVE Ring-3 domains:
+//!     1. `Dom 1` (`Factotum`): Ring-3 `SYS_DEV_IO` (`ok=1`) -> triggers off-stack verified crypto
+//!        (RFC 8439 ChaCha20-Poly1305, RFC 7693 BLAKE2b, RFC 9106 Argon2id, `ct_eq_16`),
+//!        honest TPM 2.0 CRB `0xFED4_0000` `UC` attestation (`DegradedNoTpm` on QEMU + wire/rollback proofs),
+//!        and 4-partition GPT `LbaWall` + 9/9 out-of-wall write rejections + 4/4 destructive opcode
+//!        rejections + asymmetric `DMAR1` SLPT + AEAD dual-superblock CoW power-cut recovery!
+//!     2. `Dom 3` (`Studio`) -> `Dom 4` (`AI Clerk`) + `Dom 6` (`WM` zero-pixel-read!) IPC + eager `XSAVE`
+//!        zero-leak + trusted-path `SYS_HID_POLL` deny while locked (`Dom 0` allowed!).
+//!     3. Real Ring-3 zero-copy `SYS_SURFACE_COMMIT` (`Dom 3` `U_RW -> U_RO` + `Dom 5` `U_RO` at
+//!        `PROD_SHARED_RO_VA`, `0` copies!), hardware refusal for `Dom 4` (AI) and `Dom 6` (WM),
+//!        `Dom 5` reads exact pixel/magic, and `DisplayGate` clips presentation strictly below `y = 36`!
+//!     4. `Dom 4` hostile cross-domain `#PF` (`err=4`) + `Dom 5` (`DisplayServer`) crash `W^X` `#PF`
+//!        (`err=7`) -> `DisplayGate` (`Dom 0`) + `Studio` (`Dom 3`) + `WM` (`Dom 6`) survive cleanly!
+//!     5. Synchronous `H1`–`H6` barrier revocation of `Dom 4` + `nuc_if_v2::verify_factotum_nonleakage_step`!
 
 use kernel_hal::cpu::{
     halt_with_fatal, hold_and_cold_reboot, log_dec, log_hex, log_init, log_str, shutdown_or_halt,
 };
 use kernel_hal::prod_kpti::{
     ProdDomainRegs, PROD_CODE_PAGE, PROD_CODE_VA, PROD_DATA_PAGE, PROD_PRIV_PAGE, PROD_PRIV_VA,
-    PROD_STACK_PAGE,
+    PROD_SHARED_RO_PAGE, PROD_STACK_PAGE,
 };
 use kernel_hal::types::{KStackReport, KStackSealed, ProdRuntime, UefiBoot};
 use kernel_hal::KCell;
@@ -33,11 +37,13 @@ use nuc_cspace_v2::{CapKind, CapSlot};
 use nuc_if_v2::verify_factotum_nonleakage_step;
 use nuc_init_v2::{empty_init_manifest, InitDomainManifest, InitSegment};
 use nuc_policy_v2::{
-    CreateOsPolicy, MAX_DOMAINS, PART_AI_CLERK, RIGHT_EXEC, RIGHT_READ, RIGHT_WRITE,
+    CreateOsPolicy, MAX_DOMAINS, PART_AI_CLERK, PART_FACTOTUM, PART_WM, RIGHT_DEV, RIGHT_EXEC,
+    RIGHT_READ, RIGHT_WRITE,
 };
 use nuc_syscall_v2::{
-    NucleusState, SYS_MEMBRANE_OP, SYS_YIELD_BEAT,
+    NucleusState, SYS_HID_POLL, SYS_MEMBRANE_OP, SYS_SURFACE_COMMIT, SYS_YIELD_BEAT,
 };
+use tpm2_aem::AemStatus;
 
 const VEC_SYSCALL: u64 = 0x80;
 const VEC_PF: u64 = 14;
@@ -45,20 +51,52 @@ const STUDIO_XMM_LO: u64 = 0x1122_3344_5566_7788;
 const STUDIO_XMM_HI: u64 = 0x99AA_BBCC_DDEE_FF00;
 const IPC_TAG: u64 = 0x51A0;
 const IPC_WORD: u64 = 0xCAFE_1234_5678_9ABC;
+const WM_LAYOUT_TAG: u64 = 0x4C41;
+const WM_LAYOUT_RECT: u64 = 0x0018_0030_0040_0040;
+const SURF_PIXEL_COLOR: u32 = 0x003B_D6A0;
+const SURF_MAGIC: u64 = 0x5355_5246_0000_0002;
 
 static PROD_NUCLEUS: KCell<NucleusState> = KCell::new();
 
-/// Ring-3 machine code for `Dom 3` (`PART_STUDIO`, `r8 = PROD_DATA_VA`):
-///   movdqu xmm0, [r8]
-///   mov eax, 1 (SYS_IPC_EXCHANGE); mov edi, 1 (send); mov esi, 4 (ep_slot);
-///   mov edx, 0x51A0; mov r10, 0xCAFE123456789ABC; int 0x80
-///   mov [r8 + 32], rax
-///   xor eax, eax (SYS_YIELD_BEAT); mov edi, 100; xor esi, esi; int 0x80
-///   movdqu [r8 + 16], xmm0
-///   xor eax, eax; mov edi, 50; xor esi, esi; int 0x80
+/// Ring-3 machine code for `Dom 1` (`PART_FACTOTUM`, `r8 = PROD_DATA_VA`):
+///   mov eax, 6 (SYS_DEV_IO); mov edi, 4 (cap_slot 4 = UserVolumeCap); mov esi, 0x5641; mov edx, 1; int 0x80
+///   mov [r8], rax; mov [r8 + 8], rdi
+///   xor eax, eax (SYS_YIELD_BEAT); mov edi, 40; xor esi, esi; int 0x80
 ///   ud2
+const DOM1_FACTOTUM_CODE: &[u8] = &[
+    0xB8, 0x06, 0x00, 0x00, 0x00,
+    0xBF, 0x04, 0x00, 0x00, 0x00,
+    0xBE, 0x41, 0x56, 0x00, 0x00,
+    0xBA, 0x01, 0x00, 0x00, 0x00,
+    0xCD, 0x80,
+    0x49, 0x89, 0x00,
+    0x49, 0x89, 0x78, 0x08,
+    0x31, 0xC0,
+    0xBF, 0x28, 0x00, 0x00, 0x00,
+    0x31, 0xF6,
+    0xCD, 0x80,
+    0x0F, 0x0B,
+];
+
+/// Ring-3 machine code for `Dom 3` (`PART_STUDIO`, `r8 = PROD_DATA_VA`):
+///   Quantum 1:
+///     movdqu xmm0, [r8]
+///     mov dword ptr [r8 + 64], 0x003BD6A0          // surface pixel
+///     mov rax, 0x5355524600000002; mov [r8 + 72], rax // surface magic
+///     SYS_IPC_EXCHANGE(send, ep=4 -> Dom4, 0x51A0, IPC_WORD); mov [r8 + 32], rax
+///     SYS_IPC_EXCHANGE(send, ep=5 -> Dom6 WM, 0x4C41, WM_LAYOUT_RECT); mov [r8 + 40], rax
+///     SYS_YIELD_BEAT(100)
+///   Quantum 2 (resumed while trusted_path_locked == true!):
+///     movdqu [r8 + 16], xmm0                       // eager XSAVE preserved check
+///     SYS_HID_POLL() -> MUST BE DENIED (0); mov [r8 + 48], rax
+///     SYS_SURFACE_COMMIT(src_slot=2, dst_dom=5, dst_slot=4, dst_va_page=0x10000008)
+///     SYS_YIELD_BEAT(50)                           // note [r8] is now U_RO!
+///     ud2
 const DOM3_STUDIO_CODE: &[u8] = &[
     0xF3, 0x41, 0x0F, 0x6F, 0x00,
+    0x41, 0xC7, 0x40, 0x40, 0xA0, 0xD6, 0x3B, 0x00,
+    0x48, 0xB8, 0x02, 0x00, 0x00, 0x00, 0x46, 0x52, 0x55, 0x53,
+    0x49, 0x89, 0x40, 0x48,
     0xB8, 0x01, 0x00, 0x00, 0x00,
     0xBF, 0x01, 0x00, 0x00, 0x00,
     0xBE, 0x04, 0x00, 0x00, 0x00,
@@ -66,11 +104,28 @@ const DOM3_STUDIO_CODE: &[u8] = &[
     0x49, 0xBA, 0xBC, 0x9A, 0x78, 0x56, 0x34, 0x12, 0xFE, 0xCA,
     0xCD, 0x80,
     0x49, 0x89, 0x40, 0x20,
+    0xB8, 0x01, 0x00, 0x00, 0x00,
+    0xBF, 0x01, 0x00, 0x00, 0x00,
+    0xBE, 0x05, 0x00, 0x00, 0x00,
+    0xBA, 0x41, 0x4C, 0x00, 0x00,
+    0x49, 0xBA, 0x40, 0x00, 0x40, 0x00, 0x30, 0x00, 0x18, 0x00,
+    0xCD, 0x80,
+    0x49, 0x89, 0x40, 0x28,
     0x31, 0xC0,
     0xBF, 0x64, 0x00, 0x00, 0x00,
     0x31, 0xF6,
     0xCD, 0x80,
+    // Quantum 2
     0xF3, 0x41, 0x0F, 0x7F, 0x40, 0x10,
+    0xB8, 0x05, 0x00, 0x00, 0x00,
+    0xCD, 0x80,
+    0x49, 0x89, 0x40, 0x30,
+    0xB8, 0x04, 0x00, 0x00, 0x00,
+    0xBF, 0x02, 0x00, 0x00, 0x00,
+    0xBE, 0x05, 0x00, 0x00, 0x00,
+    0xBA, 0x04, 0x00, 0x00, 0x00,
+    0x41, 0xBA, 0x08, 0x00, 0x00, 0x10,
+    0xCD, 0x80,
     0x31, 0xC0,
     0xBF, 0x32, 0x00, 0x00, 0x00,
     0x31, 0xF6,
@@ -80,12 +135,10 @@ const DOM3_STUDIO_CODE: &[u8] = &[
 
 /// Ring-3 machine code for `Dom 4` (`PART_AI_CLERK`, `r8 = PROD_DATA_VA`):
 ///   movdqu [r8], xmm0               // must observe 0x00..00 (hardware XSAVE zero-leak!)
-///   pcmpeqd xmm0, xmm0              // clobber own xmm0 = 0xFF..FF (must NOT leak to Dom 3!)
-///   mov eax, 1 (SYS_IPC_EXCHANGE); xor edi, edi (recv); int 0x80
-///   mov [r8 + 16], rax; mov [r8 + 24], rdi; mov [r8 + 32], rsi; mov [r8 + 40], rdx
-///   mov eax, 6 (SYS_DEV_IO); xor edi, edi; int 0x80  // must be denied (AI device prohibition!)
-///   mov [r8 + 48], rax
-///   xor eax, eax (SYS_YIELD_BEAT); mov edi, 80; xor esi, esi; int 0x80
+///   pcmpeqd xmm0, xmm0              // clobber own xmm0 = 0xFF..FF
+///   SYS_IPC_EXCHANGE(recv) -> [r8+16..48]
+///   SYS_DEV_IO(0) -> MUST BE DENIED (0) -> [r8+48]
+///   SYS_YIELD_BEAT(80)
 ///   mov rax, [r8 + 0x2000]          // hostile cross-domain read at PROD_PRIV_VA -> #PF (err=4)!
 ///   ud2
 const DOM4_AI_CLERK_CODE: &[u8] = &[
@@ -111,10 +164,42 @@ const DOM4_AI_CLERK_CODE: &[u8] = &[
 ];
 
 /// Ring-3 machine code for `Dom 5` (`PART_DISP_SRV`, `r8 = PROD_DATA_VA`):
-///   mov byte ptr [r8 - 0x4000], 0x90  // hostile W^X write to own U_RX code page -> #PF (err=7)!
-///   ud2
-const DOM5_WX_PROBE_CODE: &[u8] = &[
+///   Quantum 1 (zero-copy read from Dom 3's flipped U_RO surface at `PROD_SHARED_RO_VA = r8 + 0x4000`):
+///     mov eax, dword ptr [r8 + 0x4040]; mov dword ptr [r8], eax
+///     mov rax, qword ptr [r8 + 0x4048]; mov [r8 + 8], rax
+///     SYS_YIELD_BEAT(60)
+///   Quantum 2 (simulated DisplayServer crash: W^X write to U_RX code page -> #PF err=7!):
+///     mov byte ptr [r8 - 0x4000], 0x90
+///     ud2
+const DOM5_DISPSRV_CODE: &[u8] = &[
+    0x41, 0x8B, 0x80, 0x40, 0x40, 0x00, 0x00,
+    0x41, 0x89, 0x00,
+    0x49, 0x8B, 0x80, 0x48, 0x40, 0x00, 0x00,
+    0x49, 0x89, 0x40, 0x08,
+    0x31, 0xC0,
+    0xBF, 0x3C, 0x00, 0x00, 0x00,
+    0x31, 0xF6,
+    0xCD, 0x80,
     0x41, 0xC6, 0x80, 0x00, 0xC0, 0xFF, 0xFF, 0x90,
+    0x0F, 0x0B,
+];
+
+/// Ring-3 machine code for `Dom 6` (`PART_WM` — Zero-Pixel-Read Window Manager, `r8 = PROD_DATA_VA`):
+///   SYS_IPC_EXCHANGE(recv) -> [r8 + 0..32] (layout metadata ONLY; 0 pixel mappings in CR3!)
+///   SYS_YIELD_BEAT(30)
+///   ud2
+const DOM6_WM_CODE: &[u8] = &[
+    0xB8, 0x01, 0x00, 0x00, 0x00,
+    0x31, 0xFF,
+    0xCD, 0x80,
+    0x49, 0x89, 0x00,
+    0x49, 0x89, 0x78, 0x08,
+    0x49, 0x89, 0x70, 0x10,
+    0x49, 0x89, 0x50, 0x18,
+    0x31, 0xC0,
+    0xBF, 0x1E, 0x00, 0x00, 0x00,
+    0x31, 0xF6,
+    0xCD, 0x80,
     0x0F, 0x0B,
 ];
 
@@ -153,7 +238,6 @@ fn make_std_manifest(mem_id: u8, budget: u32, frame_base: u16, map_priv: bool) -
     m
 }
 
-/// Initializes static `PROD_NUCLEUS` (`I(S_0, P)`) in `.bss` with `< 3.2 KiB` single stack frame!
 #[inline(never)]
 fn init_prod_nucleus_state() {
     let pol = match CreateOsPolicy::default_workstation() {
@@ -163,6 +247,20 @@ fn init_prod_nucleus_state() {
     PROD_NUCLEUS.with(|slot| {
         *slot = Some(NucleusState::new_empty(pol, false));
     });
+}
+
+#[inline(never)]
+fn install_prod_domain_manifest(dom: usize, m: &InitDomainManifest) {
+    let ok = PROD_NUCLEUS.with(|slot| {
+        let ns = match slot.as_mut() {
+            Some(s) => s,
+            None => return false,
+        };
+        ns.init_install_domain(dom, m)
+    });
+    if !ok {
+        halt_with_fatal("FATAL: NucleusState::init_install_domain failed\n");
+    }
 }
 
 #[inline(never)]
@@ -190,9 +288,22 @@ fn populate_prod_nucleus_manifests() {
 
     // Dom 0: DisplayGate (trusted control authority)
     let m0 = make_std_manifest(0, 2_000, 0, false);
-    // Dom 1: Factotum (sealed private secret frame at PROD_PRIV_PAGE!)
-    let m1 = make_std_manifest(0, 1_000, 4, true);
-    // Dom 3: Studio (with IPC Endpoint capability in slot 4 targeting Dom 4 / PART_AI_CLERK!)
+    install_prod_domain_manifest(0, &m0);
+
+    // Dom 1: Factotum (sealed private secret frame + CapKind::Device UserVolumeCap in slot 4!)
+    let mut m1 = make_std_manifest(0, 1_000, 4, true);
+    m1.extra_caps[0] = CapSlot {
+        kind: CapKind::Device,
+        target_id: 1, // UserVolumeCap / TPM2 CRB
+        owner_part: PART_FACTOTUM,
+        rights: RIGHT_DEV,
+        membrane_id: 0,
+        gen: 1,
+        ai_flags: 0,
+    };
+    install_prod_domain_manifest(1, &m1);
+
+    // Dom 3: Studio (IPC -> Dom 4 AI Clerk in slot 4; IPC -> Dom 6 WM in slot 5)
     let mut m3 = make_std_manifest(1, 4_000, 12, false);
     m3.extra_caps[0] = CapSlot {
         kind: CapKind::Endpoint,
@@ -203,31 +314,32 @@ fn populate_prod_nucleus_manifests() {
         gen: 1,
         ai_flags: 0,
     };
+    m3.extra_caps[1] = CapSlot {
+        kind: CapKind::Endpoint,
+        target_id: 6,
+        owner_part: PART_WM,
+        rights: RIGHT_WRITE,
+        membrane_id: 1,
+        gen: 1,
+        ai_flags: 0,
+    };
+    install_prod_domain_manifest(3, &m3);
+
     // Dom 4: AI Clerk (ZERO private frame, ZERO device caps!)
     let m4 = make_std_manifest(1, 2_000, 16, false);
-    // Dom 5: DispSrv (W^X hardware probe target)
-    let m5 = make_std_manifest(2, 3_000, 20, false);
+    install_prod_domain_manifest(4, &m4);
 
-    let installs = [(0usize, m0), (1usize, m1), (3usize, m3), (4usize, m4), (5usize, m5)];
-    let mut idx = 0usize;
-    while idx < installs.len() {
-        let (dom, m) = installs[idx];
-        let ok = PROD_NUCLEUS.with(|slot| {
-            let ns = match slot.as_mut() {
-                Some(s) => s,
-                None => return false,
-            };
-            ns.init_install_domain(dom, &m)
-        });
-        if !ok {
-            halt_with_fatal("FATAL: NucleusState::init_install_domain failed\n");
-        }
-        idx += 1;
-    }
+    // Dom 5: DisplayServer (zero-copy U_RO surface consumer + crash resilience target)
+    let m5 = make_std_manifest(2, 3_000, 20, false);
+    install_prod_domain_manifest(5, &m5);
+
+    // Dom 6: WM (layout-metadata-only IPC receiver, ZERO pixel mappings!)
+    let m6 = make_std_manifest(2, 2_000, 24, false);
+    install_prod_domain_manifest(6, &m6);
 }
 
-/// Runs `regs` through real `CPL=3` `int 0x80` syscalls until it executes `SYS_YIELD_BEAT`
-/// OR hits a hardware exception (`trap_vec != 0x80`). Returns `(syscalls_handled, final_vec)`.
+/// Runs `regs` through real `CPL=3` `int 0x80` syscalls until `SYS_YIELD_BEAT` or hardware trap.
+/// Synchronizes hardware PTE flip on authorized `SYS_SURFACE_COMMIT`!
 #[inline(never)]
 fn run_domain_until_yield_or_fault(
     rt: &ProdRuntime,
@@ -248,13 +360,19 @@ fn run_domain_until_yield_or_fault(
         let a1 = regs.rsi();
         let a2 = regs.rdx();
         let a3 = regs.r10();
-        let reply = PROD_NUCLEUS.with(|slot| {
+        let mut reply = PROD_NUCLEUS.with(|slot| {
             let ns = match slot.as_mut() {
                 Some(s) => s,
                 None => halt_with_fatal("FATAL: PROD_NUCLEUS uninitialized\n"),
             };
             ns.dispatch_syscall(dom, nr, a0, a1, a2, a3, None)
         });
+        // On authorized Layer-A SYS_SURFACE_COMMIT, execute atomic Layer-B x86-64 U_RW->U_RO PTE flip!
+        if nr == SYS_SURFACE_COMMIT && reply.ok {
+            if a3 != (PROD_SHARED_RO_PAGE as u64) || !rt.flip_prod_surface_ro(dom, a1 as usize) {
+                reply.ok = false;
+            }
+        }
         regs.set_syscall_reply(reply.ok, reply.v0, reply.v1, reply.v2, reply.v3);
         syscalls += 1;
         if nr == SYS_YIELD_BEAT {
@@ -266,13 +384,16 @@ fn run_domain_until_yield_or_fault(
 }
 
 #[inline(never)]
-fn run_phase1_nucleus_suite(rt: &ProdRuntime) {
+fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
     init_prod_nucleus_state();
     populate_prod_nucleus_manifests();
     rt.init_prod_domains();
 
-    // Seed Dom 1 (PART_FACTOTUM) private secret frame + Dom 3 (PART_STUDIO) XMM0 test vector
-    let _ = rt.stage_prod_domain(1, &[0x0F, 0x0B], true);
+    // Stage all 5 live Ring-3 domains (Dom 1 Factotum, Dom 3 Studio, Dom 4 AI Clerk, Dom 5 DispSrv, Dom 6 WM)
+    let mut dom1 = match rt.stage_prod_domain(1, DOM1_FACTOTUM_CODE, true) {
+        Some(r) => r,
+        None => halt_with_fatal("FATAL: stage_prod_domain(1) failed\n"),
+    };
     if !rt.write_prod_frame_u64(1, 3, 0, 0xFA07_0701_DEAD_BEEF) {
         halt_with_fatal("FATAL: failed seeding Dom 1 Factotum secret frame\n");
     }
@@ -291,19 +412,69 @@ fn run_phase1_nucleus_suite(rt: &ProdRuntime) {
         Some(r) => r,
         None => halt_with_fatal("FATAL: stage_prod_domain(4) failed\n"),
     };
-    let mut dom5 = match rt.stage_prod_domain(5, DOM5_WX_PROBE_CODE, false) {
+    let mut dom5 = match rt.stage_prod_domain(5, DOM5_DISPSRV_CODE, false) {
         Some(r) => r,
         None => halt_with_fatal("FATAL: stage_prod_domain(5) failed\n"),
     };
+    let mut dom6 = match rt.stage_prod_domain(6, DOM6_WM_CODE, false) {
+        Some(r) => r,
+        None => halt_with_fatal("FATAL: stage_prod_domain(6) failed\n"),
+    };
 
-    // --- Test 1: Dom 3 (PART_STUDIO) loads XMM0, sends IPC via int 0x80, yields ---
-    let (sc3a, v3a) = run_domain_until_yield_or_fault(rt, &mut dom3, 8);
-    let d3_send_ok = rt.read_prod_frame_u64(3, 2, 32).unwrap_or(0);
-    if v3a != VEC_SYSCALL || sc3a != 2 || d3_send_ok != 1 {
-        halt_with_fatal("FATAL: Phase 1 Dom 3 int 0x80 IPC send/yield failed\n");
+    // --- 1. Ring-3 Factotum (`Dom 1`) Authorized `SYS_DEV_IO` + Crypto/TPM2/LBA-Wall/CoW Suite ---
+    let (sc1, v1) = run_domain_until_yield_or_fault(rt, &mut dom1, 6);
+    let d1_dev_ok = rt.read_prod_frame_u64(1, 2, 0).unwrap_or(0);
+    let d1_dev_target = rt.read_prod_frame_u64(1, 2, 8).unwrap_or(0);
+    if v1 != VEC_SYSCALL || sc1 != 2 || d1_dev_ok != 1 || d1_dev_target != 1 {
+        halt_with_fatal("FATAL: Phase 2 Dom 1 Factotum Ring-3 SYS_DEV_IO failed\n");
     }
 
-    // --- Test 2: Dom 4 (PART_AI_CLERK) verifies XMM0==0, clobbers own XMM0, recvs IPC, SYS_DEV_IO denied ---
+    let vrep = rt.run_prod_vault_probe();
+    if !vrep.rfc8439_kat_ok
+        || !vrep.ct_eq_16_ok
+        || !vrep.nonce_monotonic_ok
+        || !vrep.rfc7693_rfc9106_kat_ok
+        || !vrep.slab_coords_ok
+        || !vrep.crc32_kat_ok
+        || !vrep.gpt_wall_minted
+        || vrep.out_of_wall_rejected != 9
+        || vrep.destructive_opcs_rejected != 4
+        || !vrep.vtd_asym_ok
+        || !vrep.cow_powercut_ok
+        || !vrep.ciphertext_zero_cleartext
+    {
+        halt_with_fatal("FATAL: Phase 2 Factotum crypto / LBA-wall / CoW probe failed\n");
+    }
+    log_str("PROD_FACTOTUM_CRYPTO: OK dev_io=1 rfc8439=1 ct16=1 nonce_mono=1 rfc7693_9106=1 slab64m=1\n");
+    log_str("PROD_LBA_WALL_COW: OK crc32=1 first=");
+    log_dec(vrep.wall_first_lba);
+    log_str(" last=");
+    log_dec(vrep.wall_last_lba);
+    log_str(" bad_writes_rej=9 bad_opcs_rej=4 vtd_asym=1 cow_powercut=1 clear_bytes=0\n");
+
+    let trep = rt.probe_prod_tpm2_aem(2);
+    let degraded_honest = !trep.acpi_present && trep.status == AemStatus::DegradedNoTpm && !trep.aem_verified;
+    let hw_honest = trep.acpi_present && !trep.aem_verified;
+    if !trep.wire_encoders_ok || !trep.policy_fail_zeroed || !trep.rollback_blocked || (!degraded_honest && !hw_honest) {
+        halt_with_fatal("FATAL: Phase 2 TPM2 CRB AEM probe failed\n");
+    }
+    log_str("PROD_TPM2_AEM: OK acpi=");
+    log_dec(trep.acpi_present as u64);
+    log_str(" degraded_no_tpm=");
+    log_dec((trep.status == AemStatus::DegradedNoTpm) as u64);
+    log_str(" aem_verified=");
+    log_dec(trep.aem_verified as u64);
+    log_str(" wire=1 policy_zero=1 rollback_blk=1\n");
+
+    // --- 2. Dom 3 (`Studio`) Quantum 1 -> IPC to Dom 4 (`AI Clerk`) + Layout IPC to Dom 6 (`WM`) ---
+    let (sc3a, v3a) = run_domain_until_yield_or_fault(rt, &mut dom3, 8);
+    let d3_send_ai = rt.read_prod_frame_u64(3, 2, 32).unwrap_or(0);
+    let d3_send_wm = rt.read_prod_frame_u64(3, 2, 40).unwrap_or(0);
+    if v3a != VEC_SYSCALL || sc3a != 3 || d3_send_ai != 1 || d3_send_wm != 1 {
+        halt_with_fatal("FATAL: Phase 2 Dom 3 Quantum 1 IPC send failed\n");
+    }
+
+    // --- 3. Dom 4 (`AI Clerk`): XSAVE zero-leak, IPC recv, forbidden `SYS_DEV_IO` denied! ---
     let (sc4a, v4a) = run_domain_until_yield_or_fault(rt, &mut dom4, 8);
     let d4_xmm_lo = rt.read_prod_frame_u64(4, 2, 0).unwrap_or(1);
     let d4_xmm_hi = rt.read_prod_frame_u64(4, 2, 8).unwrap_or(1);
@@ -322,61 +493,121 @@ fn run_phase1_nucleus_suite(rt: &ProdRuntime) {
         || d4_ipc_word != IPC_WORD
         || d4_dev_io != 0
     {
-        halt_with_fatal("FATAL: Phase 1 Dom 4 XSAVE zero-leak / IPC recv / AI SYS_DEV_IO deny failed\n");
+        halt_with_fatal("FATAL: Phase 2 Dom 4 XSAVE / IPC / AI SYS_DEV_IO deny failed\n");
     }
 
-    // --- Test 3: Dom 3 resumes and proves eager XSAVE preserved its exact 128-bit XMM0 ---
+    // --- 4. Dom 6 (`WM` — Zero-Pixel-Read!): Layout metadata IPC recv + 0 pixel mappings in CR3! ---
+    let (sc6, v6) = run_domain_until_yield_or_fault(rt, &mut dom6, 6);
+    let d6_ipc_ok = rt.read_prod_frame_u64(6, 2, 0).unwrap_or(0);
+    let d6_sender = rt.read_prod_frame_u64(6, 2, 8).unwrap_or(0);
+    let d6_tag = rt.read_prod_frame_u64(6, 2, 16).unwrap_or(0);
+    let d6_rect = rt.read_prod_frame_u64(6, 2, 24).unwrap_or(0);
+    let wm_zero_px = rt.verify_prod_dom_zero_pixel_mappings(6);
+    let ai_zero_px = rt.verify_prod_dom_zero_pixel_mappings(4);
+    // Negative control: hardware flip to WM (dom 6) or AI Clerk (dom 4) MUST fail closed!
+    let flip_wm_denied = !rt.flip_prod_surface_ro(3, 6);
+    let flip_ai_denied = !rt.flip_prod_surface_ro(3, 4);
+    if v6 != VEC_SYSCALL
+        || sc6 != 2
+        || d6_ipc_ok != 1
+        || d6_sender != 3
+        || d6_tag != WM_LAYOUT_TAG
+        || d6_rect != WM_LAYOUT_RECT
+        || !wm_zero_px
+        || !ai_zero_px
+        || !flip_wm_denied
+        || !flip_ai_denied
+    {
+        halt_with_fatal("FATAL: Phase 2 Dom 6 zero-pixel-read WM layout IPC check failed\n");
+    }
+
+    // --- 5. Trusted-Path `SYS_HID_POLL` Gate + Dom 3 Quantum 2 (`XSAVE` preserved + `SYS_SURFACE_COMMIT`!) ---
+    let dom0_hid_ok = PROD_NUCLEUS.with(|slot| {
+        let ns = match slot.as_mut() {
+            Some(s) => s,
+            None => halt_with_fatal("FATAL: PROD_NUCLEUS uninitialized\n"),
+        };
+        ns.set_trusted_path_lock(true);
+        ns.dispatch_syscall(0, SYS_HID_POLL, 0, 0, 0, 0, None).ok
+    });
     let (sc3b, v3b) = run_domain_until_yield_or_fault(rt, &mut dom3, 8);
+    PROD_NUCLEUS.with(|slot| {
+        if let Some(ns) = slot.as_mut() {
+            ns.set_trusted_path_lock(false);
+        }
+    });
     let d3_xmm_rb_lo = rt.read_prod_frame_u64(3, 2, 16).unwrap_or(0);
     let d3_xmm_rb_hi = rt.read_prod_frame_u64(3, 2, 24).unwrap_or(0);
-    if v3b != VEC_SYSCALL || sc3b != 1 || d3_xmm_rb_lo != STUDIO_XMM_LO || d3_xmm_rb_hi != STUDIO_XMM_HI {
-        halt_with_fatal("FATAL: Phase 1 Dom 3 eager XSAVE round-trip XMM0 mismatch\n");
+    let d3_hid_while_locked = rt.read_prod_frame_u64(3, 2, 48).unwrap_or(1);
+    if !dom0_hid_ok
+        || v3b != VEC_SYSCALL
+        || sc3b != 3
+        || d3_xmm_rb_lo != STUDIO_XMM_LO
+        || d3_xmm_rb_hi != STUDIO_XMM_HI
+        || d3_hid_while_locked != 0
+    {
+        halt_with_fatal("FATAL: Phase 2 Dom 3 XSAVE / locked SYS_HID_POLL deny / SYS_SURFACE_COMMIT failed\n");
     }
     log_str("PROD_RING3_IPC_XSAVE: OK syscalls=");
-    log_dec((sc3a + sc4a + sc3b) as u64);
-    log_str(" ipc_sender=3 ipc_tag=0x51a0 ai_dev_denied=1 xmm_zero_leak=1 xmm_preserved=1\n");
+    log_dec((sc1 + sc3a + sc4a + sc6 + sc3b) as u64);
+    log_str(" ipc_sender=3 ipc_tag=0x51a0 ai_dev_denied=1 xmm_zero_leak=1 xmm_preserved=1 hid_lock_deny=1\n");
 
-    // --- Test 4: Dom 4 hostile cross-domain read at PROD_PRIV_VA -> genuine CPL=3 #PF (err=4) ---
+    // --- 6. Ring-3 `DisplayServer` (`Dom 5`) Quantum 1: Zero-Copy Surface Read + Layer-0 Clipped Present ---
+    let (sc5a, v5a) = run_domain_until_yield_or_fault(rt, &mut dom5, 6);
+    let d5_pix = (rt.read_prod_frame_u64(5, 2, 0).unwrap_or(0) & 0xFFFF_FFFF) as u32;
+    let d5_magic = rt.read_prod_frame_u64(5, 2, 8).unwrap_or(0);
+    let disp_present_ok = rt.present_prod_surface_below_bar(3);
+    if v5a != VEC_SYSCALL
+        || sc5a != 1
+        || d5_pix != SURF_PIXEL_COLOR
+        || d5_magic != SURF_MAGIC
+        || !disp_present_ok
+    {
+        halt_with_fatal("FATAL: Phase 2 Dom 5 DisplayServer zero-copy surface read or clipped present failed\n");
+    }
+    log_str("PROD_DISPLAY_SPLIT: OK zero_copy_ro=1 wm_zero_px=1 ai_zero_px=1 clip_y36=1 dispsrv_magic=1\n");
+
+    // --- 7. Dom 4 Hostile Cross-Domain Read -> Genuine CPL=3 `#PF` (`err=4, cr2=0x100_0000_6000`) ---
     let (_, v4_fault) = run_domain_until_yield_or_fault(rt, &mut dom4, 4);
     if v4_fault != VEC_PF || dom4.trap_cr2() != PROD_PRIV_VA || dom4.trap_err() != 4 {
-        halt_with_fatal("FATAL: Phase 1 Dom 4 cross-domain #PF mismatch\n");
+        halt_with_fatal("FATAL: Phase 2 Dom 4 cross-domain #PF mismatch\n");
     }
-    let (d4_withheld, d0_withheld, d3_withheld) = PROD_NUCLEUS.with(|slot| {
+    let (d4_withheld, d0_withheld, d3_withheld, d6_withheld) = PROD_NUCLEUS.with(|slot| {
         let ns = match slot.as_mut() {
             Some(s) => s,
             None => halt_with_fatal("FATAL: PROD_NUCLEUS uninitialized\n"),
         };
         ns.handle_domain_fault(4);
-        (ns.dom_withheld(4), ns.dom_withheld(0), ns.dom_withheld(3))
+        (ns.dom_withheld(4), ns.dom_withheld(0), ns.dom_withheld(3), ns.dom_withheld(6))
     });
-    if !d4_withheld || d0_withheld || d3_withheld {
-        halt_with_fatal("FATAL: Phase 1 Dom 4 fault quarantine state invalid\n");
+    if !d4_withheld || d0_withheld || d3_withheld || d6_withheld {
+        halt_with_fatal("FATAL: Phase 2 Dom 4 fault quarantine state invalid\n");
     }
     log_str("PROD_RING3_CROSS_DOM_PF: OK vec=14 err=4 cr2=");
     log_hex(dom4.trap_cr2());
-    log_str(" dom4_withheld=1 dom0_ok=1 dom3_ok=1\n");
+    log_str(" dom4_withheld=1 dom0_ok=1 dom3_ok=1 dom6_ok=1\n");
 
-    // --- Test 5: Dom 5 hostile W^X write to U_RX code page -> genuine CPL=3 #PF (err=7) ---
+    // --- 8. Dom 5 (`DisplayServer`) Crash Survival (`W^X` `#PF err=7, cr2=0x100_0000_0000`)! ---
     let (_, v5_fault) = run_domain_until_yield_or_fault(rt, &mut dom5, 4);
     if v5_fault != VEC_PF || dom5.trap_cr2() != PROD_CODE_VA || dom5.trap_err() != 7 {
-        halt_with_fatal("FATAL: Phase 1 Dom 5 W^X write-to-code #PF mismatch\n");
+        halt_with_fatal("FATAL: Phase 2 Dom 5 DisplayServer W^X crash #PF mismatch\n");
     }
-    let d5_withheld = PROD_NUCLEUS.with(|slot| {
+    let (d5_withheld, d0_alive, d3_alive, d6_alive) = PROD_NUCLEUS.with(|slot| {
         let ns = match slot.as_mut() {
             Some(s) => s,
             None => halt_with_fatal("FATAL: PROD_NUCLEUS uninitialized\n"),
         };
         ns.handle_domain_fault(5);
-        ns.dom_withheld(5)
+        (ns.dom_withheld(5), !ns.dom_withheld(0), !ns.dom_withheld(3), !ns.dom_withheld(6))
     });
-    if !d5_withheld {
-        halt_with_fatal("FATAL: Phase 1 Dom 5 W^X fault quarantine failed\n");
+    if !d5_withheld || !d0_alive || !d3_alive || !d6_alive {
+        halt_with_fatal("FATAL: Phase 2 DisplayServer crash survival state invalid\n");
     }
     log_str("PROD_RING3_WX_PF: OK vec=14 err=7 cr2=");
     log_hex(dom5.trap_cr2());
-    log_str(" dom5_withheld=1\n");
+    log_str(" dom5_withheld=1 displaygate_alive=1\n");
 
-    // --- Test 6: Synchronous H1-H6 Barrier Revocation (Dom 4) + Factotum Nonleakage Step ---
+    // --- 9. Synchronous `H1`–`H6` Barrier Revocation (`Dom 4`) + Factotum Nonleakage Step ---
     let bg: u32 = if rt.info().gop.pixel_format == 1 { 0x0009_0D14 } else { 0x0014_0D09 };
     let bundle = match rt.execute_prod_revoke_barrier(4, bg) {
         Some(b) => b,
@@ -395,14 +626,14 @@ fn run_phase1_nucleus_suite(rt: &ProdRuntime) {
     let hw_revoked = rt.audit_prod_domain_pml4(4, true);
     let d3_still_valid = rt.audit_prod_domain_pml4(3, false);
     if !rev_ok || rev_gen != 2 || d4_active || !hw_revoked || !d3_still_valid || !fact_ok {
-        halt_with_fatal("FATAL: Phase 1 barrier revocation or Factotum nonleakage check failed\n");
+        halt_with_fatal("FATAL: Phase 2 barrier revocation or Factotum nonleakage check failed\n");
     }
     log_str("PROD_REVOKE_NONLEAKAGE: OK dom4_revoked=1 dom4_gen=2 hw_pml4_zero=1 factotum_if=1\n");
 }
 
 pub fn run_prod_kernel(uefi: UefiBoot) -> ! {
     log_init();
-    log_str("\n=== CreateOS Microkernel v2 Phase 1 (Production Nucleus) ===\n");
+    log_str("\n=== CreateOS Microkernel v2 Phase 2 (Production Nucleus + Ring-3 Services) ===\n");
 
     // Step 1: Collect UEFI/GOP/ACPI (incl. optional TPM2) + PE W^X + ExitBootServices (IF=0)
     let exited = uefi.collect_and_exit();
@@ -487,7 +718,7 @@ pub fn run_prod_kernel(uefi: UefiBoot) -> ! {
 
 #[inline(never)]
 fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> ! {
-    log_str("BOOT_MODE: prod_microkernel_v2_phase1\n");
+    log_str("BOOT_MODE: prod_microkernel_v2_phase2\n");
     log_str("KSTACK_SWITCH: OK rsp=");
     log_hex(ks_rep.rsp);
     log_str(" base=");
@@ -571,14 +802,14 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     }
     log_str("PROD_SECRET_HYGIENE: OK\n");
 
-    // Step 8: Phase 1 Live Ring-3 int 0x80 + XSAVE + Fault-Isolation + Barrier Revocation Suite!
-    run_phase1_nucleus_suite(&rt);
-
-    // Paint minimal 36 px Layer-0 TrustedBar + emerald heartbeat mark
+    // Paint minimal 36 px Layer-0 TrustedBar + emerald heartbeat mark BEFORE clipped surface present!
     if !rt.draw_prod_heartbeat() {
         halt_with_fatal("FATAL: prod GOP heartbeat draw failed\n");
     }
     log_str("PROD_HEARTBEAT: OK\n");
+
+    // Step 8: Phase 2 Live Ring-3 Factotum + DisplayServer/WM/Studio + TPM2 + Anti-Brick CoW Suite!
+    run_phase2_ring3_services_suite(&rt);
 
     let kstack_hwm = kernel_hal::paging::kstack_high_water();
     log_str("PROD_KSTACK_HWM: ");
@@ -596,7 +827,7 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     log_dec(rt.vtd_report().vtd_ro_pages as u64);
     log_str(" xsave_ro=1 kpt_upper_ro=");
     log_dec(final_sweep.kpt_upper_ro);
-    log_str("\n=== CREATEOS MICROKERNEL V2 PHASE1 PROD COMPLETE ===\n");
+    log_str("\n=== CREATEOS MICROKERNEL V2 PHASE2 PROD COMPLETE ===\n");
 
     if rt.info().features.is_hypervisor {
         shutdown_or_halt();

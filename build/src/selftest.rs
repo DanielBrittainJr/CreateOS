@@ -146,7 +146,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 90] = [
+const CANARIES: [Canary; 96] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -850,6 +850,36 @@ const CANARIES: [Canary; 90] = [
         name: "P1-N7", krate: "nuc_if_v2", deps: &["nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2", "nuc_init_v2", "nuc_syscall_v2"], scope: None,
         target: "theorem_single_step_local_respect", diagnostic: "assertion failed", auxiliary: 0,
         edits: &[("theorem_single_step_local_respect", "pol.lemma_policy_axioms();", "let _ = pol;")],
+    },
+    Canary {
+        name: "P2-N1", krate: "aead_chacha20", deps: &[], scope: None,
+        target: "next_nonce", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("next_nonce", "self.next_counter = c + 1u64;", "self.next_counter = c;")],
+    },
+    Canary {
+        name: "P2-N2", krate: "argon2id_mem", deps: &[], scope: None,
+        target: "block_coords", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("block_coords", "if slab >= slabs_avail {", "if slab > slabs_avail {")],
+    },
+    Canary {
+        name: "P2-N3", krate: "tpm2_aem", deps: &[], scope: None,
+        target: "check_nv_monotonic_counter", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("check_nv_monotonic_counter", "    tpm_nv_counter > 0u64 && disk_sb_epoch >= tpm_nv_counter", "    tpm_nv_counter > 0u64")],
+    },
+    Canary {
+        name: "P2-N4", krate: "lba_wall", deps: &[], scope: None,
+        target: "check_write_range", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("check_write_range", "if nlb == 0u16 || slba < self.first_lba || slba > self.last_lba {", "if nlb == 0u16 || slba > self.last_lba {")],
+    },
+    Canary {
+        name: "P2-N5", krate: "vtd_nvme_rw", deps: &["vtd", "huge_pool"], scope: None,
+        target: "encode_slpt_leaf_2m_ro", diagnostic: "postcondition not satisfied", auxiliary: 1,
+        edits: &[("encode_slpt_leaf_2m_ro", "let word = pa | SLPT_2M_RO_BITS;", "let word = pa | SLPT_2M_WO_BITS;")],
+    },
+    Canary {
+        name: "P2-N6", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20"], scope: None,
+        target: "next_cow_plan", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("next_cow_plan", "let target_is_a = !active_is_a;", "let target_is_a = active_is_a;")],
     },
 ];
 

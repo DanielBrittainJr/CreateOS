@@ -17,6 +17,7 @@
 use core::ptr;
 
 use cap_pt::{allowed_rights, encode_canonical_pte, FrameType, View};
+use noninterference_lock::{admit_ring3_rect, LockVisMode, ScreenRect};
 use nuc_policy_v2::{
     assemble_barrier_bundle, DisplayScrubReceipt, DmaQuietReceipt, HidDrainReceipt,
     SpecMitigationReceipt, VSpaceFlushReceipt, VerifiedBarrierBundle, MAX_DOMAINS,
@@ -564,4 +565,111 @@ pub(crate) unsafe fn execute_prod_revoke_barrier(
     let hid_r = HidDrainReceipt::mint_hw_hid_receipt(0, true, true);
 
     assemble_barrier_bundle(vspace_r, spec_r, disp_r, dma_r, hid_r)
+}
+
+/// Zero-copy hardware `SYS_SURFACE_COMMIT` PTE flip (`H1` Intel x86-64 discharge):
+///   - Permits ONLY `dst_dom == 5` (`PART_DISP_SRV`, Ring-3 DisplayServer); mathematically
+///     refuses AI Clerk (`dom == 4`) and zero-pixel-read WM (`dom == 6`)!
+///   - Strips `PTE_RW` from `src_dom`'s surface frame (`usr_pt[4]`, `PROD_DATA_VA`) via Verus
+///     `cap_pt::encode_canonical_pte` (`U_RW -> U_RO`), maps the EXACT same physical frame
+///     `PROD_DOM_FRAMES[src_dom][2]` strictly `U_RO` at `PROD_SHARED_RO_VA` (`usr_pt[8]`) in
+///     `dst_dom`, flushes CR3 TLB, and audits BOTH domain PML4s!
+#[inline(never)]
+pub(crate) unsafe fn flip_prod_surface_ro(src_dom: usize, dst_dom: usize) -> bool {
+    if src_dom >= MAX_DOMAINS || dst_dom != 5 || src_dom == dst_dom {
+        return false;
+    }
+    let src_pt = ptr::addr_of_mut!(PROD_DOMAIN_PTS[src_dom]);
+    let dst_pt = ptr::addr_of_mut!(PROD_DOMAIN_PTS[dst_dom]);
+    if (*src_pt).pml4.0[2] == 0 || (*dst_pt).pml4.0[2] == 0 {
+        return false;
+    }
+    let surf_pa = (*ptr::addr_of!(PROD_DOM_FRAMES[src_dom][2])).0.as_ptr() as u64;
+    let readers_mask: u64 = 1u64 << (dst_dom as u64);
+    let ro_rights = allowed_rights(
+        View::Domain { dom: dst_dom as u16 },
+        FrameType::Column { owner: src_dom as u16, readers_mask },
+    );
+    let ro_pte = encode_canonical_pte(surf_pa >> 12, ro_rights);
+    if ro_pte == 0 || (ro_pte & PTE_RW_BIT) != 0 || (ro_pte & PTE_XD_BIT) == 0 {
+        return false;
+    }
+    // Flip producer's own surface mapping `U_RW -> U_RO` and expose strictly `U_RO` in DisplayServer!
+    ptr::write_volatile(ptr::addr_of_mut!((*src_pt).usr_pt.0[4]), ro_pte);
+    ptr::write_volatile(ptr::addr_of_mut!((*dst_pt).usr_pt.0[8]), ro_pte);
+    let cur_cr3 = read_cr3();
+    write_cr3(cur_cr3);
+    ptr::write_volatile(ptr::addr_of_mut!(PROD_LAST_USER_CR3), 0);
+    audit_prod_domain_pml4(src_dom, false) && audit_prod_domain_pml4(dst_dom, false)
+}
+
+/// Hardware Zero-Pixel-Read Audit for `Dom 6` (WM) and `Dom 4` (AI Clerk):
+/// Walks all 512 entries of `PROD_DOMAIN_PTS[dom].usr_pt` and proves slot `8` (`PROD_SHARED_RO_VA`)
+/// is unmapped (`0`) AND NO present leaf aliases any physical frame outside `PROD_DOM_FRAMES[dom][0..4]`!
+#[inline(never)]
+pub(crate) unsafe fn verify_prod_dom_zero_pixel_mappings(dom: usize) -> bool {
+    if dom >= MAX_DOMAINS {
+        return false;
+    }
+    let pt = ptr::addr_of!(PROD_DOMAIN_PTS[dom]);
+    if (*pt).usr_pt.0[8] != 0 {
+        return false;
+    }
+    let own_lo = ptr::addr_of!(PROD_DOM_FRAMES[dom][0]) as u64;
+    let own_hi = own_lo.wrapping_add(4 * 4096);
+    let mut t = 0usize;
+    while t < 512 {
+        let pte = (*pt).usr_pt.0[t];
+        if (pte & PTE_P) != 0 {
+            let pa = pte & PHYS_ADDR_MASK_4K;
+            if pa < own_lo || pa >= own_hi {
+                return false;
+            }
+        }
+        t += 1;
+    }
+    true
+}
+
+/// Layer-0 `DisplayGate` Clipped Presenter (`y >= 36`, NEVER touches `0..36` `TrustedBar`!):
+/// Validates the destination client rect through frozen Verus `noninterference_lock::admit_ring3_rect`
+/// before blitting a `64x64` preview tile from `Dom 5` (`DisplayServer`)'s committed surface frame
+/// directly to `PAT1=WC` GOP + `sfence()`!
+#[inline(never)]
+pub(crate) unsafe fn present_prod_surface_below_bar(src_dom: usize, gop: GopInfo) -> bool {
+    if src_dom >= MAX_DOMAINS || crate::fb::bytes(&gop).is_none() {
+        return false;
+    }
+    let sw = gop.h_res as u16;
+    let sh = gop.v_res as u16;
+    if sw < 256 || sh < 160 {
+        return false;
+    }
+    // Verify negative control: a rect overlapping TrustedBar (`y = 0..48`) MUST be rejected!
+    let auth_box = ScreenRect { x: 0, y: 0, w: 0, h: 0 };
+    let bad_rect = ScreenRect { x: 16, y: 0, w: 128, h: 48 };
+    if admit_ring3_rect(LockVisMode::Unlocked, false, sw, bad_rect, auth_box) {
+        return false;
+    }
+    // Valid client rect strictly below the 36 px Layer-0 TrustedBar (`y = 48..112`)!
+    let client_rect = ScreenRect { x: 24, y: 48, w: 64, h: 64 };
+    if !admit_ring3_rect(LockVisMode::Unlocked, false, sw, client_rect, auth_box) {
+        return false;
+    }
+    let surf_ptr = (*ptr::addr_of!(PROD_DOM_FRAMES[src_dom][2])).0.as_ptr() as *const u32;
+    let accent = ptr::read_volatile(surf_ptr.add(16)); // Read committed pixel color from surface!
+    let fb = gop.fb_base.raw() as *mut u32;
+    let pitch = gop.ppsl as usize;
+    let mut dy = 0usize;
+    while dy < 64 {
+        let row = fb.add((48 + dy) * pitch);
+        let mut dx = 0usize;
+        while dx < 64 {
+            ptr::write_volatile(row.add(24 + dx), accent);
+            dx += 1;
+        }
+        dy += 1;
+    }
+    sfence();
+    true
 }

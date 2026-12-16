@@ -1243,6 +1243,39 @@ impl ProdRuntime {
         }
     }
 
+    /// Zero-copy hardware `SYS_SURFACE_COMMIT` PTE flip (`src_dom` `U_RW -> U_RO` + `dst_dom == 5` `U_RO`).
+    #[inline(never)]
+    pub fn flip_prod_surface_ro(&self, src_dom: usize, dst_dom: usize) -> bool {
+        unsafe { crate::prod_kpti::flip_prod_surface_ro(src_dom, dst_dom) }
+    }
+
+    /// Walks all 512 user PTEs of `dom` proving zero foreign/pixel-surface mappings in hardware CR3.
+    #[inline(never)]
+    pub fn verify_prod_dom_zero_pixel_mappings(&self, dom: usize) -> bool {
+        unsafe { crate::prod_kpti::verify_prod_dom_zero_pixel_mappings(dom) }
+    }
+
+    /// Layer-0 `DisplayGate` clipped surface presentation strictly below `y = 36` (`TrustedBar` untouched!).
+    #[inline(never)]
+    pub fn present_prod_surface_below_bar(&self, src_dom: usize) -> bool {
+        unsafe { crate::prod_kpti::present_prod_surface_below_bar(src_dom, self.info.gop) }
+    }
+
+    /// Probes ACPI `TPM2` + CRB MMIO (`0xFED4_0000` `UC`), runs Verus wire-protocol/rollback checks,
+    /// and returns an honest `Tpm2AemReport` (`DegradedNoTpm` when hardware TPM2 is absent).
+    #[inline(never)]
+    pub fn probe_prod_tpm2_aem(&self, disk_epoch: u64) -> crate::tpm2::Tpm2AemReport {
+        unsafe { crate::tpm2::probe_and_attest_tpm2_aem(&self.info, disk_epoch) }
+    }
+
+    /// Runs the Phase 2 off-stack `Factotum` crypto KATs (RFC 8439 + RFC 7693 + RFC 9106),
+    /// 4-partition GPT `LbaWall` minting, 9/9 out-of-wall write rejections, 4/4 destructive opcode
+    /// rejections, asymmetric VT-d SLPT audit, and AEAD dual-superblock CoW power-cut recovery test!
+    #[inline(never)]
+    pub fn run_prod_vault_probe(&self) -> crate::prod_vault::ProdVaultProbeReport {
+        unsafe { crate::prod_vault::run_prod_vault_probe() }
+    }
+
     /// Runs the full 4-level Verus `audit_kernel_cr3_leaf`/`audit_kernel_cr3_link` sweep +
     /// ECAM/DMAR/IOAPIC/NULL/Guard unmap + GDT/IDT/VT-d/KPT/XSAVE `S_RO` + TPM2 `UC` audit.
     #[inline(never)]

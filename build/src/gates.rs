@@ -452,6 +452,7 @@ pub fn scan_trust_str(
             }
             "physical_ps2"
             | "from_verified_receipts"
+            | "from_verified_aem"
             | "mint_hw_vspace_receipt"
             | "mint_hw_spec_receipt"
             | "mint_hw_display_receipt"
@@ -1397,6 +1398,7 @@ pub struct SecretHygieneReport {
     pub scrub_stack_frame_bytes: u32,
     pub scrub_stack_calls_zero: bool,
     pub ct_eq_insns: usize,
+    pub ct_eq_16_insns: usize,
     pub violations: Vec<String>,
 }
 
@@ -1486,6 +1488,7 @@ pub fn audit_efi_secret_hygiene_str(
     let zero_sym = find_sym("hal_explicit_zero");
     let scrub_sym = find_sym("hal_scrub_stack_below");
     let ct_sym = find_sym("ct_eq_32");
+    let ct16_sym = find_sym("ct_eq_16");
     let all_scrub_sym = find_sym("hal_scrub_all_secret_cells");
     let verify_sym = find_sym("hal_verify_passphrase_ct");
     let lease_scrub_sym = find_sym("scrub_now");
@@ -1533,6 +1536,7 @@ pub fn audit_efi_secret_hygiene_str(
     let zero_range = to_range(zero_sym);
     let scrub_range = to_range(scrub_sym);
     let ct_range = to_range(ct_sym);
+    let ct16_range = to_range(ct16_sym);
     let all_scrub_range = to_range(all_scrub_sym);
     let verify_range = to_range(verify_sym);
     let lease_scrub_range = to_range(lease_scrub_sym);
@@ -1548,6 +1552,8 @@ pub fn audit_efi_secret_hygiene_str(
     let mut verify_calls_scrub_stack = false;
     let mut ct_eq_insns = 0usize;
     let mut ct_saw_ret = false;
+    let mut ct_eq_16_insns = 0usize;
+    let mut ct16_saw_ret = false;
     let mut zero_insns = 0usize;
 
     for line in disasm.lines() {
@@ -1618,6 +1624,35 @@ pub fn audit_efi_secret_hygiene_str(
                 ct_saw_ret = true;
             }
         }
+
+        // Gate 5c v2: Audit EVERY non-padding instruction across `ct_eq_16` when present!
+        if in_range(addr, ct16_range) {
+            if ml == "int3" || ml == "nop" {
+                continue;
+            }
+            if ct16_saw_ret {
+                violations.push(format!(
+                    "Gate 5c v2: unexpected executable instruction after `ret` in `ct_eq_16`: {}",
+                    line.trim()
+                ));
+            }
+            ct_eq_16_insns += 1;
+            if has_simd_fp_register(line) || is_simd_fp_mnemonic(&ml) {
+                violations.push(format!(
+                    "Gate 5c v2: disallowed SIMD/FP op in `ct_eq_16`: {}",
+                    line.trim()
+                ));
+            }
+            if CT_BANNED_OPS.contains(&ml.as_str()) {
+                violations.push(format!(
+                    "Gate 5c v2: disallowed variable-time/branch/call/jmp op `{ml}` in `ct_eq_16`: {}",
+                    line.trim()
+                ));
+            }
+            if ml == "ret" || ml == "retq" {
+                ct16_saw_ret = true;
+            }
+        }
     }
 
     if zero_sym.is_some() && zero_insns == 0 {
@@ -1651,6 +1686,9 @@ pub fn audit_efi_secret_hygiene_str(
     if ct_sym.is_some() && (ct_eq_insns == 0 || !ct_saw_ret) {
         violations.push("Gate 5c: `ct_eq_32` missing instructions or `ret` in disassembly".into());
     }
+    if ct16_sym.is_some() && (ct_eq_16_insns == 0 || !ct16_saw_ret) {
+        violations.push("Gate 5c v2: `ct_eq_16` missing instructions or `ret` in disassembly".into());
+    }
 
     Ok(SecretHygieneReport {
         wx_sections,
@@ -1658,6 +1696,7 @@ pub fn audit_efi_secret_hygiene_str(
         scrub_stack_frame_bytes: scrub_frame_bytes,
         scrub_stack_calls_zero,
         ct_eq_insns,
+        ct_eq_16_insns,
         violations,
     })
 }

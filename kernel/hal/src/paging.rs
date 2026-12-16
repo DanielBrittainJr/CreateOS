@@ -1956,6 +1956,7 @@ fn reset_v1l_list(slot: &mut Option<RegionList>) -> &mut RegionList {
     slot.insert(RegionList::new())
 }
 
+#[inline(never)]
 unsafe fn v1l_frames() -> StaticFrames {
     StaticFrames {
         kpti: v1l_kpti().map(|(pa, _)| u32::try_from(pa >> 12).ok().unwrap()),

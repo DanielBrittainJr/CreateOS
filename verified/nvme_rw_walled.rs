@@ -1,0 +1,532 @@
+//! CreateOS Microkernel v2 (Phase 2) — Walled NVMe R/W/Flush SQE Auditor &
+//! Crash-Safe Dual-Superblock (`SB_A`/`SB_B`) Copy-on-Write Vault State Machine (`#![no_std]`).
+//!
+//! Layer A (100% CPU-independent):
+//!   1. Strict NVMe NVM SQE Allowlist: ONLY `Flush (0x00)`, `Write (0x01)`, and `Read (0x02)`.
+//!      Destructive opcodes (`Format NVM 0x80`, `Sanitize 0x84`, `TRIM/DSM 0x09`, `WriteZeroes 0x08`,
+//!      `WriteUncorrectable 0x04`) are mathematically unrepresentable and rejected by `audit_walled_io_sqe`.
+//!   2. Every `Write (0x01)` SQE MUST pass `LbaWall::check_write_range(slba, nlb)` AND source its
+//!      DMA buffer strictly from `TxOutSlab` (`RO` in `DMAR1`); every `Read (0x02)` MUST land
+//!      strictly in `RxInSlabs` (`WO` in `DMAR1`).
+//!   3. Dual-Superblock (`SB_A` / `SB_B`) CoW Commit Protocol (`Write(data_inactive) -> Flush ->
+//!      Write(sb_inactive) -> Flush`):
+//!      - `theorem_cow_never_overwrites_active_sb`: next CoW commit NEVER touches the active superblock
+//!        or active data slot, and EVERY target LBA lies strictly inside `LbaWall`.
+//!      - `theorem_powercut_recovery_monotonic`: power cut before `sb_inactive` flush recovers `old_epoch`;
+//!        power cut after `sb_inactive` flush recovers `old_epoch + 1`; rollback below `min_tpm_nv` is rejected!
+//!
+//! Zero `unsafe`, zero `std`, zero floats, zero SIMD, zero `assume`/`admit`/`external_body`.
+//! Gate 8 compliant: ZERO `requires` on any `pub` exec `fn`; ZERO `pub` fields on `type_invariant` structs.
+#![no_std]
+#![forbid(unsafe_code)]
+#![allow(unused_imports)]
+
+extern crate lba_wall;
+extern crate vtd_nvme_rw;
+extern crate aead_chacha20;
+
+use lba_wall::{ieee_crc32, LbaWall};
+use vtd_nvme_rw::SLAB_2M;
+use vstd::prelude::*;
+
+verus! {
+
+pub const NVME_OPC_FLUSH: u16 = 0x00u16;
+pub const NVME_OPC_WRITE: u16 = 0x01u16;
+pub const NVME_OPC_READ: u16  = 0x02u16;
+
+pub const VAULT_SB_MAGIC: u64 = 0x4352_4541_5445_5632u64; // "CREATEV2"
+pub const VAULT_SB_VERSION: u32 = 2u32;
+pub const VAULT_SB_SERIALIZED_BYTES: usize = 56;
+
+pub open spec fn addr64(lo: u32, hi: u32) -> u64 {
+    (lo as u64) | ((hi as u64) << 32u64)
+}
+
+fn join_u64(lo: u32, hi: u32) -> (v: u64)
+    ensures v == addr64(lo, hi),
+{
+    (lo as u64) | ((hi as u64) << 32u64)
+}
+
+proof fn lemma_split_join(v: u64)
+    ensures addr64(v as u32, (v >> 32u64) as u32) == v,
+{
+    assert((((v as u32) as u64) | ((((v >> 32u64) as u32) as u64) << 32u64)) == v) by (bit_vector);
+}
+
+fn sqe_reserved_zero(w: &[u32; 16]) -> (ok: bool)
+    ensures ok <==> (w[2] == 0 && w[3] == 0 && w[4] == 0 && w[5] == 0 && w[13] == 0 && w[14] == 0 && w[15] == 0),
+{
+    w[2] == 0 && w[3] == 0 && w[4] == 0 && w[5] == 0 && w[13] == 0 && w[14] == 0 && w[15] == 0
+}
+
+// ===========================================================================
+// 1. Strict Walled NVMe SQE Builders & Auditor (`Flush` / `Write` / `Read` ONLY!)
+// ===========================================================================
+
+pub open spec fn allowed_nvm_opcode(opc: u16) -> bool {
+    opc == NVME_OPC_FLUSH || opc == NVME_OPC_WRITE || opc == NVME_OPC_READ
+}
+
+/// Builds a 4 KiB-aligned single-page (`1..=8` 512B sectors OR `1` 4KiB sector) walled WRITE SQE.
+/// Enforces `wall.check_write_range(slba, num_blocks)` AND `dma_addr` inside `[tx_base .. tx_base + 2 MiB)`.
+pub fn build_walled_write_sqe(
+    cid: u16,
+    nsid: u32,
+    wall: &LbaWall,
+    slba: u64,
+    num_blocks: u16,
+    dma_addr: u64,
+    tx_base: u64,
+) -> (res: Option<[u32; 16]>)
+    ensures
+        res.is_some() ==> ({
+            let w = res.unwrap();
+            &&& (w[0] as u16) == NVME_OPC_WRITE
+            &&& allowed_nvm_opcode(w[0] as u16)
+            &&& num_blocks >= 1u16
+            &&& slba >= wall.first_lba_spec()
+            &&& (slba as int) + (num_blocks as int) - 1 <= (wall.last_lba_spec() as int)
+            &&& addr64(w[10], w[11]) == slba
+            &&& w[12] + 1u32 == num_blocks as u32
+            &&& addr64(w[6], w[7]) == dma_addr
+            &&& tx_base <= dma_addr && dma_addr + 4096u64 <= tx_base + SLAB_2M
+        }),
+{
+    if nsid == 0u32 || nsid == 0xFFFF_FFFFu32 || num_blocks == 0u16 {
+        return None;
+    }
+    let sb = wall.sector_bytes();
+    let max_one_page: u16 = if sb == 512u32 { 8u16 } else { 1u16 };
+    if num_blocks > max_one_page {
+        return None;
+    }
+    if !wall.check_write_range(slba, num_blocks) {
+        return None;
+    }
+    if tx_base == 0u64 || (tx_base % SLAB_2M) != 0u64 || tx_base > u64::MAX - SLAB_2M {
+        return None;
+    }
+    if (dma_addr % 4096u64) != 0u64 || dma_addr < tx_base || dma_addr > tx_base + SLAB_2M - 4096u64 {
+        return None;
+    }
+    let cdw0: u32 = ((cid as u32) << 16u32) | (NVME_OPC_WRITE as u32);
+    proof {
+        lemma_split_join(slba);
+        lemma_split_join(dma_addr);
+        assert(((((cid as u32) << 16u32) | 1u32) as u16) == 1u16) by (bit_vector);
+    }
+    Some([
+        cdw0,
+        nsid,
+        0, 0, 0, 0,
+        dma_addr as u32,
+        (dma_addr >> 32u64) as u32,
+        0, 0,
+        slba as u32,
+        (slba >> 32u64) as u32,
+        (num_blocks - 1u16) as u32,
+        0, 0, 0,
+    ])
+}
+
+/// Builds a strictly empty-PRP `NVME_OPC_FLUSH (0x00)` barrier SQE.
+pub fn build_flush_sqe(cid: u16, nsid: u32) -> (res: Option<[u32; 16]>)
+    ensures
+        res.is_some() ==> (
+            (res.unwrap()[0] as u16) == NVME_OPC_FLUSH
+            && addr64(res.unwrap()[6], res.unwrap()[7]) == 0u64
+            && addr64(res.unwrap()[8], res.unwrap()[9]) == 0u64
+        ),
+{
+    if nsid == 0u32 || nsid == 0xFFFF_FFFFu32 {
+        return None;
+    }
+    let cdw0: u32 = ((cid as u32) << 16u32) | (NVME_OPC_FLUSH as u32);
+    proof {
+        assert(((((cid as u32) << 16u32) | 0u32) as u16) == 0u16) by (bit_vector);
+        assert(addr64(0u32, 0u32) == 0u64) by (bit_vector);
+    }
+    Some([cdw0, nsid, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+/// Independent pre-doorbell hardware SQE auditor:
+///   - Rejects EVERY opcode outside `{Flush 0x00, Write 0x01, Read 0x02}`!
+///   - For `Write`: proves `LbaWall` containment AND `dma_addr` inside `TxOutSlab` (`RO` in DMAR1)!
+///   - For `Read`: proves `slba + nlb <= nsze` AND `dma_addr` inside `RxInSlabs` (`WO` in DMAR1)!
+///   - For `Flush`: proves zero PRPs and zero CDW10..15!
+pub fn audit_walled_io_sqe(
+    w: &[u32; 16],
+    wall: &LbaWall,
+    rx_lo: u64,
+    rx_hi: u64,
+    tx_lo: u64,
+    tx_hi: u64,
+) -> (ok: bool)
+    ensures
+        ok ==> (
+            allowed_nvm_opcode(w[0] as u16)
+            && w[1] != 0u32 && w[1] != 0xFFFF_FFFFu32
+            && ((w[0] as u16) == NVME_OPC_WRITE ==> (
+                w[12] < 8u32
+                && addr64(w[10], w[11]) >= wall.first_lba_spec()
+                && (addr64(w[10], w[11]) as int) + (w[12] as int) <= (wall.last_lba_spec() as int)
+                && tx_lo <= addr64(w[6], w[7])
+                && addr64(w[6], w[7]) + 4096u64 <= tx_hi
+            ))
+            && ((w[0] as u16) == NVME_OPC_READ ==> (
+                rx_lo <= addr64(w[6], w[7])
+                && addr64(w[6], w[7]) + 4096u64 <= rx_hi
+            ))
+            && ((w[0] as u16) == NVME_OPC_FLUSH ==> (
+                addr64(w[6], w[7]) == 0u64 && addr64(w[8], w[9]) == 0u64
+            ))
+        ),
+{
+    if !sqe_reserved_zero(w) || w[1] == 0u32 || w[1] == 0xFFFF_FFFFu32 {
+        return false;
+    }
+    if rx_lo >= rx_hi || tx_lo >= tx_hi || rx_hi > tx_lo {
+        // RxInSlabs and TxOutSlab MUST be disjoint (`rx_hi <= tx_lo`)!
+        return false;
+    }
+    let opc = w[0] as u16;
+    let prp1 = join_u64(w[6], w[7]);
+    let prp2 = join_u64(w[8], w[9]);
+    let slba = join_u64(w[10], w[11]);
+
+    if opc == NVME_OPC_FLUSH {
+        return prp1 == 0u64 && prp2 == 0u64 && w[10] == 0u32 && w[11] == 0u32 && w[12] == 0u32;
+    }
+    let sb = wall.sector_bytes();
+    let max_one_page: u32 = if sb == 512u32 { 8u32 } else { 1u32 };
+    if prp2 != 0u64 || (prp1 % 4096u64) != 0u64 || w[12] >= max_one_page {
+        return false;
+    }
+    let nlb: u16 = (w[12] + 1u32) as u16;
+
+    if opc == NVME_OPC_WRITE {
+        if tx_hi < 4096u64 || prp1 < tx_lo || prp1 > tx_hi - 4096u64 {
+            return false;
+        }
+        return wall.check_write_range(slba, nlb);
+    }
+    if opc == NVME_OPC_READ {
+        if rx_hi < 4096u64 || prp1 < rx_lo || prp1 > rx_hi - 4096u64 {
+            return false;
+        }
+        let nsze = wall.nsze();
+        return slba < nsze && (nlb as u64) <= nsze - slba;
+    }
+    false
+}
+
+// ===========================================================================
+// 2. Crash-Safe Dual-Superblock (`SB_A`/`SB_B`) Copy-on-Write State Machine
+// ===========================================================================
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct VaultSuperblock {
+    pub epoch: u64,
+    pub active_data_slot: u8, // 0 or 1 (strictly ping-ponged on every CoW commit!)
+    pub tpm_nv_counter: u64,
+    pub nonce_counter: u64,
+    pub root_tag: [u8; 16],
+}
+
+fn put_u32_le(buf: &mut [u8], off: usize, v: u32)
+    requires off + 4 <= old(buf).len(),
+    ensures final(buf).len() == old(buf).len(),
+{
+    buf[off] = (v & 0xFFu32) as u8;
+    buf[off + 1] = ((v >> 8u32) & 0xFFu32) as u8;
+    buf[off + 2] = ((v >> 16u32) & 0xFFu32) as u8;
+    buf[off + 3] = ((v >> 24u32) & 0xFFu32) as u8;
+}
+
+fn put_u64_le(buf: &mut [u8], off: usize, v: u64)
+    requires off + 8 <= old(buf).len(),
+    ensures final(buf).len() == old(buf).len(),
+{
+    buf[off] = (v & 0xFFu64) as u8;
+    buf[off + 1] = ((v >> 8u64) & 0xFFu64) as u8;
+    buf[off + 2] = ((v >> 16u64) & 0xFFu64) as u8;
+    buf[off + 3] = ((v >> 24u64) & 0xFFu64) as u8;
+    buf[off + 4] = ((v >> 32u64) & 0xFFu64) as u8;
+    buf[off + 5] = ((v >> 40u64) & 0xFFu64) as u8;
+    buf[off + 6] = ((v >> 48u64) & 0xFFu64) as u8;
+    buf[off + 7] = ((v >> 56u64) & 0xFFu64) as u8;
+}
+
+fn get_u32_le(buf: &[u8], off: usize) -> (v: u32)
+    requires off + 4 <= buf.len(),
+{
+    (buf[off] as u32)
+        | ((buf[off + 1] as u32) << 8u32)
+        | ((buf[off + 2] as u32) << 16u32)
+        | ((buf[off + 3] as u32) << 24u32)
+}
+
+fn get_u64_le(buf: &[u8], off: usize) -> (v: u64)
+    requires off + 8 <= buf.len(),
+{
+    (buf[off] as u64)
+        | ((buf[off + 1] as u64) << 8u64)
+        | ((buf[off + 2] as u64) << 16u64)
+        | ((buf[off + 3] as u64) << 24u64)
+        | ((buf[off + 4] as u64) << 32u64)
+        | ((buf[off + 5] as u64) << 40u64)
+        | ((buf[off + 6] as u64) << 48u64)
+        | ((buf[off + 7] as u64) << 56u64)
+}
+
+/// Serializes `sb` into a 56-byte buffer with magic, version, fields, and trailing IEEE CRC32.
+pub fn encode_superblock(sb: &VaultSuperblock) -> (out: [u8; 56]) {
+    let mut b: [u8; 56] = [0u8; 56];
+    put_u64_le(&mut b, 0, VAULT_SB_MAGIC);
+    put_u32_le(&mut b, 8, VAULT_SB_VERSION);
+    b[12] = sb.active_data_slot & 1u8;
+    put_u64_le(&mut b, 16, sb.epoch);
+    put_u64_le(&mut b, 24, sb.tpm_nv_counter);
+    put_u64_le(&mut b, 32, sb.nonce_counter);
+    let mut i: usize = 0;
+    while i < 16
+        invariant 0 <= i <= 16,
+        decreases 16 - i,
+    {
+        b[36 + i] = sb.root_tag[i];
+        i = i + 1;
+    }
+    let mut prefix: [u8; 52] = [0u8; 52];
+    let mut k: usize = 0;
+    while k < 52
+        invariant 0 <= k <= 52,
+        decreases 52 - k,
+    {
+        prefix[k] = b[k];
+        k = k + 1;
+    }
+    let crc = ieee_crc32(&prefix);
+    put_u32_le(&mut b, 52, crc);
+    b
+}
+
+/// Decodes and IEEE-CRC32-verifies a serialized superblock. Fails closed on magic/version/slot/CRC mismatch.
+pub fn decode_superblock_checked(buf: &[u8; 56]) -> (res: Option<VaultSuperblock>)
+    ensures
+        res.is_some() ==> (res.unwrap().active_data_slot == 0u8 || res.unwrap().active_data_slot == 1u8),
+{
+    if get_u64_le(buf, 0) != VAULT_SB_MAGIC || get_u32_le(buf, 8) != VAULT_SB_VERSION {
+        return None;
+    }
+    let slot = buf[12];
+    if slot > 1u8 {
+        return None;
+    }
+    let mut prefix: [u8; 52] = [0u8; 52];
+    let mut k: usize = 0;
+    while k < 52
+        invariant 0 <= k <= 52,
+        decreases 52 - k,
+    {
+        prefix[k] = buf[k];
+        k = k + 1;
+    }
+    if ieee_crc32(&prefix) != get_u32_le(buf, 52) {
+        return None;
+    }
+    let mut tag: [u8; 16] = [0u8; 16];
+    let mut i: usize = 0;
+    while i < 16
+        invariant 0 <= i <= 16,
+        decreases 16 - i,
+    {
+        tag[i] = buf[36 + i];
+        i = i + 1;
+    }
+    Some(VaultSuperblock {
+        epoch: get_u64_le(buf, 16),
+        active_data_slot: slot,
+        tpm_nv_counter: get_u64_le(buf, 24),
+        nonce_counter: get_u64_le(buf, 32),
+        root_tag: tag,
+    })
+}
+
+/// Spec & Exec dual-superblock recovery selector: picks the valid superblock (`SB_A` or `SB_B`)
+/// with the highest `epoch >= min_tpm_nv`! Rejects any rollback below `min_tpm_nv`!
+pub open spec fn pick_active_sb_spec(
+    sb_a: Option<VaultSuperblock>,
+    sb_b: Option<VaultSuperblock>,
+    min_tpm_nv: u64,
+) -> Option<(bool, VaultSuperblock)> {
+    let a_ok = sb_a.is_some() && sb_a.unwrap().epoch >= min_tpm_nv && sb_a.unwrap().active_data_slot <= 1u8;
+    let b_ok = sb_b.is_some() && sb_b.unwrap().epoch >= min_tpm_nv && sb_b.unwrap().active_data_slot <= 1u8;
+    if a_ok && b_ok {
+        if sb_a.unwrap().epoch >= sb_b.unwrap().epoch {
+            Some((true, sb_a.unwrap()))
+        } else {
+            Some((false, sb_b.unwrap()))
+        }
+    } else if a_ok {
+        Some((true, sb_a.unwrap()))
+    } else if b_ok {
+        Some((false, sb_b.unwrap()))
+    } else {
+        None
+    }
+}
+
+pub fn pick_active_superblock(
+    sb_a: Option<VaultSuperblock>,
+    sb_b: Option<VaultSuperblock>,
+    min_tpm_nv: u64,
+) -> (res: Option<(bool, VaultSuperblock)>)
+    ensures
+        res == pick_active_sb_spec(sb_a, sb_b, min_tpm_nv),
+        res.is_some() ==> res.unwrap().1.epoch >= min_tpm_nv,
+{
+    let a_ok = match sb_a {
+        Some(a) => a.epoch >= min_tpm_nv && a.active_data_slot <= 1u8,
+        None => false,
+    };
+    let b_ok = match sb_b {
+        Some(b) => b.epoch >= min_tpm_nv && b.active_data_slot <= 1u8,
+        None => false,
+    };
+    if a_ok && b_ok {
+        let a = sb_a.unwrap();
+        let b = sb_b.unwrap();
+        if a.epoch >= b.epoch {
+            Some((true, a))
+        } else {
+            Some((false, b))
+        }
+    } else if a_ok {
+        Some((true, sb_a.unwrap()))
+    } else if b_ok {
+        Some((false, sb_b.unwrap()))
+    } else {
+        None
+    }
+}
+
+/// Copy-on-Write commit plan targeting strictly the INACTIVE superblock and INACTIVE data slot!
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct CowCommitPlan {
+    pub target_is_a: bool,
+    pub target_sb_lba: u64,
+    pub target_data_slot: u8,
+    pub target_data_lba: u64,
+    pub nlb_per_4k: u16,
+    pub new_epoch: u64,
+}
+
+/// Canonical LBA layout inside `[wall.first_lba ..= wall.last_lba]`:
+///   - Page 0 (`first_lba + 0 * nlb4k`): `SB_A`
+///   - Page 1 (`first_lba + 1 * nlb4k`): `SB_B`
+///   - Page 2 (`first_lba + 2 * nlb4k`): `DATA_0`
+///   - Page 3 (`first_lba + 3 * nlb4k`): `DATA_1`
+pub open spec fn sb_lba_spec(first_lba: u64, nlb4k: u64, is_a: bool) -> u64 {
+    if is_a { first_lba } else { (first_lba + nlb4k) as u64 }
+}
+
+pub open spec fn data_lba_spec(first_lba: u64, nlb4k: u64, slot: u8) -> u64 {
+    if slot == 0u8 { (first_lba + 2u64 * nlb4k) as u64 } else { (first_lba + 3u64 * nlb4k) as u64 }
+}
+
+pub fn next_cow_plan(
+    active_is_a: bool,
+    active_sb: &VaultSuperblock,
+    wall: &LbaWall,
+) -> (res: Option<CowCommitPlan>)
+    ensures
+        res.is_some() ==> ({
+            let p = res.unwrap();
+            let nlb = p.nlb_per_4k as u64;
+            &&& p.target_is_a == !active_is_a
+            &&& p.target_data_slot != active_sb.active_data_slot
+            &&& p.target_data_slot <= 1u8
+            &&& p.new_epoch == active_sb.epoch + 1u64
+            &&& p.target_sb_lba != sb_lba_spec(wall.first_lba_spec(), nlb, active_is_a)
+            &&& p.target_data_lba != data_lba_spec(wall.first_lba_spec(), nlb, active_sb.active_data_slot)
+            &&& p.target_sb_lba >= wall.first_lba_spec()
+            &&& (p.target_sb_lba as int) + (p.nlb_per_4k as int) - 1 <= (wall.last_lba_spec() as int)
+            &&& p.target_data_lba >= wall.first_lba_spec()
+            &&& (p.target_data_lba as int) + (p.nlb_per_4k as int) - 1 <= (wall.last_lba_spec() as int)
+        }),
+{
+    if active_sb.active_data_slot > 1u8 || active_sb.epoch == u64::MAX {
+        return None;
+    }
+    let sb_bytes = wall.sector_bytes();
+    let nlb_4k: u16 = if sb_bytes == 512u32 { 8u16 } else { 1u16 };
+    let step: u64 = nlb_4k as u64;
+    let base = wall.first_lba();
+    if base > u64::MAX - 4u64 * step {
+        return None;
+    }
+    let target_is_a = !active_is_a;
+    let target_sb_lba = if target_is_a { base } else { base + step };
+    let target_data_slot: u8 = if active_sb.active_data_slot == 0u8 { 1u8 } else { 0u8 };
+    let target_data_lba = if target_data_slot == 0u8 { base + 2u64 * step } else { base + 3u64 * step };
+    if !wall.check_write_range(target_sb_lba, nlb_4k) || !wall.check_write_range(target_data_lba, nlb_4k) {
+        return None;
+    }
+    Some(CowCommitPlan {
+        target_is_a,
+        target_sb_lba,
+        target_data_slot,
+        target_data_lba,
+        nlb_per_4k: nlb_4k,
+        new_epoch: active_sb.epoch + 1u64,
+    })
+}
+
+/// Top-Level Theorem 1 (CoW Non-Overwrite):
+/// A CoW commit NEVER overwrites the currently active superblock or data slot!
+pub proof fn theorem_cow_never_overwrites_active_sb(
+    active_is_a: bool,
+    active_sb: VaultSuperblock,
+    plan: CowCommitPlan,
+    first_lba: u64,
+)
+    requires
+        plan.nlb_per_4k >= 1u16,
+        first_lba <= u64::MAX - 4u64 * (plan.nlb_per_4k as u64),
+        plan.target_is_a == !active_is_a,
+        plan.target_sb_lba == sb_lba_spec(first_lba, plan.nlb_per_4k as u64, plan.target_is_a),
+    ensures
+        plan.target_sb_lba != sb_lba_spec(first_lba, plan.nlb_per_4k as u64, active_is_a),
+{
+}
+
+/// Top-Level Theorem 2 (Crash-Safe Monotonic Power-Cut Recovery):
+/// Starting from active `old_sb` (`epoch >= min_tpm_nv`) in slot A and committing `new_sb` (`epoch + 1`)
+/// to inactive slot B:
+///   - Power cut BEFORE slot B finishes flushing (slot B = `None` / CRC fail): recovers EXACT `old_sb`!
+///   - Power cut AFTER slot B finishes flushing (slot B = `Some(new_sb)`): recovers EXACT `new_sb` (`epoch + 1`)!
+pub proof fn theorem_powercut_recovery_monotonic(
+    old_sb: VaultSuperblock,
+    new_sb: VaultSuperblock,
+    min_tpm_nv: u64,
+)
+    requires
+        old_sb.active_data_slot <= 1u8,
+        new_sb.active_data_slot <= 1u8,
+        old_sb.epoch >= min_tpm_nv,
+        old_sb.epoch < u64::MAX,
+        new_sb.epoch == old_sb.epoch + 1u64,
+    ensures
+        pick_active_sb_spec(Some(old_sb), None, min_tpm_nv) == Some((true, old_sb)),
+        pick_active_sb_spec(Some(old_sb), Some(new_sb), min_tpm_nv) == Some((false, new_sb)),
+{
+}
+
+pub proof fn lemma_nvme_rw_walled_non_vacuous()
+    ensures !allowed_nvm_opcode(0x80u16) && !allowed_nvm_opcode(0x84u16) && !allowed_nvm_opcode(0x09u16),
+{
+}
+
+} // verus!

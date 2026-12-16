@@ -105,6 +105,26 @@ pub extern "C" fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     black_box(diff) == 0
 }
 
+/// Strict branchless constant-time 16-byte Poly1305 AEAD tag comparison (`0` `jcc`/`jmp`/`loop`,
+/// `0` `div`/`bsf`/`bsr`, `0` `call`, `0` SIMD/x87 — verified post-link by Gate 5c v2!).
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let ap = black_box(a.as_ptr());
+    let bp = black_box(b.as_ptr());
+    let mut diff: u64 = 0;
+    unsafe {
+        let a0 = ptr::read_unaligned(ap.add(0) as *const u64);
+        let b0 = ptr::read_unaligned(bp.add(0) as *const u64);
+        diff |= a0 ^ b0;
+
+        let a1 = ptr::read_unaligned(ap.add(8) as *const u64);
+        let b1 = ptr::read_unaligned(bp.add(8) as *const u64);
+        diff |= a1 ^ b1;
+    }
+    black_box(diff) == 0
+}
+
 #[repr(C, align(64))]
 struct SecretVault {
     slots: UnsafeCell<[[u8; SECRET_SLOT_BYTES]; SECRET_SLOT_COUNT]>,

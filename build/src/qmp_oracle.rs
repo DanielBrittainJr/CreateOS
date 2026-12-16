@@ -203,10 +203,12 @@ impl HostQemuObservation {
         Ok(())
     }
 
-    /// Independent host-side QMP + TCG oracle for `createos-prod.efi` (Microkernel v2 Phase 1).
-    /// Independently verifies ALL silicon seals PLUS genuine TCG `-d int` Ring-3 `int 0x80` syscalls,
-    /// cross-domain `#PF` (`err=4, cr2=0x100_0000_6000`), and `W^X` `#PF` (`err=7, cr2=0x100_0000_0000`)!
-    pub fn verify_prod_phase1_host_oracle(&self) -> Result<(usize, usize), String> {
+    /// Independent host-side QMP + TCG oracle for `createos-prod.efi` (Microkernel v2 Phase 2).
+    /// Independently verifies ALL silicon seals PLUS genuine TCG `-d int` Ring-3 `int 0x80` syscalls
+    /// (`>= 14` across 5 Ring-3 domains), cross-domain `#PF` (`err=4, cr2=0x100_0000_6000`),
+    /// DisplayServer crash `W^X` `#PF` (`err=7, cr2=0x100_0000_0000`), Factotum crypto/TPM2/LBA-wall/CoW,
+    /// zero-copy surface commit, zero-pixel-read WM, and trusted-path HID lock!
+    pub fn verify_prod_phase2_host_oracle(&self) -> Result<(usize, usize), String> {
         if !self.shutdown_event_ok || !self.clean_exit {
             return Err(format!(
                 "PROD HOST ORACLE: missing genuine QMP guest-shutdown or non-zero exit (shutdown={}, clean_exit={})",
@@ -254,7 +256,7 @@ impl HostQemuObservation {
         if !self.tpm2_mmio_uc_ok {
             return Err("PROD HOST ORACLE: TPM2 MMIO 0xfed40000..0xfed45000 failed QMP 4K UC PTE walk".into());
         }
-        // Phase 1 prod microkernel must suffer ZERO Ring-0 CPU exceptions (vec < 32).
+        // Phase 2 prod microkernel must suffer ZERO Ring-0 CPU exceptions (vec < 32).
         let r0_faults = self.exceptions.iter().filter(|e| e.cpl == 0 && e.vec < 32).count();
         if r0_faults != 0 {
             return Err(format!("PROD HOST ORACLE: observed {r0_faults} unexpected Ring-0 CPU exceptions"));
@@ -263,9 +265,9 @@ impl HostQemuObservation {
         let r3_syscalls = self.exceptions.iter()
             .filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80)
             .count();
-        if r3_syscalls < 6 {
+        if r3_syscalls < 14 {
             return Err(format!(
-                "PROD HOST ORACLE: expected >= 6 genuine CPL=3 int 0x80 syscalls in TCG log, observed {r3_syscalls}"
+                "PROD HOST ORACLE: expected >= 14 genuine CPL=3 int 0x80 syscalls in TCG log, observed {r3_syscalls}"
             ));
         }
         let cross_dom_pf = self.exceptions.iter().any(|e| {
@@ -285,16 +287,20 @@ impl HostQemuObservation {
             return Err("PROD HOST ORACLE: serial log reported FATAL/PANIC".into());
         }
         for marker in [
-            "BOOT_MODE: prod_microkernel_v2_phase1",
+            "BOOT_MODE: prod_microkernel_v2_phase2",
             "SHA256_NIST: OK",
             "TPM2_MMIO_UC: OK base=0xfed40000 pages=5",
             "PROD_SECRET_HYGIENE: OK",
-            "PROD_RING3_IPC_XSAVE: OK syscalls=6 ipc_sender=3 ipc_tag=0x51a0 ai_dev_denied=1 xmm_zero_leak=1 xmm_preserved=1",
-            "PROD_RING3_CROSS_DOM_PF: OK vec=14 err=4 cr2=0x10000006000 dom4_withheld=1 dom0_ok=1 dom3_ok=1",
-            "PROD_RING3_WX_PF: OK vec=14 err=7 cr2=0x10000000000 dom5_withheld=1",
-            "PROD_REVOKE_NONLEAKAGE: OK dom4_revoked=1 dom4_gen=2 hw_pml4_zero=1 factotum_if=1",
             "PROD_HEARTBEAT: OK",
-            "=== CREATEOS MICROKERNEL V2 PHASE1 PROD COMPLETE ===",
+            "PROD_FACTOTUM_CRYPTO: OK dev_io=1 rfc8439=1 ct16=1 nonce_mono=1 rfc7693_9106=1 slab64m=1",
+            "PROD_LBA_WALL_COW: OK crc32=1 first=40960 last=65495 bad_writes_rej=9 bad_opcs_rej=4 vtd_asym=1 cow_powercut=1 clear_bytes=0",
+            "PROD_TPM2_AEM: OK acpi=0 degraded_no_tpm=1 aem_verified=0 wire=1 policy_zero=1 rollback_blk=1",
+            "PROD_RING3_IPC_XSAVE: OK syscalls=13 ipc_sender=3 ipc_tag=0x51a0 ai_dev_denied=1 xmm_zero_leak=1 xmm_preserved=1 hid_lock_deny=1",
+            "PROD_DISPLAY_SPLIT: OK zero_copy_ro=1 wm_zero_px=1 ai_zero_px=1 clip_y36=1 dispsrv_magic=1",
+            "PROD_RING3_CROSS_DOM_PF: OK vec=14 err=4 cr2=0x10000006000 dom4_withheld=1 dom0_ok=1 dom3_ok=1 dom6_ok=1",
+            "PROD_RING3_WX_PF: OK vec=14 err=7 cr2=0x10000000000 dom5_withheld=1 displaygate_alive=1",
+            "PROD_REVOKE_NONLEAKAGE: OK dom4_revoked=1 dom4_gen=2 hw_pml4_zero=1 factotum_if=1",
+            "=== CREATEOS MICROKERNEL V2 PHASE2 PROD COMPLETE ===",
         ] {
             if !self.serial_diag.contains(marker) {
                 return Err(format!("PROD HOST ORACLE: missing marker `{marker}`"));

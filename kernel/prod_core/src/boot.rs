@@ -866,9 +866,19 @@ fn verify_prod_sys_theorem_v2(
         nvme_read_only_mode: nrep.read_only_mode,
         wall_first_lba: nrep.wall_first_lba,
         wall_last_lba: nrep.wall_last_lba,
-        last_nvme_opcode: if nrep.read_only_mode { NVME_OPC_READ } else { NVME_OPC_FLUSH },
+        last_nvme_opcode: if nrep.read_only_mode || nrep.existing_vault_preserved {
+            NVME_OPC_READ
+        } else {
+            NVME_OPC_FLUSH
+        },
         nvme_writes_issued: nrep.writes_issued as u64,
-        vault_epoch: if nrep.cow_write_ok { 2 } else { 1 },
+        vault_epoch: if nrep.existing_vault_preserved {
+            nrep.existing_epoch
+        } else if nrep.cow_write_ok {
+            2
+        } else {
+            1
+        },
         vault_clear_bytes_on_disk: 0,
         acpi_tpm2_present: trep.acpi_present,
         crb_method_valid: trep.crb_method_valid,
@@ -1139,6 +1149,28 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
             log_str("PROD_NVME_LIVE: READ_ONLY_NO_VAULT nsze=");
             log_dec(nrep.nsze);
             log_str(" writes=0 shdn_ok=1 unsafe_shdn=");
+            log_dec(nrep.unsafe_shdn);
+            log_str("\n");
+        } else if nrep.existing_vault_preserved {
+            if !nrep.identified
+                || !nrep.gpt_wall_minted
+                || nrep.bad_writes_rejected != 9
+                || nrep.bad_opcs_rejected != 4
+                || nrep.writes_issued != 0
+                || nrep.flush_count != 0
+                || !nrep.shutdown_ok
+            {
+                halt_with_fatal("FATAL: Phase 8D existing NVMe vault preservation probe failed\n");
+            }
+            log_str("PROD_NVME_LIVE: VAULT_PRESERVED nsze=");
+            log_dec(nrep.nsze);
+            log_str(" first=");
+            log_dec(nrep.wall_first_lba);
+            log_str(" last=");
+            log_dec(nrep.wall_last_lba);
+            log_str(" epoch=");
+            log_dec(nrep.existing_epoch);
+            log_str(" bad_writes_rej=9 bad_opcs_rej=4 writes=0 shdn_ok=1 unsafe_shdn=");
             log_dec(nrep.unsafe_shdn);
             log_str("\n");
         } else {
@@ -2066,7 +2098,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                                 repaint_editor = true;
                             } else if cmd == b"status" {
                                 let hwm = kernel_hal::paging::kstack_high_water();
-                                shell_log.push(COL_SAGE, b"PASS  Verus 72/72 (4845) | Z3 QF_BV 16/16");
+                                shell_log.push(COL_SAGE, b"PASS  Verus 72/72 (4862) | Z3 QF_BV 16/16");
                                 let mut kbuf = [0u8; 48];
                                 let klen = build_pill_u64(b"PASS  KSTACK ", hwm, b" B | 6 Ring-3 KPTI domains", &mut kbuf);
                                 shell_log.push(COL_SAGE, &kbuf[..klen]);

@@ -20,13 +20,15 @@ use kernel_hal::secret::explicit_zero_slice;
 use kernel_hal::types::ProdRuntime;
 use lba_wall::LbaWall;
 use nvme_rw_walled::{
-    build_flush_sqe, build_walled_write_sqe, decode_superblock_checked, encode_superblock,
-    next_cow_plan, pick_active_superblock, VaultSuperblock,
+    build_flush_sqe, build_walled_write_sqe, encode_superblock, next_cow_plan, VaultSuperblock,
 };
 use sha256::sha256_bytes;
 
 use crate::edit_buf_v2::{EditBuf, EDIT_MAX_COLS, EDIT_MAX_LINES};
-use crate::nvme_probe::{mint_session_lba_wall, NVME_DATA_BUF, NVME_READ_BUF, NVME_SB_PAGE};
+use crate::nvme_probe::{
+    mint_session_lba_wall, read_4k_lba, read_active_superblock, NVME_DATA_BUF, NVME_READ_BUF,
+    NVME_SB_PAGE,
+};
 
 pub const VAULT_MAX_FILES: usize = 2;
 pub const VAULT_MAX_NAME: usize = 20;
@@ -172,71 +174,6 @@ fn data_lba_for_slot(wall: &LbaWall, slot: u8) -> u64 {
     } else {
         wall.first_lba() + 3 * step
     }
-}
-
-fn read_4k_lba(
-    sess: &mut ProdNvmeSession,
-    wall: &LbaWall,
-    cid: u16,
-    slba: u64,
-    dst: &mut [u8; 4096],
-) -> bool {
-    let (rx_lo, _, _, _) = sess.dma_bounds();
-    let nlb: u32 = if wall.sector_bytes() == 512 { 8 } else { 1 };
-    let sqe: [u32; 16] = [
-        ((cid as u32) << 16) | 0x02u32,
-        1,
-        0,
-        0,
-        0,
-        0,
-        rx_lo as u32,
-        (rx_lo >> 32) as u32,
-        0,
-        0,
-        slba as u32,
-        (slba >> 32) as u32,
-        nlb - 1,
-        0,
-        0,
-        0,
-    ];
-    sess.submit_walled_io(wall, &sqe) && sess.read_rx_bytes(dst)
-}
-
-fn read_active_superblock(
-    sess: &mut ProdNvmeSession,
-    wall: &LbaWall,
-    tmp_page: &mut [u8; 4096],
-) -> Option<(bool, VaultSuperblock)> {
-    let step: u64 = if wall.sector_bytes() == 512 { 8 } else { 1 };
-    let lba_a = wall.first_lba();
-    let lba_b = lba_a + step;
-
-    let mut sb_bytes = [0u8; 60];
-    let dec_a = if read_4k_lba(sess, wall, 30, lba_a, tmp_page) {
-        let mut i = 0usize;
-        while i < 60 {
-            sb_bytes[i] = tmp_page[i];
-            i += 1;
-        }
-        decode_superblock_checked(&sb_bytes)
-    } else {
-        None
-    };
-
-    let dec_b = if read_4k_lba(sess, wall, 31, lba_b, tmp_page) {
-        let mut i = 0usize;
-        while i < 60 {
-            sb_bytes[i] = tmp_page[i];
-            i += 1;
-        }
-        decode_superblock_checked(&sb_bytes)
-    } else {
-        None
-    };
-    explicit_zero_slice(&mut sb_bytes);
-    pick_active_superblock(dec_a, dec_b, 0)
 }
 
 fn is_valid_vfs_header(page: &[u8; 4096]) -> bool {

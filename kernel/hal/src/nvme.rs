@@ -1331,16 +1331,14 @@ unsafe fn copy_volatile_to_dma(src: &[u8], dst_pa: u64) {
     mfence();
 }
 
-/// Runs a scoped hardware PCIe NVMe session (Identify + SMART + caller closure) and
-/// **unconditionally** executes clean `SHST=2` shutdown + `set_ready(false)` + stack scrub on exit!
-/// Returns `None` if no NVMe controller is attached/ready; otherwise `Some((Some(result), shdn_ok))`
-/// or `Some((None, shdn_ok))` if `nvme_init_ro` failed.
+/// Non-generic core for `with_prod_nvme_session` (prevents LLVM monomorphization bloat across
+/// boot probe + vault save/load/ls while unconditionally enforcing clean `SHST=2` shutdown + scrub).
 #[inline(never)]
-pub(crate) unsafe fn with_prod_nvme_session<R>(
+unsafe fn with_prod_nvme_session_dyn(
     hz: u64,
     allow_write: bool,
-    f: impl FnOnce(&mut ProdNvmeSession) -> R,
-) -> Option<(Option<R>, bool)> {
+    f: &mut dyn FnMut(&mut ProdNvmeSession),
+) -> Option<(bool, bool)> {
     let dev = device()?;
     if !is_ready() {
         return None;
@@ -1360,7 +1358,7 @@ pub(crate) unsafe fn with_prod_nvme_session<R>(
     mfence();
 
     let mut m = MediaReport::default();
-    let out = if let Some(c) = nvme_init_ro(dev, hz, &mut m) {
+    let ran = if let Some(c) = nvme_init_ro(dev, hz, &mut m) {
         let io_tail = c.io.tail();
         let io_head = c.io.head();
         let mut sess = ProdNvmeSession {
@@ -1374,9 +1372,10 @@ pub(crate) unsafe fn with_prod_nvme_session<R>(
             unsafe_shdn: m.unsafe_shdn,
             allow_write,
         };
-        Some(f(&mut sess))
+        f(&mut sess);
+        true
     } else {
-        None
+        false
     };
 
     let shdn_ok = shutdown_nvme_clean();
@@ -1384,5 +1383,30 @@ pub(crate) unsafe fn with_prod_nvme_session<R>(
         set_ready(false);
     }
     crate::secret::hal_scrub_stack_below();
-    Some((out, shdn_ok))
+    Some((ran, shdn_ok))
+}
+
+/// Runs a scoped hardware PCIe NVMe session (Identify + SMART + caller closure) and
+/// **unconditionally** executes clean `SHST=2` shutdown + `set_ready(false)` + stack scrub on exit!
+/// Returns `None` if no NVMe controller is attached/ready; otherwise `Some((Some(result), shdn_ok))`
+/// or `Some((None, shdn_ok))` if `nvme_init_ro` failed.
+#[inline(always)]
+pub(crate) unsafe fn with_prod_nvme_session<R>(
+    hz: u64,
+    allow_write: bool,
+    f: impl FnOnce(&mut ProdNvmeSession) -> R,
+) -> Option<(Option<R>, bool)> {
+    let mut f_opt = Some(f);
+    let mut out: Option<R> = None;
+    let mut cb = |sess: &mut ProdNvmeSession| {
+        if let Some(func) = f_opt.take() {
+            out = Some(func(sess));
+        }
+    };
+    let (ran, shdn_ok) = with_prod_nvme_session_dyn(hz, allow_write, &mut cb)?;
+    if ran {
+        Some((out, shdn_ok))
+    } else {
+        Some((None, shdn_ok))
+    }
 }

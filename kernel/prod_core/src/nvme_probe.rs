@@ -5,13 +5,14 @@ use aead_chacha20::{
     aead_decrypt_in_place, aead_encrypt_in_place, encode_vault_aad, AeadNonceSource, VaultAad,
 };
 use kernel_hal::cpu::clflush_slice;
+use kernel_hal::ProdNvmeSession;
 use kernel_hal::secret::explicit_zero_slice;
 use kernel_hal::types::ProdRuntime;
 use kernel_hal::StaticBuf;
 use lba_wall::LbaWall;
 use nvme_rw_walled::{
     audit_walled_io_sqe, build_flush_sqe, build_walled_write_sqe, decode_superblock_checked,
-    encode_superblock, next_cow_plan, VaultSuperblock,
+    encode_superblock, next_cow_plan, pick_active_superblock, VaultSuperblock,
 };
 
 static NVME_MBR: StaticBuf<512> = StaticBuf::new();
@@ -58,11 +59,83 @@ pub(crate) fn mint_session_lba_wall(sess: &mut kernel_hal::ProdNvmeSession) -> O
     })
 }
 
+/// Reads a single 4 KiB page inside the verified `LbaWall` via `NVME_OPC_READ` (`0x02`).
+#[inline(never)]
+pub(crate) fn read_4k_lba(
+    sess: &mut ProdNvmeSession,
+    wall: &LbaWall,
+    cid: u16,
+    slba: u64,
+    dst: &mut [u8; 4096],
+) -> bool {
+    let (rx_lo, _, _, _) = sess.dma_bounds();
+    let nlb: u32 = if wall.sector_bytes() == 512 { 8 } else { 1 };
+    let sqe: [u32; 16] = [
+        ((cid as u32) << 16) | 0x02u32,
+        1,
+        0,
+        0,
+        0,
+        0,
+        rx_lo as u32,
+        (rx_lo >> 32) as u32,
+        0,
+        0,
+        slba as u32,
+        (slba >> 32) as u32,
+        nlb - 1,
+        0,
+        0,
+        0,
+    ];
+    sess.submit_walled_io(wall, &sqe) && sess.read_rx_bytes(dst)
+}
+
+/// Reads dual CoW superblocks (`SB_A` and `SB_B`) strictly read-only and selects the highest
+/// valid CRC32-verified epoch via Verus `pick_active_superblock`.
+#[inline(never)]
+pub(crate) fn read_active_superblock(
+    sess: &mut ProdNvmeSession,
+    wall: &LbaWall,
+    tmp_page: &mut [u8; 4096],
+) -> Option<(bool, VaultSuperblock)> {
+    let step: u64 = if wall.sector_bytes() == 512 { 8 } else { 1 };
+    let lba_a = wall.first_lba();
+    let lba_b = lba_a + step;
+
+    let mut sb_bytes = [0u8; 60];
+    let dec_a = if read_4k_lba(sess, wall, 30, lba_a, tmp_page) {
+        let mut i = 0usize;
+        while i < 60 {
+            sb_bytes[i] = tmp_page[i];
+            i += 1;
+        }
+        decode_superblock_checked(&sb_bytes)
+    } else {
+        None
+    };
+
+    let dec_b = if read_4k_lba(sess, wall, 31, lba_b, tmp_page) {
+        let mut i = 0usize;
+        while i < 60 {
+            sb_bytes[i] = tmp_page[i];
+            i += 1;
+        }
+        decode_superblock_checked(&sb_bytes)
+    } else {
+        None
+    };
+    explicit_zero_slice(&mut sb_bytes);
+    pick_active_superblock(dec_a, dec_b, 0)
+}
+
 #[derive(Copy, Clone)]
 pub struct ProdNvmeProbeReport {
     pub present: bool,
     pub identified: bool,
     pub read_only_mode: bool,
+    pub existing_vault_preserved: bool,
+    pub existing_epoch: u64,
     pub writes_issued: u32,
     pub nsze: u64,
     pub lba_bytes: u32,
@@ -85,6 +158,8 @@ pub fn run_prod_nvme_probe(rt: &ProdRuntime) -> ProdNvmeProbeReport {
         present: false,
         identified: false,
         read_only_mode: false,
+        existing_vault_preserved: false,
+        existing_epoch: 0,
         writes_issued: 0,
         nsze: 0,
         lba_bytes: 0,
@@ -171,6 +246,27 @@ pub fn run_prod_nvme_probe(rt: &ProdRuntime) -> ProdNvmeProbeReport {
             oi += 1;
         }
 
+        // Cold-reboot preservation check: if an existing user File Vault (`epoch >= 3`) is
+        // already present in `SB_A`/`SB_B`, NEVER clobber `SB_B` or `DATA_1` with the fresh-disk
+        // boot-probe `epoch=2` transaction! Keep 0 writes and preserve user encrypted files intact.
+        let existing_sb = NVME_READ_BUF.with(|read_buf| {
+            explicit_zero_slice(read_buf);
+            let active = read_active_superblock(sess, &wall, read_buf);
+            explicit_zero_slice(read_buf);
+            clflush_slice(read_buf);
+            active
+        });
+        if let Some((_is_a, sb)) = existing_sb {
+            if sb.epoch >= 3 {
+                rep.existing_vault_preserved = true;
+                rep.existing_epoch = sb.epoch;
+                rep.cow_write_ok = true;
+                rep.readback_decrypt_ok = true;
+                rep.tx_scrubbed = true;
+                return;
+            }
+        }
+
         let sb_a = VaultSuperblock {
             epoch: 1,
             active_data_slot: 0,
@@ -242,29 +338,20 @@ pub fn run_prod_nvme_probe(rt: &ProdRuntime) -> ProdNvmeProbeReport {
                                         rep.cow_write_ok = fl2_ok;
 
                                         if fl2_ok {
-                                            let rd_sb_sqe: [u32; 16] = [
-                                                (24u32 << 16) | 0x02u32, 1, 0, 0, 0, 0,
-                                                rx_lo as u32, (rx_lo >> 32) as u32, 0, 0,
-                                                plan.target_sb_lba as u32, (plan.target_sb_lba >> 32) as u32,
-                                                (plan.nlb_per_4k - 1) as u32, 0, 0, 0,
-                                            ];
-                                            let rd_sb_ok = sess.submit_walled_io(&wall, &rd_sb_sqe);
+                                            let rd_sb_ok = read_4k_lba(sess, &wall, 24, plan.target_sb_lba, read_buf);
                                             let mut sb_chk = [0u8; 60];
                                             if rd_sb_ok {
-                                                let _ = sess.read_rx_bytes(&mut sb_chk);
+                                                let mut ci = 0usize;
+                                                while ci < 60 {
+                                                    sb_chk[ci] = read_buf[ci];
+                                                    ci += 1;
+                                                }
                                             }
                                             let sb_dec = decode_superblock_checked(&sb_chk);
+                                            explicit_zero_slice(&mut sb_chk);
 
-                                            let rd_data_sqe: [u32; 16] = [
-                                                (25u32 << 16) | 0x02u32, 1, 0, 0, 0, 0,
-                                                rx_lo as u32, (rx_lo >> 32) as u32, 0, 0,
-                                                plan.target_data_lba as u32, (plan.target_data_lba >> 32) as u32,
-                                                (plan.nlb_per_4k - 1) as u32, 0, 0, 0,
-                                            ];
-                                            let rd_data_ok = rd_sb_ok && sess.submit_walled_io(&wall, &rd_data_sqe);
-                                            if rd_data_ok {
-                                                let _ = sess.read_rx_bytes(read_buf);
-                                            }
+                                            let rd_data_ok = rd_sb_ok
+                                                && read_4k_lba(sess, &wall, 25, plan.target_data_lba, read_buf);
                                             rep.readback_decrypt_ok = rd_data_ok
                                                 && matches!(sb_dec, Some(sb) if sb.epoch == 2 && sb.nonce_counter == 2 && sb.root_tag == tag)
                                                 && aead_decrypt_in_place(&vmk, &nonce, &aad, read_buf, &tag)

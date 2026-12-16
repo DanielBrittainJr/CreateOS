@@ -11,11 +11,12 @@ use std::time::Duration;
 use cost_gate::{verdict, OVER, UNKNOWN, WITHIN};
 use ecs_graph::{decide_one, should_propagate, EcsGraph, GraphErr, JobDecision};
 use release_gate::{can_publish, Gate};
+use release_gate_v2::DualReleaseGate;
 
 use crate::floors::{floor, validate_table};
 use crate::gates::{
     audit_efi_disasm, audit_efi_disasm_str, audit_efi_secret_hygiene_str, inspect_efi_stack,
-    scan_gate8_totality_str, scan_trust_str,
+    scan_gate8_totality_str, scan_trust_str, verify_micro_asmrefine_str,
 };
 use crate::json_lock::ToolLock;
 use crate::runner::{
@@ -146,7 +147,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 96] = [
+const CANARIES: [Canary; 98] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -881,6 +882,16 @@ const CANARIES: [Canary; 96] = [
         target: "next_cow_plan", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("next_cow_plan", "let target_is_a = !active_is_a;", "let target_is_a = active_is_a;")],
     },
+    Canary {
+        name: "P3-N1", krate: "prod_display_v2", deps: &["nuc_policy_v2"], scope: None,
+        target: "admit_ring3_present", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("admit_ring3_present", "|| rect.y < TRUSTED_BAR_H", "|| false")],
+    },
+    Canary {
+        name: "P3-N2", krate: "prod_display_v2", deps: &["nuc_policy_v2"], scope: None,
+        target: "super_l_lock", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("super_l_lock", "session_gen: self.session_gen + 1u64,", "session_gen: self.session_gen,")],
+    },
 ];
 
 // Cross-repo comparison runs in locks_step13.py. Keep the pinned copies
@@ -981,9 +992,9 @@ fn scoped_mutations(
     // pinned through the join, and restore queue order before grading.
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<String>, PathBuf)>();
     let jobs = std::sync::Mutex::new(rx);
-    // Leave 2 logical threads unpinned so concurrent host latency probes (`blockc`)
+    // Leave 4 logical threads unpinned so concurrent host latency probes (`blockc`)
     // and the OS scheduler do not get starved by 100% Z3 saturation.
-    let workers = std::thread::available_parallelism().map_or(8, |n| n.get().saturating_sub(2).clamp(8, 22));
+    let workers = std::thread::available_parallelism().map_or(8, |n| n.get().saturating_sub(4).clamp(8, 18));
     let runs = std::thread::scope(|scope| -> Result<Vec<_>, String> {
         let mut handles = Vec::new();
         for _ in 0..workers {
@@ -1539,8 +1550,41 @@ pub fn run_self_test_ex(
         if can_publish(&sg, src_key, 1, &ig, wrong_img_key, 1) {
             return Err("FAIL [plant wrong_image]: tampered BOOTX64.EFI key was permitted!".into());
         }
+
+        // Phase 3 DualReleaseGate (`release_gate_v2`) positive + negative controls!
+        if DualReleaseGate::new(0, 2).is_some()
+            || DualReleaseGate::new(2, 0).is_some()
+            || DualReleaseGate::new(42, 42).is_some()
+        {
+            return Err("FAIL [DualReleaseGate]: accepted zero or aliased verify/prod keys!".into());
+        }
+        let mut dg_ok = DualReleaseGate::new(0x1111, 0x2222).ok_or("DualReleaseGate::new failed")?;
+        if dg_ok.can_publish_dual() {
+            return Err("FAIL [DualReleaseGate]: empty gate permitted publish!".into());
+        }
+        dg_ok.record_verify_evidence(0x1111, true, true);
+        dg_ok.record_prod_static_evidence(0x2222, true, true);
+        dg_ok.record_prod_oracle22(0x2222, true);
+        if dg_ok.can_publish_dual() {
+            return Err("FAIL [DualReleaseGate]: published without Oracle #23 NVMe evidence!".into());
+        }
+        dg_ok.record_prod_oracle23_nvme(0x2222, true, true, true);
+        if !dg_ok.can_publish_dual() {
+            return Err("FAIL [DualReleaseGate]: clean dual evidence was rejected!".into());
+        }
+        // Negative controls: missing Micro-asmrefine, outside-wall tamper, or cleartext MUST poison!
+        for case in 0..4u8 {
+            let mut dg_bad = DualReleaseGate::new(0x1111, 0x2222).unwrap();
+            dg_bad.record_verify_evidence(0x1111, true, case != 0);
+            dg_bad.record_prod_static_evidence(0x2222, true, case != 1);
+            dg_bad.record_prod_oracle22(0x2222, true);
+            dg_bad.record_prod_oracle23_nvme(0x2222, true, case != 2, case != 3);
+            if dg_bad.can_publish_dual() {
+                return Err(format!("FAIL [DualReleaseGate negative case {case}]: poisoned gate permitted!"));
+            }
+        }
     }
-    println!("PASS [3/8 Proved O(1) Release Gate] Clean publish ok; rejected stale_ticket, failed_wins, wrong_image.");
+    println!("PASS [3/8 Proved O(1) Release Gate + DualReleaseGate] Clean publish ok; rejected stale_ticket, failed_wins, wrong_image, aliased keys, missing Micro-asmrefine, NVMe tamper/cleartext.");
 
     // -----------------------------------------------------------------------
     // 4. Verus-Proved Cost Gate (R11) + Planted Faults
@@ -2207,12 +2251,78 @@ fn run_temp_tests(
             "fn q() { let _ = DisplayScrubReceipt::mint_hw_display_receipt(1,1,true); }",
             "fn r() { let _ = DmaQuietReceipt::mint_hw_dma_receipt(0,true); }",
             "fn s() { let _ = HidDrainReceipt::mint_hw_hid_receipt(0,true,true); }",
+            "fn t() { let _ = DisplayLockReceipt::from_verified_display_barrier(1,true,true,true,true); }",
         ] {
             let (fv, _) = scan_trust_str("s18_gate2.rs", bad_f, true, true, &empty_allow);
             if fv.is_empty() {
                 return Err(format!("FAIL [Gate 2 Step 18 plant `{bad_f}`]: NOT CAUGHT!"));
             }
         }
+
+        // Phase 3 Z3 `QF_BV` `Micro-asmrefine` positive + negative controls (`G5c-N7`, `G5c-N10`)!
+        let z3_path = &lock.z3_exe()?.path;
+        let mref_map = concat!(
+            "Preferred load address is 0000000140000000\n",
+            " 0001:00001000       hal_explicit_zero          0000000140001000 f\n",
+            " 0001:00001100       hal_scrub_stack_below      0000000140001100 f\n",
+            " 0001:00001200       ct_eq_32                   0000000140001200 f\n",
+            " 0001:00001300       ct_eq_16                   0000000140001300 f\n",
+            " 0001:00001400       end_sentinel               0000000140001400 f\n",
+        );
+        let mref_clean_disasm = concat!(
+            "  140001000: c3\tret\n",
+            "  140001100: 56\tpush\trsi\n",
+            "  140001101: 48 81 ec 30 0c 00 00\tsub\trsp, 0xc30\n",
+            "  140001108: 48 8d 74 24 30\tlea\trsi, [rsp + 0x30]\n",
+            "  14000110d: 48 89 74 24 20\tmov\tqword ptr [rsp + 0x20], rsi\n",
+            "  140001112: 48 8b 4c 24 20\tmov\trcx, qword ptr [rsp + 0x20]\n",
+            "  140001117: ba 00 0c 00 00\tmov\tedx, 0xc00\n",
+            "  14000111c: e8 df fe ff ff\tcall\t0x140001000\n",
+            "  140001121: 48 81 c4 30 0c 00 00\tadd\trsp, 0xc30\n",
+            "  140001128: 5e\tpop\trsi\n",
+            "  140001129: c3\tret\n",
+            "  140001200: 48 8b 01\tmov\trax, qword ptr [rcx]\n",
+            "  140001203: 48 33 02\txor\trax, qword ptr [rdx]\n",
+            "  140001206: 4c 8b 41 08\tmov\tr8, qword ptr [rcx + 0x8]\n",
+            "  14000120a: 4c 33 42 08\txor\tr8, qword ptr [rdx + 0x8]\n",
+            "  14000120e: 4c 09 c0\tor\trax, r8\n",
+            "  140001211: 4c 8b 41 10\tmov\tr8, qword ptr [rcx + 0x10]\n",
+            "  140001215: 4c 33 42 10\txor\tr8, qword ptr [rdx + 0x10]\n",
+            "  140001219: 4c 09 c0\tor\trax, r8\n",
+            "  14000121c: 4c 8b 41 18\tmov\tr8, qword ptr [rcx + 0x18]\n",
+            "  140001220: 4c 33 42 18\txor\tr8, qword ptr [rdx + 0x18]\n",
+            "  140001224: 4c 09 c0\tor\trax, r8\n",
+            "  140001227: 48 85 c0\ttest\trax, rax\n",
+            "  14000122a: 0f 94 c0\tsete\tal\n",
+            "  14000122d: c3\tret\n",
+            "  140001300: 48 8b 01\tmov\trax, qword ptr [rcx]\n",
+            "  140001303: 48 33 02\txor\trax, qword ptr [rdx]\n",
+            "  140001306: 4c 8b 41 08\tmov\tr8, qword ptr [rcx + 0x8]\n",
+            "  14000130a: 4c 33 42 08\txor\tr8, qword ptr [rdx + 0x8]\n",
+            "  14000130e: 4c 09 c0\tor\trax, r8\n",
+            "  140001311: 48 85 c0\ttest\trax, rax\n",
+            "  140001314: 0f 94 c0\tsete\tal\n",
+            "  140001317: c3\tret\n",
+        );
+        verify_micro_asmrefine_str(z3_path, mref_clean_disasm, mref_map, true)
+            .map_err(|e| format!("FAIL [Micro-asmrefine clean control]: {e}"))?;
+        // G5c-N7: 24-byte truncated `ct_eq_32` (ignores bytes 24..31) MUST be caught by Z3 (`sat`)!
+        let mref_n7 = mref_clean_disasm.replace(
+            "  140001224: 4c 09 c0\tor\trax, r8\n",
+            "  140001224: 90\tnop\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n7, mref_map, true).is_ok() {
+            return Err("FAIL [G5c-N7 Micro-asmrefine]: 24-byte truncated ct_eq_32 was NOT caught by Z3!".into());
+        }
+        // G5c-N10: `hal_scrub_stack_below` passing `edx = 0x400` (< 0xC00) despite 0xC30 frame MUST be caught by Z3 (`sat`)!
+        let mref_n10 = mref_clean_disasm.replace(
+            "  140001117: ba 00 0c 00 00\tmov\tedx, 0xc00\n",
+            "  140001117: ba 00 04 00 00\tmov\tedx, 0x400\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n10, mref_map, true).is_ok() {
+            return Err("FAIL [G5c-N10 Micro-asmrefine]: undersized 0x400 scrub length was NOT caught by Z3!".into());
+        }
+        println!("  PASS [Micro-asmrefine G5c-N7/G5c-N10] Z3 QF_BV proved clean ct_eq_32/ct_eq_16/scrub unsat and rejected 24B truncation & 0x400 scrub length (sat).");
 
         // Real .efi compilation for Gate 5 SSE plant & Gate 6 .pdata ceiling plant
         let efi_src = tdir.join("efi_test.rs");

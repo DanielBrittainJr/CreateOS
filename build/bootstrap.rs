@@ -1032,7 +1032,7 @@ fn real_main() -> Result<i32, String> {
 
     if needs_bootstrap {
         println!("=== Bootstrapping Pure-Rust + Verus Build Engine (pre-hash verified, zero shell scripts) ===");
-        for crate_name in ["release_gate", "cost_gate", "ecs_graph"] {
+        for crate_name in ["release_gate", "release_gate_v2", "cost_gate", "ecs_graph"] {
             let src = root
                 .join("build")
                 .join("verified")
@@ -1091,6 +1091,8 @@ fn real_main() -> Result<i32, String> {
             .arg(format!("ecs_graph={}", ver_out.join("libecs_graph.rlib").display()))
             .arg("--extern")
             .arg(format!("release_gate={}", ver_out.join("librelease_gate.rlib").display()))
+            .arg("--extern")
+            .arg(format!("release_gate_v2={}", ver_out.join("librelease_gate_v2.rlib").display()))
             .arg("--extern")
             .arg(format!("cost_gate={}", ver_out.join("libcost_gate.rlib").display()))
             .arg("-L")

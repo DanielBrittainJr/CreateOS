@@ -710,6 +710,41 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
     is_hypervisor: bool,
     allow_nvme: bool,
 ) -> (u32, u32, u32, u32, u32, bool, IgpuSlptReport) {
+    seal_intel_vtd_and_unmap_dmar_impl(
+        acpi, pe, fb_base, fb_size, apic_phys_base, pool, crystal_hz, is_hypervisor, allow_nvme, false,
+    )
+}
+
+#[inline(never)]
+pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar_prod_rw(
+    acpi: &AcpiInfo,
+    pe: &PeLayout,
+    fb_base: u64,
+    fb_size: u64,
+    apic_phys_base: u64,
+    pool: &mut cap_pt::PtPool,
+    crystal_hz: u64,
+    is_hypervisor: bool,
+    allow_nvme: bool,
+) -> (u32, u32, u32, u32, u32, bool, IgpuSlptReport) {
+    seal_intel_vtd_and_unmap_dmar_impl(
+        acpi, pe, fb_base, fb_size, apic_phys_base, pool, crystal_hz, is_hypervisor, allow_nvme, true,
+    )
+}
+
+#[inline(never)]
+unsafe fn seal_intel_vtd_and_unmap_dmar_impl(
+    acpi: &AcpiInfo,
+    pe: &PeLayout,
+    fb_base: u64,
+    fb_size: u64,
+    apic_phys_base: u64,
+    pool: &mut cap_pt::PtPool,
+    crystal_hz: u64,
+    is_hypervisor: bool,
+    allow_nvme: bool,
+    asymmetric_nvme_rw: bool,
+) -> (u32, u32, u32, u32, u32, bool, IgpuSlptReport) {
     // Daybreak #3 Finding #1 (1/2): Early pre-VT-d BME-clear + posted-write readback fence
     // + exhaustive ECAM requester-vs-DMAR-device-scope audit BEFORE reprogramming VT-d!
     let (_early_bme_cleared, dmar0_explicit_all_ecam, candidate) = early_clear_pci_bme_with_readback(
@@ -818,7 +853,7 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
             let caps = VtdCaps::from_raw(vtd_r64(target,VTD_REG_CAP),vtd_r64(target,VTD_REG_ECAP));
             if caps.supports_2m_sl {
                 if let Some(levels) = select_agaw_levels(caps.sagaw) {
-                    if let Some(root) = nvme_tables(dev.id,levels) {
+                    if let Some(root) = nvme_tables(dev.id, levels, asymmetric_nvme_rw) {
                         nvme_root = root;
                         crate::nvme::install_device(dev);
                     }
@@ -954,7 +989,7 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
 // Construct while bus mastering is disabled, then independently reread every
 // word. The tree may straddle a GiB boundary even on the small QEMU profile.
 #[inline(never)]
-unsafe fn nvme_tables(id:vtd_nvme::NvmeBdf, levels:u8) -> Option<u64> {
+unsafe fn nvme_tables(id: vtd_nvme::NvmeBdf, levels: u8, asymmetric_rw: bool) -> Option<u64> {
     let pages = vtd_ro_page_addrs();
     let root = pages[BASE_PAGES];
     let ctx = pages[BASE_PAGES+1];
@@ -964,6 +999,9 @@ unsafe fn nvme_tables(id:vtd_nvme::NvmeBdf, levels:u8) -> Option<u64> {
     let l1 = pages[BASE_PAGES+6];
     for &pa in &pages[BASE_PAGES..] { memset(pa as *mut u8,0,4096); }
     let (base,n) = crate::types::nvme_layout();
+    if asymmetric_rw && n < 2 {
+        return None;
+    }
     let last = base+n as u64*0x200000;
     let start_g = base>>30;
     let stop_g = last>>30;
@@ -991,7 +1029,12 @@ unsafe fn nvme_tables(id:vtd_nvme::NvmeBdf, levels:u8) -> Option<u64> {
     }
     for j in 1..=n {
         let slot = base+j as u64*0x200000;
-        set(l2+((slot>>30)-start_g)*4096,(slot>>21)&511,vtd_nvme::encode_slpt_leaf_2m_wo(slot)?);
+        let leaf = if asymmetric_rw {
+            vtd_nvme_rw::encode_leaf_rw(base, n, slot, true)?
+        } else {
+            vtd_nvme::encode_slpt_leaf_2m_wo(slot)?
+        };
+        set(l2+((slot>>30)-start_g)*4096,(slot>>21)&511,leaf);
     }
     for j in 0..256 {
         let r=(get(root,j*2),get(root,j*2+1));
@@ -1012,6 +1055,8 @@ unsafe fn nvme_tables(id:vtd_nvme::NvmeBdf, levels:u8) -> Option<u64> {
             let w = get(l2+bank*4096,j);
             if slot==base {
                 if !vtd_nvme::audit_slpt_link_rw(w,l1) {return None;}
+            } else if asymmetric_rw {
+                if !vtd_nvme_rw::audit_leaf_rw(base, n, slot, true, w) {return None;}
             } else if !vtd_nvme::audit_leaf(base,n,slot,true,w) {return None;}
         }
         if !vtd_nvme::audit_leaf(base,n,base+j*4096,false,get(l1,j)) {return None;}

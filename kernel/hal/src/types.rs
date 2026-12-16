@@ -106,7 +106,9 @@ unsafe fn boot_pe() -> &'static PeLayout {
         None => crate::cpu::fatal_halt("FATAL: BOOT_PE_STORAGE uninitialized\n"),
     }
 }
-use crate::iommu::{seal_intel_vtd_and_unmap_dmar, IgpuSlptReport};
+use crate::iommu::{
+    seal_intel_vtd_and_unmap_dmar, seal_intel_vtd_and_unmap_dmar_prod_rw, IgpuSlptReport,
+};
 
 /// Distinct physical address newtype (no `Default`).
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -839,6 +841,51 @@ impl KStackSealed {
             )
         }
     }
+
+    /// Phase 3 Production Microkernel v2 VT-d seal: installs Verus-audited asymmetric `DMAR1`
+    /// SLPT (`RxInSlabs = WO 0x82`, `TxOutSlab = RO 0x81`, `ProtectedPool = P=0`) when a single
+    /// PCIe NVMe controller is attached, or full deny-all when absent; seals all VT-d pages `S_RO`
+    /// and unmaps DMAR MMIO.
+    pub fn seal_vtd_and_unmap_dmar_prod_rw(mut self) -> (VtdLocked, VtdSealReport) {
+        unsafe {
+            carve_huge_pool(&self.info, boot_acpi(), self.apic_phys_base);
+            let (units, tes_mask, deny_all_mask, ires_mask, igpu_bios_te, clflush, igpu_slpt) =
+                seal_intel_vtd_and_unmap_dmar_prod_rw(
+                    boot_acpi(),
+                    boot_pe(),
+                    self.info.gop.fb_base.raw(),
+                    self.info.gop.fb_size,
+                    self.apic_phys_base,
+                    &mut self.pt_pool,
+                    self.info.features.crystal_tsc_hz,
+                    self.info.features.is_hypervisor,
+                    true,
+                );
+            let rep = VtdSealReport {
+                units,
+                tes_mask,
+                deny_all_mask,
+                nvme_slpt_units: crate::nvme::device().is_some() as u32,
+                vtd_ro_pages: crate::iommu::vtd_ro_count(),
+                ires_mask,
+                igpu_bios_te,
+                clflush,
+                igpu_slpt,
+            };
+            (
+                VtdLocked {
+                    info: self.info,
+                    timer_mode: self.timer_mode,
+                    apic_phys_base: self.apic_phys_base,
+                    is_x2apic: self.is_x2apic,
+                    vtd_report: rep,
+                    spec_rep: self.spec_rep,
+                    _sealed: (),
+                },
+                rep,
+            )
+        }
+    }
 }
 
 /// Phase 4: Intel VT-d DMA & Interrupt Remapping locked and DMAR MMIO unmapped (prior to PCIe sweep).
@@ -1274,6 +1321,53 @@ impl ProdRuntime {
     #[inline(never)]
     pub fn run_prod_vault_probe(&self) -> crate::prod_vault::ProdVaultProbeReport {
         unsafe { crate::prod_vault::run_prod_vault_probe() }
+    }
+
+    /// Phase 3 Live PCIe NVMe Anti-Brick 4-Partition GPT `LbaWall` + Asymmetric VT-d + Real Hardware
+    /// AEAD Dual-Superblock CoW Commit & Clean `SHST=2` Shutdown (returns `present=false` when no NVMe attached).
+    #[inline(never)]
+    pub fn run_prod_nvme_rw_antibrick(&self) -> crate::nvme::ProdNvmeRwReport {
+        unsafe { crate::nvme::run_prod_nvme_rw_antibrick(self.timer_report.tsc_hz) }
+    }
+
+    /// Phase 3 Layer-0 `DisplayGate`: paints `36 px` `TrustedBar` + centered Ring-0 Lock Card.
+    #[inline(never)]
+    pub fn draw_prod_lock_surface_and_bar(
+        &self,
+        card: prod_display_v2::DisplayRect,
+        tpm_aem_verified: bool,
+    ) -> bool {
+        unsafe { crate::prod_kpti::draw_prod_lock_surface_and_bar(self.info.gop, card, tpm_aem_verified) }
+    }
+
+    /// Phase 3 Clipped Presenter: paints an already-admitted `DisplayRect` (`y >= 36`) from `src_dom`.
+    #[inline(never)]
+    pub fn present_prod_rect_clipped(
+        &self,
+        src_dom: usize,
+        rect: prod_display_v2::DisplayRect,
+    ) -> bool {
+        unsafe { crate::prod_kpti::present_prod_rect_clipped(src_dom, rect, self.info.gop) }
+    }
+
+    /// Phase 3 Unconditional Physical `Super+L` Barrier: revokes all Membrane 0 domains (`3,4,5,6`),
+    /// flushes TLB + IBPB + VERW, wipes GOP workspace rows strictly below `y = 36` (`TrustedBar` preserved!),
+    /// and mints linear `prod_display_v2::DisplayLockReceipt`.
+    #[inline(never)]
+    pub fn execute_prod_super_l_lock_barrier(
+        &self,
+        session_gen: u64,
+        fill_pixel: u32,
+    ) -> Option<prod_display_v2::DisplayLockReceipt> {
+        unsafe {
+            crate::prod_kpti::execute_prod_super_l_lock_barrier(
+                session_gen,
+                self.info.gop,
+                self.info.features.has_md_clear,
+                self.info.features.has_ibrs_ibpb,
+                fill_pixel,
+            )
+        }
     }
 
     /// Runs the full 4-level Verus `audit_kernel_cr3_leaf`/`audit_kernel_cr3_link` sweep +

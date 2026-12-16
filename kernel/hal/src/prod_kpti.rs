@@ -18,6 +18,7 @@ use core::ptr;
 
 use cap_pt::{allowed_rights, encode_canonical_pte, FrameType, View};
 use noninterference_lock::{admit_ring3_rect, LockVisMode, ScreenRect};
+use prod_display_v2::{DisplayLockReceipt, DisplayRect, TRUSTED_BAR_H};
 use nuc_policy_v2::{
     assemble_barrier_bundle, DisplayScrubReceipt, DmaQuietReceipt, HidDrainReceipt,
     SpecMitigationReceipt, VSpaceFlushReceipt, VerifiedBarrierBundle, MAX_DOMAINS,
@@ -557,8 +558,8 @@ pub(crate) unsafe fn execute_prod_revoke_barrier(
         scrubbed_pixels >= req_pixels && req_pixels > 0,
     );
 
-    // H3: Confirm Intel VT-d deny-all DMA lock & zero live NVMe/untrusted DMA units.
-    let dma_quiet = !crate::nvme::live() && !crate::nvme::is_ready();
+    // H3: Confirm Intel VT-d deny-all DMA lock & zero live NVMe transfers.
+    let dma_quiet = !crate::nvme::live();
     let dma_r = DmaQuietReceipt::mint_hw_dma_receipt(if dma_quiet { 0 } else { 1 }, dma_quiet);
 
     // H6: Trusted-path HID drain (PS/2 IRQ1/12 masked, zero active untrusted input sinks).
@@ -672,4 +673,194 @@ pub(crate) unsafe fn present_prod_surface_below_bar(src_dom: usize, gop: GopInfo
     }
     sfence();
     true
+}
+
+/// Phase 3 Layer-0 `DisplayGate`: paints the `36 px` `TrustedBar` (`0..36`) and centered
+/// Ring-0 Lock Card on `PAT1=WC` GOP FB (honest TPM2 badge color: emerald if sealed,
+/// amber `0x00D8_962E` when `DegradedNoTpm`).
+#[inline(never)]
+pub(crate) unsafe fn draw_prod_lock_surface_and_bar(
+    gop: GopInfo,
+    card: DisplayRect,
+    tpm_aem_verified: bool,
+) -> bool {
+    if crate::fb::bytes(&gop).is_none() || gop.h_res < 640 || gop.v_res < 480 {
+        return false;
+    }
+    let w = gop.h_res as usize;
+    let h = gop.v_res as usize;
+    let pitch = gop.ppsl as usize;
+    let fb = gop.fb_base.raw() as *mut u32;
+    let bar_bg: u32 = 0x0011_161C;
+    let bar_rule: u32 = 0x002B_3746;
+    let badge: u32 = if tpm_aem_verified { 0x0022_C58B } else { 0x00D8_962E };
+    let body_bg: u32 = 0x000A_0D12;
+    let card_bg: u32 = 0x0017_1E28;
+    let card_border: u32 = 0x0046_5A72;
+
+    let mut y = 0usize;
+    while y < h {
+        let row = fb.add(y * pitch);
+        let px = if y < (TRUSTED_BAR_H as usize) - 1 {
+            bar_bg
+        } else if y == (TRUSTED_BAR_H as usize) - 1 {
+            bar_rule
+        } else {
+            body_bg
+        };
+        let mut x = 0usize;
+        while x < w {
+            ptr::write_volatile(row.add(x), px);
+            x += 1;
+        }
+        y += 1;
+    }
+
+    // 12x12 TPM/Seal badge at (12, 12) strictly inside the 36 px Layer-0 TrustedBar
+    let mut by = 12usize;
+    while by < 24 && by < h {
+        let row = fb.add(by * pitch);
+        let mut bx = 12usize;
+        while bx < 24 && bx < w {
+            ptr::write_volatile(row.add(bx), badge);
+            bx += 1;
+        }
+        by += 1;
+    }
+
+    // Ring-0 Lock Card strictly below y = 36
+    let cx0 = card.x as usize;
+    let cy0 = card.y as usize;
+    let cx1 = (card.x + card.w) as usize;
+    let cy1 = (card.y + card.h) as usize;
+    if cy0 >= TRUSTED_BAR_H as usize && cx1 <= w && cy1 <= h {
+        let mut cy = cy0;
+        while cy < cy1 {
+            let row = fb.add(cy * pitch);
+            let mut cx = cx0;
+            while cx < cx1 {
+                let on_edge = cy == cy0 || cy + 1 == cy1 || cx == cx0 || cx + 1 == cx1;
+                ptr::write_volatile(row.add(cx), if on_edge { card_border } else { card_bg });
+                cx += 1;
+            }
+            cy += 1;
+        }
+    }
+    sfence();
+    true
+}
+
+/// Phase 3 Clipped Presenter: paints an already-admitted `DisplayRect` (`rect.y >= 36`) using the
+/// committed pixel color from `PROD_DOM_FRAMES[src_dom][2]` (`+16` u32 word) onto `PAT1=WC` GOP FB!
+#[inline(never)]
+pub(crate) unsafe fn present_prod_rect_clipped(
+    src_dom: usize,
+    rect: DisplayRect,
+    gop: GopInfo,
+) -> bool {
+    if src_dom >= MAX_DOMAINS
+        || crate::fb::bytes(&gop).is_none()
+        || rect.y < TRUSTED_BAR_H
+        || rect.w == 0
+        || rect.h == 0
+        || (rect.x as u64) + (rect.w as u64) > gop.h_res as u64
+        || (rect.y as u64) + (rect.h as u64) > gop.v_res as u64
+    {
+        return false;
+    }
+    let surf_ptr = (*ptr::addr_of!(PROD_DOM_FRAMES[src_dom][2])).0.as_ptr() as *const u32;
+    let color = ptr::read_volatile(surf_ptr.add(16));
+    let fb = gop.fb_base.raw() as *mut u32;
+    let pitch = gop.ppsl as usize;
+    let mut dy = 0usize;
+    while dy < rect.h as usize {
+        let row = fb.add(((rect.y as usize) + dy) * pitch);
+        let mut dx = 0usize;
+        while dx < rect.w as usize {
+            ptr::write_volatile(row.add((rect.x as usize) + dx), color);
+            dx += 1;
+        }
+        dy += 1;
+    }
+    sfence();
+    true
+}
+
+/// Phase 3 Unconditional Physical `Super+L` Lock Barrier (`R1`–`R6`):
+///   - Revokes ALL `Membrane 0` session domains (`Dom 3` Studio, `Dom 4` AI Clerk,
+///     `Dom 5` DisplayServer, `Dom 6` WM): zeroes `pml4[2]`, scrubs user frames + XSAVE!
+///   - Synchronous CR3 TLB flush + `IBPB` + `VERW` + `mfence()`.
+///   - Full-stride `PAT1=WC` overwrite of ALL workspace rows strictly below `y = 36`
+///     (preserving the `36 px` Layer-0 `TrustedBar` pixel-for-pixel!) + `sfence()`.
+///   - Mints linear `DisplayLockReceipt` (Gate-2-banned outside HAL/`prod_display_v2`).
+#[inline(never)]
+pub(crate) unsafe fn execute_prod_super_l_lock_barrier(
+    session_gen: u64,
+    gop: GopInfo,
+    has_md_clear: bool,
+    has_ibrs_ibpb: bool,
+    fill_pixel: u32,
+) -> Option<DisplayLockReceipt> {
+    if crate::fb::bytes(&gop).is_none() || gop.v_res <= TRUSTED_BAR_H {
+        return None;
+    }
+    // Tear down all Membrane 0 domains (3=Studio, 4=AI Clerk, 5=DisplayServer, 6=WM)
+    let mem0_doms: [usize; 4] = [3, 4, 5, 6];
+    let mut di = 0usize;
+    while di < 4 {
+        let d = mem0_doms[di];
+        let pt = ptr::addr_of_mut!(PROD_DOMAIN_PTS[d]);
+        ptr::write_volatile(ptr::addr_of_mut!((*pt).pml4.0[2]), 0);
+        let mut t = 0usize;
+        while t < 512 {
+            ptr::write_volatile(ptr::addr_of_mut!((*pt).usr_pt.0[t]), 0);
+            t += 1;
+        }
+        let mut f = 0usize;
+        while f < 4 {
+            let p = (*ptr::addr_of_mut!(PROD_DOM_FRAMES[d][f])).0.as_mut_ptr();
+            crate::secret::hal_explicit_zero(p, 4096);
+            f += 1;
+        }
+        let _ = reset_prod_xsave_area(d);
+        di += 1;
+    }
+    let cur_cr3 = read_cr3();
+    write_cr3(cur_cr3);
+    ptr::write_volatile(ptr::addr_of_mut!(PROD_LAST_USER_CR3), 0);
+
+    if has_ibrs_ibpb {
+        wrmsr(0x49, 1);
+    }
+    if has_md_clear {
+        verw_mds_clear();
+    }
+    mfence();
+
+    // Scrub ALL workspace rows strictly below the 36 px Layer-0 TrustedBar (full stride!)
+    let fb = gop.fb_base.raw() as *mut u32;
+    let pitch = gop.ppsl as usize;
+    let h = gop.v_res as usize;
+    let mut y = TRUSTED_BAR_H as usize;
+    while y < h {
+        let row = fb.add(y * pitch);
+        let mut x = 0usize;
+        while x < pitch {
+            ptr::write_volatile(row.add(x), fill_pixel);
+            x += 1;
+        }
+        y += 1;
+    }
+    sfence();
+
+    // Re-audit all 4 Membrane 0 domain PML4s are completely revoked
+    let all_revoked = audit_prod_domain_pml4(3, true)
+        && audit_prod_domain_pml4(4, true)
+        && audit_prod_domain_pml4(5, true)
+        && audit_prod_domain_pml4(6, true);
+    if !all_revoked {
+        return None;
+    }
+
+    DisplayLockReceipt::from_verified_display_barrier(session_gen, true, true, true, true)
 }

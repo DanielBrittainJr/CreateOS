@@ -65,6 +65,7 @@ pub struct HostQemuObservation {
     pub ecam_unmapped: bool,
     pub cr2_unmapped: bool,
     pub tpm2_mmio_uc_ok: bool,
+    pub prod_fb_pixels: Option<[u32; 4]>,
     pub exceptions: Vec<TcgException>,
     v1: Option<Result<V1Tables, String>>,
     /// Secondary diagnostics only (never authoritative without host oracle verification).
@@ -203,12 +204,12 @@ impl HostQemuObservation {
         Ok(())
     }
 
-    /// Independent host-side QMP + TCG oracle for `createos-prod.efi` (Microkernel v2 Phase 2).
-    /// Independently verifies ALL silicon seals PLUS genuine TCG `-d int` Ring-3 `int 0x80` syscalls
-    /// (`>= 14` across 5 Ring-3 domains), cross-domain `#PF` (`err=4, cr2=0x100_0000_6000`),
-    /// DisplayServer crash `W^X` `#PF` (`err=7, cr2=0x100_0000_0000`), Factotum crypto/TPM2/LBA-wall/CoW,
-    /// zero-copy surface commit, zero-pixel-read WM, and trusted-path HID lock!
-    pub fn verify_prod_phase2_host_oracle(&self) -> Result<(usize, usize), String> {
+    /// Independent host-side QMP + TCG oracle for `createos-prod.efi` (Microkernel v2 Phase 3, no NVMe).
+    /// Independently verifies ALL silicon seals, `0` Ring-0 faults, genuine TCG `-d int` Ring-3 `int 0x80`
+    /// syscalls (`>= 16` across 6 Ring-3 domains including `Dom 2` `LockArt`), cross-domain `#PF` (`err=4`),
+    /// DisplayServer crash `W^X` `#PF` (`err=7`), live QMP GOP framebuffer pixels after `Super+L`
+    /// (`y < 36` `TrustedBar` intact + `y >= 36` workspace wiped), and `PROD_KSTACK_HWM <= 8,600 B`!
+    pub fn verify_prod_phase3_host_oracle(&self) -> Result<(usize, usize), String> {
         if !self.shutdown_event_ok || !self.clean_exit {
             return Err(format!(
                 "PROD HOST ORACLE: missing genuine QMP guest-shutdown or non-zero exit (shutdown={}, clean_exit={})",
@@ -256,7 +257,17 @@ impl HostQemuObservation {
         if !self.tpm2_mmio_uc_ok {
             return Err("PROD HOST ORACLE: TPM2 MMIO 0xfed40000..0xfed45000 failed QMP 4K UC PTE walk".into());
         }
-        // Phase 2 prod microkernel must suffer ZERO Ring-0 CPU exceptions (vec < 32).
+        // Independent QMP live GOP framebuffer verification after `Super+L`:
+        //   [0]=(12,12) amber badge 0x00D8962E, [1]=(200,10) TrustedBar bg 0x0011161C,
+        //   [2]=(200,35) TrustedBar hairline 0x002B3746, [3]=(24,48) wiped workspace 0x000A0D12!
+        let want_px = [0x00D8_962Eu32, 0x0011_161Cu32, 0x002B_3746u32, 0x000A_0D12u32];
+        if self.prod_fb_pixels != Some(want_px) {
+            return Err(format!(
+                "PROD HOST ORACLE: QMP live GOP framebuffer mismatch after Super+L: got {:08x?}, expected {:08x?}",
+                self.prod_fb_pixels, want_px
+            ));
+        }
+        // Phase 3 prod microkernel must suffer ZERO Ring-0 CPU exceptions (vec < 32).
         let r0_faults = self.exceptions.iter().filter(|e| e.cpl == 0 && e.vec < 32).count();
         if r0_faults != 0 {
             return Err(format!("PROD HOST ORACLE: observed {r0_faults} unexpected Ring-0 CPU exceptions"));
@@ -265,9 +276,9 @@ impl HostQemuObservation {
         let r3_syscalls = self.exceptions.iter()
             .filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80)
             .count();
-        if r3_syscalls < 14 {
+        if r3_syscalls < 16 {
             return Err(format!(
-                "PROD HOST ORACLE: expected >= 14 genuine CPL=3 int 0x80 syscalls in TCG log, observed {r3_syscalls}"
+                "PROD HOST ORACLE: expected >= 16 genuine CPL=3 int 0x80 syscalls in TCG log, observed {r3_syscalls}"
             ));
         }
         let cross_dom_pf = self.exceptions.iter().any(|e| {
@@ -287,20 +298,22 @@ impl HostQemuObservation {
             return Err("PROD HOST ORACLE: serial log reported FATAL/PANIC".into());
         }
         for marker in [
-            "BOOT_MODE: prod_microkernel_v2_phase2",
+            "BOOT_MODE: prod_microkernel_v2_phase3",
             "SHA256_NIST: OK",
             "TPM2_MMIO_UC: OK base=0xfed40000 pages=5",
             "PROD_SECRET_HYGIENE: OK",
             "PROD_HEARTBEAT: OK",
+            "PROD_NVME_LIVE: SKIPPED present=0",
             "PROD_FACTOTUM_CRYPTO: OK dev_io=1 rfc8439=1 ct16=1 nonce_mono=1 rfc7693_9106=1 slab64m=1",
             "PROD_LBA_WALL_COW: OK crc32=1 first=40960 last=65495 bad_writes_rej=9 bad_opcs_rej=4 vtd_asym=1 cow_powercut=1 clear_bytes=0",
             "PROD_TPM2_AEM: OK acpi=0 degraded_no_tpm=1 aem_verified=0 wire=1 policy_zero=1 rollback_blk=1",
-            "PROD_RING3_IPC_XSAVE: OK syscalls=13 ipc_sender=3 ipc_tag=0x51a0 ai_dev_denied=1 xmm_zero_leak=1 xmm_preserved=1 hid_lock_deny=1",
+            "PROD_RING3_IPC_XSAVE: OK syscalls=15 ipc_sender=3 ipc_tag=0x51a0 ai_dev_denied=1 xmm_zero_leak=1 xmm_preserved=1 hid_lock_deny=1",
             "PROD_DISPLAY_SPLIT: OK zero_copy_ro=1 wm_zero_px=1 ai_zero_px=1 clip_y36=1 dispsrv_magic=1",
             "PROD_RING3_CROSS_DOM_PF: OK vec=14 err=4 cr2=0x10000006000 dom4_withheld=1 dom0_ok=1 dom3_ok=1 dom6_ok=1",
             "PROD_RING3_WX_PF: OK vec=14 err=7 cr2=0x10000000000 dom5_withheld=1 displaygate_alive=1",
             "PROD_REVOKE_NONLEAKAGE: OK dom4_revoked=1 dom4_gen=2 hw_pml4_zero=1 factotum_if=1",
-            "=== CREATEOS MICROKERNEL V2 PHASE2 PROD COMPLETE ===",
+            "PROD_SUPER_L_DISPLAYGATE: OK lockart_dom2=1 kdf_pause=1 wm_ai_0px=1 dispsrv_crash_survived=1 super_l_gen=2 bar_preserved=1 ws_wiped=1",
+            "=== CREATEOS MICROKERNEL V2 PHASE3 PROD COMPLETE ===",
         ] {
             if !self.serial_diag.contains(marker) {
                 return Err(format!("PROD HOST ORACLE: missing marker `{marker}`"));
@@ -1566,6 +1579,7 @@ fn run_observer(lock:&ToolLock, out_dir:&Path, esp_subdir:&str, log_stem:&str,
         ecam_unmapped: false,
         cr2_unmapped: false,
         tpm2_mmio_uc_ok: false,
+        prod_fb_pixels: None,
         exceptions: Vec::new(),
         v1: None,
         serial_diag: String::new(),
@@ -1755,6 +1769,7 @@ fn run_observer(lock:&ToolLock, out_dir:&Path, esp_subdir:&str, log_stem:&str,
                 }
             }
             obs.tpm2_mmio_uc_ok = all_uc;
+            obs.prod_fb_pixels = read_prod_gop_super_l_pixels(&serial_log, &mut writer, &mut reader);
         }
         if matches!(esp_subdir, "esp" | "esp-v1-active" | "esp-v1l-active" | "esp-v1l-mixed" | "esp-v1l-flagship" | "esp-v1l-cache-fault") {
             let map = out_dir.join(format!("kernel-{esp_subdir}.map"));
@@ -3230,4 +3245,575 @@ fn finish14(obs: &HostQemuObservation, sent: u64, which: BlangMode) -> Result<()
             "blang ring3 fault vec=14 recovered withheld=1 stack={h}"
         )),
     }
+}
+
+/// Reads 4 live GOP framebuffer pixels via QMP `xp` at the frozen post-`Super+L` stop:
+///   `(12, 12)` TPM badge, `(200, 10)` TrustedBar bg, `(200, 35)` TrustedBar bottom rule,
+///   `(24, 48)` Studio's former tile position (must be synchronously wiped to `0x000A_0D12`!).
+fn read_prod_gop_super_l_pixels(
+    serial_log: &Path,
+    writer: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+) -> Option<[u32; 4]> {
+    let txt = fs::read_to_string(serial_log).ok()?;
+    let info_line = txt.lines().find(|l| l.starts_with("UEFI_INFO:"))?;
+    let fb_base = parse_hex_after(info_line, "fb=")?;
+    let res_tok = info_line
+        .split_ascii_whitespace()
+        .find_map(|w| w.strip_prefix("res="))?;
+    let (w_s, h_s) = res_tok.split_once('x')?;
+    let w = w_s.parse::<u64>().ok()?;
+    let h = h_s.parse::<u64>().ok()?;
+    if fb_base == 0 || w < 640 || h < 480 {
+        return None;
+    }
+    let coords: [(u64, u64); 4] = [(12, 12), (200, 10), (200, 35), (24, 48)];
+    let mut out = [0u32; 4];
+    for (i, &(x, y)) in coords.iter().enumerate() {
+        let addr = fb_base + (y * w + x) * 4;
+        let s = qmp_hmp(writer, reader, &format!("xp /1wx 0x{addr:x}")).ok()?;
+        let v = parse_xp_values(&s).into_iter().next()?;
+        out[i] = v as u32;
+    }
+    Some(out)
+}
+
+/// Independent Host Oracle `#23` report for Phase 3 Live PCIe NVMe Anti-Brick 4-Partition GPT CoW!
+#[derive(Debug, Clone)]
+pub struct ProdNvmeOracleReport {
+    pub r3_syscalls: usize,
+    pub r3_pfs: usize,
+    pub kstack_hwm: u64,
+    pub vtd_asym_slpt_ok: bool,
+    pub outside_wall_bit_exact: bool,
+    pub inside_wall_changed: bool,
+    pub zero_cleartext_on_disk: bool,
+    pub outside_sha_hex: String,
+    pub inside_sha_after_hex: String,
+}
+
+fn host_ieee_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// Builds a realistic 32 MiB (`65,536` × `512 B`) 4-partition Windows + CreateOS GPT disk image:
+///   - `LBA 0`: Protective MBR (`0x55AA`)
+///   - `LBA 1`: Primary GPT header (valid IEEE CRC32)
+///   - `LBA 2..=33`: 128 GPT partition entries (`P1` ESP `2048..=6143`, `P2` MSR `6144..=8191`,
+///     `P3` Windows NTFS `C:` `8192..=40959`, `P4` CreateOS Vault `40960..=65495`)
+///   - `P1`/`P2`/`P3` filled with deterministic non-zero canary patterns so ANY 1-bit stray write fails SHA-256!
+///   - `LBA 65503..=65534`: Backup GPT entries; `LBA 65535`: Backup GPT header (valid IEEE CRC32).
+fn build_prod_4part_gpt_disk_image() -> Vec<u8> {
+    const NSZE: usize = 65_536;
+    const VAULT_GUID: [u8; 16] = [
+        0x01, 0xA7, 0xE8, 0xC4, 0x2B, 0x5F, 0x19, 0x4D,
+        0x8A, 0x3C, 0x9E, 0x71, 0xB2, 0x04, 0xD8, 0x55,
+    ];
+    let mut disk = vec![0u8; NSZE * 512];
+    // Protective MBR signature
+    disk[510] = 0x55;
+    disk[511] = 0xAA;
+
+    let parts: [([u8; 16], u64, u64); 4] = [
+        ([0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B], 2048, 6143),
+        ([0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE], 6144, 8191),
+        ([0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7], 8192, 40959),
+        (VAULT_GUID, 40960, 65495),
+    ];
+    let mut entries = vec![0u8; 16_384];
+    for (p, &(tguid, first, last)) in parts.iter().enumerate() {
+        let base = p * 128;
+        entries[base..base + 16].copy_from_slice(&tguid);
+        for g in 0..16 {
+            entries[base + 16 + g] = (p as u8).wrapping_add(1).wrapping_add(g as u8);
+        }
+        entries[base + 32..base + 40].copy_from_slice(&first.to_le_bytes());
+        entries[base + 40..base + 48].copy_from_slice(&last.to_le_bytes());
+    }
+    let entries_crc = host_ieee_crc32(&entries);
+    let disk_guid: [u8; 16] = *b"DRIVE01_SAFEWALL";
+
+    let build_hdr = |my_lba: u64, alt_lba: u64, entry_lba: u64| -> [u8; 512] {
+        let mut h = [0u8; 512];
+        h[0..8].copy_from_slice(b"EFI PART");
+        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&my_lba.to_le_bytes());
+        h[32..40].copy_from_slice(&alt_lba.to_le_bytes());
+        h[40..48].copy_from_slice(&34u64.to_le_bytes());
+        h[48..56].copy_from_slice(&((NSZE as u64) - 34).to_le_bytes());
+        h[56..72].copy_from_slice(&disk_guid);
+        h[72..80].copy_from_slice(&entry_lba.to_le_bytes());
+        h[80..84].copy_from_slice(&128u32.to_le_bytes());
+        h[84..88].copy_from_slice(&128u32.to_le_bytes());
+        h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        let hcrc = host_ieee_crc32(&h[..92]);
+        h[16..20].copy_from_slice(&hcrc.to_le_bytes());
+        h
+    };
+
+    let pri_hdr = build_hdr(1, (NSZE as u64) - 1, 2);
+    let bak_hdr = build_hdr((NSZE as u64) - 1, 1, (NSZE as u64) - 33);
+
+    disk[512..1024].copy_from_slice(&pri_hdr);
+    disk[1024..1024 + 16_384].copy_from_slice(&entries);
+    disk[(NSZE - 33) * 512..(NSZE - 1) * 512].copy_from_slice(&entries);
+    disk[(NSZE - 1) * 512..NSZE * 512].copy_from_slice(&bak_hdr);
+
+    // Deterministic non-zero canary bytes across ESP, MSR, and Windows NTFS C: (`2048..=40959`)
+    let win_pat = b"WIN11_NTFS_C_CANARY_PROTECTED_BY_VERUS_LBAWALL__";
+    for lba in 2048usize..40960usize {
+        let off = lba * 512;
+        for b in 0..512 {
+            disk[off + b] = win_pat[(lba + b) % win_pat.len()] ^ ((lba >> 4) as u8);
+        }
+    }
+    disk
+}
+
+/// Host Oracle `#23` — Phase 3 Live PCIe NVMe 4-Partition GPT Anti-Brick CoW + Asymmetric Intel VT-d
+/// `DMAR1` SLPT (`RxInSlabs = WO 0x82`, `TxOutSlab = RO 0x81`, `ProtectedPool = P=0`)!
+///
+/// Boots the EXACT already-built `createos-prod.efi` against a live writable 32 MiB 4-partition GPT
+/// PCIe NVMe controller and independently proves from outside the guest:
+///   1. Live QMP asymmetric `DMAR1` SLPT (`Rx=WO 0x82`, `Tx=RO 0x81`, `ProtectedPool=P=0`, `20` S_RO pages, `FSTS=0`)
+///   2. Live QMP NVMe controller `CSTS.SHST == 2` clean shutdown + TPM2 MMIO UC + GOP pixels after `Super+L`
+///   3. Post-exit host SHA-256 over EVERY byte outside `[40960..=65495]` (MBR, Primary GPT, ESP, MSR,
+///      Windows `C:`, Backup GPT) is **100% bit-for-bit identical**!
+///   4. Vault partition `[40960..=65495]` bytes genuinely changed AND entire 32 MiB disk contains `0` cleartext!
+pub fn run_prod_phase3_nvme_oracle(
+    lock: &ToolLock,
+    out_dir: &Path,
+    prod_efi: &Path,
+    prod_map: &Path,
+) -> Result<ProdNvmeOracleReport, String> {
+    const VAULT_START_BYTE: usize = 40_960 * 512;
+    const VAULT_END_BYTE: usize = 65_496 * 512;
+
+    let esp_dir = out_dir.join("esp-prod-nvme");
+    let esp_boot = esp_dir.join("EFI").join("BOOT");
+    fs::create_dir_all(&esp_boot).map_err(|e| e.to_string())?;
+    fs::copy(prod_efi, esp_boot.join("BOOTX64.EFI"))
+        .map_err(|e| format!("Oracle #23 copy prod EFI: {e}"))?;
+
+    let raw_path = out_dir.join("prod-nvme-4part.raw");
+    let disk_before = build_prod_4part_gpt_disk_image();
+    let hash_outside = |d: &[u8]| -> [u8; 32] {
+        let mut h = crate::sha256::Sha256::new();
+        h.update(&d[..VAULT_START_BYTE]);
+        h.update(&d[VAULT_END_BYTE..]);
+        h.finalize()
+    };
+    let outside_sha_before = hash_outside(&disk_before);
+    let inside_sha_before = crate::sha256::sha256_bytes(&disk_before[VAULT_START_BYTE..VAULT_END_BYTE]);
+    fs::write(&raw_path, &disk_before)
+        .map_err(|e| format!("Oracle #23 write 32 MiB GPT image: {e}"))?;
+
+    let serial_log = out_dir.join("qemu-prod-phase3-nvme.log");
+    let int_log = out_dir.join("qemu-prod-phase3-nvme.int.log");
+    let _ = fs::remove_file(&serial_log);
+    let _ = fs::remove_file(&int_log);
+
+    let port = allocate_ephemeral_port()?;
+    let qmp_arg = format!("tcp:127.0.0.1:{port},server=on,wait=off");
+    let timeout = Duration::from_secs(45);
+
+    let mut child = Command::new(&lock.qemu_exe()?.path)
+        .args([
+            "-machine", "q35,kernel-irqchip=split",
+            "-device", "intel-iommu,aw-bits=48",
+            "-cpu", "max,phys-bits=36",
+            "-m", "256M",
+            "-drive", &format!("if=pflash,format=raw,readonly=on,file={}", lock.ovmf_fd()?.path.display()),
+            "-drive", &format!("format=raw,file=fat:rw:{}", esp_dir.display()),
+            "-drive", &format!("id=nvme0,if=none,format=raw,file={}", raw_path.display()),
+            "-device", "nvme,drive=nvme0,serial=CRPROD01,bus=pcie.0,addr=0x04",
+            "-serial", &format!("file:{}", serial_log.display()),
+            "-display", "none",
+            "-no-reboot",
+            "-no-shutdown",
+            "-d", "int",
+            "-D", &int_log.to_string_lossy(),
+            "-qmp", &qmp_arg,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Oracle #23 spawn QEMU: {e}"))?;
+
+    let start = Instant::now();
+    let mut stream_opt: Option<TcpStream> = None;
+    while start.elapsed() < Duration::from_secs(5) {
+        if let Ok(s) = TcpStream::connect_timeout(
+            &format!("127.0.0.1:{port}").parse().unwrap(),
+            Duration::from_millis(200),
+        ) {
+            stream_opt = Some(s);
+            break;
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(format!("Oracle #23 QEMU exited before QMP (status={st})"));
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    let mut writer = match stream_opt {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Oracle #23 QMP connect timeout".into());
+        }
+    };
+    let _ = writer.set_read_timeout(Some(timeout));
+    let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(writer.try_clone().map_err(|e| e.to_string())?);
+
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| format!("Oracle #23 QMP greeting: {e}"))?;
+    writer.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").map_err(|e| e.to_string())?;
+    line.clear();
+    reader.read_line(&mut line).map_err(|e| format!("Oracle #23 QMP cap ack: {e}"))?;
+
+    let mut shutdown_ok = false;
+    while start.elapsed() < timeout {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.contains("\"event\": \"SHUTDOWN\"") || line.contains("\"event\":\"SHUTDOWN\"") {
+                    shutdown_ok = line.contains("guest-shutdown");
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    println!(
+        "  QEMU esp-prod-nvme: launch to shutdown {}ms (guest_shutdown={shutdown_ok})",
+        start.elapsed().as_millis()
+    );
+
+    let frozen_res = if shutdown_ok {
+        let _ = writer.set_read_timeout(Some(Duration::from_secs(10)));
+        (|| -> Result<(), String> {
+            let regs = qmp_hmp(&mut writer, &mut reader, "info registers")?;
+            let cr0 = parse_hex_after(&regs, "CR0=").ok_or("Oracle #23 missing CR0")?;
+            let cr3 = parse_hex_after(&regs, "CR3=").ok_or("Oracle #23 missing CR3")?;
+            let cr4 = parse_hex_after(&regs, "CR4=").ok_or("Oracle #23 missing CR4")?;
+            let efer = parse_hex_after(&regs, "EFER=").ok_or("Oracle #23 missing EFER")?;
+            let (gdt_base, gdt_lim) = parse_desc_table(&regs, "GDT=").ok_or("Oracle #23 missing GDT")?;
+            let (idt_base, idt_lim) = parse_desc_table(&regs, "IDT=").ok_or("Oracle #23 missing IDT")?;
+
+            let cr0_req = (1u64 << 31) | (1u64 << 16) | (1u64 << 5) | 1u64;
+            let cr4_req = (1u64 << 21) | (1u64 << 20) | (1u64 << 18) | (1u64 << 11) | (1u64 << 5);
+            let cr4_forbid = (1u64 << 17) | (1u64 << 12) | (1u64 << 7);
+            let efer_req = (1u64 << 11) | (1u64 << 10) | (1u64 << 8);
+            if (cr0 & cr0_req) != cr0_req
+                || (cr4 & cr4_req) != cr4_req
+                || (cr4 & cr4_forbid) != 0
+                || (efer & efer_req) != efer_req
+                || (efer & 1) != 0
+                || gdt_lim != 0x37
+                || gdt_base == 0
+                || idt_lim != 0x0fff
+                || idt_base == 0
+            {
+                return Err(format!("Oracle #23 CPU seal fail CR0={cr0:#x} CR4={cr4:#x} EFER={efer:#x}"));
+            }
+            if !qmp_hmp(&mut writer, &mut reader, "gva2gpa 0xfed90000")?.contains("Unmapped")
+                || !qmp_hmp(&mut writer, &mut reader, "gva2gpa 0xe0000000")?.contains("Unmapped")
+            {
+                return Err("Oracle #23 DMAR or ECAM still mapped in active CR3".into());
+            }
+            let mut mem = |a: u64, n: usize, fmt: &str| -> Result<Vec<u64>, String> {
+                let v = parse_xp_values(&qmp_hmp(&mut writer, &mut reader, &format!("xp /{n}{fmt}x 0x{a:x}"))?);
+                if v.len() != n {
+                    return Err(format!("Oracle #23 short QMP read at {a:#x}"));
+                }
+                Ok(v)
+            };
+            let gsts = mem(0xfed9_001c, 1, "w")?[0] as u32;
+            let rtaddr = mem(0xfed9_0020, 1, "g")?[0];
+            let fsts = mem(0xfed9_0034, 1, "w")?[0] as u32;
+            let irta = mem(0xfed9_00b8, 1, "g")?[0];
+            if (gsts & 0xC780_0000) != 0xC700_0000 || (fsts & 0x7F) != 0 || (irta & 0xF) != 7 {
+                return Err(format!("Oracle #23 VT-d GSTS={gsts:#x} FSTS={fsts:#x} IRTA={irta:#x}"));
+            }
+            let irt_entries = mem(irta & !0xFFFu64, 512, "g")?;
+            if !irt_entries.iter().all(|&x| x == 0) {
+                return Err("Oracle #23 non-empty IRT".into());
+            }
+
+            // Check NVMe PCI BAR0 & clean shutdown `SHST == 2` (`CSTS & 0xC == 8`)
+            let cfg = 0xe000_0000u64 + (0x20u64 << 12);
+            let pci_d = mem(cfg, 6, "w")?;
+            if (pci_d[2] >> 8) != 0x010802 || (pci_d[1] & 0x507) != 0x406 {
+                return Err(format!("Oracle #23 NVMe PCI config {pci_d:x?}"));
+            }
+            let bar0 = (pci_d[4] & !15) | (pci_d[5] << 32);
+            let csts = mem(bar0 + 0x1c, 1, "w")?[0];
+            let cc = mem(bar0 + 0x14, 1, "w")?[0];
+            if (csts & 0xC) != 8 || (cc & 0xC001) != 0x4001 {
+                return Err(format!("Oracle #23 NVMe not cleanly shut down CC={cc:#x} CSTS={csts:#x}"));
+            }
+
+            // Walk live Asymmetric DMAR1 SLPT via QMP `xp` + `prod_map` relocation!
+            let map = fs::read_to_string(prod_map).map_err(|e| e.to_string())?;
+            let sym = |key: &str| -> Result<u64, String> {
+                let tail = format!("{}{key}", key.len());
+                let mut hits = map.lines().filter_map(|l| {
+                    let mut f = l.split_whitespace();
+                    f.next()?;
+                    let s = f.next()?.split('.').next()?;
+                    if s != key && !(s.starts_with("_R") && s.ends_with(&tail)) {
+                        return None;
+                    }
+                    u64::from_str_radix(f.next()?, 16).ok()
+                });
+                match (hits.next(), hits.next()) {
+                    (Some(a), None) => Ok(a),
+                    _ => Err(format!("Oracle #23 map symbol `{key}` ambiguous/missing")),
+                }
+            };
+            let gdt_sym = sym("KPTI_GDT_PAGE")?;
+            let lookup = |key: &str| -> Result<u64, String> {
+                let p = sym(key)?.wrapping_sub(gdt_sym).wrapping_add(gdt_base);
+                if p < 0x10_0000 || (p & !PA) != 0 {
+                    return Err(format!("Oracle #23 bad relocated VA `{key}`={p:#x}"));
+                }
+                Ok(p)
+            };
+            let root = lookup("VTD_NVME_ROOT")?;
+            let ctx = lookup("VTD_NVME_CTX")?;
+            let l4 = lookup("SLPT_L4")?;
+            let l3 = lookup("SLPT_L3")?;
+            let l2 = lookup("SLPT_L2")?;
+            let l1 = lookup("SLPT_L1")?;
+            if rtaddr != root {
+                return Err(format!("Oracle #23 RTADDR={rtaddr:#x} != VTD_NVME_ROOT={root:#x}"));
+            }
+            // Verify all 20 VT-d pages are sealed S_RO (XD|1) in active Kernel CR3!
+            let mut vtd_pages = vec![root, ctx, l4, l3, l2, l2 + 4096, l1];
+            for s in [
+                "VTD_ROOT_TABLE", "VTD_IRT_TABLE", "VTD_IGPU_ROOT", "VTD_IGPU_CTX",
+                "VTD_IGPU_SLPT_L4", "VTD_IGPU_SLPT_L3", "VTD_IQ0_PAGE", "VTD_IQ1_PAGE", "VTD_QI_STATUS",
+            ] {
+                vtd_pages.push(lookup(s)?);
+            }
+            let igpu_l2 = lookup("VTD_IGPU_SLPT_L2")?;
+            for j in 0..4u64 {
+                vtd_pages.push(igpu_l2 + j * 4096);
+            }
+            vtd_pages.sort_unstable();
+            vtd_pages.dedup();
+            if vtd_pages.len() != 20 {
+                return Err("Oracle #23 VT-d 20-page count mismatch".into());
+            }
+            for p in vtd_pages {
+                let mut t = cr3 & PA;
+                for shift in [39, 30, 21] {
+                    let w = mem(t + ((p >> shift) & 511) * 8, 1, "g")?[0];
+                    if (w & !PA & !0x20) != 3 || (w & PA) == 0 {
+                        return Err(format!("Oracle #23 bad KPT link for VT-d page {p:#x}"));
+                    }
+                    t = w & PA;
+                }
+                let leaf = mem(t + ((p >> 12) & 511) * 8, 1, "g")?[0];
+                if (leaf & !0x60) != (p | XD | 1) {
+                    return Err(format!("Oracle #23 VT-d page {p:#x} not sealed S_RO: {leaf:#x}"));
+                }
+            }
+            // Verify Root/Context/L4/L3/L1 and ASYMMETRIC L2 (`Rx=WO 0x82`, `Tx=RO 0x81`, `ProtectedPool=0`)!
+            let mut expected = vec![0u64; 512];
+            expected[0] = ctx | 1;
+            if mem(root, 512, "g")? != expected {
+                return Err("Oracle #23 VTD_NVME_ROOT mismatch".into());
+            }
+            expected[0] = 0;
+            let ct = mem(ctx, 512, "g")?;
+            let aw = ct[65] & 7;
+            if aw != 2 {
+                return Err(format!("Oracle #23 bad context AW={aw}"));
+            }
+            expected[64] = l4 | 1;
+            expected[65] = 0x200 | aw;
+            if ct != expected {
+                return Err("Oracle #23 VTD_NVME_CTX mismatch".into());
+            }
+            expected.fill(0);
+            expected[0] = l3 | 3;
+            if mem(l4, 512, "g")? != expected {
+                return Err("Oracle #23 SLPT_L4 mismatch".into());
+            }
+            let leaves_l1 = mem(l1, 512, "g")?;
+            let base = leaves_l1[0] & PA;
+            const TWO_M: u64 = 2 * 1024 * 1024;
+            if base < TWO_M || (base % TWO_M) != 0 || base + 32 * 1024 * 1024 > 256 * 1024 * 1024 {
+                return Err(format!("Oracle #23 bad pool base {base:#x}"));
+            }
+            for j in 0..512usize {
+                let w = if j > 20 {
+                    0
+                } else {
+                    (base + j as u64 * 4096) | if matches!(j, 1 | 3 | 20) { 2 } else { 1 }
+                };
+                if leaves_l1[j] != w {
+                    return Err(format!("Oracle #23 SLPT_L1 leaf/guard mismatch at {j}"));
+                }
+            }
+            expected.fill(0);
+            expected[(base >> 30) as usize] = l2 | 3;
+            if mem(l3, 512, "g")? != expected {
+                return Err("Oracle #23 SLPT_L3 mismatch".into());
+            }
+            expected.fill(0);
+            let first = (base >> 21) as usize;
+            expected[first] = l1 | 3;
+            // Asymmetric DMAR1 SLPT: RxInSlabs (`1..=3`) = WO (`0x82` = 130); TxOutSlab (`4`) = RO (`0x81` = 129)!
+            for i in 1..=3usize {
+                expected[first + i] = (base + i as u64 * TWO_M) | 130;
+            }
+            expected[first + 4] = (base + 4 * TWO_M) | 129;
+            if mem(l2, 512, "g")? != expected || mem(l2 + 4096, 512, "g")?.iter().any(|&v| v != 0) {
+                return Err("Oracle #23 ASYMMETRIC SLPT_L2 mismatch (Rx!=WO or Tx!=RO or ProtectedPool!=0)!".into());
+            }
+
+            // Walk active Kernel CR3 for 5 TPM2 MMIO UC pages + check live GOP pixels after `Super+L`!
+            for loc in 0u64..5 {
+                let va = 0xFED4_0000u64 + loc * 4096;
+                let mut t = cr3 & PA;
+                for shift in [39u64, 30, 21] {
+                    let e = mem(t + ((va >> shift) & 511) * 8, 1, "g")?[0];
+                    if (e & 1) == 0 || (e & 0x80) != 0 || (e & PA) == 0 {
+                        return Err("Oracle #23 TPM2 UC walk link fail".into());
+                    }
+                    t = e & PA;
+                }
+                let leaf = mem(t + ((va >> 12) & 511) * 8, 1, "g")?[0];
+                if (leaf & !0x60) != (va | XD | 0x1B) {
+                    return Err("Oracle #23 TPM2 UC leaf fail".into());
+                }
+            }
+            let want_px = [0x00D8_962Eu32, 0x0011_161Cu32, 0x002B_3746u32, 0x000A_0D12u32];
+            let got_px = read_prod_gop_super_l_pixels(&serial_log, &mut writer, &mut reader);
+            if got_px != Some(want_px) {
+                return Err(format!("Oracle #23 GOP pixels mismatch: got {got_px:08x?}, want {want_px:08x?}"));
+            }
+            println!(
+                "  [QMP #23] ASYMMETRIC DMAR1 SLPT verified: RTADDR={root:#x} Rx(1..3)=WO(0x82) Tx(4)=RO(0x81) ProtectedPool=P0 S_RO=20 FSTS={fsts:#x} NVMe_SHST=2 GOP_SuperL=OK"
+            );
+            Ok(())
+        })()
+    } else {
+        Err("Oracle #23 missing genuine QMP guest-shutdown event".into())
+    };
+
+    if shutdown_ok {
+        let _ = writer.write_all(b"{\"execute\":\"quit\"}\n");
+    } else {
+        let _ = child.kill();
+    }
+    drop(reader);
+    drop(writer);
+
+    let mut clean_exit = false;
+    let ws = Instant::now();
+    while ws.elapsed() < Duration::from_secs(5) {
+        if let Ok(Some(st)) = child.try_wait() {
+            clean_exit = st.code() == Some(0);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    if !clean_exit {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let serial = fs::read_to_string(&serial_log).unwrap_or_default();
+    if let Err(e) = frozen_res {
+        return Err(format!("{e}\n{serial}"));
+    }
+    if !clean_exit {
+        return Err(format!("Oracle #23 QEMU non-zero exit\n{serial}"));
+    }
+
+    // Independent Host Post-Exit Disk Integrity & Zero-Cleartext Forensics over ALL 32 MiB!
+    let disk_after = fs::read(&raw_path).map_err(|e| format!("Oracle #23 read disk_after: {e}"))?;
+    if disk_after.len() != disk_before.len() {
+        return Err("Oracle #23 NVMe image size changed!".into());
+    }
+    let outside_sha_after = hash_outside(&disk_after);
+    let inside_sha_after = crate::sha256::sha256_bytes(&disk_after[VAULT_START_BYTE..VAULT_END_BYTE]);
+    let outside_wall_bit_exact = outside_sha_after == outside_sha_before;
+    let inside_wall_changed = inside_sha_after != inside_sha_before;
+    let needle = b"FACTOTUM_VMK_VAULT_SECRET_PAYLOAD_V2";
+    let needle_short = b"FACTOTUM";
+    let zero_cleartext_on_disk = !disk_after.windows(needle.len()).any(|w| w == needle)
+        && !disk_after.windows(needle_short.len()).any(|w| w == needle_short);
+
+    if !outside_wall_bit_exact {
+        return Err("Oracle #23 ANTI-BRICK VIOLATION: bytes OUTSIDE [40960..=65495] changed on disk!".into());
+    }
+    if !inside_wall_changed {
+        return Err("Oracle #23 NO-OP VIOLATION: bytes INSIDE [40960..=65495] did NOT change!".into());
+    }
+    if !zero_cleartext_on_disk {
+        return Err("Oracle #23 CLEARTEXT LEAK: secret payload plaintext found on raw NVMe image!".into());
+    }
+
+    // Verify TCG `-d int` & serial receipts
+    let int_txt = fs::read_to_string(&int_log).unwrap_or_default();
+    let exceptions = parse_tcg_int_log(&int_txt)?;
+    let r0_faults = exceptions.iter().filter(|e| e.cpl == 0 && e.vec < 32).count();
+    let r3_syscalls = exceptions.iter().filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80).count();
+    let r3_pfs = exceptions.iter().filter(|e| e.cpl == 3 && e.vec == 14).count();
+    if r0_faults != 0 || r3_syscalls < 16 || r3_pfs != 2 {
+        return Err(format!("Oracle #23 TCG counts bad: r0_faults={r0_faults} r3_syscalls={r3_syscalls} r3_pfs={r3_pfs}\n{serial}"));
+    }
+    if serial.contains("FATAL") || serial.contains("PANIC") {
+        return Err(format!("Oracle #23 serial FATAL/PANIC:\n{serial}"));
+    }
+    for marker in [
+        "BOOT_MODE: prod_microkernel_v2_phase3",
+        "PROD_NVME_LIVE: OK nsze=65536 first=40960 last=65495 bad_writes_rej=9 bad_opcs_rej=4 flushes=2 cow_write=1 readback_ok=1 tx_scrub=1 shdn_ok=1 unsafe_shdn=0",
+        "PROD_SUPER_L_DISPLAYGATE: OK lockart_dom2=1 kdf_pause=1 wm_ai_0px=1 dispsrv_crash_survived=1 super_l_gen=2 bar_preserved=1 ws_wiped=1",
+        "vtd_ro=20 xsave_ro=1 kpt_upper_ro=39",
+        "=== CREATEOS MICROKERNEL V2 PHASE3 PROD COMPLETE ===",
+    ] {
+        if !serial.contains(marker) {
+            return Err(format!("Oracle #23 missing marker `{marker}`\n{serial}"));
+        }
+    }
+    let kstack_hwm = serial
+        .lines()
+        .find_map(|s| s.strip_prefix("PROD_KSTACK_HWM: ")?.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if !(1..=8600).contains(&kstack_hwm) {
+        return Err(format!("Oracle #23 invalid PROD_KSTACK_HWM={kstack_hwm}\n{serial}"));
+    }
+
+    Ok(ProdNvmeOracleReport {
+        r3_syscalls,
+        r3_pfs,
+        kstack_hwm,
+        vtd_asym_slpt_ok: true,
+        outside_wall_bit_exact,
+        inside_wall_changed,
+        zero_cleartext_on_disk,
+        outside_sha_hex: crate::sha256::to_hex(&outside_sha_after),
+        inside_sha_after_hex: crate::sha256::to_hex(&inside_sha_after),
+    })
 }

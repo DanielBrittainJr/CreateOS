@@ -36,6 +36,9 @@ struct ProdVaultWorkspace {
     lba_bak: [u8; 512],
     data_slot0: [u8; 4096],
     data_slot1: [u8; 4096],
+    sb_a_buf: [u8; 56],
+    sb_b_buf: [u8; 56],
+    sb_bad_buf: [u8; 56],
 }
 
 struct ProdVaultCell {
@@ -55,6 +58,9 @@ static PROD_VAULT_WORK: ProdVaultCell = ProdVaultCell {
         lba_bak: [0u8; 512],
         data_slot0: [0u8; 4096],
         data_slot1: [0u8; 4096],
+        sb_a_buf: [0u8; 56],
+        sb_b_buf: [0u8; 56],
+        sb_bad_buf: [0u8; 56],
     }),
 };
 
@@ -174,7 +180,7 @@ fn build_realistic_4part_gpt(ws: &mut ProdVaultWorkspace, nsze: u64) {
 }
 
 #[inline(never)]
-pub(crate) unsafe fn run_prod_vault_probe() -> ProdVaultProbeReport {
+unsafe fn run_prod_vault_probe_inner() -> ProdVaultProbeReport {
     let ws = &mut *PROD_VAULT_WORK.inner.get();
     let ws_ptr = (ws as *mut ProdVaultWorkspace) as *mut u8;
     let ws_len = core::mem::size_of::<ProdVaultWorkspace>();
@@ -383,14 +389,14 @@ pub(crate) unsafe fn run_prod_vault_probe() -> ProdVaultProbeReport {
                         nonce_counter: 3,
                         root_tag: tag,
                     };
-                    let enc_a = encode_superblock(&sb_a);
-                    let enc_b = encode_superblock(&sb_b);
-                    let mut bad_b = enc_b;
-                    bad_b[20] ^= 0xFF; // Simulated torn/corrupt SB_B write during power cut!
+                    ws.sb_a_buf = encode_superblock(&sb_a);
+                    ws.sb_b_buf = encode_superblock(&sb_b);
+                    ws.sb_bad_buf = ws.sb_b_buf;
+                    ws.sb_bad_buf[20] ^= 0xFF; // Simulated torn/corrupt SB_B write during power cut!
 
-                    let dec_a = decode_superblock_checked(&enc_a);
-                    let dec_b_bad = decode_superblock_checked(&bad_b);
-                    let dec_b_ok = decode_superblock_checked(&enc_b);
+                    let dec_a = decode_superblock_checked(&ws.sb_a_buf);
+                    let dec_b_bad = decode_superblock_checked(&ws.sb_bad_buf);
+                    let dec_b_ok = decode_superblock_checked(&ws.sb_b_buf);
 
                     // Power-cut BEFORE SB_B flush -> recovers SB_A (epoch 1)
                     let cut_before = pick_active_superblock(dec_a, dec_b_bad, 1);
@@ -414,10 +420,9 @@ pub(crate) unsafe fn run_prod_vault_probe() -> ProdVaultProbeReport {
         }
     }
 
-    // Scrub 100% of static off-stack vault workspace + cache lines + callee stack!
+    // Scrub 100% of static off-stack vault workspace + cache lines!
     hal_explicit_zero(ws_ptr, ws_len);
     clflush_range(ws_ptr as u64, ws_len);
-    hal_scrub_stack_below();
 
     ProdVaultProbeReport {
         rfc8439_kat_ok,
@@ -435,4 +440,14 @@ pub(crate) unsafe fn run_prod_vault_probe() -> ProdVaultProbeReport {
         cow_powercut_ok,
         ciphertext_zero_cleartext,
     }
+}
+
+/// Top-level vault probe wrapper: runs `run_prod_vault_probe_inner` first so its stack frame is
+/// popped BEFORE `hal_scrub_stack_below()` allocates its `3,072 B` scrub window (cutting peak
+/// `PROD_KSTACK_HWM` by >2 KiB while scrubbing the entire dead callee stack!).
+#[inline(never)]
+pub(crate) unsafe fn run_prod_vault_probe() -> ProdVaultProbeReport {
+    let rep = run_prod_vault_probe_inner();
+    hal_scrub_stack_below();
+    rep
 }

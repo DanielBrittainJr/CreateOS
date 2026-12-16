@@ -43,6 +43,10 @@ use nuc_policy_v2::{
 use nuc_syscall_v2::{
     NucleusState, SYS_HID_POLL, SYS_MEMBRANE_OP, SYS_SURFACE_COMMIT, SYS_YIELD_BEAT,
 };
+use prod_display_v2::{
+    DisplayGateState, DisplayMode, DisplayRect, DOM_AI_CLERK, DOM_DISPLAY_GATE, DOM_DISPLAY_SRV,
+    DOM_LOCKART, DOM_WM,
+};
 use tpm2_aem::AemStatus;
 
 const VEC_SYSCALL: u64 = 0x80;
@@ -55,8 +59,30 @@ const WM_LAYOUT_TAG: u64 = 0x4C41;
 const WM_LAYOUT_RECT: u64 = 0x0018_0030_0040_0040;
 const SURF_PIXEL_COLOR: u32 = 0x003B_D6A0;
 const SURF_MAGIC: u64 = 0x5355_5246_0000_0002;
+const LOCKART_PIXEL_COLOR: u32 = 0x0024_3C58;
+const WORKSPACE_WIPE_COLOR: u32 = 0x000A_0D12;
 
 static PROD_NUCLEUS: KCell<NucleusState> = KCell::new();
+static PROD_DISPLAY_GATE: KCell<DisplayGateState> = KCell::new();
+static PROD_DOM_REGS: KCell<[Option<ProdDomainRegs>; 7]> = KCell::new();
+
+/// Ring-3 machine code for `Dom 2` (`PART_LOCK_ART`, `Membrane 1`, `r8 = PROD_DATA_VA`):
+///   mov dword ptr [r8 + 64], 0x00243C58   // LockArt ambient tile pixel
+///   mov eax, 5 (SYS_HID_POLL); int 0x80   // Keyboard MUST be DENIED (0)!
+///   mov [r8], rax
+///   xor eax, eax (SYS_YIELD_BEAT); mov edi, 30; xor esi, esi; int 0x80
+///   ud2
+const DOM2_LOCKART_CODE: &[u8] = &[
+    0x41, 0xC7, 0x40, 0x40, 0x58, 0x3C, 0x24, 0x00,
+    0xB8, 0x05, 0x00, 0x00, 0x00,
+    0xCD, 0x80,
+    0x49, 0x89, 0x00,
+    0x31, 0xC0,
+    0xBF, 0x1E, 0x00, 0x00, 0x00,
+    0x31, 0xF6,
+    0xCD, 0x80,
+    0x0F, 0x0B,
+];
 
 /// Ring-3 machine code for `Dom 1` (`PART_FACTOTUM`, `r8 = PROD_DATA_VA`):
 ///   mov eax, 6 (SYS_DEV_IO); mov edi, 4 (cap_slot 4 = UserVolumeCap); mov esi, 0x5641; mov edx, 1; int 0x80
@@ -303,6 +329,10 @@ fn populate_prod_nucleus_manifests() {
     };
     install_prod_domain_manifest(1, &m1);
 
+    // Dom 2: LockArt (Membrane 1 pre-unlock visual sandbox — ZERO workspace/Factotum caps!)
+    let m2 = make_std_manifest(1, 1_000, 8, false);
+    install_prod_domain_manifest(2, &m2);
+
     // Dom 3: Studio (IPC -> Dom 4 AI Clerk in slot 4; IPC -> Dom 6 WM in slot 5)
     let mut m3 = make_std_manifest(1, 4_000, 12, false);
     m3.extra_caps[0] = CapSlot {
@@ -384,45 +414,62 @@ fn run_domain_until_yield_or_fault(
 }
 
 #[inline(never)]
+fn stage_prod_dom_slot(rt: &ProdRuntime, dom: usize, code: &[u8], map_priv: bool) {
+    let r = match rt.stage_prod_domain(dom, code, map_priv) {
+        Some(r) => r,
+        None => halt_with_fatal("FATAL: stage_prod_domain failed\n"),
+    };
+    PROD_DOM_REGS.with(|slot| {
+        if slot.is_none() {
+            *slot = Some([None, None, None, None, None, None, None]);
+        }
+        if let Some(arr) = slot.as_mut() {
+            arr[dom] = Some(r);
+        }
+    });
+}
+
+#[inline(never)]
+fn run_prod_dom_slot(rt: &ProdRuntime, dom: usize, max_steps: usize) -> (usize, u64, u64, u64) {
+    PROD_DOM_REGS.with(|slot| {
+        let arr = match slot.as_mut() {
+            Some(a) => a,
+            None => halt_with_fatal("FATAL: PROD_DOM_REGS uninitialized\n"),
+        };
+        let regs = match arr[dom].as_mut() {
+            Some(r) => r,
+            None => halt_with_fatal("FATAL: PROD_DOM_REGS slot uninitialized\n"),
+        };
+        let (sc, vec) = run_domain_until_yield_or_fault(rt, regs, max_steps);
+        (sc, vec, regs.trap_cr2(), regs.trap_err())
+    })
+}
+
+#[inline(never)]
 fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
     init_prod_nucleus_state();
     populate_prod_nucleus_manifests();
     rt.init_prod_domains();
 
-    // Stage all 5 live Ring-3 domains (Dom 1 Factotum, Dom 3 Studio, Dom 4 AI Clerk, Dom 5 DispSrv, Dom 6 WM)
-    let mut dom1 = match rt.stage_prod_domain(1, DOM1_FACTOTUM_CODE, true) {
-        Some(r) => r,
-        None => halt_with_fatal("FATAL: stage_prod_domain(1) failed\n"),
-    };
+    // Stage all 6 live Ring-3 domains into static `.bss` (`PROD_DOM_REGS`, zero stack bloat!):
+    //   Dom 1 Factotum, Dom 2 LockArt, Dom 3 Studio, Dom 4 AI Clerk, Dom 5 DispSrv, Dom 6 WM
+    stage_prod_dom_slot(rt, 1, DOM1_FACTOTUM_CODE, true);
     if !rt.write_prod_frame_u64(1, 3, 0, 0xFA07_0701_DEAD_BEEF) {
         halt_with_fatal("FATAL: failed seeding Dom 1 Factotum secret frame\n");
     }
-
-    let mut dom3 = match rt.stage_prod_domain(3, DOM3_STUDIO_CODE, false) {
-        Some(r) => r,
-        None => halt_with_fatal("FATAL: stage_prod_domain(3) failed\n"),
-    };
+    stage_prod_dom_slot(rt, 2, DOM2_LOCKART_CODE, false);
+    stage_prod_dom_slot(rt, 3, DOM3_STUDIO_CODE, false);
     if !rt.write_prod_frame_u64(3, 2, 0, STUDIO_XMM_LO)
         || !rt.write_prod_frame_u64(3, 2, 8, STUDIO_XMM_HI)
     {
         halt_with_fatal("FATAL: failed seeding Dom 3 XMM0 pattern\n");
     }
-
-    let mut dom4 = match rt.stage_prod_domain(4, DOM4_AI_CLERK_CODE, false) {
-        Some(r) => r,
-        None => halt_with_fatal("FATAL: stage_prod_domain(4) failed\n"),
-    };
-    let mut dom5 = match rt.stage_prod_domain(5, DOM5_DISPSRV_CODE, false) {
-        Some(r) => r,
-        None => halt_with_fatal("FATAL: stage_prod_domain(5) failed\n"),
-    };
-    let mut dom6 = match rt.stage_prod_domain(6, DOM6_WM_CODE, false) {
-        Some(r) => r,
-        None => halt_with_fatal("FATAL: stage_prod_domain(6) failed\n"),
-    };
+    stage_prod_dom_slot(rt, 4, DOM4_AI_CLERK_CODE, false);
+    stage_prod_dom_slot(rt, 5, DOM5_DISPSRV_CODE, false);
+    stage_prod_dom_slot(rt, 6, DOM6_WM_CODE, false);
 
     // --- 1. Ring-3 Factotum (`Dom 1`) Authorized `SYS_DEV_IO` + Crypto/TPM2/LBA-Wall/CoW Suite ---
-    let (sc1, v1) = run_domain_until_yield_or_fault(rt, &mut dom1, 6);
+    let (sc1, v1, _, _) = run_prod_dom_slot(rt, 1, 6);
     let d1_dev_ok = rt.read_prod_frame_u64(1, 2, 0).unwrap_or(0);
     let d1_dev_target = rt.read_prod_frame_u64(1, 2, 8).unwrap_or(0);
     if v1 != VEC_SYSCALL || sc1 != 2 || d1_dev_ok != 1 || d1_dev_target != 1 {
@@ -466,8 +513,70 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
     log_dec(trep.aem_verified as u64);
     log_str(" wire=1 policy_zero=1 rollback_blk=1\n");
 
+    // --- 1b. Phase 3 Layer-0 `DisplayGate` + Ring-3 `Dom 2` (`LockArt`, `Membrane 1`) ---
+    let sw = rt.info().gop.h_res;
+    let sh = rt.info().gop.v_res;
+    let lock_card = PROD_DISPLAY_GATE.with(|slot| {
+        let dg = match DisplayGateState::new(sw, sh, trep.aem_verified) {
+            Some(s) => s,
+            None => halt_with_fatal("FATAL: DisplayGateState::new failed\n"),
+        };
+        let card = dg.lock_card();
+        *slot = Some(dg);
+        card
+    });
+    if !rt.draw_prod_lock_surface_and_bar(lock_card, trep.aem_verified) {
+        halt_with_fatal("FATAL: draw_prod_lock_surface_and_bar failed\n");
+    }
+    // Run Ring-3 Dom 2 (`LockArt`) while trusted_path_lock == true -> keyboard MUST be denied!
+    PROD_NUCLEUS.with(|slot| {
+        if let Some(ns) = slot.as_mut() {
+            ns.set_trusted_path_lock(true);
+        }
+    });
+    let (sc2, v2, _, _) = run_prod_dom_slot(rt, 2, 6);
+    PROD_NUCLEUS.with(|slot| {
+        if let Some(ns) = slot.as_mut() {
+            ns.set_trusted_path_lock(false);
+        }
+    });
+    let d2_hid_denied = rt.read_prod_frame_u64(2, 2, 0).unwrap_or(1) == 0;
+    let d2_pix = (rt.read_prod_frame_u64(2, 2, 64).unwrap_or(0) & 0xFFFF_FFFF) as u32;
+    let lockart_tile = DisplayRect { x: 24, y: 60, w: 64, h: 64 };
+    let lockart_checks_ok = PROD_DISPLAY_GATE.with(|slot| {
+        let dg = match slot.as_mut() {
+            Some(s) => s,
+            None => return false,
+        };
+        let bar_overlap_rej = !dg.admit_ring3_present(DOM_LOCKART, DisplayRect { x: 16, y: 0, w: 64, h: 48 });
+        let card_overlap_rej = !dg.admit_ring3_present(DOM_LOCKART, lock_card);
+        let dispsrv_locked_rej = !dg.admit_ring3_present(DOM_DISPLAY_SRV, lockart_tile);
+        let kbd_policy_ok = dg.can_deliver_kbd(DOM_DISPLAY_GATE) && !dg.can_deliver_kbd(DOM_LOCKART) && !dg.can_deliver_kbd(DOM_AI_CLERK);
+        let ptr_ok = dg.route_lockart_pointer(30, 80).is_some()
+            && dg.route_lockart_pointer(30, 10).is_none()
+            && dg.route_lockart_pointer(lock_card.x + 8, lock_card.y + 8).is_none();
+        let tile_admitted = dg.admit_ring3_present(DOM_LOCKART, lockart_tile);
+        let kdf_paused = dg.begin_kdf()
+            && !dg.admit_ring3_present(DOM_LOCKART, lockart_tile)
+            && dg.route_lockart_pointer(30, 80).is_none();
+        let unlocked = dg.complete_unlock(true)
+            && dg.mode() == DisplayMode::Unlocked
+            && dg.lockart_gen() == 2
+            && !dg.lockart_active()
+            && dg.session_active()
+            && dg.wm_pixel_caps_mask() == 0
+            && dg.ai_pixel_caps_mask() == 0;
+        let wm_ai_layout_ok = dg.admit_layout_proposal(DOM_WM, lockart_tile)
+            && dg.admit_layout_proposal(DOM_AI_CLERK, lockart_tile)
+            && !dg.admit_layout_proposal(DOM_AI_CLERK, DisplayRect { x: 0, y: 0, w: 64, h: 40 });
+        bar_overlap_rej && card_overlap_rej && dispsrv_locked_rej && kbd_policy_ok && ptr_ok && tile_admitted && kdf_paused && unlocked && wm_ai_layout_ok
+    });
+    if v2 != VEC_SYSCALL || sc2 != 2 || !d2_hid_denied || d2_pix != LOCKART_PIXEL_COLOR || !lockart_checks_ok || !rt.present_prod_rect_clipped(2, lockart_tile) {
+        halt_with_fatal("FATAL: Phase 3 Dom 2 LockArt or DisplayGate policy check failed\n");
+    }
+
     // --- 2. Dom 3 (`Studio`) Quantum 1 -> IPC to Dom 4 (`AI Clerk`) + Layout IPC to Dom 6 (`WM`) ---
-    let (sc3a, v3a) = run_domain_until_yield_or_fault(rt, &mut dom3, 8);
+    let (sc3a, v3a, _, _) = run_prod_dom_slot(rt, 3, 8);
     let d3_send_ai = rt.read_prod_frame_u64(3, 2, 32).unwrap_or(0);
     let d3_send_wm = rt.read_prod_frame_u64(3, 2, 40).unwrap_or(0);
     if v3a != VEC_SYSCALL || sc3a != 3 || d3_send_ai != 1 || d3_send_wm != 1 {
@@ -475,7 +584,7 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
     }
 
     // --- 3. Dom 4 (`AI Clerk`): XSAVE zero-leak, IPC recv, forbidden `SYS_DEV_IO` denied! ---
-    let (sc4a, v4a) = run_domain_until_yield_or_fault(rt, &mut dom4, 8);
+    let (sc4a, v4a, _, _) = run_prod_dom_slot(rt, 4, 8);
     let d4_xmm_lo = rt.read_prod_frame_u64(4, 2, 0).unwrap_or(1);
     let d4_xmm_hi = rt.read_prod_frame_u64(4, 2, 8).unwrap_or(1);
     let d4_ipc_ok = rt.read_prod_frame_u64(4, 2, 16).unwrap_or(0);
@@ -497,7 +606,7 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
     }
 
     // --- 4. Dom 6 (`WM` — Zero-Pixel-Read!): Layout metadata IPC recv + 0 pixel mappings in CR3! ---
-    let (sc6, v6) = run_domain_until_yield_or_fault(rt, &mut dom6, 6);
+    let (sc6, v6, _, _) = run_prod_dom_slot(rt, 6, 6);
     let d6_ipc_ok = rt.read_prod_frame_u64(6, 2, 0).unwrap_or(0);
     let d6_sender = rt.read_prod_frame_u64(6, 2, 8).unwrap_or(0);
     let d6_tag = rt.read_prod_frame_u64(6, 2, 16).unwrap_or(0);
@@ -530,7 +639,7 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
         ns.set_trusted_path_lock(true);
         ns.dispatch_syscall(0, SYS_HID_POLL, 0, 0, 0, 0, None).ok
     });
-    let (sc3b, v3b) = run_domain_until_yield_or_fault(rt, &mut dom3, 8);
+    let (sc3b, v3b, _, _) = run_prod_dom_slot(rt, 3, 8);
     PROD_NUCLEUS.with(|slot| {
         if let Some(ns) = slot.as_mut() {
             ns.set_trusted_path_lock(false);
@@ -549,11 +658,11 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
         halt_with_fatal("FATAL: Phase 2 Dom 3 XSAVE / locked SYS_HID_POLL deny / SYS_SURFACE_COMMIT failed\n");
     }
     log_str("PROD_RING3_IPC_XSAVE: OK syscalls=");
-    log_dec((sc1 + sc3a + sc4a + sc6 + sc3b) as u64);
+    log_dec((sc1 + sc2 + sc3a + sc4a + sc6 + sc3b) as u64);
     log_str(" ipc_sender=3 ipc_tag=0x51a0 ai_dev_denied=1 xmm_zero_leak=1 xmm_preserved=1 hid_lock_deny=1\n");
 
     // --- 6. Ring-3 `DisplayServer` (`Dom 5`) Quantum 1: Zero-Copy Surface Read + Layer-0 Clipped Present ---
-    let (sc5a, v5a) = run_domain_until_yield_or_fault(rt, &mut dom5, 6);
+    let (sc5a, v5a, _, _) = run_prod_dom_slot(rt, 5, 6);
     let d5_pix = (rt.read_prod_frame_u64(5, 2, 0).unwrap_or(0) & 0xFFFF_FFFF) as u32;
     let d5_magic = rt.read_prod_frame_u64(5, 2, 8).unwrap_or(0);
     let disp_present_ok = rt.present_prod_surface_below_bar(3);
@@ -568,8 +677,8 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
     log_str("PROD_DISPLAY_SPLIT: OK zero_copy_ro=1 wm_zero_px=1 ai_zero_px=1 clip_y36=1 dispsrv_magic=1\n");
 
     // --- 7. Dom 4 Hostile Cross-Domain Read -> Genuine CPL=3 `#PF` (`err=4, cr2=0x100_0000_6000`) ---
-    let (_, v4_fault) = run_domain_until_yield_or_fault(rt, &mut dom4, 4);
-    if v4_fault != VEC_PF || dom4.trap_cr2() != PROD_PRIV_VA || dom4.trap_err() != 4 {
+    let (_, v4_fault, d4_cr2, d4_err) = run_prod_dom_slot(rt, 4, 4);
+    if v4_fault != VEC_PF || d4_cr2 != PROD_PRIV_VA || d4_err != 4 {
         halt_with_fatal("FATAL: Phase 2 Dom 4 cross-domain #PF mismatch\n");
     }
     let (d4_withheld, d0_withheld, d3_withheld, d6_withheld) = PROD_NUCLEUS.with(|slot| {
@@ -584,12 +693,12 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
         halt_with_fatal("FATAL: Phase 2 Dom 4 fault quarantine state invalid\n");
     }
     log_str("PROD_RING3_CROSS_DOM_PF: OK vec=14 err=4 cr2=");
-    log_hex(dom4.trap_cr2());
+    log_hex(d4_cr2);
     log_str(" dom4_withheld=1 dom0_ok=1 dom3_ok=1 dom6_ok=1\n");
 
     // --- 8. Dom 5 (`DisplayServer`) Crash Survival (`W^X` `#PF err=7, cr2=0x100_0000_0000`)! ---
-    let (_, v5_fault) = run_domain_until_yield_or_fault(rt, &mut dom5, 4);
-    if v5_fault != VEC_PF || dom5.trap_cr2() != PROD_CODE_VA || dom5.trap_err() != 7 {
+    let (_, v5_fault, d5_cr2, d5_err) = run_prod_dom_slot(rt, 5, 4);
+    if v5_fault != VEC_PF || d5_cr2 != PROD_CODE_VA || d5_err != 7 {
         halt_with_fatal("FATAL: Phase 2 Dom 5 DisplayServer W^X crash #PF mismatch\n");
     }
     let (d5_withheld, d0_alive, d3_alive, d6_alive) = PROD_NUCLEUS.with(|slot| {
@@ -604,7 +713,7 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
         halt_with_fatal("FATAL: Phase 2 DisplayServer crash survival state invalid\n");
     }
     log_str("PROD_RING3_WX_PF: OK vec=14 err=7 cr2=");
-    log_hex(dom5.trap_cr2());
+    log_hex(d5_cr2);
     log_str(" dom5_withheld=1 displaygate_alive=1\n");
 
     // --- 9. Synchronous `H1`–`H6` Barrier Revocation (`Dom 4`) + Factotum Nonleakage Step ---
@@ -629,11 +738,50 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) {
         halt_with_fatal("FATAL: Phase 2 barrier revocation or Factotum nonleakage check failed\n");
     }
     log_str("PROD_REVOKE_NONLEAKAGE: OK dom4_revoked=1 dom4_gen=2 hw_pml4_zero=1 factotum_if=1\n");
+
+    // --- 10. Phase 3 Unconditional `Super+L` Lock Barrier (Survives `DisplayServer` Crash!) ---
+    // Repaint canonical Layer-0 36 px TrustedBar + workspace tile, mark Dom 5 crashed, then execute
+    // physical `Super+L` barrier which wipes 100% of `y >= 36` while preserving `0..36` TrustedBar!
+    if !rt.draw_prod_lock_surface_and_bar(lock_card, trep.aem_verified)
+        || !rt.present_prod_surface_below_bar(3)
+    {
+        halt_with_fatal("FATAL: Phase 3 pre-Super+L display setup failed\n");
+    }
+    let session_gen_before = PROD_DISPLAY_GATE.with(|slot| {
+        let dg = match slot.as_mut() {
+            Some(s) => s,
+            None => halt_with_fatal("FATAL: PROD_DISPLAY_GATE uninitialized\n"),
+        };
+        dg.report_dispsrv_crash();
+        if dg.admit_ring3_present(DOM_DISPLAY_SRV, DisplayRect { x: 24, y: 48, w: 64, h: 64 }) {
+            halt_with_fatal("FATAL: crashed DisplayServer still admitted\n");
+        }
+        dg.session_gen()
+    });
+    let lock_receipt = match rt.execute_prod_super_l_lock_barrier(session_gen_before, WORKSPACE_WIPE_COLOR) {
+        Some(r) => r,
+        None => halt_with_fatal("FATAL: execute_prod_super_l_lock_barrier failed\n"),
+    };
+    let (super_l_ok, next_gen) = PROD_DISPLAY_GATE.with(|slot| {
+        let dg = match slot.as_mut() {
+            Some(s) => s,
+            None => halt_with_fatal("FATAL: PROD_DISPLAY_GATE uninitialized\n"),
+        };
+        let ok = dg.super_l_lock(lock_receipt);
+        let ok2 = ok && dg.mode() == DisplayMode::Locked && !dg.session_active() && dg.lockart_active();
+        (ok2, dg.session_gen())
+    });
+    if !super_l_ok || next_gen != 2 {
+        halt_with_fatal("FATAL: Phase 3 Super+L DisplayGate state transition failed\n");
+    }
+    log_str("PROD_SUPER_L_DISPLAYGATE: OK lockart_dom2=1 kdf_pause=1 wm_ai_0px=1 dispsrv_crash_survived=1 super_l_gen=");
+    log_dec(next_gen);
+    log_str(" bar_preserved=1 ws_wiped=1\n");
 }
 
 pub fn run_prod_kernel(uefi: UefiBoot) -> ! {
     log_init();
-    log_str("\n=== CreateOS Microkernel v2 Phase 2 (Production Nucleus + Ring-3 Services) ===\n");
+    log_str("\n=== CreateOS Microkernel v2 Phase 3 (Production Nucleus + Visual Split + Live NVMe CoW) ===\n");
 
     // Step 1: Collect UEFI/GOP/ACPI (incl. optional TPM2) + PE W^X + ExitBootServices (IF=0)
     let exited = uefi.collect_and_exit();
@@ -717,8 +865,8 @@ pub fn run_prod_kernel(uefi: UefiBoot) -> ! {
 }
 
 #[inline(never)]
-fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> ! {
-    log_str("BOOT_MODE: prod_microkernel_v2_phase2\n");
+fn seal_prod_hardware_to_runtime(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> ProdRuntime {
+    log_str("BOOT_MODE: prod_microkernel_v2_phase3\n");
     log_str("KSTACK_SWITCH: OK rsp=");
     log_hex(ks_rep.rsp);
     log_str(" base=");
@@ -729,8 +877,8 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     log_dec(ks_rep.guard_unmapped as u64);
     log_str("\n");
 
-    // Step 4: Intel VT-d deny-all DMA + empty IRE=1 + DMAR MMIO unmap
-    let (vtd_locked, vtd_rep) = kstack_sealed.seal_vtd_and_unmap_dmar();
+    // Step 4: Intel VT-d deny-all DMA (or Verus-audited asymmetric DMAR1 SLPT when single NVMe present) + DMAR unmap
+    let (vtd_locked, vtd_rep) = kstack_sealed.seal_vtd_and_unmap_dmar_prod_rw();
     log_str("VTD_SEAL: OK units=");
     log_dec(vtd_rep.units as u64);
     log_str(" tes_mask=");
@@ -780,8 +928,14 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     log_str(" mxcsr=");
     log_hex(avx_rep.mxcsr as u64);
     log_str("\n");
+    rt
+}
 
-    // Paint guarded kernel stack to measure exact runtime high-water mark
+#[inline(never)]
+fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> ! {
+    let rt = seal_prod_hardware_to_runtime(kstack_sealed, ks_rep);
+
+    // Paint guarded kernel stack AFTER hardware-seal boot typestates have popped!
     kernel_hal::paging::kstack_paint();
 
     // Verify FIPS 180-4 SHA-256 NIST vectors (Verus-proved leaf)
@@ -808,7 +962,36 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     }
     log_str("PROD_HEARTBEAT: OK\n");
 
-    // Step 8: Phase 2 Live Ring-3 Factotum + DisplayServer/WM/Studio + TPM2 + Anti-Brick CoW Suite!
+    // Step 7b: Phase 3 Live PCIe NVMe Anti-Brick 4-Partition GPT LbaWall + Asymmetric VT-d + AEAD CoW!
+    // Always executes and cleanly shuts down (`SHST=2`, `NVME_LIVE=false`) BEFORE Ring-3 entry!
+    let nrep = rt.run_prod_nvme_rw_antibrick();
+    if nrep.present {
+        if !nrep.identified
+            || !nrep.gpt_wall_minted
+            || nrep.bad_writes_rejected != 9
+            || nrep.bad_opcs_rejected != 4
+            || !nrep.cow_write_ok
+            || nrep.flush_count != 2
+            || !nrep.readback_decrypt_ok
+            || !nrep.tx_scrubbed
+            || !nrep.shutdown_ok
+        {
+            halt_with_fatal("FATAL: Phase 3 live PCIe NVMe Anti-Brick GPT CoW transaction failed\n");
+        }
+        log_str("PROD_NVME_LIVE: OK nsze=");
+        log_dec(nrep.nsze);
+        log_str(" first=");
+        log_dec(nrep.wall_first_lba);
+        log_str(" last=");
+        log_dec(nrep.wall_last_lba);
+        log_str(" bad_writes_rej=9 bad_opcs_rej=4 flushes=2 cow_write=1 readback_ok=1 tx_scrub=1 shdn_ok=1 unsafe_shdn=");
+        log_dec(nrep.unsafe_shdn);
+        log_str("\n");
+    } else {
+        log_str("PROD_NVME_LIVE: SKIPPED present=0\n");
+    }
+
+    // Step 8: Phase 3 Live 6-Domain Ring-3 Factotum + LockArt/DisplayServer/WM/Studio + Super+L Suite!
     run_phase2_ring3_services_suite(&rt);
 
     let kstack_hwm = kernel_hal::paging::kstack_high_water();
@@ -827,7 +1010,7 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     log_dec(rt.vtd_report().vtd_ro_pages as u64);
     log_str(" xsave_ro=1 kpt_upper_ro=");
     log_dec(final_sweep.kpt_upper_ro);
-    log_str("\n=== CREATEOS MICROKERNEL V2 PHASE2 PROD COMPLETE ===\n");
+    log_str("\n=== CREATEOS MICROKERNEL V2 PHASE3 PROD COMPLETE ===\n");
 
     if rt.info().features.is_hypervisor {
         shutdown_or_halt();

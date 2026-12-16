@@ -3,8 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::json_lock::ToolLock;
 
@@ -453,6 +454,7 @@ pub fn scan_trust_str(
             "physical_ps2"
             | "from_verified_receipts"
             | "from_verified_aem"
+            | "from_verified_display_barrier"
             | "mint_hw_vspace_receipt"
             | "mint_hw_spec_receipt"
             | "mint_hw_display_receipt"
@@ -1899,4 +1901,826 @@ pub fn check_no_verify_cfg_drift(files: &[std::path::PathBuf]) -> Result<(), Str
         }
     }
     Ok(())
+}
+
+// ===========================================================================
+// Phase 3: Post-Link Z3 `QF_BV` Binary Equivalence (`Micro-asmrefine`)
+//
+// Modeled directly on seL4 `SEL4GraphRefine.thy`: decodes actual linked x86-64
+// machine instructions from `llvm-objdump -d --x86-asm-syntax=intel` under a
+// strict closed-world decoder (any unrecognized instruction/operand fails
+// closed!) and proves via pinned `z3.exe` (`QF_BV`, `unsat`):
+//   1. `ct_eq_32`: address-independent straight-line execution, `rsp_exit == rsp_0`,
+//      and `al_exit == 1 <==> forall i in 0..32. A[i] == B[i]`.
+//   2. `ct_eq_16`: address-independent straight-line execution, `rsp_exit == rsp_0`,
+//      and `al_exit == 1 <==> forall i in 0..16. A[i] == B[i]`.
+//   3. `hal_scrub_stack_below`: `rsp_exit == rsp_0`, stack alloc `>= 0xC30`,
+//      and live `call hal_explicit_zero` passes `rcx <= rsp_0 - 8`, `rdx >= 0xC00`,
+//      and `rcx + rdx <= rsp_0` (defeats fake `.pdata` / truncated scrub!).
+// ===========================================================================
+
+#[derive(Debug, Clone)]
+pub struct MicroAsmRefineReport {
+    pub ct_eq_32_proved: bool,
+    pub ct_eq_32_insns: usize,
+    pub ct_eq_16_proved: bool,
+    pub ct_eq_16_insns: usize,
+    pub scrub_stack_proved: bool,
+    pub scrub_stack_insns: usize,
+    pub scrub_stack_bytes: u64,
+    pub elapsed_ms: u128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymBase {
+    Stack,
+    InputA,
+    InputB,
+}
+
+#[derive(Debug, Clone)]
+enum SymVal {
+    Addr(SymBase, i64),
+    Bv(String),
+}
+
+impl SymVal {
+    fn as_bv(&self) -> Result<String, String> {
+        match self {
+            SymVal::Bv(s) => Ok(s.clone()),
+            SymVal::Addr(b, off) => Err(format!(
+                "Micro-asmrefine: unexpected pointer arithmetic on {:?}({off}) as data BV",
+                b
+            )),
+        }
+    }
+}
+
+fn canonical_reg64(tok: &str) -> Option<(&'static str, u8)> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "rax" => Some(("rax", 64)),
+        "eax" => Some(("rax", 32)),
+        "al" => Some(("rax", 8)),
+        "rcx" => Some(("rcx", 64)),
+        "ecx" => Some(("rcx", 32)),
+        "cl" => Some(("rcx", 8)),
+        "rdx" => Some(("rdx", 64)),
+        "edx" => Some(("rdx", 32)),
+        "dl" => Some(("rdx", 8)),
+        "rbx" => Some(("rbx", 64)),
+        "ebx" => Some(("rbx", 32)),
+        "rsp" => Some(("rsp", 64)),
+        "rbp" => Some(("rbp", 64)),
+        "rsi" => Some(("rsi", 64)),
+        "esi" => Some(("rsi", 32)),
+        "rdi" => Some(("rdi", 64)),
+        "edi" => Some(("rdi", 32)),
+        "r8" => Some(("r8", 64)),
+        "r8d" => Some(("r8", 32)),
+        "r9" => Some(("r9", 64)),
+        "r9d" => Some(("r9", 32)),
+        "r10" => Some(("r10", 64)),
+        "r10d" => Some(("r10", 32)),
+        "r11" => Some(("r11", 64)),
+        "r11d" => Some(("r11", 32)),
+        "r12" => Some(("r12", 64)),
+        "r13" => Some(("r13", 64)),
+        "r14" => Some(("r14", 64)),
+        "r15" => Some(("r15", 64)),
+        _ => None,
+    }
+}
+
+fn parse_intel_imm(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if let Some(neg) = t.strip_prefix('-') {
+        let v = parse_intel_imm(neg)?;
+        return v.checked_neg();
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok().map(|v| v as i64)
+    } else {
+        t.parse::<i64>().ok()
+    }
+}
+
+fn bv64_lit(v: u64) -> String {
+    format!("#x{:016x}", v)
+}
+
+fn parse_mem_expr(op: &str) -> Option<(&'static str, i64)> {
+    let s = op.trim();
+    let lb = s.find('[')?;
+    let rb = s.rfind(']')?;
+    let inner = s[lb + 1..rb].trim();
+    if let Some(plus) = inner.find('+') {
+        let (reg_s, disp_s) = (&inner[..plus], &inner[plus + 1..]);
+        let (r, w) = canonical_reg64(reg_s)?;
+        if w != 64 {
+            return None;
+        }
+        let disp = parse_intel_imm(disp_s)?;
+        Some((r, disp))
+    } else if let Some(minus) = inner.find('-') {
+        let (reg_s, disp_s) = (&inner[..minus], &inner[minus + 1..]);
+        let (r, w) = canonical_reg64(reg_s)?;
+        if w != 64 {
+            return None;
+        }
+        let disp = parse_intel_imm(disp_s)?;
+        Some((r, -disp))
+    } else {
+        let (r, w) = canonical_reg64(inner)?;
+        if w != 64 {
+            return None;
+        }
+        Some((r, 0))
+    }
+}
+
+fn split_two_ops(ops: &str) -> Result<(&str, &str), String> {
+    let comma = ops
+        .find(',')
+        .ok_or_else(|| format!("Micro-asmrefine: expected 2 operands in `{ops}`"))?;
+    Ok((ops[..comma].trim(), ops[comma + 1..].trim()))
+}
+
+fn load_input_qword(prefix: &str, off: i64, limit: usize) -> Result<String, String> {
+    if off < 0 || (off as usize) + 8 > limit {
+        return Err(format!(
+            "Micro-asmrefine: out-of-bounds read {prefix}[{off}..{}] (limit {limit})",
+            off + 8
+        ));
+    }
+    let o = off as usize;
+    Ok(format!(
+        "(concat {p}{b7} {p}{b6} {p}{b5} {p}{b4} {p}{b3} {p}{b2} {p}{b1} {p}{b0})",
+        p = prefix,
+        b7 = o + 7,
+        b6 = o + 6,
+        b5 = o + 5,
+        b4 = o + 4,
+        b3 = o + 3,
+        b2 = o + 2,
+        b1 = o + 1,
+        b0 = o,
+    ))
+}
+
+fn run_z3_unsat(z3_exe: &Path, smt: &str, label: &str) -> Result<(), String> {
+    let mut child = Command::new(z3_exe)
+        .args(["-smt2", "-in"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Micro-asmrefine ({label}): failed spawning z3: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(smt.as_bytes())
+            .map_err(|e| format!("Micro-asmrefine ({label}): failed writing SMT to z3: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("Micro-asmrefine ({label}): z3 wait failed: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let first = stdout.lines().next().unwrap_or("").trim();
+    if first != "unsat" {
+        return Err(format!(
+            "Micro-asmrefine ({label}) FAILED: expected `unsat`, got `{first}` (stdout=`{}`, stderr=`{}`)",
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+fn collect_fn_insns(disasm: &str, start_va: u64, end_va: u64) -> Vec<(u64, String, String)> {
+    let mut out = Vec::new();
+    for line in disasm.lines() {
+        let Some(addr) = parse_objdump_addr(line) else {
+            continue;
+        };
+        if addr < start_va || addr >= end_va {
+            continue;
+        }
+        if let Some((mnem, ops)) = parse_objdump_insn(line) {
+            out.push((addr, mnem.to_ascii_lowercase(), ops.to_string()));
+        }
+    }
+    out
+}
+
+fn verify_ct_eq_n_z3(
+    z3_exe: &Path,
+    label: &str,
+    insns: &[(u64, String, String)],
+    n_bytes: usize,
+) -> Result<usize, String> {
+    if insns.is_empty() {
+        return Err(format!("Micro-asmrefine ({label}): empty disassembly range"));
+    }
+    let mut regs: BTreeMap<&'static str, SymVal> = BTreeMap::new();
+    regs.insert("rsp", SymVal::Addr(SymBase::Stack, 0));
+    regs.insert("rcx", SymVal::Addr(SymBase::InputA, 0));
+    regs.insert("rdx", SymVal::Addr(SymBase::InputB, 0));
+    for r in ["rax", "rbx", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"] {
+        regs.insert(r, SymVal::Bv(format!("init_{r}")));
+    }
+    let mut stack: BTreeMap<i64, SymVal> = BTreeMap::new();
+    let mut zf_expr: Option<String> = None;
+    let mut defs: Vec<String> = Vec::new();
+    let mut temp_id = 0usize;
+    let mut saw_ret = false;
+    let mut exec_count = 0usize;
+
+    let mut fresh_bv = |expr: String| -> SymVal {
+        let name = format!("t_{temp_id}");
+        temp_id += 1;
+        defs.push(format!("(define-fun {name} () (_ BitVec 64) {expr})"));
+        SymVal::Bv(name)
+    };
+
+    let resolve_addr = |regs: &BTreeMap<&'static str, SymVal>, base_r: &str, disp: i64| -> Result<(SymBase, i64), String> {
+        match regs.get(base_r) {
+            Some(SymVal::Addr(b, off)) => Ok((*b, off + disp)),
+            _ => Err(format!(
+                "Micro-asmrefine ({label}): address-independence violation — memory base `{base_r}` is secret/non-pointer"
+            )),
+        }
+    };
+
+    let read_op = |op: &str,
+                   regs: &BTreeMap<&'static str, SymVal>,
+                   stack: &BTreeMap<i64, SymVal>|
+     -> Result<SymVal, String> {
+        let t = op.trim();
+        if t.contains('[') {
+            let (base_r, disp) = parse_mem_expr(t)
+                .ok_or_else(|| format!("Micro-asmrefine ({label}): unsupported mem operand `{t}`"))?;
+            let (base, off) = resolve_addr(regs, base_r, disp)?;
+            match base {
+                SymBase::InputA => Ok(SymVal::Bv(load_input_qword("a", off, n_bytes)?)),
+                SymBase::InputB => Ok(SymVal::Bv(load_input_qword("b", off, n_bytes)?)),
+                SymBase::Stack => stack
+                    .get(&off)
+                    .cloned()
+                    .ok_or_else(|| format!("Micro-asmrefine ({label}): read of uninitialized stack slot {off}")),
+            }
+        } else if let Some((r, w)) = canonical_reg64(t) {
+            let v = regs
+                .get(r)
+                .cloned()
+                .ok_or_else(|| format!("Micro-asmrefine ({label}): unknown reg `{r}`"))?;
+            if w == 64 {
+                Ok(v)
+            } else if w == 32 {
+                let bv = v.as_bv()?;
+                Ok(SymVal::Bv(format!("((_ zero_extend 32) ((_ extract 31 0) {bv}))")))
+            } else {
+                let bv = v.as_bv()?;
+                Ok(SymVal::Bv(format!("((_ zero_extend 56) ((_ extract 7 0) {bv}))")))
+            }
+        } else if let Some(imm) = parse_intel_imm(t) {
+            Ok(SymVal::Bv(bv64_lit(imm as u64)))
+        } else {
+            Err(format!("Micro-asmrefine ({label}): unsupported operand `{t}`"))
+        }
+    };
+
+    for &(addr, ref mnem, ref ops) in insns {
+        if saw_ret {
+            if mnem == "int3" || mnem == "nop" {
+                continue;
+            }
+            return Err(format!(
+                "Micro-asmrefine ({label}): executable instruction `{mnem} {ops}` after `ret` at 0x{addr:x}"
+            ));
+        }
+        exec_count += 1;
+        match mnem.as_str() {
+            "nop" => {}
+            "ret" | "retq" => {
+                saw_ret = true;
+            }
+            "sub" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (r, w) = canonical_reg64(dst)
+                    .ok_or_else(|| format!("Micro-asmrefine ({label}): bad sub dst `{dst}`"))?;
+                let imm = parse_intel_imm(src)
+                    .ok_or_else(|| format!("Micro-asmrefine ({label}): bad sub imm `{src}`"))?;
+                if w == 64 && matches!(regs.get(r), Some(SymVal::Addr(_, _))) {
+                    if let Some(SymVal::Addr(b, off)) = regs.get(r).cloned() {
+                        regs.insert(r, SymVal::Addr(b, off - imm));
+                    }
+                } else {
+                    let lv = regs.get(r).unwrap().as_bv()?;
+                    let nv = fresh_bv(format!("(bvsub {lv} {})", bv64_lit(imm as u64)));
+                    regs.insert(r, nv);
+                }
+            }
+            "add" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (r, w) = canonical_reg64(dst)
+                    .ok_or_else(|| format!("Micro-asmrefine ({label}): bad add dst `{dst}`"))?;
+                let imm = parse_intel_imm(src)
+                    .ok_or_else(|| format!("Micro-asmrefine ({label}): bad add imm `{src}`"))?;
+                if w == 64 && matches!(regs.get(r), Some(SymVal::Addr(_, _))) {
+                    if let Some(SymVal::Addr(b, off)) = regs.get(r).cloned() {
+                        regs.insert(r, SymVal::Addr(b, off + imm));
+                    }
+                } else {
+                    let lv = regs.get(r).unwrap().as_bv()?;
+                    let nv = fresh_bv(format!("(bvadd {lv} {})", bv64_lit(imm as u64)));
+                    regs.insert(r, nv);
+                }
+            }
+            "lea" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (r, w) = canonical_reg64(dst)
+                    .ok_or_else(|| format!("Micro-asmrefine ({label}): bad lea dst `{dst}`"))?;
+                if w != 64 {
+                    return Err(format!("Micro-asmrefine ({label}): non-64 lea dst `{dst}`"));
+                }
+                let (base_r, disp) = parse_mem_expr(src)
+                    .ok_or_else(|| format!("Micro-asmrefine ({label}): bad lea src `{src}`"))?;
+                let (b, off) = resolve_addr(&regs, base_r, disp)?;
+                regs.insert(r, SymVal::Addr(b, off));
+            }
+            "mov" | "movzx" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let val = read_op(src, &regs, &stack)?;
+                if dst.contains('[') {
+                    let (base_r, disp) = parse_mem_expr(dst)
+                        .ok_or_else(|| format!("Micro-asmrefine ({label}): bad mov dst `{dst}`"))?;
+                    let (b, off) = resolve_addr(&regs, base_r, disp)?;
+                    if b != SymBase::Stack {
+                        return Err(format!(
+                            "Micro-asmrefine ({label}): forbidden write to non-stack base {:?}!",
+                            b
+                        ));
+                    }
+                    stack.insert(off, val);
+                } else {
+                    let (r, w) = canonical_reg64(dst)
+                        .ok_or_else(|| format!("Micro-asmrefine ({label}): bad mov dst `{dst}`"))?;
+                    if w == 64 {
+                        regs.insert(r, val);
+                    } else if w == 32 {
+                        let bv = val.as_bv()?;
+                        let nv = fresh_bv(format!("((_ zero_extend 32) ((_ extract 31 0) {bv}))"));
+                        regs.insert(r, nv);
+                    } else {
+                        return Err(format!("Micro-asmrefine ({label}): unsupported 8-bit mov dst `{dst}`"));
+                    }
+                }
+            }
+            "xor" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (r, w) = canonical_reg64(dst)
+                    .ok_or_else(|| format!("Micro-asmrefine ({label}): bad xor dst `{dst}`"))?;
+                if let Some((sr, sw)) = canonical_reg64(src) {
+                    if r == sr && w == sw {
+                        regs.insert(r, SymVal::Bv(bv64_lit(0)));
+                        zf_expr = Some("true".into());
+                        continue;
+                    }
+                }
+                let lv = regs.get(r).unwrap().as_bv()?;
+                let rv = read_op(src, &regs, &stack)?.as_bv()?;
+                let nv = if w == 64 {
+                    fresh_bv(format!("(bvxor {lv} {rv})"))
+                } else if w == 32 {
+                    fresh_bv(format!(
+                        "((_ zero_extend 32) (bvxor ((_ extract 31 0) {lv}) ((_ extract 31 0) {rv})))"
+                    ))
+                } else {
+                    return Err(format!("Micro-asmrefine ({label}): bad xor width `{dst}`"));
+                };
+                let nbv = nv.as_bv()?;
+                zf_expr = Some(format!("(= {nbv} {})", bv64_lit(0)));
+                regs.insert(r, nv);
+            }
+            "or" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (r, w) = canonical_reg64(dst)
+                    .ok_or_else(|| format!("Micro-asmrefine ({label}): bad or dst `{dst}`"))?;
+                let lv = regs.get(r).unwrap().as_bv()?;
+                let rv = read_op(src, &regs, &stack)?.as_bv()?;
+                let nv = if w == 64 {
+                    fresh_bv(format!("(bvor {lv} {rv})"))
+                } else if w == 32 {
+                    fresh_bv(format!(
+                        "((_ zero_extend 32) (bvor ((_ extract 31 0) {lv}) ((_ extract 31 0) {rv})))"
+                    ))
+                } else {
+                    return Err(format!("Micro-asmrefine ({label}): bad or width `{dst}`"));
+                };
+                let nbv = nv.as_bv()?;
+                zf_expr = Some(format!("(= {nbv} {})", bv64_lit(0)));
+                regs.insert(r, nv);
+            }
+            "and" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (r, w) = canonical_reg64(dst)
+                    .ok_or_else(|| format!("Micro-asmrefine ({label}): bad and dst `{dst}`"))?;
+                let lv = regs.get(r).unwrap().as_bv()?;
+                let rv = read_op(src, &regs, &stack)?.as_bv()?;
+                let nv = if w == 64 {
+                    fresh_bv(format!("(bvand {lv} {rv})"))
+                } else {
+                    return Err(format!("Micro-asmrefine ({label}): bad and width `{dst}`"));
+                };
+                let nbv = nv.as_bv()?;
+                zf_expr = Some(format!("(= {nbv} {})", bv64_lit(0)));
+                regs.insert(r, nv);
+            }
+            "cmp" => {
+                let (lhs, rhs) = split_two_ops(ops)?;
+                let lv = read_op(lhs, &regs, &stack)?.as_bv()?;
+                let rv = read_op(rhs, &regs, &stack)?.as_bv()?;
+                zf_expr = Some(format!("(= {lv} {rv})"));
+            }
+            "test" => {
+                let (lhs, rhs) = split_two_ops(ops)?;
+                let lv = read_op(lhs, &regs, &stack)?.as_bv()?;
+                let rv = read_op(rhs, &regs, &stack)?.as_bv()?;
+                zf_expr = Some(format!("(= (bvand {lv} {rv}) {})", bv64_lit(0)));
+            }
+            "sete" | "setz" => {
+                if ops.trim().to_ascii_lowercase() != "al" {
+                    return Err(format!("Micro-asmrefine ({label}): unsupported sete target `{ops}`"));
+                }
+                let zf = zf_expr
+                    .clone()
+                    .ok_or_else(|| format!("Micro-asmrefine ({label}): sete before flag-setting op"))?;
+                let nv = fresh_bv(format!(
+                    "(ite {zf} #x0000000000000001 #x0000000000000000)"
+                ));
+                regs.insert("rax", nv);
+            }
+            "setne" | "setnz" => {
+                if ops.trim().to_ascii_lowercase() != "al" {
+                    return Err(format!("Micro-asmrefine ({label}): unsupported setne target `{ops}`"));
+                }
+                let zf = zf_expr
+                    .clone()
+                    .ok_or_else(|| format!("Micro-asmrefine ({label}): setne before flag-setting op"))?;
+                let nv = fresh_bv(format!(
+                    "(ite {zf} #x0000000000000000 #x0000000000000001)"
+                ));
+                regs.insert("rax", nv);
+            }
+            other => {
+                return Err(format!(
+                    "Micro-asmrefine ({label}): closed-world decoder rejected `{other} {ops}` at 0x{addr:x}"
+                ));
+            }
+        }
+    }
+
+    if !saw_ret {
+        return Err(format!("Micro-asmrefine ({label}): function never reached `ret`"));
+    }
+    match regs.get("rsp") {
+        Some(SymVal::Addr(SymBase::Stack, 0)) => {}
+        other => {
+            return Err(format!(
+                "Micro-asmrefine ({label}): stack pointer imbalance at ret: {:?}",
+                other
+            ));
+        }
+    }
+    let rax_bv = regs.get("rax").unwrap().as_bv()?;
+
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n");
+    for i in 0..n_bytes {
+        smt.push_str(&format!("(declare-const a{i} (_ BitVec 8))\n"));
+        smt.push_str(&format!("(declare-const b{i} (_ BitVec 8))\n"));
+    }
+    for r in ["rax", "rbx", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"] {
+        smt.push_str(&format!("(declare-const init_{r} (_ BitVec 64))\n"));
+    }
+    for d in &defs {
+        smt.push_str(d);
+        smt.push('\n');
+    }
+    smt.push_str("(define-fun all_eq () Bool (and");
+    for i in 0..n_bytes {
+        smt.push_str(&format!(" (= a{i} b{i})"));
+    }
+    smt.push_str("))\n");
+    smt.push_str(&format!(
+        "(assert (not (= ((_ extract 0 0) {rax_bv}) (ite all_eq #b1 #b0))))\n"
+    ));
+    smt.push_str("(check-sat)\n");
+
+    run_z3_unsat(z3_exe, &smt, label)?;
+    Ok(exec_count)
+}
+
+fn verify_scrub_stack_z3(
+    z3_exe: &Path,
+    insns: &[(u64, String, String)],
+    zero_va: u64,
+) -> Result<(usize, u64), String> {
+    if insns.is_empty() {
+        return Err("Micro-asmrefine (hal_scrub_stack_below): empty disassembly range".into());
+    }
+    let mut regs: BTreeMap<&'static str, SymVal> = BTreeMap::new();
+    regs.insert("rsp", SymVal::Addr(SymBase::Stack, 0));
+    for r in ["rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"] {
+        regs.insert(r, SymVal::Bv(format!("init_{r}")));
+    }
+    let mut stack: BTreeMap<i64, SymVal> = BTreeMap::new();
+    let mut min_rsp_off: i64 = 0;
+    let mut saw_ret = false;
+    let mut exec_count = 0usize;
+    let mut zero_call_args: Option<(i64, u64)> = None;
+
+    for &(addr, ref mnem, ref ops) in insns {
+        if saw_ret {
+            if mnem == "int3" || mnem == "nop" {
+                continue;
+            }
+            return Err(format!(
+                "Micro-asmrefine (hal_scrub_stack_below): op `{mnem} {ops}` after `ret` at 0x{addr:x}"
+            ));
+        }
+        exec_count += 1;
+        match mnem.as_str() {
+            "nop" => {}
+            "ret" | "retq" => saw_ret = true,
+            "push" => {
+                let (r, w) = canonical_reg64(ops)
+                    .ok_or_else(|| format!("Micro-asmrefine (scrub): bad push `{ops}`"))?;
+                if w != 64 {
+                    return Err(format!("Micro-asmrefine (scrub): non-64 push `{ops}`"));
+                }
+                let SymVal::Addr(SymBase::Stack, cur_off) = regs["rsp"] else {
+                    return Err("Micro-asmrefine (scrub): non-stack rsp on push".into());
+                };
+                let next_off = cur_off - 8;
+                if next_off < min_rsp_off {
+                    min_rsp_off = next_off;
+                }
+                let v = regs[r].clone();
+                stack.insert(next_off, v);
+                regs.insert("rsp", SymVal::Addr(SymBase::Stack, next_off));
+            }
+            "pop" => {
+                let (r, w) = canonical_reg64(ops)
+                    .ok_or_else(|| format!("Micro-asmrefine (scrub): bad pop `{ops}`"))?;
+                if w != 64 {
+                    return Err(format!("Micro-asmrefine (scrub): non-64 pop `{ops}`"));
+                }
+                let SymVal::Addr(SymBase::Stack, cur_off) = regs["rsp"] else {
+                    return Err("Micro-asmrefine (scrub): non-stack rsp on pop".into());
+                };
+                let v = stack
+                    .get(&cur_off)
+                    .cloned()
+                    .unwrap_or_else(|| SymVal::Bv(format!("pop_{r}")));
+                regs.insert(r, v);
+                regs.insert("rsp", SymVal::Addr(SymBase::Stack, cur_off + 8));
+            }
+            "sub" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (r, w) = canonical_reg64(dst)
+                    .ok_or_else(|| format!("Micro-asmrefine (scrub): bad sub `{ops}`"))?;
+                let imm = parse_intel_imm(src)
+                    .ok_or_else(|| format!("Micro-asmrefine (scrub): bad sub imm `{src}`"))?;
+                if r == "rsp" && w == 64 {
+                    let SymVal::Addr(SymBase::Stack, cur_off) = regs["rsp"] else {
+                        return Err("Micro-asmrefine (scrub): non-stack rsp".into());
+                    };
+                    let next_off = cur_off - imm;
+                    if next_off < min_rsp_off {
+                        min_rsp_off = next_off;
+                    }
+                    regs.insert("rsp", SymVal::Addr(SymBase::Stack, next_off));
+                } else {
+                    return Err(format!("Micro-asmrefine (scrub): unexpected sub `{ops}`"));
+                }
+            }
+            "add" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (r, w) = canonical_reg64(dst)
+                    .ok_or_else(|| format!("Micro-asmrefine (scrub): bad add `{ops}`"))?;
+                let imm = parse_intel_imm(src)
+                    .ok_or_else(|| format!("Micro-asmrefine (scrub): bad add imm `{src}`"))?;
+                if r == "rsp" && w == 64 {
+                    let SymVal::Addr(SymBase::Stack, cur_off) = regs["rsp"] else {
+                        return Err("Micro-asmrefine (scrub): non-stack rsp".into());
+                    };
+                    regs.insert("rsp", SymVal::Addr(SymBase::Stack, cur_off + imm));
+                } else {
+                    return Err(format!("Micro-asmrefine (scrub): unexpected add `{ops}`"));
+                }
+            }
+            "lea" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (r, w) = canonical_reg64(dst)
+                    .ok_or_else(|| format!("Micro-asmrefine (scrub): bad lea dst `{dst}`"))?;
+                let (base_r, disp) = parse_mem_expr(src)
+                    .ok_or_else(|| format!("Micro-asmrefine (scrub): bad lea src `{src}`"))?;
+                if w != 64 {
+                    return Err(format!("Micro-asmrefine (scrub): non-64 lea `{ops}`"));
+                }
+                let SymVal::Addr(b, off) = regs[base_r] else {
+                    return Err(format!("Micro-asmrefine (scrub): lea base `{base_r}` not addr"));
+                };
+                regs.insert(r, SymVal::Addr(b, off + disp));
+            }
+            "mov" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let val = if src.contains('[') {
+                    let (base_r, disp) = parse_mem_expr(src)
+                        .ok_or_else(|| format!("Micro-asmrefine (scrub): bad mov src `{src}`"))?;
+                    let SymVal::Addr(SymBase::Stack, off) = regs[base_r] else {
+                        return Err("Micro-asmrefine (scrub): mov load from non-stack".into());
+                    };
+                    stack
+                        .get(&(off + disp))
+                        .cloned()
+                        .ok_or_else(|| format!("Micro-asmrefine (scrub): uninit stack load {}", off + disp))?
+                } else if let Some((sr, _)) = canonical_reg64(src) {
+                    regs[sr].clone()
+                } else if let Some(imm) = parse_intel_imm(src) {
+                    SymVal::Bv(bv64_lit(imm as u64))
+                } else {
+                    return Err(format!("Micro-asmrefine (scrub): bad mov src `{src}`"));
+                };
+                if dst.contains('[') {
+                    let (base_r, disp) = parse_mem_expr(dst)
+                        .ok_or_else(|| format!("Micro-asmrefine (scrub): bad mov dst `{dst}`"))?;
+                    let SymVal::Addr(SymBase::Stack, off) = regs[base_r] else {
+                        return Err("Micro-asmrefine (scrub): mov store to non-stack".into());
+                    };
+                    stack.insert(off + disp, val);
+                } else {
+                    let (dr, _) = canonical_reg64(dst)
+                        .ok_or_else(|| format!("Micro-asmrefine (scrub): bad mov dst `{dst}`"))?;
+                    regs.insert(dr, val);
+                }
+            }
+            "xor" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (dr, dw) = canonical_reg64(dst)
+                    .ok_or_else(|| format!("Micro-asmrefine (scrub): bad xor `{ops}`"))?;
+                let (sr, sw) = canonical_reg64(src)
+                    .ok_or_else(|| format!("Micro-asmrefine (scrub): bad xor `{ops}`"))?;
+                if dr == sr && dw == sw {
+                    regs.insert(dr, SymVal::Bv(bv64_lit(0)));
+                } else {
+                    return Err(format!("Micro-asmrefine (scrub): unexpected xor `{ops}`"));
+                }
+            }
+            "call" | "callq" => {
+                let target = parse_call_target_va(ops)
+                    .ok_or_else(|| format!("Micro-asmrefine (scrub): indirect/bad call `{ops}`"))?;
+                if target == zero_va {
+                    let SymVal::Addr(SymBase::Stack, buf_off) = regs["rcx"] else {
+                        return Err("Micro-asmrefine (scrub): hal_explicit_zero rcx is not a stack pointer!".into());
+                    };
+                    let len_bv = regs["rdx"].as_bv()?;
+                    let hex = len_bv
+                        .strip_prefix("#x")
+                        .ok_or_else(|| format!("Micro-asmrefine (scrub): non-constant scrub length `{len_bv}`"))?;
+                    let len_u64 = u64::from_str_radix(hex, 16)
+                        .map_err(|_| format!("Micro-asmrefine (scrub): bad length hex `{len_bv}`"))?;
+                    zero_call_args = Some((buf_off, len_u64));
+                }
+                for vr in ["rax", "rcx", "rdx", "r8", "r9", "r10", "r11"] {
+                    regs.insert(vr, SymVal::Bv(format!("postcall_{vr}")));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "Micro-asmrefine (hal_scrub_stack_below): closed-world decoder rejected `{other} {ops}` at 0x{addr:x}"
+                ));
+            }
+        }
+    }
+
+    if !saw_ret {
+        return Err("Micro-asmrefine (hal_scrub_stack_below): missing `ret`".into());
+    }
+    if !matches!(regs.get("rsp"), Some(SymVal::Addr(SymBase::Stack, 0))) {
+        return Err("Micro-asmrefine (hal_scrub_stack_below): stack pointer imbalance at ret".into());
+    }
+    let Some((buf_off, scrub_len)) = zero_call_args else {
+        return Err("Micro-asmrefine (hal_scrub_stack_below): missing call to `hal_explicit_zero`!".into());
+    };
+    let max_alloc = (-min_rsp_off) as u64;
+
+    let smt = format!(
+        "(set-logic QF_BV)\n\
+         (declare-const rsp0 (_ BitVec 64))\n\
+         (assert (bvuge rsp0 #x0000000000004000))\n\
+         (assert (bvule rsp0 #x00007ffffffff000))\n\
+         (define-fun max_alloc () (_ BitVec 64) {})\n\
+         (define-fun buf_ptr () (_ BitVec 64) (bvadd rsp0 {}))\n\
+         (define-fun scrub_len () (_ BitVec 64) {})\n\
+         (define-fun buf_end () (_ BitVec 64) (bvadd buf_ptr scrub_len))\n\
+         (assert (not (and\n\
+           (bvuge max_alloc #x0000000000000c30)\n\
+           (bvuge scrub_len #x0000000000000c00)\n\
+           (bvule buf_ptr (bvsub rsp0 #x0000000000000008))\n\
+           (bvule buf_end rsp0)\n\
+           (bvuge buf_ptr (bvsub rsp0 max_alloc))\n\
+         )))\n\
+         (check-sat)\n",
+        bv64_lit(max_alloc),
+        bv64_lit(buf_off as u64),
+        bv64_lit(scrub_len),
+    );
+    run_z3_unsat(z3_exe, &smt, "hal_scrub_stack_below")?;
+    Ok((exec_count, scrub_len))
+}
+
+/// Pure-string Z3 `QF_BV` post-link binary equivalence verifier (unit-testable with `G5c-N7`/`G5c-N10`).
+pub fn verify_micro_asmrefine_str(
+    z3_exe: &Path,
+    disasm: &str,
+    map_text: &str,
+    require_ct16: bool,
+) -> Result<MicroAsmRefineReport, String> {
+    let t0 = std::time::Instant::now();
+    let (base, syms) = parse_map_symbols_with_base(map_text)?;
+    let find_range = |exact: &str| -> Option<(u64, u64)> {
+        for (&rva, name) in &syms {
+            if name == exact {
+                let end_rva = syms
+                    .iter()
+                    .find(|(&nrva, _)| nrva > rva)
+                    .map(|(&nrva, _)| nrva)
+                    .unwrap_or(rva.saturating_add(0x4000));
+                return Some((base.wrapping_add(rva as u64), base.wrapping_add(end_rva as u64)));
+            }
+        }
+        None
+    };
+
+    let (ct32_s, ct32_e) =
+        find_range("ct_eq_32").ok_or("Micro-asmrefine: missing `ct_eq_32` in link map")?;
+    let (zero_va, _) = find_range("hal_explicit_zero")
+        .ok_or("Micro-asmrefine: missing `hal_explicit_zero` in link map")?;
+    let (scrub_s, scrub_e) = find_range("hal_scrub_stack_below")
+        .ok_or("Micro-asmrefine: missing `hal_scrub_stack_below` in link map")?;
+
+    let ct32_insns = collect_fn_insns(disasm, ct32_s, ct32_e);
+    let ct_eq_32_insns = verify_ct_eq_n_z3(z3_exe, "ct_eq_32", &ct32_insns, 32)?;
+
+    let (ct_eq_16_proved, ct_eq_16_insns) = if let Some((ct16_s, ct16_e)) = find_range("ct_eq_16") {
+        let ct16_insns = collect_fn_insns(disasm, ct16_s, ct16_e);
+        let n = verify_ct_eq_n_z3(z3_exe, "ct_eq_16", &ct16_insns, 16)?;
+        (true, n)
+    } else if require_ct16 {
+        return Err("Micro-asmrefine: required `ct_eq_16` missing in link map".into());
+    } else {
+        (false, 0)
+    };
+
+    let scrub_insns = collect_fn_insns(disasm, scrub_s, scrub_e);
+    let (scrub_stack_insns, scrub_stack_bytes) = verify_scrub_stack_z3(z3_exe, &scrub_insns, zero_va)?;
+
+    Ok(MicroAsmRefineReport {
+        ct_eq_32_proved: true,
+        ct_eq_32_insns,
+        ct_eq_16_proved,
+        ct_eq_16_insns,
+        scrub_stack_proved: true,
+        scrub_stack_insns,
+        scrub_stack_bytes,
+        elapsed_ms: t0.elapsed().as_millis(),
+    })
+}
+
+/// Runs post-link Z3 `QF_BV` `Micro-asmrefine` directly on a linked PE32+ `BOOTX64.EFI` + `.map`.
+pub fn verify_micro_asmrefine(
+    lock: &ToolLock,
+    efi_path: &Path,
+    map_path: &Path,
+    require_ct16: bool,
+) -> Result<MicroAsmRefineReport, String> {
+    let map_text = fs::read_to_string(map_path)
+        .map_err(|e| format!("Micro-asmrefine: failed reading {}: {e}", map_path.display()))?;
+    let objdump = &lock.objdump_exe()?.path;
+    let out = Command::new(objdump)
+        .args(["-d", "--x86-asm-syntax=intel"])
+        .arg(efi_path)
+        .output()
+        .map_err(|e| format!("Micro-asmrefine: llvm-objdump failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Micro-asmrefine: llvm-objdump error: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let disasm = String::from_utf8_lossy(&out.stdout);
+    let z3 = &lock.z3_exe()?.path;
+    verify_micro_asmrefine_str(z3, &disasm, &map_text, require_ct16)
 }

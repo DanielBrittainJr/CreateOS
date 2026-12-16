@@ -518,6 +518,41 @@ pub(crate) unsafe fn setup_m2b_paging_and_pat(
         mi = mi.wrapping_add(1);
     }
 
+    // Phase 0 H3 hardware fix: map TCG TPM 2.0 CRB MMIO locality pages 0..4
+    // (`0xFED4_0000..0xFED4_5000`) explicitly as uncached (`MemType::Uc`, `XD=1`, `RW`)
+    // BEFORE Step 5's Verus `ptable::audit_leaf_entry` sweep (0 extra PT_POOL slots
+    // whenever `ioapic_base` already split `[0xFEC0_0000..0xFEE0_0000)`!).
+    const TPM2_MMIO_BASE: u64 = 0xFED4_0000;
+    if !split_range_to_4k(
+        TPM2_MMIO_BASE,
+        5 * PAGE_SIZE_4K,
+        fb_gi,
+        fb_base,
+        fb_size,
+        lapic_base,
+        acpi.ioapic_base,
+        acpi.ecam_base,
+        acpi.dmar0_base,
+        acpi.dmar1_base,
+        pe,
+        pool,
+    ) {
+        fatal_halt("FATAL: failed to split TPM2 MMIO 0xFED4_0000 into 4 KiB PT\n");
+    }
+    let mut loc = 0u64;
+    while loc < 5 {
+        let pa = TPM2_MMIO_BASE.wrapping_add(loc.wrapping_mul(PAGE_SIZE_4K));
+        let uc_pte = match encode_leaf_4k(pa, PageRights::ReadWrite, MemType::Uc) {
+            Some(v) => v,
+            None => fatal_halt("FATAL: encode_leaf_4k(TPM2 MMIO UC) failed\n"),
+        };
+        match lookup_pte_4k(pa) {
+            Some(p) => ptr::write_volatile(p, uc_pte),
+            None => fatal_halt("FATAL: TPM2 MMIO page missing 4 KiB PTE\n"),
+        }
+        loc = loc.wrapping_add(1);
+    }
+
     if fb_base != 0 && fb_size != 0 && fb_base < MAX_PHYS_ADDR {
         let fb_end = fb_base.wrapping_add(fb_size);
         let start_unaligned = (fb_base & (PAGE_SIZE_2M - 1)) != 0 || fb_size < PAGE_SIZE_2M;
@@ -1285,10 +1320,10 @@ unsafe fn assert_kernel_page_sro(va: u64, msg: &str) {
 }
 
 #[inline(never)]
-pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(
+#[inline(never)]
+pub(crate) unsafe fn sweep_kernel_cr3_common(
     pe: &PeLayout,
     acpi: &AcpiInfo,
-    final_steady_state: bool,
 ) -> KernelPtSweepReport {
     let pml4_pa = read_cr3() & PHYS_ADDR_MASK_4K;
     let pml4_p = pml4_pa as *const PageTable;
@@ -1404,6 +1439,20 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(
         ugi = ugi.wrapping_add(1);
     }
 
+    KernelPtSweepReport {
+        leaves_2m,
+        leaves_4k,
+        exec_4k,
+        kpt_upper_ro,
+    }
+}
+
+pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(
+    pe: &PeLayout,
+    acpi: &AcpiInfo,
+    final_steady_state: bool,
+) -> KernelPtSweepReport {
+    let rep = sweep_kernel_cr3_common(pe, acpi);
     if final_steady_state {
         assert_kernel_page_unmapped(acpi.ioapic_base, "FATAL: final Kernel CR3 sweep found IOAPIC still mapped\n");
         assert_kernel_page_sro(ptr::addr_of!(KPTI_CLEAN_XSAVE_PAGE) as u64, "FATAL: KPTI_CLEAN_XSAVE_PAGE not S_RO\n");
@@ -1413,13 +1462,49 @@ pub(crate) unsafe fn sweep_kernel_cr3_exhaustive(
         assert_v1l_seals();
         assert_v1l_cache_seals();
     }
+    rep
+}
 
-    KernelPtSweepReport {
-        leaves_2m,
-        leaves_4k,
-        exec_4k,
-        kpt_upper_ro,
+/// Verifies all 5 TCG TPM 2.0 CRB MMIO locality pages (`0xFED4_0000..0xFED4_5000`) are mapped
+/// strictly uncached (`MemType::Uc`, `PageRights::ReadWrite`, `XD=1`) in active Kernel CR3.
+#[inline(never)]
+pub(crate) unsafe fn verify_tpm2_mmio_uc() -> bool {
+    const TPM2_MMIO_BASE: u64 = 0xFED4_0000;
+    let mut loc = 0u64;
+    while loc < 5 {
+        let pa = TPM2_MMIO_BASE.wrapping_add(loc.wrapping_mul(PAGE_SIZE_4K));
+        let expected = match encode_leaf_4k(pa, PageRights::ReadWrite, MemType::Uc) {
+            Some(v) => v,
+            None => return false,
+        };
+        let actual = match lookup_pte_4k(pa) {
+            Some(p) => ptr::read_volatile(p),
+            None => return false,
+        };
+        if actual != expected {
+            return false;
+        }
+        loc = loc.wrapping_add(1);
     }
+    true
+}
+
+/// Phase 0 Production Microkernel final Kernel CR3 sweep: runs full 4-level Verus
+/// `audit_kernel_cr3_leaf`/`audit_kernel_cr3_link` sweep + ECAM/DMAR/IOAPIC/NULL/Guard unmap +
+/// GDT/IDT/VT-d/KPT/XSAVE `S_RO` + TPM2 MMIO `UC` checks WITHOUT pulling any legacy
+/// `DOM1`/`DOM2`/`V1`/`V1L` statics into `createos-prod.efi`!
+#[inline(never)]
+pub(crate) unsafe fn sweep_kernel_cr3_prod(
+    pe: &PeLayout,
+    acpi: &AcpiInfo,
+) -> KernelPtSweepReport {
+    let rep = sweep_kernel_cr3_common(pe, acpi);
+    assert_kernel_page_unmapped(acpi.ioapic_base, "FATAL: prod CR3 sweep found IOAPIC still mapped\n");
+    assert_kernel_page_sro(ptr::addr_of!(KPTI_CLEAN_XSAVE_PAGE) as u64, "FATAL: prod KPTI_CLEAN_XSAVE_PAGE not S_RO\n");
+    if !verify_tpm2_mmio_uc() {
+        fatal_halt("FATAL: prod CR3 sweep found TPM2 0xFED4_0000..0xFED4_5000 not UC\n");
+    }
+    rep
 }
 
 

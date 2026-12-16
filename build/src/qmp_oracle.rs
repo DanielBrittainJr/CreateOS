@@ -64,6 +64,7 @@ pub struct HostQemuObservation {
     pub dmar_unmapped: bool,
     pub ecam_unmapped: bool,
     pub cr2_unmapped: bool,
+    pub tpm2_mmio_uc_ok: bool,
     pub exceptions: Vec<TcgException>,
     v1: Option<Result<V1Tables, String>>,
     /// Secondary diagnostics only (never authoritative without host oracle verification).
@@ -198,6 +199,85 @@ impl HostQemuObservation {
         }
         if !legacy.clone().any(|e| e.vec == 14 && e.cr2 == Some(0)) {
             return Err("HOST ORACLE: TCG did not observe genuine Ring-3 quarantine null-write #PF at CR2=0".into());
+        }
+        Ok(())
+    }
+
+    /// Independent host-side QMP + TCG oracle for `createos-prod.efi` (Microkernel v2 Phase 0).
+    pub fn verify_prod_phase0_host_oracle(&self) -> Result<(), String> {
+        if !self.shutdown_event_ok || !self.clean_exit {
+            return Err(format!(
+                "PROD HOST ORACLE: missing genuine QMP guest-shutdown or non-zero exit (shutdown={}, clean_exit={})",
+                self.shutdown_event_ok, self.clean_exit
+            ));
+        }
+        let cr0_req = (1u64 << 31) | (1u64 << 16) | (1u64 << 5) | 1u64;
+        if (self.cr0 & cr0_req) != cr0_req {
+            return Err(format!("PROD HOST ORACLE: CR0=0x{:x} missing PG/WP/NE/PE", self.cr0));
+        }
+        let cr4_req = (1u64 << 21) | (1u64 << 20) | (1u64 << 18) | (1u64 << 11) | (1u64 << 5);
+        let cr4_forbid = (1u64 << 17) | (1u64 << 12) | (1u64 << 7);
+        if (self.cr4 & cr4_req) != cr4_req || (self.cr4 & cr4_forbid) != 0 {
+            return Err(format!(
+                "PROD HOST ORACLE: CR4=0x{:x} failed SMEP/SMAP/UMIP/OSXSAVE/!PGE/!PCIDE/!LA57",
+                self.cr4
+            ));
+        }
+        let efer_req = (1u64 << 11) | (1u64 << 10) | (1u64 << 8);
+        if (self.efer & efer_req) != efer_req || (self.efer & 1u64) != 0 {
+            return Err(format!("PROD HOST ORACLE: EFER=0x{:x} failed NXE/LMA/LME/!SCE", self.efer));
+        }
+        if self.gdt_limit != 0x37 || self.gdt_base == 0 {
+            return Err(format!("PROD HOST ORACLE: GDT base=0x{:x} limit=0x{:x} != 0x37", self.gdt_base, self.gdt_limit));
+        }
+        if self.idt_limit != 0x0fff || self.idt_base == 0 {
+            return Err(format!("PROD HOST ORACLE: IDT base=0x{:x} limit=0x{:x} != 0xfff", self.idt_base, self.idt_limit));
+        }
+        let vtd_req = 0xC700_0000u32;
+        if (self.vtd_gsts & vtd_req) != vtd_req || (self.vtd_gsts & (1u32 << 23)) != 0 {
+            return Err(format!("PROD HOST ORACLE: VT-d GSTS=0x{:08x} failed seal check", self.vtd_gsts));
+        }
+        if self.vtd_rtaddr == 0 || (self.vtd_rtaddr & 0xFFF) != 0 || !self.vtd_root_all_zero {
+            return Err(format!("PROD HOST ORACLE: VT-d RTADDR=0x{:x} root_all_zero={} failed", self.vtd_rtaddr, self.vtd_root_all_zero));
+        }
+        if (self.vtd_irta & 0xF) != 7 || !self.vtd_irt_all_zero {
+            return Err(format!("PROD HOST ORACLE: VT-d IRTA=0x{:x} irt_all_zero={} failed", self.vtd_irta, self.vtd_irt_all_zero));
+        }
+        if !self.dmar_unmapped {
+            return Err("PROD HOST ORACLE: DMAR MMIO 0xfed90000 still mapped in active CR3".into());
+        }
+        if !self.ecam_unmapped {
+            return Err("PROD HOST ORACLE: PCIe ECAM 0xe0000000 still mapped in active CR3".into());
+        }
+        if !self.tpm2_mmio_uc_ok {
+            return Err("PROD HOST ORACLE: TPM2 MMIO 0xfed40000..0xfed45000 failed QMP 4K UC PTE walk".into());
+        }
+        // Phase 0 prod microkernel must suffer ZERO Ring-0 CPU exceptions (vec < 32).
+        let r0_faults = self.exceptions.iter().filter(|e| e.cpl == 0 && e.vec < 32).count();
+        if r0_faults != 0 {
+            return Err(format!("PROD HOST ORACLE: observed {r0_faults} unexpected Ring-0 CPU exceptions"));
+        }
+        if self.serial_diag.contains("FATAL") || self.serial_diag.contains("PANIC") {
+            return Err("PROD HOST ORACLE: serial log reported FATAL/PANIC".into());
+        }
+        for marker in [
+            "BOOT_MODE: prod_microkernel_v2_phase0",
+            "SHA256_NIST: OK",
+            "TPM2_MMIO_UC: OK base=0xfed40000 pages=5",
+            "PROD_SECRET_HYGIENE: OK",
+            "PROD_HEARTBEAT: OK",
+            "=== CREATEOS MICROKERNEL V2 PHASE0 PROD COMPLETE ===",
+        ] {
+            if !self.serial_diag.contains(marker) {
+                return Err(format!("PROD HOST ORACLE: missing marker `{marker}`"));
+            }
+        }
+        let hwm = self
+            .serial_diag
+            .lines()
+            .find_map(|s| s.strip_prefix("PROD_KSTACK_HWM: ")?.trim().parse::<u64>().ok());
+        if !matches!(hwm, Some(1..=8600)) {
+            return Err(format!("PROD HOST ORACLE: invalid PROD_KSTACK_HWM={hwm:?} (must be 1..=8600)"));
         }
         Ok(())
     }
@@ -1451,6 +1531,7 @@ fn run_observer(lock:&ToolLock, out_dir:&Path, esp_subdir:&str, log_stem:&str,
         dmar_unmapped: false,
         ecam_unmapped: false,
         cr2_unmapped: false,
+        tpm2_mmio_uc_ok: false,
         exceptions: Vec::new(),
         v1: None,
         serial_diag: String::new(),
@@ -1603,6 +1684,43 @@ fn run_observer(lock:&ToolLock, out_dir:&Path, esp_subdir:&str, log_stem:&str,
             if let Ok(s) = qmp_hmp(&mut writer, &mut reader, &format!("gva2gpa 0x{:x}", obs.cr2)) {
                 obs.cr2_unmapped = s.contains("Unmapped");
             }
+        }
+        if esp_subdir == "esp-prod" && obs.cr3 != 0 {
+            // Independently walk active Kernel CR3 via QMP `xp` to verify all 5 TCG TPM 2.0
+            // CRB locality pages (0xFED4_0000..0xFED4_5000) are mapped 4 KiB identity UC (XD|RW|PCD|PWT|P).
+            let mut all_uc = true;
+            for loc in 0u64..5 {
+                let va = 0xFED4_0000u64 + loc * 4096;
+                let mut table = obs.cr3 & PA;
+                let mut walk_ok = true;
+                for shift in [39u64, 30, 21] {
+                    let cmd = format!("xp /1gx 0x{:x}", table + ((va >> shift) & 511) * 8);
+                    let entry = qmp_hmp(&mut writer, &mut reader, &cmd)
+                        .ok()
+                        .and_then(|s| parse_xp_values(&s).into_iter().next())
+                        .unwrap_or(0);
+                    if (entry & 1) == 0 || (entry & (1 << 7)) != 0 || (entry & PA) == 0 {
+                        walk_ok = false;
+                        break;
+                    }
+                    table = entry & PA;
+                }
+                if !walk_ok {
+                    all_uc = false;
+                    break;
+                }
+                let cmd = format!("xp /1gx 0x{:x}", table + ((va >> 12) & 511) * 8);
+                let leaf = qmp_hmp(&mut writer, &mut reader, &cmd)
+                    .ok()
+                    .and_then(|s| parse_xp_values(&s).into_iter().next())
+                    .unwrap_or(0);
+                // Required: P(1) | RW(2) | PWT(8) | PCD(16) | XD(1<<63), !US(4), !PS(128), !G(256), PA == va.
+                if (leaf & !0x60) != (va | XD | 0x1B) {
+                    all_uc = false;
+                    break;
+                }
+            }
+            obs.tpm2_mmio_uc_ok = all_uc;
         }
         if matches!(esp_subdir, "esp" | "esp-v1-active" | "esp-v1l-active" | "esp-v1l-mixed" | "esp-v1l-flagship" | "esp-v1l-cache-fault") {
             let map = out_dir.join(format!("kernel-{esp_subdir}.map"));

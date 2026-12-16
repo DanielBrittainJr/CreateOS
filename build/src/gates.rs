@@ -1679,3 +1679,168 @@ pub fn audit_efi_secret_hygiene(
     let disasm = String::from_utf8_lossy(&out.stdout);
     audit_efi_secret_hygiene_str(&disasm, &map_text, &stack_rep.frames, wx_sections)
 }
+
+/// Phase 0 Production Binary Zero-Bloat & Section Coverage Report (`createos-prod.efi`).
+#[derive(Debug, Clone)]
+pub struct ProdBloatReport {
+    pub text_vsize: u32,
+    pub rdata_vsize: u32,
+    pub data_vsize: u32,
+    pub kpti_vsize: u32,
+    pub file_bytes: u64,
+    pub symbol_count: usize,
+}
+
+/// Enforces `createos-prod.efi` zero-bloat separation:
+///   1. `.text` virtual size `<= max_text_bytes` (`256,000` B = `250 KiB`).
+///   2. `.kpti` present and `<= 4,096` B; `0` W+X sections.
+///   3. Link map contains required prod symbols (`efi_main`, `run_prod_kernel`, `enter_prod_nucleus`)
+///      and ZERO monolith/UI/font/parser/verify/legacy-domain symbols.
+pub fn check_prod_map_zero_bloat(
+    efi_path: &Path,
+    map_path: &Path,
+    max_text_bytes: u32,
+) -> Result<ProdBloatReport, String> {
+    let pe_bytes = fs::read(efi_path)
+        .map_err(|e| format!("ProdBloat: failed reading {}: {e}", efi_path.display()))?;
+    let file_bytes = pe_bytes.len() as u64;
+    let (_, _, secs) = parse_pe_sections(&pe_bytes)?;
+
+    let mut text_vsize = 0u32;
+    let mut rdata_vsize = 0u32;
+    let mut data_vsize = 0u32;
+    let mut kpti_vsize = 0u32;
+    for s in &secs {
+        if (s.chars & 0xA000_0000) == 0xA000_0000 {
+            return Err(format!("ProdBloat: W+X section `{}` in {}", s.name, efi_path.display()));
+        }
+        match s.name.as_str() {
+            ".text" => text_vsize = s.vsize,
+            ".rdata" => rdata_vsize = s.vsize,
+            ".data" => data_vsize = s.vsize,
+            ".kpti" => kpti_vsize = s.vsize,
+            _ => {}
+        }
+    }
+    if text_vsize == 0 || text_vsize > max_text_bytes {
+        return Err(format!(
+            "ProdBloat: {} .text virtual size {}B exceeds ceiling {}B",
+            efi_path.display(),
+            text_vsize,
+            max_text_bytes
+        ));
+    }
+    if kpti_vsize == 0 || kpti_vsize > 4096 {
+        return Err(format!(
+            "ProdBloat: {} .kpti virtual size {}B outside 1..=4096B",
+            efi_path.display(),
+            kpti_vsize
+        ));
+    }
+
+    let map = fs::read_to_string(map_path)
+        .map_err(|e| format!("ProdBloat: failed reading {}: {e}", map_path.display()))?;
+    if !["Preferred load address", "efi_main", ".text"]
+        .iter()
+        .all(|s| map.contains(s))
+    {
+        return Err(format!("ProdBloat: malformed link map {}", map_path.display()));
+    }
+
+    let forbidden = [
+        "studio",
+        "studio_fonts",
+        "console",
+        "console_font",
+        "blang_v3_front",
+        "beat_v1",
+        "beat_v1l",
+        "selftest",
+        "DOM1_PT",
+        "DOM2_PT",
+        "V1_PT",
+        "V1L_PT",
+        "V1L_PAGES",
+        "V1L_PARITY",
+        "block_ir",
+        "block_emit",
+        "system_isolation_v1",
+        "system_isolation_v2",
+        "kernel_core",
+    ];
+    let mut symbol_count = 0usize;
+    for line in map.lines() {
+        let Some((section, offset)) = line
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.split_once(':'))
+        else {
+            continue;
+        };
+        if section.is_empty()
+            || offset.is_empty()
+            || !section
+                .bytes()
+                .chain(offset.bytes())
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        symbol_count += 1;
+        let has = |s: &str| {
+            line.match_indices(s).any(|(i, _)| {
+                let prefix = &line[..i];
+                let digits = prefix.trim_end_matches(|c: char| c.is_ascii_digit());
+                let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                prefix[digits.len()..].parse::<usize>() == Ok(s.len())
+                    || (!prefix.ends_with(ident) && !line[i + s.len()..].starts_with(ident))
+                    || (prefix.ends_with("lib") && line[i + s.len()..].starts_with([':', '.']))
+            })
+        };
+        if line.contains("__divti3")
+            || line.contains("__chkstk")
+            || line.contains("ntdll")
+            || forbidden.iter().any(|n| has(n))
+        {
+            return Err(format!(
+                "ProdBloat: forbidden monolith/verify symbol in {}: {}",
+                map_path.display(),
+                line.trim()
+            ));
+        }
+    }
+    for required in ["efi_main", "run_prod_kernel", "enter_prod_nucleus"] {
+        if !map.contains(required) {
+            return Err(format!(
+                "ProdBloat: missing required production symbol `{required}` in {}",
+                map_path.display()
+            ));
+        }
+    }
+    Ok(ProdBloatReport {
+        text_vsize,
+        rdata_vsize,
+        data_vsize,
+        kpti_vsize,
+        file_bytes,
+        symbol_count,
+    })
+}
+
+/// Gate 2 zero-drift rule: bans `#[cfg(feature = "verify")]` / `cfg(verify)` inside shared
+/// `kernel/hal` and `kernel/prod_core` so verify and prod binaries never diverge on silicon walls.
+pub fn check_no_verify_cfg_drift(files: &[std::path::PathBuf]) -> Result<(), String> {
+    for f in files {
+        let raw = fs::read_to_string(f)
+            .map_err(|e| format!("ZeroDrift: failed reading {}: {e}", f.display()))?;
+        let cleaned = strip_rust_comments_and_strings(&raw);
+        let compact: String = cleaned.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("cfg(verify)") || compact.contains("feature=\"verify\"") || raw.contains("feature = \"verify\"") || raw.contains("feature=\"verify\"") {
+            return Err(format!(
+                "ZeroDrift: forbidden verify feature cfg detected in {}",
+                f.display()
+            ));
+        }
+    }
+    Ok(())
+}

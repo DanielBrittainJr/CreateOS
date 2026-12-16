@@ -310,6 +310,9 @@ pub(crate) unsafe fn collect_and_exit_boot(
         features,
         boot_mode,
         exit_boot_tsc,
+        tpm2_present: acpi.has_tpm2,
+        tpm2_start_method: acpi.tpm2_start_method,
+        tpm2_ctrl_area: acpi.tpm2_ctrl_area,
     };
 
     ExitedBoot::new(boot_info, acpi, pe_layout)
@@ -628,6 +631,9 @@ pub(crate) struct AcpiInfo {
     pub(crate) igpu_rmrr_base: [u64; 4],
     pub(crate) igpu_rmrr_limit: [u64; 4],
     pub(crate) igpu_rmrr_count: usize,
+    pub(crate) has_tpm2: bool,
+    pub(crate) tpm2_start_method: u32,
+    pub(crate) tpm2_ctrl_area: u64,
 }
 
 #[inline(never)]
@@ -656,6 +662,9 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
         igpu_rmrr_base: [0; 4],
         igpu_rmrr_limit: [0; 4],
         igpu_rmrr_count: 0,
+        has_tpm2: false,
+        tpm2_start_method: 0,
+        tpm2_ctrl_area: 0,
     };
     let mut rsdp: *const u8 = ptr::null();
     let mut i = 0usize;
@@ -924,6 +933,17 @@ pub(crate) unsafe fn find_acpi_info(st: &SystemTable) -> AcpiInfo {
                     ioapic_seen = ioapic_seen.wrapping_add(1);
                 }
                 off = off.wrapping_add(el);
+            }
+        } else if s0 == b'T' && s1 == b'P' && s2 == b'M' && s3 == b'2' {
+            // Optional TCG ACPI TPM2 table (minimum 52 bytes per TCG ACPI Spec):
+            //   [36..38] platform_class, [38..40] reserved,
+            //   [40..48] control_area_pa, [48..52] start_method.
+            // Absent on QEMU without swtpm; fail-closed on checksum/length if present.
+            if tlen >= 52 && tlen <= 4096 && acpi_checksum_ok(tbl, tlen) && !info.has_tpm2 {
+                let view = AcpiTableView::new(tbl, tlen);
+                info.has_tpm2 = true;
+                info.tpm2_ctrl_area = view.read_u64(40);
+                info.tpm2_start_method = view.read_u32(48);
             }
         }
     }

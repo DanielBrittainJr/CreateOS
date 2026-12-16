@@ -131,7 +131,8 @@ use release_gate::{can_publish, can_publish_with_oracle, Gate, Key, RuntimeOracl
 
 use crate::floors::floor;
 use crate::gates::{
-    audit_efi_disasm, audit_efi_secret_hygiene, check_map_no_cxx_frame_handler, inspect_efi_stack,
+    audit_efi_disasm, audit_efi_secret_hygiene, check_map_no_cxx_frame_handler,
+    check_no_verify_cfg_drift, check_prod_map_zero_bloat, inspect_efi_stack,
     scan_gate8_totality_file, scan_trust_file,
 };
 use crate::json_lock::ToolLock;
@@ -896,6 +897,168 @@ fn build_kernel_variant(
     Ok((efi_out, map_out))
 }
 
+/// Phase 0 Microkernel v2 Production Binary (`out/esp-prod/EFI/BOOT/BOOTX64.EFI`).
+/// Links the EXACT already-compiled `libkernel_hal.rlib` from `esp` (zero verify/prod HAL drift!)
+/// together with `#![forbid(unsafe_code)]` `kernel_prod_core` (`-F unsafe-code`) and thin `kernel/prod/src/main.rs`.
+fn build_prod_kernel(
+    lock: &ToolLock,
+    root: &Path,
+    out_dir: &Path,
+    rlibs: &BTreeMap<String, PathBuf>,
+    cache_dir: &Path,
+    metrics: &mut BuildMetrics,
+) -> Result<(PathBuf, PathBuf), String> {
+    let shared_hal_rlib = out_dir.join("kernel-libs").join("esp").join("libkernel_hal.rlib");
+    if !shared_hal_rlib.exists() {
+        return Err(format!(
+            "missing shared libkernel_hal.rlib for prod link: {}",
+            shared_hal_rlib.display()
+        ));
+    }
+
+    let prod_core_dir = root.join("kernel").join("prod_core").join("src");
+    let prod_core_root = prod_core_dir.join("lib.rs");
+    let prod_entry_src = root.join("kernel").join("prod").join("src").join("main.rs");
+
+    let mut prod_core_files = Vec::new();
+    collect_rs_recursive(&prod_core_dir, &mut prod_core_files)?;
+
+    let klib_dir = out_dir.join("kernel-libs").join("esp-prod");
+    fs::create_dir_all(&klib_dir).map_err(|e| e.to_string())?;
+    let prod_core_rlib = klib_dir.join("libkernel_prod_core.rlib");
+    let prod_core_dep = klib_dir.join("kernel_prod_core.d");
+
+    // Layer 2 Production Core (`kernel_prod_core`) — ENFORCED `-F unsafe-code`; links ONLY HAL + boot_guards + sha256!
+    let mut core_args = common_kernel_rustc_args();
+    core_args.push("--crate-type=rlib".into());
+    core_args.push("--crate-name=kernel_prod_core".into());
+    core_args.push("-F".into());
+    core_args.push("unsafe-code".into());
+    let mut core_inputs: Vec<PathBuf> = prod_core_files
+        .iter()
+        .filter(|p| *p != &prod_core_root)
+        .cloned()
+        .collect();
+    for cname in ["boot_guards", "sha256"] {
+        let rpath = rlibs
+            .get(cname)
+            .ok_or_else(|| format!("missing verified rlib `{cname}` for kernel_prod_core"))?;
+        core_args.push("--extern".into());
+        core_args.push(format!("{cname}={}", rpath.display()));
+        core_inputs.push(rpath.clone());
+    }
+    core_args.push("--extern".into());
+    core_args.push(format!("kernel_hal={}", shared_hal_rlib.display()));
+    core_inputs.push(shared_hal_rlib.clone());
+    core_args.push("-L".into());
+    core_args.push(format!("dependency={}", lock.verus_core_dir.display()));
+    core_args.push("-L".into());
+    core_args.push(format!("dependency={}", out_dir.join("verified").display()));
+    core_args.push("-L".into());
+    core_args.push(format!("dependency={}", out_dir.join("kernel-libs").join("esp").display()));
+
+    let core_outputs = vec![("libkernel_prod_core.rlib".into(), prod_core_rlib.clone())];
+    let core_res = compile_rustc_with_depfile(
+        lock,
+        root,
+        "kernel_prod_core:esp-prod",
+        &prod_core_root,
+        &core_inputs,
+        &core_args,
+        &core_outputs,
+        &prod_core_dep,
+        cache_dir,
+        Duration::from_secs(60),
+    )?;
+    if !core_res.undeclared_reads.is_empty() {
+        return Err(format!(
+            "R3 UNDECLARED READS in kernel_prod_core:esp-prod: {:?}",
+            core_res.undeclared_reads
+        ));
+    }
+    if !core_res.ok {
+        return Err(format!("FAIL compiling kernel_prod_core:esp-prod:\n{}", core_res.log));
+    }
+    if core_res.cache_hit {
+        metrics.rustc_cached += 1;
+    } else {
+        metrics.rustc_executed += 1;
+    }
+
+    // Layer 3 Production UEFI binary (`out/esp-prod/EFI/BOOT/BOOTX64.EFI`)
+    let esp_boot = out_dir.join("esp-prod").join("EFI").join("BOOT");
+    fs::create_dir_all(&esp_boot).map_err(|e| e.to_string())?;
+    let efi_out = esp_boot.join("BOOTX64.EFI");
+    let map_out = out_dir.join("kernel-esp-prod.map");
+    let dep_out = out_dir.join("kernel-esp-prod.d");
+
+    let mut args = common_kernel_rustc_args();
+    args.extend([
+        "-C".into(), format!("linker={}", lock.lld_exe()?.path.display()),
+        "-C".into(), "linker-flavor=lld-link".into(),
+        "-C".into(), "link-arg=/subsystem:efi_application".into(),
+        "-C".into(), "link-arg=/entry:efi_main".into(),
+        "-C".into(), "link-arg=/nodefaultlib".into(),
+        "-C".into(), "link-arg=/Brepro".into(),
+        "-C".into(), "link-arg=/DEBUG:NONE".into(),
+        "-C".into(), format!("link-arg=/map:{}", map_out.display()),
+    ]);
+
+    let probe = stack_probe_declaration(lock, &klib_dir)?;
+    args.push(format!("-Clink-arg={}", probe.display()));
+    let mut extra_inputs: Vec<PathBuf> = vec![probe];
+    args.push("--extern".into());
+    args.push(format!("kernel_hal={}", shared_hal_rlib.display()));
+    extra_inputs.push(shared_hal_rlib.clone());
+    args.push("--extern".into());
+    args.push(format!("kernel_prod_core={}", prod_core_rlib.display()));
+    extra_inputs.push(prod_core_rlib.clone());
+    for rpath in rlibs.values() {
+        extra_inputs.push(rpath.clone());
+    }
+    args.push("-L".into());
+    args.push(format!("dependency={}", lock.verus_core_dir.display()));
+    args.push("-L".into());
+    args.push(format!("dependency={}", out_dir.join("verified").display()));
+    args.push("-L".into());
+    args.push(format!("dependency={}", out_dir.join("kernel-libs").join("esp").display()));
+    args.push("-L".into());
+    args.push(format!("dependency={}", klib_dir.display()));
+
+    let outputs = vec![
+        ("BOOTX64.EFI".into(), efi_out.clone()),
+        ("kernel-esp-prod.map".into(), map_out.clone()),
+    ];
+    let res = compile_rustc_with_depfile(
+        lock,
+        root,
+        "kernel_prod:esp-prod",
+        &prod_entry_src,
+        &extra_inputs,
+        &args,
+        &outputs,
+        &dep_out,
+        cache_dir,
+        Duration::from_secs(60),
+    )?;
+    if !res.undeclared_reads.is_empty() {
+        return Err(format!(
+            "R3 UNDECLARED READS in kernel_prod:esp-prod: {:?}",
+            res.undeclared_reads
+        ));
+    }
+    if !res.ok {
+        return Err(format!("FAIL compiling kernel_prod:esp-prod:\n{}", res.log));
+    }
+    if res.cache_hit {
+        metrics.rustc_cached += 1;
+    } else {
+        metrics.rustc_executed += 1;
+    }
+    check_no_imports(&efi_out)?;
+    Ok((efi_out, map_out))
+}
+
 fn print_live_map(root: &Path) -> Result<(), String> {
     println!("=== CREATEOS v2 LIVE ARCHITECTURE MAP (generated directly from source) ===");
     let groups: &[(&str, &str, &str, PathBuf)] = &[
@@ -1050,6 +1213,8 @@ fn run_pipeline_inner(
         ("shadow_fb", root.join("verified/shadow_fb.rs"), floor("shadow_fb")?, &[]),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
+    let prod_core_src_dir = root.join("kernel").join("prod_core").join("src");
+    let prod_entry_src = root.join("kernel").join("prod").join("src").join("main.rs");
 
     // -----------------------------------------------------------------------
     // Construct & verify the real Flat ECS DAG via Verus-proved EcsGraph
@@ -1058,10 +1223,12 @@ fn run_pipeline_inner(
     let core_src_dir = root.join("kernel").join("core").join("src");
     let mut hal_rs_files: Vec<PathBuf> = Vec::new();
     let mut core_rs_files: Vec<PathBuf> = Vec::new();
+    let mut prod_core_rs_files: Vec<PathBuf> = Vec::new();
     collect_rs_recursive(&hal_src_dir, &mut hal_rs_files)?;
     collect_rs_recursive(&core_src_dir, &mut core_rs_files)?;
-    if hal_rs_files.is_empty() || core_rs_files.is_empty() {
-        return Err("FAIL: missing kernel/hal/src or kernel/core/src files".into());
+    collect_rs_recursive(&prod_core_src_dir, &mut prod_core_rs_files)?;
+    if hal_rs_files.is_empty() || core_rs_files.is_empty() || prod_core_rs_files.is_empty() {
+        return Err("FAIL: missing kernel/hal/src, kernel/core/src, or kernel/prod_core/src files".into());
     }
 
     let mut all_source_files: Vec<PathBuf> = Vec::new();
@@ -1073,7 +1240,9 @@ fn run_pipeline_inner(
     }
     all_source_files.extend(hal_rs_files.iter().cloned());
     all_source_files.extend(core_rs_files.iter().cloned());
+    all_source_files.extend(prod_core_rs_files.iter().cloned());
     all_source_files.push(kernel_src.clone());
+    all_source_files.push(prod_entry_src.clone());
     all_source_files.push(root.join("tools").join("tools.lock.json"));
 
     let mut graph = EcsGraph::new(0);
@@ -1159,6 +1328,32 @@ fn run_pipeline_inner(
     graph
         .register_job(k_inputs, k_out_fid, vec![hal_jid, core_jid])
         .map_err(|e| format!("ECS register kernel failed: {e:?}"))?;
+
+    // Phase 0 Microkernel v2: Production Core + Production UEFI binary (shares the EXACT same `hal_jid`!)
+    let mut prod_core_fids = Vec::new();
+    for p in &prod_core_rs_files {
+        let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+        prod_core_fids.push(intern_file(&mut graph, &rel)?);
+    }
+    let prod_core_out_fid = intern_file(&mut graph, "out/kernel-libs/esp-prod/libkernel_prod_core.rlib")?;
+    let mut prod_core_inputs = prod_core_fids;
+    prod_core_inputs.extend_from_slice(&os_rlib_fids);
+    prod_core_inputs.push(hal_out_fid);
+    let mut prod_core_deps = os_job_ids.clone();
+    prod_core_deps.push(hal_jid);
+    let prod_core_jid = graph
+        .register_job(prod_core_inputs, prod_core_out_fid, prod_core_deps)
+        .map_err(|e| format!("ECS register kernel_prod_core failed: {e:?}"))?;
+
+    let prod_entry_fid = intern_file(&mut graph, "kernel/prod/src/main.rs")?;
+    let prod_out_fid = intern_file(&mut graph, "out/esp-prod/EFI/BOOT/BOOTX64.EFI")?;
+    graph
+        .register_job(
+            vec![prod_entry_fid, hal_out_fid, prod_core_out_fid],
+            prod_out_fid,
+            vec![hal_jid, prod_core_jid],
+        )
+        .map_err(|e| format!("ECS register kernel_prod failed: {e:?}"))?;
 
     let source_key = compute_source_key(root, &all_source_files)?;
     let mut source_gate = Gate::new(source_key, 1);
@@ -1884,10 +2079,25 @@ fn run_pipeline_inner(
             core_violations.push(format!("{}: trust={v:?} asm={asm_n}", src_f.display()));
         }
     }
+    let prod_core_lib_raw = fs::read_to_string(prod_core_src_dir.join("lib.rs"))
+        .map_err(|e| format!("failed reading kernel/prod_core/src/lib.rs: {e}"))?;
+    let prod_core_lib_clean = crate::gates::strip_rust_comments_and_strings(&prod_core_lib_raw);
+    if !prod_core_lib_clean.contains("#![forbid(unsafe_code)]") {
+        core_violations.push("kernel/prod_core/src/lib.rs missing #![forbid(unsafe_code)]".into());
+    }
+    for src_f in &prod_core_rs_files {
+        let (v, asm_n) = scan_trust_file(src_f, true, true, &core_allow)?;
+        if !v.is_empty() || asm_n > 0 {
+            core_violations.push(format!("{}: trust={v:?} asm={asm_n}", src_f.display()));
+        }
+    }
+    if let Err(e) = check_no_verify_cfg_drift(&prod_core_rs_files) {
+        core_violations.push(e);
+    }
     let core_e8_ok = core_violations.is_empty();
     run_gated(&mut source_gate, core_e8_ok)?;
     if !core_e8_ok {
-        return Err(format!("FAIL Rule E8 on kernel/core: {core_violations:?}"));
+        return Err(format!("FAIL Rule E8 on kernel/core + kernel/prod_core: {core_violations:?}"));
     }
 
     // 3b. Layer 1 (`kernel/hal/src/**`): ONLY layer allowed unsafe + asm (total asm <= MAX_ASM_LINES) + `mod_file` (R3 `.d`)
@@ -1907,25 +2117,38 @@ fn run_pipeline_inner(
             hal_violations.push(format!("{}: trust={v:?}", src_f.display()));
         }
     }
-    // 3c. Layer 3 (`kernel/src/main.rs`): thin UEFI entry (0 asm, <= 60 LOC, <= 2 `unsafe` hits)
+    if let Err(e) = check_no_verify_cfg_drift(&hal_rs_files) {
+        hal_violations.push(e);
+    }
+    // 3c. Layer 3 (`kernel/src/main.rs` + `kernel/prod/src/main.rs`): thin UEFI entry (0 asm, <= 60 LOC, <= 2 `unsafe` hits)
     let mut entry_allow: BTreeSet<&str> = BTreeSet::new();
     entry_allow.insert("unsafe");
     entry_allow.insert("linker_attr");
-    let (entry_v, entry_asm) = scan_trust_file(&kernel_src, true, true, &entry_allow)?;
-    let entry_raw = fs::read_to_string(&kernel_src).map_err(|e| e.to_string())?;
-    let entry_loc = entry_raw.lines().count();
-    let (entry_no_unsafe_v, _) = gates::scan_trust_str("kernel/src/main.rs", &entry_raw, true, true, &{
-        let mut s = BTreeSet::new();
-        s.insert("linker_attr");
-        s
-    });
-    if !entry_v.is_empty() || entry_asm > 0 || entry_loc > 60 || entry_no_unsafe_v.len() > 2 {
-        hal_violations.push(format!(
-            "kernel/src/main.rs: trust={entry_v:?} asm={entry_asm} loc={entry_loc}/60 unsafe_hits={}/2",
-            entry_no_unsafe_v.len()
-        ));
+    for (label, path) in [("kernel/src/main.rs", &kernel_src), ("kernel/prod/src/main.rs", &prod_entry_src)] {
+        let (entry_v, entry_asm) = scan_trust_file(path, true, true, &entry_allow)?;
+        let entry_raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let entry_loc = entry_raw.lines().count();
+        let (entry_no_unsafe_v, _) = gates::scan_trust_str(label, &entry_raw, true, true, &{
+            let mut s = BTreeSet::new();
+            s.insert("linker_attr");
+            s
+        });
+        if !entry_v.is_empty() || entry_asm > 0 || entry_loc > 60 || entry_no_unsafe_v.len() > 2 {
+            hal_violations.push(format!(
+                "{label}: trust={entry_v:?} asm={entry_asm} loc={entry_loc}/60 unsafe_hits={}/2",
+                entry_no_unsafe_v.len()
+            ));
+        }
     }
-    console_sources(core_rs_files.iter().chain(&hal_rs_files).chain(std::iter::once(&kernel_src)).cloned())?;
+    console_sources(
+        core_rs_files
+            .iter()
+            .chain(&prod_core_rs_files)
+            .chain(&hal_rs_files)
+            .chain(std::iter::once(&kernel_src))
+            .chain(std::iter::once(&prod_entry_src))
+            .cloned(),
+    )?;
     const MAX_ASM_LINES: usize = 305;
     let k_trust_ok = hal_violations.is_empty() && hal_asm_total <= MAX_ASM_LINES && hal_asm_total == 300;
     run_gated(&mut source_gate, k_trust_ok)?;
@@ -2070,6 +2293,80 @@ fn run_pipeline_inner(
         g5c_rep.ct_eq_insns,
         stack_rep.entry_count,
         stack_rep.max_single_frame_bytes
+    );
+
+    // -----------------------------------------------------------------------
+    // [4b/6] Phase 0 Microkernel v2 Production Binary (`createos-prod.efi`)
+    //        Same compiled `libkernel_hal.rlib`, zero-bloat gate (`.text <= 250 KiB`),
+    //        Gates 5 / 5b / 5c / 6, bound to independent Verus O(1) `prod_gate`!
+    // -----------------------------------------------------------------------
+    println!("=== [4b/6] Phase 0 Microkernel v2 Production Binary (`createos-prod.efi`) & Gates ===");
+    let (prod_efi_out, prod_map_out) =
+        build_prod_kernel(lock, root, &out_dir, &rlibs, &cache_dir, &mut metrics)?;
+    let prod_efi_sha = sha256_file_bytes(&prod_efi_out)
+        .map_err(|e| format!("failed hashing prod BOOTX64.EFI: {e}"))?;
+    let prod_efi_hex = to_hex(&prod_efi_sha);
+    let prod_image_key = digest_to_key(&prod_efi_sha);
+    let mut prod_gate = Gate::new(prod_image_key, 1);
+
+    let prod_bloat = check_prod_map_zero_bloat(&prod_efi_out, &prod_map_out, 256_000)?;
+    run_gated(&mut prod_gate, true)?;
+    let prod_stack_rep = inspect_efi_stack(&prod_efi_out, 4096)?;
+    let prod_disasm = audit_efi_disasm(lock, &prod_efi_out, 0, true)?;
+    let prod_g5c = audit_efi_secret_hygiene(lock, &prod_efi_out, &prod_map_out, &prod_stack_rep)?;
+    let prod_kpti_sz = prod_disasm.kpti_vsize.unwrap_or(0);
+    let prod_g5_ok = prod_disasm.simd_hits.is_empty();
+    let prod_g5b_ok = prod_disasm.banned_priv_hits.is_empty()
+        && prod_kpti_sz > 0
+        && prod_kpti_sz <= 4096
+        && prod_disasm.kpti_xrstor64_count == 1
+        && prod_disasm.text_xsetbv_count == 1;
+    let prod_g5c_ok = prod_g5c.violations.is_empty();
+    let prod_cxx_ok = check_map_no_cxx_frame_handler(&prod_map_out).is_ok();
+    let prod_g6_ok = prod_stack_rep.violations.is_empty() && prod_cxx_ok;
+    run_gated(&mut prod_gate, prod_g5_ok)?;
+    run_gated(&mut prod_gate, prod_g5b_ok)?;
+    run_gated(&mut prod_gate, prod_g5c_ok)?;
+    run_gated(&mut prod_gate, prod_g6_ok)?;
+    if !prod_g5_ok {
+        return Err(format!("FAIL Prod Gate 5: {:?}", prod_disasm.simd_hits));
+    }
+    if !prod_g5b_ok {
+        return Err(format!(
+            "FAIL Prod Gate 5b: banned={:?} kpti={}B xrstor64={} xsetbv={}",
+            prod_disasm.banned_priv_hits,
+            prod_kpti_sz,
+            prod_disasm.kpti_xrstor64_count,
+            prod_disasm.text_xsetbv_count
+        ));
+    }
+    if !prod_g5c_ok {
+        return Err(format!("FAIL Prod Gate 5c: {:?}", prod_g5c.violations));
+    }
+    if !prod_g6_ok {
+        return Err(format!(
+            "FAIL Prod Gate 6: stack={:?} cxx_stripped={prod_cxx_ok}",
+            prod_stack_rep.violations
+        ));
+    }
+    println!(
+        "Built PROD: {} ({} bytes, .text={}B <= 256000B, .rdata={}B, .data={}B, .kpti={}B, syms={}, sha256={})",
+        prod_efi_out.display(),
+        prod_bloat.file_bytes,
+        prod_bloat.text_vsize,
+        prod_bloat.rdata_vsize,
+        prod_bloat.data_vsize,
+        prod_bloat.kpti_vsize,
+        prod_bloat.symbol_count,
+        prod_efi_hex
+    );
+    println!(
+        "OK: PROD Gates 5/5b/5c/6 + Zero-Bloat PASS (0 SIMD, 0 syscall/swapgs, 0 W+X, hal_explicit_zero={}, scrub_stack={}B, ct_eq_32={} insns, {} .pdata fns max {}B <= 4096B).",
+        prod_g5c.explicit_zero_calls,
+        prod_g5c.scrub_stack_frame_bytes,
+        prod_g5c.ct_eq_insns,
+        prod_stack_rep.entry_count,
+        prod_stack_rep.max_single_frame_bytes
     );
 
     if goal == PipelineGoal::SoldierControl {
@@ -2481,6 +2778,40 @@ fn run_pipeline_inner(
         live?;
         if !same {return Err("Oracle 14 release image drift".into());}
         println!("PASS [Host Oracle #14] release image_sha256={} 1280x800",to_hex(&efi_bytes_sha));
+
+        // Phase 0 Microkernel v2 Production Binary Host-Side QMP + TCG Oracle (`createos-prod.efi`)
+        let prod_obs = run_qemu_with_host_oracle(
+            lock,
+            &out_dir,
+            "esp-prod",
+            "qemu-prod-phase0-serial",
+            Duration::from_secs(30),
+        )?;
+        metrics.qemu_runs += 1;
+        let prod_res = prod_obs.verify_prod_phase0_host_oracle();
+        let prod_same = sha256_file_bytes(&prod_efi_out).map_err(|e| e.to_string())? == prod_efi_sha;
+        run_gated(&mut prod_gate, prod_res.is_ok() && prod_same)?;
+        prod_res.map_err(|e| format!("FAIL [Prod Phase 0 Host Oracle]: {e}\n{}", prod_obs.serial_diag))?;
+        if !prod_same {
+            return Err("Prod Phase 0 release image drift".into());
+        }
+        let prod_hwm = prod_obs
+            .serial_diag
+            .lines()
+            .find_map(|s| s.strip_prefix("PROD_KSTACK_HWM: ")?.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        println!(
+            "PASS [Host Oracle #22 — PROD Microkernel v2 Phase 0] sha256={} CR0=0x{:x} CR4=0x{:x} EFER=0x{:x} VT-d.GSTS=0x{:08x} tpm2_uc={} dmar_unmap={} ecam_unmap={} PROD_KSTACK_HWM={}B <= 8600B.",
+            prod_efi_hex,
+            prod_obs.cr0,
+            prod_obs.cr4,
+            prod_obs.efer,
+            prod_obs.vtd_gsts,
+            prod_obs.tpm2_mmio_uc_ok,
+            prod_obs.dmar_unmapped,
+            prod_obs.ecam_unmapped,
+            prod_hwm
+        );
     } else {
         println!("=== [5/6] QEMU Host-Oracle Suite Skipped (--no-qemu) ===");
     }
@@ -2515,15 +2846,28 @@ fn run_pipeline_inner(
     );
     enforce_cost("build", &card, &costs, 200, elapsed_ms)?;
 
-    // Re-hash BOOTX64.EFI right before publish to prove zero TOCTOU drift!
+    // Re-hash BOTH verify (`BOOTX64.EFI`) AND prod (`esp-prod/EFI/BOOT/BOOTX64.EFI`) right before
+    // publish to prove zero TOCTOU drift across both binaries!
     let final_efi_key = digest_to_key(
         &sha256_file_bytes(&efi_out).map_err(|e| format!("final hash failed: {e}"))?,
     );
+    let final_prod_key = digest_to_key(
+        &sha256_file_bytes(&prod_efi_out).map_err(|e| format!("final prod hash failed: {e}"))?,
+    );
     let required_extra = if run_qemu { 13 } else { 4 };
+    let required_prod = if run_qemu { 6 } else { 5 };
     let extra_ok = supplemental.slot_count() == required_extra
         && can_publish(&source_gate, source_key, 1, &supplemental, final_efi_key, 1);
-    println!("  Additional EFI checks={} (blocking={})",supplemental.slot_count(),supplemental.blocking_count());
-    let gate_ok = extra_ok && if run_qemu {
+    let prod_ok = prod_gate.slot_count() == required_prod
+        && can_publish(&source_gate, source_key, 1, &prod_gate, final_prod_key, 1);
+    println!(
+        "  Additional EFI checks={} (blocking={}); PROD EFI checks={} (blocking={})",
+        supplemental.slot_count(),
+        supplemental.blocking_count(),
+        prod_gate.slot_count(),
+        prod_gate.blocking_count()
+    );
+    let gate_ok = extra_ok && prod_ok && if run_qemu {
         image_gate.slot_count() == release_gate::ORACLE_SLOT_COUNT && can_publish_with_oracle(
             &source_gate,
             source_key,

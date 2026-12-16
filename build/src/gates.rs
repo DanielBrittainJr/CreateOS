@@ -450,7 +450,13 @@ pub fn scan_trust_str(
             "MaybeUninit" => {
                 push_hit(ln, "maybe_uninit", "forbidden `MaybeUninit` outside HAL (can skip secret Drop scrub)");
             }
-            "physical_ps2" | "from_verified_receipts" => {
+            "physical_ps2"
+            | "from_verified_receipts"
+            | "mint_hw_vspace_receipt"
+            | "mint_hw_spec_receipt"
+            | "mint_hw_display_receipt"
+            | "mint_hw_dma_receipt"
+            | "mint_hw_hid_receipt" => {
                 push_hit(ln, "hal_sealed_token", "forbidden HAL-only sealed token constructor outside HAL/Verus crate");
             }
             "asm" | "global_asm" | "naked_asm" if next == "!" => push_hit(ln, "asm", "forbidden `asm`"),
@@ -947,6 +953,7 @@ pub struct EfiDisasmAudit {
     pub priv_census: BTreeMap<String, usize>,
     pub kpti_vsize: Option<u32>,
     pub kpti_xrstor64_count: usize,
+    pub kpti_xsave64_count: usize,
     pub text_xsetbv_count: usize,
 }
 
@@ -974,6 +981,7 @@ pub fn audit_efi_disasm_str(
     let mut priv_census: BTreeMap<String, usize> = BTreeMap::new();
     let mut ldmxcsr_seen = 0usize;
     let mut kpti_xrstor_seen = 0usize;
+    let mut kpti_xsave_seen = 0usize;
     let mut xsetbv_seen = 0usize;
     let mut current_section = String::new();
 
@@ -1000,6 +1008,11 @@ pub fn audit_efi_disasm_str(
                 && kpti_xrstor_seen == 0
                 && !has_simd_fp_register(line)
                 && ml == "xrstor64";
+            let allowed_kpti_xsave = allow_kpti_xrstor
+                && current_section == ".kpti"
+                && kpti_xsave_seen == 0
+                && !has_simd_fp_register(line)
+                && ml == "xsave64";
             let allowed_xsetbv = allow_kpti_xrstor
                 && current_section == ".text"
                 && xsetbv_seen == 0
@@ -1009,6 +1022,9 @@ pub fn audit_efi_disasm_str(
                 ldmxcsr_seen += 1;
             } else if allowed_kpti_xrstor {
                 kpti_xrstor_seen += 1;
+                *priv_census.entry(ml.clone()).or_insert(0) += 1;
+            } else if allowed_kpti_xsave {
+                kpti_xsave_seen += 1;
                 *priv_census.entry(ml.clone()).or_insert(0) += 1;
             } else if allowed_xsetbv {
                 xsetbv_seen += 1;
@@ -1059,6 +1075,7 @@ pub fn audit_efi_disasm_str(
         priv_census,
         kpti_vsize,
         kpti_xrstor64_count: kpti_xrstor_seen,
+        kpti_xsave64_count: kpti_xsave_seen,
         text_xsetbv_count: xsetbv_seen,
     }
 }

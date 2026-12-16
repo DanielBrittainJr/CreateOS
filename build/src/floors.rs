@@ -7,7 +7,7 @@
 
 use std::sync::OnceLock;
 
-pub const FLOORS: [(&str, usize); 52] = [
+pub const FLOORS: [(&str, usize); 59] = [
     ("airlock_pack", 21),
     ("auth_fsm", 36),
     ("aux_ps2", 19),
@@ -40,6 +40,13 @@ pub const FLOORS: [(&str, usize); 52] = [
     ("kbd_ps2", 51),
     ("membrane_cap", 29),
     ("noninterference_lock", 17),
+    ("nuc_cspace_v2", 23),
+    ("nuc_if_v2", 6),
+    ("nuc_init_v2", 14),
+    ("nuc_ipc_sched_v2", 20),
+    ("nuc_policy_v2", 65),
+    ("nuc_syscall_v2", 25),
+    ("nuc_vspace_v2", 16),
     ("nvme_ro", 49),
     ("ptable", 62),
     ("sched", 38),

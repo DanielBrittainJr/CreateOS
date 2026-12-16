@@ -1172,6 +1172,77 @@ impl ProdRuntime {
         true
     }
 
+    /// Initializes the uniform `N = 16` Microkernel v2 KPTI domain page tables (`PML4[0]` shared
+    /// supervisor subtree, `PML4[1]` exit guard, `PML4[2]` per-domain user space) and all `16`
+    /// Verus-audited `XSAVE` state pages (`H1`/`H2`).
+    #[inline(never)]
+    pub fn init_prod_domains(&self) {
+        unsafe { crate::prod_kpti::init_prod_kpti_domains() }
+    }
+
+    /// Stages Ring-3 machine code into `dom` (`U_RX` code, `U_RW` stack/data, optional `U_RW` priv)
+    /// using Verus `ptable::encode_leaf_4k` (`W^X`), audits the 4-level domain PML4, and returns
+    /// safe `ProdDomainRegs` for `int 0x80` / Ring-3 execution.
+    #[inline(never)]
+    pub fn stage_prod_domain(
+        &self,
+        dom: usize,
+        code: &[u8],
+        map_priv: bool,
+    ) -> Option<crate::prod_kpti::ProdDomainRegs> {
+        unsafe { crate::prod_kpti::stage_prod_domain(dom, code, map_priv) }
+    }
+
+    /// Executes one Ring-3 step of `regs` via `.kpti` `kpti_prod_run_user` (`iretq` -> `int 0x80` / trap)
+    /// with eager `xrstor64`/`xsave64`, clean CPU FPU/SSE/AVX2 reset, `IBPB` on cross-domain CR3 switch,
+    /// and `VERW` immediately before `iretq`.
+    #[inline(never)]
+    pub fn run_prod_domain(&self, regs: &mut crate::prod_kpti::ProdDomainRegs) {
+        unsafe {
+            crate::prod_kpti::run_prod_domain_once(
+                regs,
+                self.info.features.has_md_clear,
+                self.info.features.has_ibrs_ibpb,
+            );
+        }
+    }
+
+    /// Exhaustive 4-level hardware audit of `dom`'s KPTI page table (`W^X`, `PS=0`, `PML4[1]=0`,
+    /// zero supervisor leaks, and full teardown check when `expect_revoked == true`).
+    #[inline(never)]
+    pub fn audit_prod_domain_pml4(&self, dom: usize, expect_revoked: bool) -> bool {
+        unsafe { crate::prod_kpti::audit_prod_domain_pml4(dom, expect_revoked) }
+    }
+
+    #[inline(never)]
+    pub fn write_prod_frame_u64(&self, dom: usize, frame_slot: usize, byte_off: usize, val: u64) -> bool {
+        unsafe { crate::prod_kpti::write_prod_frame_u64(dom, frame_slot, byte_off, val) }
+    }
+
+    #[inline(never)]
+    pub fn read_prod_frame_u64(&self, dom: usize, frame_slot: usize, byte_off: usize) -> Option<u64> {
+        unsafe { crate::prod_kpti::read_prod_frame_u64(dom, frame_slot, byte_off) }
+    }
+
+    /// Executes ALL five Intel x86-64 `H1`–`H6` revocation barriers synchronously for `target_dom`
+    /// and mints a non-`Copy` Layer-A `VerifiedBarrierBundle` for `NucleusState::dispatch_syscall`.
+    #[inline(never)]
+    pub fn execute_prod_revoke_barrier(
+        &self,
+        target_dom: usize,
+        fill_pixel: u32,
+    ) -> Option<nuc_policy_v2::VerifiedBarrierBundle> {
+        unsafe {
+            crate::prod_kpti::execute_prod_revoke_barrier(
+                target_dom,
+                self.info.gop,
+                self.info.features.has_md_clear,
+                self.info.features.has_ibrs_ibpb,
+                fill_pixel,
+            )
+        }
+    }
+
     /// Runs the full 4-level Verus `audit_kernel_cr3_leaf`/`audit_kernel_cr3_link` sweep +
     /// ECAM/DMAR/IOAPIC/NULL/Guard unmap + GDT/IDT/VT-d/KPT/XSAVE `S_RO` + TPM2 `UC` audit.
     #[inline(never)]

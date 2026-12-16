@@ -146,7 +146,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 83] = [
+const CANARIES: [Canary; 90] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -816,6 +816,41 @@ const CANARIES: [Canary; 83] = [
         target: "lock_overwrite_box", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("lock_overwrite_box", "DirtyBox { x0: 0, y0: 0, x1: self.sw, y1: self.sh, frame_seq }", "DirtyBox { x0: 0, y0: 0, x1: self.sw - 1, y1: self.sh, frame_seq }")],
     },
+    Canary {
+        name: "P1-N1", krate: "nuc_policy_v2", deps: &[], scope: None,
+        target: "assemble_barrier_bundle", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("assemble_barrier_bundle", "if vspace.is_valid() && spec_r.is_valid() && disp.is_valid() && dma.is_valid() && hid.is_valid() {", "if vspace.is_valid() && spec_r.is_valid() && disp.is_valid() && dma.is_valid() {")],
+    },
+    Canary {
+        name: "P1-N2", krate: "nuc_cspace_v2", deps: &["nuc_policy_v2"], scope: None,
+        target: "check_cap_allowed_by_policy", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("check_cap_allowed_by_policy", "if pol.is_ai_domain(dom) {", "if false && pol.is_ai_domain(dom) {")],
+    },
+    Canary {
+        name: "P1-N3", krate: "nuc_vspace_v2", deps: &["nuc_policy_v2", "nuc_cspace_v2"], scope: None,
+        target: "map_from_cap", diagnostic: "value may fail to meet its declared type invariant", auxiliary: 1,
+        edits: &[("map_from_cap", "if (req_rights & RIGHT_WRITE) != 0u8 && (req_rights & RIGHT_EXEC) != 0u8 {", "if false && (req_rights & RIGHT_WRITE) != 0u8 && (req_rights & RIGHT_EXEC) != 0u8 {")],
+    },
+    Canary {
+        name: "P1-N4", krate: "nuc_ipc_sched_v2", deps: &["nuc_policy_v2", "nuc_cspace_v2"], scope: None,
+        target: "send_ipc", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("send_ipc", "if !pol.can_write(src_p, dst_p) {", "if false && !pol.can_write(src_p, dst_p) {")],
+    },
+    Canary {
+        name: "P1-N5", krate: "nuc_init_v2", deps: &["nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2"], scope: None,
+        target: "theorem_init0_establishes_invariant", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("theorem_init0_establishes_invariant", "use_type_invariant(init);", "let _ = init;")],
+    },
+    Canary {
+        name: "P1-N6", krate: "nuc_syscall_v2", deps: &["nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2", "nuc_init_v2"], scope: None,
+        target: "dispatch_syscall", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("dispatch_syscall", "if target_dom != caller && !self.policy.can_control(cp, tp) {", "if false && target_dom != caller && !self.policy.can_control(cp, tp) {")],
+    },
+    Canary {
+        name: "P1-N7", krate: "nuc_if_v2", deps: &["nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2", "nuc_init_v2", "nuc_syscall_v2"], scope: None,
+        target: "theorem_single_step_local_respect", diagnostic: "assertion failed", auxiliary: 0,
+        edits: &[("theorem_single_step_local_respect", "pol.lemma_policy_axioms();", "let _ = pol;")],
+    },
 ];
 
 // Cross-repo comparison runs in locks_step13.py. Keep the pinned copies
@@ -868,37 +903,57 @@ fn scoped_mutations(
         return Err("Gate 2b diagnostic path or function range mismatch".into());
     }
     check_term_freeze(verified)?;
-    let mut trials: Vec<_> = CANARIES.iter().flat_map(|m| {
+    let trials: Vec<_> = CANARIES.iter().flat_map(|m| {
         let seeds = if m.name.starts_with("S13-") { 5 } else if m.name.starts_with("S18-") { 2 } else { 1 };
         (0..seeds).map(move |seed| (m, seed))
     }).collect();
+    // Partition into `early` (zero-dep or Base12-only deps; starts immediately when Base12 lands!)
+    // vs `late` (depends on Wave3 crates). Zero proofs or seeds dropped — pure DAG hoisting!
+    let is_base12_dep = |d: &str| {
+        matches!(
+            d,
+            "boot_guards"
+                | "ptable"
+                | "slots"
+                | "cap_pt"
+                | "vtd"
+                | "sha256"
+                | "validator"
+                | "sched"
+                | "sys_gov"
+                | "block_ir"
+                | "block_emit"
+                | "system_isolation"
+                | "block_ir_v1"
+        )
+    };
+    let (mut early_vec, mut late_vec): (Vec<_>, Vec<_>) = trials
+        .into_iter()
+        .partition(|(m, _)| m.deps.iter().all(|d| is_base12_dep(d)));
+    let band = |m: &Canary| match m.krate {
+        "block_emit_v1" | "system_isolation_v1" | "system_isolation_v2" => 0,
+        "block_emit_v2_ops" | "block_rewrite_v2" | "validator_v2" => 1,
+        "block_ir_v2" | "beat_pub_v2" | "block_q16_v2" => 2,
+        "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "cfnt_cov" => 3,
+        "kbd_ps2" if m.target == "init_step" => 3,
+        "kbd_ps2" | "sha256_stream" | "airlock_pack" => 4,
+        _ => 5,
+    };
+    early_vec.sort_by_key(|(m, _)| band(m));
+    late_vec.sort_by_key(|(m, _)| band(m));
+    let split = early_vec.len();
+    let mut trials = early_vec;
+    trials.extend(late_vec);
     let mut sources = Vec::new();
-    // Within this invocation only, plants targeting the same function with
-    // identical source, seed, scope and imports can use one positive proof.
-    // Every mutant always gets a fresh Verus process and diagnostic check.
-    let split = trials.iter().position(|(m, _)| m.krate == "system_isolation_v1")
-        .ok_or("missing wave 3 canaries")?;
-    // Coarse longest-first bands from Suite 9c wall times. Keep the import
-    // boundary intact. The grading loop uses this same (canary, seed) order.
-    let (early, late) = trials.split_at_mut(split);
-    for wave in [early, late] {
-        wave.sort_by_key(|(m, _)| match m.krate {
-            "block_emit_v1" | "system_isolation_v1" | "system_isolation_v2" => 0,
-            "block_emit_v2_ops" | "block_rewrite_v2" | "validator_v2" => 1,
-            "block_ir_v2" | "beat_pub_v2" | "block_q16_v2" => 2,
-            "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "cfnt_cov" => 3,
-            "kbd_ps2" if m.target == "init_step" => 3,
-            "kbd_ps2" | "sha256_stream" | "airlock_pack" => 4,
-            _ => 5,
-        });
-    }
     let mut run_for = Vec::with_capacity(2 * trials.len());
     // Feed each ready twin and mutant to the next available worker. A slow
     // emitter check need not hold up unrelated checks. Keep both snapshots
     // pinned through the join, and restore queue order before grading.
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<String>, PathBuf)>();
     let jobs = std::sync::Mutex::new(rx);
-    let workers = std::thread::available_parallelism().map_or(8, |n| n.get().min(24));
+    // Leave 2 logical threads unpinned so concurrent host latency probes (`blockc`)
+    // and the OS scheduler do not get starved by 100% Z3 saturation.
+    let workers = std::thread::available_parallelism().map_or(8, |n| n.get().saturating_sub(2).clamp(8, 22));
     let runs = std::thread::scope(|scope| -> Result<Vec<_>, String> {
         let mut handles = Vec::new();
         for _ in 0..workers {
@@ -1974,20 +2029,23 @@ fn run_temp_tests(
                 return Err(format!("FAIL [Gate 5 hardened missed]: {}", s.trim()));
             }
         }
-        // Verify `.kpti` xrstor64 + `.text` xsetbv allowlist & `verw` non-SIMD census
-        let kpti_ok = "Disassembly of section .text:\n  1000: 0f 01 d1\txsetbv\nDisassembly of section .kpti:\n  2000: fc\tcld\n  2001: 0f 01 ca\tclac\n  2004: 48 0f ae 28\txrstor64\t[rax]\n  2008: 0f 00 28\tverw\tword ptr [rax]\n";
+        // Verify `.kpti` xrstor64 + xsave64 + `.text` xsetbv allowlist & `verw` non-SIMD census
+        let kpti_ok = "Disassembly of section .text:\n  1000: 0f 01 d1\txsetbv\nDisassembly of section .kpti:\n  2000: fc\tcld\n  2001: 0f 01 ca\tclac\n  2004: 48 0f ae 28\txrstor64\t[rax]\n  2008: 48 0f ae 20\txsave64\t[rax]\n  200c: 0f 00 28\tverw\tword ptr [rax]\n";
         let a_ok = audit_efi_disasm_str(kpti_ok, 0, true, Some(4096));
         if !a_ok.simd_hits.is_empty()
             || !a_ok.banned_priv_hits.is_empty()
             || a_ok.kpti_xrstor64_count != 1
+            || a_ok.kpti_xsave64_count != 1
             || a_ok.text_xsetbv_count != 1
         {
             return Err(format!("FAIL [Gate 5/5b clean .kpti/.text false positive]: {a_ok:?}"));
         }
-        // Negative plants for M7: 2nd xrstor64, xrstor64 in .text, 32-bit xrstor in .kpti, 2nd xsetbv, xsetbv in .kpti
+        // Negative plants for M7/P1: 2nd xrstor64, 2nd xsave64, xrstor64/xsave64 in .text, 32-bit xrstor in .kpti, 2nd xsetbv, xsetbv in .kpti
         let bad_xsave_samples = [
             "Disassembly of section .kpti:\n  2000: 48 0f ae 28\txrstor64\t[rax]\n  2004: 48 0f ae 28\txrstor64\t[rax]\n",
+            "Disassembly of section .kpti:\n  2000: 48 0f ae 20\txsave64\t[rax]\n  2004: 48 0f ae 20\txsave64\t[rax]\n",
             "Disassembly of section .text:\n  1000: 48 0f ae 28\txrstor64\t[rax]\n",
+            "Disassembly of section .text:\n  1000: 48 0f ae 20\txsave64\t[rax]\n",
             "Disassembly of section .kpti:\n  2000: 0f ae 28\txrstor\t[rax]\n",
             "Disassembly of section .text:\n  1000: 0f 01 d1\txsetbv\n  1003: 0f 01 d1\txsetbv\n",
             "Disassembly of section .kpti:\n  2000: 0f 01 d1\txsetbv\n",
@@ -2114,6 +2172,11 @@ fn run_temp_tests(
             "fn h(x: u8) { let _ = core::mem::MaybeUninit::new(x); }",
             "fn k() { let _ = InputOrigin::physical_ps2(); }",
             "fn m() { let _ = HardwareBarrierProof::from_verified_receipts(true,true,true,true,true,true); }",
+            "fn n() { let _ = VSpaceFlushReceipt::mint_hw_vspace_receipt(0,0,1,true); }",
+            "fn p() { let _ = SpecMitigationReceipt::mint_hw_spec_receipt(1,true,true,true); }",
+            "fn q() { let _ = DisplayScrubReceipt::mint_hw_display_receipt(1,1,true); }",
+            "fn r() { let _ = DmaQuietReceipt::mint_hw_dma_receipt(0,true); }",
+            "fn s() { let _ = HidDrainReceipt::mint_hw_hid_receipt(0,true,true); }",
         ] {
             let (fv, _) = scan_trust_str("s18_gate2.rs", bad_f, true, true, &empty_allow);
             if fv.is_empty() {

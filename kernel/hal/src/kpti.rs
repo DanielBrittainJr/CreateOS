@@ -138,6 +138,61 @@ pub(crate) struct DescTablePtr {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone)]
+pub(crate) struct ProdUserContext {
+    pub(crate) user_cr3: u64, // +0
+    pub(crate) rip: u64,      // +8
+    pub(crate) rsp: u64,      // +16
+    pub(crate) rflags: u64,   // +24
+    pub(crate) xsave_pa: u64, // +32
+    pub(crate) do_verw: u64,  // +40
+    pub(crate) rax: u64,      // +48
+    pub(crate) rbx: u64,      // +56
+    pub(crate) rcx: u64,      // +64
+    pub(crate) rdx: u64,      // +72
+    pub(crate) rsi: u64,      // +80
+    pub(crate) rdi: u64,      // +88
+    pub(crate) rbp: u64,      // +96
+    pub(crate) r8: u64,       // +104
+    pub(crate) r9: u64,       // +112
+    pub(crate) r10: u64,      // +120
+    pub(crate) r11: u64,      // +128
+    pub(crate) r12: u64,      // +136
+    pub(crate) r13: u64,      // +144
+    pub(crate) r14: u64,      // +152
+    pub(crate) r15: u64,      // +160
+    pub(crate) trap_vec: u64, // +168
+    pub(crate) trap_err: u64, // +176
+    pub(crate) trap_cr2: u64, // +184
+    pub(crate) trap_cs: u64,  // +192
+    pub(crate) trap_ss: u64,  // +200
+}
+const _: () = assert!(core::mem::size_of::<ProdUserContext>() == 208);
+const _: () = assert!(offset_of!(ProdUserContext, user_cr3) == 0);
+const _: () = assert!(offset_of!(ProdUserContext, rip) == 8);
+const _: () = assert!(offset_of!(ProdUserContext, rsp) == 16);
+const _: () = assert!(offset_of!(ProdUserContext, rflags) == 24);
+const _: () = assert!(offset_of!(ProdUserContext, xsave_pa) == 32);
+const _: () = assert!(offset_of!(ProdUserContext, do_verw) == 40);
+const _: () = assert!(offset_of!(ProdUserContext, rax) == 48);
+const _: () = assert!(offset_of!(ProdUserContext, r15) == 160);
+const _: () = assert!(offset_of!(ProdUserContext, trap_vec) == 168);
+const _: () = assert!(offset_of!(ProdUserContext, trap_ss) == 200);
+
+impl ProdUserContext {
+    pub(crate) const fn zeroed() -> Self {
+        Self {
+            user_cr3: 0, rip: 0, rsp: 0, rflags: 0x202, xsave_pa: 0, do_verw: 0,
+            rax: 0, rbx: 0, rcx: 0, rdx: 0, rsi: 0, rdi: 0, rbp: 0,
+            r8: 0, r9: 0, r10: 0, r11: 0, r12: 0, r13: 0, r14: 0, r15: 0,
+            trap_vec: 0, trap_err: 0, trap_cr2: 0, trap_cs: 0, trap_ss: 0,
+        }
+    }
+}
+
+pub(crate) const VEC_PROD_SYSCALL: u8 = 0x80;
+
+#[repr(C)]
 pub(crate) struct RunUserArgs {
     pub(crate) user_cr3: u64,            // +0
     pub(crate) user_rip: u64,            // +8
@@ -243,6 +298,12 @@ l0_reload_gdt_and_tss:
 .global __kpti_start
 __kpti_start:
 
+kpti_do_xrstor:
+    mov eax, 7
+    xor edx, edx
+    xrstor64 [r10]
+    ret
+
 .global kpti_enter_user
 kpti_enter_user:
     cli
@@ -259,6 +320,7 @@ kpti_enter_user:
     mov [r10 + 0], rsp
     mov rax, [rcx + 48]
     mov [r10 + 8], rax
+    mov qword ptr [r10 + 24], 0
 
     mov r11, [rcx + 0]
     mov r8,  [rcx + 8]
@@ -279,9 +341,7 @@ kpti_enter_user:
     cmp qword ptr [r10 + 0xFF8], 0
     jz 3f
     mov r9, rdx
-    mov eax, 7
-    xor edx, edx
-    xrstor64 [r10]
+    call kpti_do_xrstor
     mov rdx, r9
 3:
     xor eax, eax
@@ -310,6 +370,72 @@ kpti_enter_user:
     xor r10d, r10d
     iretq
 
+.global kpti_prod_run_user
+kpti_prod_run_user:
+    cli
+    push rbx
+    push rbp
+    push rdi
+    push rsi
+    push r12
+    push r13
+    push r14
+    push r15
+
+    lea r10, [rip + KPTI_ENTRY_STACK]
+    mov [r10 + 0], rsp
+    mov [r10 + 8], rcx
+    mov qword ptr [r10 + 24], 1
+
+    lea rsp, [r10 + 4096]
+    push 0x2b
+    push qword ptr [rcx + 16]
+    mov rax, [rcx + 24]
+    and eax, 0x0CD5
+    or  eax, 0x202
+    push rax
+    push 0x33
+    push qword ptr [rcx + 8]
+
+    mov r10, [rcx + 32]
+    call kpti_do_xrstor
+
+    xor eax, eax
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+
+    mov rbx, [rcx + 56]
+    mov rdx, [rcx + 72]
+    mov rsi, [rcx + 80]
+    mov rdi, [rcx + 88]
+    mov rbp, [rcx + 96]
+    mov r8,  [rcx + 104]
+    mov r9,  [rcx + 112]
+    mov r12, [rcx + 136]
+    mov r13, [rcx + 144]
+    mov r14, [rcx + 152]
+    mov r15, [rcx + 160]
+
+    push qword ptr [rcx + 48]
+    push qword ptr [rcx + 64]
+    mov r10, [rcx + 120]
+    mov r11, [rcx + 128]
+    mov rax, [rcx + 0]
+    test qword ptr [rcx + 40], 1
+    jz 4f
+    mov cr3, rax
+    pop rcx
+    pop rax
+    verw word ptr [rip + KPTI_GDT_PAGE + 0x188]
+    iretq
+4:
+    mov cr3, rax
+    pop rcx
+    pop rax
+    iretq
+
 .macro KPTI_VEC sym, num
 .global \sym
 \sym:
@@ -334,6 +460,7 @@ KPTI_VEC isr_exc_\n, \n
 KPTI_ERR \n
 .endr
 KPTI_VEC isr_beat_timer, 64
+KPTI_VEC isr_prod_syscall, 128
 KPTI_VEC isr_unexpected, 254
 
 .global isr_spurious
@@ -353,13 +480,15 @@ kpti_isr_common:
 
     push rax
     push rdx
+    push r10
+    push r11
     pushfq
     pop r11
 
     lea r10, [rip + KPTI_GDT_PAGE]
     mov rax, [r10 + 0x180]
     mov cr3, rax
-    mov rax, [rsp + 16]
+    mov rax, [rsp + 32]
     cmp rax, 2
     je 26f
     cmp rax, 8
@@ -367,31 +496,81 @@ kpti_isr_common:
     cmp rax, 18
     je 26f
     lea r10, [rip + KPTI_ENTRY_STACK]
-    mov rdi, [r10 + 8]
+    cmp qword ptr [r10 + 24], 0
+    jnz 30f
 
-    mov rax, [rsp + 16]
-    mov [rdi + 0], rax
-    mov rax, [rsp + 24]
-    mov [rdi + 8], rax
+    mov rdi, [r10 + 8]
     mov rax, [rsp + 32]
-    mov [rdi + 16], rax
+    mov [rdi + 0], rax
     mov rax, [rsp + 40]
-    mov [rdi + 24], rax
+    mov [rdi + 8], rax
     mov rax, [rsp + 48]
-    mov [rdi + 32], rax
+    mov [rdi + 16], rax
     mov rax, [rsp + 56]
-    mov [rdi + 40], rax
+    mov [rdi + 24], rax
     mov rax, [rsp + 64]
+    mov [rdi + 32], rax
+    mov rax, [rsp + 72]
+    mov [rdi + 40], rax
+    mov rax, [rsp + 80]
     mov [rdi + 48], rax
     mov rax, cr2
     mov [rdi + 56], rax
     mov [rdi + 64], r11
-    mov rax, [rsp + 8]
+    mov rax, [rsp + 24]
     mov [rdi + 72], rax
     mov [rdi + 80], rcx
-    mov rax, [rsp + 0]
+    mov rax, [rsp + 16]
     mov [rdi + 88], rax
+    jmp 31f
 
+30:
+    mov r11, [r10 + 8]
+    mov [r11 + 56],  rbx
+    mov [r11 + 64],  rcx
+    mov [r11 + 80],  rsi
+    mov [r11 + 88],  rdi
+    mov [r11 + 96],  rbp
+    mov [r11 + 104], r8
+    mov [r11 + 112], r9
+    mov [r11 + 136], r12
+    mov [r11 + 144], r13
+    mov [r11 + 152], r14
+    mov [r11 + 160], r15
+    mov rax, [rsp + 24]
+    mov [r11 + 48], rax
+    mov rax, [rsp + 16]
+    mov [r11 + 72], rax
+    mov rax, [rsp + 8]
+    mov [r11 + 120], rax
+    mov rax, [rsp + 0]
+    mov [r11 + 128], rax
+    mov rax, [rsp + 32]
+    mov [r11 + 168], rax
+    mov rax, [rsp + 40]
+    mov [r11 + 176], rax
+    mov rax, [rsp + 48]
+    mov [r11 + 8], rax
+    mov rax, [rsp + 56]
+    mov [r11 + 192], rax
+    mov rax, [rsp + 64]
+    mov [r11 + 24], rax
+    mov rax, [rsp + 72]
+    mov [r11 + 16], rax
+    mov rax, [rsp + 80]
+    mov [r11 + 200], rax
+    mov rax, cr2
+    mov [r11 + 184], rax
+
+    mov r10, [r11 + 32]
+    mov eax, 7
+    xor edx, edx
+    xsave64 [r10]
+    lea r10, [rip + KPTI_CLEAN_XSAVE_PAGE]
+    call kpti_do_xrstor
+    lea r10, [rip + KPTI_ENTRY_STACK]
+
+31:
     xor eax, eax
     lea rdi, [r10 + 3968]
     mov ecx, 16
@@ -400,6 +579,13 @@ kpti_isr_common:
     mov rsp, [r10 + 0]
     mov qword ptr [r10 + 0], 0
     mov qword ptr [r10 + 8], 0
+    mov qword ptr [r10 + 24], 0
+
+    xor edx, edx
+    xor r8d, r8d
+    xor r9d, r9d
+    xor r10d, r10d
+    xor r11d, r11d
 
     mov ecx, 16
 91:
@@ -475,7 +661,7 @@ kpti_isr_common:
     add rsp, 16
     iretq
 26:
-    push rcx
+    add rsp, 8
 25:
     mov rcx, [rsp + 24]
     mov rdx, [rsp + 32]
@@ -496,7 +682,9 @@ extern "efiapi" {
     pub(crate) static __kpti_end: u8;
     fn l0_reload_gdt_and_tss(gdtr: *const DescTablePtr, tss_sel: u16);
     pub(crate) fn kpti_enter_user(args: *const RunUserArgs);
+    pub(crate) fn kpti_prod_run_user(ctx: *mut ProdUserContext);
     fn isr_beat_timer();
+    fn isr_prod_syscall();
     fn isr_spurious();
     fn isr_unexpected();
     fn isr_exc_0();
@@ -644,6 +832,19 @@ pub(crate) unsafe fn setup_gdt_tss_idt() -> (u16, usize) {
         None => fatal_halt("FATAL: encode_idt_interrupt_gate(spurious) failed\n"),
     };
     *idt_ptr.add(VEC_SPURIOUS as usize) = IdtEntry { lo: slo, hi: shi };
+    // Vector 0x80 (128): SOLE DPL=3 Interrupt Gate (clears IF atomically) for Microkernel v2 syscalls.
+    let (sylo, syhi) = match encode_idt_interrupt_gate(
+        isr_prod_syscall as *const () as usize as u64,
+        GDT_KERNEL_CS,
+        0,
+    ) {
+        Some(v) => v,
+        None => fatal_halt("FATAL: encode_idt_interrupt_gate(prod_syscall) failed\n"),
+    };
+    *idt_ptr.add(VEC_PROD_SYSCALL as usize) = IdtEntry {
+        lo: sylo | (3u64 << 45), // DPL=3, P=1, Type=0xE (64-bit Interrupt Gate)
+        hi: syhi,
+    };
 
     let idtr = DescTablePtr {
         limit: (256 * 16 - 1) as u16,

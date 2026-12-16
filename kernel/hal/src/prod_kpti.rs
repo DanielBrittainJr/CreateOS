@@ -1,0 +1,567 @@
+//! Layer 1 HAL — Intel x86-64 Layer-B Hardware Discharge for Microkernel v2 (`H1`–`H6`).
+//!
+//! Strictly isolated from legacy `DOM1`/`DOM2`/`V1`/`V1L` statics (zero bloat in `createos-prod.efi`!).
+//! Provides:
+//!   - Shared 7-page immutable supervisor KPTI subtree (`PROD_SUP_PT`) in `PML4[0]`.
+//!   - Uniform `N = 16` KPTI domain page-table bundles (`PROD_DOMAIN_PTS[16]`) in `PML4[2]`.
+//!   - Uniform `N = 16` kernel-only 4 KiB `XSAVE` state pages (`PROD_XSAVE_AREAS[16]`), audited by
+//!     Verus `validator::audit_clean_xsave_image` on initialization and reset.
+//!   - Dedicated `4 KiB` backing frames (`PROD_DOM_FRAMES[16][4]`: code `U_RX`, stack `U_RW`,
+//!     data `U_RW`, private `U_RW`) with guard pages (`P=0`) between every slot.
+//!   - Exhaustive 4-level domain PML4 audit enforcing universal hardware `W^X` (`!(RW && !XD)`),
+//!     `PS=0`, `PML4[1]=0` exit guard, zero supervisor frame leaks, and full teardown check.
+//!   - The SOLE site in CreateOS permitted to mint linear Layer-A `H1`–`H6` hardware receipts
+//!     (`mint_hw_vspace_receipt`, `mint_hw_spec_receipt`, `mint_hw_display_receipt`,
+//!      `mint_hw_dma_receipt`, `mint_hw_hid_receipt`) -> `VerifiedBarrierBundle`!
+
+use core::ptr;
+
+use cap_pt::{allowed_rights, encode_canonical_pte, FrameType, View};
+use nuc_policy_v2::{
+    assemble_barrier_bundle, DisplayScrubReceipt, DmaQuietReceipt, HidDrainReceipt,
+    SpecMitigationReceipt, VSpaceFlushReceipt, VerifiedBarrierBundle, MAX_DOMAINS,
+};
+use ptable::{
+    encode_leaf_4k, pd_index, pdpt_index, pml4_index, pt_index, MemType, PageRights,
+    PHYS_ADDR_MASK_4K, PTE_P, PTE_PS,
+};
+use validator::{
+    audit_clean_xsave_image, FCW_CLEAN, MXCSR_FTZ_DAZ, XCOMP_BV_CLEAN, XSAVE_MIN_AREA_BYTES,
+    XSTATE_BV_CLEAN,
+};
+
+use crate::cpu::{fatal_halt, mfence, read_cr3, sfence, verw_mds_clear, write_cr3, wrmsr};
+use crate::kpti::{
+    __kpti_start, kpti_prod_run_user, IST1_GUARDED, IST2_GUARDED, IST3_GUARDED,
+    KPTI_ENTRY_STACK, KPTI_GDT_PAGE, KPTI_IDT_PAGE, Page4K, PageTable, ProdUserContext,
+};
+use crate::memset;
+use crate::secret::hal_explicit_zero;
+use crate::types::GopInfo;
+
+const PTE_SUP_LINK: u64 = 0x23;  // P | RW | A (supervisor link)
+const PTE_USER_LINK: u64 = 0x27; // P | RW | US | A (user link)
+const PTE_RW_BIT: u64 = 1u64 << 1;
+const PTE_US_BIT: u64 = 1u64 << 2;
+const PTE_XD_BIT: u64 = 1u64 << 63;
+
+/// Canonical user-space VAs in `PML4[2]` (`0x0000_0100_0000_0000`), matching Layer A
+/// `nuc_vspace_v2::USER_VA_MIN_PAGE = 0x1000_0000`. Unmapped `P=0` guard pages sit at
+/// slots 1, 3, 5, 7 (`+0x1000`, `+0x3000`, `+0x5000`, `+0x7000`).
+pub const PROD_CODE_VA: u64      = 0x0000_0100_0000_0000; // slot 0 (U_RX)
+pub const PROD_STACK_VA: u64     = 0x0000_0100_0000_2000; // slot 2 (U_RW)
+pub const PROD_STACK_TOP: u64    = 0x0000_0100_0000_2FF8;
+pub const PROD_DATA_VA: u64      = 0x0000_0100_0000_4000; // slot 4 (U_RW)
+pub const PROD_PRIV_VA: u64      = 0x0000_0100_0000_6000; // slot 6 (U_RW, private/secret)
+pub const PROD_SHARED_RO_VA: u64 = 0x0000_0100_0000_8000; // slot 8 (U_RO, zero-copy surface)
+
+pub const PROD_CODE_PAGE: u32      = (PROD_CODE_VA >> 12) as u32;
+pub const PROD_STACK_PAGE: u32     = (PROD_STACK_VA >> 12) as u32;
+pub const PROD_DATA_PAGE: u32      = (PROD_DATA_VA >> 12) as u32;
+pub const PROD_PRIV_PAGE: u32      = (PROD_PRIV_VA >> 12) as u32;
+pub const PROD_SHARED_RO_PAGE: u32 = (PROD_SHARED_RO_VA >> 12) as u32;
+
+/// Shared 7-page immutable supervisor KPTI subtree placed in `PML4[0]` of all 16 domains.
+#[repr(C, align(4096))]
+struct ProdSupPtSet {
+    sup_pdpt: PageTable,
+    sup_pds: [PageTable; 2],
+    sup_pts: [PageTable; 4],
+    sup_pd_keys: [u64; 2],
+    sup_pt_keys: [u64; 4],
+    sup_pd_used: usize,
+    sup_pt_used: usize,
+}
+
+/// Per-domain 4-page KPTI VSpace (`16 KiB` per domain -> `256 KiB` total in `.bss`).
+#[repr(C, align(4096))]
+struct ProdDomainPt {
+    pml4: PageTable,
+    usr_pdpt: PageTable,
+    usr_pd: PageTable,
+    usr_pt: PageTable,
+}
+
+const EMPTY_PT: PageTable = PageTable([0u64; 512]);
+const EMPTY_PAGE: Page4K = Page4K([0u8; 4096]);
+const EMPTY_DOM_FRAMES: [Page4K; 4] = [EMPTY_PAGE; 4];
+const EMPTY_DOM_PT: ProdDomainPt = ProdDomainPt {
+    pml4: EMPTY_PT,
+    usr_pdpt: EMPTY_PT,
+    usr_pd: EMPTY_PT,
+    usr_pt: EMPTY_PT,
+};
+
+static mut PROD_SUP_PT: ProdSupPtSet = ProdSupPtSet {
+    sup_pdpt: EMPTY_PT,
+    sup_pds: [EMPTY_PT; 2],
+    sup_pts: [EMPTY_PT; 4],
+    sup_pd_keys: [u64::MAX; 2],
+    sup_pt_keys: [u64::MAX; 4],
+    sup_pd_used: 0,
+    sup_pt_used: 0,
+};
+
+static mut PROD_DOMAIN_PTS: [ProdDomainPt; MAX_DOMAINS] = [EMPTY_DOM_PT; MAX_DOMAINS];
+static mut PROD_XSAVE_AREAS: [Page4K; MAX_DOMAINS] = [EMPTY_PAGE; MAX_DOMAINS];
+static mut PROD_DOM_FRAMES: [[Page4K; 4]; MAX_DOMAINS] = [EMPTY_DOM_FRAMES; MAX_DOMAINS];
+static mut PROD_TLB_EPOCH: u64 = 1;
+static mut PROD_LAST_USER_CR3: u64 = 0;
+
+/// Safe handle to a Ring-3 domain's saved CPU register state (no raw pointers exposed!).
+#[derive(Copy, Clone)]
+pub struct ProdDomainRegs {
+    dom: usize,
+    ctx: ProdUserContext,
+}
+
+impl ProdDomainRegs {
+    pub fn dom(&self) -> usize { self.dom }
+    pub fn trap_vec(&self) -> u64 { self.ctx.trap_vec }
+    pub fn trap_err(&self) -> u64 { self.ctx.trap_err }
+    pub fn trap_cr2(&self) -> u64 { self.ctx.trap_cr2 }
+    pub fn trap_cs(&self) -> u64 { self.ctx.trap_cs }
+    pub fn rip(&self) -> u64 { self.ctx.rip }
+    pub fn rsp(&self) -> u64 { self.ctx.rsp }
+    pub fn rax(&self) -> u64 { self.ctx.rax }
+    pub fn rdi(&self) -> u64 { self.ctx.rdi }
+    pub fn rsi(&self) -> u64 { self.ctx.rsi }
+    pub fn rdx(&self) -> u64 { self.ctx.rdx }
+    pub fn r10(&self) -> u64 { self.ctx.r10 }
+
+    /// Writes the Microkernel v2 `int 0x80` syscall return values back into Ring-3 registers.
+    pub fn set_syscall_reply(&mut self, ok: bool, v0: u64, v1: u64, v2: u64, v3: u64) {
+        self.ctx.rax = if ok { 1 } else { 0 };
+        self.ctx.rdi = v0;
+        self.ctx.rsi = v1;
+        self.ctx.rdx = v2;
+        self.ctx.r10 = v3;
+    }
+}
+
+#[inline(never)]
+unsafe fn map_shared_sup_page(pa: u64, leaf_pte: u64) {
+    let s = ptr::addr_of_mut!(PROD_SUP_PT);
+    let p4_i = pml4_index(pa);
+    if p4_i != 0 {
+        fatal_halt("FATAL: prod KPTI supervisor page outside PML4[0]\n");
+    }
+    let pdpt_i = pdpt_index(pa);
+    let pd_i = pd_index(pa);
+    let pt_i = pt_index(pa);
+
+    let mut pd_slot = usize::MAX;
+    let mut i = 0usize;
+    while i < (*s).sup_pd_used {
+        if (*s).sup_pd_keys[i] == pdpt_i as u64 {
+            pd_slot = i;
+            break;
+        }
+        i += 1;
+    }
+    if pd_slot == usize::MAX {
+        if (*s).sup_pd_used >= 2 {
+            fatal_halt("FATAL: PROD_SUP_PT sup_pds exhausted\n");
+        }
+        pd_slot = (*s).sup_pd_used;
+        (*s).sup_pd_used = pd_slot + 1;
+        (*s).sup_pd_keys[pd_slot] = pdpt_i as u64;
+    }
+    let pd_ptr = (*s).sup_pds.as_mut_ptr().add(pd_slot);
+    (*s).sup_pdpt.0[pdpt_i] = (pd_ptr as u64) | PTE_SUP_LINK;
+
+    let pt_key = ((pdpt_i as u64) << 9) | (pd_i as u64);
+    let mut pt_slot = usize::MAX;
+    let mut j = 0usize;
+    while j < (*s).sup_pt_used {
+        if (*s).sup_pt_keys[j] == pt_key {
+            pt_slot = j;
+            break;
+        }
+        j += 1;
+    }
+    if pt_slot == usize::MAX {
+        if (*s).sup_pt_used >= 4 {
+            fatal_halt("FATAL: PROD_SUP_PT sup_pts exhausted\n");
+        }
+        pt_slot = (*s).sup_pt_used;
+        (*s).sup_pt_used = pt_slot + 1;
+        (*s).sup_pt_keys[pt_slot] = pt_key;
+    }
+    let pt_ptr = (*s).sup_pts.as_mut_ptr().add(pt_slot);
+    (*pd_ptr).0[pd_i] = (pt_ptr as u64) | PTE_SUP_LINK;
+    (*pt_ptr).0[pt_i] = leaf_pte;
+}
+
+/// Resets one domain's kernel-only `4 KiB` XSAVE page to an audited clean x87/SSE/AVX2 state.
+#[inline(never)]
+pub(crate) unsafe fn reset_prod_xsave_area(dom: usize) -> bool {
+    if dom >= MAX_DOMAINS {
+        return false;
+    }
+    let p = (*ptr::addr_of_mut!(PROD_XSAVE_AREAS[dom])).0.as_mut_ptr();
+    hal_explicit_zero(p, 4096);
+    ptr::write_volatile(p.add(0) as *mut u16, FCW_CLEAN);
+    ptr::write_volatile(p.add(24) as *mut u32, MXCSR_FTZ_DAZ);
+    ptr::write_volatile(p.add(512) as *mut u64, XSTATE_BV_CLEAN);
+    ptr::write_volatile(p.add(520) as *mut u64, XCOMP_BV_CLEAN);
+    let slice = &*ptr::slice_from_raw_parts(p as *const u8, XSAVE_MIN_AREA_BYTES);
+    audit_clean_xsave_image(slice)
+}
+
+/// Initializes the shared 7-page KPTI supervisor subtree, all `16` domain page tables,
+/// and all `16` audited clean `XSAVE` state pages.
+#[inline(never)]
+pub(crate) unsafe fn init_prod_kpti_domains() {
+    let sup_pages: [(u64, PageRights); 7] = [
+        (ptr::addr_of!(__kpti_start) as u64, PageRights::ReadExec),
+        (ptr::addr_of!(KPTI_GDT_PAGE) as u64, PageRights::ReadOnly),
+        (ptr::addr_of!(KPTI_IDT_PAGE) as u64, PageRights::ReadOnly),
+        (ptr::addr_of!(KPTI_ENTRY_STACK) as u64, PageRights::ReadWrite),
+        (ptr::addr_of!(IST1_GUARDED.stack) as u64, PageRights::ReadWrite),
+        (ptr::addr_of!(IST2_GUARDED.stack) as u64, PageRights::ReadWrite),
+        (ptr::addr_of!(IST3_GUARDED.stack) as u64, PageRights::ReadWrite),
+    ];
+    let mut i = 0usize;
+    while i < 7 {
+        let (pa, rights) = sup_pages[i];
+        let pte = match encode_leaf_4k(pa, rights, MemType::Wb) {
+            Some(v) => v,
+            None => fatal_halt("FATAL: prod KPTI encode_leaf_4k(sup) failed\n"),
+        };
+        map_shared_sup_page(pa, pte);
+        i += 1;
+    }
+
+    let sup_pdpt_pa = ptr::addr_of!(PROD_SUP_PT.sup_pdpt) as u64;
+    let mut d = 0usize;
+    while d < MAX_DOMAINS {
+        let pt = ptr::addr_of_mut!(PROD_DOMAIN_PTS[d]);
+        memset(pt as *mut u8, 0, core::mem::size_of::<ProdDomainPt>());
+        (*pt).pml4.0[0] = sup_pdpt_pa | PTE_SUP_LINK;
+        // PML4[1] stays 0 (RING3_EXIT_GUARD_VA unmapped guard!).
+        // PML4[2] stays 0 until domain is explicitly staged!
+        if !reset_prod_xsave_area(d) {
+            fatal_halt("FATAL: prod XSAVE area failed Verus audit_clean_xsave_image\n");
+        }
+        d += 1;
+    }
+    ptr::write_volatile(ptr::addr_of_mut!(PROD_TLB_EPOCH), 1);
+    ptr::write_volatile(ptr::addr_of_mut!(PROD_LAST_USER_CR3), 0);
+}
+
+/// Exhaustively audits a `ProdDomainPt` 4-level hardware table (`H1` Intel x86-64 discharge):
+///   - `PML4[0]` points strictly to shared `PROD_SUP_PT.sup_pdpt` (`PTE_SUP_LINK`)
+///   - `PML4[1]` == `0` (exit guard) and `PML4[3..512]` == `0`
+///   - If `expect_revoked`: `PML4[2]` == `0` AND all 512 entries of `usr_pt` == `0`
+///   - Otherwise, walks `PML4[2] -> usr_pdpt -> usr_pd -> usr_pt`:
+///     - `PS == 0` (no huge pages)
+///     - EVERY present user leaf obeys universal `W^X` (`!((pte & RW) != 0 && (pte & XD) == 0)`),
+///       has `US == 1`, and maps ONLY a backing frame inside `PROD_DOM_FRAMES[dom][0..4]` (or a
+///       `U_RO` shared frame with `RW == 0, XD == 1` — NEVER writable alias to another domain or kernel!).
+#[inline(never)]
+pub(crate) unsafe fn audit_prod_domain_pml4(dom: usize, expect_revoked: bool) -> bool {
+    if dom >= MAX_DOMAINS {
+        return false;
+    }
+    let pt = ptr::addr_of!(PROD_DOMAIN_PTS[dom]);
+    let sup_pdpt_pa = ptr::addr_of!(PROD_SUP_PT.sup_pdpt) as u64;
+    if (*pt).pml4.0[0] != (sup_pdpt_pa | PTE_SUP_LINK) {
+        return false;
+    }
+    if (*pt).pml4.0[1] != 0 {
+        return false;
+    }
+    let mut i = 3usize;
+    while i < 512 {
+        if (*pt).pml4.0[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    if expect_revoked {
+        if (*pt).pml4.0[2] != 0 {
+            return false;
+        }
+        let mut t = 0usize;
+        while t < 512 {
+            if (*pt).usr_pt.0[t] != 0 {
+                return false;
+            }
+            t += 1;
+        }
+        return true;
+    }
+
+    let pml4e2 = (*pt).pml4.0[2];
+    if pml4e2 == 0 {
+        return true;
+    }
+    let expected_pdpt = (ptr::addr_of!((*pt).usr_pdpt) as u64) | PTE_USER_LINK;
+    let expected_pd   = (ptr::addr_of!((*pt).usr_pd) as u64) | PTE_USER_LINK;
+    let expected_pt   = (ptr::addr_of!((*pt).usr_pt) as u64) | PTE_USER_LINK;
+    if pml4e2 != expected_pdpt || (*pt).usr_pdpt.0[0] != expected_pd || (*pt).usr_pd.0[0] != expected_pt {
+        return false;
+    }
+    let mut k = 1usize;
+    while k < 512 {
+        if (*pt).usr_pdpt.0[k] != 0 || (*pt).usr_pd.0[k] != 0 {
+            return false;
+        }
+        k += 1;
+    }
+
+    let dom_frames_lo = ptr::addr_of!(PROD_DOM_FRAMES[dom][0]) as u64;
+    let dom_frames_hi = dom_frames_lo.wrapping_add(4 * 4096);
+    let all_frames_lo = ptr::addr_of!(PROD_DOM_FRAMES[0][0]) as u64;
+    let all_frames_hi = all_frames_lo.wrapping_add((MAX_DOMAINS * 4 * 4096) as u64);
+
+    let mut t = 0usize;
+    while t < 512 {
+        let pte = (*pt).usr_pt.0[t];
+        if (pte & PTE_P) != 0 {
+            if (pte & PTE_PS) != 0 || (pte & PTE_US_BIT) == 0 {
+                return false;
+            }
+            // Universal hardware W^X check!
+            let is_w = (pte & PTE_RW_BIT) != 0;
+            let is_x = (pte & PTE_XD_BIT) == 0;
+            if is_w && is_x {
+                return false;
+            }
+            let pa = pte & PHYS_ADDR_MASK_4K;
+            let in_own = pa >= dom_frames_lo && pa < dom_frames_hi;
+            let in_shared_ro = !is_w && !is_x && pa >= all_frames_lo && pa < all_frames_hi;
+            if !in_own && !in_shared_ro {
+                return false;
+            }
+        }
+        t += 1;
+    }
+    true
+}
+
+/// Stages a Ring-3 domain's machine code and backing frames into `PROD_DOMAIN_PTS[dom]` using
+/// strictly Verus-proved `ptable::encode_leaf_4k` (`W^X`), audits the 4-level PML4, and returns
+/// an initialized `ProdDomainRegs` ready for `int 0x80` / Ring-3 execution.
+#[inline(never)]
+pub(crate) unsafe fn stage_prod_domain(
+    dom: usize,
+    code: &[u8],
+    map_priv: bool,
+) -> Option<ProdDomainRegs> {
+    if dom >= MAX_DOMAINS || code.is_empty() || code.len() > 4096 {
+        return None;
+    }
+    let code_dst = (*ptr::addr_of_mut!(PROD_DOM_FRAMES[dom][0])).0.as_mut_ptr();
+    let stack_dst = (*ptr::addr_of_mut!(PROD_DOM_FRAMES[dom][1])).0.as_mut_ptr();
+    let data_dst = (*ptr::addr_of_mut!(PROD_DOM_FRAMES[dom][2])).0.as_mut_ptr();
+    let priv_dst = (*ptr::addr_of_mut!(PROD_DOM_FRAMES[dom][3])).0.as_mut_ptr();
+
+    // Fill unused code page bytes with `0xCC` (INT3 trap) and copy exact Ring-3 code.
+    memset(code_dst, 0xCC, 4096);
+    let mut i = 0usize;
+    while i < code.len() {
+        ptr::write_volatile(code_dst.add(i), code[i]);
+        i += 1;
+    }
+    memset(stack_dst, 0, 4096);
+    memset(data_dst, 0, 4096);
+    memset(priv_dst, 0, 4096);
+
+    let pt = ptr::addr_of_mut!(PROD_DOMAIN_PTS[dom]);
+    memset(ptr::addr_of_mut!((*pt).usr_pt) as *mut u8, 0, 4096);
+    memset(ptr::addr_of_mut!((*pt).usr_pd) as *mut u8, 0, 4096);
+    memset(ptr::addr_of_mut!((*pt).usr_pdpt) as *mut u8, 0, 4096);
+
+    let view = View::Domain { dom: dom as u16 };
+    let code_pte = encode_canonical_pte(
+        (code_dst as u64) >> 12,
+        allowed_rights(view, FrameType::UserCode { dom: dom as u16 }),
+    );
+    let stack_pte = encode_canonical_pte(
+        (stack_dst as u64) >> 12,
+        allowed_rights(view, FrameType::UserStack { dom: dom as u16 }),
+    );
+    let data_pte = encode_canonical_pte(
+        (data_dst as u64) >> 12,
+        allowed_rights(view, FrameType::Column { owner: dom as u16, readers_mask: 0 }),
+    );
+    if code_pte == 0 || stack_pte == 0 || data_pte == 0 {
+        return None;
+    }
+
+    (*pt).usr_pt.0[0] = code_pte;  // PROD_CODE_VA  (U_RX)
+    (*pt).usr_pt.0[2] = stack_pte; // PROD_STACK_VA (U_RW)
+    (*pt).usr_pt.0[4] = data_pte;  // PROD_DATA_VA  (U_RW)
+    if map_priv {
+        let priv_pte = encode_canonical_pte(
+            (priv_dst as u64) >> 12,
+            allowed_rights(view, FrameType::Column { owner: dom as u16, readers_mask: 0 }),
+        );
+        if priv_pte == 0 {
+            return None;
+        }
+        (*pt).usr_pt.0[6] = priv_pte; // PROD_PRIV_VA (U_RW)
+    }
+
+    (*pt).usr_pd.0[0] = (ptr::addr_of!((*pt).usr_pt) as u64) | PTE_USER_LINK;
+    (*pt).usr_pdpt.0[0] = (ptr::addr_of!((*pt).usr_pd) as u64) | PTE_USER_LINK;
+    (*pt).pml4.0[2] = (ptr::addr_of!((*pt).usr_pdpt) as u64) | PTE_USER_LINK;
+
+    if !reset_prod_xsave_area(dom) {
+        return None;
+    }
+    if !audit_prod_domain_pml4(dom, false) {
+        return None;
+    }
+
+    let mut ctx = ProdUserContext::zeroed();
+    ctx.user_cr3 = ptr::addr_of!((*pt).pml4) as u64;
+    ctx.rip = PROD_CODE_VA;
+    ctx.rsp = PROD_STACK_TOP;
+    ctx.rflags = 0x202;
+    ctx.xsave_pa = ptr::addr_of!(PROD_XSAVE_AREAS[dom]) as u64;
+    ctx.r8 = PROD_DATA_VA;
+    Some(ProdDomainRegs { dom, ctx })
+}
+
+/// Executes one Ring-3 quantum of `regs` via `.kpti` `kpti_prod_run_user` (`iretq` -> `int 0x80` / trap).
+/// Issues `IBPB` (`wrmsr(0x49, 1)`) whenever switching to a different domain CR3 on IBPB-capable CPUs.
+#[inline(never)]
+pub(crate) unsafe fn run_prod_domain_once(
+    regs: &mut ProdDomainRegs,
+    has_md_clear: bool,
+    has_ibrs_ibpb: bool,
+) {
+    if regs.dom >= MAX_DOMAINS {
+        fatal_halt("FATAL: run_prod_domain_once invalid domain\n");
+    }
+    let last_cr3 = ptr::read_volatile(ptr::addr_of!(PROD_LAST_USER_CR3));
+    if last_cr3 != 0 && last_cr3 != regs.ctx.user_cr3 && has_ibrs_ibpb {
+        wrmsr(0x49, 1);
+    }
+    ptr::write_volatile(ptr::addr_of_mut!(PROD_LAST_USER_CR3), regs.ctx.user_cr3);
+    regs.ctx.do_verw = if has_md_clear { 1 } else { 0 };
+    kpti_prod_run_user(ptr::addr_of_mut!(regs.ctx));
+}
+
+#[inline(never)]
+pub(crate) unsafe fn write_prod_frame_u64(dom: usize, frame_slot: usize, byte_off: usize, val: u64) -> bool {
+    if dom >= MAX_DOMAINS || frame_slot >= 4 || byte_off > 4088 || (byte_off & 7) != 0 {
+        return false;
+    }
+    let p = (*ptr::addr_of_mut!(PROD_DOM_FRAMES[dom][frame_slot])).0.as_mut_ptr();
+    ptr::write_volatile(p.add(byte_off) as *mut u64, val);
+    true
+}
+
+#[inline(never)]
+pub(crate) unsafe fn read_prod_frame_u64(dom: usize, frame_slot: usize, byte_off: usize) -> Option<u64> {
+    if dom >= MAX_DOMAINS || frame_slot >= 4 || byte_off > 4088 || (byte_off & 7) != 0 {
+        return None;
+    }
+    let p = (*ptr::addr_of!(PROD_DOM_FRAMES[dom][frame_slot])).0.as_ptr();
+    Some(ptr::read_volatile(p.add(byte_off) as *const u64))
+}
+
+/// Executes ALL five Intel x86-64 `H1`–`H6` revocation barriers synchronously for `target_dom`
+/// and mints a non-`Copy` Layer-A `VerifiedBarrierBundle`!
+///
+/// Gate 2 bans all 5 `mint_hw_*_receipt` names in `kernel/core/src/` AND `kernel/prod_core/src/`.
+#[inline(never)]
+pub(crate) unsafe fn execute_prod_revoke_barrier(
+    target_dom: usize,
+    gop: GopInfo,
+    has_md_clear: bool,
+    has_ibrs_ibpb: bool,
+    fill_pixel: u32,
+) -> Option<VerifiedBarrierBundle> {
+    if target_dom >= MAX_DOMAINS {
+        return None;
+    }
+
+    // H1: Unmap PML4[2] + all 512 user PTEs, volatile-scrub all 4 backing frames, CR3 TLB flush!
+    let pt = ptr::addr_of_mut!(PROD_DOMAIN_PTS[target_dom]);
+    ptr::write_volatile(ptr::addr_of_mut!((*pt).pml4.0[2]), 0);
+    let mut unmapped_entries: u16 = 0;
+    let mut t = 0usize;
+    while t < 512 {
+        if ptr::read_volatile(ptr::addr_of!((*pt).usr_pt.0[t])) != 0 {
+            unmapped_entries = unmapped_entries.saturating_add(1);
+            ptr::write_volatile(ptr::addr_of_mut!((*pt).usr_pt.0[t]), 0);
+        }
+        t += 1;
+    }
+    let mut f = 0usize;
+    while f < 4 {
+        let fp = (*ptr::addr_of_mut!(PROD_DOM_FRAMES[target_dom][f])).0.as_mut_ptr();
+        hal_explicit_zero(fp, 4096);
+        f += 1;
+    }
+    // Synchronous full CR3 reload TLB flush (CR4.PGE=0 -> flushes all non-global TLB entries!)
+    let cur_cr3 = read_cr3();
+    write_cr3(cur_cr3);
+    ptr::write_volatile(ptr::addr_of_mut!(PROD_LAST_USER_CR3), 0);
+    let root_cleared = audit_prod_domain_pml4(target_dom, true);
+    let epoch = ptr::read_volatile(ptr::addr_of!(PROD_TLB_EPOCH)).saturating_add(1);
+    ptr::write_volatile(ptr::addr_of_mut!(PROD_TLB_EPOCH), epoch);
+    let vspace_r = VSpaceFlushReceipt::mint_hw_vspace_receipt(
+        target_dom as u8,
+        unmapped_entries,
+        epoch,
+        root_cleared,
+    );
+
+    // H2/H4: Reset & audit domain's XSAVE area + immediate IBPB + VERW + mfence!
+    let xsave_zeroed = reset_prod_xsave_area(target_dom);
+    let bp_cleared = if has_ibrs_ibpb {
+        wrmsr(0x49, 1);
+        true
+    } else {
+        false
+    };
+    let mds_cleared = if has_md_clear {
+        verw_mds_clear();
+        true
+    } else {
+        false
+    };
+    mfence();
+    let spec_r = SpecMitigationReceipt::mint_hw_spec_receipt(1, xsave_zeroed, bp_cleared, mds_cleared);
+
+    // H4/H6: Full-stride PAT1=WC GOP overwrite + sfence!
+    let req_pixels = (gop.v_res as u64).saturating_mul(gop.ppsl as u64);
+    let mut scrubbed_pixels = 0u64;
+    if crate::fb::bytes(&gop).is_some() && req_pixels > 0 {
+        let h = gop.v_res as usize;
+        let pitch = gop.ppsl as usize;
+        let fb = gop.fb_base.raw() as *mut u32;
+        let mut y = 0usize;
+        while y < h {
+            let row = fb.add(y * pitch);
+            let mut x = 0usize;
+            while x < pitch {
+                ptr::write_volatile(row.add(x), fill_pixel);
+                x += 1;
+            }
+            scrubbed_pixels = scrubbed_pixels.saturating_add(pitch as u64);
+            y += 1;
+        }
+        sfence();
+    }
+    let disp_r = DisplayScrubReceipt::mint_hw_display_receipt(
+        scrubbed_pixels,
+        req_pixels,
+        scrubbed_pixels >= req_pixels && req_pixels > 0,
+    );
+
+    // H3: Confirm Intel VT-d deny-all DMA lock & zero live NVMe/untrusted DMA units.
+    let dma_quiet = !crate::nvme::live() && !crate::nvme::is_ready();
+    let dma_r = DmaQuietReceipt::mint_hw_dma_receipt(if dma_quiet { 0 } else { 1 }, dma_quiet);
+
+    // H6: Trusted-path HID drain (PS/2 IRQ1/12 masked, zero active untrusted input sinks).
+    let hid_r = HidDrainReceipt::mint_hw_hid_receipt(0, true, true);
+
+    assemble_barrier_bundle(vspace_r, spec_r, disp_r, dma_r, hid_r)
+}

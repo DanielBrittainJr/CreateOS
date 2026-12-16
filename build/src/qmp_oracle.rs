@@ -203,8 +203,10 @@ impl HostQemuObservation {
         Ok(())
     }
 
-    /// Independent host-side QMP + TCG oracle for `createos-prod.efi` (Microkernel v2 Phase 0).
-    pub fn verify_prod_phase0_host_oracle(&self) -> Result<(), String> {
+    /// Independent host-side QMP + TCG oracle for `createos-prod.efi` (Microkernel v2 Phase 1).
+    /// Independently verifies ALL silicon seals PLUS genuine TCG `-d int` Ring-3 `int 0x80` syscalls,
+    /// cross-domain `#PF` (`err=4, cr2=0x100_0000_6000`), and `W^X` `#PF` (`err=7, cr2=0x100_0000_0000`)!
+    pub fn verify_prod_phase1_host_oracle(&self) -> Result<(usize, usize), String> {
         if !self.shutdown_event_ok || !self.clean_exit {
             return Err(format!(
                 "PROD HOST ORACLE: missing genuine QMP guest-shutdown or non-zero exit (shutdown={}, clean_exit={})",
@@ -252,21 +254,47 @@ impl HostQemuObservation {
         if !self.tpm2_mmio_uc_ok {
             return Err("PROD HOST ORACLE: TPM2 MMIO 0xfed40000..0xfed45000 failed QMP 4K UC PTE walk".into());
         }
-        // Phase 0 prod microkernel must suffer ZERO Ring-0 CPU exceptions (vec < 32).
+        // Phase 1 prod microkernel must suffer ZERO Ring-0 CPU exceptions (vec < 32).
         let r0_faults = self.exceptions.iter().filter(|e| e.cpl == 0 && e.vec < 32).count();
         if r0_faults != 0 {
             return Err(format!("PROD HOST ORACLE: observed {r0_faults} unexpected Ring-0 CPU exceptions"));
         }
+        // Independent TCG `-d int` verification of genuine CPL=3 Ring-3 syscalls & hardware faults!
+        let r3_syscalls = self.exceptions.iter()
+            .filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80)
+            .count();
+        if r3_syscalls < 6 {
+            return Err(format!(
+                "PROD HOST ORACLE: expected >= 6 genuine CPL=3 int 0x80 syscalls in TCG log, observed {r3_syscalls}"
+            ));
+        }
+        let cross_dom_pf = self.exceptions.iter().any(|e| {
+            e.cpl == 3 && e.cs == 0x33 && e.vec == 14 && e.err == 4 && e.cr2 == Some(0x100_0000_6000)
+        });
+        if !cross_dom_pf {
+            return Err("PROD HOST ORACLE: TCG did not observe genuine CPL=3 cross-domain #PF (vec=14 err=4 cr2=0x10000006000)".into());
+        }
+        let wx_pf = self.exceptions.iter().any(|e| {
+            e.cpl == 3 && e.cs == 0x33 && e.vec == 14 && e.err == 7 && e.cr2 == Some(0x100_0000_0000)
+        });
+        if !wx_pf {
+            return Err("PROD HOST ORACLE: TCG did not observe genuine CPL=3 W^X #PF (vec=14 err=7 cr2=0x10000000000)".into());
+        }
+        let r3_pfs = self.exceptions.iter().filter(|e| e.cpl == 3 && e.vec == 14).count();
         if self.serial_diag.contains("FATAL") || self.serial_diag.contains("PANIC") {
             return Err("PROD HOST ORACLE: serial log reported FATAL/PANIC".into());
         }
         for marker in [
-            "BOOT_MODE: prod_microkernel_v2_phase0",
+            "BOOT_MODE: prod_microkernel_v2_phase1",
             "SHA256_NIST: OK",
             "TPM2_MMIO_UC: OK base=0xfed40000 pages=5",
             "PROD_SECRET_HYGIENE: OK",
+            "PROD_RING3_IPC_XSAVE: OK syscalls=6 ipc_sender=3 ipc_tag=0x51a0 ai_dev_denied=1 xmm_zero_leak=1 xmm_preserved=1",
+            "PROD_RING3_CROSS_DOM_PF: OK vec=14 err=4 cr2=0x10000006000 dom4_withheld=1 dom0_ok=1 dom3_ok=1",
+            "PROD_RING3_WX_PF: OK vec=14 err=7 cr2=0x10000000000 dom5_withheld=1",
+            "PROD_REVOKE_NONLEAKAGE: OK dom4_revoked=1 dom4_gen=2 hw_pml4_zero=1 factotum_if=1",
             "PROD_HEARTBEAT: OK",
-            "=== CREATEOS MICROKERNEL V2 PHASE0 PROD COMPLETE ===",
+            "=== CREATEOS MICROKERNEL V2 PHASE1 PROD COMPLETE ===",
         ] {
             if !self.serial_diag.contains(marker) {
                 return Err(format!("PROD HOST ORACLE: missing marker `{marker}`"));
@@ -279,7 +307,7 @@ impl HostQemuObservation {
         if !matches!(hwm, Some(1..=8600)) {
             return Err(format!("PROD HOST ORACLE: invalid PROD_KSTACK_HWM={hwm:?} (must be 1..=8600)"));
         }
-        Ok(())
+        Ok((r3_syscalls, r3_pfs))
     }
 }
 

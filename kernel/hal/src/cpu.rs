@@ -67,12 +67,14 @@ pub fn halt_with_fatal(msg: &str) -> ! {
 }
 
 pub fn panic_halt() -> ! {
+    crate::secret::hal_scrub_all_secret_cells();
     unsafe {
         fatal_halt("\nPANIC: kernel panic reached, halting\n");
     }
 }
 
 pub fn shutdown_or_halt() -> ! {
+    crate::secret::hal_scrub_all_secret_cells();
     unsafe {
         maybe_qemu_shutdown();
         halt_forever();
@@ -456,6 +458,7 @@ const QEMU_CRIMSON_TEST: bool = cfg!(all(plant_wp_fault, qemu_crimson_test));
 
 #[no_mangle]
 pub unsafe extern "efiapi" fn kernel_exception_halt(vec: u64, err: u64, rip: u64, cr2: u64) -> ! {
+    crate::secret::hal_scrub_all_secret_cells();
     crate::nvme::emergency_shutdown_nvme_if_live();
     crate::kbd::emergency_restore_if_active();
     enter_fatal();
@@ -528,6 +531,7 @@ pub(crate) fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
 
 #[inline(never)]
 pub(crate) unsafe fn fatal_halt(msg: &str) -> ! {
+    crate::secret::hal_scrub_all_secret_cells();
     crate::nvme::emergency_shutdown_nvme_if_live();
     crate::kbd::emergency_restore_if_active();
     enter_fatal();
@@ -541,6 +545,7 @@ pub(crate) unsafe fn fatal_halt(msg: &str) -> ! {
 }
 
 pub(crate) unsafe fn bare_metal_reboot_cf9() -> ! {
+    crate::secret::hal_scrub_all_secret_cells();
     crate::nvme::emergency_shutdown_nvme_if_live();
     crate::kbd::emergency_restore_if_active();
     // Latch FULL_RST (bit 3) + SYS_RST (bit 1) before rising RST_CPU (bit 2) so PCIe
@@ -663,6 +668,11 @@ pub(crate) unsafe fn mfence() {
 #[inline(always)]
 pub(crate) unsafe fn sfence() {
     asm!("sfence", options(nostack, preserves_flags));
+}
+#[inline(never)]
+pub(crate) unsafe fn verw_mds_clear() {
+    let sel = (core::ptr::addr_of!(crate::kpti::KPTI_GDT_PAGE) as *const u8).add(0x188);
+    asm!("verw word ptr [{}]", in(reg) sel, options(nostack, preserves_flags));
 }
 pub(crate) unsafe fn clear_debug_regs() {
     asm!("mov dr7, {}; mov dr6, {}", in(reg) 0x400u64, in(reg) 0xFFFF_0FF0u64, options(nostack, preserves_flags));

@@ -1353,6 +1353,14 @@ enum StudioExit {
     Shell,
     Reboot,
     RunCurrent,
+    Lock(auth_fsm::InputOrigin),
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum StudioSessionExit {
+    Shell,
+    Reboot,
+    Lock(auth_fsm::InputOrigin),
 }
 
 fn init_caps() -> CapTable {
@@ -2242,9 +2250,9 @@ fn render_dirty_queue(
                 b.draw_cursor(px, py);
             }
             if cr.x0 == 0 && cr.x1 == sw {
-                let _ = rt.blit_band(&band_slice[..bh * sw], y0 as u32, y1 as u32);
+                let _ = rt.shadow_write_band(&band_slice[..bh * sw], y0 as u32, y1 as u32);
             } else {
-                let _ = rt.blit_rect(
+                let _ = rt.shadow_write_rect(
                     &band_slice[..bh * sw],
                     cr.x0 as u32,
                     y0 as u32,
@@ -2255,7 +2263,23 @@ fn render_dirty_queue(
             y0 = y1;
         }
     }
-    store_fence();
+    // Single uninterrupted PAT1=WC burst + sfence from WB ProtectedPool shadow slabs!
+    if dq.full {
+        let _ = rt.shadow_present_full();
+    } else {
+        for rect in rect_list {
+            let cr = rect.clip(sw, sh);
+            if !cr.empty() {
+                let _ = rt.shadow_present_rect(
+                    cr.x0 as u32,
+                    cr.y0 as u32,
+                    cr.x1 as u32,
+                    cr.y1 as u32,
+                );
+            }
+        }
+    }
+    let _ = store_fence;
 
     let elapsed_us = rdtsc_serialized()
         .raw()
@@ -2391,12 +2415,14 @@ fn execute_launcher_item(
             false
         }
         5 => {
-            st.desk = DeskId::D2Studio3D;
-            st.direct_fullscreen = true;
+            if matches!(m.auth.mode(), auth_fsm::AuthMode::Unlocked) {
+                st.desk = DeskId::D2Studio3D;
+                st.direct_fullscreen = true;
+            }
             false
         }
         6 => {
-            caps.set_xray(true);
+            // Physical PS/2 SAS only — programmatic launcher cannot toggle Ring-0 X-Ray!
             false
         }
         _ => true,
@@ -2626,6 +2652,7 @@ fn handle_left_click(
     if caps.xray_active() {
         let pr = g.perms_rect();
         if !pr.contains(cx, cy) || (cx >= pr.x1.saturating_sub(110) && cy <= pr.y0 + 50) {
+            let _ = m.auth.dismiss_xray();
             caps.set_xray(false);
             dq.mark_full();
         } else if cy >= pr.y1.saturating_sub(48) && cx <= pr.x0 + 260 {
@@ -2853,6 +2880,7 @@ fn handle_normal_key(
     match ev.ascii {
         b'q' | 27 => {
             if caps.xray_active() {
+                let _ = m.auth.dismiss_xray();
                 caps.set_xray(false);
                 dq.mark_full();
             } else if st.launcher_open {
@@ -3084,6 +3112,23 @@ fn run_studio_slice(
         let mut dq = DirtyQueue::new();
         let mut exit_to_shell = false;
 
+        // 0. Step 18 physical PS/2 Lock (`Super+L` / `Ctrl+Alt+L`) & SAS X-Ray (`Super+Shift+Esc`)
+        if let Some(origin) = m.keys.take_physical_lock() {
+            return StudioExit::Lock(origin);
+        }
+        if let Some(origin) = m.keys.take_physical_sas() {
+            last_activity = rdtsc_serialized().raw();
+            if m.auth.try_sas_toggle(origin, auth_fsm::KeyKind::SasChord) {
+                let next = matches!(m.auth.mode(), auth_fsm::AuthMode::XRay);
+                caps.set_xray(next);
+                if next {
+                    st.direct_fullscreen = false;
+                    st.launcher_open = false;
+                }
+                dq.mark_full();
+            }
+        }
+
         // 1. Hardware F5 trigger (works in BOTH Insert and Normal modes!)
         if m.keys.take_studio_f5() {
             last_activity = rdtsc_serialized().raw();
@@ -3163,22 +3208,27 @@ fn run_studio_slice(
     }
 }
 
-/// Interactive bare-metal CreateOS Frosted-Glass Studio trampoline (Step 17).
-/// Pops the UI slice stack frame before compiling/running in Ring 3 so `kstack_high_water` stays <= 8,600 B.
-/// Guaranteed single exit point restores `aux_dis=1` cleanly before returning.
+/// Interactive CreateOS Studio session used by both `login.rs` (Step 18 Session Mode)
+/// and `console.rs` (`studio` command). Caller owns `ShadowFb` lifetime when invoked from login.
 #[inline(never)]
-pub fn run_studio(
+pub fn run_studio_session(
     rt: &mut KernelRuntime,
     m: &mut ConsoleMemory,
     hz: u64,
     hv: bool,
     start_desk: DeskId,
     _start_light: bool,
-) -> bool {
+    tokens: Option<(auth_fsm::SessionToken, membrane_cap::MembraneToken)>,
+) -> StudioSessionExit {
+    if let Some((st_tok, mem_tok)) = tokens {
+        if !m.auth.token_valid(st_tok, 0) || !m.mem.token_valid(mem_tok) {
+            return StudioSessionExit::Shell;
+        }
+    }
     let gop = rt.info().gop;
     if gop.h_res < 800 || gop.v_res < 600 || gop.h_res > 3840 || gop.v_res > 2160 {
         log_str("STEP16_STUDIO_SKIP dims\n");
-        return false;
+        return StudioSessionExit::Shell;
     }
     if m.cc.state[LOADED] == 0 && m.lengths[0] == 0 {
         let _ = load_app_buffer(m, 2);
@@ -3192,12 +3242,18 @@ pub fn run_studio(
     // Enable polled PS/2 AUX capture strictly while inside Studio; disabled unconditionally on exit!
     m.keys.enable_aux_studio(hz);
 
-    let reboot_req = loop {
+    let exit = loop {
         match run_studio_slice(rt, m, hz, hv, &mut st) {
-            StudioExit::Shell => break false,
-            StudioExit::Reboot => break true,
+            StudioExit::Shell => break StudioSessionExit::Shell,
+            StudioExit::Reboot => break StudioSessionExit::Reboot,
+            StudioExit::Lock(origin) => break StudioSessionExit::Lock(origin),
             StudioExit::RunCurrent => {
                 st.want_run = false;
+                if let Some((st_tok, mem_tok)) = tokens {
+                    if !m.auth.token_valid(st_tok, 0) || !m.mem.token_valid(mem_tok) {
+                        break StudioSessionExit::Shell;
+                    }
+                }
                 compile_and_run_studio(rt, m, hz, st.file_modified, &mut st.run_res);
                 st.pending_run_redraw = true;
             }
@@ -3206,5 +3262,23 @@ pub fn run_studio(
 
     m.keys.disable_aux_studio(hz);
     log_state("STEP16_STUDIO_EXIT", &st, false);
-    reboot_req
+    exit
+}
+
+/// Interactive bare-metal CreateOS Frosted-Glass Studio trampoline (Step 17 + Step 18 ShadowFb).
+/// Returns `StudioSessionExit` cleanly to `console.rs` so Lock executes the full R1-R6 barrier
+/// iteratively without nesting Studio and Login stack frames!
+#[inline(never)]
+pub fn run_studio(
+    rt: &mut KernelRuntime,
+    m: &mut ConsoleMemory,
+    hz: u64,
+    hv: bool,
+    start_desk: DeskId,
+    start_light: bool,
+) -> StudioSessionExit {
+    let _slabs = rt.shadow_fb_acquire();
+    let exit = run_studio_session(rt, m, hz, hv, start_desk, start_light, None);
+    rt.shadow_fb_release();
+    exit
 }

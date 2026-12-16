@@ -36,6 +36,9 @@ pub(crate) fn install_device(dev: Device) {
 pub(crate) fn set_ready(b: bool) {
     READY.store(b, SeqCst);
 }
+pub(crate) fn is_ready() -> bool {
+    READY.load(SeqCst)
+}
 pub(crate) fn live() -> bool {
     NVME_LIVE.load(SeqCst)
 }
@@ -1009,6 +1012,7 @@ pub(crate) unsafe fn run(hz: u64, info: &BootInfo) {
             .is_some();
     let active = live();
     let stopped = shutdown_nvme_clean();
+    set_ready(false);
     m.shutdown_ok = active && stopped;
     if live() {
         emergency_shutdown_nvme_if_live();

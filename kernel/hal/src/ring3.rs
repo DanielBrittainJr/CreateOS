@@ -244,6 +244,31 @@ pub(crate) unsafe fn v1l_force_ibpb_next() {
     ptr::write_volatile(ptr::addr_of_mut!(LAST_USER_CR3), 0);
 }
 
+/// (Theorem R6) Execute synchronous immediate hardware speculation & MDS barriers AT LOCK TIME:
+///   - Clears `LAST_USER_CR3 = 0`
+///   - Issues immediate `wrmsr(0x49, 1)` (`IBPB`) when hardware supports IBRS/IBPB
+///   - Issues immediate `VERW` (`KPTI_GDT_PAGE.verw_sel`) when hardware supports MD_CLEAR
+///   - Issues `mfence()`
+/// Returns `(ibpb_executed_hw, verw_executed_hw)` for honest serial telemetry!
+#[inline(never)]
+pub(crate) unsafe fn v1l_sync_ibpb_verw(has_md_clear: bool) -> (bool, bool) {
+    ptr::write_volatile(ptr::addr_of_mut!(LAST_USER_CR3), 0);
+    let ibpb_hw = if ptr::read_volatile(ptr::addr_of!(HAS_IBRS_IBPB_GLOBAL)) {
+        wrmsr(0x49, 1);
+        true
+    } else {
+        false
+    };
+    let verw_hw = if has_md_clear {
+        crate::cpu::verw_mds_clear();
+        true
+    } else {
+        false
+    };
+    mfence();
+    (ibpb_hw, verw_hw)
+}
+
 #[inline(never)]
 pub(crate) unsafe fn run_v1_chunk_raw(
     cr3: u64, rows: u64, verw: u64, budget: u64, mode: TimerMode, x2: bool,

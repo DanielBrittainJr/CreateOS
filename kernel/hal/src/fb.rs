@@ -323,3 +323,188 @@ pub(crate) fn blit_hud_cell(g: &GopInfo, band: &[u32], x: usize, y: usize, cw: u
         }
     }
 }
+
+/// Write a full-width rendered band `[y0..y1)` into non-contiguous WB `ProtectedPool` shadow slabs
+/// mapped through Verus-proved `shadow_fb::ShadowGeom::row_location`. Zero `PAT1=WC` writes!
+#[inline(never)]
+pub(crate) fn shadow_write_band(
+    geom: &shadow_fb::ShadowGeom,
+    slab_bases: &[u64],
+    pixels: &[u32],
+    y0: u32,
+    y1: u32,
+) -> bool {
+    let sw = geom.sw() as usize;
+    if y0 >= y1 || y1 > geom.sh() || y1 - y0 > 40 {
+        return false;
+    }
+    let rows = (y1 - y0) as usize;
+    if pixels.len() < rows * sw || slab_bases.len() < geom.slabs_needed() {
+        return false;
+    }
+    for line in 0..rows {
+        let Some(loc) = geom.row_location(y0 + line as u32) else {
+            return false;
+        };
+        let base = slab_bases[loc.slab_idx];
+        if base == 0 {
+            return false;
+        }
+        unsafe {
+            let dst = (base as *mut u32).add(loc.offset_pixels);
+            let src = pixels.as_ptr().add(line * sw);
+            crate::memcpy(dst.cast(), src.cast(), loc.row_pixels * 4);
+        }
+    }
+    true
+}
+
+/// Write a clipped dirty rectangle `[x0..x1, y0..y1)` from a full-width scratch band into WB
+/// `ProtectedPool` shadow slabs. Zero `PAT1=WC` writes!
+#[inline(never)]
+pub(crate) fn shadow_write_rect(
+    geom: &shadow_fb::ShadowGeom,
+    slab_bases: &[u64],
+    pixels: &[u32],
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> bool {
+    let sw = geom.sw() as usize;
+    if x0 >= x1 || y0 >= y1 || x1 > geom.sw() || y1 > geom.sh() || y1 - y0 > 40 {
+        return false;
+    }
+    let rows = (y1 - y0) as usize;
+    if pixels.len() < rows * sw || slab_bases.len() < geom.slabs_needed() {
+        return false;
+    }
+    let rx0 = x0 as usize;
+    let rw = (x1 - x0) as usize;
+    for line in 0..rows {
+        let Some(loc) = geom.row_location(y0 + line as u32) else {
+            return false;
+        };
+        let base = slab_bases[loc.slab_idx];
+        if base == 0 {
+            return false;
+        }
+        unsafe {
+            let dst = (base as *mut u32).add(loc.offset_pixels + rx0);
+            let src = pixels.as_ptr().add(line * sw + rx0);
+            crate::memcpy(dst.cast(), src.cast(), rw * 4);
+        }
+    }
+    true
+}
+
+/// Present a clipped rectangle (or full viewport) from WB `ProtectedPool` shadow slabs to the
+/// `PAT1=WC` GOP aperture in ONE uninterrupted 64-bit aligned burst + `sfence()`!
+#[inline(never)]
+pub(crate) fn shadow_present_box(
+    g: &GopInfo,
+    geom: &shadow_fb::ShadowGeom,
+    slab_bases: &[u64],
+    b: shadow_fb::DirtyBox,
+) -> bool {
+    if bytes(g).is_none()
+        || g.h_res != geom.sw()
+        || g.v_res != geom.sh()
+        || g.ppsl != geom.ppsl()
+        || slab_bases.len() < geom.slabs_needed()
+    {
+        return false;
+    }
+    let pitch = g.ppsl as usize;
+    let rx0 = b.x0 as usize;
+    let rw = (b.x1 - b.x0) as usize;
+    let full_width_contig = b.x0 == 0 && b.x1 == geom.sw() && pitch == geom.sw() as usize;
+    let rps = geom.rows_per_slab();
+    unsafe {
+        let fb = g.fb_base.raw() as *mut u32;
+        if full_width_contig {
+            // Burst contiguous runs within each 2 MiB WB slab straight to PAT1=WC!
+            let mut y = b.y0;
+            while y < b.y1 {
+                let Some(loc) = geom.row_location(y) else {
+                    return false;
+                };
+                let slab_end_y = ((loc.slab_idx as u32 + 1) * rps).min(b.y1);
+                let run_rows = (slab_end_y - y) as usize;
+                let base = slab_bases[loc.slab_idx];
+                if base == 0 {
+                    return false;
+                }
+                let src = (base as *const u32).add(loc.offset_pixels);
+                let dst = fb.add(y as usize * pitch);
+                crate::memcpy(dst.cast(), src.cast(), run_rows * rw * 4);
+                y = slab_end_y;
+            }
+        } else {
+            for y in b.y0..b.y1 {
+                let Some(loc) = geom.row_location(y) else {
+                    return false;
+                };
+                let base = slab_bases[loc.slab_idx];
+                if base == 0 {
+                    return false;
+                }
+                let src = (base as *const u32).add(loc.offset_pixels + rx0);
+                let dst = fb.add(y as usize * pitch + rx0);
+                crate::memcpy(dst.cast(), src.cast(), rw * 4);
+            }
+        }
+        sfence();
+    }
+    true
+}
+
+/// (Theorem R5) Mandatory 100% full-viewport + full-stride `[0..ppsl)` overwrite of BOTH
+/// shadow slabs AND `PAT1=WC` GOP using Verus `ShadowGeom::lock_overwrite_box` + `sfence()`!
+#[inline(never)]
+pub(crate) fn shadow_lock_overwrite(
+    g: &GopInfo,
+    geom: &shadow_fb::ShadowGeom,
+    slab_bases: &[u64],
+    fill_pixel: u32,
+    frame_seq: u64,
+) -> bool {
+    if bytes(g).is_none() || slab_bases.len() < geom.slabs_needed() {
+        return false;
+    }
+    let lock_box = geom.lock_overwrite_box(frame_seq);
+    let sw = geom.sw() as usize;
+    let ppsl = geom.ppsl() as usize;
+    let _total_stride = geom.lock_scrub_stride_pixels();
+    for y in lock_box.y0..lock_box.y1 {
+        let Some(loc) = geom.row_location(y) else {
+            return false;
+        };
+        let base = slab_bases[loc.slab_idx];
+        if base == 0 {
+            return false;
+        }
+        unsafe {
+            let row_slice = core::slice::from_raw_parts_mut((base as *mut u32).add(loc.offset_pixels), sw);
+            row_slice.fill(fill_pixel);
+        }
+    }
+    if !shadow_present_box(g, geom, slab_bases, lock_box) {
+        return false;
+    }
+    // Also scrub off-screen horizontal stride padding `[sw..ppsl)` on every row so zero stale
+    // workspace pixels can ever survive in GOP stride padding!
+    if ppsl > sw {
+        unsafe {
+            let fb = g.fb_base.raw() as *mut u32;
+            for y in 0..geom.sh() as usize {
+                let row = fb.add(y * ppsl);
+                for x in sw..ppsl {
+                    core::ptr::write_volatile(row.add(x), fill_pixel);
+                }
+            }
+            sfence();
+        }
+    }
+    true
+}

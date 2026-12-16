@@ -212,6 +212,12 @@ pub struct CpuFeatures {
     pub crystal_tsc_hz: u64,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum BootMode {
+    Session,
+    Verify,
+}
+
 #[derive(Copy, Clone)]
 pub struct BootInfo {
     pub image_base: PhysAddr,
@@ -222,6 +228,8 @@ pub struct BootInfo {
     pub dmar1_base: PhysAddr,
     pub pe_sections: u64,
     pub features: CpuFeatures,
+    pub boot_mode: BootMode,
+    pub exit_boot_tsc: u64,
 }
 
 #[derive(Copy, Clone)]
@@ -553,7 +561,11 @@ fn exclude(table: &mut ExclusionTable, base: u64, len: u64) {
 #[inline(never)]
 unsafe fn carve_huge_pool(info: &BootInfo, acpi: &AcpiInfo, lapic: u64) {
     let (slabs, staging) = if info.features.is_hypervisor {
-        (16usize, 4usize)
+        if info.boot_mode == BootMode::Session {
+            (24usize, 4usize) // 19 ProtectedPool -> 17 free after console (fits up to 3840x2160 16 slabs!)
+        } else {
+            (16usize, 4usize) // Pinned Mode::Verify hypervisor layout (protected=11, pool_free=9)
+        }
     } else {
         (64, 8)
     };
@@ -770,15 +782,17 @@ impl KernelRuntime {
             // Hold exclusive ownership through every physical scrub, including
             // the last step that marks the metadata free.
             while let Some((base, n)) = p.step_scrub(data.index, huge_pool::MAX_SCRUB_4K_PER_STEP) {
-                unsafe {
-                    crate::memset(base as *mut u8, 0, n as usize * 4096);
-                }
+                crate::secret::hal_explicit_zero(base as *mut u8, n as usize * 4096);
             }
         });
     }
 }
 
 impl KStackSealed {
+    pub fn boot_mode(&self) -> BootMode {
+        self.info.boot_mode
+    }
+
     /// Phase 4: Consumes `KStackSealed`, locks Intel VT-d deny-all DMA + empty `IRE=1` (`CFI=0`,
     /// `FECTL.IM=1` masked beforehand), seals all 13 kernel-owned VT-d pages `S_RO`, and unmaps
     /// DMAR MMIO BEFORE scanning PCIe/ECAM so active firmware DMA is blocked at the IOMMU first.
@@ -795,6 +809,7 @@ impl KStackSealed {
                     &mut self.pt_pool,
                 self.info.features.crystal_tsc_hz,
                 self.info.features.is_hypervisor,
+                self.info.boot_mode != BootMode::Session,
                 );
             let rep = VtdSealReport {
                 units,
@@ -2235,6 +2250,8 @@ pub struct ConsoleMemory {
     pub hud_ramps: [[u32; 256]; 4],
     pub row_cells: [u8; 512],
     pub row_roles: [u8; 512],
+    pub auth: auth_fsm::AuthFsm,
+    pub mem: membrane_cap::MembraneTable,
     pub before: usize,
     pub after: usize,
 }
@@ -2319,6 +2336,7 @@ impl KernelRuntime {
                 false
             }
         };
+        self.shadow_fb_release();
         self.huge_release(b);
         self.huge_release(a);
         crate::cpu::log_str("STEP13_POOL_RETURN before=");
@@ -2340,7 +2358,215 @@ impl KernelRuntime {
     pub fn blit_rect(&self, pixels: &[u32], x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
         crate::fb::blit_rect(&self.info().gop, pixels, x0, y0, x1, y1)
     }
+
+    /// Acquire multi-slab WB `ProtectedPool` shadow back-buffer mapped via Verus `shadow_fb::ShadowGeom`.
+    /// Returns the number of `2 MiB` slabs acquired (`0` if geometry exceeds currently free pool -> safe direct fallback).
+    #[inline(never)]
+    pub fn shadow_fb_acquire(&mut self) -> usize {
+        self.shadow_fb_release();
+        let g = self.info().gop;
+        let Some(geom) = shadow_fb::ShadowGeom::new(g.h_res, g.v_res, g.ppsl) else {
+            return 0;
+        };
+        let needed = geom.slabs_needed();
+        if needed == 0 || needed > shadow_fb::MAX_SHADOW_SLABS || protected_free() < needed {
+            return 0;
+        }
+        let words = HUGE_PAGE_BYTES as usize / 8;
+        let mut slabs: [Option<HugeData>; shadow_fb::MAX_SHADOW_SLABS] = [const { None }; shadow_fb::MAX_SHADOW_SLABS];
+        let mut bases = [0u64; shadow_fb::MAX_SHADOW_SLABS];
+        for i in 0..needed {
+            let s = self.huge_stage(words, |_| {});
+            bases[i] = slab_base(&s);
+            slabs[i] = Some(s);
+        }
+        SHADOW_FB.with(|cell| {
+            *cell = Some(ShadowBackbuf {
+                geom,
+                slabs,
+                bases,
+                count: needed,
+                frame_seq: 0,
+            });
+        });
+        needed
+    }
+
+    /// Deterministically release & volatile-scrub (`hal_explicit_zero`) EVERY shadow slab back to `ProtectedPool`.
+    #[inline(never)]
+    pub fn shadow_fb_release(&mut self) {
+        let taken = SHADOW_FB.with(|cell| cell.take());
+        if let Some(mut s) = taken {
+            for slot in s.slabs.iter_mut() {
+                if let Some(h) = slot.take() {
+                    self.huge_release(h);
+                }
+            }
+        }
+    }
+
+    pub fn shadow_slabs_active(&self) -> usize {
+        SHADOW_FB.with(|cell| cell.as_ref().map_or(0, |s| s.count))
+    }
+
+    /// Write a full-width rendered band into WB shadow slabs (or fall back directly if inactive).
+    pub fn shadow_write_band(&self, pixels: &[u32], y0: u32, y1: u32) -> bool {
+        let used = SHADOW_FB.with(|cell| {
+            if let Some(s) = cell.as_ref() {
+                Some(crate::fb::shadow_write_band(&s.geom, &s.bases[..s.count], pixels, y0, y1))
+            } else {
+                None
+            }
+        });
+        match used {
+            Some(ok) => ok,
+            None => crate::fb::blit_band(&self.info().gop, pixels, y0, y1),
+        }
+    }
+
+    /// Write a dirty rectangle into WB shadow slabs (or fall back directly if inactive).
+    pub fn shadow_write_rect(&self, pixels: &[u32], x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
+        let used = SHADOW_FB.with(|cell| {
+            if let Some(s) = cell.as_ref() {
+                Some(crate::fb::shadow_write_rect(&s.geom, &s.bases[..s.count], pixels, x0, y0, x1, y1))
+            } else {
+                None
+            }
+        });
+        match used {
+            Some(ok) => ok,
+            None => crate::fb::blit_rect(&self.info().gop, pixels, x0, y0, x1, y1),
+        }
+    }
+
+    /// Present the entire viewport from WB shadow slabs to `PAT1=WC` in ONE burst + `sfence()`.
+    pub fn shadow_present_full(&self) -> bool {
+        let g = self.info().gop;
+        let used = SHADOW_FB.with(|cell| {
+            if let Some(s) = cell.as_mut() {
+                s.frame_seq = s.frame_seq.wrapping_add(1);
+                let b = s.geom.lock_overwrite_box(s.frame_seq);
+                Some(crate::fb::shadow_present_box(&g, &s.geom, &s.bases[..s.count], b))
+            } else {
+                None
+            }
+        });
+        match used {
+            Some(ok) => ok,
+            None => {
+                crate::cpu::store_fence();
+                true
+            }
+        }
+    }
+
+    /// Present a clipped dirty rectangle from WB shadow slabs to `PAT1=WC` in ONE burst + `sfence()`.
+    pub fn shadow_present_rect(&self, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
+        let g = self.info().gop;
+        let used = SHADOW_FB.with(|cell| {
+            if let Some(s) = cell.as_mut() {
+                s.frame_seq = s.frame_seq.wrapping_add(1);
+                if let Some(b) = s.geom.clip_dirty(x0, y0, x1, y1, s.frame_seq) {
+                    Some(crate::fb::shadow_present_box(&g, &s.geom, &s.bases[..s.count], b))
+                } else {
+                    Some(true)
+                }
+            } else {
+                None
+            }
+        });
+        match used {
+            Some(ok) => ok,
+            None => {
+                crate::cpu::store_fence();
+                true
+            }
+        }
+    }
+
+    /// (Theorem R5) 100% full-viewport overwrite of both shadow slabs AND `PAT1=WC` GOP + `sfence()`.
+    #[inline(never)]
+    pub fn shadow_lock_overwrite(&self, fill_pixel: u32) -> bool {
+        let g = self.info().gop;
+        let used = SHADOW_FB.with(|cell| {
+            if let Some(s) = cell.as_mut() {
+                s.frame_seq = s.frame_seq.wrapping_add(1);
+                let seq = s.frame_seq;
+                Some(crate::fb::shadow_lock_overwrite(&g, &s.geom, &s.bases[..s.count], fill_pixel, seq))
+            } else {
+                None
+            }
+        });
+        match used {
+            Some(ok) => ok,
+            None => {
+                // Direct WC overwrite fallback if ShadowFb was not acquired.
+                if crate::fb::bytes(&g).is_none() {
+                    return false;
+                }
+                let h = g.v_res as usize;
+                let pitch = g.ppsl as usize;
+                unsafe {
+                    let fb = g.fb_base.raw() as *mut u32;
+                    for y in 0..h {
+                        let row = fb.add(y * pitch);
+                        for x in 0..pitch {
+                            ptr::write_volatile(row.add(x), fill_pixel);
+                        }
+                    }
+                    crate::cpu::sfence();
+                }
+                true
+            }
+        }
+    }
+
+    /// (Theorem R-Lock: R1–R6 Authoritative HAL Hardware Lock Barrier)
+    /// The ONLY place in CreateOS permitted to construct `HardwareBarrierProof::from_verified_receipts`
+    /// (Gate-2-banned in `kernel/core/src/`!). Executes every physical barrier synchronously:
+    ///   1. Uninstalls Ring-3 V1L program (`v1l_revoke`)
+    ///   2. Volatile-scrubs all `384` pages (`1.5 MiB`) of `V1L_PAGES.pool` + verifies `V1L_PT.pml4[2] == 0`
+    ///      + synchronous `CR3` reload full TLB flush
+    ///   3. Volatile-scrubs & drains ALL `1,280 B` keyboard rings, `RDTSC` timings, `ScancodeState`, and OBF
+    ///   4. Verifies NVMe storage is genuinely inactive (`!live() && !is_ready()`)
+    ///   5. Overwrites 100% of shadow slabs AND `[0..ppsl)` full-stride `PAT1=WC` GOP + `sfence()`
+    ///   6. Executes synchronous immediate `IBPB` + `VERW` + `mfence()`!
+    #[inline(never)]
+    pub fn execute_hw_lock_barrier(
+        &mut self,
+        keys: &mut crate::kbd::Keyboard,
+        fill_pixel: u32,
+        hz: u64,
+    ) -> (membrane_cap::HardwareBarrierProof, bool, bool) {
+        self.v1l_uninstall_program();
+        let (pte_unmapped, tlb_flushed) = unsafe { crate::paging::v1l_scrub_pool_and_flush_tlb() };
+        let queues_drained = keys.drain_queues(hz);
+        let nvme_inactive = !crate::nvme::live() && !crate::nvme::is_ready();
+        let fb_overwritten = self.shadow_lock_overwrite(fill_pixel);
+        let (ibpb_hw, verw_hw) = unsafe {
+            crate::ring3::v1l_sync_ibpb_verw(self.info.features.has_md_clear)
+        };
+        let proof = membrane_cap::HardwareBarrierProof::from_verified_receipts(
+            pte_unmapped,
+            tlb_flushed,
+            queues_drained,
+            nvme_inactive,
+            fb_overwritten,
+            true,
+        );
+        (proof, ibpb_hw, verw_hw)
+    }
 }
+
+struct ShadowBackbuf {
+    geom: shadow_fb::ShadowGeom,
+    slabs: [Option<HugeData>; shadow_fb::MAX_SHADOW_SLABS],
+    bases: [u64; shadow_fb::MAX_SHADOW_SLABS],
+    count: usize,
+    frame_seq: u64,
+}
+
+static SHADOW_FB: crate::KCell<ShadowBackbuf> = crate::KCell::new();
 
 // Release constructor temporaries before calling the command loop.
 #[inline(never)]
@@ -2348,6 +2574,8 @@ unsafe fn init_console(m: *mut ConsoleMemory, g: GopInfo, before: usize, after: 
     ptr::addr_of_mut!((*m).meta).write(term_grid::GridMeta::new());
     ptr::addr_of_mut!((*m).tracker).write(term_dirty::DirtyTracker::new());
     ptr::addr_of_mut!((*m).keys).write(crate::kbd::Keyboard::empty());
+    ptr::addr_of_mut!((*m).auth).write(auth_fsm::AuthFsm::new_locked());
+    ptr::addr_of_mut!((*m).mem).write(membrane_cap::MembraneTable::new());
     // The backing bytes are zero. Initialize all typed slots in place before
     // taking a reference, including the two tapes' scalar fields.
     let zero = block_ir_v3::OpV3::Const { dst: 0, val: 0 };

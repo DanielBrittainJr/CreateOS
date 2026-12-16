@@ -99,6 +99,8 @@ pub struct Keyboard {
     aux_tail: usize,
     aux_len: usize,
     studio_f5: bool,
+    lock_req: bool,
+    sas_xray_req: bool,
     #[cfg(plant_kbd_drop)]
     clean: u64,
 }
@@ -133,6 +135,8 @@ impl Keyboard {
             aux_tail: 0,
             aux_len: 0,
             studio_f5: false,
+            lock_req: false,
+            sas_xray_req: false,
             #[cfg(plant_kbd_drop)]
             clean: 0,
         }
@@ -336,6 +340,83 @@ impl Keyboard {
         hit
     }
 
+    /// Physical PS/2 lock chord (`Super+L` or `Ctrl+Alt+L`). Returns `Some(PhysicalPs2)` ONLY
+    /// when triggered by real port `0x60`/`0x64` hardware inside `poll()`.
+    pub fn take_physical_lock(&mut self) -> Option<auth_fsm::InputOrigin> {
+        if self.lock_req {
+            self.lock_req = false;
+            Some(auth_fsm::InputOrigin::physical_ps2())
+        } else {
+            None
+        }
+    }
+
+    /// Physical PS/2 Secure Attention Sequence (`Super+Shift+Esc` or `Ctrl+Alt+Esc`).
+    /// Returns `Some(PhysicalPs2)` ONLY when triggered by real port `0x60`/`0x64` hardware!
+    pub fn take_physical_sas(&mut self) -> Option<auth_fsm::InputOrigin> {
+        if self.sas_xray_req {
+            self.sas_xray_req = false;
+            Some(auth_fsm::InputOrigin::physical_ps2())
+        } else {
+            None
+        }
+    }
+
+    /// Volatile-scrub all `1,280 B` of ring-buffer keystroke history, `RDTSC` keystroke timings,
+    /// SMI counts, AUX ring, and held-modifier shadows, AND reset `ScancodeState` (`mods`/`phase`)!
+    /// Keeps frozen `verified/kbd_ps2.rs` at `0`-byte diff while closing Seat #2 `C3` / Seat #3 `F-03`!
+    #[inline(never)]
+    pub fn scrub_secrets(&mut self) {
+        crate::secret::hal_explicit_zero(
+            core::ptr::addr_of_mut!(self.ring).cast::<u8>(),
+            core::mem::size_of::<KeyRing>(),
+        );
+        crate::secret::hal_explicit_zero(
+            self.timestamps.as_mut_ptr().cast::<u8>(),
+            core::mem::size_of_val(&self.timestamps),
+        );
+        crate::secret::hal_explicit_zero(
+            self.smi.as_mut_ptr().cast::<u8>(),
+            core::mem::size_of_val(&self.smi),
+        );
+        crate::secret::hal_explicit_zero(
+            self.aux_ring.as_mut_ptr().cast::<u8>(),
+            core::mem::size_of_val(&self.aux_ring),
+        );
+        crate::secret::hal_explicit_zero(
+            self.held.as_mut_ptr().cast::<u8>(),
+            core::mem::size_of_val(&self.held),
+        );
+        self.ring = KeyRing::new();
+        self.state = ScancodeState::new();
+        self.head = 0;
+        self.tail = 0;
+        self.aux_head = 0;
+        self.aux_tail = 0;
+        self.aux_len = 0;
+        self.prefix = 0;
+        self.studio_f5 = false;
+        self.lock_req = false;
+        self.sas_xray_req = false;
+    }
+
+    /// (Theorem R4) Scrub & drain ALL software key/AUX rings, `RDTSC` timing history,
+    /// `ScancodeState` modifiers, held-key shadows, AND bounded hardware i8042 OBF bytes
+    /// (in BOTH `Stage::Ready` and `Stage::PollOnly`!). Returns `true` iff cleanly drained.
+    #[inline(never)]
+    pub fn drain_queues(&mut self, hz: u64) -> bool {
+        self.scrub_secrets();
+        if self.stage != Stage::Absent {
+            Self::drain_aux_bounded((hz / 100).max(1));
+        }
+        self.ring.pop().is_none() && (self.stage == Stage::Absent || (status() & 1) == 0 || status() == 0xff)
+    }
+
+    #[inline(always)]
+    fn is_held(&self, id: usize) -> bool {
+        (self.held[id / 64] & (1u64 << (id % 64))) != 0
+    }
+
     // Return true only for a fresh make, including a modifier. This shadow
     // tracks releases for idle timing only. The decoder alone chooses actions.
     pub fn poll(&mut self) -> bool {
@@ -378,6 +459,8 @@ impl Keyboard {
             if s & 192 != 0 {
                 self.err_discarded += 1;
                 self.prefix = 0;
+                self.held = [0; 4];
+                self.state = ScancodeState::new();
                 continue;
             }
             if self.prefix >= 2 {
@@ -402,6 +485,22 @@ impl Keyboard {
             }
             let first = *word & bit == 0;
             *word |= bit;
+            if first && !ext {
+                let super_held = self.is_held(0x5b + 128) || self.is_held(0x5c + 128);
+                let ctrl_held = self.is_held(0x1d) || self.is_held(0x1d + 128);
+                let alt_held = self.is_held(0x38) || self.is_held(0x38 + 128);
+                let shift_held = self.is_held(0x2a) || self.is_held(0x36);
+                if d == 0x26 && (super_held || (ctrl_held && alt_held)) {
+                    self.lock_req = true;
+                    fresh = true;
+                    continue;
+                }
+                if d == 0x01 && ((super_held && shift_held) || (ctrl_held && alt_held)) {
+                    self.sas_xray_req = true;
+                    fresh = true;
+                    continue;
+                }
+            }
             match action {
                 KeyAction::Key(ev) => {
                     fresh |= first;

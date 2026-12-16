@@ -708,6 +708,7 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
     pool: &mut cap_pt::PtPool,
     crystal_hz: u64,
     is_hypervisor: bool,
+    allow_nvme: bool,
 ) -> (u32, u32, u32, u32, u32, bool, IgpuSlptReport) {
     // Daybreak #3 Finding #1 (1/2): Early pre-VT-d BME-clear + posted-write readback fence
     // + exhaustive ECAM requester-vs-DMAR-device-scope audit BEFORE reprogramming VT-d!
@@ -716,7 +717,7 @@ pub(crate) unsafe fn seal_intel_vtd_and_unmap_dmar(
         acpi.ecam_end_bus,
         is_hypervisor,
         acpi.dmar0_bus0_scope_mask,
-        fb_base, fb_size, apic_phys_base, acpi, pe, pool, crystal_hz,
+        fb_base, fb_size, apic_phys_base, acpi, pe, pool, crystal_hz, allow_nvme,
     );
 
     // Daybreak #3 Finding #1 (2/2): Fail-closed Verus-proved DMAR requester-coverage admission!

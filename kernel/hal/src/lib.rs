@@ -21,6 +21,9 @@ extern crate vtd_nvme;
 extern crate nvme_ro;
 extern crate sha256_stream;
 extern crate airlock_pack;
+extern crate auth_fsm;
+extern crate membrane_cap;
+extern crate shadow_fb;
 
 use core::ptr;
 
@@ -38,6 +41,7 @@ mod iommu;
 mod nvme;
 mod fb;
 pub mod kbd;
+pub mod secret;
 
 // The pinned MSVC libcore packages all panic paths in one object. Its bounds
 // diagnostic brings in an SSE formatter even though our panic handler ignores

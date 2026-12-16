@@ -7,13 +7,17 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate auth_fsm;
 extern crate aux_ps2;
 extern crate boot_guards;
 extern crate beat_pub;
 extern crate block_ir_v1;
 extern crate kernel_hal;
+extern crate membrane_cap;
+extern crate noninterference_lock;
 extern crate sched;
 extern crate sha256;
+extern crate shadow_fb;
 extern crate slots;
 extern crate ui_view_proj;
 extern crate validator;
@@ -28,6 +32,8 @@ mod beat_v1l_flagship_blobs;
 pub mod boot;
 mod console;
 mod console_font;
+pub mod login;
 pub mod selftest;
+pub mod spring;
 mod studio;
 mod studio_fonts;

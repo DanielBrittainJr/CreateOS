@@ -14,8 +14,8 @@ use release_gate::{can_publish, Gate};
 
 use crate::floors::{floor, validate_table};
 use crate::gates::{
-    audit_efi_disasm, audit_efi_disasm_str, inspect_efi_stack, scan_gate8_totality_str,
-    scan_trust_str,
+    audit_efi_disasm, audit_efi_disasm_str, audit_efi_secret_hygiene_str, inspect_efi_stack,
+    scan_gate8_totality_str, scan_trust_str,
 };
 use crate::json_lock::ToolLock;
 use crate::runner::{
@@ -146,7 +146,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 76] = [
+const CANARIES: [Canary; 83] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -781,6 +781,41 @@ const CANARIES: [Canary; 76] = [
         target: "feed_byte", diagnostic: "postcondition not satisfied", auxiliary: 1,
         edits: &[("feed_byte", "|| (status & 0x20) == 0 ", "")],
     },
+    Canary {
+        name: "S18-N1", krate: "auth_fsm", deps: &[], scope: None,
+        target: "try_sas_toggle", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("try_sas_toggle", "if !origin.is_physical() || !is_sas {", "if !is_sas {")],
+    },
+    Canary {
+        name: "S18-N2", krate: "auth_fsm", deps: &[], scope: None,
+        target: "finish_auth_verify", diagnostic: "constructed value may fail to meet its declared type invariant", auxiliary: 0,
+        edits: &[("finish_auth_verify", "let next_scrub = if next_fails >= MAX_ONLINE_PIN_FAILS { true } else { self.vmk_scrubbed };", "let next_scrub = self.vmk_scrubbed;")],
+    },
+    Canary {
+        name: "S18-N7", krate: "auth_fsm", deps: &[], scope: None,
+        target: "finish_auth_verify", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("finish_auth_verify", "if !is_locked || self.failed_attempts >= MAX_ONLINE_PIN_FAILS {", "if !is_locked {")],
+    },
+    Canary {
+        name: "S18-N3", krate: "membrane_cap", deps: &[], scope: None,
+        target: "revoke_membrane", diagnostic: "invariant not satisfied", auxiliary: 1,
+        edits: &[("revoke_membrane", "dom_active[i] = false;", "let _ = dom_active[i];")],
+    },
+    Canary {
+        name: "S18-N4", krate: "membrane_cap", deps: &[], scope: None,
+        target: "open_membrane", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("open_membrane", "if mem_id >= MAX_MEMBRANES || self.saturated || self.hw_barrier_pending || self.mem_active[mem_id] {", "if mem_id >= MAX_MEMBRANES || self.saturated || self.mem_active[mem_id] {")],
+    },
+    Canary {
+        name: "S18-N5", krate: "noninterference_lock", deps: &[], scope: None,
+        target: "admit_ring3_rect", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("admit_ring3_rect", "if direct_fullscreen {", "if false && direct_fullscreen {")],
+    },
+    Canary {
+        name: "S18-N6", krate: "shadow_fb", deps: &[], scope: None,
+        target: "lock_overwrite_box", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("lock_overwrite_box", "DirtyBox { x0: 0, y0: 0, x1: self.sw, y1: self.sh, frame_seq }", "DirtyBox { x0: 0, y0: 0, x1: self.sw - 1, y1: self.sh, frame_seq }")],
+    },
 ];
 
 // Cross-repo comparison runs in locks_step13.py. Keep the pinned copies
@@ -834,7 +869,7 @@ fn scoped_mutations(
     }
     check_term_freeze(verified)?;
     let mut trials: Vec<_> = CANARIES.iter().flat_map(|m| {
-        let seeds = if m.name.starts_with("S13-") { 5 } else { 1 };
+        let seeds = if m.name.starts_with("S13-") { 5 } else if m.name.starts_with("S18-") { 2 } else { 1 };
         (0..seeds).map(move |seed| (m, seed))
     }).collect();
     let mut sources = Vec::new();
@@ -2003,6 +2038,89 @@ fn run_temp_tests(
             }
         }
 
+        // Gate 5c (Step 18) secret-hygiene + CT + .pdata scrub + W^X positive & negative controls
+        let g5c_map = concat!(
+            " Preferred load address is 0000000140000000\n",
+            " 0001:00001000 hal_explicit_zero 0000000140001000 f\n",
+            " 0001:00001100 hal_scrub_stack_below 0000000140001100 f\n",
+            " 0001:00001200 ct_eq_32 0000000140001200 f\n",
+            " 0001:00001300 hal_scrub_all_secret_cells 0000000140001300 f\n",
+            " 0001:00001400 hal_verify_passphrase_ct 0000000140001400 f\n",
+            " 0001:00001500 scrub_now 0000000140001500 f\n",
+        );
+        let g5c_good_disasm = concat!(
+            "Disassembly of section .text:\n",
+            "  140001000: c3\tret\n",
+            "  140001100: e8 fb fe ff ff\tcall\t0x140001000\n",
+            "  140001105: c3\tret\n",
+            "  140001200: 48 31 d0\txor\trax, rdx\n",
+            "  140001203: 0f 94 c0\tsete\tal\n",
+            "  140001206: c3\tret\n",
+            "  140001300: e9 fb fc ff ff\tjmp\t0x140001000\n",
+            "  140001400: e8 fb fd ff ff\tcall\t0x140001200\n",
+            "  140001405: e8 f6 fb ff ff\tcall\t0x140001000\n",
+            "  14000140a: e8 f1 fb ff ff\tcall\t0x140001000\n",
+            "  14000140f: e8 ec fb ff ff\tcall\t0x140001000\n",
+            "  140001414: e8 e7 fb ff ff\tcall\t0x140001000\n",
+            "  140001419: e8 e2 fc ff ff\tcall\t0x140001100\n",
+            "  14000141e: c3\tret\n",
+            "  140001500: e8 fb fa ff ff\tcall\t0x140001000\n",
+            "  140001505: c3\tret\n",
+        );
+        let g5c_ok = audit_efi_secret_hygiene_str(g5c_good_disasm, g5c_map, &[(0x1100, 3104)], vec![])?;
+        if !g5c_ok.violations.is_empty() {
+            return Err(format!("FAIL [Gate 5c clean control]: {:?}", g5c_ok.violations));
+        }
+        // Negative 1: conditional jump `jne` or tail-call `jmp` in `ct_eq_32` MUST fail Gate 5c!
+        for bad_br in ["75 02\tjne\t0x140001206", "e9 00 00 00 00\tjmp\t0x140009000", "72 02\tjc\t0x140001206", "e2 fe\tloop\t0x140001200"] {
+            let g5c_bad = g5c_good_disasm.replace("0f 94 c0\tsete\tal", bad_br);
+            if audit_efi_secret_hygiene_str(&g5c_bad, g5c_map, &[(0x1100, 3104)], vec![])?.violations.is_empty() {
+                return Err(format!("FAIL [Gate 5c plant `{bad_br}` in ct_eq_32]: NOT CAUGHT!"));
+            }
+        }
+        // Negative 2: `div` / `bsf` / `call` in `ct_eq_32` MUST fail Gate 5c!
+        for bad_op in ["f7 f1\tdiv\trcx", "0f bc c1\tbsf\teax, ecx", "e8 00 00 00 00\tcall\t0x140009000"] {
+            let mut_d = g5c_good_disasm.replace("48 31 d0\txor\trax, rdx", bad_op);
+            if audit_efi_secret_hygiene_str(&mut_d, g5c_map, &[(0x1100, 3104)], vec![])?.violations.is_empty() {
+                return Err(format!("FAIL [Gate 5c plant `{bad_op}` in ct_eq_32]: NOT CAUGHT!"));
+            }
+        }
+        // Negative 2b: code placed AFTER first `ret` in `ct_eq_32` MUST fail Gate 5c!
+        let g5c_post_ret = g5c_good_disasm.replace(
+            "  140001206: c3\tret\n",
+            "  140001206: c3\tret\n  140001207: 75 02\tjne\t0x140001209\n",
+        );
+        if audit_efi_secret_hygiene_str(&g5c_post_ret, g5c_map, &[(0x1100, 3104)], vec![])?.violations.is_empty() {
+            return Err("FAIL [Gate 5c plant post-ret code in ct_eq_32]: NOT CAUGHT!".into());
+        }
+        // Negative 3: undersized `hal_scrub_stack_below` (.pdata 512 B < 3072 B) MUST fail Gate 5c!
+        if audit_efi_secret_hygiene_str(g5c_good_disasm, g5c_map, &[(0x1100, 512)], vec![])?.violations.is_empty() {
+            return Err("FAIL [Gate 5c plant undersized scrub frame]: NOT CAUGHT!".into());
+        }
+        // Negative 4: W+X PE section MUST fail Gate 5c!
+        if audit_efi_secret_hygiene_str(g5c_good_disasm, g5c_map, &[(0x1100, 3104)], vec![".rwx".into()])?.violations.is_empty() {
+            return Err("FAIL [Gate 5c plant W+X PE section]: NOT CAUGHT!".into());
+        }
+        // Negative 5: LLVM DSE deleting even ONE of the 4 `hal_explicit_zero` calls in `hal_verify_passphrase_ct` MUST fail Gate 5c!
+        let g5c_dse = g5c_good_disasm.replace("  140001414: e8 e7 fb ff ff\tcall\t0x140001000\n", "  140001414: 90\tnop\n");
+        if audit_efi_secret_hygiene_str(&g5c_dse, g5c_map, &[(0x1100, 3104)], vec![])?.violations.is_empty() {
+            return Err("FAIL [Gate 5c plant DSE deleted digest zero in hal_verify_passphrase_ct]: NOT CAUGHT!".into());
+        }
+        // Negative 6: Gate 2 `forget` / `ManuallyDrop` / `MaybeUninit` / `hal_sealed_token` bans MUST catch ALL!
+        let empty_allow: BTreeSet<&str> = BTreeSet::new();
+        for bad_f in [
+            "fn f(x: u8) { core::mem::forget(x); }",
+            "fn g(x: core::mem::ManuallyDrop<u8>) {}",
+            "fn h(x: u8) { let _ = core::mem::MaybeUninit::new(x); }",
+            "fn k() { let _ = InputOrigin::physical_ps2(); }",
+            "fn m() { let _ = HardwareBarrierProof::from_verified_receipts(true,true,true,true,true,true); }",
+        ] {
+            let (fv, _) = scan_trust_str("s18_gate2.rs", bad_f, true, true, &empty_allow);
+            if fv.is_empty() {
+                return Err(format!("FAIL [Gate 2 Step 18 plant `{bad_f}`]: NOT CAUGHT!"));
+            }
+        }
+
         // Real .efi compilation for Gate 5 SSE plant & Gate 6 .pdata ceiling plant
         let efi_src = tdir.join("efi_test.rs");
         fs::write(
@@ -2175,7 +2293,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         fs::create_dir_all(&mut_dir).map_err(|e| e.to_string())?;
         let verified_dir = root.join("verified");
 
-        let base_crates: [(&str, usize, &[&str]); 34] = [
+        let base_crates: [(&str, usize, &[&str]); 38] = [
             ("boot_guards", floor("boot_guards")?, &[]),
             ("ptable", floor("ptable")?, &[]),
             ("slots", floor("slots")?, &[]),
@@ -2210,6 +2328,10 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
             ("cfnt_cov", floor("cfnt_cov")?, &[]),
             ("ui_view_proj", floor("ui_view_proj")?, &[]),
             ("aux_ps2", floor("aux_ps2")?, &[]),
+            ("auth_fsm", floor("auth_fsm")?, &[]),
+            ("membrane_cap", floor("membrane_cap")?, &[]),
+            ("noninterference_lock", floor("noninterference_lock")?, &[]),
+            ("shadow_fb", floor("shadow_fb")?, &[]),
         ];
         // Base12 is the early handoff. The Base14 canary plus the two extracted crates also needs these dependencies.
         // and overlapped runs. Only the former needs to produce these artifacts.
@@ -2311,6 +2433,10 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "extern crate cfnt_cov;\n",
                 "extern crate ui_view_proj;\n",
                 "extern crate aux_ps2;\n",
+                "extern crate auth_fsm;\n",
+                "extern crate membrane_cap;\n",
+                "extern crate noninterference_lock;\n",
+                "extern crate shadow_fb;\n",
                 "extern crate beat_pub_v2_geom;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
@@ -2331,6 +2457,10 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "    cfnt_cov::lemma_cfnt_non_vacuous();\n",
                 "    ui_view_proj::lemma_ui_view_proj_non_vacuous();\n",
                 "    aux_ps2::lemma_aux_ps2_non_vacuous();\n",
+                "    auth_fsm::lemma_auth_fsm_non_vacuous();\n",
+                "    membrane_cap::lemma_membrane_cap_non_vacuous();\n",
+                "    noninterference_lock::lemma_noninterference_lock_non_vacuous();\n",
+                "    shadow_fb::lemma_shadow_fb_non_vacuous();\n",
                 "    let _ = boot_guards::SPEC_CTRL_RRSBA_DIS_S;\n",
                 "    let _ = cap_pt::PTE_XD;\n",
                 "    let _ = sha256::MAX_SHA256_MSG_LEN;\n",

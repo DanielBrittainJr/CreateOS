@@ -1,0 +1,331 @@
+//! Layer 1 HAL — Constant-Time Comparison, Explicit Volatile Zeroing, Cache-Line Flush,
+//! Salted 4096-Round KDF & Secret Vault (`+0` asm!).
+//!
+//! Defends against:
+//!   - LLVM `LibFunc_memset` dead-store elimination (`hal_explicit_zero` is NOT named `memset`)
+//!   - Stacked/Tree Borrows aliasing UB (pure raw pointer arithmetic via `UnsafeCell::get`)
+//!   - Stack secret residue from `sha256::w`, `digest`, `padded`, `iter_buf`, `got`
+//!     (explicitly zeroing all 4 buffers + `hal_scrub_stack_below` `>= 3,072 B` `.pdata`)
+//!   - Cache-line retention (`clflush_range` after volatile zeroing of `SECRET_VAULT`)
+//!   - Timing oracles & compiler branch insertion (`ct_eq_32`, verified branchless by Gate 5c)
+//!   - Weak single-pass hashes (domain-separated salted `4,096`-round iterated SHA-256 KDF)
+//!   - Secret escape into `kernel_core` (`SecretLease` never returns raw secret slices)
+//!   - Panic/exception/shutdown secret survival (`hal_scrub_all_secret_cells` on every exit path)
+
+use core::cell::UnsafeCell;
+use core::hint::black_box;
+use core::ptr;
+use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+
+pub const SECRET_SLOT_BYTES: usize = 128;
+pub const MAX_PASSWORD_BYTES: usize = 64;
+const SECRET_SLOT_COUNT: usize = 4;
+pub const KDF_ITERS: u32 = 4096;
+
+const KDF_DOMAIN: &[u8; 21] = b"CreateOS-S18-Auth-v2:";
+const KDF_ROUND_TAG: &[u8; 12] = b"CreateOS-KDF";
+const KDF_SALT: [u8; 16] = [
+    0x93, 0x4a, 0x1f, 0xe8, 0x72, 0xc5, 0x0b, 0x6d,
+    0x3e, 0xa9, 0x54, 0x81, 0xd0, 0x27, 0xf6, 0x4c,
+];
+
+/// Volatile explicit zeroing primitive NOT named `memset` (immune to LLVM `LibFunc_memset` DSE).
+/// Audited post-link by Gate 5c to prove per-function call retention in `BOOTX64.EFI`.
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn hal_explicit_zero(dst: *mut u8, mut n: usize) {
+    if dst.is_null() || n == 0 {
+        compiler_fence(Ordering::SeqCst);
+        return;
+    }
+    let mut p = dst;
+    unsafe {
+        while n != 0 && (p as usize & 7) != 0 {
+            ptr::write_volatile(p, 0u8);
+            p = p.add(1);
+            n -= 1;
+        }
+        while n >= 8 {
+            ptr::write_volatile(p.cast::<u64>(), 0u64);
+            p = p.add(8);
+            n -= 8;
+        }
+        while n != 0 {
+            ptr::write_volatile(p, 0u8);
+            p = p.add(1);
+            n -= 1;
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Safe slice wrapper over `hal_explicit_zero`.
+#[inline(never)]
+pub fn explicit_zero_slice(buf: &mut [u8]) {
+    hal_explicit_zero(buf.as_mut_ptr(), buf.len());
+}
+
+/// Scrubs >= 3,072 bytes of kernel stack frame below the caller (`sha256::w`, auth scratch).
+/// Audited post-link by Gate 5c (`.pdata` unwind size in `[3072, 4096]` B + calls `hal_explicit_zero`
+/// with length `>= 0xc00`).
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn hal_scrub_stack_below() {
+    let mut wipe = [0u8; 3072];
+    let p = black_box(wipe.as_mut_ptr());
+    hal_explicit_zero(p, 3072);
+    black_box(p);
+}
+
+/// Strict branchless constant-time 32-byte digest comparison (`0` `jcc`/`jmp`/`loop`,
+/// `0` `div`/`bsf`/`bsr`, `0` `call`, `0` SIMD/x87 — verified post-link on `BOOTX64.EFI` by Gate 5c!).
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let ap = black_box(a.as_ptr());
+    let bp = black_box(b.as_ptr());
+    let mut diff: u64 = 0;
+    unsafe {
+        let a0 = ptr::read_unaligned(ap.add(0) as *const u64);
+        let b0 = ptr::read_unaligned(bp.add(0) as *const u64);
+        diff |= a0 ^ b0;
+
+        let a1 = ptr::read_unaligned(ap.add(8) as *const u64);
+        let b1 = ptr::read_unaligned(bp.add(8) as *const u64);
+        diff |= a1 ^ b1;
+
+        let a2 = ptr::read_unaligned(ap.add(16) as *const u64);
+        let b2 = ptr::read_unaligned(bp.add(16) as *const u64);
+        diff |= a2 ^ b2;
+
+        let a3 = ptr::read_unaligned(ap.add(24) as *const u64);
+        let b3 = ptr::read_unaligned(bp.add(24) as *const u64);
+        diff |= a3 ^ b3;
+    }
+    black_box(diff) == 0
+}
+
+#[repr(C, align(64))]
+struct SecretVault {
+    slots: UnsafeCell<[[u8; SECRET_SLOT_BYTES]; SECRET_SLOT_COUNT]>,
+}
+
+unsafe impl Sync for SecretVault {}
+
+static SECRET_VAULT: SecretVault = SecretVault {
+    slots: UnsafeCell::new([[0u8; SECRET_SLOT_BYTES]; SECRET_SLOT_COUNT]),
+};
+
+static SLOT_IN_USE: [AtomicBool; SECRET_SLOT_COUNT] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
+
+/// Pure raw pointer provenance into `SECRET_VAULT` (ZERO `&`/`&mut` aliasing UB!).
+#[inline(always)]
+unsafe fn slot_base_ptr(slot: usize) -> *mut u8 {
+    SECRET_VAULT.slots.get().cast::<u8>().add(slot * SECRET_SLOT_BYTES)
+}
+
+/// Unconditional lock-free wipe + cache-line flush of EVERY static secret vault slot
+/// (safe inside `panic_halt`, `fatal_halt`, `kernel_exception_halt`, `shutdown_or_halt`,
+/// and the Step 18 `R3` atomic lock barrier).
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn hal_scrub_all_secret_cells() {
+    let base = SECRET_VAULT.slots.get().cast::<u8>();
+    let total = SECRET_SLOT_BYTES * SECRET_SLOT_COUNT;
+    hal_explicit_zero(base, total);
+    unsafe {
+        crate::cpu::clflush_range(base as u64, total);
+    }
+}
+
+/// Dedicated unmangled constant-time 4,096-round salted KDF + `ct_eq_32` verification entry point
+/// audited post-link by Gate 5c for per-buffer `hal_explicit_zero` retention (`padded`, `iter_buf`,
+/// `digest`, `got`), `ct_eq_32`, and `hal_scrub_stack_below`!
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn hal_verify_passphrase_ct(
+    slot: usize,
+    len: usize,
+    expected_digest: &[u8; 32],
+) -> bool {
+    if slot >= SECRET_SLOT_COUNT || len > MAX_PASSWORD_BYTES {
+        hal_scrub_stack_below();
+        return false;
+    }
+    let mut padded = [0u8; SECRET_SLOT_BYTES];
+    let mut i = 0usize;
+    while i < 21 {
+        padded[i] = KDF_DOMAIN[i];
+        i += 1;
+    }
+    padded[21] = (len & 0xFF) as u8;
+    padded[22] = 0x5Au8;
+    padded[23] = 0xA5u8;
+
+    let slot_ptr = unsafe { slot_base_ptr(slot) as *const u8 };
+    let mut k = 0usize;
+    while k < MAX_PASSWORD_BYTES {
+        let raw = unsafe { ptr::read_volatile(slot_ptr.add(k)) };
+        // Branchless mask: 0xFF when k < len, 0x00 otherwise.
+        let mask = ((k < len) as u8).wrapping_neg();
+        padded[24 + k] = raw & mask;
+        k += 1;
+    }
+    let mut s = 0usize;
+    while s < 16 {
+        padded[88 + s] = KDF_SALT[s];
+        s += 1;
+    }
+
+    let mut digest = sha256::sha256_bytes(&padded);
+    let mut got = [0u8; 32];
+    let mut iter_buf = [0u8; 64];
+    let mut r = 0u32;
+    while r < KDF_ITERS {
+        let mut w = 0usize;
+        while w < 8 {
+            let be = digest.words[w].to_be_bytes();
+            iter_buf[w * 4] = be[0];
+            iter_buf[w * 4 + 1] = be[1];
+            iter_buf[w * 4 + 2] = be[2];
+            iter_buf[w * 4 + 3] = be[3];
+            w += 1;
+        }
+        let mut si = 0usize;
+        while si < 16 {
+            iter_buf[32 + si] = KDF_SALT[si];
+            si += 1;
+        }
+        let r_le = r.to_le_bytes();
+        iter_buf[48] = r_le[0];
+        iter_buf[49] = r_le[1];
+        iter_buf[50] = r_le[2];
+        iter_buf[51] = r_le[3];
+        let mut ti = 0usize;
+        while ti < 12 {
+            iter_buf[52 + ti] = KDF_ROUND_TAG[ti];
+            ti += 1;
+        }
+        digest = sha256::sha256_bytes(&iter_buf);
+        r += 1;
+    }
+    let mut w = 0usize;
+    while w < 8 {
+        let be = digest.words[w].to_be_bytes();
+        got[w * 4] = be[0];
+        got[w * 4 + 1] = be[1];
+        got[w * 4 + 2] = be[2];
+        got[w * 4 + 3] = be[3];
+        w += 1;
+    }
+
+    let matched = ct_eq_32(&got, expected_digest);
+
+    // Destroy EVERY local secret-derived buffer in THIS frame (padded, iter_buf, digest, got),
+    // THEN scrub 3,072 B of callee stack below (sha256::w & ct_eq_32)!
+    hal_explicit_zero(padded.as_mut_ptr(), padded.len());
+    hal_explicit_zero(iter_buf.as_mut_ptr(), iter_buf.len());
+    hal_explicit_zero(
+        ptr::addr_of_mut!(digest).cast::<u8>(),
+        core::mem::size_of::<sha256::Sha256Digest>(),
+    );
+    hal_explicit_zero(got.as_mut_ptr(), got.len());
+    hal_scrub_stack_below();
+    matched
+}
+
+/// Exclusive, non-Copy, non-Clone handle to one fixed-address HAL secret vault slot.
+/// Safe `kernel_core` code can NEVER extract raw secret bytes; dropping or locking scrubs via
+/// `hal_explicit_zero` + `clflush_range` + `hal_scrub_stack_below`.
+pub struct SecretLease {
+    slot: usize,
+    len: usize,
+}
+
+impl SecretLease {
+    #[inline(never)]
+    pub fn acquire() -> Option<Self> {
+        let mut i = 0usize;
+        while i < SECRET_SLOT_COUNT {
+            if SLOT_IN_USE[i]
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                let base = unsafe { slot_base_ptr(i) };
+                hal_explicit_zero(base, SECRET_SLOT_BYTES);
+                unsafe {
+                    crate::cpu::clflush_range(base as u64, SECRET_SLOT_BYTES);
+                }
+                return Some(Self { slot: i, len: 0 });
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(never)]
+    pub fn push_byte(&mut self, b: u8) -> bool {
+        if self.len >= MAX_PASSWORD_BYTES {
+            return false;
+        }
+        unsafe {
+            let p = slot_base_ptr(self.slot).add(self.len);
+            ptr::write_volatile(p, b);
+        }
+        self.len += 1;
+        true
+    }
+
+    #[inline(never)]
+    pub fn pop_byte(&mut self) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        self.len -= 1;
+        unsafe {
+            let p = slot_base_ptr(self.slot).add(self.len);
+            ptr::write_volatile(p, 0u8);
+        }
+        compiler_fence(Ordering::SeqCst);
+        true
+    }
+
+    #[no_mangle]
+    #[inline(never)]
+    pub fn scrub_now(&mut self) {
+        let base = unsafe { slot_base_ptr(self.slot) };
+        hal_explicit_zero(base, SECRET_SLOT_BYTES);
+        unsafe {
+            crate::cpu::clflush_range(base as u64, SECRET_SLOT_BYTES);
+        }
+        self.len = 0;
+    }
+
+    /// Constant-length salted 4,096-round KDF verification against `expected_digest`.
+    #[inline(never)]
+    pub fn verify_sha256_padded_ct(&self, expected_digest: &[u8; 32]) -> bool {
+        hal_verify_passphrase_ct(self.slot, self.len, expected_digest)
+    }
+}
+
+impl Drop for SecretLease {
+    fn drop(&mut self) {
+        self.scrub_now();
+        SLOT_IN_USE[self.slot].store(false, Ordering::Release);
+    }
+}

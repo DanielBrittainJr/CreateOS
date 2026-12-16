@@ -444,6 +444,15 @@ pub fn scan_trust_str(
             }
             "macro_rules" if next == "!" => push_hit(ln, "macro_rules", "forbidden `macro_rules`"),
             "unsafe" => push_hit(ln, "unsafe", "forbidden `unsafe`"),
+            "forget" | "ManuallyDrop" => {
+                push_hit(ln, "mem_forget", "forbidden `forget` / `ManuallyDrop` (can skip secret Drop scrub)");
+            }
+            "MaybeUninit" => {
+                push_hit(ln, "maybe_uninit", "forbidden `MaybeUninit` outside HAL (can skip secret Drop scrub)");
+            }
+            "physical_ps2" | "from_verified_receipts" => {
+                push_hit(ln, "hal_sealed_token", "forbidden HAL-only sealed token constructor outside HAL/Verus crate");
+            }
             "asm" | "global_asm" | "naked_asm" if next == "!" => push_hit(ln, "asm", "forbidden `asm`"),
             "use" => {
                 in_use_stmt = true;
@@ -1102,6 +1111,7 @@ struct PeSection {
     vsize: u32,
     rptr: u32,
     rsize: u32,
+    chars: u32,
 }
 
 fn parse_pe_sections(data: &[u8]) -> Result<(u32, u32, Vec<PeSection>), String> {
@@ -1135,7 +1145,8 @@ fn parse_pe_sections(data: &[u8]) -> Result<(u32, u32, Vec<PeSection>), String> 
         let vrva = rd_u32(data, s + 12)?;
         let rsize = rd_u32(data, s + 16)?;
         let rptr = rd_u32(data, s + 20)?;
-        secs.push(PeSection { name, vrva, vsize, rptr, rsize });
+        let chars = rd_u32(data, s + 36)?;
+        secs.push(PeSection { name, vrva, vsize, rptr, rsize, chars });
     }
     Ok((exc_rva, exc_size, secs))
 }
@@ -1233,7 +1244,8 @@ pub fn inspect_efi_stack(
                         sb = sb.saturating_add(info * 8 + 8);
                         j += 1;
                     }
-                    4 | 6 | 8 => j += 2,
+                    4 | 8 => j += 2,
+                    6 => j += 1,
                     5 | 7 | 9 => j += 3,
                     10 => {
                         sb = sb.saturating_add(if info == 1 { 48 } else { 40 });
@@ -1353,4 +1365,317 @@ pub fn check_map_no_cxx_frame_handler(map_path: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+// ===========================================================================
+// Gate 5c (Step 18): Post-Link Secret-Hygiene, Constant-Time Disasm,
+//                    Stack-Scrub Floor & PE32+ W^X Binary Gate
+// ===========================================================================
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct SecretHygieneReport {
+    pub wx_sections: Vec<String>,
+    pub explicit_zero_calls: usize,
+    pub scrub_stack_frame_bytes: u32,
+    pub scrub_stack_calls_zero: bool,
+    pub ct_eq_insns: usize,
+    pub violations: Vec<String>,
+}
+
+fn parse_map_symbols_with_base(map: &str) -> Result<(u64, BTreeMap<u32, String>), String> {
+    let base = map
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Preferred load address is "))
+        .and_then(|s| u64::from_str_radix(s.trim(), 16).ok())
+        .ok_or("Gate 5c: missing preferred load address in link map")?;
+    let mut names = BTreeMap::new();
+    for line in map.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(addr), Some(symbol), Some(va)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if !addr.contains(':') {
+            continue;
+        }
+        if let Some(rva) = u64::from_str_radix(va, 16)
+            .ok()
+            .and_then(|v| v.checked_sub(base))
+            .and_then(|v| u32::try_from(v).ok())
+        {
+            names.entry(rva).or_insert_with(|| symbol.to_string());
+        }
+    }
+    Ok((base, names))
+}
+
+fn parse_objdump_addr(line: &str) -> Option<u64> {
+    let colon = line.find(':')?;
+    let hex = line[..colon].trim();
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+fn parse_call_target_va(ops: &str) -> Option<u64> {
+    // Handles `call 0x140001234 <sym>` or `call 140001234` from llvm-objdump Intel syntax.
+    let tok = ops.split_whitespace().next()?;
+    let hex = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")).unwrap_or(tok);
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// Pure-string Gate 5c verifier (directly unit-testable with negative controls in `selftest.rs`).
+pub fn audit_efi_secret_hygiene_str(
+    disasm: &str,
+    map_text: &str,
+    pdata_frames: &[(u32, u32)],
+    wx_sections: Vec<String>,
+) -> Result<SecretHygieneReport, String> {
+    const CT_BANNED_OPS: &[&str] = &[
+        "div", "idiv", "bsf", "bsr", "tzcnt", "lzcnt",
+        "call", "callq", "jmp", "jmpq",
+        "je", "jne", "jz", "jnz", "jl", "jle", "jg", "jge",
+        "ja", "jae", "jb", "jbe", "jc", "jnc", "js", "jns", "jo", "jno",
+        "jp", "jpe", "jnp", "jpo", "jcxz", "jecxz", "jrcxz",
+        "loop", "loope", "loopne", "loopz", "loopnz",
+    ];
+
+    let (base, syms) = parse_map_symbols_with_base(map_text)?;
+    let mut violations = Vec::new();
+
+    for sec in &wx_sections {
+        violations.push(format!("Gate 5c PE32+ W^X violation: writable+executable section `{sec}`"));
+    }
+
+    // Immune to identical-RVA map aliases: end_rva is ALWAYS the next strictly greater RVA!
+    let find_sym = |exact: &str| -> Option<(u32, u32)> {
+        for (&rva, name) in &syms {
+            if name == exact {
+                let end_rva = syms
+                    .iter()
+                    .find(|(&nrva, _)| nrva > rva)
+                    .map(|(&nrva, _)| nrva)
+                    .unwrap_or(rva.saturating_add(0x4000));
+                return Some((rva, end_rva));
+            }
+        }
+        None
+    };
+
+    let zero_sym = find_sym("hal_explicit_zero");
+    let scrub_sym = find_sym("hal_scrub_stack_below");
+    let ct_sym = find_sym("ct_eq_32");
+    let all_scrub_sym = find_sym("hal_scrub_all_secret_cells");
+    let verify_sym = find_sym("hal_verify_passphrase_ct");
+    let lease_scrub_sym = find_sym("scrub_now");
+
+    if zero_sym.is_none() {
+        violations.push("Gate 5c: missing `hal_explicit_zero` symbol in link map".into());
+    }
+    if scrub_sym.is_none() {
+        violations.push("Gate 5c: missing `hal_scrub_stack_below` symbol in link map".into());
+    }
+    if ct_sym.is_none() {
+        violations.push("Gate 5c: missing `ct_eq_32` symbol in link map".into());
+    }
+    if all_scrub_sym.is_none() {
+        violations.push("Gate 5c: missing `hal_scrub_all_secret_cells` symbol in link map".into());
+    }
+    if verify_sym.is_none() {
+        violations.push("Gate 5c: missing `hal_verify_passphrase_ct` symbol in link map".into());
+    }
+    if lease_scrub_sym.is_none() {
+        violations.push("Gate 5c: missing `scrub_now` symbol in link map".into());
+    }
+
+    // Check `.pdata` stack frame floor for `hal_scrub_stack_below` (must be in [3072, 4096] B).
+    let mut scrub_frame_bytes = 0u32;
+    if let Some((srva, _)) = scrub_sym {
+        if let Some(&(_, sz)) = pdata_frames.iter().find(|&&(r, _)| r == srva) {
+            scrub_frame_bytes = sz;
+            if sz < 3072 || sz > 4096 {
+                violations.push(format!(
+                    "Gate 5c: `hal_scrub_stack_below` .pdata frame {sz}B outside [3072, 4096]B"
+                ));
+            }
+        } else {
+            violations.push(format!(
+                "Gate 5c: `hal_scrub_stack_below` (RVA 0x{srva:x}) missing from .pdata unwind table"
+            ));
+        }
+    }
+
+    let zero_va = zero_sym.map(|(r, _)| base.wrapping_add(r as u64));
+    let scrub_va = scrub_sym.map(|(r, _)| base.wrapping_add(r as u64));
+    let ct_va = ct_sym.map(|(r, _)| base.wrapping_add(r as u64));
+    let to_range = |s: Option<(u32, u32)>| s.map(|(a, b)| (base.wrapping_add(a as u64), base.wrapping_add(b as u64)));
+    let zero_range = to_range(zero_sym);
+    let scrub_range = to_range(scrub_sym);
+    let ct_range = to_range(ct_sym);
+    let all_scrub_range = to_range(all_scrub_sym);
+    let verify_range = to_range(verify_sym);
+    let lease_scrub_range = to_range(lease_scrub_sym);
+
+    let in_range = |addr: u64, r: Option<(u64, u64)>| r.is_some_and(|(a, b)| addr >= a && addr < b);
+
+    let mut explicit_zero_calls = 0usize;
+    let mut scrub_stack_calls_zero = false;
+    let mut all_scrub_calls_zero = false;
+    let mut lease_scrub_calls_zero = false;
+    let mut verify_zero_calls = 0usize;
+    let mut verify_calls_ct = false;
+    let mut verify_calls_scrub_stack = false;
+    let mut ct_eq_insns = 0usize;
+    let mut ct_saw_ret = false;
+    let mut zero_insns = 0usize;
+
+    for line in disasm.lines() {
+        let Some(addr) = parse_objdump_addr(line) else {
+            continue;
+        };
+        let Some((mnem, ops)) = parse_objdump_insn(line) else {
+            continue;
+        };
+        let ml = mnem.to_ascii_lowercase();
+
+        if in_range(addr, zero_range) && ml != "int3" && ml != "nop" {
+            zero_insns += 1;
+        }
+
+        // Count per-function `call` / `jmp` (tail-call) sites targeting `hal_explicit_zero`,
+        // `ct_eq_32`, and `hal_scrub_stack_below`!
+        if matches!(ml.as_str(), "call" | "callq" | "jmp" | "jmpq") {
+            let target = parse_call_target_va(ops);
+            if zero_va.is_some() && target == zero_va {
+                explicit_zero_calls += 1;
+                if in_range(addr, scrub_range) {
+                    scrub_stack_calls_zero = true;
+                }
+                if in_range(addr, all_scrub_range) {
+                    all_scrub_calls_zero = true;
+                }
+                if in_range(addr, lease_scrub_range) {
+                    lease_scrub_calls_zero = true;
+                }
+                if in_range(addr, verify_range) {
+                    verify_zero_calls += 1;
+                }
+            }
+            if ct_va.is_some() && target == ct_va && in_range(addr, verify_range) {
+                verify_calls_ct = true;
+            }
+            if scrub_va.is_some() && target == scrub_va && in_range(addr, verify_range) {
+                verify_calls_scrub_stack = true;
+            }
+        }
+
+        // Audit EVERY non-padding instruction across the ENTIRE `ct_eq_32` symbol range!
+        if in_range(addr, ct_range) {
+            if ml == "int3" || ml == "nop" {
+                continue;
+            }
+            if ct_saw_ret {
+                violations.push(format!(
+                    "Gate 5c: unexpected executable instruction after `ret` in `ct_eq_32`: {}",
+                    line.trim()
+                ));
+            }
+            ct_eq_insns += 1;
+            if has_simd_fp_register(line) || is_simd_fp_mnemonic(&ml) {
+                violations.push(format!(
+                    "Gate 5c: disallowed SIMD/FP op in `ct_eq_32`: {}",
+                    line.trim()
+                ));
+            }
+            if CT_BANNED_OPS.contains(&ml.as_str()) {
+                violations.push(format!(
+                    "Gate 5c: disallowed variable-time/branch/call/jmp op `{ml}` in `ct_eq_32`: {}",
+                    line.trim()
+                ));
+            }
+            if ml == "ret" || ml == "retq" {
+                ct_saw_ret = true;
+            }
+        }
+    }
+
+    if zero_sym.is_some() && zero_insns == 0 {
+        violations.push("Gate 5c: `hal_explicit_zero` body is empty in disassembly".into());
+    }
+    if zero_sym.is_some() && explicit_zero_calls < 6 {
+        violations.push(format!(
+            "Gate 5c: expected >=6 retained calls to `hal_explicit_zero` (anti-DSE), found {explicit_zero_calls}"
+        ));
+    }
+    if scrub_sym.is_some() && !scrub_stack_calls_zero {
+        violations.push("Gate 5c: `hal_scrub_stack_below` does not call `hal_explicit_zero`".into());
+    }
+    if all_scrub_sym.is_some() && !all_scrub_calls_zero {
+        violations.push("Gate 5c: `hal_scrub_all_secret_cells` does not call `hal_explicit_zero`".into());
+    }
+    if lease_scrub_sym.is_some() && !lease_scrub_calls_zero {
+        violations.push("Gate 5c: `SecretLease::scrub_now` does not call `hal_explicit_zero`".into());
+    }
+    if verify_sym.is_some() && verify_zero_calls < 4 {
+        violations.push(format!(
+            "Gate 5c: `hal_verify_passphrase_ct` must zero all 4 secret buffers (`padded`, `iter_buf`, `digest`, `got`), found {verify_zero_calls} calls"
+        ));
+    }
+    if verify_sym.is_some() && !verify_calls_ct {
+        violations.push("Gate 5c: `hal_verify_passphrase_ct` does not call `ct_eq_32`".into());
+    }
+    if verify_sym.is_some() && !verify_calls_scrub_stack {
+        violations.push("Gate 5c: `hal_verify_passphrase_ct` does not call `hal_scrub_stack_below`".into());
+    }
+    if ct_sym.is_some() && (ct_eq_insns == 0 || !ct_saw_ret) {
+        violations.push("Gate 5c: `ct_eq_32` missing instructions or `ret` in disassembly".into());
+    }
+
+    Ok(SecretHygieneReport {
+        wx_sections,
+        explicit_zero_calls,
+        scrub_stack_frame_bytes: scrub_frame_bytes,
+        scrub_stack_calls_zero,
+        ct_eq_insns,
+        violations,
+    })
+}
+
+/// Run Gate 5c directly on a linked `BOOTX64.EFI` + its MSVC `.map` and Gate 6 `StackGateReport`.
+pub fn audit_efi_secret_hygiene(
+    lock: &ToolLock,
+    efi_path: &Path,
+    map_path: &Path,
+    stack_rep: &StackGateReport,
+) -> Result<SecretHygieneReport, String> {
+    let pe_bytes = fs::read(efi_path)
+        .map_err(|e| format!("Gate 5c: failed to read {}: {e}", efi_path.display()))?;
+    let (_, _, secs) = parse_pe_sections(&pe_bytes)?;
+    let wx_sections: Vec<String> = secs
+        .into_iter()
+        .filter(|s| (s.chars & 0xA000_0000) == 0xA000_0000)
+        .map(|s| s.name)
+        .collect();
+
+    let map_text = fs::read_to_string(map_path)
+        .map_err(|e| format!("Gate 5c: failed to read {}: {e}", map_path.display()))?;
+
+    let objdump = &lock.objdump_exe()?.path;
+    let out = Command::new(objdump)
+        .args(["-d", "--x86-asm-syntax=intel"])
+        .arg(efi_path)
+        .output()
+        .map_err(|e| format!("Gate 5c: failed to run llvm-objdump: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Gate 5c: llvm-objdump failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let disasm = String::from_utf8_lossy(&out.stdout);
+    audit_efi_secret_hygiene_str(&disasm, &map_text, &stack_rep.frames, wx_sections)
 }

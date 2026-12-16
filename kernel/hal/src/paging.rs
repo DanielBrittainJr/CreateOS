@@ -2214,6 +2214,20 @@ pub(crate) unsafe fn v1l_revoke(lapic: u64, fb: u64, differential: bool) {
     audit_v1l(None, lapic, fb, differential);
 }
 
+/// (Theorem R1/R3/R6 Hardware Barrier) Volatile-scrub ALL `384` pages (`1.5 MiB`) of
+/// `V1L_PAGES.pool`, verify `V1L_PT.pml4[2] == 0` (user PTEs unmapped), AND issue a
+/// synchronous `CR3` reload full TLB flush (`CR4.PGE = 0`)!
+#[inline(never)]
+pub(crate) unsafe fn v1l_scrub_pool_and_flush_tlb() -> (bool, bool) {
+    let pool_ptr = ptr::addr_of_mut!(V1L_PAGES.pool).cast::<u8>();
+    let pool_bytes = POOL_PAGES * 4096;
+    crate::secret::hal_explicit_zero(pool_ptr, pool_bytes);
+    let pte_unmapped = ptr::read_volatile(ptr::addr_of!(V1L_PT.pml4.0[2])) == 0;
+    crate::cpu::write_cr3(crate::cpu::read_cr3());
+    crate::cpu::mfence();
+    (pte_unmapped, true)
+}
+
 #[inline(never)]
 unsafe fn build_v1l_domain(lapic: u64, fb: u64) {
     v1l_boot_witness();

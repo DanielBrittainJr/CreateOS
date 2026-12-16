@@ -2862,16 +2862,27 @@ impl ConsoleProbe<'_> {
         self.prompt14()
     }
     fn trace14(&self) -> Result<Vec<TcgException>, String> {
-        let trace =
-            fs::read_to_string(self.log.with_extension("int.log")).map_err(|e| e.to_string())?;
-        let entries: Vec<_> = parse_tcg_int_log(&trace)?
-            .into_iter()
-            .filter(|e| e.cpl == 3)
-            .collect();
-        if entries.is_empty() {
-            return Err("missing TCG baseline before blang command".into());
+        let mut last_err = String::new();
+        for attempt in 0..5 {
+            let trace = fs::read_to_string(self.log.with_extension("int.log"))
+                .map_err(|e| e.to_string())?;
+            match parse_tcg_int_log(&trace) {
+                Ok(parsed) => {
+                    let entries: Vec<_> = parsed.into_iter().filter(|e| e.cpl == 3).collect();
+                    if entries.is_empty() {
+                        return Err("missing TCG baseline before blang command".into());
+                    }
+                    return Ok(entries);
+                }
+                Err(e) => {
+                    last_err = e;
+                    if attempt < 4 {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
         }
-        Ok(entries)
+        Err(last_err)
     }
     fn exercise14(&mut self, shot: &Path, a: &Answers, which: BlangMode) -> Result<u64, String> {
         use BlangMode::*;

@@ -919,6 +919,7 @@ impl Console<'_> {
                 return Action::None;
             }
             b"soldiers" => return Action::Soldiers,
+            b"login" => return Action::Login,
             b"studio" | b"studio d1" => return Action::Studio(ui_view_proj::DeskId::D1Workstation, self.light),
             b"studio paper" | b"studio light" => return Action::Studio(ui_view_proj::DeskId::D1Workstation, true),
             b"studio d2" | b"d2" | b"3d" => return Action::Studio(ui_view_proj::DeskId::D2Studio3D, self.light),
@@ -1236,9 +1237,29 @@ fn session(
             Action::Reboot => break true,
             Action::Idle => break false,
             Action::Soldiers => con.soldiers(rt),
-            Action::Studio(desk, paper) => {
-                if crate::studio::run_studio(rt, con.m, hz, hv, desk, paper) {
+            Action::Login => {
+                if crate::login::run_login_session(rt, con.m, hz, hv, false) {
                     break true;
+                }
+                init_ramps(con.m, rt.info().gop.pixel_format, con.light);
+                con.frames = 0;
+                con.committed.fill(Cell { glyph: 0xFFFF, hl_id: 0, flags: 0 });
+                term_dirty::clear_marked(&mut con.m.meta, &mut con.m.tracker, con.live);
+                con.header();
+                con.at(3, 2, "Returned from Step 18 login session.", 2);
+                con.row = 5;
+            }
+            Action::Studio(desk, paper) => {
+                match crate::studio::run_studio(rt, con.m, hz, hv, desk, paper) {
+                    crate::studio::StudioSessionExit::Reboot => break true,
+                    crate::studio::StudioSessionExit::Lock(_) => {
+                        // Execute FULL R1-R6 barrier and enter locked session iteratively (no nesting!)
+                        crate::login::run_lock_barrier_standalone(rt, con.m, hz);
+                        if crate::login::run_login_session(rt, con.m, hz, hv, false) {
+                            break true;
+                        }
+                    }
+                    crate::studio::StudioSessionExit::Shell => {}
                 }
                 init_ramps(con.m, rt.info().gop.pixel_format, con.light);
                 con.frames = 0;
@@ -1398,6 +1419,34 @@ fn session(
 #[inline(never)]
 pub fn run(rt: &mut KernelRuntime) -> bool {
     rt.with_console(session)
+}
+
+/// Step 18 Fast `Mode::Session` entry: skips the 10 s console `arm()` countdown and
+/// enters the Frame-0 Focused Trusted Login Screen immediately after Steps 1–8 hardware seal.
+#[inline(never)]
+fn session_fast(
+    rt: &mut KernelRuntime,
+    m: &mut ConsoleMemory,
+    _live: &mut [Cell],
+    _committed: &mut [Cell],
+) -> bool {
+    let hz = rt.timer_report().tsc_hz;
+    let hv = rt.info().features.is_hypervisor;
+    m.keys.start(hz, hv);
+    // Run isolated Ring-3 LockArtSim probe BEFORE pushing LoginState onto stack!
+    let (art_ok, art_scalar) = crate::login::probe_lock_art_ring3(rt, m);
+    let reboot = crate::login::run_login_session_with_art(rt, m, hz, hv, false, art_ok, art_scalar);
+    let restore = m.keys.restore();
+    log_str("STEP18_SESSION_EXIT restore=");
+    log_str(restore);
+    field(" kstack=", kstack_high_water());
+    log_str("\n");
+    reboot
+}
+
+#[inline(never)]
+pub fn run_session(rt: &mut KernelRuntime) -> bool {
+    rt.with_console(session_fast)
 }
 use crate::beat_v1l::live::{self, RunErr, RunReport};
 use crate::blang_v3_front::{self, pack, CompileErr, Scratch};
@@ -1674,6 +1723,7 @@ enum Action {
     Reboot,
     Idle,
     Soldiers,
+    Login,
     Studio(ui_view_proj::DeskId, bool),
     Compile,
     Run(u8),
@@ -1696,6 +1746,11 @@ fn flatten(m: &mut ConsoleMemory) -> usize {
         at += n + 1;
     }
     at
+}
+
+#[inline(never)]
+pub(crate) fn translate_raw(c: &mut CompilerSlab, n: usize, case: &str) -> Result<(), CompileErr> {
+    translate(c, n, case)
 }
 
 #[inline(never)]

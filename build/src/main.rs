@@ -131,8 +131,8 @@ use release_gate::{can_publish, can_publish_with_oracle, Gate, Key, RuntimeOracl
 
 use crate::floors::floor;
 use crate::gates::{
-    audit_efi_disasm, check_map_no_cxx_frame_handler, inspect_efi_stack, scan_gate8_totality_file,
-    scan_trust_file,
+    audit_efi_disasm, audit_efi_secret_hygiene, check_map_no_cxx_frame_handler, inspect_efi_stack,
+    scan_gate8_totality_file, scan_trust_file,
 };
 use crate::json_lock::ToolLock;
 use crate::qmp_oracle::run_qemu_with_host_oracle;
@@ -704,6 +704,7 @@ fn build_kernel_variant(
         if !matches!(
             cname.as_str(),
             "block_ir_v3" | "block_emit_v3_ops" | "block_emit_v3_isa" |
+            "auth_fsm" | "membrane_cap" | "shadow_fb" |
             "kbd_ps2" | "term_grid" | "term_dirty" | "term_fb" | "boot_guards" | "ptable" | "cap_pt" | "vtd" | "sha256" | "huge_pool" | "vtd_nvme" | "nvme_ro" | "sha256_stream" | "airlock_pack"
                 | "validator" | "sched" | "sys_gov" | "beat_pub" | "beat_pub_v2_geom" | "beat_pub_v2" | "validator_v2" | "v1l_cache_audit_v2" | "system_isolation_v2"
         ) {
@@ -764,7 +765,7 @@ fn build_kernel_variant(
         .filter(|p| *p != &core_root)
         .cloned()
         .collect();
-    for cname in ["kbd_ps2", "aux_ps2", "term_grid", "term_dirty", "term_fb", "cfnt_cov", "ui_view_proj", "huge_pool", "vtd_nvme", "nvme_ro", "sha256_stream", "airlock_pack", "boot_guards", "slots", "sha256", "cap_pt", "validator", "sched", "beat_pub", "beat_pub_v2_geom", "beat_pub_v2", "block_ir_v1",
+    for cname in ["auth_fsm", "membrane_cap", "noninterference_lock", "shadow_fb", "kbd_ps2", "aux_ps2", "term_grid", "term_dirty", "term_fb", "cfnt_cov", "ui_view_proj", "huge_pool", "vtd_nvme", "nvme_ro", "sha256_stream", "airlock_pack", "boot_guards", "slots", "sha256", "cap_pt", "validator", "sched", "beat_pub", "beat_pub_v2_geom", "beat_pub_v2", "block_ir_v1",
         "block_ir_v3", "block_emit_v3_isa", "block_emit_v3_ops", "block_emit_v3_ctrl", "block_emit_v3_sem"] {
         if let Some(rpath) = rlibs.get(cname) {
             core_args.push("--extern".into());
@@ -946,10 +947,13 @@ fn run_pipeline(lock: &ToolLock, root: &Path, goal: PipelineGoal, run_qemu: bool
 /// 2 legacy `#[verifier::rlimit(...)]` attributes already in `block_emit` and `system_isolation`
 /// (never allowing any new one).
 fn scan_verified_crate_trust(cname: &str, src: &Path, ban_std: bool) -> Result<(Vec<String>, usize), String> {
-    let empty_allow: BTreeSet<&str> = BTreeSet::new();
-    let (all_v, asm_n) = scan_trust_file(src, true, ban_std, &empty_allow)?;
+    let mut base_allow: BTreeSet<&str> = BTreeSet::new();
+    if matches!(cname, "auth_fsm" | "membrane_cap") {
+        base_allow.insert("hal_sealed_token");
+    }
+    let (all_v, asm_n) = scan_trust_file(src, true, ban_std, &base_allow)?;
     if matches!(cname, "block_emit" | "system_isolation") {
-        let mut allow_rlimit: BTreeSet<&str> = BTreeSet::new();
+        let mut allow_rlimit: BTreeSet<&str> = base_allow.clone();
         allow_rlimit.insert("rlimit_escape");
         let (other_v, _) = scan_trust_file(src, true, ban_std, &allow_rlimit)?;
         let rlimit_count = all_v.len().saturating_sub(other_v.len());
@@ -994,7 +998,7 @@ fn run_pipeline_inner(
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), floor("build/cost_gate")?),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), floor("build/ecs_graph")?),
     ];
-    let os_verified_crates: [OsCrate; 45] = [
+    let os_verified_crates: [OsCrate; 49] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), floor("boot_guards")?, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), floor("ptable")?, &[]),
         ("slots", root.join("verified").join("slots.rs"), floor("slots")?, &[]),
@@ -1040,6 +1044,10 @@ fn run_pipeline_inner(
         ("cfnt_cov", root.join("verified/cfnt_cov.rs"), floor("cfnt_cov")?, &[]),
         ("ui_view_proj", root.join("verified/ui_view_proj.rs"), floor("ui_view_proj")?, &[]),
         ("aux_ps2", root.join("verified/aux_ps2.rs"), floor("aux_ps2")?, &[]),
+        ("auth_fsm", root.join("verified/auth_fsm.rs"), floor("auth_fsm")?, &[]),
+        ("membrane_cap", root.join("verified/membrane_cap.rs"), floor("membrane_cap")?, &[]),
+        ("noninterference_lock", root.join("verified/noninterference_lock.rs"), floor("noninterference_lock")?, &[]),
+        ("shadow_fb", root.join("verified/shadow_fb.rs"), floor("shadow_fb")?, &[]),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
 
@@ -1060,7 +1068,7 @@ fn run_pipeline_inner(
     collect_rs_recursive(&root.join("build").join("verified"), &mut all_source_files)?;
     collect_rs_recursive(&root.join("verified"), &mut all_source_files)?;
     collect_rs_recursive(&root.join("blockc/src"), &mut all_source_files)?;
-    for name in ["sourcebeat_canonical.block", "blackhole_q16_count.block", "hello_v3.block", "create_engine_v3.block", "fastcut_play_v3.block", "fastcut_edit_v3.block", "fast_search_v3.block", "sort4096_v3.block", "soldiers_10k_v3.block"] {
+    for name in ["sourcebeat_canonical.block", "blackhole_q16_count.block", "hello_v3.block", "create_engine_v3.block", "fastcut_play_v3.block", "fastcut_edit_v3.block", "fast_search_v3.block", "sort4096_v3.block", "soldiers_10k_v3.block", "lock_art_v3.block"] {
         all_source_files.push(root.join("blockc/examples").join(name));
     }
     all_source_files.extend(hal_rs_files.iter().cloned());
@@ -1627,6 +1635,10 @@ fn run_pipeline_inner(
                 "extern crate cfnt_cov;\n",
                 "extern crate ui_view_proj;\n",
                 "extern crate aux_ps2;\n",
+                "extern crate auth_fsm;\n",
+                "extern crate membrane_cap;\n",
+                "extern crate noninterference_lock;\n",
+                "extern crate shadow_fb;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
                 "extern crate v1l_cache_audit_v2;\n",
@@ -1665,6 +1677,10 @@ fn run_pipeline_inner(
                 "    cfnt_cov::lemma_cfnt_non_vacuous();\n",
                 "    ui_view_proj::lemma_ui_view_proj_non_vacuous();\n",
                 "    aux_ps2::lemma_aux_ps2_non_vacuous();\n",
+                "    auth_fsm::lemma_auth_fsm_non_vacuous();\n",
+                "    membrane_cap::lemma_membrane_cap_non_vacuous();\n",
+                "    noninterference_lock::lemma_noninterference_lock_non_vacuous();\n",
+                "    shadow_fb::lemma_shadow_fb_non_vacuous();\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
                 "    let _ = validator_v2::spec_decode_one_insn_v2(Seq::empty(), 0);\n",
                 "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
@@ -1733,6 +1749,10 @@ fn run_pipeline_inner(
                 "extern crate cfnt_cov;\n",
                 "extern crate ui_view_proj;\n",
                 "extern crate aux_ps2;\n",
+                "extern crate auth_fsm;\n",
+                "extern crate membrane_cap;\n",
+                "extern crate noninterference_lock;\n",
+                "extern crate shadow_fb;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
                 "extern crate v1l_cache_audit_v2;\n",
@@ -1771,6 +1791,10 @@ fn run_pipeline_inner(
                 "    cfnt_cov::lemma_cfnt_non_vacuous();\n",
                 "    ui_view_proj::lemma_ui_view_proj_non_vacuous();\n",
                 "    aux_ps2::lemma_aux_ps2_non_vacuous();\n",
+                "    auth_fsm::lemma_auth_fsm_non_vacuous();\n",
+                "    membrane_cap::lemma_membrane_cap_non_vacuous();\n",
+                "    noninterference_lock::lemma_noninterference_lock_non_vacuous();\n",
+                "    shadow_fb::lemma_shadow_fb_non_vacuous();\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
                 "    let _ = validator_v2::spec_decode_one_insn_v2(Seq::empty(), 0);\n",
                 "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
@@ -1872,6 +1896,8 @@ fn run_pipeline_inner(
     hal_allow.insert("asm");
     hal_allow.insert("linker_attr");
     hal_allow.insert("mod_file");
+    hal_allow.insert("maybe_uninit");
+    hal_allow.insert("hal_sealed_token");
     let mut hal_violations: Vec<String> = Vec::new();
     let mut hal_asm_total: usize = 0;
     for src_f in &hal_rs_files {
@@ -1901,7 +1927,7 @@ fn run_pipeline_inner(
     }
     console_sources(core_rs_files.iter().chain(&hal_rs_files).chain(std::iter::once(&kernel_src)).cloned())?;
     const MAX_ASM_LINES: usize = 305;
-    let k_trust_ok = hal_violations.is_empty() && hal_asm_total <= MAX_ASM_LINES && hal_asm_total == 299;
+    let k_trust_ok = hal_violations.is_empty() && hal_asm_total <= MAX_ASM_LINES && hal_asm_total == 300;
     run_gated(&mut source_gate, k_trust_ok)?;
     if !k_trust_ok {
         return Err(format!(
@@ -1982,12 +2008,13 @@ fn run_pipeline_inner(
     let mut image_gate = Gate::new(image_key, 1);
 
     // -----------------------------------------------------------------------
-    // [4/6] M0 Post-Link Binary Gates (Hardened Gate 5, Gate 5b, Gate 6)
+    // [4/6] M0 Post-Link Binary Gates (Hardened Gate 5, Gate 5b, Gate 5c, Gate 6)
     // -----------------------------------------------------------------------
-    println!("=== [4/6] M0 Post-Link .efi Binary Gates (Gates 5, 5b & 6) ===");
+    println!("=== [4/6] M0 Post-Link .efi Binary Gates (Gates 5, 5b, 5c & 6) ===");
     let stack_rep = inspect_efi_stack(&efi_out, 4096)?;
     gates::print_largest_frames(&stack_rep, &map_out)?;
     let disasm_audit = audit_efi_disasm(lock, &efi_out, 0, true)?;
+    let g5c_rep = audit_efi_secret_hygiene(lock, &efi_out, &map_out, &stack_rep)?;
     let kpti_sz = disasm_audit.kpti_vsize.unwrap_or(0);
     let g5_ok = disasm_audit.simd_hits.is_empty();
     let g5b_ok = disasm_audit.banned_priv_hits.is_empty()
@@ -1995,8 +2022,10 @@ fn run_pipeline_inner(
         && kpti_sz <= 4096
         && disasm_audit.kpti_xrstor64_count == 1
         && disasm_audit.text_xsetbv_count == 1;
+    let g5c_ok = g5c_rep.violations.is_empty();
     run_gated(&mut supplemental, g5_ok)?;
     run_gated(&mut supplemental, g5b_ok)?;
+    run_gated(&mut supplemental, g5c_ok)?;
     if !g5_ok {
         return Err(format!(
             "FAIL Gate 5 ({} disallowed SIMD/FP/x87 ops): {:?}",
@@ -2008,6 +2037,12 @@ fn run_pipeline_inner(
         return Err(format!(
             "FAIL Gate 5b (banned privileged ops / .kpti size): {:?}",
             disasm_audit.banned_priv_hits
+        ));
+    }
+    if !g5c_ok {
+        return Err(format!(
+            "FAIL Gate 5c (secret-hygiene / CT / stack-scrub / W^X): {:?}",
+            g5c_rep.violations
         ));
     }
 
@@ -2027,9 +2062,12 @@ fn run_pipeline_inner(
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
     println!(
-        "OK: Gate 5 (0 disallowed SIMD/FP/x87; allowlisted: 1 .kpti xrstor64, 1 .text xsetbv, 0 ldmxcsr); Gate 5b (0 banned priv/VMX ops, .kpti={}B <= 4096B; census: {}); Gate 6 ({} .pdata fns, max {}B <= 4096B, __CxxFrameHandler3 stripped).",
+        "OK: Gate 5 (0 disallowed SIMD/FP/x87; allowlisted: 1 .kpti xrstor64, 1 .text xsetbv, 0 ldmxcsr); Gate 5b (0 banned priv/VMX ops, .kpti={}B <= 4096B; census: {}); Gate 5c (0 W+X, hal_explicit_zero calls={}, scrub_stack={}B, ct_eq_32={} insns branchless CT); Gate 6 ({} .pdata fns, max {}B <= 4096B, __CxxFrameHandler3 stripped).",
         kpti_sz,
         census_str.join(", "),
+        g5c_rep.explicit_zero_calls,
+        g5c_rep.scrub_stack_frame_bytes,
+        g5c_rep.ct_eq_insns,
         stack_rep.entry_count,
         stack_rep.max_single_frame_bytes
     );
@@ -2481,7 +2519,7 @@ fn run_pipeline_inner(
     let final_efi_key = digest_to_key(
         &sha256_file_bytes(&efi_out).map_err(|e| format!("final hash failed: {e}"))?,
     );
-    let required_extra = if run_qemu { 12 } else { 3 };
+    let required_extra = if run_qemu { 13 } else { 4 };
     let extra_ok = supplemental.slot_count() == required_extra
         && can_publish(&source_gate, source_key, 1, &supplemental, final_efi_key, 1);
     println!("  Additional EFI checks={} (blocking={})",supplemental.slot_count(),supplemental.blocking_count());
@@ -2833,6 +2871,10 @@ fn run_seed_check_inner(
         "cfnt_cov" => (root.join("verified/cfnt_cov.rs"), &[], floor("cfnt_cov")?),
         "ui_view_proj" => (root.join("verified/ui_view_proj.rs"), &[], floor("ui_view_proj")?),
         "aux_ps2" => (root.join("verified/aux_ps2.rs"), &[], floor("aux_ps2")?),
+        "auth_fsm" => (root.join("verified/auth_fsm.rs"), &[], floor("auth_fsm")?),
+        "membrane_cap" => (root.join("verified/membrane_cap.rs"), &[], floor("membrane_cap")?),
+        "noninterference_lock" => (root.join("verified/noninterference_lock.rs"), &[], floor("noninterference_lock")?),
+        "shadow_fb" => (root.join("verified/shadow_fb.rs"), &[], floor("shadow_fb")?),
         "beat_pub_v2" => (root.join("verified/beat_pub_v2.rs"), PUB_V2_DEPS, floor("beat_pub_v2")?),
         "v1l_cache_audit_v2" => (root.join("verified/v1l_cache_audit_v2.rs"), CACHE_V2_DEPS, floor("v1l_cache_audit_v2")?),
         "system_isolation_v2" => (root.join("verified/system_isolation_v2.rs"), SYS_V2_DEPS, floor("system_isolation_v2")?),
@@ -3057,7 +3099,7 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
         let h_seed = s.spawn(move || {
             let snap = match crate_name {
                 "block_ir" | "block_ir_v1" | "build/release_gate" | "huge_pool" => None,
-                "cfnt_cov" | "ui_view_proj" | "aux_ps2" | "term_dirty" | "term_fb" | "airlock_pack" | "nvme_ro" | "vtd_nvme" | "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
+                "cfnt_cov" | "ui_view_proj" | "aux_ps2" | "auth_fsm" | "membrane_cap" | "noninterference_lock" | "shadow_fb" | "term_dirty" | "term_fb" | "airlock_pack" | "nvme_ro" | "vtd_nvme" | "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
                 _ if needs_wave2 => Some(seed_w2_rx.recv().map_err(|_| "Wave2 proof inputs unavailable")?),
                 _ => Some(seed_rx.recv().map_err(|_| "Base12 proof inputs unavailable")?),
             };

@@ -97,7 +97,7 @@ impl<'s> Tokens<'_, 's> {
         Ok(i as u32)
     }
     pub fn expr(&mut self, min: u8, depth: u8) -> Check<u32> {
-        ensure(depth < 32, "expression nesting")?;
+        ensure(depth < 12, "expression nesting")?;
         let d = depth + 1;
         let mut e = if self.eat("(") {
             let x = self.expr(0, d)?;

@@ -4,7 +4,7 @@
 //! `UefiBoot -> ExitedBoot -> CpuSealed -> PagingSealed -> KStackSealed -> VtdLocked -> PciSealed -> TimerReady -> KptiDomainsBuilt -> KernelRuntime`.
 
 use kernel_hal::cpu::{halt_with_fatal, hold_and_cold_reboot, rdtsc_now, log_dec, log_hex, log_init, log_str, shutdown_or_halt};
-use kernel_hal::types::{KStackReport, KStackSealed, UefiBoot};
+use kernel_hal::types::{BootMode, KStackReport, KStackSealed, UefiBoot};
 use slots::{expected_smoke_checksum, smoke_block_byte};
 
 use crate::beat::{
@@ -125,6 +125,38 @@ pub fn run_kernel(uefi: UefiBoot) -> ! {
 }
 
 fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> ! {
+    if kstack_sealed.boot_mode() == BootMode::Session {
+        run_session_on_kstack(kstack_sealed, ks_rep)
+    }
+    run_verify_on_kstack(kstack_sealed, ks_rep)
+}
+
+#[inline(never)]
+fn prepare_session_runtime(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> kernel_hal::types::KernelRuntime {
+    let (mut rt, _dom1_slot, dom2_cap, _timer_rep, _beat_rate, _smoke_count, _expected_sum, _v1_ud2_block, _sentinel) =
+        seal_hardware_walls(kstack_sealed, ks_rep);
+    // Seal AVX2 XCR0 + S_RO clean XSAVE page AND permanently consume `dom2_cap` (sealing
+    // `DOM2_CODE_PAGE` S_RO with a 2-byte `ud2`-only trap) for 100% hardware-wall parity!
+    let _avx = rt.enable_avx2_and_seal_xsave();
+    const DOM2_TRAP_ONLY: [u8; 2] = [0x0F, 0x0B];
+    if rt.transition_dom2_to_verified_consumer(dom2_cap, &DOM2_TRAP_ONLY, 16).is_err() {
+        halt_with_fatal("FATAL: Mode::Session DOM2 S_RO seal failed\n");
+    }
+    rt
+}
+
+#[inline(never)]
+fn run_session_on_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> ! {
+    log_str("BOOT_MODE: session\n");
+    let mut rt = prepare_session_runtime(kstack_sealed, ks_rep);
+    kernel_hal::paging::kstack_paint();
+    let _reboot = crate::console::run_session(&mut rt);
+    finish_session_boot(&mut rt)
+}
+
+#[inline(never)]
+fn run_verify_on_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> ! {
+    log_str("BOOT_MODE: verify\n");
     let (mut rt, hostile) = prepare_runtime(kstack_sealed, ks_rep);
     let ticks = rt.timer_report().beat_ticks;
     crate::beat_v1::run_step9_v1_ring3_suite(&mut rt, ticks);
@@ -135,10 +167,39 @@ fn run_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> !
     finish_boot(&mut rt, hostile, &bars, soldiers, reboot)
 }
 
-// Release all the boot and quarantine temporaries before interpreter recursion.
 #[inline(never)]
-fn prepare_runtime(kstack_sealed: KStackSealed, ks_rep: KStackReport)
-    -> (kernel_hal::types::KernelRuntime, crate::selftest::HostileSuiteReport) {
+fn finish_session_boot(rt: &mut kernel_hal::types::KernelRuntime) -> ! {
+    let final_sweep = rt.audit_final_kernel_cr3();
+    log_str("KERNEL_PT_SWEEP_FINAL: OK leaves_2m=");
+    log_dec(final_sweep.leaves_2m);
+    log_str(" leaves_4k=");
+    log_dec(final_sweep.leaves_4k);
+    log_str(" exec_4k=");
+    log_dec(final_sweep.exec_4k);
+    log_str(" va_eq_pa=1 vtd_ro=");
+    log_dec(rt.vtd_report().vtd_ro_pages as u64);
+    log_str(" xsave_ro=1 kpt_upper_ro=");
+    log_dec(final_sweep.kpt_upper_ro);
+    log_str("\n=== CREATEOS STEP18 SESSION COMPLETE ===\n");
+    if rt.info().features.is_hypervisor {
+        shutdown_or_halt();
+    }
+    hold_and_cold_reboot(rt.timer_report().tsc_hz);
+}
+
+// Steps 4-8 hardware security walls — shared 100% identically by BOTH `Mode::Session` and `Mode::Verify`!
+#[inline(never)]
+fn seal_hardware_walls(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> (
+    kernel_hal::types::KernelRuntime,
+    kernel_hal::types::ValidatedDom1Slot,
+    kernel_hal::types::Dom2SelfTestCap,
+    kernel_hal::types::TimerInitReport,
+    boot_guards::Rate,
+    u64,
+    u64,
+    [u8; 35],
+    u64,
+) {
     log_str("KSTACK_SWITCH: OK rsp=");
     log_hex(ks_rep.rsp);
     log_str(" base=");
@@ -267,7 +328,7 @@ fn prepare_runtime(kstack_sealed: KStackSealed, ks_rep: KStackReport)
         Some(v) => v,
         None => halt_with_fatal("FATAL: expected_smoke_checksum failed\n"),
     };
-    let (mut rt, mut dom1_slot, mut dom2_cap, v1_rep) =
+    let (mut rt, dom1_slot, dom2_cap, v1_rep) =
         match domains_built.admit_initial_dom1(&v1_ud2_block, 128) {
             Ok(quad) => quad,
             Err(_) => halt_with_fatal("FATAL: LiveSwapSlot rejected valid ud2 V1 block\n"),
@@ -283,6 +344,15 @@ fn prepare_runtime(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     log_hex(dom1_slot.active_sha256().words[0] as u64);
     log_str("\n");
 
+    (rt, dom1_slot, dom2_cap, timer_rep, beat_rate, smoke_count, expected_sum, v1_ud2_block, sentinel)
+}
+
+// Release all the boot and quarantine temporaries before interpreter recursion.
+#[inline(never)]
+fn prepare_runtime(kstack_sealed: KStackSealed, ks_rep: KStackReport)
+    -> (kernel_hal::types::KernelRuntime, crate::selftest::HostileSuiteReport) {
+    let (mut rt, mut dom1_slot, mut dom2_cap, timer_rep, beat_rate, smoke_count, expected_sum, v1_ud2_block, sentinel) =
+        seal_hardware_walls(kstack_sealed, ks_rep);
     // Step 9: Isolated Ring-3 hostile sandbox verification (25/25)
     let hostile = run_hostile_ring3_suite(&mut rt, &mut dom2_cap);
 

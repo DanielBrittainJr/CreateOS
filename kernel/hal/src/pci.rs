@@ -138,6 +138,7 @@ pub(crate) unsafe fn early_clear_pci_bme_with_readback(
     pe: &PeLayout,
     pool: &mut PtPool,
     crystal_hz: u64,
+    allow_nvme: bool,
 ) -> (u32, bool, Option<crate::nvme::Device>) {
     if ecam_base == 0 || ecam_base >= ((LOW_GIB_COUNT as u64) << 30) {
         if !is_hypervisor {
@@ -274,7 +275,7 @@ pub(crate) unsafe fn early_clear_pci_bme_with_readback(
                 log_str(" cmd=");
                 log_hex(ptr::read_volatile(cmd) as u64);
                 log_str("\n");
-                if count == 1 && quiet && acpi.ecam_seg == 0 {
+                if allow_nvme && count == 1 && quiet && acpi.ecam_seg == 0 {
                     candidate = Some(dev);
                 } else if !crate::nvme::live() {
                     for j in 0..4 {

@@ -1,0 +1,19 @@
+// CreateOS Step 18 — Verified Ring-3 LockArtSim (`blang v3`, <= 4,096 rows).
+// Pure deterministic raindrop / frost physics. Zero workspace PFNs, zero keystroke access.
+// Quiesced by `kernel_core` before every password digest verification.
+const N = 256;
+input drop_x: i64[N];
+input drop_y: i64[N];
+input drop_vy: i64[N];
+output next_x: i64[N];
+output next_y: i64[N];
+output next_vy: i64[N];
+
+beat LockArtSim {
+    next_vy = drop_vy + 6;
+    next_vy = min(next_vy, 42);
+    next_y = drop_y + next_vy;
+    next_y = min(next_y, 1200);
+    next_x = drop_x + 1;
+    export reduce_add(next_y);
+}

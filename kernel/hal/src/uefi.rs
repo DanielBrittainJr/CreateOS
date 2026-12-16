@@ -12,7 +12,7 @@ use ptable::PageRights;
 use vtd::{validate_dmar_bounds, validate_madt_bounds, validate_mcfg_bounds};
 
 use crate::cpu::{fatal_halt, probe_cpu_features};
-use crate::types::{BootInfo, ExitedBoot, GopInfo, PhysAddr, UefiBoot};
+use crate::types::{BootInfo, BootMode, ExitedBoot, GopInfo, PhysAddr, UefiBoot};
 
 static mut MMAP_BUF: [u8; 65536] = [0u8; 65536];
 static mut MMAP_SIZE_SAVED: usize = 0;
@@ -207,6 +207,7 @@ pub(crate) unsafe fn collect_and_exit_boot(
     let _ = (bs.set_watchdog_timer)(0, 0, 0, ptr::null());
 
     let mut step12_cfg = None;
+    let mut boot_override = BootModeOverride::Auto;
     let mut loaded_raw: *mut c_void = ptr::null_mut();
     let mut image_base = 0u64;
     let mut image_size = 0u64;
@@ -219,7 +220,9 @@ pub(crate) unsafe fn collect_and_exit_boot(
         crate::cpu::log_str("UEFI_LOADED_DEVICE: ");
         crate::cpu::log_hex(li.device_handle as u64);
         crate::cpu::log_str("\n");
-        step12_cfg = boot_cfg(bs, li);
+        let (cfg, ov) = boot_cfg(bs, li);
+        step12_cfg = cfg;
+        boot_override = ov;
     }
     STEP12_CFG.with(|cfg| *cfg = step12_cfg);
 
@@ -276,6 +279,18 @@ pub(crate) unsafe fn collect_and_exit_boot(
         fatal_halt("FATAL: ExitBootServices failed\n");
     }
     asm!("cli", options(nomem, nostack));
+    let exit_boot_tsc = crate::cpu::rdtsc_now().raw();
+    let boot_mode = match boot_override {
+        BootModeOverride::Session => BootMode::Session,
+        BootModeOverride::Verify => BootMode::Verify,
+        BootModeOverride::Auto => {
+            if features.is_hypervisor {
+                BootMode::Verify
+            } else {
+                BootMode::Session
+            }
+        }
+    };
 
     let boot_info = BootInfo {
         image_base: PhysAddr::new(image_base),
@@ -293,6 +308,8 @@ pub(crate) unsafe fn collect_and_exit_boot(
         dmar1_base: PhysAddr::new(acpi.dmar1_base),
         pe_sections: pe_layout.count as u64,
         features,
+        boot_mode,
+        exit_boot_tsc,
     };
 
     ExitedBoot::new(boot_info, acpi, pe_layout)
@@ -344,14 +361,21 @@ struct File {
 }
 const _: () = assert!(offset_of!(File, read) == 32 && offset_of!(LoadedImage, device_handle) == 24);
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum BootModeOverride {
+    Auto,
+    Session,
+    Verify,
+}
+
 #[inline(never)]
-unsafe fn boot_cfg(bs: &BootServices, li: &LoadedImage) -> Option<[u8; 64]> {
+unsafe fn boot_cfg(bs: &BootServices, li: &LoadedImage) -> (Option<[u8; 64]>, BootModeOverride) {
     let mut raw = ptr::null_mut();
     if li.device_handle.is_null()
         || (bs.handle_protocol)(li.device_handle, &SIMPLE_FILE_SYSTEM_GUID, &mut raw) != 0
         || raw.is_null()
     {
-        return None;
+        return (None, BootModeOverride::Auto);
     }
     let fs = raw as *mut FileSystem;
     crate::cpu::log_str("UEFI_SFS_OPEN_VOLUME: ");
@@ -359,7 +383,7 @@ unsafe fn boot_cfg(bs: &BootServices, li: &LoadedImage) -> Option<[u8; 64]> {
     crate::cpu::log_str("\n");
     let mut root = ptr::null_mut();
     if ((*fs).open_volume)(fs, &mut root) != 0 || root.is_null() {
-        return None;
+        return (None, BootModeOverride::Auto);
     }
     let path = b"\\EFI\\BOOT\\step12.cfg\0".map(|c| c as u16);
     let mut file = ptr::null_mut();
@@ -378,11 +402,27 @@ unsafe fn boot_cfg(bs: &BootServices, li: &LoadedImage) -> Option<[u8; 64]> {
             result = Some(if exact { bytes } else { [0; 64] });
         }
     }
+    // Optional Step 18 boot mode marker (`\EFI\BOOT\session.cfg` or `\EFI\BOOT\verify.cfg`).
+    // Presence-only check; zero secret bytes ever read from ESP.
+    let mut mode_ov = BootModeOverride::Auto;
+    let sess_path = b"\\EFI\\BOOT\\session.cfg\0".map(|c| c as u16);
+    let mut mf = ptr::null_mut();
+    if ((*root).open)(root, &mut mf, sess_path.as_ptr(), 1, 0) == 0 && !mf.is_null() {
+        let _ = ((*mf).close)(mf);
+        mode_ov = BootModeOverride::Session;
+    } else {
+        let ver_path = b"\\EFI\\BOOT\\verify.cfg\0".map(|c| c as u16);
+        let mut vf = ptr::null_mut();
+        if ((*root).open)(root, &mut vf, ver_path.as_ptr(), 1, 0) == 0 && !vf.is_null() {
+            let _ = ((*vf).close)(vf);
+            mode_ov = BootModeOverride::Verify;
+        }
+    }
     if ((*root).close)(root) != 0 {
-        return None;
+        return (None, BootModeOverride::Auto);
     }
     crate::cpu::log_str("UEFI_SFS_CLOSED\n");
-    result
+    (result, mode_ov)
 }
 
 const GOP_GUID: Guid = Guid {

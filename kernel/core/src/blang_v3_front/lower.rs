@@ -840,7 +840,7 @@ impl Builder<'_, '_> {
         )
     }
     fn body(&mut self, depth: u8) -> Check<()> {
-        ensure(depth < 16, "scope nesting")?;
+        ensure(depth < 5, "scope nesting")?;
         self.t.need("{")?;
         let previous = self.nvars;
         let start = self.next;

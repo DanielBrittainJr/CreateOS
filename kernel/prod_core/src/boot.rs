@@ -24,8 +24,8 @@
 //!     5. Synchronous `H1`–`H6` barrier revocation of `Dom 4` + `nuc_if_v2::verify_factotum_nonleakage_step`!
 
 use kernel_hal::cpu::{
-    halt_with_fatal, hold_and_cold_reboot, log_dec, log_hex, log_init, log_str, pause_spin,
-    shutdown_or_halt,
+    cold_reboot_or_shutdown, halt_with_fatal, hold_and_cold_reboot, log_dec, log_hex, log_init,
+    log_str, pause_spin, shutdown_or_halt,
 };
 use kernel_hal::prod_kpti::{
     ProdDomainRegs, PROD_CODE_PAGE, PROD_CODE_VA, PROD_DATA_PAGE, PROD_PRIV_PAGE, PROD_PRIV_VA,
@@ -1224,7 +1224,7 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     log_dec(final_sweep.kpt_upper_ro);
     log_str("\n=== CREATEOS MICROKERNEL V2 PHASE3 PROD COMPLETE ===\n");
 
-    if rt.info().features.is_hypervisor && rt.info().boot_mode == BootMode::Session {
+    if rt.info().boot_mode == BootMode::Session {
         run_prod_interactive_session(&rt, &trep);
     }
 
@@ -1888,7 +1888,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                 log_str(" kstack=");
                 log_dec(hwm);
                 log_str("\n");
-                shutdown_or_halt();
+                cold_reboot_or_shutdown();
             }
         }
         if let Some((origin, kev)) = poll.key {
@@ -2062,6 +2062,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                         let mut r3_logged: Option<Result<crate::r3_jit_v2::R3RunReceipt, crate::r3_jit_v2::R3CompileErr>> = None;
                         let mut vault_logged: Option<VaultLogEvent> = None;
                         let mut do_lock = false;
+                        let mut do_reboot = false;
                         if !cmd.is_empty() {
                             shell_log.push_prompt_cmd(cmd);
                             if cmd == b"help" {
@@ -2127,6 +2128,8 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                                 full_repaint = true;
                             } else if cmd == b"lock" {
                                 do_lock = true;
+                            } else if cmd == b"reboot" {
+                                do_reboot = true;
                             } else {
                                 shell_log.push(COL_DIM, b"unknown cmd (try: run, edit, reset, help, theme)");
                             }
@@ -2137,7 +2140,22 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             z += 1;
                         }
                         shell_len = 0;
-                        if do_lock {
+                        if do_reboot {
+                            lease.scrub_now();
+                            drop(lease);
+                            shell_log.clear();
+                            explicit_zero_slice(&mut session_vmk);
+                            scrub_prod_editor_and_jit(rt);
+                            hal_scrub_all_secret_cells();
+                            rt.drain_and_restore_prod_keyboard();
+                            let hwm = kernel_hal::paging::kstack_high_water();
+                            log_str("PROD_SESSION: REBOOT_CLEAN gen=");
+                            log_dec(sess.session_gen());
+                            log_str(" kstack=");
+                            log_dec(hwm);
+                            log_str("\n");
+                            cold_reboot_or_shutdown();
+                        } else if do_lock {
                             lease.scrub_now();
                             shell_log.clear();
                             explicit_zero_slice(&mut session_vmk);

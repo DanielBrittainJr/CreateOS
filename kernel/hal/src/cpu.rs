@@ -81,6 +81,20 @@ pub fn shutdown_or_halt() -> ! {
     }
 }
 
+/// Cleanly exits an interactive session: QEMU ACPI/ISA shutdown under hypervisor, or full
+/// `0xCF9` hardware cold reset (`FULL_RST | SYS_RST | RST_CPU`) back to BIOS/Windows on bare metal.
+#[inline(never)]
+pub fn cold_reboot_or_shutdown() -> ! {
+    crate::secret::hal_scrub_all_secret_cells();
+    unsafe {
+        if ptr::read_volatile(ptr::addr_of!(IS_HYPERVISOR_GLOBAL)) {
+            maybe_qemu_shutdown();
+            halt_forever();
+        }
+        bare_metal_reboot_cf9();
+    }
+}
+
 pub fn hold_and_cold_reboot(tsc_hz: u64) -> ! {
     unsafe {
         let hold_ticks = (tsc_hz.wrapping_mul(9)) / 2;

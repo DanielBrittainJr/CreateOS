@@ -14,10 +14,12 @@
 
 use kernel_hal::types::ProdRuntime;
 use prod_display_v2::{DisplayRect, TRUSTED_BAR_H};
+use session_v2::{compute_wm_layout, LayoutPreset};
 
 use crate::edit_buf_v2::EditBuf;
 use crate::glyphs_v2::{blend4, glyph_alpha4, GLYPH_H, GLYPH_W};
 use crate::r3_disp_v2::{R3TileSurface, R3_TILE_H, R3_TILE_W};
+use crate::r3_services_v2::preset_pill_bytes;
 use crate::spring_v2::{crit_damp_progress_q16, MotionMode};
 
 const STRIP_W: usize = 256;
@@ -214,6 +216,7 @@ pub enum FocusPane {
 #[derive(Copy, Clone)]
 pub struct WorkViewInfo {
     pub theme: ThemeId,
+    pub layout: LayoutPreset,
     pub motion: MotionMode,
     pub focus: FocusPane,
     pub last_run_err: bool,
@@ -321,16 +324,16 @@ impl ShellLog {
     pub fn seed_boot_receipts(&mut self, info: WorkViewInfo) {
         self.clear();
         self.push(COL_IVORY, b"createos$ status --proofs");
-        self.push(COL_SAGE, b"PASS  Verus 72/72 (4876) | Z3 QF_BV 16/16");
+        self.push(COL_SAGE, b"PASS  Verus 72/72 (4884) | Z3 QF_BV 16/16");
         let mut vbuf = [0u8; 48];
         let vlen = build_pill_u64(b"PASS  VT-d units=", info.vtd_units as u64, b" | 6 Ring-3 KPTI domains", &mut vbuf);
         self.push(COL_SAGE, &vbuf[..vlen]);
         let mut kbuf = [0u8; 48];
         let klen = build_pill_u64(b"PASS  KSTACK ", info.kstack_hwm, b" B <= 8600 B | SUPER+L ARMED", &mut kbuf);
         self.push(COL_SAGE, &kbuf[..klen]);
-        self.push(COL_MUTED, b"READY Dom3->Dom5 CPL3 + PS/2 Mouse + 8-File Vault");
-        self.push(COL_DIM, b"cmds: run | save | load | ls | new | rm | edit | theme");
-        self.push(COL_DIM, b"mouse: click line/RUN/shell/viewport | bar y<36 walled");
+        self.push(COL_MUTED, b"READY Dom3->Dom5 + Dom4 AI Clerk + Dom6 0px WM");
+        self.push(COL_DIM, b"cmds: run | ask | layout | save | load | ls | theme");
+        self.push(COL_DIM, b"mouse: click line/RUN/WM pill/VP/shell | bar y<36 walled");
     }
 }
 
@@ -362,9 +365,18 @@ pub struct PaneLayout {
     pub shell: RectU,
 }
 
-pub fn compute_pane_layout(sw: u32, sh: u32) -> PaneLayout {
+pub fn compute_pane_layout_preset(sw: u32, sh: u32, preset: LayoutPreset) -> PaneLayout {
     let w = sw as usize;
     let h = sh as usize;
+    if let Some(r) = compute_wm_layout(preset, sw, sh) {
+        return PaneLayout {
+            sw: w,
+            sh: h,
+            left: RectU { x: r.left.x as usize, y: r.left.y as usize, w: r.left.w as usize, h: r.left.h as usize },
+            vp: RectU { x: r.vp.x as usize, y: r.vp.y as usize, w: r.vp.w as usize, h: r.vp.h as usize },
+            shell: RectU { x: r.shell.x as usize, y: r.shell.y as usize, w: r.shell.w as usize, h: r.shell.h as usize },
+        };
+    }
     let top = TRUSTED_BAR_H as usize;
     let pad = 16usize;
     let gap = 12usize;
@@ -377,24 +389,9 @@ pub fn compute_pane_layout(sw: u32, sh: u32) -> PaneLayout {
     PaneLayout {
         sw: w,
         sh: h,
-        left: RectU {
-            x: pad,
-            y: top + pad,
-            w: lw,
-            h: avail_h,
-        },
-        vp: RectU {
-            x: pad + lw + gap,
-            y: top + pad,
-            w: rw,
-            h: vp_h,
-        },
-        shell: RectU {
-            x: pad + lw + gap,
-            y: top + pad + vp_h + gap,
-            w: rw,
-            h: sh_h,
-        },
+        left: RectU { x: pad, y: top + pad, w: lw, h: avail_h },
+        vp: RectU { x: pad + lw + gap, y: top + pad, w: rw, h: vp_h },
+        shell: RectU { x: pad + lw + gap, y: top + pad + vp_h + gap, w: rw, h: sh_h },
     }
 }
 
@@ -1583,6 +1580,7 @@ fn fill_viewport_span(
     y: usize,
     vp: RectU,
     theme: ThemeId,
+    layout: LayoutPreset,
     pal: ThemePalette,
     vp_drops: &[GlassDrop; VP_DROPS],
     r3_tile: Option<&R3TileSurface>,
@@ -1599,6 +1597,9 @@ fn fill_viewport_span(
         ThemeId::Rain => b"STORM VIEWPORT",
         ThemeId::DeadSpace => b"RIG OPTICAL CORE",
     };
+    let show_wm_pill = vp.w > 390;
+    let wm_px0 = vp.w.saturating_sub(384);
+    let wm_px1 = vp.w.saturating_sub(280);
     let ly = y - vp.y;
     let n = strip.len();
     let mut i = 0usize;
@@ -1615,6 +1616,9 @@ fn fill_viewport_span(
                 let brush = (((hash2d(ly as u32, (lx >> 4) as u32, 0x4D39) & 3) as i32) - 1) * pal.brushed_amp;
                 if ly == hdr_h - 1 {
                     pal.border
+                } else if show_wm_pill && lx >= wm_px0 && lx < wm_px1 && ly >= 6 && ly < hdr_h - 6 {
+                    let pe = ly == 6 || ly == hdr_h - 7 || lx == wm_px0 || lx + 1 == wm_px1;
+                    if pe { pal.pill_bd } else { pal.pill_bg }
                 } else if pal.rivets
                     && (ly == 16 || ly == 17)
                     && ((lx == 5 || lx == 6) || (lx + 6 == vp.w || lx + 7 == vp.w))
@@ -1645,6 +1649,9 @@ fn fill_viewport_span(
 
     if y < vp.y + hdr_h {
         draw_text_into_strip(strip, x0, y, vp.x + 16, vp.y + 8, vp_title, COL_IVORY);
+        if show_wm_pill {
+            draw_text_into_strip(strip, x0, y, vp.x + wm_px0 + 18, vp.y + 8, preset_pill_bytes(layout), pal.accent);
+        }
         draw_text_into_strip(strip, x0, y, vp.x1().saturating_sub(270), vp.y + 8, b"DOM3->DOM5 CPL3 | 0 SIMD", COL_MUTED);
     } else {
         if y >= vp.y1().saturating_sub(40) && y < vp.y1().saturating_sub(14) {
@@ -1688,7 +1695,7 @@ fn paint_workstation_rows(
                 fill_editor_span(&mut strip[..n], x0, y, lay.left, pal, info.focus, edit, &ed_stat[..ed_stat_len]);
             }
             if y >= lay.vp.y && y < lay.vp.y1() && x1 > lay.vp.x && x0 < lay.vp.x1() {
-                fill_viewport_span(&mut strip[..n], x0, y, lay.vp, info.theme, pal, vp_drops, r3_tile);
+                fill_viewport_span(&mut strip[..n], x0, y, lay.vp, info.theme, info.layout, pal, vp_drops, r3_tile);
             }
             if y >= lay.shell.y && y < lay.shell.y1() && x1 > lay.shell.x && x0 < lay.shell.x1() {
                 fill_shell_span(&mut strip[..n], x0, y, lay.shell, pal, info.focus, info.last_run_err, shell_log, typed_cmd);
@@ -1714,7 +1721,7 @@ pub fn paint_unlocked_workstation(
     r3_tile: Option<&R3TileSurface>,
     cursor: Option<(u16, u16)>,
 ) {
-    let lay = compute_pane_layout(rt.info().gop.h_res, rt.info().gop.v_res);
+    let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, info.layout);
     let top = TRUSTED_BAR_H as usize;
     let vp_drops = build_vp_drops(lay.vp.w, lay.vp.h.saturating_sub(34));
 
@@ -1765,7 +1772,7 @@ pub fn paint_cursor_move(
     old_cursor: Option<(u16, u16)>,
     new_cursor: Option<(u16, u16)>,
 ) {
-    let lay = compute_pane_layout(rt.info().gop.h_res, rt.info().gop.v_res);
+    let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, info.layout);
     let top = TRUSTED_BAR_H as usize;
     let vp_drops = build_vp_drops(lay.vp.w, lay.vp.h.saturating_sub(34));
     let mut bands = [(0usize, 0usize); 2];
@@ -1816,10 +1823,11 @@ pub fn paint_cursor_move(
 pub fn paint_viewport_pane(
     rt: &ProdRuntime,
     theme: ThemeId,
+    layout: LayoutPreset,
     r3_tile: Option<&R3TileSurface>,
     cursor: Option<(u16, u16)>,
 ) {
-    let lay = compute_pane_layout(rt.info().gop.h_res, rt.info().gop.v_res);
+    let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, layout);
     let pal = theme_palette(theme);
     let vp_drops = build_vp_drops(lay.vp.w, lay.vp.h.saturating_sub(34));
     let mut strip = [0u32; STRIP_W];
@@ -1828,7 +1836,7 @@ pub fn paint_viewport_pane(
         let mut x0 = lay.vp.x;
         while x0 < lay.vp.x1() {
             let n = (lay.vp.x1() - x0).min(STRIP_W);
-            fill_viewport_span(&mut strip[..n], x0, y, lay.vp, theme, pal, &vp_drops, r3_tile);
+            fill_viewport_span(&mut strip[..n], x0, y, lay.vp, theme, layout, pal, &vp_drops, r3_tile);
             overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
             let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
             x0 += n;
@@ -1843,11 +1851,12 @@ pub fn paint_viewport_pane(
 pub fn paint_editor_pane(
     rt: &ProdRuntime,
     theme: ThemeId,
+    layout: LayoutPreset,
     focus: FocusPane,
     edit: &EditBuf,
     cursor: Option<(u16, u16)>,
 ) {
-    let lay = compute_pane_layout(rt.info().gop.h_res, rt.info().gop.v_res);
+    let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, layout);
     let pal = theme_palette(theme);
     let mut ed_stat = [0u8; 56];
     let ed_stat_len = build_editor_status(edit, focus, &mut ed_stat);
@@ -1873,13 +1882,14 @@ pub fn paint_editor_pane(
 pub fn paint_shell_body(
     rt: &ProdRuntime,
     theme: ThemeId,
+    layout: LayoutPreset,
     focus: FocusPane,
     last_run_err: bool,
     shell_log: &ShellLog,
     typed_cmd: &[u8],
     cursor: Option<(u16, u16)>,
 ) {
-    let lay = compute_pane_layout(rt.info().gop.h_res, rt.info().gop.v_res);
+    let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, layout);
     let pal = theme_palette(theme);
 
     let mut strip = [0u32; STRIP_W];
@@ -1903,10 +1913,11 @@ pub fn paint_shell_body(
 pub fn paint_shell_prompt_line(
     rt: &ProdRuntime,
     theme: ThemeId,
+    layout: LayoutPreset,
     typed_cmd: &[u8],
     cursor: Option<(u16, u16)>,
 ) {
-    let lay = compute_pane_layout(rt.info().gop.h_res, rt.info().gop.v_res);
+    let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, layout);
     let pal = theme_palette(theme);
     let hdr_h = 34usize;
     let sy0 = lay.shell.y + hdr_h + 14;

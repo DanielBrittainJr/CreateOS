@@ -57,9 +57,146 @@ pub const UNLOCKED_KEY_END: u8 = 0x85u8;
 pub const UNLOCKED_KEY_DELETE: u8 = 0x86u8;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
+pub enum LayoutPreset {
+    Balanced,
+    WideEditor,
+    WideViewport,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct WmLayoutRects {
+    pub left: DisplayRect,
+    pub vp: DisplayRect,
+    pub shell: DisplayRect,
+}
+
+pub open spec fn spec_wm_layout_valid(r: WmLayoutRects, sw: u32, sh: u32) -> bool {
+    &&& rect_valid_spec(r.left, sw, sh)
+    &&& rect_valid_spec(r.vp, sw, sh)
+    &&& rect_valid_spec(r.shell, sw, sh)
+    &&& rect_below_trusted_bar_spec(r.left)
+    &&& rect_below_trusted_bar_spec(r.vp)
+    &&& rect_below_trusted_bar_spec(r.shell)
+    &&& r.left.x + r.left.w < r.vp.x
+    &&& r.left.x + r.left.w < r.shell.x
+    &&& r.vp.y + r.vp.h < r.shell.y
+}
+
+pub open spec fn spec_preset_left_pct(p: LayoutPreset) -> u32 {
+    match p {
+        LayoutPreset::Balanced => 52u32,
+        LayoutPreset::WideEditor => 66u32,
+        LayoutPreset::WideViewport => 38u32,
+    }
+}
+
+pub open spec fn spec_preset_vp_pct(p: LayoutPreset) -> u32 {
+    match p {
+        LayoutPreset::Balanced => 54u32,
+        LayoutPreset::WideEditor => 48u32,
+        LayoutPreset::WideViewport => 62u32,
+    }
+}
+
+#[inline(never)]
+pub fn compute_wm_layout(preset: LayoutPreset, sw: u32, sh: u32) -> (out: Option<WmLayoutRects>)
+    ensures
+        out.is_some() ==> spec_wm_layout_valid(out.unwrap(), sw, sh),
+{
+    if sw < MIN_SCREEN_W || sw > MAX_SCREEN_W || sh < MIN_SCREEN_H || sh > MAX_SCREEN_H {
+        return None;
+    }
+    let pad: u32 = 16u32;
+    let gap: u32 = 12u32;
+    let avail_w: u32 = sw - (pad * 2u32 + gap);
+    let avail_h: u32 = sh - (TRUSTED_BAR_H + pad * 2u32);
+    let lpct: u32 = match preset {
+        LayoutPreset::Balanced => 52u32,
+        LayoutPreset::WideEditor => 66u32,
+        LayoutPreset::WideViewport => 38u32,
+    };
+    let vpct: u32 = match preset {
+        LayoutPreset::Balanced => 54u32,
+        LayoutPreset::WideEditor => 48u32,
+        LayoutPreset::WideViewport => 62u32,
+    };
+    let lw: u32 = (avail_w * lpct) / 100u32;
+    let rw: u32 = avail_w - lw;
+    let vp_h: u32 = ((avail_h - gap) * vpct) / 100u32;
+    let sh_h: u32 = (avail_h - gap) - vp_h;
+    if lw == 0u32 || rw == 0u32 || vp_h == 0u32 || sh_h == 0u32 {
+        return None;
+    }
+    let left = DisplayRect { x: pad, y: TRUSTED_BAR_H + pad, w: lw, h: avail_h };
+    let vp = DisplayRect { x: pad + lw + gap, y: TRUSTED_BAR_H + pad, w: rw, h: vp_h };
+    let shell = DisplayRect { x: pad + lw + gap, y: TRUSTED_BAR_H + pad + vp_h + gap, w: rw, h: sh_h };
+    Some(WmLayoutRects { left, vp, shell })
+}
+
+/// Gate-8-total admission check for an untrusted Ring-3 `Dom 6` (WM) layout preset proposal.
+/// Any out-of-range id fails closed (`None`); every admitted proposal satisfies `spec_wm_layout_valid`.
+#[inline(never)]
+pub fn wm_admit_layout_proposal(
+    raw_preset_id: u8,
+    sw: u32,
+    sh: u32,
+) -> (out: Option<(LayoutPreset, WmLayoutRects)>)
+    ensures
+        raw_preset_id > 2u8 ==> out.is_none(),
+        out.is_some() ==> spec_wm_layout_valid(out.unwrap().1, sw, sh),
+{
+    let preset = if raw_preset_id == 0u8 {
+        LayoutPreset::Balanced
+    } else if raw_preset_id == 1u8 {
+        LayoutPreset::WideEditor
+    } else if raw_preset_id == 2u8 {
+        LayoutPreset::WideViewport
+    } else {
+        return None;
+    };
+    match compute_wm_layout(preset, sw, sh) {
+        Some(r) => Some((preset, r)),
+        None => None,
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct AiClerkDecision {
+    pub allow_device_io: bool,
+    pub allow_pixel_read: bool,
+    pub allow_vault_write: bool,
+    pub summary_code: u8,
+}
+
+/// Gate-8-total confinement gate for Ring-3 `Dom 4` (`AI Clerk`):
+/// mathematically forbids device I/O, pixel reads, and NVMe vault writes under ALL inputs.
+#[inline(never)]
+pub fn check_ai_clerk_confinement(
+    _req_device: bool,
+    _req_pixel: bool,
+    _req_vault_write: bool,
+    query_kind: u8,
+) -> (d: AiClerkDecision)
+    ensures
+        !d.allow_device_io,
+        !d.allow_pixel_read,
+        !d.allow_vault_write,
+        d.summary_code <= 3u8,
+{
+    let code: u8 = if query_kind <= 3u8 { query_kind } else { 0u8 };
+    AiClerkDecision {
+        allow_device_io: false,
+        allow_pixel_read: false,
+        allow_vault_write: false,
+        summary_code: code,
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum WorkspaceHitTarget {
     TrustedBarBlocked,
     EditorRunPill,
+    WmLayoutPill,
     EditorLine(usize),
     EditorPane,
     ViewportPane,
@@ -75,10 +212,71 @@ pub open spec fn spec_hit_is_safe(t: WorkspaceHitTarget, py: u16, line_count: us
     })
 }
 
-/// Gate-8-total verified workspace hit-tester matching `surface_v2::compute_pane_layout`:
+/// Gate-8-total verified workspace hit-tester for any WM `LayoutPreset`:
 ///   - Mathematically blocks ALL clicks inside the `36 px` Layer-0 `TrustedBar` (`y < 36`)!
-///   - Maps clicks on `CTRL+R RUN` pill, individual Editor code lines (`0..line_count`),
+///   - Maps clicks on `CTRL+R RUN`, Viewport `WM` layout pill, Editor lines (`0..line_count`),
 ///     Editor pane, Viewport pane, and WorkShell pane with zero arithmetic overflow!
+#[inline(never)]
+pub fn hit_test_workspace_with_preset(
+    px: u16,
+    py: u16,
+    sw: u32,
+    sh: u32,
+    line_count: usize,
+    preset: LayoutPreset,
+) -> (target: WorkspaceHitTarget)
+    ensures
+        spec_hit_is_safe(target, py, line_count),
+        (py as u32) < TRUSTED_BAR_H ==> target == WorkspaceHitTarget::TrustedBarBlocked,
+{
+    let x: u32 = px as u32;
+    let y: u32 = py as u32;
+    if y < TRUSTED_BAR_H {
+        return WorkspaceHitTarget::TrustedBarBlocked;
+    }
+    let lay = match compute_wm_layout(preset, sw, sh) {
+        Some(r) => r,
+        None => return WorkspaceHitTarget::None,
+    };
+    if x >= sw || y >= sh {
+        return WorkspaceHitTarget::None;
+    }
+    let hdr_h: u32 = 34u32;
+
+    if x >= lay.left.x && x < lay.left.x + lay.left.w && y >= lay.left.y && y < lay.left.y + lay.left.h {
+        let lx: u32 = x - lay.left.x;
+        let ly: u32 = y - lay.left.y;
+        let run_pill_w: u32 = 132u32;
+        if ly < hdr_h && lay.left.w > run_pill_w + 12u32 && lx >= lay.left.w - (run_pill_w + 12u32) && lx < lay.left.w - 12u32 {
+            return WorkspaceHitTarget::EditorRunPill;
+        }
+        let row_h: u32 = if lay.left.h >= 960u32 { 28u32 } else { 20u32 };
+        let body_top: u32 = hdr_h + 12u32;
+        if ly >= body_top && lay.left.h > 32u32 && ly < lay.left.h - 32u32 {
+            let lidx: usize = ((ly - body_top) / row_h) as usize;
+            let capped: usize = if line_count > 32usize { 32usize } else { line_count };
+            if lidx < capped {
+                return WorkspaceHitTarget::EditorLine(lidx);
+            }
+        }
+        return WorkspaceHitTarget::EditorPane;
+    }
+
+    if x >= lay.vp.x && x < lay.vp.x + lay.vp.w && y >= lay.vp.y && y < lay.vp.y + lay.vp.h {
+        let lx: u32 = x - lay.vp.x;
+        let ly: u32 = y - lay.vp.y;
+        if ly < hdr_h && lay.vp.w > 390u32 && lx >= lay.vp.w - 384u32 && lx < lay.vp.w - 280u32 {
+            return WorkspaceHitTarget::WmLayoutPill;
+        }
+        return WorkspaceHitTarget::ViewportPane;
+    }
+
+    if x >= lay.shell.x && x < lay.shell.x + lay.shell.w && y >= lay.shell.y && y < lay.shell.y + lay.shell.h {
+        return WorkspaceHitTarget::WorkShellPane;
+    }
+    WorkspaceHitTarget::None
+}
+
 #[inline(never)]
 pub fn hit_test_workspace(
     px: u16,
@@ -91,63 +289,7 @@ pub fn hit_test_workspace(
         spec_hit_is_safe(target, py, line_count),
         (py as u32) < TRUSTED_BAR_H ==> target == WorkspaceHitTarget::TrustedBarBlocked,
 {
-    let x: u32 = px as u32;
-    let y: u32 = py as u32;
-    if y < TRUSTED_BAR_H {
-        return WorkspaceHitTarget::TrustedBarBlocked;
-    }
-    if sw < MIN_SCREEN_W || sw > MAX_SCREEN_W || sh < MIN_SCREEN_H || sh > MAX_SCREEN_H {
-        return WorkspaceHitTarget::None;
-    }
-    if x >= sw || y >= sh {
-        return WorkspaceHitTarget::None;
-    }
-    let pad: u32 = 16u32;
-    let gap: u32 = 12u32;
-    let hdr_h: u32 = 34u32;
-    let avail_w: u32 = sw - (pad * 2u32 + gap);
-    let avail_h: u32 = sh - (TRUSTED_BAR_H + pad * 2u32);
-    let lw: u32 = (avail_w * 52u32) / 100u32;
-    let left_x0: u32 = pad;
-    let left_y0: u32 = TRUSTED_BAR_H + pad;
-    let left_x1: u32 = left_x0 + lw;
-    let left_y1: u32 = left_y0 + avail_h;
-
-    if x >= left_x0 && x < left_x1 && y >= left_y0 && y < left_y1 {
-        let lx: u32 = x - left_x0;
-        let ly: u32 = y - left_y0;
-        let run_pill_w: u32 = 132u32;
-        if ly < hdr_h && lw > run_pill_w + 12u32 && lx >= lw - (run_pill_w + 12u32) && lx < lw - 12u32 {
-            return WorkspaceHitTarget::EditorRunPill;
-        }
-        let row_h: u32 = if avail_h >= 960u32 { 28u32 } else { 20u32 };
-        let body_top: u32 = hdr_h + 12u32;
-        if ly >= body_top && avail_h > 32u32 && ly < avail_h - 32u32 {
-            let lidx: usize = ((ly - body_top) / row_h) as usize;
-            let capped: usize = if line_count > 32usize { 32usize } else { line_count };
-            if lidx < capped {
-                return WorkspaceHitTarget::EditorLine(lidx);
-            }
-        }
-        return WorkspaceHitTarget::EditorPane;
-    }
-
-    let rx0: u32 = left_x1 + gap;
-    let rw: u32 = avail_w - lw;
-    let rx1: u32 = rx0 + rw;
-    let vp_h: u32 = ((avail_h - gap) * 54u32) / 100u32;
-    let vp_y0: u32 = left_y0;
-    let vp_y1: u32 = vp_y0 + vp_h;
-    if x >= rx0 && x < rx1 && y >= vp_y0 && y < vp_y1 {
-        return WorkspaceHitTarget::ViewportPane;
-    }
-
-    let sh_y0: u32 = vp_y1 + gap;
-    let sh_y1: u32 = left_y1;
-    if x >= rx0 && x < rx1 && y >= sh_y0 && y < sh_y1 {
-        return WorkspaceHitTarget::WorkShellPane;
-    }
-    WorkspaceHitTarget::None
+    hit_test_workspace_with_preset(px, py, sw, sh, line_count, LayoutPreset::Balanced)
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -848,6 +990,18 @@ pub proof fn theorem_pointer_never_bypasses_lock_or_bar(
         !(s.workspace_visible_spec() && !s.reboot_requested_spec() && (py as u32) >= TRUSTED_BAR_H),
 {
     use_type_invariant(s);
+}
+
+pub proof fn theorem_wm_layout_never_touches_bar(r: WmLayoutRects, sw: u32, sh: u32)
+    requires
+        spec_wm_layout_valid(r, sw, sh),
+    ensures
+        r.left.y >= TRUSTED_BAR_H,
+        r.vp.y >= TRUSTED_BAR_H,
+        r.shell.y >= TRUSTED_BAR_H,
+        r.left.x + r.left.w < r.vp.x,
+        r.vp.y + r.vp.h < r.shell.y,
+{
 }
 
 pub proof fn theorem_session_v2_non_vacuous()

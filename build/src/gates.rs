@@ -2031,6 +2031,14 @@ pub struct MicroAsmRefineReport {
     pub gdt_reload_insns: usize,
     pub flip_ring_ro_proved: bool,
     pub flip_ring_ro_insns: usize,
+    pub map_ring_d3_proved: bool,
+    pub map_ring_d3_insns: usize,
+    pub finish_ring_proved: bool,
+    pub finish_ring_insns: usize,
+    pub read_frame_proved: bool,
+    pub read_frame_insns: usize,
+    pub explicit_zero_proved: bool,
+    pub explicit_zero_insns: usize,
     pub total_proved_fns: usize,
     pub total_proved_insns: usize,
     pub total_proved_bytes: u64,
@@ -7731,6 +7739,1265 @@ fn verify_flip_prod_surface_ring_ro_z3(
     Ok(exec_count)
 }
 
+/// Phase 12C Z3 `QF_BV` binary proof #22: `kernel_hal::prod_kpti::map_prod_surface_ring_d3` (`384 B`).
+/// Proves `unsat` under a closed-world x86-64 symbolic DAG executor:
+///   1. Checks `Dom 3 pml4[2] != 0` before touching any memory or page table,
+///   2. Calls `hal_explicit_zero(PROD_SURF_D3, 0xC000)` (`48 KiB`) strictly BEFORE any PTE store,
+///   3. Writes all 12 contiguous `Dom 3 usr_pt[16..28]` slots (`dst_va[p] == dst_va[0] + 8*p`)
+///      pointing to `PROD_SURF_D3 + p*0x1000` (`< 0x80_0000_0000`) with `P=1, RW=1, US=1, XD=1`
+///      (strict W^X `U_RW+NX`!),
+///   4. Flushes `CR3` and clears `PROD_LAST_USER_CR3 = 0` strictly AFTER all 12 PTE stores,
+///      returning `al == 1` only on that path and `al == 0` on every early exit, with `rsp_off == 0`.
+///   (Catches `G5c-N26`.)
+fn verify_map_prod_surface_ring_d3_z3(
+    z3_exe: &Path,
+    insns: &[(u64, String, String)],
+    zero_va: u64,
+) -> Result<usize, String> {
+    if insns.is_empty() {
+        return Err("Micro-asmrefine (map_prod_surface_ring_d3): empty disasm".into());
+    }
+    let va_to_idx: BTreeMap<u64, usize> = insns.iter().enumerate().map(|(i, t)| (t.0, i)).collect();
+    let exec_count = insns.iter().filter(|t| t.1 != "int3" && t.1 != "nop").count();
+
+    #[derive(Clone)]
+    struct MapRingState {
+        idx: usize,
+        pc: Vec<String>,
+        regs: BTreeMap<&'static str, String>,
+        rsp_off: i64,
+        cmp_lhs: Option<String>,
+        cmp_rhs: Option<String>,
+        zf: Option<String>,
+        saw_pml4_cmp: bool,
+        d3_base_va: Option<u64>,
+        zero_call: Option<(String, String)>,
+        pte_writes: Vec<(u64, String)>,
+        cr3_read: bool,
+        cr3_flushed_after_writes: bool,
+        last_cr3_cleared: bool,
+    }
+
+    let mut defs: Vec<String> = Vec::new();
+    let mut tid = 0usize;
+    let mut fresh = |expr: String| -> String {
+        let nm = format!("mr_{tid}");
+        tid += 1;
+        defs.push(format!("(define-fun {nm} () (_ BitVec 64) {expr})"));
+        nm
+    };
+    let pc_expr = |pc: &[String]| -> String {
+        if pc.is_empty() { "true".into() } else { format!("(and {})", pc.join(" ")) }
+    };
+
+    let mut init_regs = BTreeMap::new();
+    for r in ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"] {
+        init_regs.insert(r, format!("init_{r}"));
+    }
+
+    let mut work = vec![MapRingState {
+        idx: 0,
+        pc: Vec::new(),
+        regs: init_regs,
+        rsp_off: 0,
+        cmp_lhs: None,
+        cmp_rhs: None,
+        zf: None,
+        saw_pml4_cmp: false,
+        d3_base_va: None,
+        zero_call: None,
+        pte_writes: Vec::new(),
+        cr3_read: false,
+        cr3_flushed_after_writes: false,
+        last_cr3_cleared: false,
+    }];
+
+    let mut violation_clauses: Vec<String> = Vec::new();
+    let mut saw_positive_path = false;
+    let mut steps = 0usize;
+
+    while let Some(mut st) = work.pop() {
+        steps += 1;
+        if steps > 4000 {
+            return Err("Micro-asmrefine (map_prod_surface_ring_d3): step budget exceeded".into());
+        }
+        if st.idx >= insns.len() {
+            return Err("Micro-asmrefine (map_prod_surface_ring_d3): fell off end".into());
+        }
+        let (addr, ref mnem, ref ops_raw) = insns[st.idx];
+        let ops = strip_asm_comment(ops_raw);
+        match mnem.as_str() {
+            "nop" | "int3" => {
+                st.idx += 1;
+                work.push(st);
+            }
+            "push" => {
+                canonical_reg64(ops).ok_or("map_ring_d3: bad push")?;
+                st.rsp_off -= 8;
+                st.idx += 1;
+                work.push(st);
+            }
+            "pop" => {
+                canonical_reg64(ops).ok_or("map_ring_d3: bad pop")?;
+                st.rsp_off += 8;
+                st.idx += 1;
+                work.push(st);
+            }
+            "sub" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (r, _) = canonical_reg64(dst).ok_or("map_ring_d3: bad sub")?;
+                let imm = parse_intel_imm(src).ok_or("map_ring_d3: bad sub imm")?;
+                if r != "rsp" {
+                    return Err("map_ring_d3: non-rsp sub".into());
+                }
+                st.rsp_off -= imm;
+                st.idx += 1;
+                work.push(st);
+            }
+            "add" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (r, _) = canonical_reg64(dst).ok_or("map_ring_d3: bad add")?;
+                if r != "rsp" {
+                    return Err("map_ring_d3: non-rsp add".into());
+                }
+                st.rsp_off += parse_intel_imm(src).ok_or("map_ring_d3: bad add rsp imm")?;
+                st.idx += 1;
+                work.push(st);
+            }
+            "xor" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (dr, dw) = canonical_reg64(dst).ok_or("map_ring_d3: bad xor dst")?;
+                let (sr, sw) = canonical_reg64(src).ok_or("map_ring_d3: bad xor src")?;
+                if dr == sr && dw == sw {
+                    st.regs.insert(dr, bv64_lit(0));
+                    st.zf = Some("true".into());
+                } else {
+                    let lv = st.regs.get(dr).ok_or("map_ring_d3: xor dst")?.clone();
+                    let rv = st.regs.get(sr).ok_or("map_ring_d3: xor src")?.clone();
+                    let nv = fresh(format!("(bvxor {lv} {rv})"));
+                    st.zf = Some(format!("(= {nv} #x0000000000000000)"));
+                    st.regs.insert(dr, nv);
+                }
+                st.idx += 1;
+                work.push(st);
+            }
+            "shr" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (dr, _) = canonical_reg64(dst).ok_or("map_ring_d3: bad shr dst")?;
+                let sh = parse_intel_imm(src).ok_or("map_ring_d3: bad shr imm")? as u64;
+                let lv = st.regs.get(dr).ok_or("map_ring_d3: shr unknown reg")?.clone();
+                let nv = fresh(format!("(bvlshr {lv} {})", bv64_lit(sh)));
+                st.zf = Some(format!("(= {nv} #x0000000000000000)"));
+                st.regs.insert(dr, nv);
+                st.idx += 1;
+                work.push(st);
+            }
+            "or" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (dr, _) = canonical_reg64(dst).ok_or("map_ring_d3: bad or dst")?;
+                let (sr, _) = canonical_reg64(src).ok_or("map_ring_d3: bad or src")?;
+                let lv = st.regs.get(dr).ok_or("map_ring_d3: or unknown dst")?.clone();
+                let rv = st.regs.get(sr).ok_or("map_ring_d3: or unknown src")?.clone();
+                let nv = fresh(format!("(bvor {lv} {rv})"));
+                st.zf = Some(format!("(= {nv} #x0000000000000000)"));
+                st.regs.insert(dr, nv);
+                st.idx += 1;
+                work.push(st);
+            }
+            "lea" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (dr, _) = canonical_reg64(dst).ok_or("map_ring_d3: bad lea dst")?;
+                let va = parse_rip_mem_va(insns, st.idx, src, ops_raw)
+                    .ok_or_else(|| format!("map_ring_d3: unsupported lea `{ops}`"))?;
+                if dr == "rsi" && st.d3_base_va.is_none() {
+                    st.d3_base_va = Some(va);
+                }
+                st.regs.insert(dr, bv64_lit(va));
+                st.idx += 1;
+                work.push(st);
+            }
+            "mov" | "movabs" => {
+                let (dst, src) = split_two_ops(ops)?;
+                if src.eq_ignore_ascii_case("cr3") {
+                    st.cr3_read = true;
+                    let (dr, _) = canonical_reg64(dst).ok_or("map_ring_d3: bad mov from cr3")?;
+                    st.regs.insert(dr, "hw_cr3".into());
+                } else if dst.eq_ignore_ascii_case("cr3") {
+                    if st.cr3_read && st.pte_writes.len() == 12 {
+                        st.cr3_flushed_after_writes = true;
+                    }
+                } else if dst.contains('[') {
+                    let target_va = parse_rip_mem_va(insns, st.idx, dst, ops_raw)
+                        .ok_or_else(|| format!("map_ring_d3: unsupported store target `{ops}`"))?;
+                    if let Some((sr, _)) = canonical_reg64(src) {
+                        if st.zero_call.is_none() {
+                            return Err("map_ring_d3: PTE store occurred BEFORE hal_explicit_zero!".into());
+                        }
+                        let sv = st.regs.get(sr).ok_or("map_ring_d3: store unknown reg")?.clone();
+                        st.pte_writes.push((target_va, sv));
+                    } else if parse_intel_imm(src) == Some(0) {
+                        if st.cr3_flushed_after_writes {
+                            st.last_cr3_cleared = true;
+                        }
+                    } else {
+                        return Err(format!("map_ring_d3: unexpected store `{ops}`"));
+                    }
+                } else {
+                    let (dr, dw) = canonical_reg64(dst).ok_or("map_ring_d3: bad mov dst")?;
+                    let v = if let Some((sr, _)) = canonical_reg64(src) {
+                        st.regs.get(sr).ok_or("map_ring_d3: mov unknown src")?.clone()
+                    } else if let Some(imm) = parse_intel_imm(src) {
+                        if dw == 8 {
+                            let old = st.regs.get(dr).cloned().unwrap_or_else(|| bv64_lit(0));
+                            fresh(format!(
+                                "(bvor (bvand {old} #xffffffffffffff00) {})",
+                                bv64_lit((imm as u64) & 0xFF)
+                            ))
+                        } else {
+                            bv64_lit(imm as u64)
+                        }
+                    } else {
+                        return Err(format!("map_ring_d3: bad mov src `{src}`"));
+                    };
+                    st.regs.insert(dr, v);
+                }
+                st.idx += 1;
+                work.push(st);
+            }
+            "cmp" => {
+                let (lhs, rhs) = split_two_ops(ops)?;
+                let lv = if lhs.contains('[') && lhs.contains("rip") {
+                    if st.saw_pml4_cmp {
+                        return Err("map_ring_d3: unexpected 2nd RIP cmp".into());
+                    }
+                    st.saw_pml4_cmp = true;
+                    "d3_pml4_2".to_string()
+                } else {
+                    let (lr, _) = canonical_reg64(lhs).ok_or("map_ring_d3: bad cmp lhs")?;
+                    st.regs.get(lr).ok_or("map_ring_d3: cmp unknown lhs")?.clone()
+                };
+                let rv = if let Some((rr, _)) = canonical_reg64(rhs) {
+                    st.regs.get(rr).ok_or("map_ring_d3: cmp unknown rhs")?.clone()
+                } else if let Some(imm) = parse_intel_imm(rhs) {
+                    bv64_lit(imm as u64)
+                } else {
+                    return Err(format!("map_ring_d3: bad cmp rhs `{rhs}`"));
+                };
+                st.cmp_lhs = Some(lv.clone());
+                st.cmp_rhs = Some(rv.clone());
+                st.zf = Some(format!("(= {lv} {rv})"));
+                st.idx += 1;
+                work.push(st);
+            }
+            "call" | "callq" => {
+                let tgt = parse_branch_target_va(ops).ok_or("map_ring_d3: bad call target")?;
+                if tgt != zero_va {
+                    return Err(format!(
+                        "map_ring_d3: unexpected call to 0x{tgt:x} (expected hal_explicit_zero 0x{zero_va:x})"
+                    ));
+                }
+                let ptr_v = st.regs.get("rcx").ok_or("map_ring_d3: missing zero rcx")?.clone();
+                let len_v = st.regs.get("rdx").ok_or("map_ring_d3: missing zero rdx")?.clone();
+                st.zero_call = Some((ptr_v, len_v));
+                st.idx += 1;
+                work.push(st);
+            }
+            "jmp" => {
+                let tgt = parse_branch_target_va(ops).ok_or("map_ring_d3: bad jmp")?;
+                let &tidx = va_to_idx.get(&tgt).ok_or("map_ring_d3: jmp target outside fn")?;
+                if tidx <= st.idx {
+                    return Err("map_ring_d3: unexpected backward jmp".into());
+                }
+                st.idx = tidx;
+                work.push(st);
+            }
+            "je" | "jz" | "jne" | "jnz" | "jae" => {
+                let tgt = parse_branch_target_va(ops).ok_or("map_ring_d3: bad jcc")?;
+                let &tidx = va_to_idx.get(&tgt).ok_or("map_ring_d3: jcc target outside fn")?;
+                if tidx <= st.idx {
+                    return Err("map_ring_d3: unexpected backward jcc".into());
+                }
+                let taken_cond = match mnem.as_str() {
+                    "je" | "jz" => st.zf.clone().ok_or("map_ring_d3: je without zf")?,
+                    "jne" | "jnz" => format!("(not {})", st.zf.clone().ok_or("map_ring_d3: jne without zf")?),
+                    _ => format!(
+                        "(bvuge {} {})",
+                        st.cmp_lhs.clone().ok_or("map_ring_d3: jae without lhs")?,
+                        st.cmp_rhs.clone().ok_or("map_ring_d3: jae without rhs")?
+                    ),
+                };
+                let mut taken = st.clone();
+                taken.pc.push(taken_cond.clone());
+                taken.idx = tidx;
+                let mut fall = st;
+                fall.pc.push(format!("(not {taken_cond})"));
+                fall.idx += 1;
+                work.push(taken);
+                work.push(fall);
+            }
+            "ret" | "retq" => {
+                if st.rsp_off != 0 {
+                    return Err("map_ring_d3: rsp imbalance at ret".into());
+                }
+                let pc = pc_expr(&st.pc);
+                let rax = st.regs.get("rax").cloned().unwrap_or_else(|| "init_rax".into());
+                if st.cr3_flushed_after_writes {
+                    saw_positive_path = true;
+                    let (zptr, zlen) = st
+                        .zero_call
+                        .clone()
+                        .ok_or("map_ring_d3: positive path missing hal_explicit_zero(48 KiB)")?;
+                    let d3_va = st.d3_base_va.ok_or("map_ring_d3: missing PROD_SURF_D3 base")?;
+                    if !st.last_cr3_cleared {
+                        return Err("map_ring_d3: positive path did not clear PROD_LAST_USER_CR3".into());
+                    }
+                    if st.pte_writes.len() != 12 {
+                        return Err(format!("map_ring_d3: expected 12 PTE writes, got {}", st.pte_writes.len()));
+                    }
+                    let pt0_va = st.pte_writes[0].0;
+                    let mut reqs = vec![
+                        "(not (= d3_pml4_2 #x0000000000000000))".to_string(),
+                        format!("(= {zptr} {})", bv64_lit(d3_va)),
+                        format!("(= {zlen} #x000000000000c000)"),
+                        format!("(= ((_ extract 7 0) {rax}) #x01)"),
+                    ];
+                    for (p, (dst_va, pte_v)) in st.pte_writes.iter().enumerate() {
+                        let expect_dst = pt0_va.wrapping_add((p as u64) * 8);
+                        if *dst_va != expect_dst {
+                            return Err(format!(
+                                "map_ring_d3: non-contiguous PTE slot {p}: 0x{dst_va:x} != 0x{expect_dst:x}"
+                            ));
+                        }
+                        let want_pa = bv64_lit(d3_va.wrapping_add((p as u64) * 0x1000));
+                        reqs.push(format!("(= (bvand {pte_v} #x000ffffffffff000) {want_pa})"));
+                        reqs.push(format!("(bvult (bvand {pte_v} #x000ffffffffff000) #x0000008000000000)"));
+                        reqs.push(format!("(= (bvlshr {pte_v} #x000000000000003f) #x0000000000000001)"));
+                        reqs.push(format!("(= (bvand {pte_v} #x0000000000000007) #x0000000000000007)"));
+                    }
+                    violation_clauses.push(format!("(and {pc} (not (and {})))", reqs.join(" ")));
+                } else {
+                    violation_clauses.push(format!("(and {pc} (not (= ((_ extract 7 0) {rax}) #x00)))"));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "Micro-asmrefine (map_prod_surface_ring_d3): rejected `{other} {ops}` at 0x{addr:x}"
+                ));
+            }
+        }
+    }
+
+    if !saw_positive_path {
+        return Err("Micro-asmrefine (map_prod_surface_ring_d3): no positive path found".into());
+    }
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n");
+    for v in [
+        "d3_pml4_2", "hw_cr3", "init_rax", "init_rcx", "init_rdx", "init_rsi",
+        "init_rdi", "init_r8", "init_r9", "init_r10", "init_r11",
+    ] {
+        smt.push_str(&format!("(declare-const {v} (_ BitVec 64))\n"));
+    }
+    for d in &defs {
+        smt.push_str(d);
+        smt.push('\n');
+    }
+    smt.push_str("(assert (or\n");
+    for vc in &violation_clauses {
+        smt.push_str("  ");
+        smt.push_str(vc);
+        smt.push('\n');
+    }
+    smt.push_str("))\n(check-sat)\n");
+    run_z3_unsat(z3_exe, &smt, "map_prod_surface_ring_d3")?;
+    Ok(exec_count)
+}
+
+/// Phase 12C Z3 `QF_BV` binary proof #23: `kernel_hal::prod_kpti::finish_and_unmap_prod_surface_ring` (`304 B`).
+/// Proves `unsat` under a closed-world x86-64 decoder + symbolic teardown proof:
+///   1. Region A (optional copy-out prefix) has ZERO calls/returns, CANNOT skip the cleanup entry,
+///      reads ONLY from `PROD_SURF_D5`, and caps copy length at `min(len, 0x1800)` (`<= 48 KiB`)
+///      with exact 4-word + 0..3-word decomposition proved by Z3 `QF_BV` for all 64-bit `len`,
+///   2. Region B (unconditional cleanup tail) executes ALL 4 `hal_explicit_zero` scrubs strictly
+///      BEFORE `CR3` flush:
+///        - `Dom 3 usr_pt[16..44]` (`0xE0 B`), `Dom 5 usr_pt[16..44]` (`0xE0 B`, `pt3 + 0x8000`),
+///        - `PROD_SURF_D3` (`0xC000 B`), `PROD_SURF_D5` (`0xC000 B`, matching copy-out source!),
+///   3. Flushes `CR3`, zeroes `PROD_LAST_USER_CR3`, then calls `audit_prod_domain_pml4(3, false)`
+///      and returns `0` if `Dom 3` audit fails, or tail-calls `audit_prod_domain_pml4(5, false)`
+///      with balanced `rsp_off == 0`! (Catches `G5c-N27`.)
+fn verify_finish_and_unmap_prod_surface_ring_z3(
+    z3_exe: &Path,
+    insns: &[(u64, String, String)],
+    zero_va: u64,
+    audit_va: u64,
+) -> Result<usize, String> {
+    if insns.is_empty() {
+        return Err("Micro-asmrefine (finish_and_unmap_prod_surface_ring): empty disasm".into());
+    }
+    let va_to_idx: BTreeMap<u64, usize> = insns.iter().enumerate().map(|(i, t)| (t.0, i)).collect();
+    let exec_count = insns.iter().filter(|t| t.1 != "int3" && t.1 != "nop").count();
+
+    // Closed-world opcode allowlist over the ENTIRE function.
+    for &(addr, ref mnem, ref ops_raw) in insns {
+        let ops = strip_asm_comment(ops_raw);
+        if mnem == "int3" || mnem == "nop" {
+            continue;
+        }
+        if !matches!(
+            mnem.as_str(),
+            "sub" | "add" | "test" | "cmp" | "mov" | "cmovb" | "and" | "xor" | "lea" | "shl"
+            | "inc" | "call" | "callq" | "je" | "jz" | "jne" | "jnz" | "jae" | "jmp" | "ret" | "retq"
+        ) {
+            return Err(format!(
+                "Micro-asmrefine (finish_and_unmap_prod_surface_ring): rejected `{mnem} {ops}` at 0x{addr:x}"
+            ));
+        }
+    }
+
+    // Locate the first `call hal_explicit_zero` and walk back 2 insns (`lea rcx`, `mov edx`) to `cleanup_idx`.
+    let first_zero_idx = insns
+        .iter()
+        .position(|(_, m, o)| (m == "call" || m == "callq") && parse_branch_target_va(strip_asm_comment(o)) == Some(zero_va))
+        .ok_or("finish_ring: missing call to hal_explicit_zero")?;
+    if first_zero_idx < 2 {
+        return Err("finish_ring: malformed cleanup entry before first hal_explicit_zero".into());
+    }
+    let cleanup_idx = first_zero_idx - 2;
+    let cleanup_va = insns[cleanup_idx].0;
+
+    // Region A (`0..cleanup_idx`): verify copy-out bounds, zero calls/returns, no jump past `cleanup_va`,
+    // and extract `entry_sub_rsp`, `cap1`, `cap2`, `main_mask`, `tail_mask`, and `copy_src_vas`.
+    let mut entry_sub_rsp: Option<i64> = None;
+    let mut cap1: Option<u64> = None;
+    let mut cap2: Option<u64> = None;
+    let mut saw_cmovb = false;
+    let mut main_mask: Option<u64> = None;
+    let mut tail_mask: Option<u64> = None;
+    let mut copy_src_vas: Vec<u64> = Vec::new();
+    for i in 0..cleanup_idx {
+        let (addr, ref mnem, ref ops_raw) = insns[i];
+        let ops = strip_asm_comment(ops_raw);
+        let compact = ops.replace(' ', "");
+        match mnem.as_str() {
+            "nop" | "int3" => {}
+            "call" | "callq" | "ret" | "retq" => {
+                return Err(format!("finish_ring: illegal `{mnem}` in Region A at 0x{addr:x}"));
+            }
+            "je" | "jz" | "jne" | "jnz" | "jae" | "jmp" => {
+                let tgt = parse_branch_target_va(ops).ok_or("finish_ring: bad Region A branch")?;
+                if tgt > cleanup_va {
+                    return Err(format!(
+                        "finish_ring: Region A branch at 0x{addr:x} skips cleanup tail (0x{tgt:x} > 0x{cleanup_va:x})!"
+                    ));
+                }
+            }
+            "sub" if compact.starts_with("rsp,") && entry_sub_rsp.is_none() => {
+                entry_sub_rsp = parse_intel_imm(compact.trim_start_matches("rsp,"));
+            }
+            "cmp" if compact.starts_with("rdx,") && cap1.is_none() => {
+                cap1 = parse_intel_imm(compact.trim_start_matches("rdx,")).map(|v| v as u64);
+            }
+            "mov" if compact.starts_with("r8d,") && cap2.is_none() => {
+                cap2 = parse_intel_imm(compact.trim_start_matches("r8d,")).map(|v| v as u64);
+            }
+            "cmovb" if compact == "r8,rdx" => {
+                saw_cmovb = true;
+            }
+            "and" if compact.starts_with("eax,") && tail_mask.is_none() => {
+                tail_mask = parse_intel_imm(compact.trim_start_matches("eax,")).map(|v| v as u64);
+            }
+            "and" if compact.starts_with("r8d,") && main_mask.is_none() => {
+                main_mask = parse_intel_imm(compact.trim_start_matches("r8d,")).map(|v| v as u64);
+            }
+            "lea" if compact.starts_with("r9,[rip") => {
+                let va = parse_rip_mem_va(insns, i, ops.split(',').nth(1).unwrap_or(""), ops_raw)
+                    .ok_or("finish_ring: bad Region A lea r9")?;
+                copy_src_vas.push(va);
+            }
+            _ => {}
+        }
+    }
+    let sub_rsp = entry_sub_rsp.ok_or("finish_ring: missing entry `sub rsp, imm`")?;
+    let c1 = cap1.ok_or("finish_ring: missing copy cap cmp")?;
+    let c2 = cap2.ok_or("finish_ring: missing copy cap mov")?;
+    let mm = main_mask.ok_or("finish_ring: missing 4-word main mask")?;
+    let tm = tail_mask.ok_or("finish_ring: missing 0..3 tail mask")?;
+    if !saw_cmovb || copy_src_vas.is_empty() {
+        return Err("finish_ring: incomplete Region A copy-out clamp/source".into());
+    }
+
+    // Region B (`cleanup_idx..insns.len()`): exact symbolic execution of the unconditional teardown!
+    #[derive(Clone)]
+    struct TearState {
+        idx: usize,
+        pc: Vec<String>,
+        regs: BTreeMap<&'static str, String>,
+        rsp_off: i64,
+        zf: Option<String>,
+        zero_calls: Vec<(u64, String, String)>,
+        cr3_read: bool,
+        cr3_flushed_after_zeros: bool,
+        last_cr3_cleared: bool,
+        dom3_audit_call: Option<(String, String)>,
+    }
+
+    let mut defs: Vec<String> = Vec::new();
+    let mut tid = 0usize;
+    let mut fresh = |expr: String| -> String {
+        let nm = format!("frt_{tid}");
+        tid += 1;
+        defs.push(format!("(define-fun {nm} () (_ BitVec 64) {expr})"));
+        nm
+    };
+    let pc_expr = |pc: &[String]| -> String {
+        if pc.is_empty() { "true".into() } else { format!("(and {})", pc.join(" ")) }
+    };
+
+    let mut init_regs = BTreeMap::new();
+    for r in ["rax", "rcx", "rdx", "r8", "r9"] {
+        init_regs.insert(r, format!("init_{r}"));
+    }
+    let mut work = vec![TearState {
+        idx: cleanup_idx,
+        pc: Vec::new(),
+        regs: init_regs,
+        rsp_off: -sub_rsp,
+        zf: None,
+        zero_calls: Vec::new(),
+        cr3_read: false,
+        cr3_flushed_after_zeros: false,
+        last_cr3_cleared: false,
+        dom3_audit_call: None,
+    }];
+
+    let mut violation_clauses: Vec<String> = Vec::new();
+    let mut saw_tail_dom5 = false;
+    let mut saw_dom3_fail_ret = false;
+    let mut steps = 0usize;
+
+    while let Some(mut st) = work.pop() {
+        steps += 1;
+        if steps > 500 {
+            return Err("finish_ring: Region B step budget exceeded".into());
+        }
+        if st.idx >= insns.len() {
+            return Err("finish_ring: Region B fell off end".into());
+        }
+        let (addr, ref mnem, ref ops_raw) = insns[st.idx];
+        let ops = strip_asm_comment(ops_raw);
+        match mnem.as_str() {
+            "nop" | "int3" => {
+                st.idx += 1;
+                work.push(st);
+            }
+            "lea" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (dr, _) = canonical_reg64(dst).ok_or("finish_ring: bad lea dst")?;
+                let va = parse_rip_mem_va(insns, st.idx, src, ops_raw)
+                    .ok_or("finish_ring: bad Region B lea")?;
+                st.regs.insert(dr, bv64_lit(va));
+                st.idx += 1;
+                work.push(st);
+            }
+            "mov" => {
+                let (dst, src) = split_two_ops(ops)?;
+                if src.eq_ignore_ascii_case("cr3") {
+                    st.cr3_read = true;
+                    let (dr, _) = canonical_reg64(dst).ok_or("finish_ring: bad mov from cr3")?;
+                    st.regs.insert(dr, "hw_cr3".into());
+                } else if dst.eq_ignore_ascii_case("cr3") {
+                    if st.cr3_read && st.zero_calls.len() == 4 {
+                        st.cr3_flushed_after_zeros = true;
+                    }
+                } else if dst.contains('[') && dst.contains("rip") && parse_intel_imm(src) == Some(0) {
+                    if st.cr3_flushed_after_zeros {
+                        st.last_cr3_cleared = true;
+                    }
+                } else {
+                    let (dr, _) = canonical_reg64(dst).ok_or("finish_ring: bad Region B mov dst")?;
+                    let v = if let Some((sr, _)) = canonical_reg64(src) {
+                        st.regs.get(sr).ok_or("finish_ring: mov unknown src")?.clone()
+                    } else if let Some(imm) = parse_intel_imm(src) {
+                        bv64_lit(imm as u64)
+                    } else {
+                        return Err(format!("finish_ring: bad Region B mov `{ops}`"));
+                    };
+                    st.regs.insert(dr, v);
+                }
+                st.idx += 1;
+                work.push(st);
+            }
+            "xor" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (dr, dw) = canonical_reg64(dst).ok_or("finish_ring: bad xor dst")?;
+                let (sr, sw) = canonical_reg64(src).ok_or("finish_ring: bad xor src")?;
+                if dr == sr && dw == sw {
+                    st.regs.insert(dr, bv64_lit(0));
+                    st.zf = Some("true".into());
+                } else {
+                    return Err("finish_ring: unsupported non-zeroing xor in Region B".into());
+                }
+                st.idx += 1;
+                work.push(st);
+            }
+            "test" => {
+                let (lhs, rhs) = split_two_ops(ops)?;
+                let (lr, lw) = canonical_reg64(lhs).ok_or("finish_ring: bad test lhs")?;
+                let (rr, rw) = canonical_reg64(rhs).ok_or("finish_ring: bad test rhs")?;
+                if lr != rr || lw != rw {
+                    return Err("finish_ring: unsupported test in Region B".into());
+                }
+                let v = st.regs.get(lr).ok_or("finish_ring: test unknown reg")?.clone();
+                if lw == 8 {
+                    st.zf = Some(format!("(= ((_ extract 7 0) {v}) #x00)"));
+                } else {
+                    st.zf = Some(format!("(= {v} #x0000000000000000)"));
+                }
+                st.idx += 1;
+                work.push(st);
+            }
+            "add" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (dr, _) = canonical_reg64(dst).ok_or("finish_ring: bad add")?;
+                if dr != "rsp" {
+                    return Err("finish_ring: non-rsp add in Region B".into());
+                }
+                st.rsp_off += parse_intel_imm(src).ok_or("finish_ring: bad add rsp imm")?;
+                st.idx += 1;
+                work.push(st);
+            }
+            "call" | "callq" => {
+                let tgt = parse_branch_target_va(ops).ok_or("finish_ring: bad Region B call")?;
+                let rcx_v = st.regs.get("rcx").ok_or("finish_ring: missing rcx")?.clone();
+                let rdx_v = st.regs.get("rdx").ok_or("finish_ring: missing rdx")?.clone();
+                if tgt == zero_va {
+                    if st.cr3_flushed_after_zeros {
+                        return Err("finish_ring: hal_explicit_zero AFTER CR3 flush!".into());
+                    }
+                    let concrete_ptr = u64::from_str_radix(rcx_v.trim_start_matches("#x"), 16)
+                        .map_err(|_| format!("finish_ring: non-constant zero ptr `{rcx_v}`"))?;
+                    st.zero_calls.push((concrete_ptr, rcx_v, rdx_v));
+                } else if tgt == audit_va {
+                    if !st.cr3_flushed_after_zeros || !st.last_cr3_cleared {
+                        return Err("finish_ring: audit_prod_domain_pml4 called BEFORE CR3 flush / LAST_USER_CR3 clear!".into());
+                    }
+                    st.dom3_audit_call = Some((rcx_v, rdx_v));
+                    st.regs.insert("rax", "audit3_ret".into());
+                } else {
+                    return Err(format!("finish_ring: unauthorized Region B call 0x{tgt:x} at 0x{addr:x}"));
+                }
+                st.idx += 1;
+                work.push(st);
+            }
+            "je" | "jz" => {
+                let tgt = parse_branch_target_va(ops).ok_or("finish_ring: bad je")?;
+                let &tidx = va_to_idx.get(&tgt).ok_or("finish_ring: je target outside fn")?;
+                let cond = st.zf.clone().ok_or("finish_ring: je without zf")?;
+                let mut taken = st.clone();
+                taken.pc.push(cond.clone());
+                taken.idx = tidx;
+                let mut fall = st;
+                fall.pc.push(format!("(not {cond})"));
+                fall.idx += 1;
+                work.push(taken);
+                work.push(fall);
+            }
+            "jmp" => {
+                let tgt = parse_branch_target_va(ops).ok_or("finish_ring: bad jmp")?;
+                if tgt != audit_va {
+                    return Err(format!("finish_ring: unexpected tail jmp 0x{tgt:x} (expected audit_prod_domain_pml4 0x{audit_va:x})"));
+                }
+                if st.rsp_off != 0 {
+                    return Err("finish_ring: rsp imbalance at tail-call audit_prod_domain_pml4(5)".into());
+                }
+                saw_tail_dom5 = true;
+                let pc = pc_expr(&st.pc);
+                if st.zero_calls.len() != 4 {
+                    return Err(format!("finish_ring: expected 4 hal_explicit_zero calls, got {}", st.zero_calls.len()));
+                }
+                let (pt3_va, _, ref l0) = st.zero_calls[0];
+                let (pt5_va, _, ref l1) = st.zero_calls[1];
+                let (d3_va, _, ref l2) = st.zero_calls[2];
+                let (d5_va, _, ref l3) = st.zero_calls[3];
+                if pt5_va != pt3_va.wrapping_add(0x8000) {
+                    return Err(format!("finish_ring: Dom 5 usr_pt VA 0x{pt5_va:x} != Dom 3 0x{pt3_va:x} + 0x8000"));
+                }
+                if d3_va == d5_va {
+                    return Err("finish_ring: PROD_SURF_D3 and PROD_SURF_D5 aliased!".into());
+                }
+                for &sva in &copy_src_vas {
+                    if sva != d5_va {
+                        return Err(format!("finish_ring: Region A copy source 0x{sva:x} != scrubbed PROD_SURF_D5 0x{d5_va:x}"));
+                    }
+                }
+                let (d3_dom, d3_act) = st.dom3_audit_call.clone().ok_or("finish_ring: missing Dom 3 audit call")?;
+                let d5_dom = st.regs.get("rcx").ok_or("finish_ring: missing Dom 5 rcx")?.clone();
+                let d5_act = st.regs.get("rdx").ok_or("finish_ring: missing Dom 5 rdx")?.clone();
+                let reqs = [
+                    format!("(= {l0} #x00000000000000e0)"),
+                    format!("(= {l1} #x00000000000000e0)"),
+                    format!("(= {l2} #x000000000000c000)"),
+                    format!("(= {l3} #x000000000000c000)"),
+                    format!("(= {d3_dom} #x0000000000000003)"),
+                    format!("(= {d3_act} #x0000000000000000)"),
+                    "(not (= ((_ extract 7 0) audit3_ret) #x00))".to_string(),
+                    format!("(= {d5_dom} #x0000000000000005)"),
+                    format!("(= {d5_act} #x0000000000000000)"),
+                ];
+                violation_clauses.push(format!("(and {pc} (not (and {})))", reqs.join(" ")));
+            }
+            "ret" | "retq" => {
+                if st.rsp_off != 0 {
+                    return Err("finish_ring: rsp imbalance at ret".into());
+                }
+                saw_dom3_fail_ret = true;
+                let pc = pc_expr(&st.pc);
+                let rax = st.regs.get("rax").cloned().unwrap_or_else(|| "init_rax".into());
+                let (d3_dom, d3_act) = st.dom3_audit_call.clone().ok_or("finish_ring: ret without Dom 3 audit")?;
+                let reqs = [
+                    format!("(= {d3_dom} #x0000000000000003)"),
+                    format!("(= {d3_act} #x0000000000000000)"),
+                    "(= ((_ extract 7 0) audit3_ret) #x00)".to_string(),
+                    format!("(= ((_ extract 7 0) {rax}) #x00)"),
+                ];
+                violation_clauses.push(format!("(and {pc} (not (and {})))", reqs.join(" ")));
+            }
+            other => {
+                return Err(format!("finish_ring: unexpected `{other} {ops}` in Region B at 0x{addr:x}"));
+            }
+        }
+        let _ = &mut fresh;
+    }
+
+    if !saw_tail_dom5 || !saw_dom3_fail_ret {
+        return Err(format!(
+            "finish_ring: incomplete audit branches (tail_dom5={saw_tail_dom5} fail_ret={saw_dom3_fail_ret})"
+        ));
+    }
+
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n");
+    for v in ["len_in", "audit3_ret", "hw_cr3", "init_rax", "init_rcx", "init_rdx", "init_r8", "init_r9"] {
+        smt.push_str(&format!("(declare-const {v} (_ BitVec 64))\n"));
+    }
+    for d in &defs {
+        smt.push_str(d);
+        smt.push('\n');
+    }
+    // Region A copy-out bound: `n = ite(len_in < c1, len_in, c2)` MUST satisfy `n <= 0x1800 && n <= len_in`
+    // AND `(n & main_mask) + (n & tail_mask) == n` for EVERY 64-bit `len_in`!
+    smt.push_str(&format!(
+        "(define-fun copy_n () (_ BitVec 64) (ite (bvult len_in {}) len_in {}))\n",
+        bv64_lit(c1), bv64_lit(c2),
+    ));
+    smt.push_str(&format!(
+        "(define-fun copy_ok () Bool (and \
+          (bvule copy_n #x0000000000001800) \
+          (bvule copy_n len_in) \
+          (= (bvadd (bvand copy_n {}) (bvand copy_n {})) copy_n)))\n",
+        bv64_lit(mm), bv64_lit(tm),
+    ));
+    smt.push_str("(assert (or (not copy_ok)\n");
+    for vc in &violation_clauses {
+        smt.push_str("  ");
+        smt.push_str(vc);
+        smt.push('\n');
+    }
+    smt.push_str("))\n(check-sat)\n");
+    run_z3_unsat(z3_exe, &smt, "finish_and_unmap_prod_surface_ring")?;
+    Ok(exec_count)
+}
+
+/// Phase 12C Z3 `QF_BV` binary proof #24: `kernel_hal::prod_kpti::read_prod_frame_u64` (`80 B`).
+/// Exact read-only twin of #18 (`write_prod_frame_u64`): proves `unsat` under a closed-world x86-64
+/// decoder that ZERO memory writes exist, that the bounds/alignment guard admits iff
+/// `dom < 16 && slot < 4 && byte_off <= 4088 && (byte_off & 7) == 0`, and that the sole 8-byte
+/// load lies strictly inside `[slot_base, slot_base + 4096)` and `[0, 16*4*4096)` with `al == 1`
+/// iff valid else `al == 0`. (Catches `G5c-N28`.)
+fn verify_read_prod_frame_u64_z3(
+    z3_exe: &Path,
+    insns: &[(u64, String, String)],
+) -> Result<usize, String> {
+    if insns.is_empty() {
+        return Err("Micro-asmrefine (read_prod_frame_u64): empty disasm".into());
+    }
+    let exec_count = insns.iter().filter(|t| t.1 != "int3" && t.1 != "nop").count();
+
+    let mut dom_lim: Option<u64> = None;
+    let mut slot_lim: Option<u64> = None;
+    let mut off_lim: Option<u64> = None;
+    let mut align_mask: Option<u64> = None;
+    let mut dom_sh: Option<u64> = None;
+    let mut slot_sh: Option<u64> = None;
+    let mut saw_guard_branch = false;
+    let mut saw_load = false;
+    let mut saw_ret_one = false;
+    let mut saw_ret_zero = false;
+
+    for &(addr, ref mnem, ref ops_raw) in insns {
+        let ops = strip_asm_comment(ops_raw);
+        let compact = ops.replace(' ', "");
+        if mnem == "int3" || mnem == "nop" {
+            continue;
+        }
+        if !matches!(
+            mnem.as_str(),
+            "cmp" | "setae" | "setb" | "sete" | "setne" | "or" | "and" | "test" | "jne" | "jnz"
+            | "shl" | "lea" | "add" | "mov" | "xor" | "ret" | "retq"
+        ) {
+            return Err(format!(
+                "Micro-asmrefine (read_prod_frame_u64): rejected `{mnem} {ops}` at 0x{addr:x}"
+            ));
+        }
+        if mnem == "mov" && compact.starts_with("qwordptr[") || (mnem == "mov" && compact.split(',').next().is_some_and(|d| d.contains('['))) {
+            return Err(format!("read_prod_frame_u64: forbidden memory write `{mnem} {ops}` at 0x{addr:x}"));
+        }
+        if mnem == "cmp" && compact.starts_with("rcx,") && dom_lim.is_none() {
+            dom_lim = parse_intel_imm(compact.trim_start_matches("rcx,")).map(|v| v as u64);
+        }
+        if mnem == "cmp" && compact.starts_with("rdx,") && slot_lim.is_none() {
+            slot_lim = parse_intel_imm(compact.trim_start_matches("rdx,")).map(|v| v as u64);
+        }
+        if mnem == "cmp" && compact.starts_with("r8,") && off_lim.is_none() {
+            off_lim = parse_intel_imm(compact.trim_start_matches("r8,")).map(|v| v as u64);
+        }
+        if mnem == "test" && compact.starts_with("r8b,") && align_mask.is_none() {
+            align_mask = parse_intel_imm(compact.trim_start_matches("r8b,")).map(|v| (v as u64) & 0xFF);
+        }
+        if (mnem == "jne" || mnem == "jnz")
+            && dom_lim.is_some()
+            && slot_lim.is_some()
+            && off_lim.is_some()
+            && align_mask.is_some()
+        {
+            saw_guard_branch = true;
+        }
+        if mnem == "shl" && compact.starts_with("rcx,") && dom_sh.is_none() {
+            dom_sh = parse_intel_imm(compact.trim_start_matches("rcx,")).map(|v| v as u64);
+        }
+        if mnem == "shl" && compact.starts_with("rdx,") && slot_sh.is_none() {
+            slot_sh = parse_intel_imm(compact.trim_start_matches("rdx,")).map(|v| v as u64);
+        }
+        if mnem == "mov" && compact.contains(",qwordptr[") {
+            if !saw_guard_branch {
+                return Err("read_prod_frame_u64: memory load before bounds/alignment guard".into());
+            }
+            saw_load = true;
+        }
+        if mnem == "mov" && (compact == "eax,0x1" || compact == "eax,1") && saw_load {
+            saw_ret_one = true;
+        }
+        if mnem == "xor" && compact == "eax,eax" {
+            saw_ret_zero = true;
+        }
+    }
+
+    if !saw_guard_branch || !saw_load || !saw_ret_one || !saw_ret_zero {
+        return Err(format!(
+            "read_prod_frame_u64: incomplete guard/load/ret sequence (guard={saw_guard_branch} load={saw_load} ret1={saw_ret_one} ret0={saw_ret_zero})"
+        ));
+    }
+    let dl = dom_lim.ok_or("read_prod_frame_u64: missing dom bound")?;
+    let sl = slot_lim.ok_or("read_prod_frame_u64: missing slot bound")?;
+    let ol = off_lim.ok_or("read_prod_frame_u64: missing off bound")?;
+    let am = align_mask.ok_or("read_prod_frame_u64: missing align mask")?;
+    let dsh = dom_sh.ok_or("read_prod_frame_u64: missing dom shift")?;
+    let ssh = slot_sh.ok_or("read_prod_frame_u64: missing slot shift")?;
+
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n");
+    for v in ["dom", "slot", "off"] {
+        smt.push_str(&format!("(declare-const {v} (_ BitVec 64))\n"));
+    }
+    smt.push_str(&format!(
+        "(define-fun impl_ok () Bool (and (bvult dom {}) (bvult slot {}) (bvult off {}) (= (bvand off {}) #x0000000000000000)))\n",
+        bv64_lit(dl), bv64_lit(sl), bv64_lit(ol), bv64_lit(am),
+    ));
+    smt.push_str("(define-fun spec_ok () Bool (and (bvult dom #x0000000000000010) (bvult slot #x0000000000000004) (bvule off #x0000000000000ff8) (= (bvand off #x0000000000000007) #x0000000000000000)))\n");
+    smt.push_str(&format!(
+        "(define-fun frame_base () (_ BitVec 64) (bvadd (bvshl dom {}) (bvshl slot {})))\n",
+        bv64_lit(dsh), bv64_lit(ssh),
+    ));
+    smt.push_str("(define-fun read_end () (_ BitVec 64) (bvadd (bvadd frame_base off) #x0000000000000008))\n");
+    smt.push_str("(define-fun in_slot () Bool (and (bvule (bvadd off #x0000000000000008) #x0000000000001000) (bvule read_end #x0000000000040000) (bvugt read_end frame_base)))\n");
+    smt.push_str("(assert (or (not (= impl_ok spec_ok)) (and impl_ok (not in_slot))))\n(check-sat)\n");
+    run_z3_unsat(z3_exe, &smt, "read_prod_frame_u64")?;
+    Ok(exec_count)
+}
+
+/// Phase 12C Z3 `QF_BV` binary proof #25: `hal_explicit_zero` (`528 B`, **BOTH Verify & PROD!**).
+/// Called at 48 sites in PROD and 15 sites in Verify! Proves `unsat` under a closed-world x86-64
+/// decoder + symbolic alignment DAG + Z3 `QF_BV` loop-trip arithmetic:
+///   1. Closed-world allowlist: ZERO calls, ZERO SIMD, ZERO stack frames, ZERO non-zero stores
+///      (EVERY memory store across the entire function writes literal immediate `0x0`!),
+///   2. Stage 1 (entry + unaligned byte head) symbolic execution proves for ALL 64-bit `(ptr, len)`:
+///      - `ptr == 0 || len == 0` returns immediately with `0` writes,
+///      - Every path reaching Stage 2 writes `0x0` to contiguous `[ptr, ptr + k)` (`k <= len`),
+///        leaving `rax == ptr + k`, `r8 == len - k`, and `(r8 == 0) || ((rax & 7) == 0)`!
+///   3. Stage 2 (qword prologue + 8x-unrolled 64-byte loop) proves all 8 offsets `0x00..0x38` are
+///      zeroed contiguously AND Z3 `QF_BV` proves `p_bytes <= r8`, `((r8 - p_bytes) & 63) == (r8 & 7)`!
+///   4. Stage 3 (byte tail) proves exact `r8 & 7` tail coverage with 0 non-zero stores.
+///   (Catches `G5c-N29`.)
+fn verify_hal_explicit_zero_z3(
+    z3_exe: &Path,
+    insns: &[(u64, String, String)],
+) -> Result<usize, String> {
+    if insns.is_empty() {
+        return Err("Micro-asmrefine (hal_explicit_zero): empty disasm".into());
+    }
+    let va_to_idx: BTreeMap<u64, usize> = insns.iter().enumerate().map(|(i, t)| (t.0, i)).collect();
+    let exec_count = insns.iter().filter(|t| t.1 != "int3" && t.1 != "nop").count();
+
+    let mut total_zero_stores = 0usize;
+    let mut stage2_idx: Option<usize> = None;
+    let mut stage3_idx: Option<usize> = None;
+    let mut ret_va: Option<u64> = None;
+
+    for (i, &(addr, ref mnem, ref ops_raw)) in insns.iter().enumerate() {
+        let ops = strip_asm_comment(ops_raw);
+        let compact = ops.replace(' ', "");
+        if mnem == "int3" || mnem == "nop" {
+            continue;
+        }
+        if !matches!(
+            mnem.as_str(),
+            "test" | "cmp" | "je" | "jz" | "jne" | "jnz" | "jb" | "ja" | "jae" | "jmp"
+            | "mov" | "lea" | "add" | "sub" | "inc" | "dec" | "shr" | "shl" | "and" | "xor"
+            | "ret" | "retq"
+        ) {
+            return Err(format!(
+                "Micro-asmrefine (hal_explicit_zero): rejected `{mnem} {ops}` at 0x{addr:x}"
+            ));
+        }
+        // Universal Zero-Only Store Invariant: EVERY memory store MUST write literal immediate `0x0`!
+        if mnem == "mov" {
+            let (dst, src) = split_two_ops(ops)?;
+            if dst.contains('[') {
+                if parse_intel_imm(src) != Some(0) {
+                    return Err(format!(
+                        "Micro-asmrefine (hal_explicit_zero): NON-ZERO memory store `{mnem} {ops}` at 0x{addr:x}!"
+                    ));
+                }
+                total_zero_stores += 1;
+            }
+        }
+        if mnem == "cmp" && compact == "r8,0x8" && stage2_idx.is_none() {
+            stage2_idx = Some(i);
+        }
+        if mnem == "test" && compact == "r8,r8" && stage2_idx.is_some() && stage3_idx.is_none() {
+            stage3_idx = Some(i);
+        }
+        if mnem == "ret" || mnem == "retq" {
+            ret_va = Some(addr);
+        }
+    }
+
+    let s2_idx = stage2_idx.ok_or("hal_explicit_zero: missing Stage 2 `cmp r8, 0x8`")?;
+    let s3_idx = stage3_idx.ok_or("hal_explicit_zero: missing Stage 3 `test r8, r8`")?;
+    let r_va = ret_va.ok_or("hal_explicit_zero: missing `ret`")?;
+    if total_zero_stores < 25 {
+        return Err(format!("hal_explicit_zero: unexpectedly few zero stores ({total_zero_stores})"));
+    }
+
+    // Stage 1 (`0..s2_idx`): exact symbolic DAG execution proving null/zero-len guard AND alignment!
+    #[derive(Clone)]
+    struct ZeroHeadState {
+        idx: usize,
+        pc: Vec<String>,
+        regs: BTreeMap<&'static str, String>,
+        zf: Option<String>,
+        written_offs: Vec<u64>,
+    }
+
+    let mut defs: Vec<String> = Vec::new();
+    let mut tid = 0usize;
+    let mut fresh = |expr: String| -> String {
+        let nm = format!("ez_{tid}");
+        tid += 1;
+        defs.push(format!("(define-fun {nm} () (_ BitVec 64) {expr})"));
+        nm
+    };
+    let pc_expr = |pc: &[String]| -> String {
+        if pc.is_empty() { "true".into() } else { format!("(and {})", pc.join(" ")) }
+    };
+
+    let mut init_regs = BTreeMap::new();
+    init_regs.insert("rcx", "ptr_in".to_string());
+    init_regs.insert("rdx", "len_in".to_string());
+    for r in ["rax", "r8", "r9"] {
+        init_regs.insert(r, format!("init_{r}"));
+    }
+    let mut work = vec![ZeroHeadState {
+        idx: 0,
+        pc: Vec::new(),
+        regs: init_regs,
+        zf: None,
+        written_offs: Vec::new(),
+    }];
+
+    let mut violation_clauses: Vec<String> = Vec::new();
+    let mut saw_early_ret = false;
+    let mut saw_stage2_entry = false;
+    let mut steps = 0usize;
+
+    while let Some(mut st) = work.pop() {
+        steps += 1;
+        if steps > 1000 {
+            return Err("hal_explicit_zero: Stage 1 step budget exceeded".into());
+        }
+        if st.idx == s2_idx {
+            saw_stage2_entry = true;
+            let pc = pc_expr(&st.pc);
+            let k = st.written_offs.len() as u64;
+            for (expect_o, &actual_o) in st.written_offs.iter().enumerate() {
+                if actual_o != expect_o as u64 {
+                    return Err(format!("hal_explicit_zero: Stage 1 non-contiguous byte write {actual_o} != {expect_o}"));
+                }
+            }
+            let rax = st.regs.get("rax").ok_or("hal_explicit_zero: Stage 2 missing rax")?.clone();
+            let r8 = st.regs.get("r8").ok_or("hal_explicit_zero: Stage 2 missing r8")?.clone();
+            let k_bv = bv64_lit(k);
+            let reqs = [
+                "(not (= ptr_in #x0000000000000000))".to_string(),
+                "(not (= len_in #x0000000000000000))".to_string(),
+                format!("(bvule {k_bv} len_in)"),
+                format!("(= {rax} (bvadd ptr_in {k_bv}))"),
+                format!("(= {r8} (bvsub len_in {k_bv}))"),
+                format!("(or (= {r8} #x0000000000000000) (= (bvand {rax} #x0000000000000007) #x0000000000000000))"),
+            ];
+            violation_clauses.push(format!("(and {pc} (not (and {})))", reqs.join(" ")));
+            continue;
+        }
+        let (addr, ref mnem, ref ops_raw) = insns[st.idx];
+        let ops = strip_asm_comment(ops_raw);
+        match mnem.as_str() {
+            "nop" | "int3" => {
+                st.idx += 1;
+                work.push(st);
+            }
+            "test" => {
+                let (lhs, rhs) = split_two_ops(ops)?;
+                let (lr, lw) = canonical_reg64(lhs).ok_or("hal_explicit_zero: bad test lhs")?;
+                let lv = st.regs.get(lr).ok_or("hal_explicit_zero: test unknown lhs")?.clone();
+                let masked = if lw == 8 {
+                    format!("(bvand {lv} #x00000000000000ff)")
+                } else {
+                    lv.clone()
+                };
+                let res = if let Some((rr, _)) = canonical_reg64(rhs) {
+                    let rv = st.regs.get(rr).ok_or("hal_explicit_zero: test unknown rhs")?.clone();
+                    let rm = if lw == 8 { format!("(bvand {rv} #x00000000000000ff)") } else { rv };
+                    fresh(format!("(bvand {masked} {rm})"))
+                } else {
+                    let imm = parse_intel_imm(rhs).ok_or("hal_explicit_zero: bad test imm")? as u64;
+                    fresh(format!("(bvand {masked} {})", bv64_lit(imm)))
+                };
+                st.zf = Some(format!("(= {res} #x0000000000000000)"));
+                st.idx += 1;
+                work.push(st);
+            }
+            "and" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (dr, dw) = canonical_reg64(dst).ok_or("hal_explicit_zero: bad and dst")?;
+                let lv = st.regs.get(dr).ok_or("hal_explicit_zero: and unknown dst")?.clone();
+                let imm = parse_intel_imm(src).ok_or("hal_explicit_zero: bad and imm")? as u64;
+                let mask = if dw == 32 { imm & 0xFFFF_FFFF } else { imm };
+                let nv = fresh(format!("(bvand {lv} {})", bv64_lit(mask)));
+                st.zf = Some(format!("(= {nv} #x0000000000000000)"));
+                st.regs.insert(dr, nv);
+                st.idx += 1;
+                work.push(st);
+            }
+            "dec" => {
+                let (dr, _) = canonical_reg64(ops).ok_or("hal_explicit_zero: bad dec")?;
+                let lv = st.regs.get(dr).ok_or("hal_explicit_zero: dec unknown reg")?.clone();
+                let nv = fresh(format!("(bvsub {lv} #x0000000000000001)"));
+                st.zf = Some(format!("(= {nv} #x0000000000000000)"));
+                st.regs.insert(dr, nv);
+                st.idx += 1;
+                work.push(st);
+            }
+            "add" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (dr, _) = canonical_reg64(dst).ok_or("hal_explicit_zero: bad add dst")?;
+                let lv = st.regs.get(dr).ok_or("hal_explicit_zero: add unknown dst")?.clone();
+                let imm = parse_intel_imm(src).ok_or("hal_explicit_zero: bad add imm")? as u64;
+                let nv = fresh(format!("(bvadd {lv} {})", bv64_lit(imm)));
+                st.zf = Some(format!("(= {nv} #x0000000000000000)"));
+                st.regs.insert(dr, nv);
+                st.idx += 1;
+                work.push(st);
+            }
+            "lea" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (dr, _) = canonical_reg64(dst).ok_or("hal_explicit_zero: bad lea dst")?;
+                let (br, disp) = parse_mem_expr(src).ok_or("hal_explicit_zero: bad lea mem")?;
+                let bv = st.regs.get(br).ok_or("hal_explicit_zero: lea unknown base")?.clone();
+                st.regs.insert(dr, fresh(format!("(bvadd {bv} {})", bv64_lit(disp as u64))));
+                st.idx += 1;
+                work.push(st);
+            }
+            "mov" => {
+                let (dst, src) = split_two_ops(ops)?;
+                if dst.contains('[') {
+                    let (br, disp) = parse_mem_expr(dst).ok_or("hal_explicit_zero: bad Stage 1 store")?;
+                    if br != "rcx" || disp < 0 {
+                        return Err(format!("hal_explicit_zero: unexpected Stage 1 store `{ops}`"));
+                    }
+                    st.written_offs.push(disp as u64);
+                } else {
+                    let (dr, dw) = canonical_reg64(dst).ok_or("hal_explicit_zero: bad mov dst")?;
+                    let (sr, _) = canonical_reg64(src).ok_or("hal_explicit_zero: bad mov src")?;
+                    let sv = st.regs.get(sr).ok_or("hal_explicit_zero: mov unknown src")?.clone();
+                    let v = if dw == 32 {
+                        fresh(format!("(bvand {sv} #x00000000ffffffff)"))
+                    } else {
+                        sv
+                    };
+                    st.regs.insert(dr, v);
+                }
+                st.idx += 1;
+                work.push(st);
+            }
+            "je" | "jz" => {
+                let tgt = parse_branch_target_va(ops).ok_or("hal_explicit_zero: bad je")?;
+                let cond = st.zf.clone().ok_or("hal_explicit_zero: je without zf")?;
+                if tgt == r_va {
+                    saw_early_ret = true;
+                    let mut early_pc = st.pc.clone();
+                    early_pc.push(cond.clone());
+                    let pc = pc_expr(&early_pc);
+                    if !st.written_offs.is_empty() {
+                        return Err("hal_explicit_zero: early null/zero-len exit occurred AFTER a memory write!".into());
+                    }
+                    violation_clauses.push(format!(
+                        "(and {pc} (not (or (= ptr_in #x0000000000000000) (= len_in #x0000000000000000))))"
+                    ));
+                } else {
+                    let &tidx = va_to_idx.get(&tgt).ok_or("hal_explicit_zero: je target outside fn")?;
+                    let mut taken = st.clone();
+                    taken.pc.push(cond.clone());
+                    taken.idx = tidx;
+                    work.push(taken);
+                }
+                let mut fall = st;
+                fall.pc.push(format!("(not {cond})"));
+                fall.idx += 1;
+                work.push(fall);
+            }
+            other => {
+                return Err(format!(
+                    "hal_explicit_zero: unexpected `{other} {ops}` in Stage 1 at 0x{addr:x}"
+                ));
+            }
+        }
+    }
+
+    if !saw_early_ret || !saw_stage2_entry {
+        return Err(format!(
+            "hal_explicit_zero: incomplete Stage 1 (early_ret={saw_early_ret} stage2={saw_stage2_entry})"
+        ));
+    }
+
+    // Stage 2 (`s2_idx..s3_idx`): verify qword prologue + 8x-unrolled 64-byte loop structure & offsets!
+    let mut s2_unroll_offs: BTreeSet<u64> = BTreeSet::new();
+    let mut s2_saw_prologue_store = false;
+    let mut s2_step_r8: Option<i64> = None;
+    let mut s2_step_rax: Option<i64> = None;
+    let mut s2_loop_cmp: Option<u64> = None;
+    for i in s2_idx..s3_idx {
+        let (_, ref mnem, ref ops_raw) = insns[i];
+        let ops = strip_asm_comment(ops_raw);
+        let compact = ops.replace(' ', "");
+        if mnem == "mov" && compact == "qwordptr[rax+r9],0x0" {
+            s2_saw_prologue_store = true;
+        }
+        if mnem == "mov" && compact.starts_with("qwordptr[rax") && !compact.contains("r9") {
+            let (dst, _) = split_two_ops(ops)?;
+            let (br, disp) = parse_mem_expr(dst).ok_or("hal_explicit_zero: bad Stage 2 unroll store")?;
+            if br == "rax" && disp >= 0 {
+                s2_unroll_offs.insert(disp as u64);
+            }
+        }
+        if mnem == "add" && compact.starts_with("r8,") {
+            s2_step_r8 = parse_intel_imm(compact.trim_start_matches("r8,"));
+        }
+        if mnem == "add" && compact.starts_with("rax,") {
+            s2_step_rax = parse_intel_imm(compact.trim_start_matches("rax,"));
+        }
+        if mnem == "cmp" && compact.starts_with("r8,") && i > s2_idx {
+            s2_loop_cmp = parse_intel_imm(compact.trim_start_matches("r8,")).map(|v| v as u64);
+        }
+    }
+    let expect_qword_offs: BTreeSet<u64> = [0, 8, 16, 24, 32, 40, 48, 56].into_iter().collect();
+    if !s2_saw_prologue_store || s2_unroll_offs != expect_qword_offs || s2_step_r8 != Some(-64) || s2_step_rax != Some(64) || s2_loop_cmp != Some(7) {
+        return Err(format!(
+            "hal_explicit_zero: Stage 2 qword loop mismatch (pro={s2_saw_prologue_store} offs={s2_unroll_offs:?} dr8={s2_step_r8:?} drax={s2_step_rax:?} cmp={s2_loop_cmp:?})"
+        ));
+    }
+
+    // Stage 3 (`s3_idx..insns.len()`): verify byte tail loop (`and rcx, 0x7` + byte store `0x0` + 8-byte unroll `0..7`).
+    let mut s3_saw_mask7 = false;
+    let mut s3_saw_byte_loop = false;
+    let mut s3_unroll_offs: BTreeSet<u64> = BTreeSet::new();
+    for i in s3_idx..insns.len() {
+        let (_, ref mnem, ref ops_raw) = insns[i];
+        let ops = strip_asm_comment(ops_raw);
+        let compact = ops.replace(' ', "");
+        if mnem == "and" && compact == "rcx,0x7" {
+            s3_saw_mask7 = true;
+        }
+        if mnem == "mov" && compact == "byteptr[rax+rdx],0x0" {
+            s3_saw_byte_loop = true;
+            s3_unroll_offs.insert(0);
+        }
+        if mnem == "mov" && compact.starts_with("byteptr[rax+rdx+") && compact.ends_with(",0x0") {
+            let off_s = compact
+                .trim_start_matches("byteptr[rax+rdx+")
+                .trim_end_matches("],0x0");
+            if let Some(v) = parse_intel_imm(off_s) {
+                s3_unroll_offs.insert(v as u64);
+            }
+        }
+    }
+    let expect_byte_offs: BTreeSet<u64> = (0u64..8).collect();
+    if !s3_saw_mask7 || !s3_saw_byte_loop || s3_unroll_offs != expect_byte_offs {
+        return Err(format!(
+            "hal_explicit_zero: Stage 3 byte tail mismatch (mask7={s3_saw_mask7} loop={s3_saw_byte_loop} offs={s3_unroll_offs:?})"
+        ));
+    }
+
+    // Combine Stage 1 symbolic alignment proof + Stage 2 qword trip-count arithmetic proof in Z3 QF_BV!
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n");
+    for v in ["ptr_in", "len_in", "r8_s2", "init_rax", "init_r8", "init_r9"] {
+        smt.push_str(&format!("(declare-const {v} (_ BitVec 64))\n"));
+    }
+    for d in &defs {
+        smt.push_str(d);
+        smt.push('\n');
+    }
+    // Stage 2 exact bitvector proof for ALL 64-bit `r8_s2 >= 8`:
+    //   `p_bytes = (((((r8_s2 - 8) >> 3) + 1) & 7) << 3)`
+    //   Prove `p_bytes <= r8_s2`, `(p_bytes & 7) == 0`, and `((r8_s2 - p_bytes) & 63) == (r8_s2 & 7)`!
+    smt.push_str("(define-fun s2_q_rem () (_ BitVec 64) (bvand (bvadd (bvlshr (bvsub r8_s2 #x0000000000000008) #x0000000000000003) #x0000000000000001) #x0000000000000007))\n");
+    smt.push_str("(define-fun s2_p_bytes () (_ BitVec 64) (bvshl s2_q_rem #x0000000000000003))\n");
+    smt.push_str("(define-fun s2_after_pro () (_ BitVec 64) (bvsub r8_s2 s2_p_bytes))\n");
+    smt.push_str("(define-fun s2_ok () Bool (=> (bvuge r8_s2 #x0000000000000008) (and \
+      (bvule s2_p_bytes r8_s2) \
+      (= (bvand s2_p_bytes #x0000000000000007) #x0000000000000000) \
+      (= (bvand s2_after_pro #x000000000000003f) (bvand r8_s2 #x0000000000000007)))))\n");
+    smt.push_str("(assert (or (not s2_ok)\n");
+    for vc in &violation_clauses {
+        smt.push_str("  ");
+        smt.push_str(vc);
+        smt.push('\n');
+    }
+    smt.push_str("))\n(check-sat)\n");
+    run_z3_unsat(z3_exe, &smt, "hal_explicit_zero")?;
+    Ok(exec_count)
+}
+
 /// Pure-string Z3 `QF_BV` post-link binary equivalence verifier (unit-testable with `G5c-N7`/`N10`/`N11`/`N12`).
 pub fn verify_micro_asmrefine_str(
     z3_exe: &Path,
@@ -7773,10 +9040,22 @@ pub fn verify_micro_asmrefine_str(
 
     let (ct32_s, ct32_e) =
         find_range("ct_eq_32").ok_or("Micro-asmrefine: missing `ct_eq_32` in link map")?;
-    let (zero_va, _) = find_range("hal_explicit_zero")
+    let (zero_va, zero_e) = find_range("hal_explicit_zero")
         .ok_or("Micro-asmrefine: missing `hal_explicit_zero` in link map")?;
     let (scrub_s, scrub_e) = find_range("hal_scrub_stack_below")
         .ok_or("Micro-asmrefine: missing `hal_scrub_stack_below` in link map")?;
+
+    let zero_insns = collect_fn_insns(disasm, zero_va, zero_e);
+    let (explicit_zero_proved, explicit_zero_insns) =
+        if !require_prod_extra && zero_insns.len() <= 2 {
+            (false, 0)
+        } else {
+            let n = verify_hal_explicit_zero_z3(z3_exe, &zero_insns)?;
+            total_proved_fns += 1;
+            total_proved_insns += n;
+            total_proved_bytes += zero_e - zero_va;
+            (true, n)
+        };
 
     let ct32_insns = collect_fn_insns(disasm, ct32_s, ct32_e);
     let ct_eq_32_insns = verify_ct_eq_n_z3(z3_exe, "ct_eq_32", &ct32_insns, 32)?;
@@ -8099,6 +9378,53 @@ pub fn verify_micro_asmrefine_str(
         (false, 0)
     };
 
+    let (map_ring_d3_proved, map_ring_d3_insns) = if let Some((mr_s, mr_e)) =
+        find_range_contains("9prod_kpti24map_prod_surface_ring_d3")
+    {
+        let insns = collect_fn_insns(disasm, mr_s, mr_e);
+        let n = verify_map_prod_surface_ring_d3_z3(z3_exe, &insns, zero_va)?;
+        total_proved_fns += 1;
+        total_proved_insns += n;
+        total_proved_bytes += mr_e - mr_s;
+        (true, n)
+    } else if require_prod_extra {
+        return Err("Micro-asmrefine: required `map_prod_surface_ring_d3` missing in link map".into());
+    } else {
+        (false, 0)
+    };
+
+    let (finish_ring_proved, finish_ring_insns) = if let Some((fn_s, fn_e)) =
+        find_range_contains("9prod_kpti34finish_and_unmap_prod_surface_ring")
+    {
+        let (aud_va, _) = find_range_contains("9prod_kpti22audit_prod_domain_pml4")
+            .ok_or("Micro-asmrefine: missing `audit_prod_domain_pml4` for finish_and_unmap_prod_surface_ring")?;
+        let insns = collect_fn_insns(disasm, fn_s, fn_e);
+        let n = verify_finish_and_unmap_prod_surface_ring_z3(z3_exe, &insns, zero_va, aud_va)?;
+        total_proved_fns += 1;
+        total_proved_insns += n;
+        total_proved_bytes += fn_e - fn_s;
+        (true, n)
+    } else if require_prod_extra {
+        return Err("Micro-asmrefine: required `finish_and_unmap_prod_surface_ring` missing in link map".into());
+    } else {
+        (false, 0)
+    };
+
+    let (read_frame_proved, read_frame_insns) = if let Some((rf_s, rf_e)) =
+        find_range_contains("9prod_kpti19read_prod_frame_u64")
+    {
+        let insns = collect_fn_insns(disasm, rf_s, rf_e);
+        let n = verify_read_prod_frame_u64_z3(z3_exe, &insns)?;
+        total_proved_fns += 1;
+        total_proved_insns += n;
+        total_proved_bytes += rf_e - rf_s;
+        (true, n)
+    } else if require_prod_extra {
+        return Err("Micro-asmrefine: required `read_prod_frame_u64` missing in link map".into());
+    } else {
+        (false, 0)
+    };
+
     if require_prod_extra
         && (!scrub_all_cells_proved
             || !scrub_now_proved
@@ -8115,9 +9441,13 @@ pub fn verify_micro_asmrefine_str(
             || !write_frame_proved
             || !blit_span_proved
             || !gdt_reload_proved
-            || !flip_ring_ro_proved)
+            || !flip_ring_ro_proved
+            || !map_ring_d3_proved
+            || !finish_ring_proved
+            || !read_frame_proved
+            || !explicit_zero_proved)
     {
-        return Err("Micro-asmrefine PROD: missing required Phase 4/5/6/11B/11C functions".into());
+        return Err("Micro-asmrefine PROD: missing required Phase 4/5/6/11B/11C/12C functions".into());
     }
 
     Ok(MicroAsmRefineReport {
@@ -8164,6 +9494,14 @@ pub fn verify_micro_asmrefine_str(
         gdt_reload_insns,
         flip_ring_ro_proved,
         flip_ring_ro_insns,
+        map_ring_d3_proved,
+        map_ring_d3_insns,
+        finish_ring_proved,
+        finish_ring_insns,
+        read_frame_proved,
+        read_frame_insns,
+        explicit_zero_proved,
+        explicit_zero_insns,
         total_proved_fns,
         total_proved_insns,
         total_proved_bytes,

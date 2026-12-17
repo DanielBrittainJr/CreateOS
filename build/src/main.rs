@@ -2406,23 +2406,25 @@ fn run_pipeline_inner(
 
     let verify_asmref = verify_micro_asmrefine(lock, &efi_out, &map_out, false)?;
     let verify_asmref_ok = verify_asmref.ct_eq_32_proved
+        && verify_asmref.explicit_zero_proved
         && verify_asmref.scrub_stack_proved
         && verify_asmref.scrub_all_cells_proved
         && verify_asmref.scrub_now_proved
         && verify_asmref.verify_passphrase_proved
         && verify_asmref.apply_t8_proved
         && verify_asmref.gdt_reload_proved
-        && verify_asmref.total_proved_fns == 7;
+        && verify_asmref.total_proved_fns == 8;
     run_gated(&mut supplemental, verify_asmref_ok)?;
     if !verify_asmref_ok {
         return Err(format!("FAIL Verify Micro-asmrefine: {verify_asmref:?}"));
     }
     println!(
-        "PASS [Micro-asmrefine verify] Z3 QF_BV unsat ({}/7 fns, {} insns, {}B): ct_eq_32={}, scrub_stack={} ({}B), scrub_all={}, scrub_now={}, verify_pass={}, apply_t8={}, gdt_reload={} ({}ms).",
+        "PASS [Micro-asmrefine verify] Z3 QF_BV unsat ({}/8 fns, {} insns, {}B): ct_eq_32={}, explicit_zero={}, scrub_stack={} ({}B), scrub_all={}, scrub_now={}, verify_pass={}, apply_t8={}, gdt_reload={} ({}ms).",
         verify_asmref.total_proved_fns,
         verify_asmref.total_proved_insns,
         verify_asmref.total_proved_bytes,
         verify_asmref.ct_eq_32_insns,
+        verify_asmref.explicit_zero_insns,
         verify_asmref.scrub_stack_insns,
         verify_asmref.scrub_stack_bytes,
         verify_asmref.scrub_all_cells_insns,
@@ -2530,6 +2532,7 @@ fn run_pipeline_inner(
     let prod_asmref = verify_micro_asmrefine(lock, &prod_efi_out, &prod_map_out, true)?;
     let prod_asmref_ok = prod_asmref.ct_eq_32_proved
         && prod_asmref.ct_eq_16_proved
+        && prod_asmref.explicit_zero_proved
         && prod_asmref.scrub_stack_proved
         && prod_asmref.scrub_all_cells_proved
         && prod_asmref.scrub_now_proved
@@ -2549,18 +2552,22 @@ fn run_pipeline_inner(
         && prod_asmref.blit_span_proved
         && prod_asmref.gdt_reload_proved
         && prod_asmref.flip_ring_ro_proved
-        && prod_asmref.total_proved_fns == 21;
+        && prod_asmref.map_ring_d3_proved
+        && prod_asmref.finish_ring_proved
+        && prod_asmref.read_frame_proved
+        && prod_asmref.total_proved_fns == 25;
     run_gated(&mut prod_gate, prod_asmref_ok)?;
     if !prod_asmref_ok {
         return Err(format!("FAIL Prod Micro-asmrefine: {prod_asmref:?}"));
     }
     println!(
-        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/21 fns, {} insns, {}B): ct32={}, ct16={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={}, run_dom={}, wr_frame={}, blit_span={}, gdt_reload={}, flip_ring={} ({}ms).",
+        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/25 fns, {} insns, {}B): ct32={}, ct16={}, explicit_zero={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={}, run_dom={}, wr_frame={}, rd_frame={}, blit_span={}, gdt_reload={}, map_ring={}, flip_ring={}, finish_ring={} ({}ms).",
         prod_asmref.total_proved_fns,
         prod_asmref.total_proved_insns,
         prod_asmref.total_proved_bytes,
         prod_asmref.ct_eq_32_insns,
         prod_asmref.ct_eq_16_insns,
+        prod_asmref.explicit_zero_insns,
         prod_asmref.scrub_stack_insns,
         prod_asmref.scrub_stack_bytes,
         prod_asmref.scrub_all_cells_insns,
@@ -2578,9 +2585,12 @@ fn run_pipeline_inner(
         prod_asmref.stage_domain_insns,
         prod_asmref.run_domain_insns,
         prod_asmref.write_frame_insns,
+        prod_asmref.read_frame_insns,
         prod_asmref.blit_span_insns,
         prod_asmref.gdt_reload_insns,
+        prod_asmref.map_ring_d3_insns,
         prod_asmref.flip_ring_ro_insns,
+        prod_asmref.finish_ring_insns,
         prod_asmref.elapsed_ms
     );
 

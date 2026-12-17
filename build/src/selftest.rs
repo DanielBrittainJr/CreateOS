@@ -939,7 +939,7 @@ const CANARIES: [Canary; 108] = [
     },
     Canary {
         name: "P12B-N1", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20"], scope: None,
-        target: "validate_vault_filename_pure", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        target: "validate_vault_filename_pure", diagnostic: "invariant not satisfied", auxiliary: 1,
         edits: &[("validate_vault_filename_pure", "|| b == 0x2Du8;", "|| b == 0x2Du8 || b == 0x2Fu8;")],
     },
 ];
@@ -3282,6 +3282,375 @@ fn run_temp_tests(
             return Err("FAIL [G5c-N25b Micro-asmrefine]: writable U_RW shared ring PTE in flip_prod_surface_ring_ro was NOT caught by Z3!".into());
         }
         println!("  PASS [Micro-asmrefine G5c-N25a/N25b] Z3 QF_BV proved 12-page flip_prod_surface_ring_ro unsat and rejected Dom6 WM leak & writable U_RW shared ring PTE.");
+
+        // Phase 12C Z3 `QF_BV` `Micro-asmrefine` positive + negative controls (`G5c-N26`, `G5c-N27a/b`, `G5c-N28`, `G5c-N29`)!
+        let mref_p12c_map = concat!(
+            "Preferred load address is 0000000140000000\n",
+            " 0001:00001100       hal_scrub_stack_below      0000000140001100 f\n",
+            " 0001:00001200       ct_eq_32                   0000000140001200 f\n",
+            " 0001:00001300       ct_eq_16                   0000000140001300 f\n",
+            " 0001:00001400       stub_1400                  0000000140001400 f\n",
+            " 0001:0000dd60       hal_explicit_zero          000000014000ed60 f\n",
+            " 0001:0000df70       stub_ef70                  000000014000ef70 f\n",
+            " 0001:00020570       _RNvNtCs0_10kernel_hal9prod_kpti19read_prod_frame_u64 0000000140021570 f\n",
+            " 0001:000205c0       stub_215c0                 00000001400215c0 f\n",
+            " 0001:00020940       _RNvNtCs0_10kernel_hal9prod_kpti22audit_prod_domain_pml4 0000000140021940 f\n",
+            " 0001:00020950       stub_21950                 0000000140021950 f\n",
+            " 0001:00020d00       _RNvNtCs0_10kernel_hal9prod_kpti24map_prod_surface_ring_d3 0000000140021d00 f\n",
+            " 0001:00020e80       stub_21e80                 0000000140021e80 f\n",
+            " 0001:00021bc0       _RNvNtCs0_10kernel_hal9prod_kpti34finish_and_unmap_prod_surface_ring 0000000140022bc0 f\n",
+            " 0001:00021cf0       end_sentinel               0000000140022cf0 f\n",
+        );
+        let mref_p12c_base = mref_clean_disasm
+            .replace("  140001000: c3\tret\n", "")
+            .replace("call\t0x140001000", "call\t0x14000ed60");
+        let mref_p12c_full = format!(
+            "{mref_p12c_base}\
+              14000ed60: 48 85 c9\ttest\trcx, rcx\n\
+              14000ed63: 0f 84 f7 01 00 00\tje\t0x14000ef60\n\
+              14000ed69: 48 85 d2\ttest\trdx, rdx\n\
+              14000ed6c: 0f 84 ee 01 00 00\tje\t0x14000ef60\n\
+              14000ed72: f6 c1 07\ttest\tcl, 0x7\n\
+              14000ed75: 0f 84 d4 00 00 00\tje\t0x14000ee4f\n\
+              14000ed7b: c6 01 00\tmov\tbyte ptr [rcx], 0x0\n\
+              14000ed7e: 48 8d 41 01\tlea\trax, [rcx + 0x1]\n\
+              14000ed82: 49 89 d0\tmov\tr8, rdx\n\
+              14000ed85: 49 ff c8\tdec\tr8\n\
+              14000ed88: 0f 84 c7 00 00 00\tje\t0x14000ee55\n\
+              14000ed8e: 41 89 c1\tmov\tr9d, eax\n\
+              14000ed91: 41 83 e1 07\tand\tr9d, 0x7\n\
+              14000ed95: 0f 84 ba 00 00 00\tje\t0x14000ee55\n\
+              14000ed9b: c6 41 01 00\tmov\tbyte ptr [rcx + 0x1], 0x0\n\
+              14000ed9f: 48 8d 41 02\tlea\trax, [rcx + 0x2]\n\
+              14000eda3: 49 89 d0\tmov\tr8, rdx\n\
+              14000eda6: 49 83 c0 fe\tadd\tr8, -0x2\n\
+              14000edaa: 0f 84 a5 00 00 00\tje\t0x14000ee55\n\
+              14000edb0: 41 89 c1\tmov\tr9d, eax\n\
+              14000edb3: 41 83 e1 07\tand\tr9d, 0x7\n\
+              14000edb7: 0f 84 98 00 00 00\tje\t0x14000ee55\n\
+              14000edbd: c6 41 02 00\tmov\tbyte ptr [rcx + 0x2], 0x0\n\
+              14000edc1: 48 8d 41 03\tlea\trax, [rcx + 0x3]\n\
+              14000edc5: 49 89 d0\tmov\tr8, rdx\n\
+              14000edc8: 49 83 c0 fd\tadd\tr8, -0x3\n\
+              14000edcc: 0f 84 83 00 00 00\tje\t0x14000ee55\n\
+              14000edd2: 41 89 c1\tmov\tr9d, eax\n\
+              14000edd5: 41 83 e1 07\tand\tr9d, 0x7\n\
+              14000edd9: 74 7a\tje\t0x14000ee55\n\
+              14000eddb: c6 41 03 00\tmov\tbyte ptr [rcx + 0x3], 0x0\n\
+              14000eddf: 48 8d 41 04\tlea\trax, [rcx + 0x4]\n\
+              14000ede3: 49 89 d0\tmov\tr8, rdx\n\
+              14000ede6: 49 83 c0 fc\tadd\tr8, -0x4\n\
+              14000edea: 74 69\tje\t0x14000ee55\n\
+              14000edec: 41 89 c1\tmov\tr9d, eax\n\
+              14000edef: 41 83 e1 07\tand\tr9d, 0x7\n\
+              14000edf3: 74 60\tje\t0x14000ee55\n\
+              14000edf5: c6 41 04 00\tmov\tbyte ptr [rcx + 0x4], 0x0\n\
+              14000edf9: 48 8d 41 05\tlea\trax, [rcx + 0x5]\n\
+              14000edfd: 49 89 d0\tmov\tr8, rdx\n\
+              14000ee00: 49 83 c0 fb\tadd\tr8, -0x5\n\
+              14000ee04: 74 4f\tje\t0x14000ee55\n\
+              14000ee06: 41 89 c1\tmov\tr9d, eax\n\
+              14000ee09: 41 83 e1 07\tand\tr9d, 0x7\n\
+              14000ee0d: 74 46\tje\t0x14000ee55\n\
+              14000ee0f: c6 41 05 00\tmov\tbyte ptr [rcx + 0x5], 0x0\n\
+              14000ee13: 48 8d 41 06\tlea\trax, [rcx + 0x6]\n\
+              14000ee17: 49 89 d0\tmov\tr8, rdx\n\
+              14000ee1a: 49 83 c0 fa\tadd\tr8, -0x6\n\
+              14000ee1e: 74 35\tje\t0x14000ee55\n\
+              14000ee20: 41 89 c1\tmov\tr9d, eax\n\
+              14000ee23: 41 83 e1 07\tand\tr9d, 0x7\n\
+              14000ee27: 74 2c\tje\t0x14000ee55\n\
+              14000ee29: c6 41 06 00\tmov\tbyte ptr [rcx + 0x6], 0x0\n\
+              14000ee2d: 48 8d 41 07\tlea\trax, [rcx + 0x7]\n\
+              14000ee31: 49 89 d0\tmov\tr8, rdx\n\
+              14000ee34: 49 83 c0 f9\tadd\tr8, -0x7\n\
+              14000ee38: 74 1b\tje\t0x14000ee55\n\
+              14000ee3a: 41 89 c1\tmov\tr9d, eax\n\
+              14000ee3d: 41 83 e1 07\tand\tr9d, 0x7\n\
+              14000ee41: 74 12\tje\t0x14000ee55\n\
+              14000ee43: c6 41 07 00\tmov\tbyte ptr [rcx + 0x7], 0x0\n\
+              14000ee47: 48 83 c2 f8\tadd\trdx, -0x8\n\
+              14000ee4b: 48 83 c1 08\tadd\trcx, 0x8\n\
+              14000ee4f: 49 89 d0\tmov\tr8, rdx\n\
+              14000ee52: 48 89 c8\tmov\trax, rcx\n\
+              14000ee55: 49 83 f8 08\tcmp\tr8, 0x8\n\
+              14000ee59: 0f 82 8e 00 00 00\tjb\t0x14000eeed\n\
+              14000ee5f: 49 8d 48 f8\tlea\trcx, [r8 - 0x8]\n\
+              14000ee63: 89 ca\tmov\tedx, ecx\n\
+              14000ee65: c1 ea 03\tshr\tedx, 0x3\n\
+              14000ee68: ff c2\tinc\tedx\n\
+              14000ee6a: 83 e2 07\tand\tedx, 0x7\n\
+              14000ee6d: 74 28\tje\t0x14000ee97\n\
+              14000ee6f: c1 e2 03\tshl\tedx, 0x3\n\
+              14000ee72: 45 31 c9\txor\tr9d, r9d\n\
+              14000ee80: 4a c7 04 08 00 00 00 00\tmov\tqword ptr [rax + r9], 0x0\n\
+              14000ee88: 49 83 c1 08\tadd\tr9, 0x8\n\
+              14000ee8c: 4c 39 ca\tcmp\trdx, r9\n\
+              14000ee8f: 75 ef\tjne\t0x14000ee80\n\
+              14000ee91: 4c 01 c8\tadd\trax, r9\n\
+              14000ee94: 4d 29 c8\tsub\tr8, r9\n\
+              14000ee97: 48 83 f9 38\tcmp\trcx, 0x38\n\
+              14000ee9b: 72 50\tjb\t0x14000eeed\n\
+              14000eea0: 48 c7 00 00 00 00 00\tmov\tqword ptr [rax], 0x0\n\
+              14000eea7: 48 c7 40 08 00 00 00 00\tmov\tqword ptr [rax + 0x8], 0x0\n\
+              14000eeaf: 48 c7 40 10 00 00 00 00\tmov\tqword ptr [rax + 0x10], 0x0\n\
+              14000eeb7: 48 c7 40 18 00 00 00 00\tmov\tqword ptr [rax + 0x18], 0x0\n\
+              14000eebf: 48 c7 40 20 00 00 00 00\tmov\tqword ptr [rax + 0x20], 0x0\n\
+              14000eec7: 48 c7 40 28 00 00 00 00\tmov\tqword ptr [rax + 0x28], 0x0\n\
+              14000eecf: 48 c7 40 30 00 00 00 00\tmov\tqword ptr [rax + 0x30], 0x0\n\
+              14000eed7: 48 c7 40 38 00 00 00 00\tmov\tqword ptr [rax + 0x38], 0x0\n\
+              14000eedf: 49 83 c0 c0\tadd\tr8, -0x40\n\
+              14000eee3: 48 83 c0 40\tadd\trax, 0x40\n\
+              14000eee7: 49 83 f8 07\tcmp\tr8, 0x7\n\
+              14000eeeb: 77 b3\tja\t0x14000eea0\n\
+              14000eeed: 4d 85 c0\ttest\tr8, r8\n\
+              14000eef0: 74 6e\tje\t0x14000ef60\n\
+              14000eef2: 4c 89 c1\tmov\trcx, r8\n\
+              14000eef5: 48 83 e1 07\tand\trcx, 0x7\n\
+              14000eef9: 74 22\tje\t0x14000ef1d\n\
+              14000eefb: 31 d2\txor\tedx, edx\n\
+              14000ef00: c6 04 10 00\tmov\tbyte ptr [rax + rdx], 0x0\n\
+              14000ef04: 48 ff c2\tinc\trdx\n\
+              14000ef07: 48 39 d1\tcmp\trcx, rdx\n\
+              14000ef0a: 75 f4\tjne\t0x14000ef00\n\
+              14000ef0c: 48 01 d0\tadd\trax, rdx\n\
+              14000ef0f: 4c 89 c1\tmov\trcx, r8\n\
+              14000ef12: 48 29 d1\tsub\trcx, rdx\n\
+              14000ef15: 49 83 f8 08\tcmp\tr8, 0x8\n\
+              14000ef19: 73 0b\tjae\t0x14000ef26\n\
+              14000ef1b: eb 43\tjmp\t0x14000ef60\n\
+              14000ef1d: 4c 89 c1\tmov\trcx, r8\n\
+              14000ef20: 49 83 f8 08\tcmp\tr8, 0x8\n\
+              14000ef24: 72 3a\tjb\t0x14000ef60\n\
+              14000ef26: 31 d2\txor\tedx, edx\n\
+              14000ef30: c6 04 10 00\tmov\tbyte ptr [rax + rdx], 0x0\n\
+              14000ef34: c6 44 10 01 00\tmov\tbyte ptr [rax + rdx + 0x1], 0x0\n\
+              14000ef39: c6 44 10 02 00\tmov\tbyte ptr [rax + rdx + 0x2], 0x0\n\
+              14000ef3e: c6 44 10 03 00\tmov\tbyte ptr [rax + rdx + 0x3], 0x0\n\
+              14000ef43: c6 44 10 04 00\tmov\tbyte ptr [rax + rdx + 0x4], 0x0\n\
+              14000ef48: c6 44 10 05 00\tmov\tbyte ptr [rax + rdx + 0x5], 0x0\n\
+              14000ef4d: c6 44 10 06 00\tmov\tbyte ptr [rax + rdx + 0x6], 0x0\n\
+              14000ef52: c6 44 10 07 00\tmov\tbyte ptr [rax + rdx + 0x7], 0x0\n\
+              14000ef57: 48 83 c2 08\tadd\trdx, 0x8\n\
+              14000ef5b: 48 39 d1\tcmp\trcx, rdx\n\
+              14000ef5e: 75 d0\tjne\t0x14000ef30\n\
+              14000ef60: c3\tret\n\
+              140021570: 48 83 f9 10\tcmp\trcx, 0x10\n\
+              140021574: 0f 93 c0\tsetae\tal\n\
+              140021577: 48 83 fa 04\tcmp\trdx, 0x4\n\
+              14002157b: 41 0f 93 c1\tsetae\tr9b\n\
+              14002157f: 41 08 c1\tor\tr9b, al\n\
+              140021582: 49 81 f8 f9 0f 00 00\tcmp\tr8, 0xff9\n\
+              140021589: 0f 93 c0\tsetae\tal\n\
+              14002158c: 41 f6 c0 07\ttest\tr8b, 0x7\n\
+              140021590: 41 0f 95 c2\tsetne\tr10b\n\
+              140021594: 41 08 c2\tor\tr10b, al\n\
+              140021597: 45 08 ca\tor\tr10b, r9b\n\
+              14002159a: 75 1f\tjne\t0x1400215bb\n\
+              14002159c: 48 c1 e1 0e\tshl\trcx, 0xe\n\
+              1400215a0: 48 8d 05 59 ca 11 00\tlea\trax, [rip + 0x11ca59] # 0x14013e000\n\
+              1400215a7: 48 01 c8\tadd\trax, rcx\n\
+              1400215aa: 48 c1 e2 0c\tshl\trdx, 0xc\n\
+              1400215ae: 48 01 c2\tadd\trdx, rax\n\
+              1400215b1: 49 8b 14 10\tmov\trdx, qword ptr [r8 + rdx]\n\
+              1400215b5: b8 01 00 00 00\tmov\teax, 0x1\n\
+              1400215ba: c3\tret\n\
+              1400215bb: 31 c0\txor\teax, eax\n\
+              1400215bd: c3\tret\n\
+              140021940: c3\tret\n\
+              140021d00: 56\tpush\trsi\n\
+              140021d01: 48 83 ec 20\tsub\trsp, 0x20\n\
+              140021d05: 48 83 3d 03 83 0e 00 00\tcmp\tqword ptr [rip + 0xe8303], 0x0 # 0x14010a010\n\
+              140021d0d: 0f 84 5e 01 00 00\tje\t0x140021e71\n\
+              140021d13: 48 8d 35 e6 42 0c 00\tlea\trsi, [rip + 0xc42e6] # 0x1400e6000\n\
+              140021d1a: ba 00 c0 00 00\tmov\tedx, 0xc000\n\
+              140021d1f: 48 89 f1\tmov\trcx, rsi\n\
+              140021d22: e8 39 d0 fe ff\tcall\t0x14000ed60\n\
+              140021d27: 48 89 f0\tmov\trax, rsi\n\
+              140021d2a: 48 c1 e8 27\tshr\trax, 0x27\n\
+              140021d2e: 0f 85 3d 01 00 00\tjne\t0x140021e71\n\
+              140021d34: 48 b9 00 00 00 00 80 00 00 00\tmovabs\trcx, 0x8000000000\n\
+              140021d3e: 48 b8 67 00 00 00 00 00 00 80\tmovabs\trax, -0x7fffffffffffff99\n\
+              140021d48: 48 09 c6\tor\trsi, rax\n\
+              140021d4b: 48 89 35 2e b3 0e 00\tmov\tqword ptr [rip + 0xeb32e], rsi # 0x14010d080\n\
+              140021d52: 48 8d 15 a7 52 0c 00\tlea\trdx, [rip + 0xc52a7] # 0x1400e7000\n\
+              140021d59: 48 39 ca\tcmp\trdx, rcx\n\
+              140021d5c: 0f 83 0f 01 00 00\tjae\t0x140021e71\n\
+              140021d62: 48 09 c2\tor\trdx, rax\n\
+              140021d65: 48 89 15 1c b3 0e 00\tmov\tqword ptr [rip + 0xeb31c], rdx # 0x14010d088\n\
+              140021d6c: 48 8d 15 8d 62 0c 00\tlea\trdx, [rip + 0xc628d] # 0x1400e8000\n\
+              140021d73: 48 39 ca\tcmp\trdx, rcx\n\
+              140021d76: 0f 83 f5 00 00 00\tjae\t0x140021e71\n\
+              140021d7c: 48 09 c2\tor\trdx, rax\n\
+              140021d7f: 48 89 15 0a b3 0e 00\tmov\tqword ptr [rip + 0xeb30a], rdx # 0x14010d090\n\
+              140021d86: 48 8d 15 73 72 0c 00\tlea\trdx, [rip + 0xc7273] # 0x1400e9000\n\
+              140021d8d: 48 39 ca\tcmp\trdx, rcx\n\
+              140021d90: 0f 83 db 00 00 00\tjae\t0x140021e71\n\
+              140021d96: 48 09 c2\tor\trdx, rax\n\
+              140021d99: 48 89 15 f8 b2 0e 00\tmov\tqword ptr [rip + 0xeb2f8], rdx # 0x14010d098\n\
+              140021da0: 48 8d 15 59 82 0c 00\tlea\trdx, [rip + 0xc8259] # 0x1400ea000\n\
+              140021da7: 48 39 ca\tcmp\trdx, rcx\n\
+              140021daa: 0f 83 c1 00 00 00\tjae\t0x140021e71\n\
+              140021db0: 48 09 c2\tor\trdx, rax\n\
+              140021db3: 48 89 15 e6 b2 0e 00\tmov\tqword ptr [rip + 0xeb2e6], rdx # 0x14010d0a0\n\
+              140021dba: 48 8d 15 3f 92 0c 00\tlea\trdx, [rip + 0xc923f] # 0x1400eb000\n\
+              140021dc1: 48 39 ca\tcmp\trdx, rcx\n\
+              140021dc4: 0f 83 a7 00 00 00\tjae\t0x140021e71\n\
+              140021dca: 48 09 c2\tor\trdx, rax\n\
+              140021dcd: 48 89 15 d4 b2 0e 00\tmov\tqword ptr [rip + 0xeb2d4], rdx # 0x14010d0a8\n\
+              140021dd4: 48 8d 15 25 a2 0c 00\tlea\trdx, [rip + 0xca225] # 0x1400ec000\n\
+              140021ddb: 48 39 ca\tcmp\trdx, rcx\n\
+              140021dde: 0f 83 8d 00 00 00\tjae\t0x140021e71\n\
+              140021de4: 48 09 c2\tor\trdx, rax\n\
+              140021de7: 48 89 15 c2 b2 0e 00\tmov\tqword ptr [rip + 0xeb2c2], rdx # 0x14010d0b0\n\
+              140021dee: 48 8d 15 0b b2 0c 00\tlea\trdx, [rip + 0xcb20b] # 0x1400ed000\n\
+              140021df5: 48 39 ca\tcmp\trdx, rcx\n\
+              140021df8: 73 77\tjae\t0x140021e71\n\
+              140021dfa: 48 09 c2\tor\trdx, rax\n\
+              140021dfd: 48 89 15 b4 b2 0e 00\tmov\tqword ptr [rip + 0xeb2b4], rdx # 0x14010d0b8\n\
+              140021e04: 48 8d 15 f5 c1 0c 00\tlea\trdx, [rip + 0xcc1f5] # 0x1400ee000\n\
+              140021e0b: 48 39 ca\tcmp\trdx, rcx\n\
+              140021e0e: 73 61\tjae\t0x140021e71\n\
+              140021e10: 48 09 c2\tor\trdx, rax\n\
+              140021e13: 48 89 15 a6 b2 0e 00\tmov\tqword ptr [rip + 0xeb2a6], rdx # 0x14010d0c0\n\
+              140021e1a: 48 8d 15 df d1 0c 00\tlea\trdx, [rip + 0xcd1df] # 0x1400ef000\n\
+              140021e21: 48 39 ca\tcmp\trdx, rcx\n\
+              140021e24: 73 4b\tjae\t0x140021e71\n\
+              140021e26: 48 09 c2\tor\trdx, rax\n\
+              140021e29: 48 89 15 98 b2 0e 00\tmov\tqword ptr [rip + 0xeb298], rdx # 0x14010d0c8\n\
+              140021e30: 48 8d 15 c9 e1 0c 00\tlea\trdx, [rip + 0xce1c9] # 0x1400f0000\n\
+              140021e37: 48 39 ca\tcmp\trdx, rcx\n\
+              140021e3a: 73 35\tjae\t0x140021e71\n\
+              140021e3c: 48 09 c2\tor\trdx, rax\n\
+              140021e3f: 48 89 15 8a b2 0e 00\tmov\tqword ptr [rip + 0xeb28a], rdx # 0x14010d0d0\n\
+              140021e46: 48 8d 15 b3 f1 0c 00\tlea\trdx, [rip + 0xcf1b3] # 0x1400f1000\n\
+              140021e4d: 48 39 ca\tcmp\trdx, rcx\n\
+              140021e50: 73 1f\tjae\t0x140021e71\n\
+              140021e52: 48 09 c2\tor\trdx, rax\n\
+              140021e55: 48 89 15 7c b2 0e 00\tmov\tqword ptr [rip + 0xeb27c], rdx # 0x14010d0d8\n\
+              140021e5c: 0f 20 d8\tmov\trax, cr3\n\
+              140021e5f: 0f 22 d8\tmov\tcr3, rax\n\
+              140021e62: 48 c7 05 93 c1 16 00 00 00 00 00\tmov\tqword ptr [rip + 0x16c193], 0x0 # 0x14018e000\n\
+              140021e6d: b0 01\tmov\tal, 0x1\n\
+              140021e6f: eb 02\tjmp\t0x140021e73\n\
+              140021e71: 31 c0\txor\teax, eax\n\
+              140021e73: 48 83 c4 20\tadd\trsp, 0x20\n\
+              140021e77: 5e\tpop\trsi\n\
+              140021e78: c3\tret\n\
+              140022bc0: 48 83 ec 28\tsub\trsp, 0x28\n\
+              140022bc4: 45 84 c0\ttest\tr8b, r8b\n\
+              140022bc7: 0f 84 a7 00 00 00\tje\t0x140022c74\n\
+              140022bcd: 48 81 fa 00 18 00 00\tcmp\trdx, 0x1800\n\
+              140022bd4: 41 b8 00 18 00 00\tmov\tr8d, 0x1800\n\
+              140022bda: 4c 0f 42 c2\tcmovb\tr8, rdx\n\
+              140022bde: 48 85 d2\ttest\trdx, rdx\n\
+              140022be1: 0f 84 8d 00 00 00\tje\t0x140022c74\n\
+              140022be7: 44 89 c0\tmov\teax, r8d\n\
+              140022bea: 83 e0 03\tand\teax, 0x3\n\
+              140022bed: 48 83 fa 04\tcmp\trdx, 0x4\n\
+              140022bf1: 73 04\tjae\t0x140022bf7\n\
+              140022bf3: 31 d2\txor\tedx, edx\n\
+              140022bf5: eb 4d\tjmp\t0x140022c44\n\
+              140022bf7: 41 81 e0 fc 1f 00 00\tand\tr8d, 0x1ffc\n\
+              140022bfe: 31 d2\txor\tedx, edx\n\
+              140022c00: 4c 8d 0d f9 f3 0c 00\tlea\tr9, [rip + 0xcf3f9] # 0x1400f2000\n\
+              140022c07: 66 0f 1f 84 00 00 00 00 00\tnop\tword ptr [rax + rax]\n\
+              140022c10: 4d 8b 14 d1\tmov\tr10, qword ptr [r9 + 8*rdx]\n\
+              140022c14: 4c 89 14 d1\tmov\tqword ptr [rcx + 8*rdx], r10\n\
+              140022c36: 48 83 c2 04\tadd\trdx, 0x4\n\
+              140022c3a: 49 39 d0\tcmp\tr8, rdx\n\
+              140022c3d: 75 d1\tjne\t0x140022c10\n\
+              140022c3f: 48 85 c0\ttest\trax, rax\n\
+              140022c42: 74 30\tje\t0x140022c74\n\
+              140022c44: 48 8d 0c d1\tlea\trcx, [rcx + 8*rdx]\n\
+              140022c48: 48 c1 e2 03\tshl\trdx, 0x3\n\
+              140022c4c: 45 31 c0\txor\tr8d, r8d\n\
+              140022c4f: 4c 8d 0d aa f3 0c 00\tlea\tr9, [rip + 0xcf3aa] # 0x1400f2000\n\
+              140022c56: 66 2e 0f 1f 84 00 00 00 00 00\tnop\tword ptr cs:[rax + rax]\n\
+              140022c60: 4e 8d 14 c2\tlea\tr10, [rdx + 8*r8]\n\
+              140022c64: 4f 8b 14 11\tmov\tr10, qword ptr [r9 + r10]\n\
+              140022c68: 4e 89 14 c1\tmov\tqword ptr [rcx + 8*r8], r10\n\
+              140022c6c: 49 ff c0\tinc\tr8\n\
+              140022c6f: 4c 39 c0\tcmp\trax, r8\n\
+              140022c72: 75 ec\tjne\t0x140022c60\n\
+              140022c74: 48 8d 0d 05 a4 0e 00\tlea\trcx, [rip + 0xea405] # 0x14010d080\n\
+              140022c7b: ba e0 00 00 00\tmov\tedx, 0xe0\n\
+              140022c80: e8 db c0 fe ff\tcall\t0x14000ed60\n\
+              140022c85: 48 8d 0d f4 23 0f 00\tlea\trcx, [rip + 0xf23f4] # 0x140115080\n\
+              140022c8c: ba e0 00 00 00\tmov\tedx, 0xe0\n\
+              140022c91: e8 ca c0 fe ff\tcall\t0x14000ed60\n\
+              140022c96: 48 8d 0d 63 33 0c 00\tlea\trcx, [rip + 0xc3363] # 0x1400e6000\n\
+              140022c9d: ba 00 c0 00 00\tmov\tedx, 0xc000\n\
+              140022ca2: e8 b9 c0 fe ff\tcall\t0x14000ed60\n\
+              140022ca7: 48 8d 0d 52 f3 0c 00\tlea\trcx, [rip + 0xcf352] # 0x1400f2000\n\
+              140022cae: ba 00 c0 00 00\tmov\tedx, 0xc000\n\
+              140022cb3: e8 a8 c0 fe ff\tcall\t0x14000ed60\n\
+              140022cb8: 0f 20 d8\tmov\trax, cr3\n\
+              140022cbb: 0f 22 d8\tmov\tcr3, rax\n\
+              140022cbe: 48 c7 05 37 b3 16 00 00 00 00 00\tmov\tqword ptr [rip + 0x16b337], 0x0 # 0x14018e000\n\
+              140022cc9: b9 03 00 00 00\tmov\tecx, 0x3\n\
+              140022cce: 31 d2\txor\tedx, edx\n\
+              140022cd0: e8 6b ec ff ff\tcall\t0x140021940\n\
+              140022cd5: 84 c0\ttest\tal, al\n\
+              140022cd7: 74 10\tje\t0x140022ce9\n\
+              140022cd9: b9 05 00 00 00\tmov\tecx, 0x5\n\
+              140022cde: 31 d2\txor\tedx, edx\n\
+              140022ce0: 48 83 c4 28\tadd\trsp, 0x28\n\
+              140022ce4: e9 57 ec ff ff\tjmp\t0x140021940\n\
+              140022ce9: 31 c0\txor\teax, eax\n\
+              140022ceb: 48 83 c4 28\tadd\trsp, 0x28\n\
+              140022cef: c3\tret\n"
+        );
+        let p12c_rep = verify_micro_asmrefine_str(z3_path, &mref_p12c_full, mref_p12c_map, false)
+            .map_err(|e| format!("FAIL [Phase 12C Micro-asmrefine clean control]: {e}"))?;
+        if !p12c_rep.map_ring_d3_proved
+            || !p12c_rep.finish_ring_proved
+            || !p12c_rep.read_frame_proved
+            || !p12c_rep.explicit_zero_proved
+        {
+            return Err(format!("FAIL [Phase 12C Micro-asmrefine clean flags]: {p12c_rep:?}"));
+        }
+        // G5c-N26: Dropping XD bit on `map_prod_surface_ring_d3` PTE (`-0x7fffffffffffff99` -> `0x67`, U_RWX!) MUST be caught!
+        let mref_n26 = mref_p12c_full.replace(
+            "140021d3e: 48 b8 67 00 00 00 00 00 00 80\tmovabs\trax, -0x7fffffffffffff99\n",
+            "140021d3e: 48 b8 67 00 00 00 00 00 00 00\tmovabs\trax, 0x67\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n26, mref_p12c_map, false).is_ok() {
+            return Err("FAIL [G5c-N26 Micro-asmrefine]: executable U_RWX PTE in map_prod_surface_ring_d3 was NOT caught by Z3!".into());
+        }
+        // G5c-N27a: Truncating `PROD_SURF_D5` scrub (`0xc000` -> `0xb000`) in `finish_and_unmap_prod_surface_ring` MUST be caught!
+        let mref_n27a = mref_p12c_full.replace(
+            "140022cae: ba 00 c0 00 00\tmov\tedx, 0xc000\n",
+            "140022cae: ba 00 b0 00 00\tmov\tedx, 0xb000\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n27a, mref_p12c_map, false).is_ok() {
+            return Err("FAIL [G5c-N27a Micro-asmrefine]: truncated PROD_SURF_D5 scrub 0xb000 in finish_and_unmap_prod_surface_ring was NOT caught by Z3!".into());
+        }
+        // G5c-N27b: Truncating `Dom 5` PTE unmap (`0xe0` -> `0x60`) in `finish_and_unmap_prod_surface_ring` MUST be caught!
+        let mref_n27b = mref_p12c_full.replace(
+            "140022c8c: ba e0 00 00 00\tmov\tedx, 0xe0\n",
+            "140022c8c: ba 60 00 00 00\tmov\tedx, 0x60\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n27b, mref_p12c_map, false).is_ok() {
+            return Err("FAIL [G5c-N27b Micro-asmrefine]: truncated Dom5 PTE unmap 0x60 in finish_and_unmap_prod_surface_ring was NOT caught by Z3!".into());
+        }
+        // G5c-N28: Relaxing `byte_off` bound (`0xff9` -> `0x1001`) in `read_prod_frame_u64` MUST be caught!
+        let mref_n28 = mref_p12c_full.replace(
+            "140021582: 49 81 f8 f9 0f 00 00\tcmp\tr8, 0xff9\n",
+            "140021582: 49 81 f8 01 10 00 00\tcmp\tr8, 0x1001\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n28, mref_p12c_map, false).is_ok() {
+            return Err("FAIL [G5c-N28 Micro-asmrefine]: OOB read bound 0x1001 in read_prod_frame_u64 was NOT caught by Z3!".into());
+        }
+        // G5c-N29: Tampering `hal_explicit_zero` store (`0x0` -> `0x1`) MUST be caught!
+        let mref_n29 = mref_p12c_full.replace(
+            "14000eea0: 48 c7 00 00 00 00 00\tmov\tqword ptr [rax], 0x0\n",
+            "14000eea0: 48 c7 00 01 00 00 00\tmov\tqword ptr [rax], 0x1\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n29, mref_p12c_map, false).is_ok() {
+            return Err("FAIL [G5c-N29 Micro-asmrefine]: non-zero store 0x1 in hal_explicit_zero was NOT caught!".into());
+        }
+        println!("  PASS [Micro-asmrefine G5c-N26/N27a/N27b/N28/N29] Z3 QF_BV proved Phase 12C controls unsat and rejected U_RWX PTE, truncated D5/PT scrub, OOB frame read, & non-zero explicit_zero store.");
 
         // Real .efi compilation for Gate 5 SSE plant & Gate 6 .pdata ceiling plant
         let efi_src = tdir.join("efi_test.rs");

@@ -324,15 +324,15 @@ impl ShellLog {
     pub fn seed_boot_receipts(&mut self, info: WorkViewInfo) {
         self.clear();
         self.push(COL_IVORY, b"createos$ status --proofs");
-        self.push(COL_SAGE, b"PASS  Verus 72/72 (4884) | Z3 QF_BV 16/16");
+        self.push(COL_SAGE, b"PASS  Verus 72/72 (4893) | Z3 QF_BV 16/16");
         let mut vbuf = [0u8; 48];
         let vlen = build_pill_u64(b"PASS  VT-d units=", info.vtd_units as u64, b" | 6 Ring-3 KPTI domains", &mut vbuf);
         self.push(COL_SAGE, &vbuf[..vlen]);
         let mut kbuf = [0u8; 48];
         let klen = build_pill_u64(b"PASS  KSTACK ", info.kstack_hwm, b" B <= 8600 B | SUPER+L ARMED", &mut kbuf);
         self.push(COL_SAGE, &kbuf[..klen]);
-        self.push(COL_MUTED, b"READY Dom3->Dom5 + Dom4 AI Clerk + Dom6 0px WM");
-        self.push(COL_DIM, b"cmds: run | ask | layout | save | load | ls | theme");
+        self.push(COL_MUTED, b"READY Dom3->Dom5 (64x14) + Dom4 AI + Dom6 0px WM");
+        self.push(COL_DIM, b"cmds: run | ask | layout | disp crash|recover | save");
         self.push(COL_DIM, b"mouse: click line/RUN/WM pill/VP/shell | bar y<36 walled");
     }
 }
@@ -1532,20 +1532,36 @@ fn overlay_r3_tile_in_strip(
     let Some(tile) = r3_tile else {
         return;
     };
-    if !tile.valid {
+    if !tile.valid && !tile.faulted {
         return;
     }
-    let (sx_shift, scale_y, tw, th, show_lbl) = if vp.w >= 580 {
-        (3usize, 3usize, R3_TILE_W * 8, R3_TILE_H * 3, true)
+    let (sx_shift, scale_y, tw, th, show_lbl) = if vp.w >= 840 {
+        (3usize, 4usize, R3_TILE_W * 8, R3_TILE_H * 4, true)
+    } else if vp.w >= 580 {
+        (2usize, 3usize, R3_TILE_W * 4, R3_TILE_H * 3, true)
     } else {
-        (2usize, 2usize, R3_TILE_W * 4, R3_TILE_H * 2, false)
+        (1usize, 2usize, R3_TILE_W * 2, R3_TILE_H * 2, false)
     };
     let tx0 = vp.x1().saturating_sub(tw + 18);
     let ty0 = vp.y1().saturating_sub(th + 18);
     if show_lbl {
         let ly = ty0.saturating_sub(18);
         if y >= ly && y < ly + GLYPH_H {
-            draw_text_into_strip(strip, x0, y, tx0 + 2, ly, b"DOM3->DOM5 CPL3 | 0-COPY", pal.accent);
+            if tile.faulted {
+                let lbl: &[u8] = if tw >= 400 {
+                    b"DOM5 FAULTED | TYPE: disp recover"
+                } else {
+                    b"DOM5 #PF | disp recover"
+                };
+                draw_text_into_strip(strip, x0, y, tx0 + 2, ly, lbl, COL_REJECT_BG);
+            } else {
+                let lbl: &[u8] = if tw >= 400 {
+                    b"DOM3->DOM5 CPL3 | 64x14 0-COPY"
+                } else {
+                    b"DOM3->DOM5 64x14 0-COPY"
+                };
+                draw_text_into_strip(strip, x0, y, tx0 + 2, ly, lbl, pal.accent);
+            }
         }
     }
     if y < ty0 || y >= ty0 + th {
@@ -1556,12 +1572,45 @@ fn overlay_r3_tile_in_strip(
     if tx1 <= x0 || tx0 >= x1 {
         return;
     }
+    let xs = if tx0 > x0 { tx0 } else { x0 };
+    let xe = if tx1 < x1 { tx1 } else { x1 };
+    if tile.faulted {
+        let on_top_bot = y == ty0 || y + 1 == ty0 + th;
+        let mut px = xs;
+        while px < xe {
+            let on_edge = on_top_bot || px == tx0 || px + 1 == tx1;
+            strip[px - x0] = if on_edge { COL_REJECT_BG } else { 0x002B_1014 };
+            px += 1;
+        }
+        if tw >= 400 {
+            draw_text_into_strip(
+                strip,
+                x0,
+                y,
+                tx0 + 18,
+                ty0 + 9,
+                b"DISPLAYGATE FALLBACK | DOM5 #PF QUARANTINED",
+                COL_WHITE,
+            );
+            draw_text_into_strip(
+                strip,
+                x0,
+                y,
+                tx0 + 18,
+                ty0 + 30,
+                b"TRUSTEDBAR + EDITOR + SHELL + SUPER+L LIVE",
+                COL_AMBER,
+            );
+        } else if tw >= 240 {
+            draw_text_into_strip(strip, x0, y, tx0 + 12, ty0 + 4, b"DISPLAYGATE FALLBACK", COL_WHITE);
+            draw_text_into_strip(strip, x0, y, tx0 + 12, ty0 + 22, b"DOM5 #PF QUARANTINED", COL_AMBER);
+        }
+        return;
+    }
     let ty = (y - ty0) / scale_y;
     if ty >= R3_TILE_H {
         return;
     }
-    let xs = if tx0 > x0 { tx0 } else { x0 };
-    let xe = if tx1 < x1 { tx1 } else { x1 };
     let row_off = ty * R3_TILE_W;
     let mut px = xs;
     while px < xe {

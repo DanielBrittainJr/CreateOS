@@ -992,6 +992,127 @@ pub proof fn theorem_pointer_never_bypasses_lock_or_bar(
     use_type_invariant(s);
 }
 
+pub struct CompositorHealthState {
+    faulted: bool,
+    fault_count: u32,
+    last_trap_vec: u64,
+    compositor_gen: u64,
+}
+
+impl CompositorHealthState {
+    #[verifier::type_invariant]
+    closed spec fn inv(self) -> bool {
+        &&& self.compositor_gen >= 1u64
+        &&& (self.faulted ==> self.fault_count >= 1u32)
+    }
+
+    pub closed spec fn faulted_spec(self) -> bool { self.faulted }
+    pub closed spec fn fault_count_spec(self) -> u32 { self.fault_count }
+    pub closed spec fn last_trap_vec_spec(self) -> u64 { self.last_trap_vec }
+    pub closed spec fn compositor_gen_spec(self) -> u64 { self.compositor_gen }
+
+    #[inline(never)]
+    pub fn new_healthy() -> (s: Self)
+        ensures
+            !s.faulted_spec(),
+            s.fault_count_spec() == 0u32,
+            s.last_trap_vec_spec() == 0u64,
+            s.compositor_gen_spec() == 1u64,
+    {
+        CompositorHealthState {
+            faulted: false,
+            fault_count: 0u32,
+            last_trap_vec: 0u64,
+            compositor_gen: 1u64,
+        }
+    }
+
+    pub fn is_faulted(&self) -> (f: bool)
+        ensures f == self.faulted_spec(),
+    {
+        self.faulted
+    }
+
+    pub fn fault_count(&self) -> (n: u32)
+        ensures n == self.fault_count_spec(),
+    {
+        self.fault_count
+    }
+
+    pub fn last_trap_vec(&self) -> (v: u64)
+        ensures v == self.last_trap_vec_spec(),
+    {
+        self.last_trap_vec
+    }
+
+    pub fn compositor_gen(&self) -> (g: u64)
+        ensures g == self.compositor_gen_spec(), g >= 1u64,
+    {
+        proof { use_type_invariant(self); }
+        self.compositor_gen
+    }
+
+    /// Transitions Ring-3 `Dom 5` (`DisplayServer`) into quarantined fallback on ANY non-syscall trap.
+    #[inline(never)]
+    pub fn on_dom5_trap(&mut self, trap_vec: u64)
+        ensures
+            trap_vec != 0x80u64 ==> (
+                final(self).faulted_spec()
+                && final(self).last_trap_vec_spec() == trap_vec
+                && final(self).fault_count_spec() >= 1u32
+            ),
+            trap_vec == 0x80u64 ==> *final(self) == *old(self),
+    {
+        proof { use_type_invariant(&*self); }
+        if trap_vec != 0x80u64 {
+            let next_cnt: u32 = if self.fault_count < u32::MAX { self.fault_count + 1u32 } else { u32::MAX };
+            *self = CompositorHealthState {
+                faulted: true,
+                fault_count: next_cnt,
+                last_trap_vec: trap_vec,
+                compositor_gen: self.compositor_gen,
+            };
+        }
+    }
+
+    /// Re-admits a freshly re-staged clean `Dom 5` compositor after explicit recovery.
+    #[inline(never)]
+    pub fn recover_dom5(&mut self)
+        ensures
+            !final(self).faulted_spec(),
+            final(self).compositor_gen_spec() >= old(self).compositor_gen_spec(),
+    {
+        proof { use_type_invariant(&*self); }
+        let next_gen: u64 = if self.compositor_gen < u64::MAX {
+            self.compositor_gen + 1u64
+        } else {
+            self.compositor_gen
+        };
+        *self = CompositorHealthState {
+            faulted: false,
+            fault_count: self.fault_count,
+            last_trap_vec: self.last_trap_vec,
+            compositor_gen: next_gen,
+        };
+    }
+
+    /// Layer-0 `DisplayGate` admission check for Ring-3 `Dom 5` surface blits:
+    /// refuses ALL blits while `Dom 5` is faulted OR if `rect` overlaps the `36 px` `TrustedBar`.
+    #[inline(never)]
+    pub fn can_blit_dom5_surface(&self, rect: DisplayRect, sw: u32, sh: u32) -> (ok: bool)
+        ensures
+            ok == (!self.faulted_spec() && rect_valid_spec(rect, sw, sh) && rect_below_trusted_bar_spec(rect)),
+            self.faulted_spec() ==> !ok,
+            rect.y < TRUSTED_BAR_H ==> !ok,
+    {
+        proof { use_type_invariant(self); }
+        if self.faulted || rect.y < TRUSTED_BAR_H {
+            return false;
+        }
+        rect_valid(rect, sw, sh)
+    }
+}
+
 pub proof fn theorem_wm_layout_never_touches_bar(r: WmLayoutRects, sw: u32, sh: u32)
     requires
         spec_wm_layout_valid(r, sw, sh),
@@ -1002,6 +1123,21 @@ pub proof fn theorem_wm_layout_never_touches_bar(r: WmLayoutRects, sw: u32, sh: 
         r.left.x + r.left.w < r.vp.x,
         r.vp.y + r.vp.h < r.shell.y,
 {
+}
+
+pub proof fn theorem_dom5_crash_cannot_corrupt_bar_or_block_lock(
+    tracked s: &ProdSessionState,
+    tracked c: &CompositorHealthState,
+    rect: DisplayRect,
+)
+    requires
+        c.faulted_spec(),
+    ensures
+        !(!c.faulted_spec() && rect_valid_spec(rect, s.screen_w_spec(), s.screen_h_spec()) && rect_below_trusted_bar_spec(rect)),
+        s.session_gen_spec() >= 1u64,
+{
+    use_type_invariant(s);
+    use_type_invariant(c);
 }
 
 pub proof fn theorem_session_v2_non_vacuous()

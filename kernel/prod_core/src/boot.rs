@@ -35,10 +35,10 @@ use kernel_hal::secret::{explicit_zero_slice, hal_scrub_all_secret_cells, Secret
 use kernel_hal::types::{BootMode, KStackReport, KStackSealed, ProdRuntime, UefiBoot};
 use kernel_hal::KCell;
 use session_v2::{
-    hit_test_workspace_with_preset, LayoutPreset, ProdSessionState, SessionUiAction,
-    WorkspaceHitTarget, UNLOCKED_KEY_CTRL_R, UNLOCKED_KEY_DELETE, UNLOCKED_KEY_DOWN,
-    UNLOCKED_KEY_END, UNLOCKED_KEY_ESC, UNLOCKED_KEY_HOME, UNLOCKED_KEY_LEFT, UNLOCKED_KEY_RIGHT,
-    UNLOCKED_KEY_TAB, UNLOCKED_KEY_UP,
+    hit_test_workspace_with_preset, CompositorHealthState, LayoutPreset, ProdSessionState,
+    SessionUiAction, WorkspaceHitTarget, UNLOCKED_KEY_CTRL_R, UNLOCKED_KEY_DELETE,
+    UNLOCKED_KEY_DOWN, UNLOCKED_KEY_END, UNLOCKED_KEY_ESC, UNLOCKED_KEY_HOME, UNLOCKED_KEY_LEFT,
+    UNLOCKED_KEY_RIGHT, UNLOCKED_KEY_TAB, UNLOCKED_KEY_UP,
 };
 
 use nuc_cspace_v2::{CapKind, CapSlot};
@@ -1344,7 +1344,8 @@ fn refresh_r3_viewport_tile(
     rt: &ProdRuntime,
     theme: crate::surface_v2::ThemeId,
     from_jit: bool,
-) {
+    health: &mut CompositorHealthState,
+) -> bool {
     if from_jit {
         PROD_JIT_SCRATCH.with(|sc_slot| {
             if let Some(sc) = sc_slot.as_ref() {
@@ -1364,7 +1365,7 @@ fn refresh_r3_viewport_tile(
             let Some(tile) = t_slot.as_mut() else {
                 return None;
             };
-            crate::r3_disp_v2::run_r3_viewport_compositor(rt, theme, samples, tile)
+            crate::r3_disp_v2::run_r3_viewport_compositor(rt, theme, samples, health, tile)
         })
     });
     if let Some(r) = rec {
@@ -1376,9 +1377,92 @@ fn refresh_r3_viewport_tile(
         log_hex8_serial(r.checksum);
         log_str(" frames=");
         log_dec(r.frame_seq as u64);
+        log_str(" gen=");
+        log_dec(health.compositor_gen());
         log_str("\n");
+        true
+    } else if health.is_faulted() {
+        log_str("PROD_R3_DISP: QUARANTINED dom=5 faults=");
+        log_dec(health.fault_count() as u64);
+        log_str(" gen=");
+        log_dec(health.compositor_gen());
+        log_str("\n");
+        false
     } else {
         log_str("PROD_R3_DISP: ERR\n");
+        false
+    }
+}
+
+#[inline(never)]
+fn execute_disp_crash_cmd(
+    rt: &ProdRuntime,
+    health: &mut CompositorHealthState,
+    shell_log: &mut crate::surface_v2::ShellLog,
+) -> Option<crate::r3_disp_v2::R3Dom5FaultReceipt> {
+    use crate::r3_jit_v2::{append_bytes, append_u64};
+    use crate::surface_v2::{COL_REJECT_BG, COL_SAGE, SHELL_LINE_CAP};
+
+    let res = PROD_R3_TILE.with(|t_slot| {
+        let tile = t_slot.as_mut()?;
+        crate::r3_disp_v2::run_r3_dom5_crash_probe(rt, health, tile)
+    });
+    match res {
+        Some(rec) => {
+            let mut l1 = [0u8; SHELL_LINE_CAP];
+            let mut p1 = 0usize;
+            append_bytes(&mut l1, &mut p1, b"FAULT Dom5 #PF vec=");
+            append_u64(&mut l1, &mut p1, rec.trap_vec);
+            append_bytes(&mut l1, &mut p1, b" err=");
+            append_u64(&mut l1, &mut p1, rec.trap_err);
+            append_bytes(&mut l1, &mut p1, b" | DisplayGate fallback");
+            shell_log.push(COL_REJECT_BG, &l1[..p1]);
+            shell_log.push(COL_SAGE, b"SURVIVED Bar+Ed+Shell+Super+L live (type: disp recover)");
+            Some(rec)
+        }
+        None => {
+            shell_log.push(COL_REJECT_BG, b"ERR   Dom5 crash probe failed");
+            None
+        }
+    }
+}
+
+#[inline(never)]
+fn log_disp_fault_receipt(rec: &crate::r3_disp_v2::R3Dom5FaultReceipt) {
+    log_str("PROD_R3_DISP: FAULT_CONTAINED dom=5 vec=");
+    log_dec(rec.trap_vec);
+    log_str(" err=");
+    log_dec(rec.trap_err);
+    log_str(" cr2=");
+    log_hex(rec.trap_cr2);
+    log_str(" wx_pf=");
+    log_dec(rec.expected_wx_pf as u64);
+    log_str(" fallback=1\n");
+}
+
+#[inline(never)]
+fn execute_disp_recover_cmd(
+    rt: &ProdRuntime,
+    theme: crate::surface_v2::ThemeId,
+    health: &mut CompositorHealthState,
+    shell_log: &mut crate::surface_v2::ShellLog,
+) -> Option<u64> {
+    use crate::r3_jit_v2::{append_bytes, append_u64};
+    use crate::surface_v2::{COL_REJECT_BG, COL_SAGE, SHELL_LINE_CAP};
+
+    health.recover_dom5();
+    let gen = health.compositor_gen();
+    if refresh_r3_viewport_tile(rt, theme, false, health) {
+        let mut l1 = [0u8; SHELL_LINE_CAP];
+        let mut p1 = 0usize;
+        append_bytes(&mut l1, &mut p1, b"PASS  Dom5 recovered (gen=");
+        append_u64(&mut l1, &mut p1, gen);
+        append_bytes(&mut l1, &mut p1, b") | 64x14 0-copy restored");
+        shell_log.push(COL_SAGE, &l1[..p1]);
+        Some(gen)
+    } else {
+        shell_log.push(COL_REJECT_BG, b"ERR   Dom5 recovery failed closed");
+        None
     }
 }
 
@@ -2100,6 +2184,7 @@ fn trigger_r3_run_and_disp(
     theme: crate::surface_v2::ThemeId,
     layout: LayoutPreset,
     focus: crate::surface_v2::FocusPane,
+    comp_health: &mut CompositorHealthState,
     shell_log: &mut crate::surface_v2::ShellLog,
     shell_cmd: &[u8],
     cursor: Option<(u16, u16)>,
@@ -2119,7 +2204,7 @@ fn trigger_r3_run_and_disp(
     let r3_res = execute_live_r3_run(rt, shell_log);
     let is_err = r3_res.is_err();
     if !is_err {
-        refresh_r3_viewport_tile(rt, theme, true);
+        let _ = refresh_r3_viewport_tile(rt, theme, true, comp_health);
     }
     if can_present {
         paint_editor_from_cell(rt, theme, layout, focus, cursor);
@@ -2179,6 +2264,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
     let mut shell_log = ShellLog::new();
     let mut aux = aux_ps2::AuxState::new(sw as u16, sh as u16);
     let mut cursor_pos: Option<(u16, u16)> = None;
+    let mut comp_health = CompositorHealthState::new_healthy();
 
     paint_lock_screen(
         rt,
@@ -2207,6 +2293,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
             aux = aux_ps2::AuxState::new(sw as u16, sh as u16);
             cursor_pos = None;
             layout = LayoutPreset::Balanced;
+            comp_health = CompositorHealthState::new_healthy();
             lease.scrub_now();
             let mut z = 0usize;
             while z < shell_cmd.len() {
@@ -2314,6 +2401,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                                         theme,
                                         layout,
                                         focus,
+                                        &mut comp_health,
                                         &mut shell_log,
                                         &shell_cmd[..shell_len],
                                         cursor_pos,
@@ -2391,7 +2479,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                                         ),
                                     };
                                     shell_log.push(COL_SAGE, sh_msg);
-                                    refresh_r3_viewport_tile(rt, theme, false);
+                                    let _ = refresh_r3_viewport_tile(rt, theme, false, &mut comp_health);
                                     if can_pres {
                                         paint_workstation_from_cell(
                                             rt,
@@ -2452,13 +2540,14 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             shell_len = 0;
                             focus = FocusPane::WorkShell;
                             layout = LayoutPreset::Balanced;
+                            comp_health = CompositorHealthState::new_healthy();
                             last_run_err = false;
                             session_vmk = crate::vault_fs_v2::derive_session_vmk(&PROD_EXPECTED_AUTH_DIGEST);
                             init_prod_editor_and_jit();
                             aux = aux_ps2::AuxState::new(sw as u16, sh as u16);
                             cursor_pos = None;
                             rt.set_prod_session_aux(true);
-                            refresh_r3_viewport_tile(rt, theme, false);
+                            let _ = refresh_r3_viewport_tile(rt, theme, false, &mut comp_health);
                             let hwm = kernel_hal::paging::kstack_high_water();
                             let winfo = WorkViewInfo {
                                 theme,
@@ -2549,6 +2638,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             theme,
                             layout,
                             focus,
+                            &mut comp_health,
                             &mut shell_log,
                             &shell_cmd[..shell_len],
                             cursor_pos,
@@ -2594,22 +2684,46 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                         let mut vault_logged: Option<VaultLogEvent> = None;
                         let mut wm_logged: Option<crate::r3_services_v2::WmProposalReceipt> = None;
                         let mut ai_logged: Option<crate::r3_services_v2::AiClerkReceipt> = None;
+                        let mut disp_fault_logged: Option<crate::r3_disp_v2::R3Dom5FaultReceipt> = None;
+                        let mut disp_recov_logged: Option<u64> = None;
                         let mut do_lock = false;
                         let mut do_reboot = false;
                         if !cmd.is_empty() {
                             shell_log.push_prompt_cmd(cmd);
                             if cmd == b"help" {
-                                shell_log.push(COL_IVORY, b"cmds: run | ask [audit|layout|sec] | layout [bal|ed|vp]");
+                                shell_log.push(COL_IVORY, b"cmds: run | ask | layout [bal|ed|vp] | disp crash|recover");
                                 shell_log.push(COL_AMBER, b"more: save/load/ls/new/rm | edit | status | theme | lock");
                             } else if cmd == b"run" || (cmd.len() > 4 && cmd.starts_with(b"run ")) {
                                 let r3_res = execute_live_r3_run(rt, &mut shell_log);
                                 last_run_err = r3_res.is_err();
                                 if !last_run_err {
-                                    refresh_r3_viewport_tile(rt, theme, true);
+                                    let _ = refresh_r3_viewport_tile(rt, theme, true, &mut comp_health);
                                     repaint_vp = true;
                                 }
                                 repaint_editor = true;
                                 r3_logged = Some(r3_res);
+                            } else if cmd == b"disp crash" {
+                                let res = execute_disp_crash_cmd(rt, &mut comp_health, &mut shell_log);
+                                last_run_err = true;
+                                repaint_vp = true;
+                                disp_fault_logged = res;
+                            } else if cmd == b"disp recover" {
+                                let res = execute_disp_recover_cmd(rt, theme, &mut comp_health, &mut shell_log);
+                                last_run_err = res.is_none();
+                                repaint_vp = true;
+                                disp_recov_logged = res;
+                            } else if cmd == b"disp" || cmd == b"disp status" {
+                                let mut dbuf = [0u8; 48];
+                                let pfx: &[u8] = if comp_health.is_faulted() {
+                                    b"FAULT Dom5 quarantined | gen="
+                                } else {
+                                    b"PASS  Dom5 healthy (64x14) | gen="
+                                };
+                                let dlen = build_pill_u64(pfx, comp_health.compositor_gen(), b" | 0-copy", &mut dbuf);
+                                shell_log.push(
+                                    if comp_health.is_faulted() { crate::surface_v2::COL_REJECT_BG } else { COL_SAGE },
+                                    &dbuf[..dlen],
+                                );
                             } else if let Some(arg) = parse_vault_cmd_arg(cmd, b"ask") {
                                 let res = execute_ai_clerk_cmd(rt, arg, &mut shell_log);
                                 last_run_err = res.is_none();
@@ -2676,14 +2790,14 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                                 focus_logged = Some("PROD_SESSION: FOCUS pane=editor\n");
                             } else if cmd == b"reset" {
                                 init_prod_editor_and_jit();
-                                refresh_r3_viewport_tile(rt, theme, false);
+                                let _ = refresh_r3_viewport_tile(rt, theme, false, &mut comp_health);
                                 last_run_err = false;
                                 shell_log.push(COL_SAGE, b"OK    engine.block reset to default Ring-3 kernel");
                                 repaint_editor = true;
                                 repaint_vp = true;
                             } else if cmd == b"status" {
                                 let hwm = kernel_hal::paging::kstack_high_water();
-                                shell_log.push(COL_SAGE, b"PASS  Verus 72/72 (4884) | Z3 QF_BV 16/16");
+                                shell_log.push(COL_SAGE, b"PASS  Verus 72/72 (4893) | Z3 QF_BV 16/16");
                                 let mut kbuf = [0u8; 48];
                                 let klen = build_pill_u64(b"PASS  KSTACK ", hwm, b" B | 6 Ring-3 KPTI domains", &mut kbuf);
                                 shell_log.push(COL_SAGE, &kbuf[..klen]);
@@ -2699,19 +2813,19 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                                 theme = ThemeId::Obsidian;
                                 shell_log.push(COL_SAGE, b"OK    theme=obsidian (Leica dark brushed metal)");
                                 theme_logged = Some("PROD_SESSION: THEME name=obsidian\n");
-                                refresh_r3_viewport_tile(rt, theme, false);
+                                let _ = refresh_r3_viewport_tile(rt, theme, false, &mut comp_health);
                                 full_repaint = true;
                             } else if cmd == b"theme rain" || cmd == b"theme 1" {
                                 theme = ThemeId::Rain;
                                 shell_log.push(COL_SAGE, b"OK    theme=rain (Heavy Rain storm-glass optics)");
                                 theme_logged = Some("PROD_SESSION: THEME name=rain\n");
-                                refresh_r3_viewport_tile(rt, theme, false);
+                                let _ = refresh_r3_viewport_tile(rt, theme, false, &mut comp_health);
                                 full_repaint = true;
                             } else if cmd == b"theme deadspace" || cmd == b"theme 2" {
                                 theme = ThemeId::DeadSpace;
                                 shell_log.push(COL_SAGE, b"OK    theme=deadspace (RIG crimson steel)");
                                 theme_logged = Some("PROD_SESSION: THEME name=deadspace\n");
-                                refresh_r3_viewport_tile(rt, theme, false);
+                                let _ = refresh_r3_viewport_tile(rt, theme, false, &mut comp_health);
                                 full_repaint = true;
                             } else if cmd == b"lock" {
                                 do_lock = true;
@@ -2749,6 +2863,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             aux = aux_ps2::AuxState::new(sw as u16, sh as u16);
                             cursor_pos = None;
                             layout = LayoutPreset::Balanced;
+                            comp_health = CompositorHealthState::new_healthy();
                             lease.scrub_now();
                             shell_log.clear();
                             explicit_zero_slice(&mut session_vmk);
@@ -2825,6 +2940,14 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                                 }
                                 if let Some(ref arec) = ai_logged {
                                     log_ai_receipt(arec);
+                                }
+                                if let Some(ref frec) = disp_fault_logged {
+                                    log_disp_fault_receipt(frec);
+                                }
+                                if let Some(rgen) = disp_recov_logged {
+                                    log_str("PROD_R3_DISP: RECOVERED dom=5 gen=");
+                                    log_dec(rgen);
+                                    log_str("\n");
                                 }
                             }
                         }

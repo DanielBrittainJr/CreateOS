@@ -142,26 +142,21 @@ impl JitScratch {
         }
     }
 
+    #[inline(never)]
     pub fn scrub_zero(&mut self) {
         let mut i = 0usize;
         while i < MAX_CONSTS {
-            self.consts[i] = ConstDef::empty();
+            kernel_hal::secret::explicit_zero_slice(&mut self.consts[i].name);
+            self.consts[i].name_len = 0;
+            self.consts[i].value = 0;
             i += 1;
         }
         self.const_count = 0;
         self.stmt_count = 0;
-        i = 0;
-        while i < MAX_CODE_BYTES {
-            self.code[i] = 0;
-            i += 1;
-        }
+        kernel_hal::secret::explicit_zero_slice(&mut self.code);
         self.code_len = 0;
         self.insn_count = 0;
-        i = 0;
-        while i < self.out_bytes.len() {
-            self.out_bytes[i] = 0;
-            i += 1;
-        }
+        kernel_hal::secret::explicit_zero_slice(&mut self.out_bytes);
     }
 
     #[inline(never)]
@@ -391,10 +386,11 @@ fn parse_program(edit: &EditBuf, scratch: &mut JitScratch) -> Result<usize, R3Co
     let mut closed_beat = false;
     let mut n_units: usize = 32;
 
+    let lcnt = edit.line_count();
     let mut row = 0usize;
-    while row < edit.line_count && row < edit.lines.len() {
+    while row < lcnt {
         let line_no = row + 1;
-        let line = trim_slice(strip_comment(edit.lines[row].as_bytes()));
+        let line = trim_slice(strip_comment(edit.line_bytes(row)));
         if line.is_empty() {
             row += 1;
             continue;
@@ -485,10 +481,10 @@ fn parse_program(edit: &EditBuf, scratch: &mut JitScratch) -> Result<usize, R3Co
     }
 
     if !saw_beat || !closed_beat {
-        return Err(R3CompileErr { line: edit.line_count.max(1), msg: b"missing or unclosed beat { ... }" });
+        return Err(R3CompileErr { line: edit.line_count().max(1), msg: b"missing or unclosed beat { ... }" });
     }
     if scratch.stmt_count == 0 {
-        return Err(R3CompileErr { line: edit.line_count.max(1), msg: b"beat body has 0 statements" });
+        return Err(R3CompileErr { line: edit.line_count().max(1), msg: b"beat body has 0 statements" });
     }
     Ok(n_units)
 }

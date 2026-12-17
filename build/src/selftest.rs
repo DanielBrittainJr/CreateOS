@@ -147,7 +147,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 112] = [
+const CANARIES: [Canary; 116] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -962,7 +962,46 @@ const CANARIES: [Canary; 112] = [
         target: "find_dir_slot_by_name_pure", diagnostic: "invariant not satisfied", auxiliary: 2,
         edits: &[("find_dir_slot_by_name_pure", "dir_page[base] == 1u8 &&", "")],
     },
+    Canary {
+        name: "P15A-N1", krate: "app_foundation_v1", deps: &[], scope: None,
+        target: "mark_ran_clean", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("mark_ran_clean", "self.run_rev = Some(self.content_rev);", "self.saved_rev = Some(self.content_rev); self.run_rev = Some(self.content_rev);")],
+    },
+    Canary {
+        name: "P15A-N2", krate: "app_foundation_v1", deps: &[], scope: None,
+        target: "from_origin_size_clipped", diagnostic: "postcondition not satisfied", auxiliary: 2,
+        edits: &[("from_origin_size_clipped", "if y < top_y { top_y } else if y > sh { sh } else { y }", "if y > sh { sh } else { y }")],
+    },
+    Canary {
+        name: "P15A-N3", krate: "app_edit_v1", deps: &["app_foundation_v1"], scope: None,
+        target: "step_insert_inner", diagnostic: "precondition not satisfied", auxiliary: 0,
+        edits: &[("step_insert_inner", "if (self.line_lens[row] as usize) >= EDIT_MAX_COLS {", "if (self.line_lens[row] as usize) > EDIT_MAX_COLS {")],
+    },
+    Canary {
+        name: "P15A-N4", krate: "app_edit_v1", deps: &["app_foundation_v1"], scope: None,
+        target: "step_undo_inner", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("step_undo_inner", "if session_gen != self.undo_session_gen {", "if false && session_gen != self.undo_session_gen {")],
+    },
 ];
+
+fn check_phase15a_spec_pins(verified: &Path) -> Result<(), String> {
+    for (name, expected) in [
+        ("app_foundation_v1.rs", "568ea96ba9365ff377b220327d4c560d914fdefd34fbb67173f21fc7c71ef996"),
+        ("app_edit_v1.rs", "06b116c5d8da81ee53b5a720a89a4cd3d73d1d046660371b6eb4021f08e331c4"),
+    ] {
+        let mut bytes = fs::read(verified.join(name)).map_err(|e| e.to_string())?;
+        let matches_pin = |src: &[u8]| to_hex(&sha256_bytes(src)) == expected;
+        if !matches_pin(&bytes) {
+            return Err(format!("P15A-PIN {name} differs from Phase 15A SHA-256 spec pin"));
+        }
+        bytes[0] ^= 1;
+        if matches_pin(&bytes) {
+            return Err(format!("P15A-PIN {name} one-byte change accepted"));
+        }
+        println!("[9c P15A-PIN] {name} SHA256={expected} twin accepted, one-byte change rejected");
+    }
+    Ok(())
+}
 
 // Cross-repo comparison runs in locks_step13.py. Keep the pinned copies
 // checkable on a standalone checkout too. Never write to the imported files.
@@ -1014,6 +1053,7 @@ fn scoped_mutations(
         return Err("Gate 2b diagnostic path or function range mismatch".into());
     }
     check_term_freeze(verified)?;
+    check_phase15a_spec_pins(verified)?;
     let trials: Vec<_> = CANARIES.iter().flat_map(|m| {
         let seeds = if m.name.starts_with("S13-") { 5 } else if m.name.starts_with("S18-") { 2 } else { 1 };
         (0..seeds).map(move |seed| (m, seed))
@@ -2310,6 +2350,55 @@ fn run_temp_tests(
         let g5c_dse = g5c_good_disasm.replace("  140001414: e8 e7 fb ff ff\tcall\t0x140001000\n", "  140001414: 90\tnop\n");
         if audit_efi_secret_hygiene_str(&g5c_dse, g5c_map, &[(0x1100, 3104)], vec![])?.violations.is_empty() {
             return Err("FAIL [Gate 5c plant DSE deleted digest zero in hal_verify_passphrase_ct]: NOT CAUGHT!".into());
+        }
+        // Negative 5b (Phase 15A `G5c-P15A-1..3`): prod editor/shell/JIT scrubbers MUST retain `hal_explicit_zero` / `explicit_zero_slice`!
+        let g5c_p15a_map = concat!(
+            " Preferred load address is 0000000140000000\n",
+            " 0001:00001000 hal_explicit_zero 0000000140001000 f\n",
+            " 0001:00001100 hal_scrub_stack_below 0000000140001100 f\n",
+            " 0001:00001200 ct_eq_32 0000000140001200 f\n",
+            " 0001:00001300 hal_scrub_all_secret_cells 0000000140001300 f\n",
+            " 0001:00001400 hal_verify_passphrase_ct 0000000140001400 f\n",
+            " 0001:00001500 scrub_now 0000000140001500 f\n",
+            " 0001:00001600 _RNvNtCs0_10kernel_hal6secret19explicit_zero_slice 0000000140001600 f\n",
+            " 0001:00001700 _RNvNtCs0_16kernel_prod_core4boot25scrub_prod_editor_and_jit 0000000140001700 f\n",
+            " 0001:00001800 _RNvMNtCs0_16kernel_prod_core4bootNtB2_10SessionCtx13clear_cmd_buf 0000000140001800 f\n",
+            " 0001:00001900 _RNvMNtCs0_16kernel_prod_core9r3_jit_v2NtB2_10JitScratch10scrub_zero 0000000140001900 f\n",
+        );
+        let g5c_p15a_good = format!(
+            "{}{}",
+            g5c_good_disasm,
+            concat!(
+                "  140001600: e9 fb f9 ff ff\tjmp\t0x140001000\n",
+                "  140001700: e8 fb f8 ff ff\tcall\t0x140001000\n",
+                "  140001705: e8 f6 f8 ff ff\tcall\t0x140001000\n",
+                "  14000170a: c3\tret\n",
+                "  140001800: e8 fb fd ff ff\tcall\t0x140001600\n",
+                "  140001805: c3\tret\n",
+                "  140001900: e8 fb fc ff ff\tcall\t0x140001600\n",
+                "  140001905: e8 f6 fc ff ff\tcall\t0x140001600\n",
+                "  14000190a: e8 f1 fc ff ff\tcall\t0x140001600\n",
+                "  14000190f: c3\tret\n",
+            )
+        );
+        let g5c_p15a_ok = audit_efi_secret_hygiene_str(&g5c_p15a_good, g5c_p15a_map, &[(0x1100, 3104)], vec![])?;
+        if !g5c_p15a_ok.violations.is_empty() {
+            return Err(format!("FAIL [Gate 5c P15A clean control]: {:?}", g5c_p15a_ok.violations));
+        }
+        // G5c-P15A-1: drop one `hal_explicit_zero` from `scrub_prod_editor_and_jit`
+        let g5c_p15a_n1 = g5c_p15a_good.replace("  140001705: e8 f6 f8 ff ff\tcall\t0x140001000\n", "  140001705: 90\tnop\n");
+        if audit_efi_secret_hygiene_str(&g5c_p15a_n1, g5c_p15a_map, &[(0x1100, 3104)], vec![])?.violations.is_empty() {
+            return Err("FAIL [Gate 5c G5c-P15A-1 DSE in scrub_prod_editor_and_jit]: NOT CAUGHT!".into());
+        }
+        // G5c-P15A-2: drop `explicit_zero_slice` from `SessionCtx::clear_cmd_buf`
+        let g5c_p15a_n2 = g5c_p15a_good.replace("  140001800: e8 fb fd ff ff\tcall\t0x140001600\n", "  140001800: 90\tnop\n");
+        if audit_efi_secret_hygiene_str(&g5c_p15a_n2, g5c_p15a_map, &[(0x1100, 3104)], vec![])?.violations.is_empty() {
+            return Err("FAIL [Gate 5c G5c-P15A-2 DSE in SessionCtx::clear_cmd_buf]: NOT CAUGHT!".into());
+        }
+        // G5c-P15A-3: drop one `explicit_zero_slice` from `JitScratch::scrub_zero`
+        let g5c_p15a_n3 = g5c_p15a_good.replace("  14000190a: e8 f1 fc ff ff\tcall\t0x140001600\n", "  14000190a: 90\tnop\n");
+        if audit_efi_secret_hygiene_str(&g5c_p15a_n3, g5c_p15a_map, &[(0x1100, 3104)], vec![])?.violations.is_empty() {
+            return Err("FAIL [Gate 5c G5c-P15A-3 DSE in JitScratch::scrub_zero]: NOT CAUGHT!".into());
         }
         // Negative 6: Gate 2 `forget` / `ManuallyDrop` / `MaybeUninit` / `hal_sealed_token` bans MUST catch ALL!
         let empty_allow: BTreeSet<&str> = BTreeSet::new();
@@ -4335,7 +4424,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
         fs::create_dir_all(&mut_dir).map_err(|e| e.to_string())?;
         let verified_dir = root.join("verified");
 
-        let base_crates: [(&str, usize, &[&str]); 38] = [
+        let base_crates: [(&str, usize, &[&str]); 40] = [
             ("boot_guards", floor("boot_guards")?, &[]),
             ("ptable", floor("ptable")?, &[]),
             ("slots", floor("slots")?, &[]),
@@ -4374,6 +4463,8 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
             ("membrane_cap", floor("membrane_cap")?, &[]),
             ("noninterference_lock", floor("noninterference_lock")?, &[]),
             ("shadow_fb", floor("shadow_fb")?, &[]),
+            ("app_foundation_v1", floor("app_foundation_v1")?, &[]),
+            ("app_edit_v1", floor("app_edit_v1")?, &["app_foundation_v1"]),
         ];
         // Base12 is the early handoff. The Base14 canary plus the two extracted crates also needs these dependencies.
         // and overlapped runs. Only the former needs to produce these artifacts.
@@ -4506,6 +4597,8 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "extern crate membrane_cap;\n",
                 "extern crate noninterference_lock;\n",
                 "extern crate shadow_fb;\n",
+                "extern crate app_foundation_v1;\n",
+                "extern crate app_edit_v1;\n",
                 "extern crate beat_pub_v2_geom;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
@@ -4530,6 +4623,8 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 "    membrane_cap::lemma_membrane_cap_non_vacuous();\n",
                 "    noninterference_lock::lemma_noninterference_lock_non_vacuous();\n",
                 "    shadow_fb::lemma_shadow_fb_non_vacuous();\n",
+                "    app_foundation_v1::lemma_app_foundation_v1_non_vacuous();\n",
+                "    app_edit_v1::lemma_app_edit_v1_non_vacuous();\n",
                 "    let _ = boot_guards::SPEC_CTRL_RRSBA_DIS_S;\n",
                 "    let _ = cap_pt::PTE_XD;\n",
                 "    let _ = sha256::MAX_SHA256_MSG_LEN;\n",

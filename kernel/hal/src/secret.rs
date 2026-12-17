@@ -65,6 +65,19 @@ pub fn explicit_zero_slice(buf: &mut [u8]) {
     hal_explicit_zero(buf.as_mut_ptr(), buf.len());
 }
 
+/// Phase 15A safe volatile zeroing of any `Option<T>` static `.bss` cell (`+0` asm, zero UB):
+/// drops the inner value first (`*slot = None`), volatile-zeros every payload + padding byte
+/// via `hal_explicit_zero`, and restores a valid `None` via `ptr::write`.
+#[inline(always)]
+pub fn explicit_zero_option<T>(slot: &mut Option<T>) {
+    *slot = None;
+    let p = (slot as *mut Option<T>).cast::<u8>();
+    hal_explicit_zero(p, core::mem::size_of::<Option<T>>());
+    unsafe {
+        ptr::write(slot as *mut Option<T>, None);
+    }
+}
+
 /// Scrubs >= 3,072 bytes of kernel stack frame below the caller (`sha256::w`, auth scratch).
 /// Audited post-link by Gate 5c (`.pdata` unwind size in `[3072, 4096]` B + calls `hal_explicit_zero`
 /// with length `>= 0xc00`).

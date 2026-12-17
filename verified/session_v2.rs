@@ -47,6 +47,7 @@ pub const MAX_SESSION_PASS_LEN: u8 = 32u8;
 
 pub const UNLOCKED_KEY_TAB: u8 = 9u8;
 pub const UNLOCKED_KEY_CTRL_R: u8 = 18u8;
+pub const UNLOCKED_KEY_CTRL_Z: u8 = 26u8;
 pub const UNLOCKED_KEY_ESC: u8 = 27u8;
 pub const UNLOCKED_KEY_UP: u8 = 0x80u8;
 pub const UNLOCKED_KEY_DOWN: u8 = 0x81u8;
@@ -348,6 +349,8 @@ pub open spec fn spec_classify_unlocked_key(ev: KeyEvent) -> u8 {
     if (ev.mods & 12u8) != 0u8 {
         if ev.ascii == 114u8 || ev.ascii == 82u8 {
             UNLOCKED_KEY_CTRL_R
+        } else if ev.ascii == 122u8 || ev.ascii == 90u8 {
+            UNLOCKED_KEY_CTRL_Z
         } else {
             0u8
         }
@@ -392,6 +395,8 @@ pub fn classify_unlocked_key(ev: KeyEvent) -> (code: u8)
     if (ev.mods & 12u8) != 0u8 {
         if ev.ascii == 114u8 || ev.ascii == 82u8 {
             UNLOCKED_KEY_CTRL_R
+        } else if ev.ascii == 122u8 || ev.ascii == 90u8 {
+            UNLOCKED_KEY_CTRL_Z
         } else {
             0u8
         }
@@ -1177,6 +1182,7 @@ pub proof fn theorem_session_v2_non_vacuous()
         spec_classify_key_event(KeyEvent { code: 0x2Eu8, ascii: b'c', mods: 0u8, extended: false }) == SessionKeyCmd::Printable(b'c'),
         spec_classify_unlocked_key(KeyEvent { code: 0x0Fu8, ascii: 9u8, mods: 0u8, extended: false }) == UNLOCKED_KEY_TAB,
         spec_classify_unlocked_key(KeyEvent { code: 0x13u8, ascii: b'r', mods: 4u8, extended: false }) == UNLOCKED_KEY_CTRL_R,
+        spec_classify_unlocked_key(KeyEvent { code: 0x2Cu8, ascii: b'z', mods: 4u8, extended: false }) == UNLOCKED_KEY_CTRL_Z,
         spec_classify_unlocked_key(KeyEvent { code: kbd_ps2::UP, ascii: 0u8, mods: 0u8, extended: true }) == UNLOCKED_KEY_UP,
         spec_classify_unlocked_key(KeyEvent { code: kbd_ps2::END, ascii: 0u8, mods: 0u8, extended: true }) == UNLOCKED_KEY_END,
         spec_classify_unlocked_key(KeyEvent { code: kbd_ps2::DELETE, ascii: 0u8, mods: 0u8, extended: true }) == UNLOCKED_KEY_DELETE,

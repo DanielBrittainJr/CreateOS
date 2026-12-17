@@ -335,13 +335,13 @@ fn pack_edit_into_file_page(file_page: &mut [u8; 4096], edit: &EditBuf) -> (u8, 
         i += 1;
     }
     put_u32_le(file_page, 8, VFS_FILE_VERSION);
-    let lcnt = edit.line_count.min(EDIT_MAX_LINES).max(1);
+    let lcnt = edit.line_count().min(EDIT_MAX_LINES).max(1);
     file_page[FILE_OFF_LINES] = lcnt as u8;
 
     let mut total_bytes: u16 = 0;
     let mut r = 0usize;
     while r < lcnt {
-        let src = edit.lines[r].as_bytes();
+        let src = edit.line_bytes(r);
         let clen = src.len().min(EDIT_MAX_COLS);
         file_page[FILE_OFF_LENS + r] = clen as u8;
         total_bytes = total_bytes.saturating_add(clen as u16);
@@ -366,6 +366,7 @@ fn unpack_file_page_into_edit(
     name: &[u8],
     expected_sha0: u32,
     edit: &mut EditBuf,
+    session_gen: u64,
 ) -> Option<(u8, u16, u32)> {
     if !has_magic_ver(file_page, VFS_FILE_MAGIC, VFS_FILE_VERSION) {
         return None;
@@ -383,28 +384,14 @@ fn unpack_file_page_into_edit(
         return None;
     }
 
-    edit.scrub_zero();
-    edit.set_name(name);
-    let mut total_bytes: u16 = 0;
-    let mut r = 0usize;
-    while r < lcnt {
-        let clen = (file_page[FILE_OFF_LENS + r] as usize).min(EDIT_MAX_COLS);
-        edit.lines[r].len = clen as u8;
-        total_bytes = total_bytes.saturating_add(clen as u16);
-        let row_off = FILE_OFF_TEXT + r * EDIT_MAX_COLS;
-        let mut c = 0usize;
-        while c < clen {
-            let b = file_page[row_off + c];
-            edit.lines[r].buf[c] = if b >= 0x20 && b <= 0x7E { b } else { b' ' };
-            c += 1;
-        }
-        r += 1;
-    }
-    edit.line_count = lcnt;
-    edit.cur_line = if lcnt > 3 { 3 } else { 0 };
-    edit.cur_col = edit.lines[edit.cur_line].len as usize;
-    edit.dirty = false;
-    edit.err_line = 0;
+    let total_bytes = edit.load_vault_page_lines(
+        name,
+        lcnt,
+        file_page,
+        FILE_OFF_LENS,
+        FILE_OFF_TEXT,
+        session_gen,
+    );
     Some((lcnt as u8, total_bytes, stored_sha0))
 }
 
@@ -656,6 +643,7 @@ pub fn vault_load_file(
     vmk: &[u8; 32],
     name: &[u8],
     edit: &mut EditBuf,
+    session_gen: u64,
 ) -> Result<VaultOpReceipt, VaultErr> {
     if !validate_filename(name) {
         return Err(VaultErr { msg: b"bad filename" });
@@ -712,7 +700,7 @@ pub fn vault_load_file(
                     if !aead_decrypt_in_place(vmk, &file_nonce, &file_aad, file_buf, &file_tag) {
                         return Err(VaultErr { msg: b"file AEAD tag mismatch (disk tampered!)" });
                     }
-                    match unpack_file_page_into_edit(file_buf, name, expected_sha0, edit) {
+                    match unpack_file_page_into_edit(file_buf, name, expected_sha0, edit, session_gen) {
                         Some((lines, bytes, sha0)) => Ok(VaultOpReceipt {
                             epoch: sb.epoch,
                             slot: sb.active_data_slot,

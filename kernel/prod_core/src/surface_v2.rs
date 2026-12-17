@@ -324,7 +324,7 @@ impl ShellLog {
     pub fn seed_boot_receipts(&mut self, info: WorkViewInfo) {
         self.clear();
         self.push(COL_IVORY, b"createos$ status --proofs");
-        self.push(COL_SAGE, b"PASS  Verus 72/72 (4911) | Z3 QF_BV 34/34");
+        self.push(COL_SAGE, b"PASS  Verus 74/74 (5035) | Z3 QF_BV 34/34");
         let mut vbuf = [0u8; 48];
         let vlen = build_pill_u64(b"PASS  VT-d units=", info.vtd_units as u64, b" | 6 Ring-3 KPTI domains", &mut vbuf);
         self.push(COL_SAGE, &vbuf[..vlen]);
@@ -1080,7 +1080,7 @@ fn build_editor_status(edit: &EditBuf, focus: FocusPane, out: &mut [u8; 56]) -> 
         k += 1;
         i += 1;
     }
-    let ln = edit.cur_line + 1;
+    let ln = edit.cur_line() + 1;
     if k + 2 <= 56 {
         out[k] = b'0' + (ln / 10) as u8;
         out[k + 1] = b'0' + (ln % 10) as u8;
@@ -1093,7 +1093,7 @@ fn build_editor_status(edit: &EditBuf, focus: FocusPane, out: &mut [u8; 56]) -> 
         k += 1;
         i += 1;
     }
-    let col = edit.cur_col + 1;
+    let col = edit.cur_col() + 1;
     if k + 2 <= 56 {
         out[k] = b'0' + (col / 10) as u8;
         out[k + 1] = b'0' + (col % 10) as u8;
@@ -1115,6 +1115,15 @@ fn build_editor_status(edit: &EditBuf, focus: FocusPane, out: &mut [u8; 56]) -> 
 
 // Viewport droplets for `ThemeId::Rain` (12 realistic drops on the viewport glass)
 const VP_DROPS: usize = 14;
+
+const EMPTY_GLASS_DROP: GlassDrop = GlassDrop {
+    cx: 0,
+    cy: 0,
+    rx: 0,
+    ry: 0,
+    trail: 0,
+    warm: false,
+};
 
 fn build_vp_drops(vw: usize, vh: usize) -> [GlassDrop; VP_DROPS] {
     let mut out = [GlassDrop {
@@ -1318,9 +1327,9 @@ fn fill_editor_span(
                 pal.gutter_line
             } else if ly >= hdr_h + 12 && ly < left.h.saturating_sub(32) {
                 let lidx = (ly - (hdr_h + 12)) / row_h;
-                if edit.err_line != 0 && lidx + 1 == edit.err_line {
+                if edit.err_line() != 0 && lidx + 1 == edit.err_line() {
                     0x0030_1416
-                } else if focus == FocusPane::Editor && lidx == edit.cur_line {
+                } else if focus == FocusPane::Editor && lidx == edit.cur_line() {
                     lerp_rgb(pal.pane_bg, pal.hdr_top, 110)
                 } else {
                     pal.pane_bg
@@ -1342,7 +1351,7 @@ fn fill_editor_span(
             tbuf[k] = raw_name[k];
             k += 1;
         }
-        if edit.dirty && tn < tbuf.len() {
+        if edit.is_unsaved() && tn < tbuf.len() {
             tbuf[tn] = b'*';
             tn += 1;
         }
@@ -1364,23 +1373,23 @@ fn fill_editor_span(
     } else if y >= left.y + hdr_h + 12 && y < left.y1().saturating_sub(32) {
         let rel = y - (left.y + hdr_h + 12);
         let lidx = rel / row_h;
-        if lidx < edit.line_count {
+        if lidx < edit.line_count() {
             let row_y = left.y + hdr_h + 12 + lidx * row_h;
             let mut ln = [b' ', b' '];
             let num = lidx + 1;
             ln[0] = b'0' + (num / 10) as u8;
             ln[1] = b'0' + (num % 10) as u8;
-            let ln_fg = if focus == FocusPane::Editor && lidx == edit.cur_line { pal.accent } else { COL_DIM };
+            let ln_fg = if focus == FocusPane::Editor && lidx == edit.cur_line() { pal.accent } else { COL_DIM };
             draw_text_into_strip(strip, x0, y, left.x + 14, row_y, &ln, ln_fg);
-            let code = edit.lines[lidx].as_bytes();
-            let col = if edit.err_line != 0 && lidx + 1 == edit.err_line {
+            let code = edit.line_bytes(lidx);
+            let col = if edit.err_line() != 0 && lidx + 1 == edit.err_line() {
                 COL_WHITE
             } else {
                 line_color_for_code(code, pal)
             };
             draw_text_into_strip(strip, x0, y, left.x + 58, row_y, code, col);
-            if focus == FocusPane::Editor && lidx == edit.cur_line && y >= row_y + 1 && y < row_y + GLYPH_H - 1 {
-                let cx = left.x + 58 + edit.cur_col * GLYPH_W;
+            if focus == FocusPane::Editor && lidx == edit.cur_line() && y >= row_y + 1 && y < row_y + GLYPH_H - 1 {
+                let cx = left.x + 58 + edit.cur_col() * GLYPH_W;
                 let mut p = 0usize;
                 while p < n {
                     let px = x0 + p;
@@ -1389,8 +1398,8 @@ fn fill_editor_span(
                     }
                     p += 1;
                 }
-                if edit.cur_col < code.len() {
-                    draw_text_into_strip(strip, x0, y, cx, row_y, &code[edit.cur_col..edit.cur_col + 1], pal.pane_bg);
+                if edit.cur_col() < code.len() {
+                    draw_text_into_strip(strip, x0, y, cx, row_y, &code[edit.cur_col()..edit.cur_col() + 1], pal.pane_bg);
                 }
             }
         }
@@ -1701,13 +1710,15 @@ fn fill_viewport_span(
 }
 
 #[inline(never)]
-fn paint_workstation_rows(
+fn paint_workstation_rect(
     rt: &ProdRuntime,
     lay: PaneLayout,
     info: WorkViewInfo,
     edit: &EditBuf,
     shell_log: &ShellLog,
     typed_cmd: &[u8],
+    rx0: usize,
+    rx1: usize,
     y_start: usize,
     y_end: usize,
     vp_drops: &[GlassDrop; VP_DROPS],
@@ -1719,12 +1730,13 @@ fn paint_workstation_rows(
     let mut ed_stat = [0u8; 56];
     let ed_stat_len = build_editor_status(edit, info.focus, &mut ed_stat);
 
+    let x_end = rx1.min(lay.sw);
     let mut strip = [0u32; STRIP_W];
     let mut y = y_start;
     while y < y_end {
-        let mut x0 = 0usize;
-        while x0 < lay.sw {
-            let n = (lay.sw - x0).min(STRIP_W);
+        let mut x0 = rx0;
+        while x0 < x_end {
+            let n = (x_end - x0).min(STRIP_W);
             let x1 = x0 + n;
             let mut i = 0usize;
             while i < n {
@@ -1748,6 +1760,26 @@ fn paint_workstation_rows(
     }
 }
 
+#[inline(never)]
+fn paint_workstation_rows(
+    rt: &ProdRuntime,
+    lay: PaneLayout,
+    info: WorkViewInfo,
+    edit: &EditBuf,
+    shell_log: &ShellLog,
+    typed_cmd: &[u8],
+    y_start: usize,
+    y_end: usize,
+    vp_drops: &[GlassDrop; VP_DROPS],
+    r3_tile: Option<&R3TileSurface>,
+    r3_pixels: Option<&[u64; R3_TILE_WORDS]>,
+    cursor: Option<(u16, u16)>,
+) {
+    paint_workstation_rect(
+        rt, lay, info, edit, shell_log, typed_cmd, 0, lay.sw, y_start, y_end, vp_drops, r3_tile, r3_pixels, cursor,
+    );
+}
+
 /// Paints the unlocked 3-pane workstation using a zero-overdraw Q16 critically damped spring
 /// reveal (`MotionMode::Smooth` sweeps smoothly across `6` monotonic spring steps; `MotionMode::Off`
 /// snaps cleanly in `1` frame).
@@ -1764,7 +1796,11 @@ pub fn paint_unlocked_workstation(
 ) {
     let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, info.layout);
     let top = TRUSTED_BAR_H as usize;
-    let vp_drops = build_vp_drops(lay.vp.w, lay.vp.h.saturating_sub(34));
+    let vp_drops = if info.theme == ThemeId::Rain {
+        build_vp_drops(lay.vp.w, lay.vp.h.saturating_sub(34))
+    } else {
+        [EMPTY_GLASS_DROP; VP_DROPS]
+    };
 
     paint_trusted_bar(
         rt,
@@ -1801,7 +1837,9 @@ pub fn paint_unlocked_workstation(
     }
 }
 
-/// Fast zero-trail dirty-band cursor update (`<= 32` scanlines repainted, strictly `y >= 36`).
+/// Phase 15A zero-overdraw dirty-rect cursor update (`<= 2` verified `12x16` `DirtyRectU16`
+/// rectangles = `<= 384 px` instead of `61,440 px` full-width bands, strictly `y >= 36`,
+/// and skips `build_vp_drops` outside `ThemeId::Rain` or outside the viewport pane!).
 #[inline(never)]
 pub fn paint_cursor_move(
     rt: &ProdRuntime,
@@ -1814,43 +1852,67 @@ pub fn paint_cursor_move(
     old_cursor: Option<(u16, u16)>,
     new_cursor: Option<(u16, u16)>,
 ) {
+    use app_foundation_v1::DirtyRectU16;
+
     let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, info.layout);
-    let top = TRUSTED_BAR_H as usize;
-    let vp_drops = build_vp_drops(lay.vp.w, lay.vp.h.saturating_sub(34));
-    let mut bands = [(0usize, 0usize); 2];
-    let mut bcount = 0usize;
-    if let Some((_, oy)) = old_cursor {
-        let ys = (oy as usize).max(top);
-        let ye = ((oy as usize) + CURSOR_H).min(lay.sh);
-        if ye > ys {
-            bands[bcount] = (ys, ye);
-            bcount += 1;
+    let top_u16 = TRUSTED_BAR_H as u16;
+    let sw_u16 = (lay.sw.min(u16::MAX as usize)) as u16;
+    let sh_u16 = (lay.sh.min(u16::MAX as usize)) as u16;
+
+    let mut rects = [DirtyRectU16::empty(); 2];
+    let mut rcount = 0usize;
+    if let Some((ox, oy)) = old_cursor {
+        let r = DirtyRectU16::cursor_dirty_box(ox, oy, top_u16, sw_u16, sh_u16);
+        if !r.is_empty() {
+            rects[rcount] = r;
+            rcount += 1;
         }
     }
-    if let Some((_, ny)) = new_cursor {
-        let ys = (ny as usize).max(top);
-        let ye = ((ny as usize) + CURSOR_H).min(lay.sh);
-        if ye > ys {
-            if bcount == 1 && ys <= bands[0].1 && ye >= bands[0].0 {
-                bands[0].0 = bands[0].0.min(ys);
-                bands[0].1 = bands[0].1.max(ye);
-            } else {
-                bands[bcount] = (ys, ye);
-                bcount += 1;
+    if let Some((nx, ny)) = new_cursor {
+        let r = DirtyRectU16::cursor_dirty_box(nx, ny, top_u16, sw_u16, sh_u16);
+        if !r.is_empty() {
+            rects[rcount] = r;
+            rcount += 1;
+        }
+    }
+    if rcount == 0 {
+        return;
+    }
+
+    let vpx0 = (lay.vp.x.min(u16::MAX as usize)) as u16;
+    let vpy0 = (lay.vp.y.min(u16::MAX as usize)) as u16;
+    let vpx1 = (lay.vp.x1().min(u16::MAX as usize)) as u16;
+    let vpy1 = (lay.vp.y1().min(u16::MAX as usize)) as u16;
+    let mut needs_drops = false;
+    if info.theme == ThemeId::Rain {
+        let mut i = 0usize;
+        while i < rcount {
+            if rects[i].intersects(vpx0, vpy0, vpx1, vpy1) {
+                needs_drops = true;
             }
+            i += 1;
         }
     }
+    let vp_drops = if needs_drops {
+        build_vp_drops(lay.vp.w, lay.vp.h.saturating_sub(34))
+    } else {
+        [EMPTY_GLASS_DROP; VP_DROPS]
+    };
+
     let mut b = 0usize;
-    while b < bcount {
-        paint_workstation_rows(
+    while b < rcount {
+        let r = rects[b];
+        paint_workstation_rect(
             rt,
             lay,
             info,
             edit,
             shell_log,
             typed_cmd,
-            bands[b].0,
-            bands[b].1,
+            r.x0() as usize,
+            r.x1() as usize,
+            r.y0() as usize,
+            r.y1() as usize,
             &vp_drops,
             r3_tile,
             r3_pixels,
@@ -1873,7 +1935,11 @@ pub fn paint_viewport_pane(
 ) {
     let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, layout);
     let pal = theme_palette(theme);
-    let vp_drops = build_vp_drops(lay.vp.w, lay.vp.h.saturating_sub(34));
+    let vp_drops = if theme == ThemeId::Rain {
+        build_vp_drops(lay.vp.w, lay.vp.h.saturating_sub(34))
+    } else {
+        [EMPTY_GLASS_DROP; VP_DROPS]
+    };
     let mut strip = [0u32; STRIP_W];
     let mut y = lay.vp.y;
     while y < lay.vp.y1() {

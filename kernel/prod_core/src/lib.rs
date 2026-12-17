@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 extern crate aead_chacha20;
+extern crate app_edit_v1;
+extern crate app_foundation_v1;
 extern crate argon2id_mem;
 extern crate auth_fsm;
 extern crate aux_ps2;

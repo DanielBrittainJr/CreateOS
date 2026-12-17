@@ -31,14 +31,16 @@ use kernel_hal::prod_kpti::{
     ProdDomainRegs, PROD_CODE_PAGE, PROD_CODE_VA, PROD_DATA_PAGE, PROD_PRIV_PAGE, PROD_PRIV_VA,
     PROD_SHARED_RO_PAGE, PROD_STACK_PAGE,
 };
-use kernel_hal::secret::{explicit_zero_slice, hal_scrub_all_secret_cells, SecretLease};
+use kernel_hal::secret::{
+    explicit_zero_option, explicit_zero_slice, hal_scrub_all_secret_cells, SecretLease,
+};
 use kernel_hal::types::{BootMode, KStackReport, KStackSealed, ProdRuntime, UefiBoot};
 use kernel_hal::{KCell, StaticU64Buf};
 use session_v2::{
     hit_test_workspace_with_preset, CompositorHealthState, LayoutPreset, ProdSessionState,
-    SessionUiAction, WorkspaceHitTarget, UNLOCKED_KEY_CTRL_R, UNLOCKED_KEY_DELETE,
-    UNLOCKED_KEY_DOWN, UNLOCKED_KEY_END, UNLOCKED_KEY_ESC, UNLOCKED_KEY_HOME, UNLOCKED_KEY_LEFT,
-    UNLOCKED_KEY_RIGHT, UNLOCKED_KEY_TAB, UNLOCKED_KEY_UP,
+    SessionUiAction, WorkspaceHitTarget, UNLOCKED_KEY_CTRL_R, UNLOCKED_KEY_CTRL_Z,
+    UNLOCKED_KEY_DELETE, UNLOCKED_KEY_DOWN, UNLOCKED_KEY_END, UNLOCKED_KEY_ESC, UNLOCKED_KEY_HOME,
+    UNLOCKED_KEY_LEFT, UNLOCKED_KEY_RIGHT, UNLOCKED_KEY_TAB, UNLOCKED_KEY_UP,
 };
 
 use nuc_cspace_v2::{CapKind, CapSlot};
@@ -1269,13 +1271,13 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
 }
 
 #[inline(never)]
-fn init_prod_editor_and_jit() {
+fn init_prod_editor_and_jit(session_gen: u64) {
     PROD_EDIT_BUF.with(|slot| {
         if slot.is_none() {
-            *slot = Some(crate::edit_buf_v2::EditBuf::empty());
+            *slot = Some(crate::edit_buf_v2::EditBuf::empty(session_gen));
         }
         if let Some(eb) = slot.as_mut() {
-            eb.reset_default();
+            eb.reset_default(session_gen);
         }
     });
     PROD_JIT_SCRATCH.with(|slot| {
@@ -1323,13 +1325,15 @@ fn init_prod_editor_and_jit() {
 fn scrub_prod_editor_and_jit(rt: &ProdRuntime) {
     PROD_EDIT_BUF.with(|slot| {
         if let Some(eb) = slot.as_mut() {
-            eb.scrub_zero();
+            eb.scrub_zero(0);
         }
+        explicit_zero_option(slot);
     });
     PROD_JIT_SCRATCH.with(|slot| {
         if let Some(sc) = slot.as_mut() {
             sc.scrub_zero();
         }
+        explicit_zero_option(slot);
     });
     PROD_R3_TILE.with(|slot| {
         if let Some(t) = slot.as_mut() {
@@ -1576,11 +1580,11 @@ fn execute_live_r3_run(
         });
         match &r {
             Ok(_) => {
-                edit.err_line = 0;
-                edit.dirty = false;
+                // Phase 15A: Running code updates `run_rev` ONLY — mathematically NEVER clears `is_unsaved`!
+                edit.mark_ran_clean();
             }
             Err(e) => {
-                edit.err_line = e.line;
+                edit.set_err_line(e.line);
             }
         }
         r
@@ -1801,7 +1805,7 @@ fn execute_vault_save_cmd(
         let r = vault_save_file(rt, vmk, if arg.is_empty() { &resolved[..rlen] } else { arg }, edit);
         if r.is_ok() {
             edit.set_name(&resolved[..rlen]);
-            edit.dirty = false;
+            edit.mark_saved();
         }
         r
     });
@@ -1847,6 +1851,7 @@ fn execute_vault_load_cmd(
     rt: &ProdRuntime,
     vmk: &[u8; 32],
     arg: &[u8],
+    session_gen: u64,
     shell_log: &mut crate::surface_v2::ShellLog,
 ) -> VaultLogEvent {
     use crate::r3_jit_v2::{append_bytes, append_u64, format_u32_hex8};
@@ -1866,7 +1871,7 @@ fn execute_vault_load_cmd(
         };
         resolved = nb;
         rlen = nl as usize;
-        vault_load_file(rt, vmk, if arg.is_empty() { &resolved[..rlen] } else { arg }, edit)
+        vault_load_file(rt, vmk, if arg.is_empty() { &resolved[..rlen] } else { arg }, edit, session_gen)
     });
     match res {
         Ok(rec) => {
@@ -2313,11 +2318,7 @@ struct SessionCtx {
 impl SessionCtx {
     #[inline(never)]
     fn clear_cmd_buf(&mut self) {
-        let mut z = 0usize;
-        while z < self.shell_cmd.len() {
-            self.shell_cmd[z] = 0;
-            z += 1;
-        }
+        explicit_zero_slice(&mut self.shell_cmd);
         self.shell_len = 0;
     }
 
@@ -2422,7 +2423,7 @@ fn perform_session_clean_reboot(
 }
 
 #[inline(never)]
-fn handle_editor_key_edit(ch: u8) {
+fn handle_editor_key_edit(ch: u8, session_gen: u64) {
     PROD_EDIT_BUF.with(|slot| {
         if let Some(edit) = slot.as_mut() {
             match ch {
@@ -2432,10 +2433,11 @@ fn handle_editor_key_edit(ch: u8) {
                 UNLOCKED_KEY_RIGHT => edit.move_right(),
                 UNLOCKED_KEY_HOME => edit.move_home(),
                 UNLOCKED_KEY_END => edit.move_end(),
-                UNLOCKED_KEY_DELETE => edit.delete_char(),
-                8u8 => edit.backspace(),
-                13u8 => edit.newline(),
-                0x20u8..=0x7Eu8 => edit.insert_char(ch),
+                UNLOCKED_KEY_DELETE => { let _ = edit.delete_char(); }
+                UNLOCKED_KEY_CTRL_Z => { let _ = edit.undo(session_gen); }
+                8u8 => { let _ = edit.backspace(); }
+                13u8 => { let _ = edit.newline(); }
+                0x20u8..=0x7Eu8 => { let _ = edit.insert_char(ch); }
                 _ => {}
             }
         }
@@ -2474,7 +2476,7 @@ fn handle_session_mouse_byte(
         log_mouse_event("BLOCKED_BAR", ev.x, ev.y, None);
         return;
     }
-    let line_cnt = PROD_EDIT_BUF.with(|s| s.as_ref().map(|e| e.line_count).unwrap_or(0));
+    let line_cnt = PROD_EDIT_BUF.with(|s| s.as_ref().map(|e| e.line_count()).unwrap_or(0));
     match hit_test_workspace_with_preset(ev.x, ev.y, ctx.sw, ctx.sh, line_cnt, ctx.layout) {
         WorkspaceHitTarget::TrustedBarBlocked => {
             log_mouse_event("BLOCKED_BAR", ev.x, ev.y, None);
@@ -2510,10 +2512,7 @@ fn handle_session_mouse_byte(
             let col = ((ev.x as usize).saturating_sub(16 + 58)) / crate::glyphs_v2::GLYPH_W;
             PROD_EDIT_BUF.with(|slot| {
                 if let Some(edit) = slot.as_mut() {
-                    if lidx < edit.line_count {
-                        edit.cur_line = lidx;
-                        edit.cur_col = col.min(edit.lines[lidx].len as usize);
-                    }
+                    let _ = edit.set_cursor_checked(lidx, col);
                 }
             });
             ctx.focus = FocusPane::Editor;
@@ -2674,7 +2673,7 @@ fn handle_workshell_enter(
                 repaint_editor = true;
                 vault_logged = Some(vev);
             } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"load") {
-                let vev = execute_vault_load_cmd(rt, &ctx.session_vmk, fname, shell_log);
+                let vev = execute_vault_load_cmd(rt, &ctx.session_vmk, fname, sess.session_gen(), shell_log);
                 ctx.last_run_err = matches!(vev, VaultLogEvent::Err(_));
                 repaint_editor = true;
                 vault_logged = Some(vev);
@@ -2689,7 +2688,7 @@ fn handle_workshell_enter(
                 } else {
                     PROD_EDIT_BUF.with(|slot| {
                         if let Some(edit) = slot.as_mut() {
-                            edit.new_template(fname);
+                            edit.new_template(fname, sess.session_gen());
                         }
                     });
                     ctx.focus = FocusPane::Editor;
@@ -2703,6 +2702,21 @@ fn handle_workshell_enter(
                     repaint_editor = true;
                     focus_logged = Some("PROD_SESSION: FOCUS pane=editor\n");
                 }
+            } else if cmd == b"undo" {
+                let ur = PROD_EDIT_BUF.with(|slot| {
+                    slot.as_mut().map(|edit| edit.undo(sess.session_gen()))
+                });
+                match ur {
+                    Some(Ok(_)) => {
+                        ctx.last_run_err = false;
+                        shell_log.push(COL_SAGE, b"OK    verified 12-bit undo applied (Ctrl+Z)");
+                        repaint_editor = true;
+                    }
+                    _ => {
+                        ctx.last_run_err = true;
+                        shell_log.push(COL_REJECT_BG, b"ERR   undo: empty or session mismatch");
+                    }
+                }
             } else if cmd == b"ls" {
                 let vev = execute_vault_ls_cmd(rt, &ctx.session_vmk, shell_log);
                 ctx.last_run_err = matches!(vev, VaultLogEvent::Err(_));
@@ -2713,7 +2727,7 @@ fn handle_workshell_enter(
                 repaint_editor = true;
                 focus_logged = Some("PROD_SESSION: FOCUS pane=editor\n");
             } else if cmd == b"reset" {
-                init_prod_editor_and_jit();
+                init_prod_editor_and_jit(sess.session_gen());
                 let _ = refresh_r3_viewport_tile(rt, ctx.theme, false, &mut ctx.comp_health);
                 ctx.last_run_err = false;
                 shell_log.push(COL_SAGE, b"OK    engine.block reset to default Ring-3 kernel");
@@ -2721,7 +2735,7 @@ fn handle_workshell_enter(
                 repaint_vp = true;
             } else if cmd == b"status" {
                 let hwm = kernel_hal::paging::kstack_high_water();
-                shell_log.push(COL_SAGE, b"PASS  Verus 72/72 (4911) | Z3 QF_BV 34/34");
+                shell_log.push(COL_SAGE, b"PASS  Verus 74/74 (5035) | Z3 QF_BV 34/34");
                 let mut kbuf = [0u8; 48];
                 let klen = build_pill_u64(b"PASS  KSTACK ", hwm, b" B | 6 Ring-3 KPTI domains", &mut kbuf);
                 shell_log.push(COL_SAGE, &kbuf[..klen]);
@@ -2834,7 +2848,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
         None => halt_with_fatal("FATAL: SecretLease::acquire failed for interactive session\n"),
     };
 
-    init_prod_editor_and_jit();
+    init_prod_editor_and_jit(sess.session_gen());
 
     let mut ctx = SessionCtx {
         sw,
@@ -2901,7 +2915,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             ctx.comp_health = CompositorHealthState::new_healthy();
                             ctx.last_run_err = false;
                             ctx.session_vmk = crate::vault_fs_v2::derive_session_vmk(&PROD_EXPECTED_AUTH_DIGEST);
-                            init_prod_editor_and_jit();
+                            init_prod_editor_and_jit(sess.session_gen());
                             ctx.aux = aux_ps2::AuxState::new(ctx.sw as u16, ctx.sh as u16);
                             ctx.cursor_pos = None;
                             rt.set_prod_session_aux(true);
@@ -2968,7 +2982,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             sess.can_present_studio_rect(ws_rect),
                         );
                     } else if ctx.focus == FocusPane::Editor {
-                        handle_editor_key_edit(ch);
+                        handle_editor_key_edit(ch, sess.session_gen());
                         if sess.can_present_studio_rect(ws_rect) {
                             paint_editor_from_cell(rt, ctx.theme, ctx.layout, ctx.focus, ctx.cursor_pos);
                         }

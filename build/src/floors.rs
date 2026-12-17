@@ -7,9 +7,11 @@
 
 use std::sync::OnceLock;
 
-pub const FLOORS: [(&str, usize); 72] = [
+pub const FLOORS: [(&str, usize); 74] = [
     ("aead_chacha20", 74),
     ("airlock_pack", 21),
+    ("app_edit_v1", 72),
+    ("app_foundation_v1", 51),
     ("argon2id_mem", 87),
     ("auth_fsm", 36),
     ("aux_ps2", 19),

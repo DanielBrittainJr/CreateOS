@@ -961,6 +961,7 @@ fn build_prod_kernel(
         "nuc_init_v2", "nuc_syscall_v2", "nuc_if_v2",
         "aead_chacha20", "argon2id_mem", "lba_wall", "vtd_nvme_rw", "nvme_rw_walled",
         "tpm2_aem", "prod_display_v2", "sys_theorem_v2", "auth_fsm", "kbd_ps2", "aux_ps2", "session_v2",
+        "app_foundation_v1", "app_edit_v1",
     ] {
         let rpath = rlibs
             .get(cname)
@@ -1184,7 +1185,7 @@ fn run_pipeline_inner(
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), floor("build/cost_gate")?),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), floor("build/ecs_graph")?),
     ];
-    let os_verified_crates: [OsCrate; 68] = [
+    let os_verified_crates: [OsCrate; 70] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), floor("boot_guards")?, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), floor("ptable")?, &[]),
         ("slots", root.join("verified").join("slots.rs"), floor("slots")?, &[]),
@@ -1245,6 +1246,7 @@ fn run_pipeline_inner(
         ("hw_seal_v2", root.join("verified/hw_seal_v2.rs"), floor("hw_seal_v2")?, &[]),
         ("auth_fsm", root.join("verified/auth_fsm.rs"), floor("auth_fsm")?, &[]),
         ("sys_theorem_v2", root.join("verified/sys_theorem_v2.rs"), floor("sys_theorem_v2")?, SYS_THM_V2_DEPS),
+        ("app_foundation_v1", root.join("verified/app_foundation_v1.rs"), floor("app_foundation_v1")?, &[]),
         ("session_v2", root.join("verified/session_v2.rs"), floor("session_v2")?, SESSION_V2_DEPS),
         ("term_fb", root.join("verified/term_fb.rs"), floor("term_fb")?, &["term_grid", "term_dirty"]),
         ("cfnt_cov", root.join("verified/cfnt_cov.rs"), floor("cfnt_cov")?, &[]),
@@ -1253,6 +1255,7 @@ fn run_pipeline_inner(
         ("membrane_cap", root.join("verified/membrane_cap.rs"), floor("membrane_cap")?, &[]),
         ("noninterference_lock", root.join("verified/noninterference_lock.rs"), floor("noninterference_lock")?, &[]),
         ("shadow_fb", root.join("verified/shadow_fb.rs"), floor("shadow_fb")?, &[]),
+        ("app_edit_v1", root.join("verified/app_edit_v1.rs"), floor("app_edit_v1")?, &["app_foundation_v1"]),
     ];
     let kernel_src = root.join("kernel").join("src").join("main.rs");
     let prod_core_src_dir = root.join("kernel").join("prod_core").join("src");
@@ -1817,11 +1820,11 @@ fn run_pipeline_inner(
     // Publish grid, tracker, all 7 Phase-1 nuc_*_v2 + 6 Phase-2 + Phase-3 prod_display_v2 + Phase-4 boot_parse_v2 + Phase-5 pci_seal_v2 + sys_theorem_v2 + Phase-6 hw_seal_v2 + auth_fsm in Wave3 before Suite 9c & seed-check!
     verified_counts.extend(prove_wave(&os_verified_crates[50..52])?);
     verified_counts.extend(prove_wave(&os_verified_crates[52..59])?);
-    verified_counts.extend(prove_wave(&os_verified_crates[59..60])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[59..61])?);
     if let Some(tx) = &snapshots {
         publish_snapshot("Wave3", &os_ver_out, verified_counts.clone(), &[], &tx.wave3, session_start)?;
     }
-    verified_counts.extend(prove_wave(&os_verified_crates[60..])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[61..])?);
     if let Some(tx) = snapshots {
         publish_snapshot("Base14", &os_ver_out, verified_counts, &[], &[tx.witness], session_start)?;
     }
@@ -1901,6 +1904,8 @@ fn run_pipeline_inner(
                 "extern crate hw_seal_v2;\n",
                 "extern crate sys_theorem_v2;\n",
                 "extern crate session_v2;\n",
+                "extern crate app_foundation_v1;\n",
+                "extern crate app_edit_v1;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
                 "extern crate v1l_cache_audit_v2;\n",
@@ -1962,6 +1967,8 @@ fn run_pipeline_inner(
                 "    hw_seal_v2::theorem_hw_seal_non_vacuous();\n",
                 "    sys_theorem_v2::theorem_sys_theorem_non_vacuous();\n",
                 "    session_v2::theorem_session_v2_non_vacuous();\n",
+                "    app_foundation_v1::lemma_app_foundation_v1_non_vacuous();\n",
+                "    app_edit_v1::lemma_app_edit_v1_non_vacuous();\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
                 "    let _ = validator_v2::spec_decode_one_insn_v2(Seq::empty(), 0);\n",
                 "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
@@ -2053,6 +2060,8 @@ fn run_pipeline_inner(
                 "extern crate hw_seal_v2;\n",
                 "extern crate sys_theorem_v2;\n",
                 "extern crate session_v2;\n",
+                "extern crate app_foundation_v1;\n",
+                "extern crate app_edit_v1;\n",
                 "extern crate beat_pub_v2;\n",
                 "extern crate validator_v2;\n",
                 "extern crate v1l_cache_audit_v2;\n",
@@ -2114,6 +2123,8 @@ fn run_pipeline_inner(
                 "    hw_seal_v2::theorem_hw_seal_non_vacuous();\n",
                 "    sys_theorem_v2::theorem_sys_theorem_non_vacuous();\n",
                 "    session_v2::theorem_session_v2_non_vacuous();\n",
+                "    app_foundation_v1::lemma_app_foundation_v1_non_vacuous();\n",
+                "    app_edit_v1::lemma_app_edit_v1_non_vacuous();\n",
                 "    let _ = beat_pub_v2::V1L_BLOCKS;\n",
                 "    let _ = validator_v2::spec_decode_one_insn_v2(Seq::empty(), 0);\n",
                 "    let _ = v1l_cache_audit_v2::DOM_V1_RO_OWNER;\n",
@@ -3640,6 +3651,8 @@ fn run_seed_check_inner(
         "hw_seal_v2" => (root.join("verified/hw_seal_v2.rs"), &[], floor("hw_seal_v2")?),
         "sys_theorem_v2" => (root.join("verified/sys_theorem_v2.rs"), SYS_THM_V2_DEPS, floor("sys_theorem_v2")?),
         "session_v2" => (root.join("verified/session_v2.rs"), SESSION_V2_DEPS, floor("session_v2")?),
+        "app_foundation_v1" => (root.join("verified/app_foundation_v1.rs"), &[], floor("app_foundation_v1")?),
+        "app_edit_v1" => (root.join("verified/app_edit_v1.rs"), &["app_foundation_v1"], floor("app_edit_v1")?),
         "beat_pub_v2" => (root.join("verified/beat_pub_v2.rs"), PUB_V2_DEPS, floor("beat_pub_v2")?),
         "v1l_cache_audit_v2" => (root.join("verified/v1l_cache_audit_v2.rs"), CACHE_V2_DEPS, floor("v1l_cache_audit_v2")?),
         "system_isolation_v2" => (root.join("verified/system_isolation_v2.rs"), SYS_V2_DEPS, floor("system_isolation_v2")?),
@@ -3871,8 +3884,8 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
     ) = std::thread::scope(|s| {
         let h_seed = s.spawn(move || {
             let snap = match crate_name {
-                "block_ir" | "block_ir_v1" | "build/release_gate" | "build/release_gate_v2" | "huge_pool" | "nuc_policy_v2" | "aead_chacha20" | "argon2id_mem" | "tpm2_aem" | "lba_wall" | "boot_parse_v2" | "pci_seal_v2" | "hw_seal_v2" => None,
-                "cfnt_cov" | "ui_view_proj" | "aux_ps2" | "auth_fsm" | "membrane_cap" | "noninterference_lock" | "shadow_fb" | "term_dirty" | "term_fb" | "airlock_pack" | "nvme_ro" | "vtd_nvme" | "vtd_nvme_rw" | "nvme_rw_walled" | "prod_display_v2" | "sys_theorem_v2" | "session_v2" | "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "nuc_cspace_v2" | "nuc_vspace_v2" | "nuc_ipc_sched_v2" | "nuc_init_v2" | "nuc_syscall_v2" | "nuc_if_v2" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
+                "block_ir" | "block_ir_v1" | "build/release_gate" | "build/release_gate_v2" | "huge_pool" | "nuc_policy_v2" | "aead_chacha20" | "argon2id_mem" | "tpm2_aem" | "lba_wall" | "boot_parse_v2" | "pci_seal_v2" | "hw_seal_v2" | "app_foundation_v1" => None,
+                "cfnt_cov" | "ui_view_proj" | "aux_ps2" | "auth_fsm" | "membrane_cap" | "noninterference_lock" | "shadow_fb" | "term_dirty" | "term_fb" | "airlock_pack" | "nvme_ro" | "vtd_nvme" | "vtd_nvme_rw" | "nvme_rw_walled" | "prod_display_v2" | "sys_theorem_v2" | "session_v2" | "app_edit_v1" | "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "nuc_cspace_v2" | "nuc_vspace_v2" | "nuc_ipc_sched_v2" | "nuc_init_v2" | "nuc_syscall_v2" | "nuc_if_v2" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
                 _ if needs_wave2 => Some(seed_w2_rx.recv().map_err(|_| "Wave2 proof inputs unavailable")?),
                 _ => Some(seed_rx.recv().map_err(|_| "Base12 proof inputs unavailable")?),
             };

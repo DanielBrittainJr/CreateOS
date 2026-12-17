@@ -1487,6 +1487,20 @@ pub fn audit_efi_secret_hygiene_str(
         None
     };
 
+    let find_sym_substr = |needle: &str| -> Option<(u32, u32)> {
+        for (&rva, name) in &syms {
+            if name.contains(needle) {
+                let end_rva = syms
+                    .iter()
+                    .find(|(&nrva, _)| nrva > rva)
+                    .map(|(&nrva, _)| nrva)
+                    .unwrap_or(rva.saturating_add(0x4000));
+                return Some((rva, end_rva));
+            }
+        }
+        None
+    };
+
     let zero_sym = find_sym("hal_explicit_zero");
     let scrub_sym = find_sym("hal_scrub_stack_below");
     let ct_sym = find_sym("ct_eq_32");
@@ -1494,6 +1508,24 @@ pub fn audit_efi_secret_hygiene_str(
     let all_scrub_sym = find_sym("hal_scrub_all_secret_cells");
     let verify_sym = find_sym("hal_verify_passphrase_ct");
     let lease_scrub_sym = find_sym("scrub_now");
+
+    // Phase 15A anti-DSE scrubbers in `createos-prod.efi` (`kernel_prod_core`).
+    let is_prod_binary = syms.values().any(|n| n.contains("kernel_prod_core"));
+    let zero_slice_sym = find_sym_substr("explicit_zero_slice");
+    let prod_scrub_sym = find_sym_substr("25scrub_prod_editor_and_jit");
+    let clear_cmd_sym = find_sym_substr("13clear_cmd_buf");
+    let jit_scrub_sym = find_sym_substr("10JitScratch10scrub_zero");
+    if is_prod_binary {
+        if prod_scrub_sym.is_none() {
+            violations.push("Gate 5c P15A: missing `scrub_prod_editor_and_jit` symbol in prod link map".into());
+        }
+        if clear_cmd_sym.is_none() {
+            violations.push("Gate 5c P15A: missing `SessionCtx::clear_cmd_buf` symbol in prod link map".into());
+        }
+        if jit_scrub_sym.is_none() {
+            violations.push("Gate 5c P15A: missing `JitScratch::scrub_zero` symbol in prod link map".into());
+        }
+    }
 
     if zero_sym.is_none() {
         violations.push("Gate 5c: missing `hal_explicit_zero` symbol in link map".into());
@@ -1532,10 +1564,15 @@ pub fn audit_efi_secret_hygiene_str(
     }
 
     let zero_va = zero_sym.map(|(r, _)| base.wrapping_add(r as u64));
+    let zero_slice_va = zero_slice_sym.map(|(r, _)| base.wrapping_add(r as u64));
     let scrub_va = scrub_sym.map(|(r, _)| base.wrapping_add(r as u64));
     let ct_va = ct_sym.map(|(r, _)| base.wrapping_add(r as u64));
     let to_range = |s: Option<(u32, u32)>| s.map(|(a, b)| (base.wrapping_add(a as u64), base.wrapping_add(b as u64)));
     let zero_range = to_range(zero_sym);
+    let zero_slice_range = to_range(zero_slice_sym);
+    let prod_scrub_range = to_range(prod_scrub_sym);
+    let clear_cmd_range = to_range(clear_cmd_sym);
+    let jit_scrub_range = to_range(jit_scrub_sym);
     let scrub_range = to_range(scrub_sym);
     let ct_range = to_range(ct_sym);
     let ct16_range = to_range(ct16_sym);
@@ -1546,6 +1583,10 @@ pub fn audit_efi_secret_hygiene_str(
     let in_range = |addr: u64, r: Option<(u64, u64)>| r.is_some_and(|(a, b)| addr >= a && addr < b);
 
     let mut explicit_zero_calls = 0usize;
+    let mut zero_slice_calls_zero = false;
+    let mut prod_scrub_zero_calls = 0usize;
+    let mut clear_cmd_calls_zero = false;
+    let mut jit_scrub_zero_calls = 0usize;
     let mut scrub_stack_calls_zero = false;
     let mut all_scrub_calls_zero = false;
     let mut lease_scrub_calls_zero = false;
@@ -1575,8 +1616,13 @@ pub fn audit_efi_secret_hygiene_str(
         // `ct_eq_32`, and `hal_scrub_stack_below`!
         if matches!(ml.as_str(), "call" | "callq" | "jmp" | "jmpq") {
             let target = parse_call_target_va(ops);
+            let is_zero_target = (zero_va.is_some() && target == zero_va)
+                || (zero_slice_va.is_some() && target == zero_slice_va);
             if zero_va.is_some() && target == zero_va {
                 explicit_zero_calls += 1;
+                if in_range(addr, zero_slice_range) {
+                    zero_slice_calls_zero = true;
+                }
                 if in_range(addr, scrub_range) {
                     scrub_stack_calls_zero = true;
                 }
@@ -1588,6 +1634,17 @@ pub fn audit_efi_secret_hygiene_str(
                 }
                 if in_range(addr, verify_range) {
                     verify_zero_calls += 1;
+                }
+            }
+            if is_zero_target {
+                if in_range(addr, prod_scrub_range) {
+                    prod_scrub_zero_calls += 1;
+                }
+                if in_range(addr, clear_cmd_range) {
+                    clear_cmd_calls_zero = true;
+                }
+                if in_range(addr, jit_scrub_range) {
+                    jit_scrub_zero_calls += 1;
                 }
             }
             if ct_va.is_some() && target == ct_va && in_range(addr, verify_range) {
@@ -1690,6 +1747,22 @@ pub fn audit_efi_secret_hygiene_str(
     }
     if ct16_sym.is_some() && (ct_eq_16_insns == 0 || !ct16_saw_ret) {
         violations.push("Gate 5c v2: `ct_eq_16` missing instructions or `ret` in disassembly".into());
+    }
+    if zero_slice_sym.is_some() && !zero_slice_calls_zero {
+        violations.push("Gate 5c P15A: `explicit_zero_slice` does not call `hal_explicit_zero`".into());
+    }
+    if prod_scrub_sym.is_some() && prod_scrub_zero_calls < 2 {
+        violations.push(format!(
+            "Gate 5c P15A: `scrub_prod_editor_and_jit` must invoke `hal_explicit_zero` for both PROD_EDIT_BUF and PROD_JIT_SCRATCH, found {prod_scrub_zero_calls} calls"
+        ));
+    }
+    if clear_cmd_sym.is_some() && !clear_cmd_calls_zero {
+        violations.push("Gate 5c P15A: `SessionCtx::clear_cmd_buf` does not call `hal_explicit_zero` / `explicit_zero_slice`".into());
+    }
+    if jit_scrub_sym.is_some() && jit_scrub_zero_calls < 3 {
+        violations.push(format!(
+            "Gate 5c P15A: `JitScratch::scrub_zero` must invoke `hal_explicit_zero` / `explicit_zero_slice` for consts, code, and out_bytes, found {jit_scrub_zero_calls} calls"
+        ));
     }
 
     Ok(SecretHygieneReport {

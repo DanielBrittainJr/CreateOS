@@ -169,16 +169,17 @@ pub fn run_r3_ai_clerk_query(
     };
     let mut consts: u64 = 0;
     let mut total_bytes: u64 = 0;
+    let lcnt = edit.line_count();
     let mut i = 0usize;
-    while i < edit.line_count {
-        let lb = edit.lines[i].as_bytes();
+    while i < lcnt {
+        let lb = edit.line_bytes(i);
         total_bytes = total_bytes.saturating_add(lb.len() as u64 + 1);
         if lb.starts_with(b"const ") {
             consts += 1;
         }
         i += 1;
     }
-    let lines = edit.line_count as u64;
+    let lines = lcnt as u64;
 
     let mut regs = rt.stage_prod_domain(4, DOM4_AI_CLERK_ANALYZE_CODE, false)?;
     let ai_zero_px = rt.verify_prod_dom_zero_pixel_mappings(4);

@@ -962,7 +962,7 @@ impl Console<'_> {
                     "Editor: h j k l or arrows   i insert   Esc normal   x delete   :q Enter quit",
                     2,
                 );
-                self.msg("Reboot: F12 or Ctrl+Alt+Delete", 2);
+                self.msg("Reboot: Ctrl+Alt+F12 or Ctrl+Alt+Delete", 2);
             }
             b"" => {}
             _ => {
@@ -986,7 +986,7 @@ impl Console<'_> {
                 self.put(self.row, self.col, b' ', 0, 1);
                 self.col -= 1;
             }
-            b @ 32..=126 if self.col + 1 < self.w => {
+            b @ 32..=126 if self.col + 1 < self.w && ((self.col - 12) as usize) < self.m.command.len() => {
                 self.m.command[(self.col - 12) as usize] = b;
                 self.put(self.row, self.col, b, 0, 1);
                 self.col += 1;

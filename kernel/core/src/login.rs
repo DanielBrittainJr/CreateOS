@@ -458,9 +458,9 @@ fn render_login_band(
             let _ = b.prop_text(&DIN13_REG, bx + 12, 12, b"X-RAY SAS ACTIVE  (Esc)", AMBER);
         } else {
             let hint: &[u8] = if st.motion == MotionMode::Smooth {
-                b"Super+Shift+Esc X-Ray   |   Tab Motion: Smooth   |   F12 Reboot"
+                b"Super+Shift+Esc X-Ray   |   Tab Motion: Smooth   |   Ctrl+Alt+F12 Reboot"
             } else {
-                b"Super+Shift+Esc X-Ray   |   Tab Motion: Off   |   F12 Reboot"
+                b"Super+Shift+Esc X-Ray   |   Tab Motion: Off   |   Ctrl+Alt+F12 Reboot"
             };
             let rx = (sw as i32 - 442).max(460);
             let _ = b.prop_text(&DIN13_REG, rx, 12, hint, MUTED);

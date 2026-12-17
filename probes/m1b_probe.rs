@@ -459,8 +459,13 @@ unsafe fn probe_selectors_and_gdt(out: &mut Out) {
 }
 
 unsafe fn probe_cpuid_and_msrs(out: &mut Out) -> bool {
-    let (max_leaf, _, _, _) = cpuid(0, 0);
+    let (max_leaf, v_b, v_c, v_d) = cpuid(0, 0);
+    let is_intel = v_b == 0x756e_6547 && v_d == 0x4965_6e69 && v_c == 0x6c65_746e;
     let (l1_a, _, l1_c, l1_d) = cpuid(1, 0);
+    let has_msr = ((l1_d >> 5) & 1) != 0;
+    let has_apic = ((l1_d >> 9) & 1) != 0;
+    let has_sep = ((l1_d >> 11) & 1) != 0;
+    let has_mtrr = ((l1_d >> 12) & 1) != 0;
     let hypervisor = ((l1_c >> 31) & 1) != 0;
 
     out.kv_hex("CPUID_01: eax=", l1_a as u64);
@@ -530,6 +535,12 @@ unsafe fn probe_cpuid_and_msrs(out: &mut Out) -> bool {
     }
 
     let (ext_max, _, _, _) = cpuid(0x8000_0000, 0);
+    let has_lm = if ext_max >= 0x8000_0001 {
+        let (_, _, _, e1_d) = cpuid(0x8000_0001, 0);
+        ((e1_d >> 29) & 1) != 0
+    } else {
+        false
+    };
     if ext_max >= 0x8000_0008 {
         let (a8, _, _, _) = cpuid(0x8000_0008, 0);
         out.kv_dec("CPUID_80000008: phys_bits=", (a8 & 0xFF) as u64);
@@ -537,13 +548,13 @@ unsafe fn probe_cpuid_and_msrs(out: &mut Out) -> bool {
         out.nl();
     }
 
-    // Read-only MSRs (strictly guarded by CPUID bits!)
-    let apic_base = rdmsr(0x1B);
-    let efer = rdmsr(0xC000_0080);
-    let sysenter_cs = rdmsr(0x174);
-    let mtrrcap = rdmsr(0xFE);
-    let mtrr_def = rdmsr(0x2FF);
-    let ucode = rdmsr(0x8B) >> 32;
+    // Read-only MSRs strictly guarded by CPUID feature bits.
+    let apic_base = if has_msr && has_apic { rdmsr(0x1B) } else { 0 };
+    let efer = if has_msr && has_lm { rdmsr(0xC000_0080) } else { 0 };
+    let sysenter_cs = if has_msr && has_sep { rdmsr(0x174) } else { 0 };
+    let mtrrcap = if has_msr && has_mtrr { rdmsr(0xFE) } else { 0 };
+    let mtrr_def = if has_msr && has_mtrr { rdmsr(0x2FF) } else { 0 };
+    let ucode = if has_msr && is_intel { rdmsr(0x8B) >> 32 } else { 0 };
 
     out.kv_hex("MSR_APIC_BASE=", apic_base);
     out.kv_dec(" x2apic=", (apic_base >> 10) & 1);
@@ -558,7 +569,7 @@ unsafe fn probe_cpuid_and_msrs(out: &mut Out) -> bool {
     out.kv_hex(" MTRR_DEF=", mtrr_def);
     out.nl();
 
-    if has_arch_cap {
+    if has_msr && has_arch_cap {
         let ac = rdmsr(0x10A);
         out.kv_hex("MSR_ARCH_CAP=", ac);
         out.kv_dec(" rdcl_no=", ac & 1);
@@ -575,13 +586,13 @@ unsafe fn probe_cpuid_and_msrs(out: &mut Out) -> bool {
         out.s("MSR_ARCH_CAP=NOT_SUPPORTED\n");
     }
 
-    if has_ibrs_ibpb {
+    if has_msr && has_ibrs_ibpb {
         let sc = rdmsr(0x48);
         out.kv_hex("MSR_SPEC_CTRL=", sc);
         out.nl();
     }
 
-    if !hypervisor {
+    if !hypervisor && has_msr && is_intel {
         let misc = rdmsr(0x1A0);
         let smi0 = rdmsr(0x34);
         out.kv_hex("MSR_MISC_ENABLE=", misc);

@@ -1544,11 +1544,11 @@ fn overlay_r3_tile_in_strip(
     } else {
         (0usize, 1usize, R3_TILE_W, R3_TILE_H, false)
     };
-    let tx0 = vp.x1().saturating_sub(tw + 18);
-    let ty0 = vp.y1().saturating_sub(th + 18);
+    let tx0 = vp.x1().saturating_sub(tw + 18).max(vp.x);
+    let ty0 = vp.y1().saturating_sub(th + 18).max(vp.y);
     if show_lbl {
         let ly = ty0.saturating_sub(18);
-        if y >= ly && y < ly + GLYPH_H {
+        if ly >= vp.y && y >= ly && y < ly + GLYPH_H {
             if tile.faulted {
                 let lbl: &[u8] = if tw >= 400 {
                     b"DOM5 FAULTED | TYPE: disp recover"
@@ -1566,16 +1566,19 @@ fn overlay_r3_tile_in_strip(
             }
         }
     }
-    if y < ty0 || y >= ty0 + th {
+    if y < ty0 || y >= ty0 + th || y >= vp.y1() {
         return;
     }
     let x1 = x0 + strip.len();
-    let tx1 = tx0 + tw;
+    let tx1 = (tx0 + tw).min(vp.x1());
     if tx1 <= x0 || tx0 >= x1 {
         return;
     }
-    let xs = if tx0 > x0 { tx0 } else { x0 };
-    let xe = if tx1 < x1 { tx1 } else { x1 };
+    let xs = tx0.max(x0).max(vp.x);
+    let xe = tx1.min(x1);
+    if xs >= xe {
+        return;
+    }
     if tile.faulted {
         let on_top_bot = y == ty0 || y + 1 == ty0 + th;
         let mut px = xs;

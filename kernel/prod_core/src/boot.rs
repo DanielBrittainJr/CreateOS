@@ -32,7 +32,8 @@ use kernel_hal::prod_kpti::{
     PROD_SHARED_RO_PAGE, PROD_STACK_PAGE,
 };
 use kernel_hal::secret::{
-    explicit_zero_option, explicit_zero_slice, hal_scrub_all_secret_cells, SecretLease,
+    explicit_zero_option, explicit_zero_slice, hal_scrub_all_secret_cells,
+    register_fatal_scrub_hook, SecretLease,
 };
 use kernel_hal::types::{BootMode, KStackReport, KStackSealed, ProdRuntime, UefiBoot};
 use kernel_hal::{KCell, StaticU64Buf};
@@ -59,7 +60,7 @@ use prod_display_v2::{
 };
 use crate::nvme_probe::{run_prod_nvme_probe, ProdNvmeProbeReport};
 use crate::vault_probe::{run_prod_vault_probe, verify_tpm2_wire_protocol_loopback};
-use nvme_rw_walled::{NVME_OPC_FLUSH, NVME_OPC_READ};
+use nvme_rw_walled::NVME_OPC_READ;
 use sys_theorem_v2::{
     step_workstation_posture_exec, verify_workstation_posture_pure, WorkstationOp,
     WorkstationPosture,
@@ -900,7 +901,7 @@ fn verify_prod_sys_theorem_v2(
     let ecam_unmapped = sweep.leaves_4k > 0 && sweep.kpt_upper_ro > 0;
     let pe_wx_clean = sweep.exec_4k > 0 && sweep.leaves_2m > 0;
     let vault_clear_bytes_on_disk = if obs.vault_clear_zero
-        && (!nrep.present || nrep.read_only_mode || nrep.readback_decrypt_ok)
+        && (!nrep.present || nrep.read_only_mode || nrep.wrap_reads_ok)
     {
         0
     } else {
@@ -939,16 +940,10 @@ fn verify_prod_sys_theorem_v2(
         nvme_read_only_mode: nrep.read_only_mode,
         wall_first_lba: nrep.wall_first_lba,
         wall_last_lba: nrep.wall_last_lba,
-        last_nvme_opcode: if nrep.read_only_mode || nrep.existing_vault_preserved {
-            NVME_OPC_READ
-        } else {
-            NVME_OPC_FLUSH
-        },
+        last_nvme_opcode: NVME_OPC_READ,
         nvme_writes_issued: nrep.writes_issued as u64,
         vault_epoch: if nrep.existing_vault_preserved {
             nrep.existing_epoch
-        } else if nrep.cow_write_ok {
-            2
         } else {
             1
         },
@@ -1012,6 +1007,7 @@ fn verify_prod_sys_theorem_v2(
 }
 
 pub fn run_prod_kernel(uefi: UefiBoot) -> ! {
+    register_fatal_scrub_hook(prod_fatal_scrub_all);
     log_init();
     log_str("\n=== CreateOS Microkernel v2 Phase 3 (Production Nucleus + Visual Split + Live NVMe CoW) ===\n");
 
@@ -1252,21 +1248,21 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
                 || !nrep.gpt_wall_minted
                 || nrep.bad_writes_rejected != 9
                 || nrep.bad_opcs_rejected != 4
-                || !nrep.cow_write_ok
-                || nrep.flush_count != 2
-                || !nrep.readback_decrypt_ok
+                || nrep.writes_issued != 0
+                || nrep.flush_count != 0
+                || !nrep.wrap_reads_ok
                 || !nrep.tx_scrubbed
                 || !nrep.shutdown_ok
             {
-                halt_with_fatal("FATAL: Phase 3 live PCIe NVMe Anti-Brick GPT CoW transaction failed\n");
+                halt_with_fatal("FATAL: Phase 15C strictly read-only pre-login NVMe probe failed\n");
             }
-            log_str("PROD_NVME_LIVE: OK nsze=");
+            log_str("PROD_NVME_LIVE: READ_ONLY_PROBE nsze=");
             log_dec(nrep.nsze);
             log_str(" first=");
             log_dec(nrep.wall_first_lba);
             log_str(" last=");
             log_dec(nrep.wall_last_lba);
-            log_str(" bad_writes_rej=9 bad_opcs_rej=4 flushes=2 cow_write=1 readback_ok=1 tx_scrub=1 shdn_ok=1 unsafe_shdn=");
+            log_str(" bad_writes_rej=9 bad_opcs_rej=4 writes=0 wrap_reads=66 tx_scrub=1 shdn_ok=1 unsafe_shdn=");
             log_dec(nrep.unsafe_shdn);
             log_str("\n");
         }
@@ -1277,6 +1273,11 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     // Step 8: Phase 3/4 Live 6-Domain Ring-3 Factotum + LockArt/DisplayServer/WM/Studio + Super+L Suite!
     let obs = run_phase2_ring3_services_suite(&rt);
     let trep = obs.trep;
+
+    let uefi_rng_ok = crate::vault_fs_v2::init_vault_entropy(&rt, &trep);
+    log_str("PROD_ENTROPY: uefi_rng=");
+    log_dec(uefi_rng_ok as u64);
+    log_str("\n");
 
     let final_sweep = rt.audit_final_kernel_cr3();
 
@@ -1340,7 +1341,7 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
 }
 
 #[inline(never)]
-fn init_prod_editor_and_jit(session_gen: u64) {
+fn init_prod_edit_slot(session_gen: u64) {
     PROD_EDIT_BUF.with(|slot| {
         if slot.is_none() {
             *slot = Some(crate::edit_buf_v2::EditBuf::empty(session_gen));
@@ -1349,14 +1350,23 @@ fn init_prod_editor_and_jit(session_gen: u64) {
             eb.reset_default(session_gen);
         }
     });
+}
+
+static EMPTY_JIT_SCRATCH_OPT: Option<crate::r3_jit_v2::JitScratch> =
+    Some(crate::r3_jit_v2::JitScratch::empty());
+
+#[inline(never)]
+fn init_prod_jit_slot() {
+    PROD_JIT_SCRATCH.init_if_none_from_static(&EMPTY_JIT_SCRATCH_OPT);
     PROD_JIT_SCRATCH.with(|slot| {
-        if slot.is_none() {
-            *slot = Some(crate::r3_jit_v2::JitScratch::empty());
-        }
         if let Some(sc) = slot.as_mut() {
             sc.scrub_zero();
         }
     });
+}
+
+#[inline(never)]
+fn init_prod_tile_and_samples() {
     PROD_R3_TILE.with(|slot| {
         if slot.is_none() {
             *slot = Some(crate::r3_disp_v2::R3TileSurface::empty());
@@ -1380,6 +1390,10 @@ fn init_prod_editor_and_jit(session_gen: u64) {
         }
         *slot = Some(init);
     });
+}
+
+#[inline(never)]
+fn init_prod_shell_log_slot() {
     PROD_SHELL_LOG.with(|slot| {
         if slot.is_none() {
             *slot = Some(crate::surface_v2::ShellLog::new());
@@ -1388,6 +1402,14 @@ fn init_prod_editor_and_jit(session_gen: u64) {
             sl.clear();
         }
     });
+}
+
+#[inline(never)]
+fn init_prod_editor_and_jit(session_gen: u64) {
+    init_prod_edit_slot(session_gen);
+    init_prod_jit_slot();
+    init_prod_tile_and_samples();
+    init_prod_shell_log_slot();
 }
 
 #[inline(never)]
@@ -1432,6 +1454,19 @@ fn scrub_prod_editor_and_jit(rt: &ProdRuntime) {
     let _ = rt.stage_prod_domain(4, &[0x0F, 0x0B], false);
     let _ = rt.stage_prod_domain(5, &[0x0F, 0x0B], false);
     let _ = rt.stage_prod_domain(6, &[0x0F, 0x0B], false);
+}
+
+/// Phase 15C lock-free fatal-exit scrubber registered with Layer-1 HAL (`register_fatal_scrub_hook`).
+/// Unconditionally wipes static vault subkeys, entropy pool, NVMe DMA scratch pages, Argon2id RAM,
+/// editor text/undo history, JIT scratch, and shell logs on panic, exception, `fatal_halt`, or reboot.
+#[inline(never)]
+fn prod_fatal_scrub_all() {
+    crate::vault_fs_v2::fatal_scrub_vault_secrets();
+    crate::nvme_probe::scrub_nvme_buffers();
+    crate::vault_probe::scrub_argon_buffers();
+    PROD_EDIT_BUF.fatal_zero_raw();
+    PROD_JIT_SCRATCH.fatal_zero_raw();
+    PROD_SHELL_LOG.fatal_zero_raw();
 }
 
 #[inline(never)]
@@ -1850,8 +1885,6 @@ fn log_vault_event(ev: &VaultLogEvent) {
 #[inline(never)]
 fn execute_vault_save_cmd(
     rt: &ProdRuntime,
-    vmk: &[u8; 32],
-    vault_salt: Option<&[u8; 16]>,
     arg: &[u8],
     shell_log: &mut crate::surface_v2::ShellLog,
 ) -> VaultLogEvent {
@@ -1872,7 +1905,7 @@ fn execute_vault_save_cmd(
         };
         resolved = nb;
         rlen = nl as usize;
-        let r = vault_save_file(rt, vmk, vault_salt, if arg.is_empty() { &resolved[..rlen] } else { arg }, edit);
+        let r = vault_save_file(rt, if arg.is_empty() { &resolved[..rlen] } else { arg }, edit);
         if r.is_ok() {
             edit.set_name(&resolved[..rlen]);
             edit.mark_saved();
@@ -1919,7 +1952,6 @@ fn execute_vault_save_cmd(
 #[inline(never)]
 fn execute_vault_load_cmd(
     rt: &ProdRuntime,
-    vmk: &[u8; 32],
     arg: &[u8],
     session_gen: u64,
     shell_log: &mut crate::surface_v2::ShellLog,
@@ -1941,7 +1973,7 @@ fn execute_vault_load_cmd(
         };
         resolved = nb;
         rlen = nl as usize;
-        vault_load_file(rt, vmk, if arg.is_empty() { &resolved[..rlen] } else { arg }, edit, session_gen)
+        vault_load_file(rt, if arg.is_empty() { &resolved[..rlen] } else { arg }, edit, session_gen)
     });
     match res {
         Ok(rec) => {
@@ -1981,8 +2013,6 @@ fn execute_vault_load_cmd(
 #[inline(never)]
 fn execute_vault_rm_cmd(
     rt: &ProdRuntime,
-    vmk: &[u8; 32],
-    vault_salt: Option<&[u8; 16]>,
     arg: &[u8],
     shell_log: &mut crate::surface_v2::ShellLog,
 ) -> VaultLogEvent {
@@ -1994,7 +2024,7 @@ fn execute_vault_rm_cmd(
         shell_log.push(COL_REJECT_BG, b"ERR   rm: usage 'rm <filename>'");
         return VaultLogEvent::Err("RM");
     }
-    match vault_remove_file(rt, vmk, vault_salt, arg) {
+    match vault_remove_file(rt, arg) {
         Ok(rec) => {
             let (nlen, nbuf) = copy_name20(arg);
             let mut l1 = [0u8; SHELL_LINE_CAP];
@@ -2023,51 +2053,50 @@ fn execute_vault_rm_cmd(
 #[inline(never)]
 fn execute_vault_ls_cmd(
     rt: &ProdRuntime,
-    vmk: &[u8; 32],
     shell_log: &mut crate::surface_v2::ShellLog,
 ) -> VaultLogEvent {
     use crate::r3_jit_v2::{append_bytes, append_u64, format_u32_hex8};
     use crate::surface_v2::{COL_AMBER, COL_DIM, COL_IVORY, COL_REJECT_BG, SHELL_LINE_CAP};
-    use crate::vault_fs_v2::vault_list_files;
+    use crate::vault_fs_v2::with_vault_list_files;
 
-    match vault_list_files(rt, vmk) {
-        Ok(list) => {
-            let mut hdr = [0u8; SHELL_LINE_CAP];
-            let mut ph = 0usize;
-            append_bytes(&mut hdr, &mut ph, b"VAULT ep=");
-            append_u64(&mut hdr, &mut ph, list.epoch);
-            append_bytes(&mut hdr, &mut ph, b" | ");
-            append_u64(&mut hdr, &mut ph, list.count as u64);
-            append_bytes(&mut hdr, &mut ph, b"/8 files | LBA ");
-            append_u64(&mut hdr, &mut ph, list.wall_first);
-            append_bytes(&mut hdr, &mut ph, b"..");
-            append_u64(&mut hdr, &mut ph, list.wall_last);
-            shell_log.push(COL_AMBER, &hdr[..ph]);
+    match with_vault_list_files(rt, |list| {
+        let mut hdr = [0u8; SHELL_LINE_CAP];
+        let mut ph = 0usize;
+        append_bytes(&mut hdr, &mut ph, b"VAULT ep=");
+        append_u64(&mut hdr, &mut ph, list.epoch);
+        append_bytes(&mut hdr, &mut ph, b" | ");
+        append_u64(&mut hdr, &mut ph, list.count as u64);
+        append_bytes(&mut hdr, &mut ph, b"/8 files | LBA ");
+        append_u64(&mut hdr, &mut ph, list.wall_first);
+        append_bytes(&mut hdr, &mut ph, b"..");
+        append_u64(&mut hdr, &mut ph, list.wall_last);
+        shell_log.push(COL_AMBER, &hdr[..ph]);
 
-            if list.count == 0 {
-                shell_log.push(COL_DIM, b"  (empty - run 'save' to encrypt active file)");
-            } else {
-                let mut i = 0usize;
-                while i < list.count {
-                    let f = &list.files[i];
-                    let mut fl = [0u8; SHELL_LINE_CAP];
-                    let mut pf = 0usize;
-                    let mut hex = [0u8; 8];
-                    format_u32_hex8(f.sha_word0, &mut hex);
-                    append_bytes(&mut fl, &mut pf, b"  ");
-                    append_bytes(&mut fl, &mut pf, f.name_bytes());
-                    append_bytes(&mut fl, &mut pf, b" | ");
-                    append_u64(&mut fl, &mut pf, f.lines as u64);
-                    append_bytes(&mut fl, &mut pf, b" ln | ");
-                    append_u64(&mut fl, &mut pf, f.bytes as u64);
-                    append_bytes(&mut fl, &mut pf, b" B | ");
-                    append_bytes(&mut fl, &mut pf, &hex);
-                    shell_log.push(COL_IVORY, &fl[..pf]);
-                    i += 1;
-                }
+        if list.count == 0 {
+            shell_log.push(COL_DIM, b"  (empty - run 'save' to encrypt active file)");
+        } else {
+            let mut i = 0usize;
+            while i < list.count {
+                let f = &list.files[i];
+                let mut fl = [0u8; SHELL_LINE_CAP];
+                let mut pf = 0usize;
+                let mut hex = [0u8; 8];
+                format_u32_hex8(f.sha_word0, &mut hex);
+                append_bytes(&mut fl, &mut pf, b"  ");
+                append_bytes(&mut fl, &mut pf, f.name_bytes());
+                append_bytes(&mut fl, &mut pf, b" | ");
+                append_u64(&mut fl, &mut pf, f.lines as u64);
+                append_bytes(&mut fl, &mut pf, b" ln | ");
+                append_u64(&mut fl, &mut pf, f.bytes as u64);
+                append_bytes(&mut fl, &mut pf, b" B | ");
+                append_bytes(&mut fl, &mut pf, &hex);
+                shell_log.push(COL_IVORY, &fl[..pf]);
+                i += 1;
             }
-            VaultLogEvent::LsOk { epoch: list.epoch, files: list.count }
         }
+        VaultLogEvent::LsOk { epoch: list.epoch, files: list.count }
+    }) {
+        Ok(ev) => ev,
         Err(e) => {
             let mut le = [0u8; SHELL_LINE_CAP];
             let mut pe = 0usize;
@@ -2378,8 +2407,6 @@ struct SessionCtx {
     motion: crate::spring_v2::MotionMode,
     focus: crate::surface_v2::FocusPane,
     last_run_err: bool,
-    session_vmk: [u8; 32],
-    vault_salt: Option<[u8; 16]>,
     shell_cmd: [u8; 48],
     shell_len: usize,
     aux: aux_ps2::AuxState,
@@ -2450,8 +2477,7 @@ fn perform_session_lock_barrier(
     ctx.comp_health = CompositorHealthState::new_healthy();
     lease.scrub_now();
     ctx.clear_cmd_buf();
-    explicit_zero_slice(&mut ctx.session_vmk);
-    explicit_zero_option(&mut ctx.vault_salt);
+    crate::vault_fs_v2::scrub_vault_session_secrets();
     scrub_prod_editor_and_jit(rt);
     ctx.focus = crate::surface_v2::FocusPane::WorkShell;
     ctx.last_run_err = false;
@@ -2467,6 +2493,11 @@ fn perform_session_lock_barrier(
         log_str("PROD_SESSION: SUPER_L_RELOCKED gen=");
         log_dec(sess.session_gen());
         log_str("\n");
+    } else {
+        // Phase 15C: In SealedHalt, the workspace was already wiped by the barrier; repaint the
+        // sealed lock screen so Super+L never leaves a blank unrepainted display.
+        let linfo = ctx.make_lock_info(trep, sess, 0, sess.session_gen() as u32);
+        crate::surface_v2::paint_lock_screen(rt, ctx.lock_card, linfo, ctx.theme);
     }
 }
 
@@ -2482,8 +2513,7 @@ fn perform_session_clean_reboot(
     lease.scrub_now();
     drop(lease);
     ctx.clear_cmd_buf();
-    explicit_zero_slice(&mut ctx.session_vmk);
-    explicit_zero_option(&mut ctx.vault_salt);
+    crate::vault_fs_v2::scrub_vault_session_secrets();
     scrub_prod_editor_and_jit(rt);
     hal_scrub_all_secret_cells();
     rt.drain_and_restore_prod_keyboard();
@@ -2742,17 +2772,17 @@ fn handle_workshell_enter(
                 }
                 wm_logged = res;
             } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"save") {
-                let vev = execute_vault_save_cmd(rt, &ctx.session_vmk, ctx.vault_salt.as_ref(), fname, shell_log);
+                let vev = execute_vault_save_cmd(rt, fname, shell_log);
                 ctx.last_run_err = matches!(vev, VaultLogEvent::Err(_));
                 repaint_editor = true;
                 vault_logged = Some(vev);
             } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"load") {
-                let vev = execute_vault_load_cmd(rt, &ctx.session_vmk, fname, sess.session_gen(), shell_log);
+                let vev = execute_vault_load_cmd(rt, fname, sess.session_gen(), shell_log);
                 ctx.last_run_err = matches!(vev, VaultLogEvent::Err(_));
                 repaint_editor = true;
                 vault_logged = Some(vev);
             } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"rm") {
-                let vev = execute_vault_rm_cmd(rt, &ctx.session_vmk, ctx.vault_salt.as_ref(), fname, shell_log);
+                let vev = execute_vault_rm_cmd(rt, fname, shell_log);
                 ctx.last_run_err = matches!(vev, VaultLogEvent::Err(_));
                 vault_logged = Some(vev);
             } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"new") {
@@ -2792,7 +2822,7 @@ fn handle_workshell_enter(
                     }
                 }
             } else if cmd == b"ls" {
-                let vev = execute_vault_ls_cmd(rt, &ctx.session_vmk, shell_log);
+                let vev = execute_vault_ls_cmd(rt, shell_log);
                 ctx.last_run_err = matches!(vev, VaultLogEvent::Err(_));
                 vault_logged = Some(vev);
             } else if cmd == b"edit" {
@@ -2809,7 +2839,7 @@ fn handle_workshell_enter(
                 repaint_vp = true;
             } else if cmd == b"status" {
                 let hwm = kernel_hal::paging::kstack_high_water();
-                shell_log.push(COL_SAGE, b"PASS  Verus 74/74 (5035) | Z3 QF_BV 34/34");
+                shell_log.push(COL_SAGE, b"PASS  Verus 74/74 (5107) | Z3 QF_BV 34/34");
                 let mut kbuf = [0u8; 48];
                 let klen = build_pill_u64(b"PASS  KSTACK ", hwm, b" B | 6 Ring-3 KPTI domains", &mut kbuf);
                 shell_log.push(COL_SAGE, &kbuf[..klen]);
@@ -2935,8 +2965,6 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
         motion: MotionMode::Smooth,
         focus: FocusPane::WorkShell,
         last_run_err: false,
-        session_vmk: [0u8; 32],
-        vault_salt: None,
         shell_cmd: [0u8; 48],
         shell_len: 0,
         aux: aux_ps2::AuxState::new(sw as u16, sh as u16),
@@ -2979,18 +3007,12 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                     paint_lock_card(rt, ctx.lock_card, linfo);
                 }
                 SessionUiAction::VerifyPassphrase => {
-                    let ok = lease.verify_sha256_padded_ct(&PROD_EXPECTED_AUTH_DIGEST);
-                    let mut derived_vmk = [0u8; 32];
-                    let mut derived_salt: Option<[u8; 16]> = None;
-                    if ok {
-                        if let Some(salt) = crate::vault_fs_v2::read_or_mint_vault_salt(rt, trep) {
-                            if crate::vault_probe::derive_vmk_from_lease(&lease, &salt, &mut derived_vmk) {
-                                derived_salt = Some(salt);
-                            } else {
-                                explicit_zero_slice(&mut derived_vmk);
-                            }
-                        }
-                    }
+                    let unlock_res = crate::vault_fs_v2::unlock_or_enroll_vault(
+                        rt,
+                        &lease,
+                        &PROD_EXPECTED_AUTH_DIGEST,
+                    );
+                    let ok = !matches!(unlock_res, crate::vault_fs_v2::VaultUnlockResult::AuthRejected);
                     lease.scrub_now();
                     match sess.on_auth_result(ok) {
                         SessionUiAction::EnterUnlockedStudio => {
@@ -3000,9 +3022,6 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             ctx.layout = LayoutPreset::Balanced;
                             ctx.comp_health = CompositorHealthState::new_healthy();
                             ctx.last_run_err = false;
-                            ctx.session_vmk = derived_vmk;
-                            ctx.vault_salt = derived_salt;
-                            explicit_zero_slice(&mut derived_vmk);
                             init_prod_editor_and_jit(sess.session_gen());
                             ctx.aux = aux_ps2::AuxState::new(ctx.sw as u16, ctx.sh as u16);
                             ctx.cursor_pos = None;
@@ -3019,9 +3038,22 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             }
                             log_str("PROD_SESSION: UNLOCKED gen=");
                             log_dec(sess.session_gen());
+                            match unlock_res {
+                                crate::vault_fs_v2::VaultUnlockResult::UnlockedFromKeyslot { epoch } => {
+                                    log_str(" keyslot=1 ep=");
+                                    log_dec(epoch);
+                                }
+                                crate::vault_fs_v2::VaultUnlockResult::UnlockedFreshEnroll => {
+                                    log_str(" keyslot=enroll");
+                                }
+                                _ => {
+                                    log_str(" keyslot=corrupt");
+                                }
+                            }
                             log_str("\n");
                         }
                         SessionUiAction::ShowAuthReject => {
+                            crate::vault_fs_v2::scrub_vault_session_secrets();
                             ctx.lock_banner = LockBanner::WrongPass(sess.failed_attempts());
                             let linfo = ctx.make_lock_info(trep, &sess, 0, 0);
                             paint_lock_card(rt, ctx.lock_card, linfo);
@@ -3032,6 +3064,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                         SessionUiAction::EnterSealedHalt => {
                             rt.set_prod_session_aux(false);
                             ctx.cursor_pos = None;
+                            crate::vault_fs_v2::scrub_vault_session_secrets();
                             hal_scrub_all_secret_cells();
                             ctx.lock_banner = LockBanner::SealedHalt;
                             let linfo = ctx.make_lock_info(trep, &sess, 0, 0);
@@ -3040,7 +3073,6 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                         }
                         _ => {}
                     }
-                    explicit_zero_slice(&mut derived_vmk);
                 }
                 SessionUiAction::RepaintStudioWorkspace(ch) => {
                     if ch == UNLOCKED_KEY_TAB || (ch == UNLOCKED_KEY_ESC && ctx.focus != FocusPane::WorkShell) {

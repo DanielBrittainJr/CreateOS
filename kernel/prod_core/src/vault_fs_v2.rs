@@ -1,72 +1,94 @@
-//! Multi-Block Encrypted NVMe Copy-on-Write File Vault (`#![forbid(unsafe_code)]`).
+//! Multi-Block Encrypted NVMe Copy-on-Write File Vault v3 (`#![forbid(unsafe_code)]`).
 //!
-//! Persists up to `8` named `.block` source files (`32` lines x `64` cols each) inside the GPT
-//! `LbaWall`-bounded CreateOS Vault partition using an unverified 2-level AEAD tag-chained CoW
-//! layout built over Verus-verified `aead_chacha20`, `lba_wall`, and `nvme_rw_walled` primitives:
-//!   - Pages `0..2`: `SB_A` / `SB_B` (CRC32-checked `VaultSuperblock` + `SLT2` per-vault KDF salt)
-//!   - Pages `2..4`: `DIR_0` / `DIR_1` (ChaCha20-Poly1305 AEAD encrypted 8-slot Directory Index)
-//!   - Pages `4..20`: `FILE[0..8][0..2]` (16 dedicated `4 KiB` ChaCha20-Poly1305 AEAD encrypted file
-//!     data pages, ping-ponged per file via Verus `nvme_rw_walled::compute_file_slot_lba` and
-//!     authenticated by each directory entry's `file_tag` + canonical `VaultAad`).
-//!
-//! Commit ordering (`save`): `Write(FILE_inactive) -> Flush -> Write(DIR_inactive) -> Flush ->
-//! Write(SB_inactive) -> Flush`, advancing in-session monotonic epoch/nonce floors before any
-//! file write so retries never reuse a nonce and failing closed on superblock I/O errors.
+//! Phase 15C cryptographic vault design built over Verus-verified `sha256` (SHA-256 + HMAC-SHA256),
+//! `aead_chacha20` (ChaCha20-Poly1305), `argon2id_mem` (Argon2id), `lba_wall`, and `nvme_rw_walled`:
+//!   - **Entropy pool:** absorbs UEFI `EFI_RNG_PROTOCOL` (captured pre-ExitBootServices), TPM2 PCR0,
+//!     and serialized `RDTSC` into a forward-secure SHA-256 pool (`PROD_ENTROPY: uefi_rng=1|0`).
+//!   - **Keyslot & master key wrapping (`SB_A` / `SB_B`):** each vault has a random 16-byte `vault_id`,
+//!     random 16-byte `kdf_salt`, and random 32-byte `master_key` AEAD-wrapped under
+//!     `KEK = Argon2id(passphrase, kdf_salt)`. On enrolled disks, login authenticates directly by
+//!     unwrapping the keyslot (no static auth digest needed once enrolled).
+//!   - **Synthetic-IV (SIV) per-page keys (ZERO counter-based nonce reuse):**
+//!     `S = HMAC-SHA256(K_syn, rand16 || aad_v3[48] || SHA-256(plaintext))`,
+//!     `K_page = HMAC-SHA256(K_enc, S)`, ChaCha20-Poly1305 `nonce = [0; 12]`.
+//!     Crash, retry, or disk rollback can NEVER reuse a `(key, nonce)` pair on distinct plaintexts.
+//!   - **HMAC-SHA256 authenticated dual superblocks (`CREATEV3`, 224 B):** authenticated under `K_sb`
+//!     with Verus-proved equal-epoch tie rejection (`a.epoch == b.epoch => None`) and immediate
+//!     `epoch >= 1` readability (closes the Phase 14/15B epoch-2 data-loss bug).
+//!   - **Commit ordering (`save`):** `Write(FILE_inactive) -> Flush -> Write(DIR_inactive) -> Flush ->
+//!     Write(SB_inactive) -> Flush`, with NVMe Command-ID verification on every completion.
+//!   - **Fatal-path scrubbing:** all active vault keys live in static `.bss` (`PROD_VAULT_SECRETS`)
+//!     and are wiped by `scrub_vault_session_secrets()` on logout, `Super+L`, reboot, panic, or fatal halt.
 #![forbid(unsafe_code)]
 
-use aead_chacha20::{aead_decrypt_in_place, aead_encrypt_in_place, encode_vault_aad, VaultAad};
+use aead_chacha20::{aead_decrypt_in_place, aead_encrypt_in_place};
 use kernel_hal::cpu::{clflush_slice, rdtsc_serialized};
-use kernel_hal::secret::explicit_zero_slice;
+use kernel_hal::secret::{
+    explicit_zero_option, explicit_zero_slice, hal_scrub_stack_below, take_boot_rng_seed,
+    SecretLease,
+};
 use kernel_hal::types::ProdRuntime;
-use kernel_hal::{KCell, ProdNvmeSession};
+use kernel_hal::{KCell, ProdNvmeSession, StaticBuf};
 use lba_wall::LbaWall;
 use nvme_rw_walled::{
-    allocate_two_nonces, build_flush_sqe, build_walled_write_sqe, compute_dir_slot_lba,
-    compute_file_slot_lba, encode_superblock, encode_vault_nonce_pure, find_dir_slot_by_name_pure,
-    next_cow_plan, validate_vault_page_header_pure, VaultSuperblock, VAULT_MAX_FILE_SLOTS,
+    build_flush_sqe, build_walled_write_sqe, compute_dir_slot_lba, compute_file_slot_lba,
+    derive_page_key_from_siv_v3, derive_siv_and_page_key_v3, derive_vault_subkeys_v3,
+    encode_superblock_v3, encode_vault_aad_v3, find_dir_slot_by_name_pure, next_cow_plan_v3,
+    validate_vault_page_header_pure, VaultAadV3, VaultSuperblockV3, VAULT_MAX_FILE_SLOTS,
+    VAULT_ROLE_DIR, VAULT_ROLE_FILE, VAULT_ROLE_KEYSLOT, VAULT_SB_V3_BYTES,
 };
-use sha256::sha256_bytes;
+use sha256::{digest_to_be_bytes, sha256_bytes};
 
 use crate::edit_buf_v2::{EditBuf, EDIT_MAX_COLS, EDIT_MAX_LINES, EDIT_MAX_NAME};
 use crate::nvme_probe::{
-    encode_sb_salt_trailer, mint_session_lba_wall, read_4k_lba, read_active_superblock,
-    SbReadState, NVME_DATA_BUF, NVME_READ_BUF, NVME_SB_PAGE,
+    mint_session_lba_wall, read_4k_lba, read_active_superblock_v3, read_vault_keyslot,
+    KeyslotReadState, SbV3ReadState, NVME_DATA_BUF, NVME_READ_BUF, NVME_SB_PAGE,
 };
+use crate::vault_probe::derive_vmk_from_lease;
 
-/// In-session monotonic `(min_epoch, min_nonce)` floor so failed mid-save writes or mid-session
-/// rollback can never cause ChaCha20-Poly1305 nonce reuse on new plaintext.
-static VAULT_MONOTONIC: KCell<(u64, u64)> = KCell::new();
+/// Forward-secure 32-byte SHA-256 entropy pool seeded from UEFI `EFI_RNG_PROTOCOL` + TPM + TSC.
+static VAULT_ENTROPY_POOL: StaticBuf<32> = StaticBuf::new();
+static VAULT_ENTROPY_CTR: KCell<u64> = KCell::new();
 
-fn vault_floor_get() -> (u64, u64) {
-    VAULT_MONOTONIC.with(|slot| slot.unwrap_or((0, 0)))
+/// In-session monotonic epoch floor (prevents mid-session rollback).
+static VAULT_MIN_EPOCH: KCell<u64> = KCell::new();
+
+/// Active unlocked session vault secrets kept in `.bss` (never on stack) so `prod_fatal_scrub_all`
+/// always wipes them on fatal halt, exception, panic, `Super+L`, or reboot.
+#[derive(Copy, Clone)]
+struct VaultSessionSecrets {
+    k_syn: [u8; 32],
+    k_enc: [u8; 32],
+    k_sb: [u8; 32],
+    vault_id: [u8; 16],
+    kdf_salt: [u8; 16],
+    wrap_siv: [u8; 32],
+    wrapped_mk: [u8; 32],
+    wrap_tag: [u8; 16],
+    from_disk_keyslot: bool,
 }
 
-fn vault_floor_raise(epoch: u64, nonce: u64) {
-    VAULT_MONOTONIC.with(|slot| {
-        let (cur_e, cur_n) = slot.unwrap_or((0, 0));
-        *slot = Some((cur_e.max(epoch), cur_n.max(nonce)));
-    });
-}
+static PROD_VAULT_SECRETS: KCell<VaultSessionSecrets> = KCell::new();
+static PROD_VAULT_LIST: KCell<VaultListReceipt> = KCell::new();
+static EMPTY_VAULT_LIST_OPT: Option<VaultListReceipt> = Some(VaultListReceipt::empty());
+
+const ZERO_NONCE: [u8; 12] = [0u8; 12];
 
 pub const VAULT_MAX_FILES: usize = VAULT_MAX_FILE_SLOTS; // 8 dedicated CoW file slots
 pub const VAULT_MAX_NAME: usize = EDIT_MAX_NAME;         // 20 bytes
 
-const VFS_DIR_MAGIC: &[u8; 8] = b"CRVFS002";
-const VFS_DIR_VERSION: u32 = 2;
+const VFS_DIR_MAGIC: &[u8; 8] = b"CRVFS003";
+const VFS_DIR_VERSION: u32 = 3;
 const VFS_DIR_HEADER_BYTES: usize = 64;
 const VFS_DIR_ENTRY_STRIDE: usize = 128; // 64 + 8 * 128 = 1088 <= 4096 B
 
-const VFS_FILE_MAGIC: &[u8; 8] = b"CRFIL002";
-const VFS_FILE_VERSION: u32 = 2;
+const VFS_FILE_MAGIC: &[u8; 8] = b"CRFIL003";
+const VFS_FILE_VERSION: u32 = 3;
 const FILE_OFF_LINES: usize = 12;
 const FILE_OFF_BYTES: usize = 16;
 const FILE_OFF_SHA0: usize = 20;
 const FILE_OFF_LENS: usize = 32; // [32..64] = 32 line lengths
 const FILE_OFF_TEXT: usize = 64; // [64..2112] = 32 * 64 chars
-
-const VFS_DIR_AAD_FLAGS: u64 = 0x0002_0001;
-const VFS_FILE_AAD_FLAGS: u64 = 0x0002_0002;
-const VFS_NONCE_EPOCH_ID: u32 = 2;
 
 // Directory entry layout (128 B per slot in `DIR_0` / `DIR_1`):
 //   [0]      used (0 or 1)
@@ -77,8 +99,8 @@ const VFS_NONCE_EPOCH_ID: u32 = 2;
 //   [24..26] total_bytes (u16 LE)
 //   [28..32] sha_word0 (u32 LE)
 //   [32..40] file_epoch (u64 LE)
-//   [40..48] file_nonce_ctr (u64 LE)
-//   [48..64] file_tag[16] (Poly1305 AEAD tag authenticating `FILE[slot][active_bank]`)
+//   [40..72] file_siv[32] (Synthetic-IV for `K_page = HMAC-SHA256(K_enc, file_siv)`)
+//   [72..88] file_tag[16] (Poly1305 AEAD tag authenticating `FILE[slot][active_bank]`)
 const ENT_OFF_USED: usize = 0;
 const ENT_OFF_NAME_LEN: usize = 1;
 const ENT_OFF_NAME: usize = 2;
@@ -87,8 +109,16 @@ const ENT_OFF_LINES: usize = 23;
 const ENT_OFF_BYTES: usize = 24;
 const ENT_OFF_SHA0: usize = 28;
 const ENT_OFF_EPOCH: usize = 32;
-const ENT_OFF_NONCE: usize = 40;
-const ENT_OFF_TAG: usize = 48;
+const ENT_OFF_SIV: usize = 40;
+const ENT_OFF_TAG: usize = 72;
+
+#[derive(Copy, Clone)]
+pub enum VaultUnlockResult {
+    UnlockedFromKeyslot { epoch: u64 },
+    UnlockedFreshEnroll,
+    UnlockedVaultCorrupt,
+    AuthRejected,
+}
 
 #[derive(Copy, Clone)]
 pub struct VaultFileInfo {
@@ -129,6 +159,18 @@ pub struct VaultListReceipt {
     pub files: [VaultFileInfo; VAULT_MAX_FILES],
 }
 
+impl VaultListReceipt {
+    pub const fn empty() -> Self {
+        Self {
+            epoch: 0,
+            wall_first: 0,
+            wall_last: 0,
+            count: 0,
+            files: [VaultFileInfo::empty(); VAULT_MAX_FILES],
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 pub struct VaultOpReceipt {
     pub epoch: u64,
@@ -147,6 +189,17 @@ pub struct VaultRmReceipt {
 #[derive(Copy, Clone)]
 pub struct VaultErr {
     pub msg: &'static [u8],
+}
+
+fn vault_floor_get() -> u64 {
+    VAULT_MIN_EPOCH.with(|slot| slot.unwrap_or(0))
+}
+
+fn vault_floor_raise(epoch: u64) {
+    VAULT_MIN_EPOCH.with(|slot| {
+        let cur = slot.unwrap_or(0);
+        *slot = Some(cur.max(epoch));
+    });
 }
 
 fn get_u16_le(buf: &[u8], off: usize) -> u16 {
@@ -194,8 +247,166 @@ fn put_u64_le(buf: &mut [u8], off: usize, v: u64) {
     }
 }
 
-fn encode_vfs_nonce(counter: u64) -> [u8; 12] {
-    encode_vault_nonce_pure(VFS_NONCE_EPOCH_ID, counter)
+#[inline(never)]
+fn zero_flush(buf: &mut [u8]) {
+    explicit_zero_slice(buf);
+    clflush_slice(buf);
+}
+
+#[inline(never)]
+fn encode_keyslot_aad(vault_id: [u8; 16]) -> [u8; 48] {
+    encode_vault_aad_v3(&VaultAadV3 {
+        version: 3,
+        vault_id,
+        role: VAULT_ROLE_KEYSLOT,
+        bank: 0,
+        epoch: 0,
+        lba: 0,
+        slot_id: 0,
+        payload_len: 32,
+    })
+}
+
+#[inline(never)]
+fn open_active_sb_and_dir(
+    sess: &mut ProdNvmeSession,
+    wall: &LbaWall,
+    sec: &VaultSessionSecrets,
+    dir_buf: &mut [u8; 4096],
+    min_ep: u64,
+    allow_unformatted: bool,
+) -> Result<Option<(bool, VaultSuperblockV3)>, VaultErr> {
+    match read_active_superblock_v3(sess, wall, dir_buf, &sec.k_sb, min_ep) {
+        SbV3ReadState::Active { is_a, sb } => {
+            vault_floor_raise(sb.epoch);
+            if !read_and_decrypt_dir_page_v3(sess, wall, &sb, sec, dir_buf) {
+                return Err(VaultErr { msg: b"DIR AEAD tag mismatch (disk tampered!)" });
+            }
+            Ok(Some((is_a, sb)))
+        }
+        SbV3ReadState::Unformatted => {
+            if allow_unformatted {
+                init_empty_dir_page(dir_buf);
+                Ok(None)
+            } else {
+                Err(VaultErr { msg: b"vault empty (run 'save' first)" })
+            }
+        }
+        SbV3ReadState::IoOrCorrupt => {
+            Err(VaultErr { msg: b"SB I/O error, MAC fail, or tie (refusing overwrite)" })
+        }
+    }
+}
+
+/// Absorbs the one-shot UEFI `EFI_RNG_PROTOCOL` boot seed + TPM2 PCR0 + TSC into the entropy pool.
+/// Returns `true` iff firmware provided a non-zero `EFI_RNG_PROTOCOL` seed.
+#[inline(never)]
+pub fn init_vault_entropy(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2AemReport) -> bool {
+    let mut uefi_seed = [0u8; 32];
+    let uefi_ok = take_boot_rng_seed(&mut uefi_seed);
+    let t0 = rdtsc_serialized().raw();
+    let hz = rt.timer_report().tsc_hz;
+    let t1 = rdtsc_serialized().raw();
+    let mut inp = [0u8; 64];
+    let mut i = 0usize;
+    while i < 32 {
+        inp[i] = uefi_seed[i];
+        i += 1;
+    }
+    put_u64_le(&mut inp, 32, t0);
+    put_u64_le(&mut inp, 40, hz ^ t1);
+    put_u64_le(&mut inp, 48, trep.pcr0_prefix as u64);
+    put_u64_le(&mut inp, 56, if uefi_ok { 0x5545_4649_524E_4731 } else { 0x4641_4C4C_4241_434B });
+    let d = sha256_bytes(&inp);
+    let mut mixed = digest_to_be_bytes(&d);
+    VAULT_ENTROPY_POOL.with(|pool| {
+        let mut k = 0usize;
+        while k < 32 {
+            pool[k] = mixed[k];
+            k += 1;
+        }
+    });
+    VAULT_ENTROPY_CTR.with(|c| *c = Some(1));
+    explicit_zero_slice(&mut uefi_seed);
+    explicit_zero_slice(&mut inp);
+    explicit_zero_slice(&mut mixed);
+    hal_scrub_stack_below();
+    uefi_ok
+}
+
+/// Forward-secure 16-byte draw from `VAULT_ENTROPY_POOL` (reseeds pool immediately after draw).
+#[inline(never)]
+fn vault_next_rand16(domain: u8, extra: u64) -> [u8; 16] {
+    let ctr = VAULT_ENTROPY_CTR.with(|c| {
+        let v = c.unwrap_or(0).wrapping_add(1);
+        *c = Some(v);
+        v
+    });
+    let tsc = rdtsc_serialized().raw();
+    let mut out16 = [0u8; 16];
+    VAULT_ENTROPY_POOL.with(|pool| {
+        let mut inp = [0u8; 64];
+        let mut i = 0usize;
+        while i < 32 {
+            inp[i] = pool[i];
+            i += 1;
+        }
+        put_u64_le(&mut inp, 32, tsc);
+        put_u64_le(&mut inp, 40, ctr);
+        put_u64_le(&mut inp, 48, extra);
+        inp[56] = domain;
+        inp[57] = 0x56; // 'V'
+        inp[58] = 0x33; // '3'
+
+        // Draw output block
+        inp[59] = 0x01;
+        let mut out32 = digest_to_be_bytes(&sha256_bytes(&inp));
+        let mut j = 0usize;
+        while j < 16 {
+            out16[j] = out32[j];
+            j += 1;
+        }
+        // Forward-secure pool ratchet
+        inp[59] = 0x02;
+        let mut next_pool = digest_to_be_bytes(&sha256_bytes(&inp));
+        let mut k = 0usize;
+        while k < 32 {
+            pool[k] = next_pool[k];
+            k += 1;
+        }
+        explicit_zero_slice(&mut inp);
+        explicit_zero_slice(&mut out32);
+        explicit_zero_slice(&mut next_pool);
+    });
+    out16
+}
+
+/// Volatile-zeroes + CLFLUSHes active session vault subkeys and the entropy pool.
+/// Called on logout, `Super+L`, and clean reboot.
+#[inline(never)]
+pub fn scrub_vault_session_secrets() {
+    PROD_VAULT_SECRETS.with(|slot| {
+        explicit_zero_option(slot);
+    });
+    VAULT_ENTROPY_POOL.with(|pool| {
+        explicit_zero_slice(pool);
+        clflush_slice(pool);
+    });
+    hal_scrub_stack_below();
+}
+
+/// Lock-free fatal-exit wipe of vault session subkeys + entropy pool (never deadlocks on fault).
+#[inline(never)]
+pub fn fatal_scrub_vault_secrets() {
+    PROD_VAULT_SECRETS.fatal_zero_raw();
+    VAULT_ENTROPY_POOL.fatal_zero_raw();
+    PROD_VAULT_LIST.fatal_zero_raw();
+}
+
+/// Returns whether the currently unlocked vault session was authenticated via an on-disk `KSL3`
+/// keyslot unwrap (`true`) vs. fresh enrollment (`false`).
+pub fn vault_is_enrolled_session() -> bool {
+    PROD_VAULT_SECRETS.with(|slot| slot.as_ref().is_some_and(|s| s.from_disk_keyslot))
 }
 
 fn has_magic_ver(page: &[u8; 4096], magic: &[u8; 8], ver: u32) -> bool {
@@ -232,59 +443,123 @@ fn write_4k_and_flush(
 }
 
 #[inline(never)]
-fn commit_dir_and_sb(
+fn encrypt_page_siv(
+    sec: &VaultSessionSecrets,
+    role: u8,
+    bank: u8,
+    epoch: u64,
+    lba: u64,
+    slot_id: u32,
+    page: &mut [u8; 4096],
+) -> Option<([u8; 32], [u8; 16])> {
+    let aad = encode_vault_aad_v3(&VaultAadV3 {
+        version: 3,
+        vault_id: sec.vault_id,
+        role,
+        bank,
+        epoch,
+        lba,
+        slot_id,
+        payload_len: 4096,
+    });
+    let mut pt_hash = digest_to_be_bytes(&sha256_bytes(page));
+    let mut rand16 = vault_next_rand16(role, lba ^ epoch);
+    let (siv, mut k_page) = derive_siv_and_page_key_v3(&sec.k_syn, &sec.k_enc, &rand16, &aad, &pt_hash);
+    let tag_opt = aead_encrypt_in_place(&k_page, &ZERO_NONCE, &aad, page);
+    explicit_zero_slice(&mut k_page);
+    explicit_zero_slice(&mut pt_hash);
+    explicit_zero_slice(&mut rand16);
+    hal_scrub_stack_below();
+    tag_opt.map(|tag| (siv, tag))
+}
+
+#[inline(never)]
+fn decrypt_page_siv(
+    sec: &VaultSessionSecrets,
+    role: u8,
+    bank: u8,
+    epoch: u64,
+    lba: u64,
+    slot_id: u32,
+    siv: &[u8; 32],
+    tag: &[u8; 16],
+    page: &mut [u8; 4096],
+) -> bool {
+    let aad = encode_vault_aad_v3(&VaultAadV3 {
+        version: 3,
+        vault_id: sec.vault_id,
+        role,
+        bank,
+        epoch,
+        lba,
+        slot_id,
+        payload_len: 4096,
+    });
+    let mut k_page = derive_page_key_from_siv_v3(&sec.k_enc, siv);
+    let ok = aead_decrypt_in_place(&k_page, &ZERO_NONCE, &aad, page, tag);
+    explicit_zero_slice(&mut k_page);
+    hal_scrub_stack_below();
+    ok
+}
+
+#[inline(never)]
+fn commit_dir_and_sb_v3(
     sess: &mut ProdNvmeSession,
     wall: &LbaWall,
     plan: &nvme_rw_walled::CowCommitPlan,
-    dir_nonce_ctr: u64,
-    vmk: &[u8; 32],
-    vault_salt: &[u8; 16],
+    sec: &mut VaultSessionSecrets,
     dir_page: &mut [u8; 4096],
     sb_page: &mut [u8; 4096],
 ) -> Result<(), VaultErr> {
-    let dir_nonce = encode_vfs_nonce(dir_nonce_ctr);
-    let dir_aad = encode_vault_aad(VaultAad {
-        version: 2,
-        epoch: plan.new_epoch,
-        lba: plan.target_data_lba,
-        slot_id: plan.target_data_slot as u32,
-        payload_len: 4096,
-        flags: VFS_DIR_AAD_FLAGS,
-    });
-    let Some(dir_tag) = aead_encrypt_in_place(vmk, &dir_nonce, &dir_aad, dir_page) else {
-        return Err(VaultErr { msg: b"DIR ChaCha20-Poly1305 encrypt failed" });
+    let Some((dir_siv, dir_tag)) = encrypt_page_siv(
+        sec,
+        VAULT_ROLE_DIR,
+        plan.target_data_slot,
+        plan.new_epoch,
+        plan.target_data_lba,
+        plan.target_data_slot as u32,
+        dir_page,
+    ) else {
+        return Err(VaultErr { msg: b"DIR SIV ChaCha20-Poly1305 encrypt failed" });
     };
     if !write_4k_and_flush(sess, wall, 42, 43, plan.target_data_lba, plan.nlb_per_4k, dir_page) {
         return Err(VaultErr { msg: b"NVMe walled DIR write/flush failed" });
     }
-    let new_sb = VaultSuperblock {
+    let new_sb = VaultSuperblockV3 {
         epoch: plan.new_epoch,
         active_data_slot: plan.target_data_slot,
         tpm_nv_counter: plan.new_epoch,
-        nonce_counter: dir_nonce_ctr,
-        root_tag: dir_tag,
+        vault_id: sec.vault_id,
+        kdf_salt: sec.kdf_salt,
+        wrap_siv: sec.wrap_siv,
+        wrapped_mk: sec.wrapped_mk,
+        wrap_tag: sec.wrap_tag,
+        dir_siv,
+        dir_tag,
     };
-    let sb_bytes = encode_superblock(&new_sb);
+    let sb_slot_bit: u8 = if plan.target_is_a { 0u8 } else { 1u8 };
+    let mut sb_bytes = encode_superblock_v3(&new_sb, sb_slot_bit, &sec.k_sb);
     explicit_zero_slice(sb_page);
     let mut k = 0usize;
-    while k < 60 {
+    while k < VAULT_SB_V3_BYTES {
         sb_page[k] = sb_bytes[k];
         k += 1;
     }
-    encode_sb_salt_trailer(sb_page, vault_salt);
+    explicit_zero_slice(&mut sb_bytes);
     if !write_4k_and_flush(sess, wall, 44, 45, plan.target_sb_lba, plan.nlb_per_4k, sb_page) {
         return Err(VaultErr { msg: b"NVMe walled SB write/flush failed" });
     }
-    vault_floor_raise(plan.new_epoch, dir_nonce_ctr);
+    vault_floor_raise(plan.new_epoch);
+    sec.from_disk_keyslot = true;
     Ok(())
 }
 
 #[inline(never)]
-fn read_and_decrypt_dir_page(
+fn read_and_decrypt_dir_page_v3(
     sess: &mut ProdNvmeSession,
     wall: &LbaWall,
-    sb: &VaultSuperblock,
-    vmk: &[u8; 32],
+    sb: &VaultSuperblockV3,
+    sec: &VaultSessionSecrets,
     page: &mut [u8; 4096],
 ) -> bool {
     let Some(dir_lba) = compute_dir_slot_lba(wall, sb.active_data_slot) else {
@@ -295,16 +570,17 @@ fn read_and_decrypt_dir_page(
         explicit_zero_slice(page);
         return false;
     }
-    let aad = encode_vault_aad(VaultAad {
-        version: 2,
-        epoch: sb.epoch,
-        lba: dir_lba,
-        slot_id: sb.active_data_slot as u32,
-        payload_len: 4096,
-        flags: VFS_DIR_AAD_FLAGS,
-    });
-    let nonce = encode_vfs_nonce(sb.nonce_counter);
-    if !aead_decrypt_in_place(vmk, &nonce, &aad, page, &sb.root_tag) {
+    if !decrypt_page_siv(
+        sec,
+        VAULT_ROLE_DIR,
+        sb.active_data_slot,
+        sb.epoch,
+        dir_lba,
+        sb.active_data_slot as u32,
+        &sb.dir_siv,
+        &sb.dir_tag,
+        page,
+    ) {
         explicit_zero_slice(page);
         return false;
     }
@@ -428,285 +704,347 @@ fn map_sess_res<T>(sess_res: Option<(Option<Result<T, VaultErr>>, bool)>) -> Res
     }
 }
 
-/// Mints a fresh non-zero 16-byte per-vault salt from hardware counters and platform metadata.
-#[inline(never)]
-fn mint_fresh_vault_salt(
-    rt: &ProdRuntime,
-    trep: &kernel_hal::tpm2::Tpm2AemReport,
-    wall_first: u64,
-    wall_last: u64,
-) -> [u8; 16] {
-    let t0 = rdtsc_serialized().raw();
-    let tsc_hz = rt.timer_report().tsc_hz;
-    let t1 = rdtsc_serialized().raw();
-    let mut seed = [0u8; 64];
-    let tag = b"CreateOS-VaultSalt-v2---";
-    let mut i = 0usize;
-    while i < 24 {
-        seed[i] = tag[i];
-        i += 1;
-    }
-    put_u64_le(&mut seed, 24, t0);
-    put_u64_le(&mut seed, 32, tsc_hz ^ t1);
-    put_u64_le(&mut seed, 40, wall_first ^ (wall_last.rotate_left(17)));
-    put_u64_le(&mut seed, 48, trep.pcr0_prefix as u64);
-    put_u64_le(&mut seed, 56, rdtsc_serialized().raw());
-    let d = sha256_bytes(&seed);
-    explicit_zero_slice(&mut seed);
-    let mut salt = [0u8; 16];
-    let mut w = 0usize;
-    while w < 4 {
-        let b = d.words[w].to_be_bytes();
-        salt[w * 4] = b[0];
-        salt[w * 4 + 1] = b[1];
-        salt[w * 4 + 2] = b[2];
-        salt[w * 4 + 3] = b[3];
-        w += 1;
-    }
-    // Guarantee non-zero salt even in pathological counter cases.
-    salt[0] |= 1;
-    salt
+fn with_active_vault_secrets<R>(
+    f: impl FnOnce(&mut VaultSessionSecrets) -> Result<R, VaultErr>,
+) -> Result<R, VaultErr> {
+    PROD_VAULT_SECRETS.with(|slot| match slot.as_mut() {
+        Some(sec) => f(sec),
+        None => Err(VaultErr { msg: b"vault unavailable or corrupt (refusing overwrite)" }),
+    })
 }
 
-/// Reads the existing per-vault salt from the active superblock (`SLT2` trailer) when a vault
-/// already exists on NVMe, mints a fresh per-vault salt for an unformatted/diskless boot, and
-/// fails closed (`None`) on NVMe read error, superblock corruption, or legacy saltless `epoch>=3`.
+/// Authenticates the user passphrase against an existing on-disk `CREATEV3` AEAD-wrapped keyslot
+/// when present, OR authenticates against the first-boot bootstrap digest on an unformatted/diskless
+/// boot and enrolls a fresh random `(vault_id, kdf_salt, master_key)` wrapped under Argon2id `KEK`.
+///
+/// On `IoOrCorrupt` disks, never overwrites or auto-initializes: leaves `PROD_VAULT_SECRETS = None`.
 #[inline(never)]
-pub fn read_or_mint_vault_salt(
+pub fn unlock_or_enroll_vault(
     rt: &ProdRuntime,
-    trep: &kernel_hal::tpm2::Tpm2AemReport,
-) -> Option<[u8; 16]> {
-    let (min_ep, _) = vault_floor_get();
-    let sess_res = rt.with_prod_nvme_session(|sess| -> Option<[u8; 16]> {
+    lease: &SecretLease,
+    bootstrap_digest: &[u8; 32],
+) -> VaultUnlockResult {
+    let res = unlock_or_enroll_vault_inner(rt, lease, bootstrap_digest);
+    hal_scrub_stack_below();
+    res
+}
+
+#[inline(never)]
+fn unlock_or_enroll_vault_inner(
+    rt: &ProdRuntime,
+    lease: &SecretLease,
+    bootstrap_digest: &[u8; 32],
+) -> VaultUnlockResult {
+    PROD_VAULT_SECRETS.with(|slot| explicit_zero_option(slot));
+
+    // Step 1: Strictly read-only inspection of NVMe `SB_A`/`SB_B` for an existing Vault v3 keyslot.
+    let ks_state: KeyslotReadState = match rt.with_prod_nvme_session(|sess| -> KeyslotReadState {
         let Some(wall) = mint_session_lba_wall(sess) else {
-            return Some(mint_fresh_vault_salt(rt, trep, 0, 0));
+            return KeyslotReadState::Unformatted;
         };
         NVME_READ_BUF.with(|buf| {
             explicit_zero_slice(buf);
-            let out = match read_active_superblock(sess, &wall, buf, min_ep) {
-                SbReadState::Active { sb, salt: Some(s), .. } => {
-                    vault_floor_raise(sb.epoch, sb.nonce_counter);
-                    Some(s)
-                }
-                SbReadState::Active { sb, salt: None, .. } if sb.epoch < 3 => {
-                    vault_floor_raise(sb.epoch, sb.nonce_counter);
-                    Some(mint_fresh_vault_salt(rt, trep, wall.first_lba(), wall.last_lba()))
-                }
-                SbReadState::Active { salt: None, .. } => None,
-                SbReadState::Unformatted => {
-                    Some(mint_fresh_vault_salt(rt, trep, wall.first_lba(), wall.last_lba()))
-                }
-                SbReadState::IoOrCorrupt => None,
-            };
-            explicit_zero_slice(buf);
-            clflush_slice(buf);
-            out
+            let st = read_vault_keyslot(sess, &wall, buf);
+            zero_flush(buf);
+            st
         })
-    });
-    match sess_res {
-        None => Some(mint_fresh_vault_salt(rt, trep, 0, 0)),
-        Some((Some(opt_salt), true)) => opt_salt,
-        Some(_) => None,
+    }) {
+        None => KeyslotReadState::Unformatted,
+        Some((Some(st), true)) => st,
+        Some(_) => KeyslotReadState::IoOrCorrupt,
+    };
+
+    match ks_state {
+        KeyslotReadState::Present(ks) => {
+            // Enrolled vault on disk: authenticate passphrase directly via Argon2id KEK + AEAD unwrap!
+            let mut kek = [0u8; 32];
+            if !derive_vmk_from_lease(lease, &ks.kdf_salt, &mut kek) {
+                explicit_zero_slice(&mut kek);
+                return VaultUnlockResult::AuthRejected;
+            }
+            let keyslot_aad = encode_keyslot_aad(ks.vault_id);
+            let mut kek_wrap_key = derive_page_key_from_siv_v3(&kek, &ks.wrap_siv);
+            let mut mk = ks.wrapped_mk;
+            let unwrapped = aead_decrypt_in_place(&kek_wrap_key, &ZERO_NONCE, &keyslot_aad, &mut mk, &ks.wrap_tag);
+            explicit_zero_slice(&mut kek);
+            explicit_zero_slice(&mut kek_wrap_key);
+            if !unwrapped {
+                explicit_zero_slice(&mut mk);
+                return VaultUnlockResult::AuthRejected;
+            }
+            let (mut k_syn, mut k_enc, mut k_sb) = derive_vault_subkeys_v3(&mk, &ks.vault_id);
+            explicit_zero_slice(&mut mk);
+
+            // Verify the HMAC-SHA256 superblock on disk under `k_sb` before trusting epoch/state.
+            let min_ep = vault_floor_get();
+            let sb_auth = rt.with_prod_nvme_session(|sess| -> Option<u64> {
+                let wall = mint_session_lba_wall(sess)?;
+                NVME_READ_BUF.with(|buf| {
+                    explicit_zero_slice(buf);
+                    let res = match read_active_superblock_v3(sess, &wall, buf, &k_sb, min_ep) {
+                        SbV3ReadState::Active { sb, .. } => {
+                            vault_floor_raise(sb.epoch);
+                            Some(sb.epoch)
+                        }
+                        SbV3ReadState::Unformatted | SbV3ReadState::IoOrCorrupt => None,
+                    };
+                    zero_flush(buf);
+                    res
+                })
+            });
+            let out = match sb_auth {
+                Some((Some(Some(epoch)), true)) => {
+                    PROD_VAULT_SECRETS.with(|slot| {
+                        *slot = Some(VaultSessionSecrets {
+                            k_syn,
+                            k_enc,
+                            k_sb,
+                            vault_id: ks.vault_id,
+                            kdf_salt: ks.kdf_salt,
+                            wrap_siv: ks.wrap_siv,
+                            wrapped_mk: ks.wrapped_mk,
+                            wrap_tag: ks.wrap_tag,
+                            from_disk_keyslot: true,
+                        });
+                    });
+                    VaultUnlockResult::UnlockedFromKeyslot { epoch }
+                }
+                _ => VaultUnlockResult::UnlockedVaultCorrupt,
+            };
+            explicit_zero_slice(&mut k_syn);
+            explicit_zero_slice(&mut k_enc);
+            explicit_zero_slice(&mut k_sb);
+            out
+        }
+        KeyslotReadState::Unformatted => {
+            if !lease.verify_sha256_padded_ct(bootstrap_digest) {
+                return VaultUnlockResult::AuthRejected;
+            }
+            let mut vault_id = vault_next_rand16(0xA1, 1);
+            vault_id[0] |= 1;
+            let mut kdf_salt = vault_next_rand16(0xA2, 2);
+            kdf_salt[0] |= 1;
+            let mut mk_lo = vault_next_rand16(0xA3, 3);
+            let mut mk_hi = vault_next_rand16(0xA4, 4);
+            let mut mk = [0u8; 32];
+            mk[..16].copy_from_slice(&mk_lo);
+            mk[16..].copy_from_slice(&mk_hi);
+            explicit_zero_slice(&mut mk_lo);
+            explicit_zero_slice(&mut mk_hi);
+
+            let mut kek = [0u8; 32];
+            if !derive_vmk_from_lease(lease, &kdf_salt, &mut kek) {
+                explicit_zero_slice(&mut mk);
+                explicit_zero_slice(&mut kek);
+                return VaultUnlockResult::UnlockedVaultCorrupt;
+            }
+            let keyslot_aad = encode_keyslot_aad(vault_id);
+            let mut mk_hash = digest_to_be_bytes(&sha256_bytes(&mk));
+            let mut rand16 = vault_next_rand16(VAULT_ROLE_KEYSLOT, 5);
+            let (wrap_siv, mut kek_wrap_key) =
+                derive_siv_and_page_key_v3(&kek, &kek, &rand16, &keyslot_aad, &mk_hash);
+            let mut wrapped_mk = mk;
+            let wrap_tag_opt = aead_encrypt_in_place(&kek_wrap_key, &ZERO_NONCE, &keyslot_aad, &mut wrapped_mk);
+            explicit_zero_slice(&mut kek);
+            explicit_zero_slice(&mut kek_wrap_key);
+            explicit_zero_slice(&mut mk_hash);
+            explicit_zero_slice(&mut rand16);
+
+            let Some(wrap_tag) = wrap_tag_opt else {
+                explicit_zero_slice(&mut mk);
+                return VaultUnlockResult::UnlockedVaultCorrupt;
+            };
+            let (mut k_syn, mut k_enc, mut k_sb) = derive_vault_subkeys_v3(&mk, &vault_id);
+            explicit_zero_slice(&mut mk);
+            PROD_VAULT_SECRETS.with(|slot| {
+                *slot = Some(VaultSessionSecrets {
+                    k_syn,
+                    k_enc,
+                    k_sb,
+                    vault_id,
+                    kdf_salt,
+                    wrap_siv,
+                    wrapped_mk,
+                    wrap_tag,
+                    from_disk_keyslot: false,
+                });
+            });
+            explicit_zero_slice(&mut k_syn);
+            explicit_zero_slice(&mut k_enc);
+            explicit_zero_slice(&mut k_sb);
+            VaultUnlockResult::UnlockedFreshEnroll
+        }
+        KeyslotReadState::IoOrCorrupt => {
+            if !lease.verify_sha256_padded_ct(bootstrap_digest) {
+                return VaultUnlockResult::AuthRejected;
+            }
+            VaultUnlockResult::UnlockedVaultCorrupt
+        }
     }
 }
 
-/// Saves `edit` under `name` into its dedicated `4 KiB` CoW file bank + atomic encrypted Directory.
+/// Saves `edit` under `name` into its dedicated `4 KiB` CoW file bank + atomic SIV-encrypted Directory
+/// + HMAC-SHA256 authenticated Superblock (`epoch = 1` on first save, `epoch + 1` thereafter).
 #[inline(never)]
 pub fn vault_save_file(
     rt: &ProdRuntime,
-    vmk: &[u8; 32],
-    vault_salt: Option<&[u8; 16]>,
     name: &[u8],
     edit: &EditBuf,
 ) -> Result<VaultOpReceipt, VaultErr> {
     if !validate_filename(name) {
         return Err(VaultErr { msg: b"bad filename (use a-z 0-9 . _ -, <=20B)" });
     }
-    let Some(salt) = vault_salt else {
-        return Err(VaultErr { msg: b"vault salt unavailable (fail-closed)" });
-    };
-    let (min_ep, min_nonce) = vault_floor_get();
-    let sess_res = rt.with_prod_nvme_session(|sess| -> Result<VaultOpReceipt, VaultErr> {
-        let Some(wall) = mint_session_lba_wall(sess) else {
-            return Err(VaultErr { msg: b"no CreateOS vault partition (read-only)" });
-        };
-        if !sess.allow_write() {
-            return Err(VaultErr { msg: b"bare-metal read-only lock active" });
-        }
-        NVME_DATA_BUF.with(|file_buf| {
-            NVME_SB_PAGE.with(|sb_page| {
-                NVME_READ_BUF.with(|dir_buf| {
-                    explicit_zero_slice(file_buf);
-                    explicit_zero_slice(sb_page);
-                    explicit_zero_slice(dir_buf);
+    let out = with_active_vault_secrets(|sec| {
+        let min_ep = vault_floor_get();
+        let sess_res = rt.with_prod_nvme_session(|sess| -> Result<VaultOpReceipt, VaultErr> {
+            let Some(wall) = mint_session_lba_wall(sess) else {
+                return Err(VaultErr { msg: b"no CreateOS vault partition (read-only)" });
+            };
+            if !sess.allow_write() {
+                return Err(VaultErr { msg: b"bare-metal read-only lock active" });
+            }
+            NVME_DATA_BUF.with(|file_buf| {
+                NVME_SB_PAGE.with(|sb_page| {
+                    NVME_READ_BUF.with(|dir_buf| {
+                        explicit_zero_slice(file_buf);
+                        explicit_zero_slice(sb_page);
+                        explicit_zero_slice(dir_buf);
 
-                    let res = (|| -> Result<VaultOpReceipt, VaultErr> {
-                        let (active_is_a, active_sb) = match read_active_superblock(sess, &wall, dir_buf, min_ep) {
-                            SbReadState::Active { is_a, sb, .. } => {
-                                vault_floor_raise(sb.epoch, sb.nonce_counter);
-                                (is_a, sb)
-                            }
-                            SbReadState::Unformatted => (
-                                true,
-                                VaultSuperblock {
-                                    epoch: 1,
-                                    active_data_slot: 0,
-                                    tpm_nv_counter: 1,
-                                    nonce_counter: 1,
-                                    root_tag: [0u8; 16],
-                                },
-                            ),
-                            SbReadState::IoOrCorrupt => {
-                                return Err(VaultErr { msg: b"SB I/O error or corrupt (refusing overwrite)" });
-                            }
-                        };
+                        let res = (|| -> Result<VaultOpReceipt, VaultErr> {
+                            let active_opt = open_active_sb_and_dir(sess, &wall, sec, dir_buf, min_ep, true)?;
 
-                        if active_sb.epoch >= 3 {
-                            if !read_and_decrypt_dir_page(sess, &wall, &active_sb, vmk, dir_buf) {
-                                return Err(VaultErr { msg: b"DIR AEAD tag mismatch (wrong key or tampered)" });
-                            }
-                        } else {
-                            init_empty_dir_page(dir_buf);
-                        }
+                            let Some(plan) = next_cow_plan_v3(active_opt, &wall) else {
+                                return Err(VaultErr { msg: b"CoW commit plan rejected by LbaWall" });
+                            };
 
-                        let Some(plan) = next_cow_plan(active_is_a, &active_sb, &wall) else {
-                            return Err(VaultErr { msg: b"CoW commit plan rejected by LbaWall" });
-                        };
-                        let base_nonce = active_sb.nonce_counter.max(min_nonce);
-                        let Some((file_nonce_ctr, dir_nonce_ctr)) =
-                            allocate_two_nonces(base_nonce)
-                        else {
-                            return Err(VaultErr { msg: b"AEAD nonce counter exhausted" });
-                        };
-                        // Advance in-session nonce floor BEFORE issuing any NVMe write so a retry
-                        // after partial I/O failure can never reuse a nonce on new plaintext.
-                        vault_floor_raise(active_sb.epoch, dir_nonce_ctr);
-
-                        // Locate existing file slot or first free slot in `0..8` (fail closed if full!).
-                        let (target_slot, new_bank) = match find_dir_entry(dir_buf, name) {
-                            Some(idx) => {
-                                let base = VFS_DIR_HEADER_BYTES + idx * VFS_DIR_ENTRY_STRIDE;
-                                let old_bank = dir_buf[base + ENT_OFF_BANK] & 1u8;
-                                (idx, 1u8 - old_bank)
-                            }
-                            None => {
-                                let mut free_idx = VAULT_MAX_FILES;
-                                let mut s = 0usize;
-                                while s < VAULT_MAX_FILES {
-                                    let base = VFS_DIR_HEADER_BYTES + s * VFS_DIR_ENTRY_STRIDE;
-                                    if dir_buf[base + ENT_OFF_USED] == 0 {
-                                        free_idx = s;
-                                        break;
+                            // Locate existing file slot or first free slot in `0..8` (fail closed if full!).
+                            let (target_slot, new_bank) = match find_dir_entry(dir_buf, name) {
+                                Some(idx) => {
+                                    let base = VFS_DIR_HEADER_BYTES + idx * VFS_DIR_ENTRY_STRIDE;
+                                    let old_bank = dir_buf[base + ENT_OFF_BANK] & 1u8;
+                                    (idx, 1u8 - old_bank)
+                                }
+                                None => {
+                                    let mut free_idx = VAULT_MAX_FILES;
+                                    let mut s = 0usize;
+                                    while s < VAULT_MAX_FILES {
+                                        let base = VFS_DIR_HEADER_BYTES + s * VFS_DIR_ENTRY_STRIDE;
+                                        if dir_buf[base + ENT_OFF_USED] == 0 {
+                                            free_idx = s;
+                                            break;
+                                        }
+                                        s += 1;
                                     }
-                                    s += 1;
+                                    if free_idx == VAULT_MAX_FILES {
+                                        return Err(VaultErr { msg: b"vault full (8/8 files - run 'rm <file>')" });
+                                    }
+                                    (free_idx, 0u8)
                                 }
-                                if free_idx == VAULT_MAX_FILES {
-                                    return Err(VaultErr { msg: b"vault full (8/8 files - run 'rm <file>')" });
-                                }
-                                (free_idx, 0u8)
+                            };
+
+                            let Some(file_lba) = compute_file_slot_lba(&wall, target_slot, new_bank) else {
+                                return Err(VaultErr { msg: b"file LBA rejected by LbaWall" });
+                            };
+
+                            // Step 1: Pack & SIV ChaCha20-Poly1305 encrypt dedicated 4 KiB file page -> Flush #1!
+                            let (lines, total_bytes, sha0) = pack_edit_into_file_page(file_buf, edit);
+                            let Some((file_siv, file_tag)) = encrypt_page_siv(
+                                sec,
+                                VAULT_ROLE_FILE,
+                                new_bank,
+                                plan.new_epoch,
+                                file_lba,
+                                target_slot as u32,
+                                file_buf,
+                            ) else {
+                                return Err(VaultErr { msg: b"file SIV ChaCha20-Poly1305 encrypt failed" });
+                            };
+                            if !write_4k_and_flush(sess, &wall, 40, 41, file_lba, plan.nlb_per_4k, file_buf) {
+                                return Err(VaultErr { msg: b"NVMe walled file write/flush failed" });
                             }
-                        };
 
-                        let Some(file_lba) = compute_file_slot_lba(&wall, target_slot, new_bank) else {
-                            return Err(VaultErr { msg: b"file LBA rejected by LbaWall" });
-                        };
+                            // Step 2: Update directory entry in `dir_buf` -> Flush #2 (DIR) + Flush #3 (HMAC SB)!
+                            let base = VFS_DIR_HEADER_BYTES + target_slot * VFS_DIR_ENTRY_STRIDE;
+                            let mut z = 0usize;
+                            while z < VFS_DIR_ENTRY_STRIDE {
+                                dir_buf[base + z] = 0;
+                                z += 1;
+                            }
+                            dir_buf[base + ENT_OFF_USED] = 1;
+                            let nlen = name.len().min(VAULT_MAX_NAME);
+                            dir_buf[base + ENT_OFF_NAME_LEN] = nlen as u8;
+                            let mut i = 0usize;
+                            while i < nlen {
+                                dir_buf[base + ENT_OFF_NAME + i] = name[i];
+                                i += 1;
+                            }
+                            dir_buf[base + ENT_OFF_BANK] = new_bank;
+                            dir_buf[base + ENT_OFF_LINES] = lines;
+                            put_u16_le(dir_buf, base + ENT_OFF_BYTES, total_bytes);
+                            put_u32_le(dir_buf, base + ENT_OFF_SHA0, sha0);
+                            put_u64_le(dir_buf, base + ENT_OFF_EPOCH, plan.new_epoch);
+                            let mut si = 0usize;
+                            while si < 32 {
+                                dir_buf[base + ENT_OFF_SIV + si] = file_siv[si];
+                                si += 1;
+                            }
+                            let mut ti = 0usize;
+                            while ti < 16 {
+                                dir_buf[base + ENT_OFF_TAG + ti] = file_tag[ti];
+                                ti += 1;
+                            }
 
-                        // Step 1: Pack & ChaCha20-Poly1305 encrypt dedicated 4 KiB file page -> Flush #1!
-                        let (lines, total_bytes, sha0) = pack_edit_into_file_page(file_buf, edit);
-                        let file_nonce = encode_vfs_nonce(file_nonce_ctr);
-                        let file_aad = encode_vault_aad(VaultAad {
-                            version: 2,
-                            epoch: plan.new_epoch,
-                            lba: file_lba,
-                            slot_id: target_slot as u32,
-                            payload_len: 4096,
-                            flags: VFS_FILE_AAD_FLAGS,
-                        });
-                        let Some(file_tag) = aead_encrypt_in_place(vmk, &file_nonce, &file_aad, file_buf)
-                        else {
-                            return Err(VaultErr { msg: b"file ChaCha20-Poly1305 encrypt failed" });
-                        };
-                        if !write_4k_and_flush(sess, &wall, 40, 41, file_lba, plan.nlb_per_4k, file_buf) {
-                            return Err(VaultErr { msg: b"NVMe walled file write/flush failed" });
-                        }
+                            commit_dir_and_sb_v3(sess, &wall, &plan, sec, dir_buf, sb_page)?;
+                            Ok(VaultOpReceipt {
+                                epoch: plan.new_epoch,
+                                slot: plan.target_data_slot,
+                                lines,
+                                bytes: total_bytes,
+                                sha_word0: sha0,
+                            })
+                        })();
 
-                        // Step 2: Update directory entry in `dir_buf` -> Flush #2 (DIR) + Flush #3 (SB)!
-                        let base = VFS_DIR_HEADER_BYTES + target_slot * VFS_DIR_ENTRY_STRIDE;
-                        let mut z = 0usize;
-                        while z < VFS_DIR_ENTRY_STRIDE {
-                            dir_buf[base + z] = 0;
-                            z += 1;
-                        }
-                        dir_buf[base + ENT_OFF_USED] = 1;
-                        let nlen = name.len().min(VAULT_MAX_NAME);
-                        dir_buf[base + ENT_OFF_NAME_LEN] = nlen as u8;
-                        let mut i = 0usize;
-                        while i < nlen {
-                            dir_buf[base + ENT_OFF_NAME + i] = name[i];
-                            i += 1;
-                        }
-                        dir_buf[base + ENT_OFF_BANK] = new_bank;
-                        dir_buf[base + ENT_OFF_LINES] = lines;
-                        put_u16_le(dir_buf, base + ENT_OFF_BYTES, total_bytes);
-                        put_u32_le(dir_buf, base + ENT_OFF_SHA0, sha0);
-                        put_u64_le(dir_buf, base + ENT_OFF_EPOCH, plan.new_epoch);
-                        put_u64_le(dir_buf, base + ENT_OFF_NONCE, file_nonce_ctr);
-                        let mut ti = 0usize;
-                        while ti < 16 {
-                            dir_buf[base + ENT_OFF_TAG + ti] = file_tag[ti];
-                            ti += 1;
-                        }
-
-                        commit_dir_and_sb(sess, &wall, &plan, dir_nonce_ctr, vmk, salt, dir_buf, sb_page)?;
-                        Ok(VaultOpReceipt {
-                            epoch: plan.new_epoch,
-                            slot: plan.target_data_slot,
-                            lines,
-                            bytes: total_bytes,
-                            sha_word0: sha0,
-                        })
-                    })();
-
-                    explicit_zero_slice(file_buf);
-                    clflush_slice(file_buf);
-                    explicit_zero_slice(sb_page);
-                    clflush_slice(sb_page);
-                    explicit_zero_slice(dir_buf);
-                    clflush_slice(dir_buf);
-                    res
+                        zero_flush(file_buf);
+                        zero_flush(sb_page);
+                        zero_flush(dir_buf);
+                        res
+                    })
                 })
             })
-        })
+        });
+        map_sess_res(sess_res)
     });
-    map_sess_res(sess_res)
+    hal_scrub_stack_below();
+    out
 }
 
-/// Lists encrypted files in the active CoW Directory Index (explicitly errors on DIR AEAD tamper!).
+/// Lists encrypted files in the active authenticated CoW Directory Index (any `epoch >= 1`!)
+/// into static `.bss` storage and invokes `f(&VaultListReceipt)` with zero stack copies.
 #[inline(never)]
-pub fn vault_list_files(rt: &ProdRuntime, vmk: &[u8; 32]) -> Result<VaultListReceipt, VaultErr> {
-    let sess_res = rt.with_prod_nvme_session(|sess| -> Result<VaultListReceipt, VaultErr> {
-        let Some(wall) = mint_session_lba_wall(sess) else {
-            return Err(VaultErr { msg: b"no CreateOS vault partition found" });
-        };
-        NVME_READ_BUF.with(|dir_buf| {
-            explicit_zero_slice(dir_buf);
-            let res = (|| -> Result<VaultListReceipt, VaultErr> {
-                let mut out = VaultListReceipt {
-                    epoch: 0,
-                    wall_first: wall.first_lba(),
-                    wall_last: wall.last_lba(),
-                    count: 0,
-                    files: [VaultFileInfo::empty(); VAULT_MAX_FILES],
+pub fn with_vault_list_files<R>(
+    rt: &ProdRuntime,
+    f: impl FnOnce(&VaultListReceipt) -> R,
+) -> Result<R, VaultErr> {
+    PROD_VAULT_LIST.init_if_none_from_static(&EMPTY_VAULT_LIST_OPT);
+    let fill_res = with_active_vault_secrets(|sec| {
+        PROD_VAULT_LIST.with(|slot| {
+            let Some(out) = slot.as_mut() else {
+                return Err(VaultErr { msg: b"vault list buffer uninitialized" });
+            };
+            let sess_res = rt.with_prod_nvme_session(|sess| -> Result<(), VaultErr> {
+                let Some(wall) = mint_session_lba_wall(sess) else {
+                    return Err(VaultErr { msg: b"no CreateOS vault partition found" });
                 };
-                let (min_ep, _) = vault_floor_get();
-                match read_active_superblock(sess, &wall, dir_buf, min_ep) {
-                    SbReadState::Active { sb, .. } => {
-                        vault_floor_raise(sb.epoch, sb.nonce_counter);
-                        out.epoch = sb.epoch;
-                        if sb.epoch >= 3 {
-                            if !read_and_decrypt_dir_page(sess, &wall, &sb, vmk, dir_buf) {
-                                return Err(VaultErr { msg: b"DIR AEAD tag mismatch (disk tampered!)" });
-                            }
+                NVME_READ_BUF.with(|dir_buf| {
+                    explicit_zero_slice(dir_buf);
+                    let res = (|| -> Result<(), VaultErr> {
+                        out.epoch = 0;
+                        out.count = 0;
+                        out.wall_first = wall.first_lba();
+                        out.wall_last = wall.last_lba();
+                        let min_ep = vault_floor_get();
+                        if let Some((_, sb)) = open_active_sb_and_dir(sess, &wall, sec, dir_buf, min_ep, true)? {
+                            out.epoch = sb.epoch;
                             let mut s = 0usize;
                             while s < VAULT_MAX_FILES {
                                 let fi = read_dir_file_info(dir_buf, s);
@@ -717,27 +1055,26 @@ pub fn vault_list_files(rt: &ProdRuntime, vmk: &[u8; 32]) -> Result<VaultListRec
                                 s += 1;
                             }
                         }
-                    }
-                    SbReadState::Unformatted => {}
-                    SbReadState::IoOrCorrupt => {
-                        return Err(VaultErr { msg: b"SB I/O error or corrupt" });
-                    }
-                }
-                Ok(out)
-            })();
-            explicit_zero_slice(dir_buf);
-            clflush_slice(dir_buf);
-            res
+                        Ok(())
+                    })();
+                    zero_flush(dir_buf);
+                    res
+                })
+            });
+            map_sess_res(sess_res)
         })
     });
-    map_sess_res(sess_res)
+    fill_res?;
+    PROD_VAULT_LIST.with(|slot| match slot.as_ref() {
+        Some(out) => Ok(f(out)),
+        None => Err(VaultErr { msg: b"vault list buffer uninitialized" }),
+    })
 }
 
-/// Decrypts & authenticates both `DIR` and the dedicated `4 KiB` `FILE[slot][bank]` page into `edit`.
+/// Decrypts & authenticates both `DIR` and `FILE[slot][bank]` via SIV per-page keys into `edit`.
 #[inline(never)]
 pub fn vault_load_file(
     rt: &ProdRuntime,
-    vmk: &[u8; 32],
     name: &[u8],
     edit: &mut EditBuf,
     session_gen: u64,
@@ -745,178 +1082,150 @@ pub fn vault_load_file(
     if !validate_filename(name) {
         return Err(VaultErr { msg: b"bad filename" });
     }
-    let sess_res = rt.with_prod_nvme_session(|sess| -> Result<VaultOpReceipt, VaultErr> {
-        let Some(wall) = mint_session_lba_wall(sess) else {
-            return Err(VaultErr { msg: b"no CreateOS vault partition found" });
-        };
-        NVME_READ_BUF.with(|dir_buf| {
-            NVME_DATA_BUF.with(|file_buf| {
-                explicit_zero_slice(dir_buf);
-                explicit_zero_slice(file_buf);
+    let out = with_active_vault_secrets(|sec| {
+        let sess_res = rt.with_prod_nvme_session(|sess| -> Result<VaultOpReceipt, VaultErr> {
+            let Some(wall) = mint_session_lba_wall(sess) else {
+                return Err(VaultErr { msg: b"no CreateOS vault partition found" });
+            };
+            NVME_READ_BUF.with(|dir_buf| {
+                NVME_DATA_BUF.with(|file_buf| {
+                    explicit_zero_slice(dir_buf);
+                    explicit_zero_slice(file_buf);
 
-                let (min_ep, _) = vault_floor_get();
-                let res = (|| -> Result<VaultOpReceipt, VaultErr> {
-                    let sb = match read_active_superblock(sess, &wall, dir_buf, min_ep) {
-                        SbReadState::Active { sb, .. } => {
-                            vault_floor_raise(sb.epoch, sb.nonce_counter);
-                            sb
+                    let min_ep = vault_floor_get();
+                    let res = (|| -> Result<VaultOpReceipt, VaultErr> {
+                        let Some((_, sb)) = open_active_sb_and_dir(sess, &wall, sec, dir_buf, min_ep, false)? else {
+                            return Err(VaultErr { msg: b"vault empty (run 'save' first)" });
+                        };
+                        let Some(slot_idx) = find_dir_entry(dir_buf, name) else {
+                            return Err(VaultErr { msg: b"file not found in vault (try ls)" });
+                        };
+                        let base = VFS_DIR_HEADER_BYTES + slot_idx * VFS_DIR_ENTRY_STRIDE;
+                        let bank = dir_buf[base + ENT_OFF_BANK] & 1u8;
+                        let file_epoch = get_u64_le(dir_buf, base + ENT_OFF_EPOCH);
+                        let expected_sha0 = get_u32_le(dir_buf, base + ENT_OFF_SHA0);
+                        let mut file_siv = [0u8; 32];
+                        let mut si = 0usize;
+                        while si < 32 {
+                            file_siv[si] = dir_buf[base + ENT_OFF_SIV + si];
+                            si += 1;
                         }
-                        SbReadState::Unformatted => {
-                            return Err(VaultErr { msg: b"vault superblock empty" });
+                        let mut file_tag = [0u8; 16];
+                        let mut ti = 0usize;
+                        while ti < 16 {
+                            file_tag[ti] = dir_buf[base + ENT_OFF_TAG + ti];
+                            ti += 1;
                         }
-                        SbReadState::IoOrCorrupt => {
-                            return Err(VaultErr { msg: b"SB I/O error or corrupt" });
-                        }
-                    };
-                    if sb.epoch < 3 {
-                        return Err(VaultErr { msg: b"vault empty (run 'save' first)" });
-                    }
-                    if !read_and_decrypt_dir_page(sess, &wall, &sb, vmk, dir_buf) {
-                        return Err(VaultErr { msg: b"DIR AEAD tag mismatch (disk tampered!)" });
-                    }
-                    let Some(slot_idx) = find_dir_entry(dir_buf, name) else {
-                        return Err(VaultErr { msg: b"file not found in vault (try ls)" });
-                    };
-                    let base = VFS_DIR_HEADER_BYTES + slot_idx * VFS_DIR_ENTRY_STRIDE;
-                    let bank = dir_buf[base + ENT_OFF_BANK] & 1u8;
-                    let file_epoch = get_u64_le(dir_buf, base + ENT_OFF_EPOCH);
-                    let file_nonce_ctr = get_u64_le(dir_buf, base + ENT_OFF_NONCE);
-                    let expected_sha0 = get_u32_le(dir_buf, base + ENT_OFF_SHA0);
-                    let mut file_tag = [0u8; 16];
-                    let mut ti = 0usize;
-                    while ti < 16 {
-                        file_tag[ti] = dir_buf[base + ENT_OFF_TAG + ti];
-                        ti += 1;
-                    }
 
-                    let Some(file_lba) = compute_file_slot_lba(&wall, slot_idx, bank) else {
-                        return Err(VaultErr { msg: b"file LBA outside LbaWall" });
-                    };
-                    if !read_4k_lba(sess, &wall, 33, file_lba, file_buf) {
-                        return Err(VaultErr { msg: b"NVMe file page read failed" });
-                    }
-                    let file_nonce = encode_vfs_nonce(file_nonce_ctr);
-                    let file_aad = encode_vault_aad(VaultAad {
-                        version: 2,
-                        epoch: file_epoch,
-                        lba: file_lba,
-                        slot_id: slot_idx as u32,
-                        payload_len: 4096,
-                        flags: VFS_FILE_AAD_FLAGS,
-                    });
-                    if !aead_decrypt_in_place(vmk, &file_nonce, &file_aad, file_buf, &file_tag) {
-                        return Err(VaultErr { msg: b"file AEAD tag mismatch (disk tampered!)" });
-                    }
-                    match unpack_file_page_into_edit(file_buf, name, expected_sha0, edit, session_gen) {
-                        Some((lines, bytes, sha0)) => Ok(VaultOpReceipt {
-                            epoch: sb.epoch,
-                            slot: sb.active_data_slot,
-                            lines,
-                            bytes,
-                            sha_word0: sha0,
-                        }),
-                        None => Err(VaultErr { msg: b"file integrity SHA-256 mismatch" }),
-                    }
-                })();
+                        let Some(file_lba) = compute_file_slot_lba(&wall, slot_idx, bank) else {
+                            return Err(VaultErr { msg: b"file LBA outside LbaWall" });
+                        };
+                        if !read_4k_lba(sess, &wall, 33, file_lba, file_buf) {
+                            return Err(VaultErr { msg: b"NVMe file page read failed" });
+                        }
+                        if !decrypt_page_siv(
+                            sec,
+                            VAULT_ROLE_FILE,
+                            bank,
+                            file_epoch,
+                            file_lba,
+                            slot_idx as u32,
+                            &file_siv,
+                            &file_tag,
+                            file_buf,
+                        ) {
+                            return Err(VaultErr { msg: b"file AEAD tag mismatch (disk tampered!)" });
+                        }
+                        match unpack_file_page_into_edit(file_buf, name, expected_sha0, edit, session_gen) {
+                            Some((lines, bytes, sha0)) => Ok(VaultOpReceipt {
+                                epoch: sb.epoch,
+                                slot: sb.active_data_slot,
+                                lines,
+                                bytes,
+                                sha_word0: sha0,
+                            }),
+                            None => Err(VaultErr { msg: b"file integrity SHA-256 mismatch" }),
+                        }
+                    })();
 
-                explicit_zero_slice(dir_buf);
-                clflush_slice(dir_buf);
-                explicit_zero_slice(file_buf);
-                clflush_slice(file_buf);
-                res
+                    zero_flush(dir_buf);
+                    zero_flush(file_buf);
+                    res
+                })
             })
-        })
+        });
+        map_sess_res(sess_res)
     });
-    map_sess_res(sess_res)
+    hal_scrub_stack_below();
+    out
 }
 
 /// Atomically removes `name` from the encrypted CoW Directory Index (`DIR_inactive -> Flush -> SB -> Flush`).
 #[inline(never)]
 pub fn vault_remove_file(
     rt: &ProdRuntime,
-    vmk: &[u8; 32],
-    vault_salt: Option<&[u8; 16]>,
     name: &[u8],
 ) -> Result<VaultRmReceipt, VaultErr> {
     if !validate_filename(name) {
         return Err(VaultErr { msg: b"bad filename" });
     }
-    let Some(salt) = vault_salt else {
-        return Err(VaultErr { msg: b"vault salt unavailable (fail-closed)" });
-    };
-    let (min_ep, min_nonce) = vault_floor_get();
-    let sess_res = rt.with_prod_nvme_session(|sess| -> Result<VaultRmReceipt, VaultErr> {
-        let Some(wall) = mint_session_lba_wall(sess) else {
-            return Err(VaultErr { msg: b"no CreateOS vault partition (read-only)" });
-        };
-        if !sess.allow_write() {
-            return Err(VaultErr { msg: b"bare-metal read-only lock active" });
-        }
-        NVME_READ_BUF.with(|dir_buf| {
-            NVME_SB_PAGE.with(|sb_page| {
-                explicit_zero_slice(dir_buf);
-                explicit_zero_slice(sb_page);
+    let out = with_active_vault_secrets(|sec| {
+        let min_ep = vault_floor_get();
+        let sess_res = rt.with_prod_nvme_session(|sess| -> Result<VaultRmReceipt, VaultErr> {
+            let Some(wall) = mint_session_lba_wall(sess) else {
+                return Err(VaultErr { msg: b"no CreateOS vault partition (read-only)" });
+            };
+            if !sess.allow_write() {
+                return Err(VaultErr { msg: b"bare-metal read-only lock active" });
+            }
+            NVME_READ_BUF.with(|dir_buf| {
+                NVME_SB_PAGE.with(|sb_page| {
+                    explicit_zero_slice(dir_buf);
+                    explicit_zero_slice(sb_page);
 
-                let res = (|| -> Result<VaultRmReceipt, VaultErr> {
-                    let (active_is_a, active_sb) = match read_active_superblock(sess, &wall, dir_buf, min_ep) {
-                        SbReadState::Active { is_a, sb, .. } => {
-                            vault_floor_raise(sb.epoch, sb.nonce_counter);
-                            (is_a, sb)
-                        }
-                        SbReadState::Unformatted => {
-                            return Err(VaultErr { msg: b"vault superblock empty" });
-                        }
-                        SbReadState::IoOrCorrupt => {
-                            return Err(VaultErr { msg: b"SB I/O error or corrupt" });
-                        }
-                    };
-                    if active_sb.epoch < 3 {
-                        return Err(VaultErr { msg: b"vault empty" });
-                    }
-                    if !read_and_decrypt_dir_page(sess, &wall, &active_sb, vmk, dir_buf) {
-                        return Err(VaultErr { msg: b"DIR AEAD tag mismatch (disk tampered!)" });
-                    }
-                    let Some(slot_idx) = find_dir_entry(dir_buf, name) else {
-                        return Err(VaultErr { msg: b"file not found in vault" });
-                    };
-                    let Some(plan) = next_cow_plan(active_is_a, &active_sb, &wall) else {
-                        return Err(VaultErr { msg: b"CoW commit plan rejected by LbaWall" });
-                    };
-                    let base_nonce = active_sb.nonce_counter.max(min_nonce);
-                    let Some((dir_nonce_ctr, _)) = allocate_two_nonces(base_nonce) else {
-                        return Err(VaultErr { msg: b"AEAD nonce counter exhausted" });
-                    };
-                    vault_floor_raise(active_sb.epoch, dir_nonce_ctr);
+                    let res = (|| -> Result<VaultRmReceipt, VaultErr> {
+                        let Some((active_is_a, active_sb)) =
+                            open_active_sb_and_dir(sess, &wall, sec, dir_buf, min_ep, false)?
+                        else {
+                            return Err(VaultErr { msg: b"vault empty" });
+                        };
+                        let Some(slot_idx) = find_dir_entry(dir_buf, name) else {
+                            return Err(VaultErr { msg: b"file not found in vault" });
+                        };
+                        let Some(plan) = next_cow_plan_v3(Some((active_is_a, active_sb)), &wall) else {
+                            return Err(VaultErr { msg: b"CoW commit plan rejected by LbaWall" });
+                        };
 
-                    let base = VFS_DIR_HEADER_BYTES + slot_idx * VFS_DIR_ENTRY_STRIDE;
-                    let mut z = 0usize;
-                    while z < VFS_DIR_ENTRY_STRIDE {
-                        dir_buf[base + z] = 0;
-                        z += 1;
-                    }
-                    let mut remaining = 0usize;
-                    let mut s = 0usize;
-                    while s < VAULT_MAX_FILES {
-                        if dir_buf[VFS_DIR_HEADER_BYTES + s * VFS_DIR_ENTRY_STRIDE + ENT_OFF_USED] == 1 {
-                            remaining += 1;
+                        let base = VFS_DIR_HEADER_BYTES + slot_idx * VFS_DIR_ENTRY_STRIDE;
+                        let mut z = 0usize;
+                        while z < VFS_DIR_ENTRY_STRIDE {
+                            dir_buf[base + z] = 0;
+                            z += 1;
                         }
-                        s += 1;
-                    }
+                        let mut remaining = 0usize;
+                        let mut s = 0usize;
+                        while s < VAULT_MAX_FILES {
+                            if dir_buf[VFS_DIR_HEADER_BYTES + s * VFS_DIR_ENTRY_STRIDE + ENT_OFF_USED] == 1 {
+                                remaining += 1;
+                            }
+                            s += 1;
+                        }
 
-                    commit_dir_and_sb(sess, &wall, &plan, dir_nonce_ctr, vmk, salt, dir_buf, sb_page)?;
-                    Ok(VaultRmReceipt {
-                        epoch: plan.new_epoch,
-                        remaining,
-                    })
-                })();
+                        commit_dir_and_sb_v3(sess, &wall, &plan, sec, dir_buf, sb_page)?;
+                        Ok(VaultRmReceipt {
+                            epoch: plan.new_epoch,
+                            remaining,
+                        })
+                    })();
 
-                explicit_zero_slice(dir_buf);
-                clflush_slice(dir_buf);
-                explicit_zero_slice(sb_page);
-                clflush_slice(sb_page);
-                res
+                    zero_flush(dir_buf);
+                    zero_flush(sb_page);
+                    res
+                })
             })
-        })
+        });
+        map_sess_res(sess_res)
     });
-    map_sess_res(sess_res)
+    hal_scrub_stack_below();
+    out
 }

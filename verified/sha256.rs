@@ -573,4 +573,289 @@ pub fn verify_nist_sha256_vectors() -> (ok: bool)
     true
 }
 
+// ===========================================================================
+// Phase 15C — Verified RFC 2104 / RFC 4231 HMAC-SHA256 & Constant-Time Tag Eq
+// ===========================================================================
+
+pub const MAX_HMAC_MSG_LEN: usize = 256;
+
+#[verifier::opaque]
+pub open spec fn spec_digest_bytes(words: Seq<u32>) -> Seq<u8> {
+    Seq::new(32nat, |i: int| {
+        let w = words[i / 4];
+        let shift = ((3 - (i % 4)) * 8) as u32;
+        ((w >> shift) & 0xFFu32) as u8
+    })
+}
+
+/// Converts a `Sha256Digest` into big-endian 32-byte array. Gate 8 total.
+pub fn digest_to_be_bytes(d: &Sha256Digest) -> (out: [u8; 32])
+    ensures
+        out@ =~= spec_digest_bytes(d.words@),
+{
+    proof {
+        reveal(spec_digest_bytes);
+    }
+    let mut out: [u8; 32] = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 8
+        invariant
+            0 <= i <= 8,
+            forall|k: int| 0 <= k < (i * 4) as int ==> out@[k] == spec_digest_bytes(d.words@)[k],
+        decreases 8 - i,
+    {
+        let w = d.words[i];
+        out[i * 4] = ((w >> 24u32) & 0xFFu32) as u8;
+        out[i * 4 + 1] = ((w >> 16u32) & 0xFFu32) as u8;
+        out[i * 4 + 2] = ((w >> 8u32) & 0xFFu32) as u8;
+        out[i * 4 + 3] = (w & 0xFFu32) as u8;
+        proof {
+            reveal(spec_digest_bytes);
+            let base = (i * 4) as int;
+            assert(base / 4 == i as int && base % 4 == 0);
+            assert((base + 1) / 4 == i as int && (base + 1) % 4 == 1);
+            assert((base + 2) / 4 == i as int && (base + 2) % 4 == 2);
+            assert((base + 3) / 4 == i as int && (base + 3) % 4 == 3);
+            assert(((w >> 0u32) & 0xFFu32) == (w & 0xFFu32)) by (bit_vector);
+        }
+        i = i + 1;
+    }
+    proof {
+        reveal(spec_digest_bytes);
+    }
+    out
+}
+
+/// Branchless bitwise 32-byte constant-time equality (`ok <==> a@ == b@`). Gate 8 total.
+pub fn ct_eq_32_pure(a: &[u8; 32], b: &[u8; 32]) -> (ok: bool)
+    ensures
+        ok <==> a@ =~= b@,
+{
+    let mut diff: u8 = 0u8;
+    let mut i: usize = 0;
+    while i < 32
+        invariant
+            0 <= i <= 32,
+            (diff == 0u8) <==> (forall|j: int| 0 <= j < i as int ==> a@[j] == b@[j]),
+        decreases 32 - i,
+    {
+        let ai = a[i];
+        let bi = b[i];
+        let x = ai ^ bi;
+        let prev = diff;
+        diff = prev | x;
+        proof {
+            assert(((prev | x) == 0u8) <==> (prev == 0u8 && x == 0u8)) by (bit_vector);
+            assert((ai ^ bi) == 0u8 <==> ai == bi) by (bit_vector);
+        }
+        i = i + 1;
+    }
+    diff == 0u8
+}
+
+#[verifier::opaque]
+pub open spec fn spec_hmac_inner_input(key: Seq<u8>, msg: Seq<u8>) -> Seq<u8> {
+    Seq::new(64nat + msg.len(), |i: int| {
+        if i < 32 {
+            key[i] ^ 0x36u8
+        } else if i < 64 {
+            0x36u8
+        } else {
+            msg[i - 64]
+        }
+    })
+}
+
+#[verifier::opaque]
+pub open spec fn spec_hmac_outer_input(key: Seq<u8>, inner_bytes: Seq<u8>) -> Seq<u8> {
+    Seq::new(96nat, |i: int| {
+        if i < 32 {
+            key[i] ^ 0x5cu8
+        } else if i < 64 {
+            0x5cu8
+        } else {
+            inner_bytes[i - 64]
+        }
+    })
+}
+
+#[verifier::opaque]
+pub open spec fn spec_hmac_sha256_32(key: Seq<u8>, msg: Seq<u8>) -> Seq<u8> {
+    let inner_d = spec_sha256(spec_hmac_inner_input(key, msg));
+    let inner_b = spec_digest_bytes(inner_d);
+    let outer_d = spec_sha256(spec_hmac_outer_input(key, inner_b));
+    spec_digest_bytes(outer_d)
+}
+
+/// Computes RFC 2104 HMAC-SHA256 for a 32-byte key and `msg.len() <= MAX_HMAC_MSG_LEN` (`256 B`).
+/// Gate 8 total: returns `[0u8; 32]` if `msg.len() > MAX_HMAC_MSG_LEN`, else exact RFC 2104 digest,
+/// and clears local `inner_buf`, `outer_buf`, and `inner_b` temporaries before returning.
+pub fn hmac_sha256_32(key: &[u8; 32], msg: &[u8]) -> (mac: [u8; 32])
+    ensures
+        msg@.len() <= MAX_HMAC_MSG_LEN ==> mac@ =~= spec_hmac_sha256_32(key@, msg@),
+{
+    let n = msg.len();
+    if n > MAX_HMAC_MSG_LEN {
+        return [0u8; 32];
+    }
+    let mut inner_buf: [u8; 320] = [0u8; 320];
+    let mut i: usize = 0;
+    while i < 32
+        invariant
+            0 <= i <= 32,
+            forall|k: int| 0 <= k < i as int ==> inner_buf@[k] == (key@[k] ^ 0x36u8),
+        decreases 32 - i,
+    {
+        inner_buf[i] = key[i] ^ 0x36u8;
+        i = i + 1;
+    }
+    while i < 64
+        invariant
+            32 <= i <= 64,
+            forall|k: int| 0 <= k < 32 ==> inner_buf@[k] == (key@[k] ^ 0x36u8),
+            forall|k: int| 32 <= k < i as int ==> inner_buf@[k] == 0x36u8,
+        decreases 64 - i,
+    {
+        inner_buf[i] = 0x36u8;
+        i = i + 1;
+    }
+    let mut m: usize = 0;
+    while m < n
+        invariant
+            0 <= m <= n,
+            n == msg@.len(),
+            n <= MAX_HMAC_MSG_LEN,
+            forall|k: int| 0 <= k < 32 ==> inner_buf@[k] == (key@[k] ^ 0x36u8),
+            forall|k: int| 32 <= k < 64 ==> inner_buf@[k] == 0x36u8,
+            forall|k: int| 0 <= k < m as int ==> inner_buf@[64 + k] == msg@[k],
+        decreases n - m,
+    {
+        inner_buf[64 + m] = msg[m];
+        m = m + 1;
+    }
+    let inner_slice = &inner_buf[..64 + n];
+    proof {
+        reveal(spec_hmac_inner_input);
+        assert(inner_slice@ =~= spec_hmac_inner_input(key@, msg@));
+    }
+    let inner_d = sha256_bytes(inner_slice);
+    let mut inner_b = digest_to_be_bytes(&inner_d);
+
+    let mut outer_buf: [u8; 96] = [0u8; 96];
+    let mut j: usize = 0;
+    while j < 32
+        invariant
+            0 <= j <= 32,
+            forall|k: int| 0 <= k < j as int ==> outer_buf@[k] == (key@[k] ^ 0x5cu8),
+        decreases 32 - j,
+    {
+        outer_buf[j] = key[j] ^ 0x5cu8;
+        j = j + 1;
+    }
+    while j < 64
+        invariant
+            32 <= j <= 64,
+            forall|k: int| 0 <= k < 32 ==> outer_buf@[k] == (key@[k] ^ 0x5cu8),
+            forall|k: int| 32 <= k < j as int ==> outer_buf@[k] == 0x5cu8,
+        decreases 64 - j,
+    {
+        outer_buf[j] = 0x5cu8;
+        j = j + 1;
+    }
+    let mut b: usize = 0;
+    while b < 32
+        invariant
+            0 <= b <= 32,
+            forall|k: int| 0 <= k < 32 ==> outer_buf@[k] == (key@[k] ^ 0x5cu8),
+            forall|k: int| 32 <= k < 64 ==> outer_buf@[k] == 0x5cu8,
+            forall|k: int| 0 <= k < b as int ==> outer_buf@[64 + k] == inner_b@[k],
+        decreases 32 - b,
+    {
+        outer_buf[64 + b] = inner_b[b];
+        b = b + 1;
+    }
+    proof {
+        reveal(spec_hmac_outer_input);
+        assert(outer_buf@ =~= spec_hmac_outer_input(key@, inner_b@));
+    }
+    let outer_d = sha256_bytes(&outer_buf);
+    let mac = digest_to_be_bytes(&outer_d);
+
+    // Clear key-derived inner/outer pad temporaries before returning.
+    let mut z: usize = 0;
+    while z < 320
+        invariant 0 <= z <= 320,
+        decreases 320 - z,
+    {
+        inner_buf[z] = 0u8;
+        z = z + 1;
+    }
+    z = 0;
+    while z < 96
+        invariant 0 <= z <= 96,
+        decreases 96 - z,
+    {
+        outer_buf[z] = 0u8;
+        z = z + 1;
+    }
+    z = 0;
+    while z < 32
+        invariant 0 <= z <= 32,
+        decreases 32 - z,
+    {
+        inner_b[z] = 0u8;
+        z = z + 1;
+    }
+    proof {
+        reveal(spec_hmac_sha256_32);
+    }
+    mac
+}
+
+/// Official RFC 4231 Test Case 1 & Test Case 2 HMAC-SHA256 Known-Answer Tests.
+/// (In RFC 2104, any key <= 64 B is zero-padded to 64 B, so zero-padding a 20 B / 4 B key to 32 B
+/// produces the exact same 64-byte key block `K_0`.) Gate 8 total.
+pub fn verify_rfc4231_hmac_kat() -> (ok: bool) {
+    // Test Case 1: key = 0x0b * 20, msg = "Hi There"
+    let key1: [u8; 32] = [
+        0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b,
+        0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b,
+        0x0b, 0x0b, 0x0b, 0x0b, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let msg1: [u8; 8] = [0x48, 0x69, 0x20, 0x54, 0x68, 0x65, 0x72, 0x65];
+    let exp1: [u8; 32] = [
+        0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53,
+        0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b, 0xf1, 0x2b,
+        0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7,
+        0x26, 0xe9, 0x37, 0x6c, 0x2e, 0x32, 0xcf, 0xf7,
+    ];
+    let got1 = hmac_sha256_32(&key1, &msg1);
+    if !ct_eq_32_pure(&got1, &exp1) {
+        return false;
+    }
+
+    // Test Case 2: key = "Jefe", msg = "what do ya want for nothing?"
+    let key2: [u8; 32] = [
+        0x4a, 0x65, 0x66, 0x65, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let msg2: [u8; 28] = [
+        0x77, 0x68, 0x61, 0x74, 0x20, 0x64, 0x6f, 0x20,
+        0x79, 0x61, 0x20, 0x77, 0x61, 0x6e, 0x74, 0x20,
+        0x66, 0x6f, 0x72, 0x20, 0x6e, 0x6f, 0x74, 0x68,
+        0x69, 0x6e, 0x67, 0x3f,
+    ];
+    let exp2: [u8; 32] = [
+        0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e,
+        0x6a, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xc7,
+        0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83,
+        0x9d, 0xec, 0x58, 0xb9, 0x64, 0xec, 0x38, 0x43,
+    ];
+    let got2 = hmac_sha256_32(&key2, &msg2);
+    ct_eq_32_pure(&got2, &exp2)
+}
+
 } // verus!

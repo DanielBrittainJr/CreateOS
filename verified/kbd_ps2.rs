@@ -113,8 +113,8 @@ impl ScancodeState {
     spec fn valid(self) -> bool { self.phase <= 6 && self.mods & 128 == 0 }
 
     pub open spec fn reboot(self, s: u8, d: u8) -> bool {
-        clean(s) && ((self.prefix() == 0 && d == 0x58) ||
-            (self.prefix() == 1 && d == DELETE && self.flags() & 12 != 0 && self.flags() & 48 != 0))
+        clean(s) && self.flags() & 12 != 0 && self.flags() & 48 != 0 &&
+            ((self.prefix() == 0 && d == 0x58) || (self.prefix() == 1 && d == DELETE))
     }
     pub open spec fn decode(self, s: u8, d: u8) -> KeyAction {
         let ext = self.prefix() == 1;
@@ -166,7 +166,7 @@ impl ScancodeState {
         let m = self.mods;
         let (next,is_mod) = change_mods(m,data,ext);
         self.mods = next;
-        if (!ext && data == 0x58) || (ext && data == DELETE && m & 12 != 0 && m & 48 != 0) {
+        if m & 12 != 0 && m & 48 != 0 && ((!ext && data == 0x58) || (ext && data == DELETE)) {
             return KeyAction::Reboot;
         }
         if data >= 128 || is_mod { return KeyAction::Ignored; }
@@ -612,8 +612,12 @@ pub proof fn lemma_kbd_ps2_non_vacuous()
     let both = updated(ctrl,0x38,false);
     assert(updated(updated(0,0x1d,false),0x38,false) == 20) by (compute);
     let del = ScancodeState {phase:1, mods:both};
+    let f12_chord = ScancodeState {phase:0, mods:both};
     assert(del.decode(1,DELETE) == KeyAction::Reboot);
-    assert(st.decode(1,0x58) == KeyAction::Reboot);
+    assert(f12_chord.decode(1,0x58) == KeyAction::Reboot);
+    assert(0u8 & 12 == 0) by (bit_vector);
+    assert(glyph(0x58, false, 0) == 0) by (compute);
+    assert(st.decode(1,0x58) == KeyAction::Ignored);
     assert(!del.reboot(1,1) && !st.reboot(1,0x81)) by (compute);
 
     assert(del.decode(33,DELETE) == KeyAction::Ignored && del.decode(1,1) != KeyAction::Reboot);

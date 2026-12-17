@@ -224,6 +224,27 @@ pub(crate) unsafe fn collect_and_exit_boot(
         pixel_format = info.pixel_format;
     }
 
+    let mut rng_raw: *mut c_void = ptr::null_mut();
+    let mut rng_seed = [0u8; 32];
+    let mut rng_ok = false;
+    if (bs.locate_protocol)(&EFI_RNG_PROTOCOL_GUID, ptr::null_mut(), &mut rng_raw) == 0
+        && !rng_raw.is_null()
+    {
+        let rng = &*(rng_raw as *const EfiRngProtocol);
+        if (rng.get_rng)(rng_raw as *mut EfiRngProtocol, ptr::null(), 32, rng_seed.as_mut_ptr()) == 0
+        {
+            let mut nz = 0u8;
+            let mut ri = 0usize;
+            while ri < 32 {
+                nz |= rng_seed[ri];
+                ri += 1;
+            }
+            rng_ok = nz != 0;
+        }
+    }
+    crate::secret::store_boot_rng_seed(&rng_seed, rng_ok);
+    crate::secret::hal_explicit_zero(rng_seed.as_mut_ptr(), 32);
+
     let acpi = crate::types::init_boot_acpi_slot();
     find_acpi_info_into(st, acpi);
     let features = probe_cpu_features();
@@ -440,6 +461,19 @@ const LOADED_IMAGE_GUID: Guid = Guid {
     d3: 0x11d2,
     d4: [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
 };
+const EFI_RNG_PROTOCOL_GUID: Guid = Guid {
+    d1: 0x3152bca5,
+    d2: 0xeade,
+    d3: 0x433d,
+    d4: [0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44],
+};
+
+#[repr(C)]
+struct EfiRngProtocol {
+    _get_info: *const c_void,
+    get_rng: extern "efiapi" fn(*mut EfiRngProtocol, *const Guid, usize, *mut u8) -> usize,
+}
+const _: () = assert!(offset_of!(EfiRngProtocol, get_rng) == 8);
 
 #[repr(C)]
 struct TableHeader {

@@ -24,8 +24,10 @@
 extern crate lba_wall;
 extern crate vtd_nvme_rw;
 extern crate aead_chacha20;
+extern crate sha256;
 
 use lba_wall::{ieee_crc32, LbaWall};
+use sha256::{ct_eq_32_pure, hmac_sha256_32, spec_hmac_sha256_32};
 use vtd_nvme_rw::SLAB_2M;
 use vstd::prelude::*;
 
@@ -1089,6 +1091,667 @@ pub fn find_dir_slot_by_name_pure(dir_page: &[u8; 4096], name: &[u8]) -> (res: O
         s = s + 1usize;
     }
     None
+}
+
+// ===========================================================================
+// Phase 15C — Vault v3: Authenticated HMAC-SHA256 Superblocks, Synthetic-IV
+// Per-Page Key Derivation (Zero Counter-Based Nonce Reuse), & Tie Rejection
+// ===========================================================================
+
+pub const VAULT_SB_V3_MAGIC: u64 = 0x4352_4541_5445_5633u64; // "CREATEV3"
+pub const VAULT_SB_V3_VERSION: u32 = 3u32;
+pub const VAULT_SB_V3_PAYLOAD_BYTES: usize = 192;
+pub const VAULT_SB_V3_BYTES: usize = 224;
+pub const VAULT_AAD_V3_BYTES: usize = 48;
+
+pub const VAULT_ROLE_KEYSLOT: u8 = 1u8;
+pub const VAULT_ROLE_DIR: u8 = 2u8;
+pub const VAULT_ROLE_FILE: u8 = 3u8;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct VaultAadV3 {
+    pub version: u32,
+    pub vault_id: [u8; 16],
+    pub role: u8,
+    pub bank: u8,
+    pub epoch: u64,
+    pub lba: u64,
+    pub slot_id: u32,
+    pub payload_len: u32,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct VaultKeyslotV3 {
+    pub epoch: u64,
+    pub vault_id: [u8; 16],
+    pub kdf_salt: [u8; 16],
+    pub wrap_siv: [u8; 32],
+    pub wrapped_mk: [u8; 32],
+    pub wrap_tag: [u8; 16],
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct VaultSuperblockV3 {
+    pub epoch: u64,
+    pub active_data_slot: u8,
+    pub tpm_nv_counter: u64,
+    pub vault_id: [u8; 16],
+    pub kdf_salt: [u8; 16],
+    pub wrap_siv: [u8; 32],
+    pub wrapped_mk: [u8; 32],
+    pub wrap_tag: [u8; 16],
+    pub dir_siv: [u8; 32],
+    pub dir_tag: [u8; 16],
+}
+
+fn copy_fixed_16(src: &[u8], off: usize) -> (out: [u8; 16])
+    requires off + 16 <= src.len(),
+    ensures forall|k: int| 0 <= k < 16 ==> out@[k] == src@[off as int + k],
+{
+    let mut out = [0u8; 16];
+    let mut i: usize = 0;
+    while i < 16
+        invariant
+            0 <= i <= 16,
+            off + 16 <= src.len(),
+            forall|k: int| 0 <= k < i as int ==> out@[k] == src@[off as int + k],
+        decreases 16 - i,
+    {
+        out[i] = src[off + i];
+        i = i + 1;
+    }
+    out
+}
+
+fn copy_fixed_32(src: &[u8], off: usize) -> (out: [u8; 32])
+    requires off + 32 <= src.len(),
+    ensures forall|k: int| 0 <= k < 32 ==> out@[k] == src@[off as int + k],
+{
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        invariant
+            0 <= i <= 32,
+            off + 32 <= src.len(),
+            forall|k: int| 0 <= k < i as int ==> out@[k] == src@[off as int + k],
+        decreases 32 - i,
+    {
+        out[i] = src[off + i];
+        i = i + 1;
+    }
+    out
+}
+
+fn write_fixed_16(dst: &mut [u8], off: usize, src: &[u8; 16])
+    requires off + 16 <= old(dst).len(),
+    ensures
+        final(dst).len() == old(dst).len(),
+        forall|k: int| 0 <= k < 16 ==> final(dst)@[off as int + k] == src@[k],
+        forall|j: int| 0 <= j < old(dst).len() && (j < off as int || j >= (off + 16) as int)
+            ==> final(dst)@[j] == old(dst)@[j],
+{
+    let mut i: usize = 0;
+    while i < 16
+        invariant
+            0 <= i <= 16,
+            dst.len() == old(dst).len(),
+            off + 16 <= dst.len(),
+            forall|k: int| 0 <= k < i as int ==> dst@[off as int + k] == src@[k],
+            forall|j: int| 0 <= j < dst.len() && (j < off as int || j >= (off + i) as int)
+                ==> dst@[j] == old(dst)@[j],
+        decreases 16 - i,
+    {
+        dst[off + i] = src[i];
+        i = i + 1;
+    }
+}
+
+fn write_fixed_32(dst: &mut [u8], off: usize, src: &[u8; 32])
+    requires off + 32 <= old(dst).len(),
+    ensures
+        final(dst).len() == old(dst).len(),
+        forall|k: int| 0 <= k < 32 ==> final(dst)@[off as int + k] == src@[k],
+        forall|j: int| 0 <= j < old(dst).len() && (j < off as int || j >= (off + 32) as int)
+            ==> final(dst)@[j] == old(dst)@[j],
+{
+    let mut i: usize = 0;
+    while i < 32
+        invariant
+            0 <= i <= 32,
+            dst.len() == old(dst).len(),
+            off + 32 <= dst.len(),
+            forall|k: int| 0 <= k < i as int ==> dst@[off as int + k] == src@[k],
+            forall|j: int| 0 <= j < dst.len() && (j < off as int || j >= (off + i) as int)
+                ==> dst@[j] == old(dst)@[j],
+        decreases 32 - i,
+    {
+        dst[off + i] = src[i];
+        i = i + 1;
+    }
+}
+
+pub open spec fn encode_aad_v3_spec(a: VaultAadV3) -> Seq<u8> {
+    Seq::new(48nat, |i: int| {
+        if i < 4 {
+            ((a.version >> ((i * 8) as u32)) & 0xFFu32) as u8
+        } else if i < 20 {
+            a.vault_id@[i - 4]
+        } else if i == 20 {
+            a.role
+        } else if i == 21 {
+            a.bank
+        } else if i < 24 {
+            0u8
+        } else if i < 32 {
+            ((a.epoch >> (((i - 24) * 8) as u64)) & 0xFFu64) as u8
+        } else if i < 40 {
+            ((a.lba >> (((i - 32) * 8) as u64)) & 0xFFu64) as u8
+        } else if i < 44 {
+            ((a.slot_id >> (((i - 40) * 8) as u32)) & 0xFFu32) as u8
+        } else {
+            ((a.payload_len >> (((i - 44) * 8) as u32)) & 0xFFu32) as u8
+        }
+    })
+}
+
+/// Canonical 48-byte LE encoding binding `(version, vault_id, role, bank, epoch, lba, slot_id, payload_len)`.
+pub fn encode_vault_aad_v3(a: &VaultAadV3) -> (out: [u8; 48])
+    ensures
+        out@ =~= encode_aad_v3_spec(*a),
+{
+    let mut out = [0u8; 48];
+    put_u32_le(&mut out, 0, a.version);
+    write_fixed_16(&mut out, 4, &a.vault_id);
+    out[20] = a.role;
+    out[21] = a.bank;
+    out[22] = 0u8;
+    out[23] = 0u8;
+    put_u64_le(&mut out, 24, a.epoch);
+    put_u64_le(&mut out, 32, a.lba);
+    put_u32_le(&mut out, 40, a.slot_id);
+    put_u32_le(&mut out, 44, a.payload_len);
+    proof {
+        let av = a.version;
+        let asid = a.slot_id;
+        let apl = a.payload_len;
+        let aep = a.epoch;
+        let alba = a.lba;
+        assert(((av >> 0u32) & 0xFFu32) as u8 == (av & 0xFFu32) as u8) by (bit_vector);
+        assert(((asid >> 0u32) & 0xFFu32) as u8 == (asid & 0xFFu32) as u8) by (bit_vector);
+        assert(((apl >> 0u32) & 0xFFu32) as u8 == (apl & 0xFFu32) as u8) by (bit_vector);
+        assert(((aep >> 0u64) & 0xFFu64) as u8 == (aep & 0xFFu64) as u8) by (bit_vector);
+        assert(((alba >> 0u64) & 0xFFu64) as u8 == (alba & 0xFFu64) as u8) by (bit_vector);
+        assert(forall|i: int| 0 <= i < 48 ==> out@[i] == encode_aad_v3_spec(*a)[i]);
+    }
+    out
+}
+
+/// Proves that `encode_aad_v3_spec` is strictly injective over all fields of `VaultAadV3`.
+pub proof fn theorem_aad_v3_injective(a: VaultAadV3, b: VaultAadV3)
+    requires encode_aad_v3_spec(a) =~= encode_aad_v3_spec(b),
+    ensures a == b,
+{
+    let ea = encode_aad_v3_spec(a);
+    let eb = encode_aad_v3_spec(b);
+    let av = a.version; let bv = b.version;
+    let aep = a.epoch; let bep = b.epoch;
+    let alba = a.lba; let blba = b.lba;
+    let asid = a.slot_id; let bsid = b.slot_id;
+    let apl = a.payload_len; let bpl = b.payload_len;
+    assert(ea[0] == eb[0] && ea[1] == eb[1] && ea[2] == eb[2] && ea[3] == eb[3]);
+    assert(av == bv) by (bit_vector)
+        requires
+            ((av >> 0u32) & 0xFFu32) as u8 == ((bv >> 0u32) & 0xFFu32) as u8,
+            ((av >> 8u32) & 0xFFu32) as u8 == ((bv >> 8u32) & 0xFFu32) as u8,
+            ((av >> 16u32) & 0xFFu32) as u8 == ((bv >> 16u32) & 0xFFu32) as u8,
+            ((av >> 24u32) & 0xFFu32) as u8 == ((bv >> 24u32) & 0xFFu32) as u8;
+    assert(a.vault_id@ =~= b.vault_id@) by {
+        assert forall|k: int| 0 <= k < 16 implies a.vault_id@[k] == b.vault_id@[k] by {
+            assert(ea[4 + k] == eb[4 + k]);
+        }
+    };
+    assert(a.role == b.role && a.bank == b.bank) by {
+        assert(ea[20] == eb[20] && ea[21] == eb[21]);
+    };
+    assert(ea[24] == eb[24] && ea[25] == eb[25] && ea[26] == eb[26] && ea[27] == eb[27]
+        && ea[28] == eb[28] && ea[29] == eb[29] && ea[30] == eb[30] && ea[31] == eb[31]);
+    assert(aep == bep) by (bit_vector)
+        requires
+            ((aep >> 0u64) & 0xFFu64) as u8 == ((bep >> 0u64) & 0xFFu64) as u8,
+            ((aep >> 8u64) & 0xFFu64) as u8 == ((bep >> 8u64) & 0xFFu64) as u8,
+            ((aep >> 16u64) & 0xFFu64) as u8 == ((bep >> 16u64) & 0xFFu64) as u8,
+            ((aep >> 24u64) & 0xFFu64) as u8 == ((bep >> 24u64) & 0xFFu64) as u8,
+            ((aep >> 32u64) & 0xFFu64) as u8 == ((bep >> 32u64) & 0xFFu64) as u8,
+            ((aep >> 40u64) & 0xFFu64) as u8 == ((bep >> 40u64) & 0xFFu64) as u8,
+            ((aep >> 48u64) & 0xFFu64) as u8 == ((bep >> 48u64) & 0xFFu64) as u8,
+            ((aep >> 56u64) & 0xFFu64) as u8 == ((bep >> 56u64) & 0xFFu64) as u8;
+    assert(ea[32] == eb[32] && ea[33] == eb[33] && ea[34] == eb[34] && ea[35] == eb[35]
+        && ea[36] == eb[36] && ea[37] == eb[37] && ea[38] == eb[38] && ea[39] == eb[39]);
+    assert(alba == blba) by (bit_vector)
+        requires
+            ((alba >> 0u64) & 0xFFu64) as u8 == ((blba >> 0u64) & 0xFFu64) as u8,
+            ((alba >> 8u64) & 0xFFu64) as u8 == ((blba >> 8u64) & 0xFFu64) as u8,
+            ((alba >> 16u64) & 0xFFu64) as u8 == ((blba >> 16u64) & 0xFFu64) as u8,
+            ((alba >> 24u64) & 0xFFu64) as u8 == ((blba >> 24u64) & 0xFFu64) as u8,
+            ((alba >> 32u64) & 0xFFu64) as u8 == ((blba >> 32u64) & 0xFFu64) as u8,
+            ((alba >> 40u64) & 0xFFu64) as u8 == ((blba >> 40u64) & 0xFFu64) as u8,
+            ((alba >> 48u64) & 0xFFu64) as u8 == ((blba >> 48u64) & 0xFFu64) as u8,
+            ((alba >> 56u64) & 0xFFu64) as u8 == ((blba >> 56u64) & 0xFFu64) as u8;
+    assert(ea[40] == eb[40] && ea[41] == eb[41] && ea[42] == eb[42] && ea[43] == eb[43]);
+    assert(asid == bsid) by (bit_vector)
+        requires
+            ((asid >> 0u32) & 0xFFu32) as u8 == ((bsid >> 0u32) & 0xFFu32) as u8,
+            ((asid >> 8u32) & 0xFFu32) as u8 == ((bsid >> 8u32) & 0xFFu32) as u8,
+            ((asid >> 16u32) & 0xFFu32) as u8 == ((bsid >> 16u32) & 0xFFu32) as u8,
+            ((asid >> 24u32) & 0xFFu32) as u8 == ((bsid >> 24u32) & 0xFFu32) as u8;
+    assert(ea[44] == eb[44] && ea[45] == eb[45] && ea[46] == eb[46] && ea[47] == eb[47]);
+    assert(apl == bpl) by (bit_vector)
+        requires
+            ((apl >> 0u32) & 0xFFu32) as u8 == ((bpl >> 0u32) & 0xFFu32) as u8,
+            ((apl >> 8u32) & 0xFFu32) as u8 == ((bpl >> 8u32) & 0xFFu32) as u8,
+            ((apl >> 16u32) & 0xFFu32) as u8 == ((bpl >> 16u32) & 0xFFu32) as u8,
+            ((apl >> 24u32) & 0xFFu32) as u8 == ((bpl >> 24u32) & 0xFFu32) as u8;
+    assert(a.vault_id =~= b.vault_id);
+}
+
+/// Derives domain-separated subkeys `(K_syn, K_enc, K_sb)` from `(master_key, vault_id)` via HMAC-SHA256.
+pub fn derive_vault_subkeys_v3(
+    master_key: &[u8; 32],
+    vault_id: &[u8; 16],
+) -> (res: ([u8; 32], [u8; 32], [u8; 32])) {
+    let mut inp = [0u8; 32];
+    // Tag prefix: "CreateOS-V3-K" + role byte + 2 zeros + 16-byte vault_id
+    let tag: [u8; 13] = [
+        0x43, 0x72, 0x65, 0x61, 0x74, 0x65, 0x4F, 0x53,
+        0x2D, 0x56, 0x33, 0x2D, 0x4B,
+    ];
+    let mut i: usize = 0;
+    while i < 13
+        invariant 0 <= i <= 13,
+        decreases 13 - i,
+    {
+        inp[i] = tag[i];
+        i = i + 1;
+    }
+    write_fixed_16(&mut inp, 16, vault_id);
+
+    inp[13] = 0x01u8; // K_syn
+    let k_syn = hmac_sha256_32(master_key, &inp);
+    inp[13] = 0x02u8; // K_enc
+    let k_enc = hmac_sha256_32(master_key, &inp);
+    inp[13] = 0x03u8; // K_sb
+    let k_sb = hmac_sha256_32(master_key, &inp);
+
+    let mut z: usize = 0;
+    while z < 32
+        invariant 0 <= z <= 32,
+        decreases 32 - z,
+    {
+        inp[z] = 0u8;
+        z = z + 1;
+    }
+    (k_syn, k_enc, k_sb)
+}
+
+pub open spec fn spec_siv_input_v3(rand16: Seq<u8>, aad: Seq<u8>, pt_hash: Seq<u8>) -> Seq<u8> {
+    Seq::new(96nat, |i: int| {
+        if i < 16 {
+            rand16[i]
+        } else if i < 64 {
+            aad[i - 16]
+        } else {
+            pt_hash[i - 64]
+        }
+    })
+}
+
+/// Synthetic-IV per-page key derivation:
+///   `S = HMAC-SHA256(K_syn, rand16 || aad[48] || sha256(plaintext)[32])`
+///   `K_page = HMAC-SHA256(K_enc, S)`
+/// Paired with fixed zero ChaCha20-Poly1305 nonce, eliminating counter-based nonce reuse on crash or rollback.
+pub fn derive_siv_and_page_key_v3(
+    k_syn: &[u8; 32],
+    k_enc: &[u8; 32],
+    rand16: &[u8; 16],
+    aad: &[u8; 48],
+    pt_hash: &[u8; 32],
+) -> (res: ([u8; 32], [u8; 32]))
+    ensures
+        res.0@ =~= spec_hmac_sha256_32(k_syn@, spec_siv_input_v3(rand16@, aad@, pt_hash@)),
+        res.1@ =~= spec_hmac_sha256_32(k_enc@, res.0@),
+{
+    let mut siv_in = [0u8; 96];
+    write_fixed_16(&mut siv_in, 0, rand16);
+    let mut i: usize = 0;
+    while i < 48
+        invariant
+            0 <= i <= 48,
+            forall|k: int| 0 <= k < 16 ==> siv_in@[k] == rand16@[k],
+            forall|k: int| 0 <= k < i as int ==> siv_in@[16 + k] == aad@[k],
+        decreases 48 - i,
+    {
+        siv_in[16 + i] = aad[i];
+        i = i + 1;
+    }
+    write_fixed_32(&mut siv_in, 64, pt_hash);
+    proof {
+        assert(siv_in@ =~= spec_siv_input_v3(rand16@, aad@, pt_hash@));
+    }
+    let siv = hmac_sha256_32(k_syn, &siv_in);
+    let k_page = hmac_sha256_32(k_enc, &siv);
+    let mut z: usize = 0;
+    while z < 96
+        invariant 0 <= z <= 96,
+        decreases 96 - z,
+    {
+        siv_in[z] = 0u8;
+        z = z + 1;
+    }
+    (siv, k_page)
+}
+
+/// Derives per-page ChaCha20-Poly1305 key `K_page = HMAC-SHA256(K_enc, S)` for decryption.
+pub fn derive_page_key_from_siv_v3(k_enc: &[u8; 32], siv: &[u8; 32]) -> (k_page: [u8; 32])
+    ensures
+        k_page@ =~= spec_hmac_sha256_32(k_enc@, siv@),
+{
+    hmac_sha256_32(k_enc, siv)
+}
+
+/// Encodes an authenticated Vault v3 superblock (`192 B` payload + `32 B` HMAC-SHA256 under `K_sb`).
+pub fn encode_superblock_v3(
+    sb: &VaultSuperblockV3,
+    sb_slot_bit: u8,
+    k_sb: &[u8; 32],
+) -> (out: [u8; 224])
+    ensures
+        out@[192..224] =~= spec_hmac_sha256_32(k_sb@, out@[0..192]),
+{
+    let mut out = [0u8; 224];
+    put_u64_le(&mut out, 0, VAULT_SB_V3_MAGIC);
+    put_u32_le(&mut out, 8, VAULT_SB_V3_VERSION);
+    out[12] = sb_slot_bit;
+    out[13] = sb.active_data_slot;
+    out[14] = 0u8;
+    out[15] = 0u8;
+    put_u64_le(&mut out, 16, sb.epoch);
+    put_u64_le(&mut out, 24, sb.tpm_nv_counter);
+    write_fixed_16(&mut out, 32, &sb.vault_id);
+    write_fixed_16(&mut out, 48, &sb.kdf_salt);
+    write_fixed_32(&mut out, 64, &sb.wrap_siv);
+    write_fixed_32(&mut out, 96, &sb.wrapped_mk);
+    write_fixed_16(&mut out, 128, &sb.wrap_tag);
+    write_fixed_32(&mut out, 144, &sb.dir_siv);
+    write_fixed_16(&mut out, 176, &sb.dir_tag);
+    let payload = &out[..192];
+    let mac = hmac_sha256_32(k_sb, payload);
+    write_fixed_32(&mut out, 192, &mac);
+    proof {
+        assert(out@[0..192] =~= payload@);
+        assert(out@[192..224] =~= mac@);
+    }
+    out
+}
+
+fn any_nonzero_16(a: &[u8; 16]) -> (ok: bool)
+    ensures ok <==> exists|i: int| 0 <= i < 16 && a@[i] != 0u8,
+{
+    let mut i: usize = 0;
+    while i < 16
+        invariant
+            0 <= i <= 16,
+            forall|k: int| 0 <= k < i as int ==> a@[k] == 0u8,
+        decreases 16 - i,
+    {
+        if a[i] != 0u8 {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Extracts keyslot metadata from a `CREATEV3` superblock page so login can run Argon2id and
+/// AEAD-unwrap `wrapped_mk` (`wrap_tag` authenticates the keyslot before trusting any superblock).
+pub fn decode_keyslot_v3(buf: &[u8; 224], expected_slot_bit: u8) -> (res: Option<VaultKeyslotV3>) {
+    if get_u64_le(buf, 0) != VAULT_SB_V3_MAGIC {
+        return None;
+    }
+    if get_u32_le(buf, 8) != VAULT_SB_V3_VERSION {
+        return None;
+    }
+    if buf[12] != expected_slot_bit || buf[13] > 1u8 {
+        return None;
+    }
+    let epoch = get_u64_le(buf, 16);
+    if epoch == 0u64 {
+        return None;
+    }
+    let vault_id = copy_fixed_16(buf, 32);
+    let kdf_salt = copy_fixed_16(buf, 48);
+    if !any_nonzero_16(&vault_id) || !any_nonzero_16(&kdf_salt) {
+        return None;
+    }
+    Some(VaultKeyslotV3 {
+        epoch,
+        vault_id,
+        kdf_salt,
+        wrap_siv: copy_fixed_32(buf, 64),
+        wrapped_mk: copy_fixed_32(buf, 96),
+        wrap_tag: copy_fixed_16(buf, 128),
+    })
+}
+
+/// Decodes and verifies a Vault v3 superblock strictly under HMAC-SHA256 key `K_sb`.
+/// Rejects wrong magic/version, slot swap (`buf[12] != expected_slot_bit`), `epoch == 0`,
+/// invalid `active_data_slot > 1`, or ANY 1-bit MAC mismatch.
+pub fn decode_superblock_v3_authenticated(
+    buf: &[u8; 224],
+    expected_slot_bit: u8,
+    k_sb: &[u8; 32],
+) -> (res: Option<VaultSuperblockV3>)
+    ensures
+        res.is_some() ==> (
+            buf@[192..224] =~= spec_hmac_sha256_32(k_sb@, buf@[0..192])
+            && buf@[12] == expected_slot_bit
+            && res.unwrap().epoch >= 1u64
+            && res.unwrap().active_data_slot <= 1u8
+        ),
+{
+    if get_u64_le(buf, 0) != VAULT_SB_V3_MAGIC {
+        return None;
+    }
+    if get_u32_le(buf, 8) != VAULT_SB_V3_VERSION {
+        return None;
+    }
+    if buf[12] != expected_slot_bit {
+        return None;
+    }
+    let slot = buf[13];
+    if slot > 1u8 {
+        return None;
+    }
+    let epoch = get_u64_le(buf, 16);
+    if epoch == 0u64 {
+        return None;
+    }
+    let payload = &buf[..192];
+    let got_mac = hmac_sha256_32(k_sb, payload);
+    let stored_mac = copy_fixed_32(buf, 192);
+    if !ct_eq_32_pure(&got_mac, &stored_mac) {
+        return None;
+    }
+    proof {
+        assert(buf@[0..192] =~= payload@);
+        assert(buf@[192..224] =~= stored_mac@);
+    }
+    Some(VaultSuperblockV3 {
+        epoch,
+        active_data_slot: slot,
+        tpm_nv_counter: get_u64_le(buf, 24),
+        vault_id: copy_fixed_16(buf, 32),
+        kdf_salt: copy_fixed_16(buf, 48),
+        wrap_siv: copy_fixed_32(buf, 64),
+        wrapped_mk: copy_fixed_32(buf, 96),
+        wrap_tag: copy_fixed_16(buf, 128),
+        dir_siv: copy_fixed_32(buf, 144),
+        dir_tag: copy_fixed_16(buf, 176),
+    })
+}
+
+/// Vault v3 dual-superblock selector with strict tie rejection (`a.epoch == b.epoch => None`)
+/// and immediate `epoch >= 1` readability (closes both the copy-A tie bug and the epoch-2 bug).
+pub open spec fn pick_active_sb_v3_spec(
+    sb_a: Option<VaultSuperblockV3>,
+    sb_b: Option<VaultSuperblockV3>,
+    min_epoch: u64,
+) -> Option<(bool, VaultSuperblockV3)> {
+    let a_ok = sb_a.is_some()
+        && sb_a.unwrap().epoch >= 1u64
+        && sb_a.unwrap().epoch >= min_epoch
+        && sb_a.unwrap().active_data_slot <= 1u8;
+    let b_ok = sb_b.is_some()
+        && sb_b.unwrap().epoch >= 1u64
+        && sb_b.unwrap().epoch >= min_epoch
+        && sb_b.unwrap().active_data_slot <= 1u8;
+    if a_ok && b_ok {
+        if sb_a.unwrap().epoch == sb_b.unwrap().epoch {
+            None
+        } else if sb_a.unwrap().epoch > sb_b.unwrap().epoch {
+            Some((true, sb_a.unwrap()))
+        } else {
+            Some((false, sb_b.unwrap()))
+        }
+    } else if a_ok {
+        Some((true, sb_a.unwrap()))
+    } else if b_ok {
+        Some((false, sb_b.unwrap()))
+    } else {
+        None
+    }
+}
+
+pub fn pick_active_superblock_v3(
+    sb_a: Option<VaultSuperblockV3>,
+    sb_b: Option<VaultSuperblockV3>,
+    min_epoch: u64,
+) -> (res: Option<(bool, VaultSuperblockV3)>)
+    ensures
+        res == pick_active_sb_v3_spec(sb_a, sb_b, min_epoch),
+        res.is_some() ==> (res.unwrap().1.epoch >= 1u64 && res.unwrap().1.epoch >= min_epoch),
+{
+    let a_ok = match sb_a {
+        Some(a) => a.epoch >= 1u64 && a.epoch >= min_epoch && a.active_data_slot <= 1u8,
+        None => false,
+    };
+    let b_ok = match sb_b {
+        Some(b) => b.epoch >= 1u64 && b.epoch >= min_epoch && b.active_data_slot <= 1u8,
+        None => false,
+    };
+    if a_ok && b_ok {
+        let a = sb_a.unwrap();
+        let b = sb_b.unwrap();
+        if a.epoch == b.epoch {
+            None
+        } else if a.epoch > b.epoch {
+            Some((true, a))
+        } else {
+            Some((false, b))
+        }
+    } else if a_ok {
+        Some((true, sb_a.unwrap()))
+    } else if b_ok {
+        Some((false, sb_b.unwrap()))
+    } else {
+        None
+    }
+}
+
+/// CoW plan for Vault v3: handles both first commit on an unformatted vault (`None -> SB_A, DATA_0, epoch=1`)
+/// and alternating CoW commits (`Some((is_a, sb)) -> !is_a, 1 - slot, epoch + 1`).
+pub fn next_cow_plan_v3(
+    active: Option<(bool, VaultSuperblockV3)>,
+    wall: &LbaWall,
+) -> (res: Option<CowCommitPlan>)
+    ensures
+        res.is_some() ==> ({
+            let p = res.unwrap();
+            let nlb = p.nlb_per_4k as u64;
+            &&& p.target_data_slot <= 1u8
+            &&& p.new_epoch >= 1u64
+            &&& p.target_sb_lba >= wall.first_lba_spec()
+            &&& p.target_sb_lba + nlb - 1 <= wall.last_lba_spec()
+            &&& p.target_data_lba >= wall.first_lba_spec()
+            &&& p.target_data_lba + nlb - 1 <= wall.last_lba_spec()
+            &&& match active {
+                None => p.target_is_a && p.target_data_slot == 0u8 && p.new_epoch == 1u64,
+                Some((is_a, sb)) =>
+                    p.target_is_a == !is_a
+                    && p.target_data_slot != sb.active_data_slot
+                    && p.new_epoch == sb.epoch + 1u64
+                    && p.target_sb_lba != sb_lba_spec(wall.first_lba_spec(), nlb, is_a)
+                    && p.target_data_lba != data_lba_spec(wall.first_lba_spec(), nlb, sb.active_data_slot),
+            }
+        }),
+{
+    let sb = wall.sector_bytes();
+    let nlb_u16: u16 = if sb == 512u32 { 8u16 } else if sb == 4096u32 { 1u16 } else { return None; };
+    let nlb = nlb_u16 as u64;
+    let first = wall.first_lba();
+    let last = wall.last_lba();
+    if last < first {
+        return None;
+    }
+    let span = last - first;
+    if span < 4u64 * nlb - 1u64 {
+        return None;
+    }
+    match active {
+        None => Some(CowCommitPlan {
+            target_is_a: true,
+            target_sb_lba: first,
+            target_data_slot: 0u8,
+            target_data_lba: first + 2u64 * nlb,
+            nlb_per_4k: nlb_u16,
+            new_epoch: 1u64,
+        }),
+        Some((active_is_a, cur)) => {
+            if cur.active_data_slot > 1u8 || cur.epoch == 0u64 || cur.epoch == u64::MAX {
+                return None;
+            }
+            let target_is_a = !active_is_a;
+            let target_slot: u8 = if cur.active_data_slot == 0u8 { 1u8 } else { 0u8 };
+            let target_sb_lba = if target_is_a { first } else { first + nlb };
+            let target_data_lba = if target_slot == 0u8 { first + 2u64 * nlb } else { first + 3u64 * nlb };
+            Some(CowCommitPlan {
+                target_is_a,
+                target_sb_lba,
+                target_data_slot: target_slot,
+                target_data_lba,
+                nlb_per_4k: nlb_u16,
+                new_epoch: cur.epoch + 1u64,
+            })
+        }
+    }
+}
+
+/// Proves that Vault v3 fails closed on equal-epoch superblock ties (copy A never wins ties).
+pub proof fn theorem_v3_tie_rejected(a: VaultSuperblockV3, b: VaultSuperblockV3, min_epoch: u64)
+    requires
+        a.epoch >= 1u64 && a.epoch >= min_epoch && a.active_data_slot <= 1u8,
+        b.epoch == a.epoch && b.active_data_slot <= 1u8,
+    ensures
+        pick_active_sb_v3_spec(Some(a), Some(b), min_epoch).is_none(),
+{
+}
+
+/// Proves that a first Vault v3 commit at `epoch == 1` is immediately selectable and readable.
+pub proof fn theorem_v3_epoch1_readable(a: VaultSuperblockV3)
+    requires
+        a.epoch == 1u64 && a.active_data_slot == 0u8,
+    ensures
+        pick_active_sb_v3_spec(Some(a), None, 0u64) == Some((true, a)),
+{
 }
 
 pub proof fn lemma_nvme_rw_walled_non_vacuous()

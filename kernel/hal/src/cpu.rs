@@ -68,6 +68,7 @@ pub fn halt_with_fatal(msg: &str) -> ! {
 
 pub fn panic_halt() -> ! {
     crate::secret::hal_scrub_all_secret_cells();
+    crate::secret::hal_run_fatal_scrub_hook();
     unsafe {
         fatal_halt("\nPANIC: kernel panic reached, halting\n");
     }
@@ -75,6 +76,7 @@ pub fn panic_halt() -> ! {
 
 pub fn shutdown_or_halt() -> ! {
     crate::secret::hal_scrub_all_secret_cells();
+    crate::secret::hal_run_fatal_scrub_hook();
     unsafe {
         maybe_qemu_shutdown();
         halt_forever();
@@ -86,6 +88,7 @@ pub fn shutdown_or_halt() -> ! {
 #[inline(never)]
 pub fn cold_reboot_or_shutdown() -> ! {
     crate::secret::hal_scrub_all_secret_cells();
+    crate::secret::hal_run_fatal_scrub_hook();
     unsafe {
         if ptr::read_volatile(ptr::addr_of!(IS_HYPERVISOR_GLOBAL)) {
             maybe_qemu_shutdown();
@@ -474,6 +477,7 @@ const QEMU_CRIMSON_TEST: bool = cfg!(all(plant_wp_fault, qemu_crimson_test));
 #[no_mangle]
 pub unsafe extern "efiapi" fn kernel_exception_halt(vec: u64, err: u64, rip: u64, cr2: u64) -> ! {
     crate::secret::hal_scrub_all_secret_cells();
+    crate::secret::hal_run_fatal_scrub_hook();
     crate::nvme::emergency_shutdown_nvme_if_live();
     crate::kbd::emergency_restore_if_active();
     enter_fatal();
@@ -547,6 +551,7 @@ pub(crate) fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
 #[inline(never)]
 pub(crate) unsafe fn fatal_halt(msg: &str) -> ! {
     crate::secret::hal_scrub_all_secret_cells();
+    crate::secret::hal_run_fatal_scrub_hook();
     crate::nvme::emergency_shutdown_nvme_if_live();
     crate::kbd::emergency_restore_if_active();
     enter_fatal();
@@ -561,6 +566,7 @@ pub(crate) unsafe fn fatal_halt(msg: &str) -> ! {
 
 pub(crate) unsafe fn bare_metal_reboot_cf9() -> ! {
     crate::secret::hal_scrub_all_secret_cells();
+    crate::secret::hal_run_fatal_scrub_hook();
     crate::nvme::emergency_shutdown_nvme_if_live();
     crate::kbd::emergency_restore_if_active();
     // Latch FULL_RST (bit 3) + SYS_RST (bit 1) before rising RST_CPU (bit 2) so PCIe

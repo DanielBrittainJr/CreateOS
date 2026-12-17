@@ -1332,6 +1332,7 @@ unsafe fn submit_io_sqe_and_wait_raw(
         return false;
     }
     *io_tail = new_tail;
+    let expected_cid: u32 = (cmd[0] >> 16) & 0xFFFF;
     let head = *io_head;
     let want_phase: u32 = if *io_phase { 1 } else { 0 };
     let cq_entry = (c.queue.base.wrapping_add(4096 + 8192).wrapping_add((head as u64) << 4)) as *const u32;
@@ -1341,6 +1342,7 @@ unsafe fn submit_io_sqe_and_wait_raw(
         let dw3 = read_volatile(cq_entry.add(3));
         core::sync::atomic::compiler_fence(SeqCst);
         if ((dw3 >> 16) & 1) == want_phase {
+            let got_cid = dw3 & 0xFFFF;
             let status = (dw3 >> 17) & 0x7FFF;
             let next_head = (head + 1) & 63;
             *io_head = next_head;
@@ -1350,7 +1352,7 @@ unsafe fn submit_io_sqe_and_wait_raw(
             if mmio(c.bar, c.stride, cq_db, next_head as u64).is_none() {
                 return false;
             }
-            return status == 0;
+            return status == 0 && got_cid == expected_cid;
         }
         if rdtsc().wrapping_sub(start) >= budget {
             return false;

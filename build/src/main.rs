@@ -61,13 +61,13 @@ const SYS_V2_DEPS: &[&str] = &[
 pub(crate) const SYS_THM_V2_DEPS: &[&str] = &[
     "nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2",
     "nuc_init_v2", "nuc_syscall_v2", "nuc_if_v2", "prod_display_v2",
-    "lba_wall", "vtd_nvme_rw", "aead_chacha20", "nvme_rw_walled",
+    "sha256", "lba_wall", "vtd_nvme_rw", "aead_chacha20", "nvme_rw_walled",
     "tpm2_aem", "boot_parse_v2", "pci_seal_v2",
 ];
 pub(crate) const SESSION_V2_DEPS: &[&str] = &[
     "nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2",
     "nuc_init_v2", "nuc_syscall_v2", "nuc_if_v2", "prod_display_v2",
-    "lba_wall", "vtd_nvme_rw", "aead_chacha20", "nvme_rw_walled",
+    "sha256", "lba_wall", "vtd_nvme_rw", "aead_chacha20", "nvme_rw_walled",
     "tpm2_aem", "boot_parse_v2", "pci_seal_v2", "sys_theorem_v2",
     "auth_fsm", "kbd_ps2",
 ];
@@ -944,8 +944,11 @@ fn build_prod_kernel(
     let prod_core_rlib = klib_dir.join("libkernel_prod_core.rlib");
     let prod_core_dep = klib_dir.join("kernel_prod_core.d");
 
-    // Layer 2 Production Core (`kernel_prod_core`) — ENFORCED `-F unsafe-code`; links ONLY HAL + boot_guards + sha256!
+    // Layer 2 Production Core (`kernel_prod_core`) — ENFORCED `-F unsafe-code`; links ONLY HAL + verified crates!
+    // Use `opt-level=s` for Layer-2 orchestration/UI (keeps `kernel_hal` + all verified crypto crates at `opt-level=2`).
     let mut core_args = common_kernel_rustc_args();
+    core_args.push("-C".into());
+    core_args.push("opt-level=s".into());
     core_args.push("--crate-type=rlib".into());
     core_args.push("--crate-name=kernel_prod_core".into());
     core_args.push("-F".into());
@@ -1235,7 +1238,7 @@ fn run_pipeline_inner(
         ("airlock_pack", root.join("verified/airlock_pack.rs"), floor("airlock_pack")?, &["sha256","sha256_stream","huge_pool"]),
         ("nvme_ro", root.join("verified/nvme_ro.rs"), floor("nvme_ro")?, &["huge_pool"]),
         ("vtd_nvme", root.join("verified/vtd_nvme.rs"), floor("vtd_nvme")?, &["vtd", "huge_pool"]),
-        ("nvme_rw_walled", root.join("verified/nvme_rw_walled.rs"), floor("nvme_rw_walled")?, &["lba_wall", "vtd_nvme_rw", "aead_chacha20"]),
+        ("nvme_rw_walled", root.join("verified/nvme_rw_walled.rs"), floor("nvme_rw_walled")?, &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"]),
         ("term_grid", root.join("verified/term_grid.rs"), floor("term_grid")?, &[]),
         ("kbd_ps2", root.join("verified/kbd_ps2.rs"), floor("kbd_ps2")?, &[]),
         ("term_dirty", root.join("verified/term_dirty.rs"), floor("term_dirty")?, &["term_grid"]),
@@ -3112,7 +3115,7 @@ fn run_pipeline_inner(
         prod_oracle23_outside_exact = nvme23.outside_wall_bit_exact;
         prod_oracle23_zero_clear = nvme23.zero_cleartext_on_disk;
         println!(
-            "PASS [Host Oracle #23 — PROD Live PCIe NVMe Anti-Brick GPT CoW] sha256={} TCG_CPL3(int80={}, pf={}) outside_wall_bit_exact=1 (sha256={}...) inside_wall_updated=1 (sha256={}...) disk_cleartext=0 PROD_KSTACK_HWM={}B <= 8600B.",
+            "PASS [Host Oracle #23 — PROD Live PCIe NVMe Strictly Read-Only Pre-Login Probe] sha256={} TCG_CPL3(int80={}, pf={}) outside_wall_bit_exact=1 (sha256={}...) pre_login_0_writes_exact=1 (sha256={}...) disk_cleartext=0 PROD_KSTACK_HWM={}B <= 8600B.",
             prod_efi_hex,
             nvme23.r3_syscalls,
             nvme23.r3_pfs,
@@ -3644,7 +3647,7 @@ fn run_seed_check_inner(
         "tpm2_aem" => (root.join("verified/tpm2_aem.rs"), &[], floor("tpm2_aem")?),
         "lba_wall" => (root.join("verified/lba_wall.rs"), &[], floor("lba_wall")?),
         "vtd_nvme_rw" => (root.join("verified/vtd_nvme_rw.rs"), &["vtd", "huge_pool"], floor("vtd_nvme_rw")?),
-        "nvme_rw_walled" => (root.join("verified/nvme_rw_walled.rs"), &["lba_wall", "vtd_nvme_rw", "aead_chacha20"], floor("nvme_rw_walled")?),
+        "nvme_rw_walled" => (root.join("verified/nvme_rw_walled.rs"), &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"], floor("nvme_rw_walled")?),
         "prod_display_v2" => (root.join("verified/prod_display_v2.rs"), &["nuc_policy_v2"], floor("prod_display_v2")?),
         "boot_parse_v2" => (root.join("verified/boot_parse_v2.rs"), &[], floor("boot_parse_v2")?),
         "pci_seal_v2" => (root.join("verified/pci_seal_v2.rs"), &[], floor("pci_seal_v2")?),

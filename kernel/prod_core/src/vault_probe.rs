@@ -6,8 +6,7 @@
 //! explicitly zeroed + CLFLUSHed + stack-scrubbed before returning.
 
 use aead_chacha20::{
-    aead_decrypt_in_place, aead_encrypt_in_place, encode_vault_aad, verify_rfc8439_kat,
-    AeadNonceSource, VaultAad,
+    aead_decrypt_in_place, aead_encrypt_in_place, verify_rfc8439_kat, AeadNonceSource,
 };
 use argon2id_mem::{block_coords, verify_rfc7693_and_rfc9106_kats};
 use boot_parse_v2::is_valid_tpm2_crb_config;
@@ -18,9 +17,11 @@ use kernel_hal::secret::{
 use kernel_hal::{StaticBuf, StaticU64Buf};
 use lba_wall::{ieee_crc32, verify_crc32_check_value, LbaWall, CREATEOS_VAULT_TYPE_GUID};
 use nvme_rw_walled::{
-    audit_walled_io_sqe, build_flush_sqe, build_walled_write_sqe, decode_superblock_checked,
-    encode_superblock, next_cow_plan, pick_active_superblock, VaultSuperblock,
+    audit_walled_io_sqe, build_flush_sqe, build_walled_write_sqe, decode_superblock_v3_authenticated,
+    derive_siv_and_page_key_v3, derive_vault_subkeys_v3, encode_superblock_v3, encode_vault_aad_v3,
+    next_cow_plan_v3, pick_active_superblock_v3, VaultAadV3, VaultSuperblockV3, VAULT_ROLE_DIR,
 };
+use sha256::{digest_to_be_bytes, sha256_bytes, verify_rfc4231_hmac_kat};
 use tpm2_aem::{
     check_nv_monotonic_counter, encode_flush_context, encode_get_capability, encode_nv_increment,
     encode_nv_read, encode_pcr_read_0247, encode_policy_pcr_0247, encode_start_auth_session,
@@ -42,6 +43,20 @@ static VAULT_TPM_BUF: StaticBuf<256> = StaticBuf::new();
 #[inline(never)]
 fn zero_u64_slice(s: &mut [u64]) {
     explicit_zero_u64_slice(s);
+}
+
+#[inline(never)]
+pub(crate) fn scrub_argon_buffers() {
+    ARGON_MEM.fatal_zero_raw();
+    ARGON_SCRATCH_R.fatal_zero_raw();
+    ARGON_SCRATCH_Z.fatal_zero_raw();
+    ARGON_ADDR_BLK.fatal_zero_raw();
+    VAULT_GPT_ENTRIES.fatal_zero_raw();
+    VAULT_MBR.fatal_zero_raw();
+    VAULT_PRI_GPT.fatal_zero_raw();
+    VAULT_BAK_GPT.fatal_zero_raw();
+    VAULT_DATA_SLOT.fatal_zero_raw();
+    VAULT_TPM_BUF.fatal_zero_raw();
 }
 
 /// Phase 15B: Derives the session Vault Master Key directly from the typed passphrase sealed in
@@ -176,7 +191,7 @@ fn build_realistic_4part_gpt(
 
 #[inline(never)]
 fn run_prod_vault_probe_inner() -> ProdVaultProbeReport {
-    let rfc8439_kat_ok = verify_rfc8439_kat();
+    let rfc8439_kat_ok = verify_rfc8439_kat() && verify_rfc4231_hmac_kat();
     let t_a = [0x3Au8; 16];
     let t_b = [0x3Au8; 16];
     let t_c = [0x3Bu8; 16];
@@ -310,21 +325,29 @@ fn run_prod_vault_probe_inner() -> ProdVaultProbeReport {
 
         VAULT_DATA_SLOT.with(|data_slot1| {
             explicit_zero_slice(data_slot1);
-            let vmk: [u8; 32] = [0x7Eu8; 32];
-            let secret_marker = b"FACTOTUM_VMK_VAULT_SECRET_PAYLOAD_V2";
+            let mut mk = [0x7Eu8; 32];
+            let vid = [0x19u8; 16];
+            let (mut k_syn, mut k_enc, mut k_sb) = derive_vault_subkeys_v3(&mk, &vid);
+            explicit_zero_slice(&mut mk);
+            let secret_marker = b"FACTOTUM_VMK_VAULT_SECRET_PAYLOAD_V3";
             let mut mi = 0usize;
             while mi < secret_marker.len() {
                 data_slot1[mi] = secret_marker[mi];
                 mi += 1;
             }
-            let sb_a = VaultSuperblock {
+            let sb_a = VaultSuperblockV3 {
                 epoch: 1,
                 active_data_slot: 0,
                 tpm_nv_counter: 1,
-                nonce_counter: 1,
-                root_tag: [0x11u8; 16],
+                vault_id: vid,
+                kdf_salt: [0x22u8; 16],
+                wrap_siv: [0x33u8; 32],
+                wrapped_mk: [0x44u8; 32],
+                wrap_tag: [0x55u8; 16],
+                dir_siv: [0x66u8; 32],
+                dir_tag: [0x11u8; 16],
             };
-            if let Some(plan) = next_cow_plan(true, &sb_a, &wall) {
+            if let Some(plan) = next_cow_plan_v3(Some((true, sb_a)), &wall) {
                 if let (Some(w_data_sqe), Some(flush_sqe), Some(w_sb_sqe)) = (
                     build_walled_write_sqe(10, 1, &wall, plan.target_data_lba, plan.nlb_per_4k, tx_base, tx_base),
                     build_flush_sqe(11, 1),
@@ -334,64 +357,61 @@ fn run_prod_vault_probe_inner() -> ProdVaultProbeReport {
                         && audit_walled_io_sqe(&flush_sqe, &wall, rx0, tx_base, tx_base, tx_base + SLAB_2M)
                         && audit_walled_io_sqe(&w_sb_sqe, &wall, rx0, tx_base, tx_base, tx_base + SLAB_2M);
 
-                    let aad = encode_vault_aad(VaultAad {
-                        version: 2,
+                    let aad = encode_vault_aad_v3(&VaultAadV3 {
+                        version: 3,
+                        vault_id: vid,
+                        role: VAULT_ROLE_DIR,
+                        bank: plan.target_data_slot,
                         epoch: plan.new_epoch,
                         lba: plan.target_data_lba,
                         slot_id: plan.target_data_slot as u32,
                         payload_len: 4096,
-                        flags: 1,
                     });
-                    let nonce = match nsrc_opt.as_mut().and_then(|s| s.next_nonce()) {
-                        Some(n) => n,
-                        None => [0u8; 12],
-                    };
-                    if let Some(tag) = aead_encrypt_in_place(&vmk, &nonce, &aad, data_slot1) {
+                    let pt_hash = digest_to_be_bytes(&sha256_bytes(data_slot1));
+                    let (dir_siv, mut k_page) =
+                        derive_siv_and_page_key_v3(&k_syn, &k_enc, &[0xA5u8; 16], &aad, &pt_hash);
+                    let zero_nonce = [0u8; 12];
+                    if let Some(tag) = aead_encrypt_in_place(&k_page, &zero_nonce, &aad, data_slot1) {
                         let mut found_clear = false;
                         let mut scan = 0usize;
                         while scan + 8 <= 4096 {
-                            if data_slot1[scan] == b'F'
-                                && data_slot1[scan + 1] == b'A'
-                                && data_slot1[scan + 2] == b'C'
-                                && data_slot1[scan + 3] == b'T'
-                                && data_slot1[scan + 4] == b'O'
-                                && data_slot1[scan + 5] == b'T'
-                                && data_slot1[scan + 6] == b'U'
-                                && data_slot1[scan + 7] == b'M'
-                            {
+                            if &data_slot1[scan..scan + 8] == b"FACTOTUM" {
                                 found_clear = true;
                             }
                             scan += 1;
                         }
                         ciphertext_zero_cleartext = !found_clear;
 
-                        let sb_b = VaultSuperblock {
+                        let sb_b = VaultSuperblockV3 {
                             epoch: plan.new_epoch,
                             active_data_slot: plan.target_data_slot,
                             tpm_nv_counter: 2,
-                            nonce_counter: 3,
-                            root_tag: tag,
+                            dir_siv,
+                            dir_tag: tag,
+                            ..sb_a
                         };
-                        let mut sb_a_buf = encode_superblock(&sb_a);
-                        let mut sb_b_buf = encode_superblock(&sb_b);
+                        let mut sb_a_buf = encode_superblock_v3(&sb_a, 0u8, &k_sb);
+                        let mut sb_b_buf = encode_superblock_v3(&sb_b, 1u8, &k_sb);
                         let mut sb_bad_buf = sb_b_buf;
                         sb_bad_buf[20] ^= 0xFF;
 
-                        let dec_a = decode_superblock_checked(&sb_a_buf);
-                        let dec_b_bad = decode_superblock_checked(&sb_bad_buf);
-                        let dec_b_ok = decode_superblock_checked(&sb_b_buf);
+                        let dec_a = decode_superblock_v3_authenticated(&sb_a_buf, 0u8, &k_sb);
+                        let dec_b_bad = decode_superblock_v3_authenticated(&sb_bad_buf, 1u8, &k_sb);
+                        let dec_b_ok = decode_superblock_v3_authenticated(&sb_b_buf, 1u8, &k_sb);
 
-                        let cut_before = pick_active_superblock(dec_a, dec_b_bad, 1);
-                        let cut_after = pick_active_superblock(dec_a, dec_b_ok, 2);
-                        let rollback_denied = pick_active_superblock(dec_a, None, 2).is_none();
+                        let cut_before = pick_active_superblock_v3(dec_a, dec_b_bad, 1);
+                        let cut_after = pick_active_superblock_v3(dec_a, dec_b_ok, 2);
+                        let tie_denied = pick_active_superblock_v3(dec_a, dec_a, 1).is_none();
+                        let rollback_denied = pick_active_superblock_v3(dec_a, None, 2).is_none();
 
-                        let dec_payload_ok = aead_decrypt_in_place(&vmk, &nonce, &aad, data_slot1, &tag)
+                        let dec_payload_ok = aead_decrypt_in_place(&k_page, &zero_nonce, &aad, data_slot1, &tag)
                             && data_slot1[0] == b'F'
                             && data_slot1[7] == b'M';
 
                         cow_powercut_ok = sqes_ok
-                            && matches!(cut_before, Some((true, sb)) if sb.epoch == 1 && sb.nonce_counter == 1)
-                            && matches!(cut_after, Some((false, sb)) if sb.epoch == 2 && sb.nonce_counter == 3)
+                            && matches!(cut_before, Some((true, sb)) if sb.epoch == 1)
+                            && matches!(cut_after, Some((false, sb)) if sb.epoch == 2)
+                            && tie_denied
                             && rollback_denied
                             && dec_payload_ok;
 
@@ -399,8 +419,12 @@ fn run_prod_vault_probe_inner() -> ProdVaultProbeReport {
                         explicit_zero_slice(&mut sb_b_buf);
                         explicit_zero_slice(&mut sb_bad_buf);
                     }
+                    explicit_zero_slice(&mut k_page);
                 }
             }
+            explicit_zero_slice(&mut k_syn);
+            explicit_zero_slice(&mut k_enc);
+            explicit_zero_slice(&mut k_sb);
             explicit_zero_slice(data_slot1);
             clflush_slice(data_slot1);
         });

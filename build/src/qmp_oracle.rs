@@ -3758,7 +3758,8 @@ pub fn run_prod_phase3_nvme_oracle(
     let outside_sha_after = hash_outside(&disk_after);
     let inside_sha_after = crate::sha256::sha256_bytes(&disk_after[VAULT_START_BYTE..VAULT_END_BYTE]);
     let outside_wall_bit_exact = outside_sha_after == outside_sha_before;
-    let inside_wall_changed = inside_sha_after != inside_sha_before;
+    // Phase 15C: Pre-login boot probe is strictly read-only (`0` disk writes before authentication!).
+    let inside_wall_unchanged = inside_sha_after == inside_sha_before;
     let needle = b"FACTOTUM_VMK_VAULT_SECRET_PAYLOAD_V2";
     let needle_short = b"FACTOTUM";
     let zero_cleartext_on_disk = !disk_after.windows(needle.len()).any(|w| w == needle)
@@ -3767,8 +3768,8 @@ pub fn run_prod_phase3_nvme_oracle(
     if !outside_wall_bit_exact {
         return Err("Oracle #23 ANTI-BRICK VIOLATION: bytes OUTSIDE [40960..=65495] changed on disk!".into());
     }
-    if !inside_wall_changed {
-        return Err("Oracle #23 NO-OP VIOLATION: bytes INSIDE [40960..=65495] did NOT change!".into());
+    if !inside_wall_unchanged {
+        return Err("Oracle #23 PRE-LOGIN WRITE VIOLATION: bytes INSIDE [40960..=65495] changed before login!".into());
     }
     if !zero_cleartext_on_disk {
         return Err("Oracle #23 CLEARTEXT LEAK: secret payload plaintext found on raw NVMe image!".into());
@@ -3788,7 +3789,8 @@ pub fn run_prod_phase3_nvme_oracle(
     }
     for marker in [
         "BOOT_MODE: prod_microkernel_v2_phase3",
-        "PROD_NVME_LIVE: OK nsze=65536 first=40960 last=65495 bad_writes_rej=9 bad_opcs_rej=4 flushes=2 cow_write=1 readback_ok=1 tx_scrub=1 shdn_ok=1 unsafe_shdn=0",
+        "PROD_NVME_LIVE: READ_ONLY_PROBE nsze=65536 first=40960 last=65495 bad_writes_rej=9 bad_opcs_rej=4 writes=0 wrap_reads=66 tx_scrub=1 shdn_ok=1 unsafe_shdn=0",
+        "PROD_ENTROPY: uefi_rng=",
         "PROD_SUPER_L_DISPLAYGATE: OK lockart_dom2=1 kdf_pause=1 wm_ai_0px=1 dispsrv_crash_survived=1 super_l_gen=2 bar_preserved=1 ws_wiped=1",
         "vtd_ro=20 xsave_ro=1 kpt_upper_ro=39",
         "=== CREATEOS MICROKERNEL V2 PHASE3 PROD COMPLETE ===",
@@ -3811,7 +3813,7 @@ pub fn run_prod_phase3_nvme_oracle(
         kstack_hwm,
         vtd_asym_slpt_ok: true,
         outside_wall_bit_exact,
-        inside_wall_changed,
+        inside_wall_changed: inside_wall_unchanged,
         zero_cleartext_on_disk,
         outside_sha_hex: crate::sha256::to_hex(&outside_sha_after),
         inside_sha_after_hex: crate::sha256::to_hex(&inside_sha_after),
@@ -4748,7 +4750,7 @@ pub fn run_prod_phase6_interactive_oracle(
         for k in ["s", "a", "v", "e", "ret"] {
             send_key(&mut writer, &mut reader, k, 20, 60)?;
         }
-        let s_save = wait_serial("PROD_VAULT_FS: SAVE OK name=engine.block epoch=3 slot=0 lines=16 ", Duration::from_secs(20))?;
+        let s_save = wait_serial("PROD_VAULT_FS: SAVE OK name=engine.block epoch=1 slot=0 lines=16 ", Duration::from_secs(20))?;
         let save_line = s_save
             .lines()
             .rev()
@@ -4783,15 +4785,15 @@ pub fn run_prod_phase6_interactive_oracle(
         for k in ["c", "r", "e", "a", "t", "e", "o", "s", "ret"] {
             send_key(&mut writer, &mut reader, k, 20, 65)?;
         }
-        let _ = wait_serial("PROD_SESSION: UNLOCKED gen=5", Duration::from_secs(20))?;
+        let _ = wait_serial("PROD_SESSION: UNLOCKED gen=5 keyslot=1 ep=1", Duration::from_secs(20))?;
         for k in ["l", "s", "ret"] {
             send_key(&mut writer, &mut reader, k, 20, 60)?;
         }
-        let _ = wait_serial("PROD_VAULT_FS: LS OK epoch=3 files=1", Duration::from_secs(20))?;
+        let _ = wait_serial("PROD_VAULT_FS: LS OK epoch=1 files=1", Duration::from_secs(20))?;
         for k in ["l", "o", "a", "d", "ret"] {
             send_key(&mut writer, &mut reader, k, 20, 60)?;
         }
-        let s_load = wait_serial("PROD_VAULT_FS: LOAD OK name=engine.block epoch=3 slot=0 lines=16 ", Duration::from_secs(20))?;
+        let s_load = wait_serial("PROD_VAULT_FS: LOAD OK name=engine.block epoch=1 slot=0 lines=16 ", Duration::from_secs(20))?;
         let load_line = s_load
             .lines()
             .rev()
@@ -4978,13 +4980,13 @@ pub fn run_prod_phase6_interactive_oracle(
         "=== CREATEOS MICROKERNEL V2 PHASE3 PROD COMPLETE ===",
         "PROD_SESSION: LOGIN_READY gen=2",
         "PROD_SESSION: AUTH_REJECT fails=1",
-        "PROD_SESSION: UNLOCKED gen=3",
+        "PROD_SESSION: UNLOCKED gen=3 keyslot=enroll",
         "PROD_SESSION: WORKSPACE_KEY draws=1",
-        "PROD_VAULT_FS: SAVE OK name=engine.block epoch=3 slot=0 lines=16 ",
+        "PROD_VAULT_FS: SAVE OK name=engine.block epoch=1 slot=0 lines=16 ",
         "PROD_SESSION: SUPER_L_RELOCKED gen=4",
-        "PROD_SESSION: UNLOCKED gen=5",
-        "PROD_VAULT_FS: LS OK epoch=3 files=1",
-        "PROD_VAULT_FS: LOAD OK name=engine.block epoch=3 slot=0 lines=16 ",
+        "PROD_SESSION: UNLOCKED gen=5 keyslot=1 ep=1",
+        "PROD_VAULT_FS: LS OK epoch=1 files=1",
+        "PROD_VAULT_FS: LOAD OK name=engine.block epoch=1 slot=0 lines=16 ",
         "PROD_SESSION: SUPER_L_RELOCKED gen=6",
         "PROD_SESSION: REBOOT_CLEAN gen=6 kstack=",
     ] {

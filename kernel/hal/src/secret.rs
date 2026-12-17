@@ -15,7 +15,7 @@
 use core::cell::UnsafeCell;
 use core::hint::black_box;
 use core::ptr;
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicUsize, Ordering};
 
 pub const SECRET_SLOT_BYTES: usize = 128;
 pub const MAX_PASSWORD_BYTES: usize = 64;
@@ -30,30 +30,20 @@ const KDF_SALT: [u8; 16] = [
 ];
 
 /// Volatile explicit zeroing primitive NOT named `memset` (immune to LLVM `LibFunc_memset` DSE).
-/// Audited post-link by Gate 5c to prove per-function call retention in `BOOTX64.EFI`.
+/// Uses one minimal byte loop (`black_box` prevents unrolling) so Gate 5c symbolically proves
+/// full `[dst, dst + n)` zeroing over EVERY compiled instruction in Z3 `QF_BV`.
 #[no_mangle]
 #[inline(never)]
-pub extern "C" fn hal_explicit_zero(dst: *mut u8, mut n: usize) {
+pub extern "C" fn hal_explicit_zero(dst: *mut u8, n: usize) {
     if dst.is_null() || n == 0 {
         compiler_fence(Ordering::SeqCst);
         return;
     }
-    let mut p = dst;
+    let mut i: usize = 0;
     unsafe {
-        while n != 0 && (p as usize & 7) != 0 {
-            ptr::write_volatile(p, 0u8);
-            p = p.add(1);
-            n -= 1;
-        }
-        while n >= 8 {
-            ptr::write_volatile(p.cast::<u64>(), 0u64);
-            p = p.add(8);
-            n -= 8;
-        }
-        while n != 0 {
-            ptr::write_volatile(p, 0u8);
-            p = p.add(1);
-            n -= 1;
+        while i < n {
+            ptr::write_volatile(dst.add(i), 0u8);
+            i = black_box(i.wrapping_add(1));
         }
     }
     compiler_fence(Ordering::SeqCst);
@@ -179,6 +169,81 @@ pub extern "C" fn hal_scrub_all_secret_cells() {
     hal_explicit_zero(base, total);
     unsafe {
         crate::cpu::clflush_range(base as u64, total);
+    }
+}
+
+// Phase 15C: One-shot UEFI RNG seed slot + Layer-2 fatal-path scrub callback (registered by
+// `kernel_prod_core` at boot so panics, exceptions, `fatal_halt`, and `bare_metal_reboot_cf9`
+// wipe `session_vmk`, editor text, NVMe buffers, and Argon2id RAM before halting/resetting).
+#[repr(C, align(64))]
+struct BootRngCell {
+    bytes: UnsafeCell<[u8; 32]>,
+}
+unsafe impl Sync for BootRngCell {}
+
+static BOOT_RNG_SEED: BootRngCell = BootRngCell {
+    bytes: UnsafeCell::new([0u8; 32]),
+};
+static BOOT_RNG_VALID: AtomicBool = AtomicBool::new(false);
+static FATAL_SCRUB_HOOK: AtomicUsize = AtomicUsize::new(0);
+static FATAL_SCRUB_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Non-generic helper combining `hal_explicit_zero` + `clflush_range` (avoids per-callsite
+/// monomorphization bloat while keeping `hal_scrub_all_secret_cells` / `scrub_now` inline for Z3).
+#[inline(never)]
+pub(crate) fn hal_zero_and_clflush_raw(p: *mut u8, len: usize) {
+    hal_explicit_zero(p, len);
+    unsafe {
+        crate::cpu::clflush_range(p as u64, len);
+    }
+}
+
+pub(crate) unsafe fn store_boot_rng_seed(seed: &[u8; 32], valid: bool) {
+    let dst = BOOT_RNG_SEED.bytes.get().cast::<u8>();
+    let mut i = 0usize;
+    while i < 32 {
+        ptr::write_volatile(dst.add(i), seed[i]);
+        i = black_box(i.wrapping_add(1));
+    }
+    BOOT_RNG_VALID.store(valid, Ordering::Release);
+}
+
+/// Consumes the 32-byte UEFI `EFI_RNG_PROTOCOL` boot seed once and immediately scrubs the HAL cell.
+#[inline(never)]
+pub fn take_boot_rng_seed(out: &mut [u8; 32]) -> bool {
+    let valid = BOOT_RNG_VALID.swap(false, Ordering::AcqRel);
+    let src = BOOT_RNG_SEED.bytes.get().cast::<u8>();
+    let mut i = 0usize;
+    while i < 32 {
+        out[i] = if valid {
+            unsafe { ptr::read_volatile(src.add(i)) }
+        } else {
+            0u8
+        };
+        i = black_box(i.wrapping_add(1));
+    }
+    hal_zero_and_clflush_raw(src, 32);
+    valid
+}
+
+/// Registers Layer-2's fatal/reboot secret scrubber (`prod_fatal_scrub_all`).
+pub fn register_fatal_scrub_hook(hook: fn()) {
+    FATAL_SCRUB_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Runs the registered Layer-2 fatal scrub hook once (re-entrancy guarded) and wipes `BOOT_RNG_SEED`.
+#[inline(never)]
+pub(crate) fn hal_run_fatal_scrub_hook() {
+    let src = BOOT_RNG_SEED.bytes.get().cast::<u8>();
+    BOOT_RNG_VALID.store(false, Ordering::Release);
+    hal_zero_and_clflush_raw(src, 32);
+    if FATAL_SCRUB_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let addr = FATAL_SCRUB_HOOK.load(Ordering::Acquire);
+    if addr != 0 {
+        let f: fn() = unsafe { core::mem::transmute(addr) };
+        f();
     }
 }
 

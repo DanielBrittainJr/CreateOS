@@ -528,7 +528,7 @@ pub fn chacha20_xor_in_place(key: &[u8; 32], start_counter: u32, nonce: &[u8; 12
             n <= MAX_AEAD_LEN,
         decreases n - off,
     {
-        let ks = chacha20_block(key, ctr, nonce);
+        let mut ks = chacha20_block(key, ctr, nonce);
         let rem = n - off;
         let take = if rem < 64 { rem } else { 64 };
         let mut j: usize = 0;
@@ -542,6 +542,14 @@ pub fn chacha20_xor_in_place(key: &[u8; 32], start_counter: u32, nonce: &[u8; 12
         {
             buf[off + j] = buf[off + j] ^ ks[j];
             j = j + 1;
+        }
+        let mut z: usize = 0;
+        while z < 64
+            invariant 0 <= z <= 64,
+            decreases 64 - z,
+        {
+            ks[z] = 0u8;
+            z = z + 1;
         }
         off = off + take;
         ctr = ctr.wrapping_add(1u32);
@@ -810,8 +818,8 @@ impl Poly1305State {
     }
 
     /// Branchless constant-time final reduction mod (2^130 - 5) and `+ s mod 2^128`.
-    fn finalize(self) -> (tag: [u8; 16]) {
-        proof { use_type_invariant(&self); }
+    fn finalize(&mut self) -> (tag: [u8; 16]) {
+        proof { use_type_invariant(&*self); }
         let mut h0 = self.h0;
         let mut h1 = self.h1;
         let mut h2 = self.h2;
@@ -891,10 +899,25 @@ impl Poly1305State {
         store_le32(&mut tag, 12, (f3 & 0xFFFF_FFFFu64) as u32);
         tag
     }
+
+    fn zeroize(&mut self)
+        ensures
+            final(self).r0 == 0 && final(self).r1 == 0 && final(self).r2 == 0 && final(self).r3 == 0 && final(self).r4 == 0,
+            final(self).s1 == 0 && final(self).s2 == 0 && final(self).s3 == 0 && final(self).s4 == 0,
+            final(self).h0 == 0 && final(self).h1 == 0 && final(self).h2 == 0 && final(self).h3 == 0 && final(self).h4 == 0,
+            final(self).pad0 == 0 && final(self).pad1 == 0 && final(self).pad2 == 0 && final(self).pad3 == 0,
+    {
+        *self = Poly1305State {
+            r0: 0, r1: 0, r2: 0, r3: 0, r4: 0,
+            s1: 0, s2: 0, s3: 0, s4: 0,
+            h0: 0, h1: 0, h2: 0, h3: 0, h4: 0,
+            pad0: 0, pad1: 0, pad2: 0, pad3: 0,
+        };
+    }
 }
 
 fn compute_aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> (tag: [u8; 16]) {
-    let block0 = chacha20_block(key, 0u32, nonce);
+    let mut block0 = chacha20_block(key, 0u32, nonce);
     let mut otk: [u8; 32] = [0u8; 32];
     let mut i: usize = 0;
     while i < 32
@@ -917,7 +940,33 @@ fn compute_aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> 
     store_le32(&mut len_blk, 12, (ct_len >> 32u64) as u32);
     len_blk[16] = 1u8;
     poly.update_block(&len_blk);
-    poly.finalize()
+    let tag = poly.finalize();
+    poly.zeroize();
+    let mut z: usize = 0;
+    while z < 64
+        invariant 0 <= z <= 64,
+        decreases 64 - z,
+    {
+        block0[z] = 0u8;
+        z = z + 1;
+    }
+    z = 0;
+    while z < 32
+        invariant 0 <= z <= 32,
+        decreases 32 - z,
+    {
+        otk[z] = 0u8;
+        z = z + 1;
+    }
+    z = 0;
+    while z < 17
+        invariant 0 <= z <= 17,
+        decreases 17 - z,
+    {
+        len_blk[z] = 0u8;
+        z = z + 1;
+    }
+    tag
 }
 
 // ===========================================================================

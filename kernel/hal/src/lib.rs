@@ -116,6 +116,16 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+#[inline(never)]
+fn lock_cell(held: &AtomicBool) {
+    while held
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
 /// Boot-only storage. Non-reentrant, never entered by interrupt handlers.
 pub struct KCell<T> {
     held: AtomicBool,
@@ -143,7 +153,11 @@ impl<T> KCell<T> {
 
     #[inline(always)]
     pub fn with<R>(&'static self, f: impl FnOnce(&mut Option<T>) -> R) -> R {
-        while self.held.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        while self
+            .held
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             core::hint::spin_loop();
         }
         // The closure cannot retain the borrow. Kernel panics abort.
@@ -155,6 +169,36 @@ impl<T> KCell<T> {
         let result = f(unsafe { value.assume_init_mut() });
         self.held.store(false, Ordering::Release);
         result
+    }
+
+    /// Lock-free fatal-exit wipe of the raw `UnsafeCell` storage (safe on non-returning
+    /// single-core `IF=0` panic/exception/reboot paths even if the cell was borrowed at fault time).
+    #[inline]
+    pub fn fatal_zero_raw(&'static self) {
+        let p = self.value.get().cast::<u8>();
+        let len = core::mem::size_of::<MaybeUninit<Option<T>>>();
+        crate::secret::hal_zero_and_clflush_raw(p, len);
+        self.initialized.store(false, Ordering::Release);
+    }
+
+    /// Initializes `self` directly from a `'static` `Option<T>` template without staging a large
+    /// `T` temporary on the kernel stack (prevents multi-KiB stack spikes in Layer 2).
+    #[inline]
+    pub fn init_if_none_from_static(&'static self, src: &'static Option<T>)
+    where
+        T: Copy,
+    {
+        lock_cell(&self.held);
+        let value = unsafe { &mut *self.value.get() };
+        if !self.initialized.load(Ordering::Relaxed)
+            || unsafe { value.assume_init_ref().is_none() }
+        {
+            unsafe {
+                ptr::copy_nonoverlapping(src as *const Option<T>, value.as_mut_ptr(), 1);
+            }
+            self.initialized.store(true, Ordering::Release);
+        }
+        self.held.store(false, Ordering::Release);
     }
 }
 
@@ -169,14 +213,18 @@ impl<const N: usize> StaticBuf<N> {
     pub const fn new() -> Self {
         Self { held: AtomicBool::new(false), buf: UnsafeCell::new([0u8; N]) }
     }
-    #[inline(always)]
+    #[inline]
     pub fn with<R>(&'static self, f: impl FnOnce(&mut [u8; N]) -> R) -> R {
-        while self.held.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
-        }
+        lock_cell(&self.held);
         let res = f(unsafe { &mut *self.buf.get() });
         self.held.store(false, Ordering::Release);
         res
+    }
+
+    /// Lock-free fatal-exit wipe + CLFLUSH (never deadlocks if fault occurred inside `with`).
+    #[inline]
+    pub fn fatal_zero_raw(&'static self) {
+        crate::secret::hal_zero_and_clflush_raw(self.buf.get().cast::<u8>(), N);
     }
 }
 
@@ -191,14 +239,18 @@ impl<const N: usize> StaticU64Buf<N> {
     pub const fn new() -> Self {
         Self { held: AtomicBool::new(false), buf: UnsafeCell::new([0u64; N]) }
     }
-    #[inline(always)]
+    #[inline]
     pub fn with<R>(&'static self, f: impl FnOnce(&mut [u64; N]) -> R) -> R {
-        while self.held.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
-        }
+        lock_cell(&self.held);
         let res = f(unsafe { &mut *self.buf.get() });
         self.held.store(false, Ordering::Release);
         res
+    }
+
+    /// Lock-free fatal-exit wipe + CLFLUSH (never deadlocks if fault occurred inside `with`).
+    #[inline]
+    pub fn fatal_zero_raw(&'static self) {
+        crate::secret::hal_zero_and_clflush_raw(self.buf.get().cast::<u8>(), N.saturating_mul(8));
     }
 }
 
@@ -252,7 +304,7 @@ pub unsafe extern "C" fn memset(dst: *mut u8, val: i32, mut n: usize) -> *mut u8
     while n != 0 {
         ptr::write_volatile(d, b);
         d = d.add(1);
-        n -= 1;
+        n = core::hint::black_box(n - 1);
     }
     dst
 }
@@ -276,28 +328,21 @@ unsafe fn copy_unit<T: Copy>(backward: bool, d: &mut *mut u8, s: &mut *const u8)
 }
 
 #[inline(always)]
-unsafe fn copy_volatile(backward: bool, mut d: *mut u8, mut s: *const u8, mut n: usize) {
+unsafe fn copy_forward_volatile(mut d: *mut u8, mut s: *const u8, mut n: usize) {
     if n == 0 { return; }
-    if backward {
-        d = d.add(n);
-        s = s.add(n);
-    }
-    // Keep `memcpy`/`memmove` leaf functions (no call-frame/shadow-space stack bloat!)
-    // and check the common 8-byte aligned fast path before the byte-alignment prologue.
+    // Keep `memcpy` a leaf function and check the common 8-byte aligned fast path.
     if (d.addr() ^ s.addr()) & 7 == 0 {
-        if d.addr() & 7 != 0 {
-            while n != 0 && d.addr() & 7 != 0 {
-                copy_unit::<u8>(backward, &mut d, &mut s);
-                n -= 1;
-            }
+        while n != 0 && d.addr() & 7 != 0 {
+            copy_unit::<u8>(false, &mut d, &mut s);
+            n -= 1;
         }
         while n >= 8 {
-            copy_unit::<u64>(backward, &mut d, &mut s);
+            copy_unit::<u64>(false, &mut d, &mut s);
             n -= 8;
         }
     }
     while n != 0 {
-        copy_unit::<u8>(backward, &mut d, &mut s);
+        copy_unit::<u8>(false, &mut d, &mut s);
         n -= 1;
     }
 }
@@ -306,19 +351,24 @@ unsafe fn copy_volatile(backward: bool, mut d: *mut u8, mut s: *const u8, mut n:
 #[no_mangle]
 pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     // memcpy requires non-overlapping ranges.
-    copy_volatile(false, dst, src, n);
+    copy_forward_volatile(dst, src, n);
     dst
 }
 
 #[allow(suspicious_runtime_symbol_definitions)]
 #[no_mangle]
 pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-    // Start at the high end when a write could clobber an unread higher byte;
-    // otherwise reuse `memcpy` directly so forward copy loops are not duplicated.
-    if dst.addr() <= src.addr() {
+    // Reuse `memcpy` whenever forward copy is safe; only overlapping `dst > src` copies backward.
+    if dst.addr() <= src.addr() || dst.addr().saturating_sub(src.addr()) >= n {
         return memcpy(dst, src, n);
     }
-    copy_volatile(true, dst, src, n);
+    let mut rem = n;
+    while rem != 0 {
+        rem -= 1;
+        let v = ptr::read_volatile(src.add(rem).cast::<MaybeUninit<u8>>());
+        ptr::write_volatile(dst.add(rem).cast::<MaybeUninit<u8>>(), v);
+        rem = core::hint::black_box(rem);
+    }
     dst
 }
 

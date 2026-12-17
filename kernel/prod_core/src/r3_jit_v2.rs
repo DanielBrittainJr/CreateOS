@@ -115,6 +115,7 @@ impl ConstDef {
 }
 
 /// Static `.bss` scratch area (housed inside `KCell<JitScratch>`, zero stack bloat!).
+#[derive(Copy, Clone)]
 pub struct JitScratch {
     consts: [ConstDef; MAX_CONSTS],
     const_count: usize,

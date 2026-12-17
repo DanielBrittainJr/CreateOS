@@ -147,7 +147,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 116] = [
+const CANARIES: [Canary; 118] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -674,7 +674,7 @@ const CANARIES: [Canary; 116] = [
     Canary {
         name: "S13-N3", krate: "kbd_ps2", deps: &[], scope: None,
         target: "feed_byte", diagnostic: "postcondition not satisfied", auxiliary: 0,
-        edits: &[("feed_byte", "if (!ext && data == 0x58)", "if data == 0x01 || (!ext && data == 0x58)")],
+        edits: &[("feed_byte", "if m & 12 != 0 && m & 48 != 0 && ((!ext && data == 0x58) || (ext && data == DELETE)) {", "if data == 0x01 || (m & 12 != 0 && m & 48 != 0 && ((!ext && data == 0x58) || (ext && data == DELETE))) {")],
     },
     Canary {
         name: "S13-N4", krate: "kbd_ps2", deps: &[], scope: None,
@@ -878,7 +878,7 @@ const CANARIES: [Canary; 116] = [
         edits: &[("encode_slpt_leaf_2m_ro", "let word = pa | SLPT_2M_RO_BITS;", "let word = pa | SLPT_2M_WO_BITS;")],
     },
     Canary {
-        name: "P2-N6", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20"], scope: None,
+        name: "P2-N6", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"], scope: None,
         target: "next_cow_plan", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("next_cow_plan", "let target_is_a = !active_is_a;", "let target_is_a = active_is_a;")],
     },
@@ -938,27 +938,27 @@ const CANARIES: [Canary; 116] = [
         edits: &[("validate_multipage_ring_transfer", "src_dom == 3u8 && dst_dom == 5u8", "src_dom == 3u8 && (dst_dom == 5u8 || dst_dom == 6u8)")],
     },
     Canary {
-        name: "P12B-N1", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20"], scope: None,
+        name: "P12B-N1", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"], scope: None,
         target: "validate_vault_filename_pure", diagnostic: "invariant not satisfied", auxiliary: 1,
         edits: &[("validate_vault_filename_pure", "|| b == 0x2Du8;", "|| b == 0x2Du8 || b == 0x2Fu8;")],
     },
     Canary {
-        name: "P13A-N1", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20"], scope: None,
+        name: "P13A-N1", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"], scope: None,
         target: "compute_dir_slot_lba", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("compute_dir_slot_lba", "if slot == 0u8 { 2u64 } else { 3u64 }", "if slot == 0u8 { 0u64 } else { 3u64 }")],
     },
     Canary {
-        name: "P13A-N2", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20"], scope: None,
+        name: "P13A-N2", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"], scope: None,
         target: "encode_vault_nonce_pure", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("encode_vault_nonce_pure", "(counter & 0xFFu64) as u8,", "0u8,")],
     },
     Canary {
-        name: "P14A-N1", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20"], scope: None,
+        name: "P14A-N1", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"], scope: None,
         target: "validate_vault_page_header_pure", diagnostic: "postcondition not satisfied", auxiliary: 1,
         edits: &[("validate_vault_page_header_pure", "got == ver", "true")],
     },
     Canary {
-        name: "P14A-N2", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20"], scope: None,
+        name: "P14A-N2", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"], scope: None,
         target: "find_dir_slot_by_name_pure", diagnostic: "invariant not satisfied", auxiliary: 2,
         edits: &[("find_dir_slot_by_name_pure", "dir_page[base] == 1u8 &&", "")],
     },
@@ -981,6 +981,16 @@ const CANARIES: [Canary; 116] = [
         name: "P15A-N4", krate: "app_edit_v1", deps: &["app_foundation_v1"], scope: None,
         target: "step_undo_inner", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("step_undo_inner", "if session_gen != self.undo_session_gen {", "if false && session_gen != self.undo_session_gen {")],
+    },
+    Canary {
+        name: "P15C-N1", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"], scope: None,
+        target: "pick_active_superblock_v3", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("pick_active_superblock_v3", "if a.epoch == b.epoch {\n            None", "if a.epoch == b.epoch {\n            Some((true, a))")],
+    },
+    Canary {
+        name: "P15C-N2", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"], scope: None,
+        target: "decode_superblock_v3_authenticated", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("decode_superblock_v3_authenticated", "if !ct_eq_32_pure(&got_mac, &stored_mac) {", "if false && !ct_eq_32_pure(&got_mac, &stored_mac) {")],
     },
 ];
 
@@ -1274,8 +1284,10 @@ pub(super) fn soldier_control(
     if src.matches("SIMPLE_FILE_SYSTEM_GUID").count() != 2
         || !src.contains("(bs.handle_protocol)(li.device_handle,&SIMPLE_FILE_SYSTEM_GUID,&mutraw)")
         || src.matches(".open_volume)").count() != 1
-        || src.matches("(bs.locate_protocol)").count() != 1
+        || src.matches("(bs.locate_protocol)").count() != 2
         || !src.contains("(bs.locate_protocol)(&GOP_GUID,")
+        || !src.contains("(bs.locate_protocol)(&EFI_RNG_PROTOCOL_GUID,")
+        || src.contains("(bs.locate_protocol)(&SIMPLE_FILE_SYSTEM_GUID")
         || !matches!((src.find("=boot_cfg(bs,li)"),src.find("(bs.get_memory_map)")),
             (Some(a),Some(b)) if a<b)
     {
@@ -3433,135 +3445,21 @@ fn run_temp_tests(
             .replace("call\t0x140001000", "call\t0x14000ed60");
         let mref_p12c_full = format!(
             "{mref_p12c_base}\
-              14000ed60: 48 85 c9\ttest\trcx, rcx\n\
-              14000ed63: 0f 84 f7 01 00 00\tje\t0x14000ef60\n\
-              14000ed69: 48 85 d2\ttest\trdx, rdx\n\
-              14000ed6c: 0f 84 ee 01 00 00\tje\t0x14000ef60\n\
-              14000ed72: f6 c1 07\ttest\tcl, 0x7\n\
-              14000ed75: 0f 84 d4 00 00 00\tje\t0x14000ee4f\n\
-              14000ed7b: c6 01 00\tmov\tbyte ptr [rcx], 0x0\n\
-              14000ed7e: 48 8d 41 01\tlea\trax, [rcx + 0x1]\n\
-              14000ed82: 49 89 d0\tmov\tr8, rdx\n\
-              14000ed85: 49 ff c8\tdec\tr8\n\
-              14000ed88: 0f 84 c7 00 00 00\tje\t0x14000ee55\n\
-              14000ed8e: 41 89 c1\tmov\tr9d, eax\n\
-              14000ed91: 41 83 e1 07\tand\tr9d, 0x7\n\
-              14000ed95: 0f 84 ba 00 00 00\tje\t0x14000ee55\n\
-              14000ed9b: c6 41 01 00\tmov\tbyte ptr [rcx + 0x1], 0x0\n\
-              14000ed9f: 48 8d 41 02\tlea\trax, [rcx + 0x2]\n\
-              14000eda3: 49 89 d0\tmov\tr8, rdx\n\
-              14000eda6: 49 83 c0 fe\tadd\tr8, -0x2\n\
-              14000edaa: 0f 84 a5 00 00 00\tje\t0x14000ee55\n\
-              14000edb0: 41 89 c1\tmov\tr9d, eax\n\
-              14000edb3: 41 83 e1 07\tand\tr9d, 0x7\n\
-              14000edb7: 0f 84 98 00 00 00\tje\t0x14000ee55\n\
-              14000edbd: c6 41 02 00\tmov\tbyte ptr [rcx + 0x2], 0x0\n\
-              14000edc1: 48 8d 41 03\tlea\trax, [rcx + 0x3]\n\
-              14000edc5: 49 89 d0\tmov\tr8, rdx\n\
-              14000edc8: 49 83 c0 fd\tadd\tr8, -0x3\n\
-              14000edcc: 0f 84 83 00 00 00\tje\t0x14000ee55\n\
-              14000edd2: 41 89 c1\tmov\tr9d, eax\n\
-              14000edd5: 41 83 e1 07\tand\tr9d, 0x7\n\
-              14000edd9: 74 7a\tje\t0x14000ee55\n\
-              14000eddb: c6 41 03 00\tmov\tbyte ptr [rcx + 0x3], 0x0\n\
-              14000eddf: 48 8d 41 04\tlea\trax, [rcx + 0x4]\n\
-              14000ede3: 49 89 d0\tmov\tr8, rdx\n\
-              14000ede6: 49 83 c0 fc\tadd\tr8, -0x4\n\
-              14000edea: 74 69\tje\t0x14000ee55\n\
-              14000edec: 41 89 c1\tmov\tr9d, eax\n\
-              14000edef: 41 83 e1 07\tand\tr9d, 0x7\n\
-              14000edf3: 74 60\tje\t0x14000ee55\n\
-              14000edf5: c6 41 04 00\tmov\tbyte ptr [rcx + 0x4], 0x0\n\
-              14000edf9: 48 8d 41 05\tlea\trax, [rcx + 0x5]\n\
-              14000edfd: 49 89 d0\tmov\tr8, rdx\n\
-              14000ee00: 49 83 c0 fb\tadd\tr8, -0x5\n\
-              14000ee04: 74 4f\tje\t0x14000ee55\n\
-              14000ee06: 41 89 c1\tmov\tr9d, eax\n\
-              14000ee09: 41 83 e1 07\tand\tr9d, 0x7\n\
-              14000ee0d: 74 46\tje\t0x14000ee55\n\
-              14000ee0f: c6 41 05 00\tmov\tbyte ptr [rcx + 0x5], 0x0\n\
-              14000ee13: 48 8d 41 06\tlea\trax, [rcx + 0x6]\n\
-              14000ee17: 49 89 d0\tmov\tr8, rdx\n\
-              14000ee1a: 49 83 c0 fa\tadd\tr8, -0x6\n\
-              14000ee1e: 74 35\tje\t0x14000ee55\n\
-              14000ee20: 41 89 c1\tmov\tr9d, eax\n\
-              14000ee23: 41 83 e1 07\tand\tr9d, 0x7\n\
-              14000ee27: 74 2c\tje\t0x14000ee55\n\
-              14000ee29: c6 41 06 00\tmov\tbyte ptr [rcx + 0x6], 0x0\n\
-              14000ee2d: 48 8d 41 07\tlea\trax, [rcx + 0x7]\n\
-              14000ee31: 49 89 d0\tmov\tr8, rdx\n\
-              14000ee34: 49 83 c0 f9\tadd\tr8, -0x7\n\
-              14000ee38: 74 1b\tje\t0x14000ee55\n\
-              14000ee3a: 41 89 c1\tmov\tr9d, eax\n\
-              14000ee3d: 41 83 e1 07\tand\tr9d, 0x7\n\
-              14000ee41: 74 12\tje\t0x14000ee55\n\
-              14000ee43: c6 41 07 00\tmov\tbyte ptr [rcx + 0x7], 0x0\n\
-              14000ee47: 48 83 c2 f8\tadd\trdx, -0x8\n\
-              14000ee4b: 48 83 c1 08\tadd\trcx, 0x8\n\
-              14000ee4f: 49 89 d0\tmov\tr8, rdx\n\
-              14000ee52: 48 89 c8\tmov\trax, rcx\n\
-              14000ee55: 49 83 f8 08\tcmp\tr8, 0x8\n\
-              14000ee59: 0f 82 8e 00 00 00\tjb\t0x14000eeed\n\
-              14000ee5f: 49 8d 48 f8\tlea\trcx, [r8 - 0x8]\n\
-              14000ee63: 89 ca\tmov\tedx, ecx\n\
-              14000ee65: c1 ea 03\tshr\tedx, 0x3\n\
-              14000ee68: ff c2\tinc\tedx\n\
-              14000ee6a: 83 e2 07\tand\tedx, 0x7\n\
-              14000ee6d: 74 28\tje\t0x14000ee97\n\
-              14000ee6f: c1 e2 03\tshl\tedx, 0x3\n\
-              14000ee72: 45 31 c9\txor\tr9d, r9d\n\
-              14000ee80: 4a c7 04 08 00 00 00 00\tmov\tqword ptr [rax + r9], 0x0\n\
-              14000ee88: 49 83 c1 08\tadd\tr9, 0x8\n\
-              14000ee8c: 4c 39 ca\tcmp\trdx, r9\n\
-              14000ee8f: 75 ef\tjne\t0x14000ee80\n\
-              14000ee91: 4c 01 c8\tadd\trax, r9\n\
-              14000ee94: 4d 29 c8\tsub\tr8, r9\n\
-              14000ee97: 48 83 f9 38\tcmp\trcx, 0x38\n\
-              14000ee9b: 72 50\tjb\t0x14000eeed\n\
-              14000eea0: 48 c7 00 00 00 00 00\tmov\tqword ptr [rax], 0x0\n\
-              14000eea7: 48 c7 40 08 00 00 00 00\tmov\tqword ptr [rax + 0x8], 0x0\n\
-              14000eeaf: 48 c7 40 10 00 00 00 00\tmov\tqword ptr [rax + 0x10], 0x0\n\
-              14000eeb7: 48 c7 40 18 00 00 00 00\tmov\tqword ptr [rax + 0x18], 0x0\n\
-              14000eebf: 48 c7 40 20 00 00 00 00\tmov\tqword ptr [rax + 0x20], 0x0\n\
-              14000eec7: 48 c7 40 28 00 00 00 00\tmov\tqword ptr [rax + 0x28], 0x0\n\
-              14000eecf: 48 c7 40 30 00 00 00 00\tmov\tqword ptr [rax + 0x30], 0x0\n\
-              14000eed7: 48 c7 40 38 00 00 00 00\tmov\tqword ptr [rax + 0x38], 0x0\n\
-              14000eedf: 49 83 c0 c0\tadd\tr8, -0x40\n\
-              14000eee3: 48 83 c0 40\tadd\trax, 0x40\n\
-              14000eee7: 49 83 f8 07\tcmp\tr8, 0x7\n\
-              14000eeeb: 77 b3\tja\t0x14000eea0\n\
-              14000eeed: 4d 85 c0\ttest\tr8, r8\n\
-              14000eef0: 74 6e\tje\t0x14000ef60\n\
-              14000eef2: 4c 89 c1\tmov\trcx, r8\n\
-              14000eef5: 48 83 e1 07\tand\trcx, 0x7\n\
-              14000eef9: 74 22\tje\t0x14000ef1d\n\
-              14000eefb: 31 d2\txor\tedx, edx\n\
-              14000ef00: c6 04 10 00\tmov\tbyte ptr [rax + rdx], 0x0\n\
-              14000ef04: 48 ff c2\tinc\trdx\n\
-              14000ef07: 48 39 d1\tcmp\trcx, rdx\n\
-              14000ef0a: 75 f4\tjne\t0x14000ef00\n\
-              14000ef0c: 48 01 d0\tadd\trax, rdx\n\
-              14000ef0f: 4c 89 c1\tmov\trcx, r8\n\
-              14000ef12: 48 29 d1\tsub\trcx, rdx\n\
-              14000ef15: 49 83 f8 08\tcmp\tr8, 0x8\n\
-              14000ef19: 73 0b\tjae\t0x14000ef26\n\
-              14000ef1b: eb 43\tjmp\t0x14000ef60\n\
-              14000ef1d: 4c 89 c1\tmov\trcx, r8\n\
-              14000ef20: 49 83 f8 08\tcmp\tr8, 0x8\n\
-              14000ef24: 72 3a\tjb\t0x14000ef60\n\
-              14000ef26: 31 d2\txor\tedx, edx\n\
-              14000ef30: c6 04 10 00\tmov\tbyte ptr [rax + rdx], 0x0\n\
-              14000ef34: c6 44 10 01 00\tmov\tbyte ptr [rax + rdx + 0x1], 0x0\n\
-              14000ef39: c6 44 10 02 00\tmov\tbyte ptr [rax + rdx + 0x2], 0x0\n\
-              14000ef3e: c6 44 10 03 00\tmov\tbyte ptr [rax + rdx + 0x3], 0x0\n\
-              14000ef43: c6 44 10 04 00\tmov\tbyte ptr [rax + rdx + 0x4], 0x0\n\
-              14000ef48: c6 44 10 05 00\tmov\tbyte ptr [rax + rdx + 0x5], 0x0\n\
-              14000ef4d: c6 44 10 06 00\tmov\tbyte ptr [rax + rdx + 0x6], 0x0\n\
-              14000ef52: c6 44 10 07 00\tmov\tbyte ptr [rax + rdx + 0x7], 0x0\n\
-              14000ef57: 48 83 c2 08\tadd\trdx, 0x8\n\
-              14000ef5b: 48 39 d1\tcmp\trcx, rdx\n\
-              14000ef5e: 75 d0\tjne\t0x14000ef30\n\
-              14000ef60: c3\tret\n\
+              14000ed60: 50\tpush\trax\n\
+              14000ed61: 48 85 c9\ttest\trcx, rcx\n\
+              14000ed64: 74 2f\tje\t0x14000ed95\n\
+              14000ed66: 48 85 d2\ttest\trdx, rdx\n\
+              14000ed69: 74 2a\tje\t0x14000ed95\n\
+              14000ed6b: 45 31 c0\txor\tr8d, r8d\n\
+              14000ed6e: 48 89 e0\tmov\trax, rsp\n\
+              14000ed80: 42 c6 04 01 00\tmov\tbyte ptr [rcx + r8], 0x0\n\
+              14000ed85: 49 ff c0\tinc\tr8\n\
+              14000ed88: 4c 89 04 24\tmov\tqword ptr [rsp], r8\n\
+              14000ed8c: 4c 8b 04 24\tmov\tr8, qword ptr [rsp]\n\
+              14000ed90: 49 39 d0\tcmp\tr8, rdx\n\
+              14000ed93: 72 eb\tjb\t0x14000ed80\n\
+              14000ed95: 58\tpop\trax\n\
+              14000ed96: c3\tret\n\
               140021570: 48 83 f9 10\tcmp\trcx, 0x10\n\
               140021574: 0f 93 c0\tsetae\tal\n\
               140021577: 48 83 fa 04\tcmp\trdx, 0x4\n\
@@ -3769,15 +3667,31 @@ fn run_temp_tests(
         if verify_micro_asmrefine_str(z3_path, &mref_n28, mref_p12c_map, false).is_ok() {
             return Err("FAIL [G5c-N28 Micro-asmrefine]: OOB read bound 0x1001 in read_prod_frame_u64 was NOT caught by Z3!".into());
         }
-        // G5c-N29: Tampering `hal_explicit_zero` store (`0x0` -> `0x1`) MUST be caught!
-        let mref_n29 = mref_p12c_full.replace(
-            "14000eea0: 48 c7 00 00 00 00 00\tmov\tqword ptr [rax], 0x0\n",
-            "14000eea0: 48 c7 00 01 00 00 00\tmov\tqword ptr [rax], 0x1\n",
+        // G5c-N29a: Tampering `hal_explicit_zero` store (`0x0` -> `0x1`) MUST be caught by Z3 (`sat`)!
+        let mref_n29a = mref_p12c_full.replace(
+            "14000ed80: 42 c6 04 01 00\tmov\tbyte ptr [rcx + r8], 0x0\n",
+            "14000ed80: 42 c6 04 01 01\tmov\tbyte ptr [rcx + r8], 0x1\n",
         );
-        if verify_micro_asmrefine_str(z3_path, &mref_n29, mref_p12c_map, false).is_ok() {
-            return Err("FAIL [G5c-N29 Micro-asmrefine]: non-zero store 0x1 in hal_explicit_zero was NOT caught!".into());
+        if verify_micro_asmrefine_str(z3_path, &mref_n29a, mref_p12c_map, false).is_ok() {
+            return Err("FAIL [G5c-N29a Micro-asmrefine]: non-zero store 0x1 in hal_explicit_zero was NOT caught!".into());
         }
-        println!("  PASS [Micro-asmrefine G5c-N26/N27a/N27b/N28/N29] Z3 QF_BV proved Phase 12C controls unsat and rejected U_RWX PTE, truncated D5/PT scrub, OOB frame read, & non-zero explicit_zero store.");
+        // G5c-N29b: Striding loop counter by +2 (skipping odd bytes!) MUST be caught by Z3 (`sat`)!
+        let mref_n29b = mref_p12c_full.replace(
+            "14000ed85: 49 ff c0\tinc\tr8\n",
+            "14000ed85: 49 83 c0 02\tadd\tr8, 0x2\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n29b, mref_p12c_map, false).is_ok() {
+            return Err("FAIL [G5c-N29b Micro-asmrefine]: stride-2 skip bug in hal_explicit_zero was NOT caught!".into());
+        }
+        // G5c-N29c: Dropping null-pointer early exit guard MUST be caught by Z3 (`sat`)!
+        let mref_n29c = mref_p12c_full.replace(
+            "14000ed64: 74 2f\tje\t0x14000ed95\n",
+            "14000ed64: 90\tnop\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n29c, mref_p12c_map, false).is_ok() {
+            return Err("FAIL [G5c-N29c Micro-asmrefine]: dropped null-ptr guard in hal_explicit_zero was NOT caught!".into());
+        }
+        println!("  PASS [Micro-asmrefine G5c-N26/N27a/N27b/N28/N29a-c] Z3 QF_BV proved Phase 12C/15C controls unsat and rejected U_RWX PTE, truncated D5/PT scrub, OOB frame read, & non-zero/stride-2/unguarded explicit_zero.");
 
         // Phase 13B Z3 `QF_BV` `Micro-asmrefine` positive + negative controls (`G5c-N30`, `G5c-N31`, `G5c-N32`, `G5c-N33`)!
         let mref_p13b_map = concat!(
@@ -4542,7 +4456,7 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
                 ("nuc_if_v2", floor("nuc_if_v2")?, &["nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2", "nuc_init_v2", "nuc_syscall_v2"]),
                 ("prod_display_v2", floor("prod_display_v2")?, &["nuc_policy_v2"]),
                 ("vtd_nvme_rw", floor("vtd_nvme_rw")?, &["vtd", "huge_pool"]),
-                ("nvme_rw_walled", floor("nvme_rw_walled")?, &["lba_wall", "vtd_nvme_rw", "aead_chacha20"]),
+                ("nvme_rw_walled", floor("nvme_rw_walled")?, &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"]),
                 ("sys_theorem_v2", floor("sys_theorem_v2")?, SYS_THM_V2_DEPS),
                 ("session_v2", floor("session_v2")?, SESSION_V2_DEPS),
             ];

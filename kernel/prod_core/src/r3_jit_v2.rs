@@ -253,6 +253,7 @@ fn lookup_var(tok: &[u8]) -> Option<VarId> {
     }
 }
 
+#[inline(never)]
 fn parse_i64_literal(tok: &[u8]) -> Option<i64> {
     if tok.is_empty() {
         return None;
@@ -300,6 +301,7 @@ fn lookup_const(scratch: &JitScratch, tok: &[u8]) -> Option<i64> {
     None
 }
 
+#[inline(never)]
 fn parse_operand(scratch: &JitScratch, raw: &[u8]) -> Option<Operand> {
     let tok = trim_slice(raw);
     if tok.is_empty() {
@@ -325,6 +327,7 @@ fn find_byte(s: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
+#[inline(never)]
 fn parse_rhs_expr(scratch: &JitScratch, raw: &[u8]) -> Option<(BinOp, Operand, Operand)> {
     let expr = trim_slice(raw);
     if expr.is_empty() {
@@ -494,6 +497,7 @@ fn parse_program(edit: &EditBuf, scratch: &mut JitScratch) -> Result<usize, R3Co
 // Native x86-64 Machine-Code Emitter (Ring-3 `Dom 3`, `R8 = PROD_DATA_VA`)
 // ===========================================================================
 
+#[inline(never)]
 fn emit_bytes(scratch: &mut JitScratch, bytes: &[u8]) -> bool {
     if scratch.code_len + bytes.len() > MAX_CODE_BYTES {
         return false;
@@ -508,6 +512,7 @@ fn emit_bytes(scratch: &mut JitScratch, bytes: &[u8]) -> bool {
     true
 }
 
+#[inline(never)]
 fn emit_load_r8_rcx8_disp(scratch: &mut JitScratch, dst: VarId, disp: u32) -> bool {
     let rc = dst.reg_code();
     let rex = 0x49u8 | ((rc >> 3) << 2);
@@ -516,6 +521,7 @@ fn emit_load_r8_rcx8_disp(scratch: &mut JitScratch, dst: VarId, disp: u32) -> bo
     emit_bytes(scratch, &[rex, 0x8B, modrm, 0xC8, d[0], d[1], d[2], d[3]])
 }
 
+#[inline(never)]
 fn emit_store_r8_rcx8_disp(scratch: &mut JitScratch, src: VarId, disp: u32) -> bool {
     let rc = src.reg_code();
     let rex = 0x49u8 | ((rc >> 3) << 2);
@@ -524,6 +530,7 @@ fn emit_store_r8_rcx8_disp(scratch: &mut JitScratch, src: VarId, disp: u32) -> b
     emit_bytes(scratch, &[rex, 0x89, modrm, 0xC8, d[0], d[1], d[2], d[3]])
 }
 
+#[inline(never)]
 fn emit_load_rax(scratch: &mut JitScratch, op: Operand) -> bool {
     match op {
         Operand::Var(v) => {
@@ -539,6 +546,7 @@ fn emit_load_rax(scratch: &mut JitScratch, op: Operand) -> bool {
     }
 }
 
+#[inline(never)]
 fn emit_load_rbx(scratch: &mut JitScratch, op: Operand) -> bool {
     match op {
         Operand::Var(v) => {
@@ -554,6 +562,7 @@ fn emit_load_rbx(scratch: &mut JitScratch, op: Operand) -> bool {
     }
 }
 
+#[inline(never)]
 fn emit_store_dst_from_rax(scratch: &mut JitScratch, dst: VarId) -> bool {
     let rc = dst.reg_code();
     let rex = 0x48u8 | (rc >> 3);

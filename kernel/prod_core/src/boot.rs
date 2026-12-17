@@ -92,6 +92,7 @@ static PROD_EDIT_BUF: KCell<crate::edit_buf_v2::EditBuf> = KCell::new();
 static PROD_JIT_SCRATCH: KCell<crate::r3_jit_v2::JitScratch> = KCell::new();
 static PROD_R3_TILE: KCell<crate::r3_disp_v2::R3TileSurface> = KCell::new();
 static PROD_R3_SAMPLES: KCell<[i64; 32]> = KCell::new();
+static PROD_SHELL_LOG: KCell<crate::surface_v2::ShellLog> = KCell::new();
 
 /// Ring-3 machine code for `Dom 2` (`PART_LOCK_ART`, `Membrane 1`, `r8 = PROD_DATA_VA`):
 ///   mov dword ptr [r8 + 64], 0x00243C58   // LockArt ambient tile pixel
@@ -1304,6 +1305,14 @@ fn init_prod_editor_and_jit() {
         }
         *slot = Some(init);
     });
+    PROD_SHELL_LOG.with(|slot| {
+        if slot.is_none() {
+            *slot = Some(crate::surface_v2::ShellLog::new());
+        }
+        if let Some(sl) = slot.as_mut() {
+            sl.clear();
+        }
+    });
 }
 
 #[inline(never)]
@@ -1330,6 +1339,11 @@ fn scrub_prod_editor_and_jit(rt: &ProdRuntime) {
                 arr[i] = 0;
                 i += 1;
             }
+        }
+    });
+    PROD_SHELL_LOG.with(|slot| {
+        if let Some(sl) = slot.as_mut() {
+            sl.clear();
         }
     });
     // Re-stage Dom 3, 4, 5, 6 with 2-byte `ud2` so all backing frames + shared RO map + XSAVE are zeroed!
@@ -1977,22 +1991,25 @@ fn execute_vault_ls_cmd(
 fn paint_workstation_from_cell(
     rt: &ProdRuntime,
     winfo: crate::surface_v2::WorkViewInfo,
-    shell_log: &crate::surface_v2::ShellLog,
     typed_cmd: &[u8],
     cursor: Option<(u16, u16)>,
 ) {
     PROD_EDIT_BUF.with(|slot| {
         if let Some(edit) = slot.as_ref() {
             PROD_R3_TILE.with(|tslot| {
-                crate::surface_v2::paint_unlocked_workstation(
-                    rt,
-                    winfo,
-                    edit,
-                    shell_log,
-                    typed_cmd,
-                    tslot.as_ref(),
-                    cursor,
-                );
+                PROD_SHELL_LOG.with(|lslot| {
+                    if let Some(shell_log) = lslot.as_ref() {
+                        crate::surface_v2::paint_unlocked_workstation(
+                            rt,
+                            winfo,
+                            edit,
+                            shell_log,
+                            typed_cmd,
+                            tslot.as_ref(),
+                            cursor,
+                        );
+                    }
+                });
             });
         }
     });
@@ -2002,7 +2019,6 @@ fn paint_workstation_from_cell(
 fn paint_cursor_move_from_cell(
     rt: &ProdRuntime,
     winfo: crate::surface_v2::WorkViewInfo,
-    shell_log: &crate::surface_v2::ShellLog,
     typed_cmd: &[u8],
     old_cursor: Option<(u16, u16)>,
     new_cursor: Option<(u16, u16)>,
@@ -2010,17 +2026,47 @@ fn paint_cursor_move_from_cell(
     PROD_EDIT_BUF.with(|slot| {
         if let Some(edit) = slot.as_ref() {
             PROD_R3_TILE.with(|tslot| {
-                crate::surface_v2::paint_cursor_move(
-                    rt,
-                    winfo,
-                    edit,
-                    shell_log,
-                    typed_cmd,
-                    tslot.as_ref(),
-                    old_cursor,
-                    new_cursor,
-                );
+                PROD_SHELL_LOG.with(|lslot| {
+                    if let Some(shell_log) = lslot.as_ref() {
+                        crate::surface_v2::paint_cursor_move(
+                            rt,
+                            winfo,
+                            edit,
+                            shell_log,
+                            typed_cmd,
+                            tslot.as_ref(),
+                            old_cursor,
+                            new_cursor,
+                        );
+                    }
+                });
             });
+        }
+    });
+}
+
+#[inline(never)]
+fn paint_shell_from_cell(
+    rt: &ProdRuntime,
+    theme: crate::surface_v2::ThemeId,
+    layout: LayoutPreset,
+    focus: crate::surface_v2::FocusPane,
+    last_run_err: bool,
+    typed_cmd: &[u8],
+    cursor: Option<(u16, u16)>,
+) {
+    PROD_SHELL_LOG.with(|lslot| {
+        if let Some(shell_log) = lslot.as_ref() {
+            crate::surface_v2::paint_shell_body(
+                rt,
+                theme,
+                layout,
+                focus,
+                last_run_err,
+                shell_log,
+                typed_cmd,
+                cursor,
+            );
         }
     });
 }
@@ -2185,7 +2231,6 @@ fn trigger_r3_run_and_disp(
     layout: LayoutPreset,
     focus: crate::surface_v2::FocusPane,
     comp_health: &mut CompositorHealthState,
-    shell_log: &mut crate::surface_v2::ShellLog,
     shell_cmd: &[u8],
     cursor: Option<(u16, u16)>,
     can_present: bool,
@@ -2200,8 +2245,13 @@ fn trigger_r3_run_and_disp(
             crate::r3_jit_v2::append_bytes(&mut rcmd, &mut rpos, b"engine.block");
         }
     });
-    shell_log.push_prompt_cmd(&rcmd[..rpos]);
-    let r3_res = execute_live_r3_run(rt, shell_log);
+    let r3_res = PROD_SHELL_LOG.with(|lslot| {
+        let Some(shell_log) = lslot.as_mut() else {
+            return Err(crate::r3_jit_v2::R3CompileErr { line: 1, msg: b"shell uninitialized" });
+        };
+        shell_log.push_prompt_cmd(&rcmd[..rpos]);
+        execute_live_r3_run(rt, shell_log)
+    });
     let is_err = r3_res.is_err();
     if !is_err {
         let _ = refresh_r3_viewport_tile(rt, theme, true, comp_health);
@@ -2211,27 +2261,538 @@ fn trigger_r3_run_and_disp(
         if !is_err {
             paint_viewport_from_cell(rt, theme, layout, cursor);
         }
-        crate::surface_v2::paint_shell_body(rt, theme, layout, focus, is_err, shell_log, shell_cmd, cursor);
+        paint_shell_from_cell(rt, theme, layout, focus, is_err, shell_cmd, cursor);
     }
     log_r3_run_result(&r3_res);
     is_err
 }
 
+struct SessionCtx {
+    sw: u32,
+    sh: u32,
+    lock_card: DisplayRect,
+    art_seed: u32,
+    lock_banner: crate::surface_v2::LockBanner,
+    theme: crate::surface_v2::ThemeId,
+    layout: LayoutPreset,
+    motion: crate::spring_v2::MotionMode,
+    focus: crate::surface_v2::FocusPane,
+    last_run_err: bool,
+    session_vmk: [u8; 32],
+    shell_cmd: [u8; 48],
+    shell_len: usize,
+    aux: aux_ps2::AuxState,
+    cursor_pos: Option<(u16, u16)>,
+    comp_health: CompositorHealthState,
+}
+
+impl SessionCtx {
+    #[inline(never)]
+    fn clear_cmd_buf(&mut self) {
+        let mut z = 0usize;
+        while z < self.shell_cmd.len() {
+            self.shell_cmd[z] = 0;
+            z += 1;
+        }
+        self.shell_len = 0;
+    }
+
+    #[inline(never)]
+    fn make_winfo(
+        &self,
+        rt: &ProdRuntime,
+        trep: &kernel_hal::tpm2::Tpm2AemReport,
+        sess: &ProdSessionState,
+    ) -> crate::surface_v2::WorkViewInfo {
+        crate::surface_v2::WorkViewInfo {
+            theme: self.theme,
+            layout: self.layout,
+            motion: self.motion,
+            focus: self.focus,
+            last_run_err: self.last_run_err,
+            tpm_aem_verified: trep.aem_verified,
+            tpm_crb_ready: trep.crb_ready,
+            vtd_units: rt.vtd_report().units,
+            session_gen: sess.session_gen(),
+            kstack_hwm: kernel_hal::paging::kstack_high_water(),
+        }
+    }
+
+    #[inline(never)]
+    fn make_lock_info(
+        &self,
+        trep: &kernel_hal::tpm2::Tpm2AemReport,
+        sess: &ProdSessionState,
+        pass_len: u8,
+        seed_offset: u32,
+    ) -> crate::surface_v2::LockViewInfo {
+        crate::surface_v2::LockViewInfo {
+            tpm_aem_verified: trep.aem_verified,
+            tpm_crb_ready: trep.crb_ready,
+            session_gen: sess.session_gen(),
+            pass_len,
+            banner: self.lock_banner,
+            art_seed: self.art_seed.wrapping_add(seed_offset),
+        }
+    }
+}
+
+#[inline(never)]
+fn perform_session_lock_barrier(
+    rt: &ProdRuntime,
+    trep: &kernel_hal::tpm2::Tpm2AemReport,
+    sess: &mut ProdSessionState,
+    lease: &mut SecretLease,
+    ctx: &mut SessionCtx,
+    origin: auth_fsm::InputOrigin,
+) {
+    rt.set_prod_session_aux(false);
+    ctx.aux = aux_ps2::AuxState::new(ctx.sw as u16, ctx.sh as u16);
+    ctx.cursor_pos = None;
+    ctx.layout = LayoutPreset::Balanced;
+    ctx.comp_health = CompositorHealthState::new_healthy();
+    lease.scrub_now();
+    ctx.clear_cmd_buf();
+    explicit_zero_slice(&mut ctx.session_vmk);
+    scrub_prod_editor_and_jit(rt);
+    ctx.focus = crate::surface_v2::FocusPane::WorkShell;
+    ctx.last_run_err = false;
+    let gen_now = sess.session_gen();
+    let receipt = match rt.execute_prod_super_l_lock_barrier(gen_now, WORKSPACE_WIPE_COLOR) {
+        Some(r) => r,
+        None => halt_with_fatal("FATAL: live Super+L hardware lock barrier failed\n"),
+    };
+    if sess.on_physical_super_l(origin, receipt) {
+        ctx.lock_banner = crate::surface_v2::LockBanner::RelockedSuperL;
+        let linfo = ctx.make_lock_info(trep, sess, 0, sess.session_gen() as u32);
+        crate::surface_v2::paint_lock_screen(rt, ctx.lock_card, linfo, ctx.theme);
+        log_str("PROD_SESSION: SUPER_L_RELOCKED gen=");
+        log_dec(sess.session_gen());
+        log_str("\n");
+    }
+}
+
+#[inline(never)]
+fn perform_session_clean_reboot(
+    rt: &ProdRuntime,
+    sess: &ProdSessionState,
+    mut lease: SecretLease,
+    ctx: &mut SessionCtx,
+) -> ! {
+    rt.set_prod_session_aux(false);
+    ctx.cursor_pos = None;
+    lease.scrub_now();
+    drop(lease);
+    ctx.clear_cmd_buf();
+    explicit_zero_slice(&mut ctx.session_vmk);
+    scrub_prod_editor_and_jit(rt);
+    hal_scrub_all_secret_cells();
+    rt.drain_and_restore_prod_keyboard();
+    let hwm = kernel_hal::paging::kstack_high_water();
+    log_str("PROD_SESSION: REBOOT_CLEAN gen=");
+    log_dec(sess.session_gen());
+    log_str(" kstack=");
+    log_dec(hwm);
+    log_str("\n");
+    cold_reboot_or_shutdown()
+}
+
+#[inline(never)]
+fn handle_editor_key_edit(ch: u8) {
+    PROD_EDIT_BUF.with(|slot| {
+        if let Some(edit) = slot.as_mut() {
+            match ch {
+                UNLOCKED_KEY_UP => edit.move_up(),
+                UNLOCKED_KEY_DOWN => edit.move_down(),
+                UNLOCKED_KEY_LEFT => edit.move_left(),
+                UNLOCKED_KEY_RIGHT => edit.move_right(),
+                UNLOCKED_KEY_HOME => edit.move_home(),
+                UNLOCKED_KEY_END => edit.move_end(),
+                UNLOCKED_KEY_DELETE => edit.delete_char(),
+                8u8 => edit.backspace(),
+                13u8 => edit.newline(),
+                0x20u8..=0x7Eu8 => edit.insert_char(ch),
+                _ => {}
+            }
+        }
+    });
+}
+
+#[inline(never)]
+fn handle_session_mouse_byte(
+    rt: &ProdRuntime,
+    trep: &kernel_hal::tpm2::Tpm2AemReport,
+    sess: &ProdSessionState,
+    ctx: &mut SessionCtx,
+    ws_rect: DisplayRect,
+    aux_st: u8,
+    aux_data: u8,
+) {
+    use crate::surface_v2::{FocusPane, ThemeId, COL_SAGE};
+
+    if !sess.workspace_visible() {
+        return;
+    }
+    let aux_ps2::AuxAction::Event(ev) = ctx.aux.feed_byte(aux_st, aux_data) else {
+        return;
+    };
+    let old_cur = ctx.cursor_pos;
+    ctx.cursor_pos = Some((ev.x, ev.y));
+    let can_pres = sess.can_present_studio_rect(ws_rect);
+    let winfo = ctx.make_winfo(rt, trep, sess);
+    if old_cur != ctx.cursor_pos && can_pres {
+        paint_cursor_move_from_cell(rt, winfo, &ctx.shell_cmd[..ctx.shell_len], old_cur, ctx.cursor_pos);
+    }
+    if !ev.left_clicked {
+        return;
+    }
+    if !sess.can_route_pointer(ev.y) {
+        log_mouse_event("BLOCKED_BAR", ev.x, ev.y, None);
+        return;
+    }
+    let line_cnt = PROD_EDIT_BUF.with(|s| s.as_ref().map(|e| e.line_count).unwrap_or(0));
+    match hit_test_workspace_with_preset(ev.x, ev.y, ctx.sw, ctx.sh, line_cnt, ctx.layout) {
+        WorkspaceHitTarget::TrustedBarBlocked => {
+            log_mouse_event("BLOCKED_BAR", ev.x, ev.y, None);
+        }
+        WorkspaceHitTarget::EditorRunPill => {
+            log_mouse_event("CLICK target=run_pill", ev.x, ev.y, None);
+            ctx.last_run_err = trigger_r3_run_and_disp(
+                rt,
+                ctx.theme,
+                ctx.layout,
+                ctx.focus,
+                &mut ctx.comp_health,
+                &ctx.shell_cmd[..ctx.shell_len],
+                ctx.cursor_pos,
+                can_pres,
+            );
+        }
+        WorkspaceHitTarget::WmLayoutPill => {
+            log_mouse_event("CLICK target=wm_layout", ev.x, ev.y, None);
+            let rec = PROD_SHELL_LOG.with(|lslot| {
+                lslot.as_mut().and_then(|sl| execute_wm_layout_cmd(rt, &mut ctx.layout, None, sl))
+            });
+            if let Some(rec) = rec {
+                ctx.last_run_err = false;
+                if can_pres {
+                    let w2 = ctx.make_winfo(rt, trep, sess);
+                    paint_workstation_from_cell(rt, w2, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
+                }
+                log_wm_receipt(&rec);
+            }
+        }
+        WorkspaceHitTarget::EditorLine(lidx) => {
+            let col = ((ev.x as usize).saturating_sub(16 + 58)) / crate::glyphs_v2::GLYPH_W;
+            PROD_EDIT_BUF.with(|slot| {
+                if let Some(edit) = slot.as_mut() {
+                    if lidx < edit.line_count {
+                        edit.cur_line = lidx;
+                        edit.cur_col = col.min(edit.lines[lidx].len as usize);
+                    }
+                }
+            });
+            ctx.focus = FocusPane::Editor;
+            if can_pres {
+                paint_editor_from_cell(rt, ctx.theme, ctx.layout, ctx.focus, ctx.cursor_pos);
+                paint_shell_from_cell(rt, ctx.theme, ctx.layout, ctx.focus, ctx.last_run_err, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
+            }
+            log_mouse_event("CLICK target=editor_line", ev.x, ev.y, Some(lidx));
+        }
+        WorkspaceHitTarget::EditorPane => {
+            ctx.focus = FocusPane::Editor;
+            if can_pres {
+                paint_editor_from_cell(rt, ctx.theme, ctx.layout, ctx.focus, ctx.cursor_pos);
+                paint_shell_from_cell(rt, ctx.theme, ctx.layout, ctx.focus, ctx.last_run_err, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
+            }
+            log_mouse_event("CLICK target=editor", ev.x, ev.y, None);
+        }
+        WorkspaceHitTarget::WorkShellPane => {
+            ctx.focus = FocusPane::WorkShell;
+            if can_pres {
+                paint_editor_from_cell(rt, ctx.theme, ctx.layout, ctx.focus, ctx.cursor_pos);
+                paint_shell_from_cell(rt, ctx.theme, ctx.layout, ctx.focus, ctx.last_run_err, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
+            }
+            log_mouse_event("CLICK target=shell", ev.x, ev.y, None);
+        }
+        WorkspaceHitTarget::ViewportPane => {
+            ctx.theme = match ctx.theme {
+                ThemeId::Obsidian => ThemeId::Rain,
+                ThemeId::Rain => ThemeId::DeadSpace,
+                ThemeId::DeadSpace => ThemeId::Obsidian,
+            };
+            let (sh_msg, ser_msg) = match ctx.theme {
+                ThemeId::Obsidian => (&b"OK    theme=obsidian (click viewport)"[..], "PROD_SESSION: THEME name=obsidian\n"),
+                ThemeId::Rain => (&b"OK    theme=rain (click viewport)"[..], "PROD_SESSION: THEME name=rain\n"),
+                ThemeId::DeadSpace => (&b"OK    theme=deadspace (click viewport)"[..], "PROD_SESSION: THEME name=deadspace\n"),
+            };
+            PROD_SHELL_LOG.with(|lslot| {
+                if let Some(sl) = lslot.as_mut() {
+                    sl.push(COL_SAGE, sh_msg);
+                }
+            });
+            let _ = refresh_r3_viewport_tile(rt, ctx.theme, false, &mut ctx.comp_health);
+            if can_pres {
+                let w2 = ctx.make_winfo(rt, trep, sess);
+                paint_workstation_from_cell(rt, w2, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
+            }
+            log_mouse_event("CLICK target=viewport", ev.x, ev.y, None);
+            log_str(ser_msg);
+        }
+        WorkspaceHitTarget::None => {}
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ShellPostAction {
+    None,
+    Lock,
+    Reboot,
+}
+
+#[inline(never)]
+fn handle_workshell_enter(
+    rt: &ProdRuntime,
+    trep: &kernel_hal::tpm2::Tpm2AemReport,
+    sess: &ProdSessionState,
+    ctx: &mut SessionCtx,
+    ws_rect: DisplayRect,
+) -> ShellPostAction {
+    use crate::spring_v2::MotionMode;
+    use crate::surface_v2::{
+        build_pill_u64, FocusPane, ThemeId, COL_AMBER, COL_DIM, COL_IVORY, COL_REJECT_BG, COL_SAGE,
+        SHELL_LINE_CAP,
+    };
+
+    let mut cmd_copy = [0u8; 48];
+    let clen = ctx.shell_len.min(48);
+    let mut ci = 0usize;
+    while ci < clen {
+        cmd_copy[ci] = ctx.shell_cmd[ci];
+        ci += 1;
+    }
+    ctx.clear_cmd_buf();
+    let cmd = &cmd_copy[..clen];
+
+    let mut full_repaint = false;
+    let mut repaint_editor = false;
+    let mut repaint_vp = false;
+    let mut theme_logged: Option<&'static str> = None;
+    let mut focus_logged: Option<&'static str> = None;
+    let mut r3_logged: Option<Result<crate::r3_jit_v2::R3RunReceipt, crate::r3_jit_v2::R3CompileErr>> = None;
+    let mut vault_logged: Option<VaultLogEvent> = None;
+    let mut wm_logged: Option<crate::r3_services_v2::WmProposalReceipt> = None;
+    let mut ai_logged: Option<crate::r3_services_v2::AiClerkReceipt> = None;
+    let mut disp_fault_logged: Option<crate::r3_disp_v2::R3Dom5FaultReceipt> = None;
+    let mut disp_recov_logged: Option<u64> = None;
+    let mut post = ShellPostAction::None;
+
+    if !cmd.is_empty() {
+        PROD_SHELL_LOG.with(|lslot| {
+            let Some(shell_log) = lslot.as_mut() else {
+                return;
+            };
+            shell_log.push_prompt_cmd(cmd);
+            if cmd == b"help" {
+                shell_log.push(COL_IVORY, b"cmds: run | ask | layout [bal|ed|vp] | disp crash|recover");
+                shell_log.push(COL_AMBER, b"more: save/load/ls/new/rm | edit | status | theme | lock");
+            } else if cmd == b"run" || (cmd.len() > 4 && cmd.starts_with(b"run ")) {
+                let r3_res = execute_live_r3_run(rt, shell_log);
+                ctx.last_run_err = r3_res.is_err();
+                if !ctx.last_run_err {
+                    let _ = refresh_r3_viewport_tile(rt, ctx.theme, true, &mut ctx.comp_health);
+                    repaint_vp = true;
+                }
+                repaint_editor = true;
+                r3_logged = Some(r3_res);
+            } else if cmd == b"disp crash" {
+                let res = execute_disp_crash_cmd(rt, &mut ctx.comp_health, shell_log);
+                ctx.last_run_err = true;
+                repaint_vp = true;
+                disp_fault_logged = res;
+            } else if cmd == b"disp recover" {
+                let res = execute_disp_recover_cmd(rt, ctx.theme, &mut ctx.comp_health, shell_log);
+                ctx.last_run_err = res.is_none();
+                repaint_vp = true;
+                disp_recov_logged = res;
+            } else if cmd == b"disp" || cmd == b"disp status" {
+                let mut dbuf = [0u8; 48];
+                let pfx: &[u8] = if ctx.comp_health.is_faulted() {
+                    b"FAULT Dom5 quarantined | gen="
+                } else {
+                    b"PASS  Dom5 healthy (64x14) | gen="
+                };
+                let dlen = build_pill_u64(pfx, ctx.comp_health.compositor_gen(), b" | 0-copy", &mut dbuf);
+                shell_log.push(if ctx.comp_health.is_faulted() { COL_REJECT_BG } else { COL_SAGE }, &dbuf[..dlen]);
+            } else if let Some(arg) = parse_vault_cmd_arg(cmd, b"ask") {
+                let res = execute_ai_clerk_cmd(rt, arg, shell_log);
+                ctx.last_run_err = res.is_none();
+                ai_logged = res;
+            } else if let Some(arg) = parse_vault_cmd_arg(cmd, b"layout") {
+                let target = if arg == b"balanced" || arg == b"bal" || arg == b"0" {
+                    Some(LayoutPreset::Balanced)
+                } else if arg == b"editor" || arg == b"ed" || arg == b"1" {
+                    Some(LayoutPreset::WideEditor)
+                } else if arg == b"viewport" || arg == b"vp" || arg == b"2" {
+                    Some(LayoutPreset::WideViewport)
+                } else {
+                    None
+                };
+                let res = execute_wm_layout_cmd(rt, &mut ctx.layout, target, shell_log);
+                ctx.last_run_err = res.is_none();
+                if res.is_some() {
+                    full_repaint = true;
+                }
+                wm_logged = res;
+            } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"save") {
+                let vev = execute_vault_save_cmd(rt, &ctx.session_vmk, fname, shell_log);
+                ctx.last_run_err = matches!(vev, VaultLogEvent::Err(_));
+                repaint_editor = true;
+                vault_logged = Some(vev);
+            } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"load") {
+                let vev = execute_vault_load_cmd(rt, &ctx.session_vmk, fname, shell_log);
+                ctx.last_run_err = matches!(vev, VaultLogEvent::Err(_));
+                repaint_editor = true;
+                vault_logged = Some(vev);
+            } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"rm") {
+                let vev = execute_vault_rm_cmd(rt, &ctx.session_vmk, fname, shell_log);
+                ctx.last_run_err = matches!(vev, VaultLogEvent::Err(_));
+                vault_logged = Some(vev);
+            } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"new") {
+                if !crate::vault_fs_v2::validate_filename(fname) {
+                    shell_log.push(COL_REJECT_BG, b"ERR   new: bad filename (use a-z 0-9 . _ -, <=20B)");
+                    ctx.last_run_err = true;
+                } else {
+                    PROD_EDIT_BUF.with(|slot| {
+                        if let Some(edit) = slot.as_mut() {
+                            edit.new_template(fname);
+                        }
+                    });
+                    ctx.focus = FocusPane::Editor;
+                    ctx.last_run_err = false;
+                    let mut nl = [0u8; SHELL_LINE_CAP];
+                    let mut np = 0usize;
+                    crate::r3_jit_v2::append_bytes(&mut nl, &mut np, b"OK    new buffer ");
+                    crate::r3_jit_v2::append_bytes(&mut nl, &mut np, fname);
+                    crate::r3_jit_v2::append_bytes(&mut nl, &mut np, b" (Ctrl+R run, save)");
+                    shell_log.push(COL_SAGE, &nl[..np]);
+                    repaint_editor = true;
+                    focus_logged = Some("PROD_SESSION: FOCUS pane=editor\n");
+                }
+            } else if cmd == b"ls" {
+                let vev = execute_vault_ls_cmd(rt, &ctx.session_vmk, shell_log);
+                ctx.last_run_err = matches!(vev, VaultLogEvent::Err(_));
+                vault_logged = Some(vev);
+            } else if cmd == b"edit" {
+                ctx.focus = FocusPane::Editor;
+                shell_log.push(COL_SAGE, b"OK    focus -> editor (arrows edit, Ctrl+R run)");
+                repaint_editor = true;
+                focus_logged = Some("PROD_SESSION: FOCUS pane=editor\n");
+            } else if cmd == b"reset" {
+                init_prod_editor_and_jit();
+                let _ = refresh_r3_viewport_tile(rt, ctx.theme, false, &mut ctx.comp_health);
+                ctx.last_run_err = false;
+                shell_log.push(COL_SAGE, b"OK    engine.block reset to default Ring-3 kernel");
+                repaint_editor = true;
+                repaint_vp = true;
+            } else if cmd == b"status" {
+                let hwm = kernel_hal::paging::kstack_high_water();
+                shell_log.push(COL_SAGE, b"PASS  Verus 72/72 (4893) | Z3 QF_BV 16/16");
+                let mut kbuf = [0u8; 48];
+                let klen = build_pill_u64(b"PASS  KSTACK ", hwm, b" B | 6 Ring-3 KPTI domains", &mut kbuf);
+                shell_log.push(COL_SAGE, &kbuf[..klen]);
+            } else if cmd == b"clear" {
+                shell_log.clear();
+            } else if cmd == b"motion off" {
+                ctx.motion = MotionMode::Off;
+                shell_log.push(COL_SAGE, b"OK    motion=off (instant 1-frame snap)");
+            } else if cmd == b"motion smooth" {
+                ctx.motion = MotionMode::Smooth;
+                shell_log.push(COL_SAGE, b"OK    motion=smooth (Q16 critically damped)");
+            } else if cmd == b"theme obsidian" || cmd == b"theme 0" {
+                ctx.theme = ThemeId::Obsidian;
+                shell_log.push(COL_SAGE, b"OK    theme=obsidian (Leica dark brushed metal)");
+                theme_logged = Some("PROD_SESSION: THEME name=obsidian\n");
+                let _ = refresh_r3_viewport_tile(rt, ctx.theme, false, &mut ctx.comp_health);
+                full_repaint = true;
+            } else if cmd == b"theme rain" || cmd == b"theme 1" {
+                ctx.theme = ThemeId::Rain;
+                shell_log.push(COL_SAGE, b"OK    theme=rain (Heavy Rain storm-glass optics)");
+                theme_logged = Some("PROD_SESSION: THEME name=rain\n");
+                let _ = refresh_r3_viewport_tile(rt, ctx.theme, false, &mut ctx.comp_health);
+                full_repaint = true;
+            } else if cmd == b"theme deadspace" || cmd == b"theme 2" {
+                ctx.theme = ThemeId::DeadSpace;
+                shell_log.push(COL_SAGE, b"OK    theme=deadspace (RIG crimson steel)");
+                theme_logged = Some("PROD_SESSION: THEME name=deadspace\n");
+                let _ = refresh_r3_viewport_tile(rt, ctx.theme, false, &mut ctx.comp_health);
+                full_repaint = true;
+            } else if cmd == b"lock" {
+                post = ShellPostAction::Lock;
+            } else if cmd == b"reboot" {
+                post = ShellPostAction::Reboot;
+            } else {
+                shell_log.push(COL_DIM, b"unknown cmd (try: run, ask, layout, edit, theme, help)");
+            }
+        });
+    }
+
+    if post != ShellPostAction::None {
+        return post;
+    }
+    if sess.can_present_studio_rect(ws_rect) {
+        if full_repaint {
+            let winfo = ctx.make_winfo(rt, trep, sess);
+            paint_workstation_from_cell(rt, winfo, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
+            if let Some(msg) = theme_logged {
+                log_str(msg);
+            }
+            if let Some(ref wrec) = wm_logged {
+                log_wm_receipt(wrec);
+            }
+        } else {
+            if repaint_editor {
+                paint_editor_from_cell(rt, ctx.theme, ctx.layout, ctx.focus, ctx.cursor_pos);
+            }
+            if repaint_vp {
+                paint_viewport_from_cell(rt, ctx.theme, ctx.layout, ctx.cursor_pos);
+            }
+            paint_shell_from_cell(rt, ctx.theme, ctx.layout, ctx.focus, ctx.last_run_err, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
+            if let Some(msg) = focus_logged {
+                log_str(msg);
+            }
+            if let Some(ref r3_res) = r3_logged {
+                log_r3_run_result(r3_res);
+            }
+            if let Some(ref vev) = vault_logged {
+                log_vault_event(vev);
+            }
+            if let Some(ref arec) = ai_logged {
+                log_ai_receipt(arec);
+            }
+            if let Some(ref frec) = disp_fault_logged {
+                log_disp_fault_receipt(frec);
+            }
+            if let Some(rgen) = disp_recov_logged {
+                log_str("PROD_R3_DISP: RECOVERED dom=5 gen=");
+                log_dec(rgen);
+                log_str("\n");
+            }
+        }
+    }
+    ShellPostAction::None
+}
+
 /// Phase 6 + 8C Live Interactive Production Session (`\EFI\BOOT\session.cfg` -> `BootMode::Session`):
-/// Drives Verus Crate `#72` (`session_v2::ProdSessionState`) from physical PS/2 keyboard input
-/// (`InputOrigin::physical_ps2`), verifying passphrases in constant time via `SecretLease` /
-/// `hal_verify_passphrase_ct`, rendering the Layer-0 `36 px` `TrustedBar`, Rain-on-Glass Lock
-/// Screen (zero RoseIce), Q16 transitions, 3-pane unlocked workstation (`Obsidian` / `Rain` /
-/// `DeadSpace` themes), LIVE editable `engine.block` editor + REAL native x86-64 Ring-3 `Dom 3`
-/// compiler & runner (`run` / `Ctrl+R`), hardware `Super+L` barrier relock (`DisplayLockReceipt`),
-/// and clean `Ctrl+Alt+Del` shutdown.
+/// Drives Verus Crate `#72` (`session_v2::ProdSessionState`) from physical PS/2 keyboard & mouse
+/// input (`InputOrigin::physical_ps2`), constant-time `SecretLease` authentication, Layer-0 `36 px`
+/// `TrustedBar`, Rain-on-Glass Lock Screen, 3-pane workstation, Ring-3 `Dom 3/4/5/6` services,
+/// hardware `Super+L` barrier relock, and clean `Ctrl+Alt+Del` shutdown.
 #[inline(never)]
 fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2AemReport) -> ! {
     use crate::spring_v2::MotionMode;
     use crate::surface_v2::{
-        build_pill_u64, paint_lock_card, paint_lock_screen, paint_shell_body,
-        paint_shell_prompt_line, FocusPane, LockBanner, LockViewInfo, ShellLog, ThemeId,
-        WorkViewInfo, COL_AMBER, COL_DIM, COL_IVORY, COL_SAGE,
+        paint_lock_card, paint_lock_screen, paint_shell_prompt_line, FocusPane, LockBanner, ThemeId,
     };
 
     let sw = rt.info().gop.h_res;
@@ -2251,34 +2812,27 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
 
     init_prod_editor_and_jit();
 
-    let mut lock_banner = LockBanner::Ready;
-    let art_seed: u32 = 0x8B01_C4E5;
-    let mut theme = ThemeId::Obsidian;
-    let mut layout = LayoutPreset::Balanced;
-    let mut motion = MotionMode::Smooth;
-    let mut focus = FocusPane::WorkShell;
-    let mut last_run_err = false;
-    let mut session_vmk = [0u8; 32];
-    let mut shell_cmd = [0u8; 48];
-    let mut shell_len: usize = 0;
-    let mut shell_log = ShellLog::new();
-    let mut aux = aux_ps2::AuxState::new(sw as u16, sh as u16);
-    let mut cursor_pos: Option<(u16, u16)> = None;
-    let mut comp_health = CompositorHealthState::new_healthy();
-
-    paint_lock_screen(
-        rt,
+    let mut ctx = SessionCtx {
+        sw,
+        sh,
         lock_card,
-        LockViewInfo {
-            tpm_aem_verified: trep.aem_verified,
-            tpm_crb_ready: trep.crb_ready,
-            session_gen: sess.session_gen(),
-            pass_len: 0,
-            banner: lock_banner,
-            art_seed,
-        },
-        theme,
-    );
+        art_seed: 0x8B01_C4E5,
+        lock_banner: LockBanner::Ready,
+        theme: ThemeId::Obsidian,
+        layout: LayoutPreset::Balanced,
+        motion: MotionMode::Smooth,
+        focus: FocusPane::WorkShell,
+        last_run_err: false,
+        session_vmk: [0u8; 32],
+        shell_cmd: [0u8; 48],
+        shell_len: 0,
+        aux: aux_ps2::AuxState::new(sw as u16, sh as u16),
+        cursor_pos: None,
+        comp_health: CompositorHealthState::new_healthy(),
+    };
+
+    let init_linfo = ctx.make_lock_info(trep, &sess, 0, 0);
+    paint_lock_screen(rt, ctx.lock_card, init_linfo, ctx.theme);
     rt.start_prod_session_keyboard();
     log_str("PROD_SESSION: LOGIN_READY gen=");
     log_dec(sess.session_gen());
@@ -2289,675 +2843,136 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
     loop {
         let poll = rt.poll_prod_session_keyboard();
         if let Some(origin) = poll.lock_origin {
-            rt.set_prod_session_aux(false);
-            aux = aux_ps2::AuxState::new(sw as u16, sh as u16);
-            cursor_pos = None;
-            layout = LayoutPreset::Balanced;
-            comp_health = CompositorHealthState::new_healthy();
-            lease.scrub_now();
-            let mut z = 0usize;
-            while z < shell_cmd.len() {
-                shell_cmd[z] = 0;
-                z += 1;
-            }
-            shell_len = 0;
-            shell_log.clear();
-            explicit_zero_slice(&mut session_vmk);
-            scrub_prod_editor_and_jit(rt);
-            focus = FocusPane::WorkShell;
-            last_run_err = false;
-            let gen_now = sess.session_gen();
-            let receipt = match rt.execute_prod_super_l_lock_barrier(gen_now, WORKSPACE_WIPE_COLOR) {
-                Some(r) => r,
-                None => halt_with_fatal("FATAL: live Super+L hardware lock barrier failed\n"),
-            };
-            if sess.on_physical_super_l(origin, receipt) {
-                lock_banner = LockBanner::RelockedSuperL;
-                paint_lock_screen(
-                    rt,
-                    lock_card,
-                    LockViewInfo {
-                        tpm_aem_verified: trep.aem_verified,
-                        tpm_crb_ready: trep.crb_ready,
-                        session_gen: sess.session_gen(),
-                        pass_len: 0,
-                        banner: lock_banner,
-                        art_seed: art_seed.wrapping_add(sess.session_gen() as u32),
-                    },
-                    theme,
-                );
-                log_str("PROD_SESSION: SUPER_L_RELOCKED gen=");
-                log_dec(sess.session_gen());
-                log_str("\n");
-            }
+            perform_session_lock_barrier(rt, trep, &mut sess, &mut lease, &mut ctx, origin);
         }
         if let Some(origin) = poll.reboot_origin {
             if sess.on_reboot_chord(origin) {
-                rt.set_prod_session_aux(false);
-                cursor_pos = None;
-                lease.scrub_now();
-                drop(lease);
-                let mut z = 0usize;
-                while z < shell_cmd.len() {
-                    shell_cmd[z] = 0;
-                    z += 1;
-                }
-                shell_log.clear();
-                explicit_zero_slice(&mut session_vmk);
-                scrub_prod_editor_and_jit(rt);
-                hal_scrub_all_secret_cells();
-                rt.drain_and_restore_prod_keyboard();
-                let hwm = kernel_hal::paging::kstack_high_water();
-                log_str("PROD_SESSION: REBOOT_CLEAN gen=");
-                log_dec(sess.session_gen());
-                log_str(" kstack=");
-                log_dec(hwm);
-                log_str("\n");
-                cold_reboot_or_shutdown();
+                perform_session_clean_reboot(rt, &sess, lease, &mut ctx);
             }
         }
         if let Some((aux_st, aux_data)) = poll.aux_byte {
-            if sess.workspace_visible() {
-                if let aux_ps2::AuxAction::Event(ev) = aux.feed_byte(aux_st, aux_data) {
-                    let old_cur = cursor_pos;
-                    cursor_pos = Some((ev.x, ev.y));
-                    let can_pres = sess.can_present_studio_rect(ws_rect);
-                    let hwm = kernel_hal::paging::kstack_high_water();
-                    let winfo = WorkViewInfo {
-                        theme,
-                        layout,
-                        motion,
-                        focus,
-                        last_run_err,
-                        tpm_aem_verified: trep.aem_verified,
-                        tpm_crb_ready: trep.crb_ready,
-                        vtd_units: rt.vtd_report().units,
-                        session_gen: sess.session_gen(),
-                        kstack_hwm: hwm,
-                    };
-                    if old_cur != cursor_pos && can_pres {
-                        paint_cursor_move_from_cell(
-                            rt,
-                            winfo,
-                            &shell_log,
-                            &shell_cmd[..shell_len],
-                            old_cur,
-                            cursor_pos,
-                        );
-                    }
-                    if ev.left_clicked {
-                        if !sess.can_route_pointer(ev.y) {
-                            log_mouse_event("BLOCKED_BAR", ev.x, ev.y, None);
-                        } else {
-                            let line_cnt = PROD_EDIT_BUF.with(|s| s.as_ref().map(|e| e.line_count).unwrap_or(0));
-                            match hit_test_workspace_with_preset(ev.x, ev.y, sw, sh, line_cnt, layout) {
-                                WorkspaceHitTarget::TrustedBarBlocked => {
-                                    log_mouse_event("BLOCKED_BAR", ev.x, ev.y, None);
-                                }
-                                WorkspaceHitTarget::EditorRunPill => {
-                                    log_mouse_event("CLICK target=run_pill", ev.x, ev.y, None);
-                                    last_run_err = trigger_r3_run_and_disp(
-                                        rt,
-                                        theme,
-                                        layout,
-                                        focus,
-                                        &mut comp_health,
-                                        &mut shell_log,
-                                        &shell_cmd[..shell_len],
-                                        cursor_pos,
-                                        can_pres,
-                                    );
-                                }
-                                WorkspaceHitTarget::WmLayoutPill => {
-                                    log_mouse_event("CLICK target=wm_layout", ev.x, ev.y, None);
-                                    if let Some(rec) = execute_wm_layout_cmd(rt, &mut layout, None, &mut shell_log) {
-                                        last_run_err = false;
-                                        if can_pres {
-                                            paint_workstation_from_cell(
-                                                rt,
-                                                WorkViewInfo { layout, ..winfo },
-                                                &shell_log,
-                                                &shell_cmd[..shell_len],
-                                                cursor_pos,
-                                            );
-                                        }
-                                        log_wm_receipt(&rec);
-                                    }
-                                }
-                                WorkspaceHitTarget::EditorLine(lidx) => {
-                                    let col = ((ev.x as usize).saturating_sub(16 + 58)) / crate::glyphs_v2::GLYPH_W;
-                                    PROD_EDIT_BUF.with(|slot| {
-                                        if let Some(edit) = slot.as_mut() {
-                                            if lidx < edit.line_count {
-                                                edit.cur_line = lidx;
-                                                let max_c = edit.lines[lidx].len as usize;
-                                                edit.cur_col = col.min(max_c);
-                                            }
-                                        }
-                                    });
-                                    focus = FocusPane::Editor;
-                                    if can_pres {
-                                        paint_editor_from_cell(rt, theme, layout, focus, cursor_pos);
-                                        paint_shell_body(rt, theme, layout, focus, last_run_err, &shell_log, &shell_cmd[..shell_len], cursor_pos);
-                                    }
-                                    log_mouse_event("CLICK target=editor_line", ev.x, ev.y, Some(lidx));
-                                }
-                                WorkspaceHitTarget::EditorPane => {
-                                    focus = FocusPane::Editor;
-                                    if can_pres {
-                                        paint_editor_from_cell(rt, theme, layout, focus, cursor_pos);
-                                        paint_shell_body(rt, theme, layout, focus, last_run_err, &shell_log, &shell_cmd[..shell_len], cursor_pos);
-                                    }
-                                    log_mouse_event("CLICK target=editor", ev.x, ev.y, None);
-                                }
-                                WorkspaceHitTarget::WorkShellPane => {
-                                    focus = FocusPane::WorkShell;
-                                    if can_pres {
-                                        paint_editor_from_cell(rt, theme, layout, focus, cursor_pos);
-                                        paint_shell_body(rt, theme, layout, focus, last_run_err, &shell_log, &shell_cmd[..shell_len], cursor_pos);
-                                    }
-                                    log_mouse_event("CLICK target=shell", ev.x, ev.y, None);
-                                }
-                                WorkspaceHitTarget::ViewportPane => {
-                                    theme = match theme {
-                                        ThemeId::Obsidian => ThemeId::Rain,
-                                        ThemeId::Rain => ThemeId::DeadSpace,
-                                        ThemeId::DeadSpace => ThemeId::Obsidian,
-                                    };
-                                    let (sh_msg, ser_msg) = match theme {
-                                        ThemeId::Obsidian => (
-                                            &b"OK    theme=obsidian (click viewport)"[..],
-                                            "PROD_SESSION: THEME name=obsidian\n",
-                                        ),
-                                        ThemeId::Rain => (
-                                            &b"OK    theme=rain (click viewport)"[..],
-                                            "PROD_SESSION: THEME name=rain\n",
-                                        ),
-                                        ThemeId::DeadSpace => (
-                                            &b"OK    theme=deadspace (click viewport)"[..],
-                                            "PROD_SESSION: THEME name=deadspace\n",
-                                        ),
-                                    };
-                                    shell_log.push(COL_SAGE, sh_msg);
-                                    let _ = refresh_r3_viewport_tile(rt, theme, false, &mut comp_health);
-                                    if can_pres {
-                                        paint_workstation_from_cell(
-                                            rt,
-                                            WorkViewInfo { theme, ..winfo },
-                                            &shell_log,
-                                            &shell_cmd[..shell_len],
-                                            cursor_pos,
-                                        );
-                                    }
-                                    log_mouse_event("CLICK target=viewport", ev.x, ev.y, None);
-                                    log_str(ser_msg);
-                                }
-                                WorkspaceHitTarget::None => {}
-                            }
-                        }
-                    }
-                }
-            }
+            handle_session_mouse_byte(rt, trep, &sess, &mut ctx, ws_rect, aux_st, aux_data);
         }
         if let Some((origin, kev)) = poll.key {
             match sess.on_key_event(origin, kev) {
                 SessionUiAction::AppendPassByte(ch) => {
                     let _ = lease.push_byte(ch);
-                    paint_lock_card(
-                        rt,
-                        lock_card,
-                        LockViewInfo {
-                            tpm_aem_verified: trep.aem_verified,
-                            tpm_crb_ready: trep.crb_ready,
-                            session_gen: sess.session_gen(),
-                            pass_len: sess.pass_len(),
-                            banner: lock_banner,
-                            art_seed,
-                        },
-                    );
+                    let linfo = ctx.make_lock_info(trep, &sess, sess.pass_len(), 0);
+                    paint_lock_card(rt, ctx.lock_card, linfo);
                 }
                 SessionUiAction::PopPassByte => {
                     let _ = lease.pop_byte();
-                    paint_lock_card(
-                        rt,
-                        lock_card,
-                        LockViewInfo {
-                            tpm_aem_verified: trep.aem_verified,
-                            tpm_crb_ready: trep.crb_ready,
-                            session_gen: sess.session_gen(),
-                            pass_len: sess.pass_len(),
-                            banner: lock_banner,
-                            art_seed,
-                        },
-                    );
+                    let linfo = ctx.make_lock_info(trep, &sess, sess.pass_len(), 0);
+                    paint_lock_card(rt, ctx.lock_card, linfo);
                 }
                 SessionUiAction::VerifyPassphrase => {
                     let ok = lease.verify_sha256_padded_ct(&PROD_EXPECTED_AUTH_DIGEST);
                     lease.scrub_now();
                     match sess.on_auth_result(ok) {
                         SessionUiAction::EnterUnlockedStudio => {
-                            lock_banner = LockBanner::Ready;
-                            shell_len = 0;
-                            focus = FocusPane::WorkShell;
-                            layout = LayoutPreset::Balanced;
-                            comp_health = CompositorHealthState::new_healthy();
-                            last_run_err = false;
-                            session_vmk = crate::vault_fs_v2::derive_session_vmk(&PROD_EXPECTED_AUTH_DIGEST);
+                            ctx.lock_banner = LockBanner::Ready;
+                            ctx.clear_cmd_buf();
+                            ctx.focus = FocusPane::WorkShell;
+                            ctx.layout = LayoutPreset::Balanced;
+                            ctx.comp_health = CompositorHealthState::new_healthy();
+                            ctx.last_run_err = false;
+                            ctx.session_vmk = crate::vault_fs_v2::derive_session_vmk(&PROD_EXPECTED_AUTH_DIGEST);
                             init_prod_editor_and_jit();
-                            aux = aux_ps2::AuxState::new(sw as u16, sh as u16);
-                            cursor_pos = None;
+                            ctx.aux = aux_ps2::AuxState::new(ctx.sw as u16, ctx.sh as u16);
+                            ctx.cursor_pos = None;
                             rt.set_prod_session_aux(true);
-                            let _ = refresh_r3_viewport_tile(rt, theme, false, &mut comp_health);
-                            let hwm = kernel_hal::paging::kstack_high_water();
-                            let winfo = WorkViewInfo {
-                                theme,
-                                layout,
-                                motion,
-                                focus,
-                                last_run_err,
-                                tpm_aem_verified: trep.aem_verified,
-                                tpm_crb_ready: trep.crb_ready,
-                                vtd_units: rt.vtd_report().units,
-                                session_gen: sess.session_gen(),
-                                kstack_hwm: hwm,
-                            };
-                            shell_log.seed_boot_receipts(winfo);
+                            let _ = refresh_r3_viewport_tile(rt, ctx.theme, false, &mut ctx.comp_health);
+                            let winfo = ctx.make_winfo(rt, trep, &sess);
+                            PROD_SHELL_LOG.with(|lslot| {
+                                if let Some(sl) = lslot.as_mut() {
+                                    sl.seed_boot_receipts(winfo);
+                                }
+                            });
                             if sess.can_present_studio_rect(ws_rect) {
-                                paint_workstation_from_cell(rt, winfo, &shell_log, &shell_cmd[..shell_len], cursor_pos);
+                                paint_workstation_from_cell(rt, winfo, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
                             }
                             log_str("PROD_SESSION: UNLOCKED gen=");
                             log_dec(sess.session_gen());
                             log_str("\n");
                         }
                         SessionUiAction::ShowAuthReject => {
-                            lock_banner = LockBanner::WrongPass(sess.failed_attempts());
-                            paint_lock_card(
-                                rt,
-                                lock_card,
-                                LockViewInfo {
-                                    tpm_aem_verified: trep.aem_verified,
-                                    tpm_crb_ready: trep.crb_ready,
-                                    session_gen: sess.session_gen(),
-                                    pass_len: 0,
-                                    banner: lock_banner,
-                                    art_seed,
-                                },
-                            );
+                            ctx.lock_banner = LockBanner::WrongPass(sess.failed_attempts());
+                            let linfo = ctx.make_lock_info(trep, &sess, 0, 0);
+                            paint_lock_card(rt, ctx.lock_card, linfo);
                             log_str("PROD_SESSION: AUTH_REJECT fails=");
                             log_dec(sess.failed_attempts() as u64);
                             log_str("\n");
                         }
                         SessionUiAction::EnterSealedHalt => {
                             rt.set_prod_session_aux(false);
-                            cursor_pos = None;
+                            ctx.cursor_pos = None;
                             hal_scrub_all_secret_cells();
-                            lock_banner = LockBanner::SealedHalt;
-                            paint_lock_card(
-                                rt,
-                                lock_card,
-                                LockViewInfo {
-                                    tpm_aem_verified: trep.aem_verified,
-                                    tpm_crb_ready: trep.crb_ready,
-                                    session_gen: sess.session_gen(),
-                                    pass_len: 0,
-                                    banner: lock_banner,
-                                    art_seed,
-                                },
-                            );
+                            ctx.lock_banner = LockBanner::SealedHalt;
+                            let linfo = ctx.make_lock_info(trep, &sess, 0, 0);
+                            paint_lock_card(rt, ctx.lock_card, linfo);
                             log_str("PROD_SESSION: SEALED_HALT\n");
                         }
                         _ => {}
                     }
                 }
                 SessionUiAction::RepaintStudioWorkspace(ch) => {
-                    if ch == UNLOCKED_KEY_TAB {
-                        focus = match focus {
-                            FocusPane::WorkShell => FocusPane::Editor,
-                            FocusPane::Editor => FocusPane::WorkShell,
+                    if ch == UNLOCKED_KEY_TAB || (ch == UNLOCKED_KEY_ESC && ctx.focus != FocusPane::WorkShell) {
+                        ctx.focus = if ch == UNLOCKED_KEY_ESC || ctx.focus == FocusPane::Editor {
+                            FocusPane::WorkShell
+                        } else {
+                            FocusPane::Editor
                         };
                         if sess.can_present_studio_rect(ws_rect) {
-                            paint_editor_from_cell(rt, theme, layout, focus, cursor_pos);
-                            paint_shell_body(rt, theme, layout, focus, last_run_err, &shell_log, &shell_cmd[..shell_len], cursor_pos);
+                            paint_editor_from_cell(rt, ctx.theme, ctx.layout, ctx.focus, ctx.cursor_pos);
+                            paint_shell_from_cell(rt, ctx.theme, ctx.layout, ctx.focus, ctx.last_run_err, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
                         }
-                        match focus {
+                        match ctx.focus {
                             FocusPane::Editor => log_str("PROD_SESSION: FOCUS pane=editor\n"),
                             FocusPane::WorkShell => log_str("PROD_SESSION: FOCUS pane=shell\n"),
                         }
                     } else if ch == UNLOCKED_KEY_ESC {
-                        if focus != FocusPane::WorkShell {
-                            focus = FocusPane::WorkShell;
-                            if sess.can_present_studio_rect(ws_rect) {
-                                paint_editor_from_cell(rt, theme, layout, focus, cursor_pos);
-                                paint_shell_body(rt, theme, layout, focus, last_run_err, &shell_log, &shell_cmd[..shell_len], cursor_pos);
-                            }
-                            log_str("PROD_SESSION: FOCUS pane=shell\n");
-                        }
+                        // Already on WorkShell
                     } else if ch == UNLOCKED_KEY_CTRL_R {
-                        last_run_err = trigger_r3_run_and_disp(
+                        ctx.last_run_err = trigger_r3_run_and_disp(
                             rt,
-                            theme,
-                            layout,
-                            focus,
-                            &mut comp_health,
-                            &mut shell_log,
-                            &shell_cmd[..shell_len],
-                            cursor_pos,
+                            ctx.theme,
+                            ctx.layout,
+                            ctx.focus,
+                            &mut ctx.comp_health,
+                            &ctx.shell_cmd[..ctx.shell_len],
+                            ctx.cursor_pos,
                             sess.can_present_studio_rect(ws_rect),
                         );
-                    } else if focus == FocusPane::Editor {
-                        PROD_EDIT_BUF.with(|slot| {
-                            if let Some(edit) = slot.as_mut() {
-                                match ch {
-                                    UNLOCKED_KEY_UP => edit.move_up(),
-                                    UNLOCKED_KEY_DOWN => edit.move_down(),
-                                    UNLOCKED_KEY_LEFT => edit.move_left(),
-                                    UNLOCKED_KEY_RIGHT => edit.move_right(),
-                                    UNLOCKED_KEY_HOME => edit.move_home(),
-                                    UNLOCKED_KEY_END => edit.move_end(),
-                                    UNLOCKED_KEY_DELETE => edit.delete_char(),
-                                    8u8 => edit.backspace(),
-                                    13u8 => edit.newline(),
-                                    0x20u8..=0x7Eu8 => edit.insert_char(ch),
-                                    _ => {}
-                                }
-                            }
-                        });
+                    } else if ctx.focus == FocusPane::Editor {
+                        handle_editor_key_edit(ch);
                         if sess.can_present_studio_rect(ws_rect) {
-                            paint_editor_from_cell(rt, theme, layout, focus, cursor_pos);
+                            paint_editor_from_cell(rt, ctx.theme, ctx.layout, ctx.focus, ctx.cursor_pos);
                         }
                     } else if ch == 8u8 {
-                        if shell_len > 0 {
-                            shell_len -= 1;
-                            shell_cmd[shell_len] = 0;
+                        if ctx.shell_len > 0 {
+                            ctx.shell_len -= 1;
+                            ctx.shell_cmd[ctx.shell_len] = 0;
                         }
                         if sess.can_present_studio_rect(ws_rect) {
-                            paint_shell_prompt_line(rt, theme, layout, &shell_cmd[..shell_len], cursor_pos);
+                            paint_shell_prompt_line(rt, ctx.theme, ctx.layout, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
                         }
                     } else if ch == 13u8 {
-                        let cmd = &shell_cmd[..shell_len];
-                        let mut full_repaint = false;
-                        let mut repaint_editor = false;
-                        let mut repaint_vp = false;
-                        let mut theme_logged: Option<&'static str> = None;
-                        let mut focus_logged: Option<&'static str> = None;
-                        let mut r3_logged: Option<Result<crate::r3_jit_v2::R3RunReceipt, crate::r3_jit_v2::R3CompileErr>> = None;
-                        let mut vault_logged: Option<VaultLogEvent> = None;
-                        let mut wm_logged: Option<crate::r3_services_v2::WmProposalReceipt> = None;
-                        let mut ai_logged: Option<crate::r3_services_v2::AiClerkReceipt> = None;
-                        let mut disp_fault_logged: Option<crate::r3_disp_v2::R3Dom5FaultReceipt> = None;
-                        let mut disp_recov_logged: Option<u64> = None;
-                        let mut do_lock = false;
-                        let mut do_reboot = false;
-                        if !cmd.is_empty() {
-                            shell_log.push_prompt_cmd(cmd);
-                            if cmd == b"help" {
-                                shell_log.push(COL_IVORY, b"cmds: run | ask | layout [bal|ed|vp] | disp crash|recover");
-                                shell_log.push(COL_AMBER, b"more: save/load/ls/new/rm | edit | status | theme | lock");
-                            } else if cmd == b"run" || (cmd.len() > 4 && cmd.starts_with(b"run ")) {
-                                let r3_res = execute_live_r3_run(rt, &mut shell_log);
-                                last_run_err = r3_res.is_err();
-                                if !last_run_err {
-                                    let _ = refresh_r3_viewport_tile(rt, theme, true, &mut comp_health);
-                                    repaint_vp = true;
-                                }
-                                repaint_editor = true;
-                                r3_logged = Some(r3_res);
-                            } else if cmd == b"disp crash" {
-                                let res = execute_disp_crash_cmd(rt, &mut comp_health, &mut shell_log);
-                                last_run_err = true;
-                                repaint_vp = true;
-                                disp_fault_logged = res;
-                            } else if cmd == b"disp recover" {
-                                let res = execute_disp_recover_cmd(rt, theme, &mut comp_health, &mut shell_log);
-                                last_run_err = res.is_none();
-                                repaint_vp = true;
-                                disp_recov_logged = res;
-                            } else if cmd == b"disp" || cmd == b"disp status" {
-                                let mut dbuf = [0u8; 48];
-                                let pfx: &[u8] = if comp_health.is_faulted() {
-                                    b"FAULT Dom5 quarantined | gen="
-                                } else {
-                                    b"PASS  Dom5 healthy (64x14) | gen="
-                                };
-                                let dlen = build_pill_u64(pfx, comp_health.compositor_gen(), b" | 0-copy", &mut dbuf);
-                                shell_log.push(
-                                    if comp_health.is_faulted() { crate::surface_v2::COL_REJECT_BG } else { COL_SAGE },
-                                    &dbuf[..dlen],
-                                );
-                            } else if let Some(arg) = parse_vault_cmd_arg(cmd, b"ask") {
-                                let res = execute_ai_clerk_cmd(rt, arg, &mut shell_log);
-                                last_run_err = res.is_none();
-                                ai_logged = res;
-                            } else if let Some(arg) = parse_vault_cmd_arg(cmd, b"layout") {
-                                let target = if arg == b"balanced" || arg == b"bal" || arg == b"0" {
-                                    Some(LayoutPreset::Balanced)
-                                } else if arg == b"editor" || arg == b"ed" || arg == b"1" {
-                                    Some(LayoutPreset::WideEditor)
-                                } else if arg == b"viewport" || arg == b"vp" || arg == b"2" {
-                                    Some(LayoutPreset::WideViewport)
-                                } else {
-                                    None
-                                };
-                                let res = execute_wm_layout_cmd(rt, &mut layout, target, &mut shell_log);
-                                last_run_err = res.is_none();
-                                if res.is_some() {
-                                    full_repaint = true;
-                                }
-                                wm_logged = res;
-                            } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"save") {
-                                let vev = execute_vault_save_cmd(rt, &session_vmk, fname, &mut shell_log);
-                                last_run_err = matches!(vev, VaultLogEvent::Err(_));
-                                repaint_editor = true;
-                                vault_logged = Some(vev);
-                            } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"load") {
-                                let vev = execute_vault_load_cmd(rt, &session_vmk, fname, &mut shell_log);
-                                last_run_err = matches!(vev, VaultLogEvent::Err(_));
-                                repaint_editor = true;
-                                vault_logged = Some(vev);
-                            } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"rm") {
-                                let vev = execute_vault_rm_cmd(rt, &session_vmk, fname, &mut shell_log);
-                                last_run_err = matches!(vev, VaultLogEvent::Err(_));
-                                vault_logged = Some(vev);
-                            } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"new") {
-                                if !crate::vault_fs_v2::validate_filename(fname) {
-                                    shell_log.push(crate::surface_v2::COL_REJECT_BG, b"ERR   new: bad filename (use a-z 0-9 . _ -, <=20B)");
-                                    last_run_err = true;
-                                } else {
-                                    PROD_EDIT_BUF.with(|slot| {
-                                        if let Some(edit) = slot.as_mut() {
-                                            edit.new_template(fname);
-                                        }
-                                    });
-                                    focus = FocusPane::Editor;
-                                    last_run_err = false;
-                                    let mut nl = [0u8; crate::surface_v2::SHELL_LINE_CAP];
-                                    let mut np = 0usize;
-                                    crate::r3_jit_v2::append_bytes(&mut nl, &mut np, b"OK    new buffer ");
-                                    crate::r3_jit_v2::append_bytes(&mut nl, &mut np, fname);
-                                    crate::r3_jit_v2::append_bytes(&mut nl, &mut np, b" (Ctrl+R run, save)");
-                                    shell_log.push(COL_SAGE, &nl[..np]);
-                                    repaint_editor = true;
-                                    focus_logged = Some("PROD_SESSION: FOCUS pane=editor\n");
-                                }
-                            } else if cmd == b"ls" {
-                                let vev = execute_vault_ls_cmd(rt, &session_vmk, &mut shell_log);
-                                last_run_err = matches!(vev, VaultLogEvent::Err(_));
-                                vault_logged = Some(vev);
-                            } else if cmd == b"edit" {
-                                focus = FocusPane::Editor;
-                                shell_log.push(COL_SAGE, b"OK    focus -> editor (arrows edit, Ctrl+R run)");
-                                repaint_editor = true;
-                                focus_logged = Some("PROD_SESSION: FOCUS pane=editor\n");
-                            } else if cmd == b"reset" {
-                                init_prod_editor_and_jit();
-                                let _ = refresh_r3_viewport_tile(rt, theme, false, &mut comp_health);
-                                last_run_err = false;
-                                shell_log.push(COL_SAGE, b"OK    engine.block reset to default Ring-3 kernel");
-                                repaint_editor = true;
-                                repaint_vp = true;
-                            } else if cmd == b"status" {
-                                let hwm = kernel_hal::paging::kstack_high_water();
-                                shell_log.push(COL_SAGE, b"PASS  Verus 72/72 (4893) | Z3 QF_BV 16/16");
-                                let mut kbuf = [0u8; 48];
-                                let klen = build_pill_u64(b"PASS  KSTACK ", hwm, b" B | 6 Ring-3 KPTI domains", &mut kbuf);
-                                shell_log.push(COL_SAGE, &kbuf[..klen]);
-                            } else if cmd == b"clear" {
-                                shell_log.clear();
-                            } else if cmd == b"motion off" {
-                                motion = MotionMode::Off;
-                                shell_log.push(COL_SAGE, b"OK    motion=off (instant 1-frame snap)");
-                            } else if cmd == b"motion smooth" {
-                                motion = MotionMode::Smooth;
-                                shell_log.push(COL_SAGE, b"OK    motion=smooth (Q16 critically damped)");
-                            } else if cmd == b"theme obsidian" || cmd == b"theme 0" {
-                                theme = ThemeId::Obsidian;
-                                shell_log.push(COL_SAGE, b"OK    theme=obsidian (Leica dark brushed metal)");
-                                theme_logged = Some("PROD_SESSION: THEME name=obsidian\n");
-                                let _ = refresh_r3_viewport_tile(rt, theme, false, &mut comp_health);
-                                full_repaint = true;
-                            } else if cmd == b"theme rain" || cmd == b"theme 1" {
-                                theme = ThemeId::Rain;
-                                shell_log.push(COL_SAGE, b"OK    theme=rain (Heavy Rain storm-glass optics)");
-                                theme_logged = Some("PROD_SESSION: THEME name=rain\n");
-                                let _ = refresh_r3_viewport_tile(rt, theme, false, &mut comp_health);
-                                full_repaint = true;
-                            } else if cmd == b"theme deadspace" || cmd == b"theme 2" {
-                                theme = ThemeId::DeadSpace;
-                                shell_log.push(COL_SAGE, b"OK    theme=deadspace (RIG crimson steel)");
-                                theme_logged = Some("PROD_SESSION: THEME name=deadspace\n");
-                                let _ = refresh_r3_viewport_tile(rt, theme, false, &mut comp_health);
-                                full_repaint = true;
-                            } else if cmd == b"lock" {
-                                do_lock = true;
-                            } else if cmd == b"reboot" {
-                                do_reboot = true;
-                            } else {
-                                shell_log.push(COL_DIM, b"unknown cmd (try: run, ask, layout, edit, theme, help)");
+                        match handle_workshell_enter(rt, trep, &sess, &mut ctx, ws_rect) {
+                            ShellPostAction::None => {}
+                            ShellPostAction::Lock => {
+                                perform_session_lock_barrier(rt, trep, &mut sess, &mut lease, &mut ctx, origin);
                             }
-                        }
-                        let mut z = 0usize;
-                        while z < shell_cmd.len() {
-                            shell_cmd[z] = 0;
-                            z += 1;
-                        }
-                        shell_len = 0;
-                        if do_reboot {
-                            rt.set_prod_session_aux(false);
-                            cursor_pos = None;
-                            lease.scrub_now();
-                            drop(lease);
-                            shell_log.clear();
-                            explicit_zero_slice(&mut session_vmk);
-                            scrub_prod_editor_and_jit(rt);
-                            hal_scrub_all_secret_cells();
-                            rt.drain_and_restore_prod_keyboard();
-                            let hwm = kernel_hal::paging::kstack_high_water();
-                            log_str("PROD_SESSION: REBOOT_CLEAN gen=");
-                            log_dec(sess.session_gen());
-                            log_str(" kstack=");
-                            log_dec(hwm);
-                            log_str("\n");
-                            cold_reboot_or_shutdown();
-                        } else if do_lock {
-                            rt.set_prod_session_aux(false);
-                            aux = aux_ps2::AuxState::new(sw as u16, sh as u16);
-                            cursor_pos = None;
-                            layout = LayoutPreset::Balanced;
-                            comp_health = CompositorHealthState::new_healthy();
-                            lease.scrub_now();
-                            shell_log.clear();
-                            explicit_zero_slice(&mut session_vmk);
-                            scrub_prod_editor_and_jit(rt);
-                            focus = FocusPane::WorkShell;
-                            last_run_err = false;
-                            let gen_now = sess.session_gen();
-                            let receipt = match rt.execute_prod_super_l_lock_barrier(gen_now, WORKSPACE_WIPE_COLOR) {
-                                Some(r) => r,
-                                None => halt_with_fatal("FATAL: live lock cmd barrier failed\n"),
-                            };
-                            if sess.on_physical_super_l(origin, receipt) {
-                                lock_banner = LockBanner::RelockedSuperL;
-                                paint_lock_screen(
-                                    rt,
-                                    lock_card,
-                                    LockViewInfo {
-                                        tpm_aem_verified: trep.aem_verified,
-                                        tpm_crb_ready: trep.crb_ready,
-                                        session_gen: sess.session_gen(),
-                                        pass_len: 0,
-                                        banner: lock_banner,
-                                        art_seed: art_seed.wrapping_add(sess.session_gen() as u32),
-                                    },
-                                    theme,
-                                );
-                                log_str("PROD_SESSION: SUPER_L_RELOCKED gen=");
-                                log_dec(sess.session_gen());
-                                log_str("\n");
-                            }
-                        } else if sess.can_present_studio_rect(ws_rect) {
-                            if full_repaint {
-                                let hwm = kernel_hal::paging::kstack_high_water();
-                                paint_workstation_from_cell(
-                                    rt,
-                                    WorkViewInfo {
-                                        theme,
-                                        layout,
-                                        motion,
-                                        focus,
-                                        last_run_err,
-                                        tpm_aem_verified: trep.aem_verified,
-                                        tpm_crb_ready: trep.crb_ready,
-                                        vtd_units: rt.vtd_report().units,
-                                        session_gen: sess.session_gen(),
-                                        kstack_hwm: hwm,
-                                    },
-                                    &shell_log,
-                                    &shell_cmd[..shell_len],
-                                    cursor_pos,
-                                );
-                                if let Some(msg) = theme_logged {
-                                    log_str(msg);
-                                }
-                                if let Some(ref wrec) = wm_logged {
-                                    log_wm_receipt(wrec);
-                                }
-                            } else {
-                                if repaint_editor {
-                                    paint_editor_from_cell(rt, theme, layout, focus, cursor_pos);
-                                }
-                                if repaint_vp {
-                                    paint_viewport_from_cell(rt, theme, layout, cursor_pos);
-                                }
-                                paint_shell_body(rt, theme, layout, focus, last_run_err, &shell_log, &shell_cmd[..shell_len], cursor_pos);
-                                if let Some(msg) = focus_logged {
-                                    log_str(msg);
-                                }
-                                if let Some(ref r3_res) = r3_logged {
-                                    log_r3_run_result(r3_res);
-                                }
-                                if let Some(ref vev) = vault_logged {
-                                    log_vault_event(vev);
-                                }
-                                if let Some(ref arec) = ai_logged {
-                                    log_ai_receipt(arec);
-                                }
-                                if let Some(ref frec) = disp_fault_logged {
-                                    log_disp_fault_receipt(frec);
-                                }
-                                if let Some(rgen) = disp_recov_logged {
-                                    log_str("PROD_R3_DISP: RECOVERED dom=5 gen=");
-                                    log_dec(rgen);
-                                    log_str("\n");
-                                }
+                            ShellPostAction::Reboot => {
+                                perform_session_clean_reboot(rt, &sess, lease, &mut ctx);
                             }
                         }
                     } else if ch >= 0x20u8 && ch <= 0x7Eu8 {
-                        if shell_len < shell_cmd.len() {
-                            shell_cmd[shell_len] = ch;
-                            shell_len += 1;
+                        if ctx.shell_len < ctx.shell_cmd.len() {
+                            ctx.shell_cmd[ctx.shell_len] = ch;
+                            ctx.shell_len += 1;
                         }
                         if sess.can_present_studio_rect(ws_rect) {
-                            paint_shell_prompt_line(rt, theme, layout, &shell_cmd[..shell_len], cursor_pos);
+                            paint_shell_prompt_line(rt, ctx.theme, ctx.layout, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
                         }
                     }
                     log_str("PROD_SESSION: WORKSPACE_KEY draws=");

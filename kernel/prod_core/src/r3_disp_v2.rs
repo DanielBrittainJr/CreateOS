@@ -116,12 +116,14 @@ impl TinyEmit {
     fn new() -> Self {
         Self { buf: [0u8; 256], len: 0 }
     }
+    #[inline(never)]
     fn b(&mut self, v: u8) {
         if self.len < 256 {
             self.buf[self.len] = v;
             self.len += 1;
         }
     }
+    #[inline(never)]
     fn s(&mut self, xs: &[u8]) {
         let mut i = 0usize;
         while i < xs.len() {
@@ -129,22 +131,27 @@ impl TinyEmit {
             i += 1;
         }
     }
+    #[inline(never)]
     fn u32_le(&mut self, v: u32) {
         self.s(&v.to_le_bytes());
     }
+    #[inline(never)]
     fn u64_le(&mut self, v: u64) {
         self.s(&v.to_le_bytes());
     }
+    #[inline(never)]
     fn jcc_placeholder(&mut self, op: u8) -> usize {
         self.b(op);
         let pos = self.len;
         self.b(0);
         pos
     }
+    #[inline(never)]
     fn patch_rel8(&mut self, slot: usize, target: usize) {
         let rel = (target as isize) - ((slot + 1) as isize);
         self.buf[slot] = (rel as i8) as u8;
     }
+    #[inline(never)]
     fn emit_jl_rel32(&mut self, target: usize) {
         self.s(&[0x0F, 0x8C]);
         let rel = (target as isize) - ((self.len + 4) as isize);

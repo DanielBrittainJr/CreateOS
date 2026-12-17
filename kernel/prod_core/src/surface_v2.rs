@@ -1257,6 +1257,19 @@ fn eval_viewport_pixel(
 }
 
 #[inline(never)]
+fn pane_hdr_pixel(lx: usize, ly: usize, w: usize, hdr_h: usize, pal: ThemePalette, seed: u32) -> u32 {
+    if ly == hdr_h - 1 {
+        return pal.border;
+    }
+    if pal.rivets && (ly == 16 || ly == 17) && ((lx == 5 || lx == 6) || (lx + 6 == w || lx + 7 == w)) {
+        return pal.spec;
+    }
+    let base_h = lerp_rgb(pal.hdr_top, pal.hdr_bot, ((ly * 256) / hdr_h) as u32);
+    let brush = (((hash2d(ly as u32, (lx >> 4) as u32, seed) & 3) as i32) - 1) * pal.brushed_amp;
+    add_rgb(base_h, brush, brush, brush)
+}
+
+#[inline(never)]
 fn fill_editor_span(
     strip: &mut [u32],
     x0: usize,
@@ -1284,13 +1297,8 @@ fn fill_editor_span(
             } else if ly == left.h - 1 || lx == 0 || lx == left.w - 1 {
                 ed_bd
             } else if ly < hdr_h {
-                let base_h = lerp_rgb(pal.hdr_top, pal.hdr_bot, ((ly * 256) / hdr_h) as u32);
-                let brush = (((hash2d(ly as u32, (lx >> 4) as u32, 0x4D37) & 3) as i32) - 1) * pal.brushed_amp;
-                let hdr_base = add_rgb(base_h, brush, brush, brush);
                 if ly <= 2 && lx >= 10 && lx < 226 {
                     pal.accent
-                } else if ly == hdr_h - 1 {
-                    pal.border
                 } else if lx >= left.w.saturating_sub(run_pill_w + 12)
                     && lx < left.w.saturating_sub(12)
                     && ly >= 6
@@ -1301,13 +1309,8 @@ fn fill_editor_span(
                         || lx == left.w.saturating_sub(run_pill_w + 12)
                         || lx == left.w.saturating_sub(13);
                     if pe { pal.pill_bd } else { pal.pill_bg }
-                } else if pal.rivets
-                    && (ly == 16 || ly == 17)
-                    && ((lx == 5 || lx == 6) || (lx + 6 == left.w || lx + 7 == left.w))
-                {
-                    pal.spec
                 } else {
-                    hdr_base
+                    pane_hdr_pixel(lx, ly, left.w, hdr_h, pal, 0x4D37)
                 }
             } else if ly >= left.h.saturating_sub(28) {
                 if ly == left.h.saturating_sub(28) { pal.border } else { pal.status_bg }
@@ -1421,18 +1424,7 @@ fn fill_shell_span(
             } else if ly == shell.h - 1 || lx == 0 || lx == shell.w - 1 {
                 sh_bd
             } else if ly < hdr_h {
-                let base_h = lerp_rgb(pal.hdr_top, pal.hdr_bot, ((ly * 256) / hdr_h) as u32);
-                let brush = (((hash2d(ly as u32, (lx >> 4) as u32, 0x4D3B) & 3) as i32) - 1) * pal.brushed_amp;
-                if ly == hdr_h - 1 {
-                    pal.border
-                } else if pal.rivets
-                    && (ly == 16 || ly == 17)
-                    && ((lx == 5 || lx == 6) || (lx + 6 == shell.w || lx + 7 == shell.w))
-                {
-                    pal.spec
-                } else {
-                    add_rgb(base_h, brush, brush, brush)
-                }
+                pane_hdr_pixel(lx, ly, shell.w, hdr_h, pal, 0x4D3B)
             } else {
                 pal.shell_bg
             };
@@ -1661,20 +1653,11 @@ fn fill_viewport_span(
             } else if ly == vp.h - 1 || lx == 0 || lx == vp.w - 1 {
                 pal.border
             } else if ly < hdr_h {
-                let base_h = lerp_rgb(pal.hdr_top, pal.hdr_bot, ((ly * 256) / hdr_h) as u32);
-                let brush = (((hash2d(ly as u32, (lx >> 4) as u32, 0x4D39) & 3) as i32) - 1) * pal.brushed_amp;
-                if ly == hdr_h - 1 {
-                    pal.border
-                } else if show_wm_pill && lx >= wm_px0 && lx < wm_px1 && ly >= 6 && ly < hdr_h - 6 {
+                if show_wm_pill && lx >= wm_px0 && lx < wm_px1 && ly >= 6 && ly < hdr_h - 6 {
                     let pe = ly == 6 || ly == hdr_h - 7 || lx == wm_px0 || lx + 1 == wm_px1;
                     if pe { pal.pill_bd } else { pal.pill_bg }
-                } else if pal.rivets
-                    && (ly == 16 || ly == 17)
-                    && ((lx == 5 || lx == 6) || (lx + 6 == vp.w || lx + 7 == vp.w))
-                {
-                    pal.spec
                 } else {
-                    add_rgb(base_h, brush, brush, brush)
+                    pane_hdr_pixel(lx, ly, vp.w, hdr_h, pal, 0x4D39)
                 }
             } else {
                 let mut c = eval_viewport_pixel(lx, ly - hdr_h, vp.w, vp.h - hdr_h, theme, vp_drops);

@@ -824,8 +824,69 @@ pub proof fn theorem_file_cow_preserves_active_bank(
     theorem_file_slots_pairwise_disjoint(first_lba, nlb4k, slot, old_bank, slot, new_bank);
 }
 
+pub const VAULT_MAX_NAME_LEN: usize = 20usize;
+
+pub open spec fn spec_valid_vault_name_byte(b: u8) -> bool {
+    (b >= 0x61u8 && b <= 0x7Au8)
+        || (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x30u8 && b <= 0x39u8)
+        || b == 0x2Eu8
+        || b == 0x5Fu8
+        || b == 0x2Du8
+}
+
+pub open spec fn spec_valid_vault_filename(s: Seq<u8>) -> bool {
+    &&& 1 <= s.len() <= VAULT_MAX_NAME_LEN as int
+    &&& !(s.len() == 1 && s[0] == 0x2Eu8)
+    &&& !(s.len() == 2 && s[0] == 0x2Eu8 && s[1] == 0x2Eu8)
+    &&& forall|i: int| 0 <= i < s.len() ==> spec_valid_vault_name_byte(s[i])
+}
+
+/// Phase 12B Verus-proved Vault filename validator (replaces unproved `SafeCore` parser):
+/// enforces `1..=20` ASCII bytes strictly in `[a-zA-Z0-9._-]`, forbidding `/`, `\`, NUL, `.`, and `..`.
+#[inline(never)]
+pub fn validate_vault_filename_pure(name: &[u8]) -> (ok: bool)
+    ensures
+        ok == spec_valid_vault_filename(name@),
+        ok ==> (forall|i: int| 0 <= i < name@.len() ==> (name@[i] != 0x2Fu8 && name@[i] != 0x5Cu8 && name@[i] != 0u8)),
+{
+    let n = name.len();
+    if n == 0usize || n > VAULT_MAX_NAME_LEN {
+        return false;
+    }
+    if (n == 1usize && name[0] == 0x2Eu8) || (n == 2usize && name[0] == 0x2Eu8 && name[1] == 0x2Eu8) {
+        return false;
+    }
+    let mut i: usize = 0usize;
+    while i < n
+        invariant
+            0 <= i <= n,
+            n == name@.len(),
+            1 <= n <= VAULT_MAX_NAME_LEN,
+            forall|k: int| 0 <= k < i as int ==> spec_valid_vault_name_byte(name@[k]),
+        decreases n - i,
+    {
+        let b = name[i];
+        let ok = (b >= 0x61u8 && b <= 0x7Au8)
+            || (b >= 0x41u8 && b <= 0x5Au8)
+            || (b >= 0x30u8 && b <= 0x39u8)
+            || b == 0x2Eu8
+            || b == 0x5Fu8
+            || b == 0x2Du8;
+        if !ok {
+            return false;
+        }
+        i = i + 1usize;
+    }
+    true
+}
+
 pub proof fn lemma_nvme_rw_walled_non_vacuous()
-    ensures !allowed_nvm_opcode(0x80u16) && !allowed_nvm_opcode(0x84u16) && !allowed_nvm_opcode(0x09u16),
+    ensures
+        !allowed_nvm_opcode(0x80u16) && !allowed_nvm_opcode(0x84u16) && !allowed_nvm_opcode(0x09u16),
+        !spec_valid_vault_name_byte(0x2Fu8),
+        !spec_valid_vault_name_byte(0x5Cu8),
+        spec_valid_vault_name_byte(0x61u8),
 {
 }
 

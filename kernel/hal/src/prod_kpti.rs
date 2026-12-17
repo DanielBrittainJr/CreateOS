@@ -645,13 +645,18 @@ pub(crate) unsafe fn verify_prod_dom_zero_pixel_mappings(dom: usize) -> bool {
     true
 }
 
+#[inline(never)]
+pub(crate) fn check_gop_valid(gop: &GopInfo) -> bool {
+    crate::fb::bytes(gop).is_some()
+}
+
 /// Layer-0 `DisplayGate` Clipped Presenter (`y >= 36`, NEVER touches `0..36` `TrustedBar`!):
 /// Validates the destination client rect through frozen Verus `noninterference_lock::admit_ring3_rect`
 /// before blitting a `64x64` preview tile from `Dom 5` (`DisplayServer`)'s committed surface frame
 /// directly to `PAT1=WC` GOP + `sfence()`!
 #[inline(never)]
 pub(crate) unsafe fn present_prod_surface_below_bar(src_dom: usize, gop: GopInfo) -> bool {
-    if src_dom >= MAX_DOMAINS || crate::fb::bytes(&gop).is_none() {
+    if src_dom >= MAX_DOMAINS || !check_gop_valid(&gop) {
         return false;
     }
     let sw = gop.h_res as u16;
@@ -787,7 +792,7 @@ pub(crate) unsafe fn draw_prod_lock_surface_and_bar(
     card: DisplayRect,
     tpm_aem_verified: bool,
 ) -> bool {
-    if crate::fb::bytes(&gop).is_none() || gop.h_res < 640 || gop.v_res < 480 {
+    if !check_gop_valid(&gop) || gop.h_res < 640 || gop.v_res < 480 {
         return false;
     }
     let w = gop.h_res as usize;
@@ -1026,12 +1031,8 @@ pub(crate) unsafe fn finish_and_unmap_prod_surface_ring(dst_words: &mut [u64], c
     }
     let pt3 = ptr::addr_of_mut!(PROD_DOMAIN_PTS[3]);
     let pt5 = ptr::addr_of_mut!(PROD_DOMAIN_PTS[5]);
-    let mut slot = 16usize;
-    while slot < 44 {
-        ptr::write_volatile(ptr::addr_of_mut!((*pt3).usr_pt.0[slot]), 0);
-        ptr::write_volatile(ptr::addr_of_mut!((*pt5).usr_pt.0[slot]), 0);
-        slot += 1;
-    }
+    hal_explicit_zero((*pt3).usr_pt.0.as_mut_ptr().add(16) as *mut u8, 28 * 8);
+    hal_explicit_zero((*pt5).usr_pt.0.as_mut_ptr().add(16) as *mut u8, 28 * 8);
     hal_explicit_zero((*ptr::addr_of_mut!(PROD_SURF_D3[0])).0.as_mut_ptr(), PROD_SURF_RING_PAGES * 4096);
     hal_explicit_zero((*ptr::addr_of_mut!(PROD_SURF_D5[0])).0.as_mut_ptr(), PROD_SURF_RING_PAGES * 4096);
     let cur_cr3 = read_cr3();

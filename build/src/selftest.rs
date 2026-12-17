@@ -147,7 +147,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 107] = [
+const CANARIES: [Canary; 108] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -936,6 +936,11 @@ const CANARIES: [Canary; 107] = [
         name: "P11C-N1", krate: "session_v2", deps: SESSION_V2_DEPS, scope: None,
         target: "validate_multipage_ring_transfer", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("validate_multipage_ring_transfer", "src_dom == 3u8 && dst_dom == 5u8", "src_dom == 3u8 && (dst_dom == 5u8 || dst_dom == 6u8)")],
+    },
+    Canary {
+        name: "P12B-N1", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20"], scope: None,
+        target: "validate_vault_filename_pure", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("validate_vault_filename_pure", "|| b == 0x2Du8;", "|| b == 0x2Du8 || b == 0x2Fu8;")],
     },
 ];
 

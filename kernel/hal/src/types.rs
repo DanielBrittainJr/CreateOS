@@ -1132,7 +1132,7 @@ impl ProdRuntime {
     #[inline(never)]
     pub fn draw_prod_heartbeat(&self) -> bool {
         let g = self.info().gop;
-        if crate::fb::bytes(&g).is_none() {
+        if !crate::prod_kpti::check_gop_valid(&g) {
             return false;
         }
         let w = g.h_res as usize;

@@ -449,26 +449,9 @@ fn unpack_file_page_into_edit(
     Some((lcnt as u8, total_bytes, stored_sha0))
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn validate_filename(name: &[u8]) -> bool {
-    if name.is_empty() || name.len() > VAULT_MAX_NAME {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < name.len() {
-        let b = name[i];
-        let ok = (b >= b'a' && b <= b'z')
-            || (b >= b'A' && b <= b'Z')
-            || (b >= b'0' && b <= b'9')
-            || b == b'.'
-            || b == b'_'
-            || b == b'-';
-        if !ok {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    nvme_rw_walled::validate_vault_filename_pure(name)
 }
 
 fn map_sess_res<T>(sess_res: Option<(Option<Result<T, VaultErr>>, bool)>) -> Result<T, VaultErr> {

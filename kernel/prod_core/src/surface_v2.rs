@@ -324,7 +324,7 @@ impl ShellLog {
     pub fn seed_boot_receipts(&mut self, info: WorkViewInfo) {
         self.clear();
         self.push(COL_IVORY, b"createos$ status --proofs");
-        self.push(COL_SAGE, b"PASS  Verus 72/72 (4896) | Z3 QF_BV 21/21");
+        self.push(COL_SAGE, b"PASS  Verus 72/72 (4899) | Z3 QF_BV 21/21");
         let mut vbuf = [0u8; 48];
         let vlen = build_pill_u64(b"PASS  VT-d units=", info.vtd_units as u64, b" | 6 Ring-3 KPTI domains", &mut vbuf);
         self.push(COL_SAGE, &vbuf[..vlen]);
@@ -415,7 +415,7 @@ fn iabs(v: i32) -> i32 {
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 fn lerp_rgb(a: u32, b: u32, t256: u32) -> u32 {
     let t = if t256 > 256 { 256 } else { t256 };
     let inv = 256 - t;
@@ -425,7 +425,7 @@ fn lerp_rgb(a: u32, b: u32, t256: u32) -> u32 {
     (r << 16) | (g << 8) | bl
 }
 
-#[inline(always)]
+#[inline(never)]
 fn add_rgb(base: u32, dr: i32, dg: i32, db: i32) -> u32 {
     let r = clamp_i32(((base >> 16) & 0xFF) as i32 + dr, 0, 255) as u32;
     let g = clamp_i32(((base >> 8) & 0xFF) as i32 + dg, 0, 255) as u32;
@@ -433,7 +433,7 @@ fn add_rgb(base: u32, dr: i32, dg: i32, db: i32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-#[inline(always)]
+#[inline(never)]
 fn isqrt32(n: u32) -> u32 {
     if n == 0 {
         return 0;
@@ -722,7 +722,7 @@ fn build_glass_drops(sw: usize, sh: usize, card: DisplayRect, seed: u32) -> [Gla
     out
 }
 
-#[inline(always)]
+#[inline(never)]
 fn shade_glass_droplet(base: u32, xi: i32, yi: i32, dr: GlassDrop) -> u32 {
     let dx = xi - dr.cx;
     let dy = yi - dr.cy;
@@ -777,7 +777,7 @@ fn shade_glass_droplet(base: u32, xi: i32, yi: i32, dr: GlassDrop) -> u32 {
     base
 }
 
-#[inline(always)]
+#[inline(never)]
 fn eval_lock_bg_pixel(
     x: usize,
     y: usize,
@@ -1147,7 +1147,7 @@ fn build_vp_drops(vw: usize, vh: usize) -> [GlassDrop; VP_DROPS] {
 }
 
 // Smooth seam-free relativistic Black Hole + theme-adapted optical physics viewport!
-#[inline(always)]
+#[inline(never)]
 fn eval_viewport_pixel(
     lx: usize,
     ly: usize,

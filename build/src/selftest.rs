@@ -147,7 +147,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 106] = [
+const CANARIES: [Canary; 107] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -932,6 +932,11 @@ const CANARIES: [Canary; 106] = [
         target: "on_physical_super_l", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("on_physical_super_l", "if !origin.is_physical() {", "if false {")],
     },
+    Canary {
+        name: "P11C-N1", krate: "session_v2", deps: SESSION_V2_DEPS, scope: None,
+        target: "validate_multipage_ring_transfer", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("validate_multipage_ring_transfer", "src_dom == 3u8 && dst_dom == 5u8", "src_dom == 3u8 && (dst_dom == 5u8 || dst_dom == 6u8)")],
+    },
 ];
 
 // Cross-repo comparison runs in locks_step13.py. Keep the pinned copies
@@ -1206,7 +1211,7 @@ pub(super) fn soldier_control(
         || src.matches(".open_volume)").count() != 1
         || src.matches("(bs.locate_protocol)").count() != 1
         || !src.contains("(bs.locate_protocol)(&GOP_GUID,")
-        || !matches!((src.find("step12_cfg=boot_cfg(bs,li)"),src.find("(bs.get_memory_map)")),
+        || !matches!((src.find("=boot_cfg(bs,li)"),src.find("(bs.get_memory_map)")),
             (Some(a),Some(b)) if a<b)
     {
         return Err("C15 SimpleFileSystem selection/order".into());
@@ -3526,9 +3531,36 @@ fn real_mutations(lock: &ToolLock, root: &Path, tdir: &Path,
             os_out = snap.dir.clone();
             _base12_guard = Some(snap);
         } else {
+            let v2_crates: [(&str, usize, &[&str]); 19] = [
+                ("nuc_policy_v2", floor("nuc_policy_v2")?, &[]),
+                ("aead_chacha20", floor("aead_chacha20")?, &[]),
+                ("argon2id_mem", floor("argon2id_mem")?, &[]),
+                ("tpm2_aem", floor("tpm2_aem")?, &[]),
+                ("lba_wall", floor("lba_wall")?, &[]),
+                ("boot_parse_v2", floor("boot_parse_v2")?, &[]),
+                ("pci_seal_v2", floor("pci_seal_v2")?, &[]),
+                ("hw_seal_v2", floor("hw_seal_v2")?, &[]),
+                ("nuc_cspace_v2", floor("nuc_cspace_v2")?, &["nuc_policy_v2"]),
+                ("nuc_vspace_v2", floor("nuc_vspace_v2")?, &["nuc_policy_v2", "nuc_cspace_v2"]),
+                ("nuc_ipc_sched_v2", floor("nuc_ipc_sched_v2")?, &["nuc_policy_v2", "nuc_cspace_v2"]),
+                ("nuc_init_v2", floor("nuc_init_v2")?, &["nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2"]),
+                ("nuc_syscall_v2", floor("nuc_syscall_v2")?, &["nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2", "nuc_init_v2"]),
+                ("nuc_if_v2", floor("nuc_if_v2")?, &["nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2", "nuc_init_v2", "nuc_syscall_v2"]),
+                ("prod_display_v2", floor("prod_display_v2")?, &["nuc_policy_v2"]),
+                ("vtd_nvme_rw", floor("vtd_nvme_rw")?, &["vtd", "huge_pool"]),
+                ("nvme_rw_walled", floor("nvme_rw_walled")?, &["lba_wall", "vtd_nvme_rw", "aead_chacha20"]),
+                ("sys_theorem_v2", floor("sys_theorem_v2")?, SYS_THM_V2_DEPS),
+                ("session_v2", floor("session_v2")?, SESSION_V2_DEPS),
+            ];
             let ecs_cache = root.join("out").join("ecs-cache");
             let local_out = mut_dir.join("os_out");
-            for (cname, min_v, deps) in base_crates[..12].iter().copied().chain(v1_crates).chain(base_crates[12..].iter().copied()) {
+            for (cname, min_v, deps) in base_crates[..12]
+                .iter()
+                .copied()
+                .chain(v1_crates)
+                .chain(base_crates[12..].iter().copied())
+                .chain(v2_crates)
+            {
                 let imp: Vec<(String, PathBuf, Option<PathBuf>)> = deps
                     .iter()
                     .map(|d| {

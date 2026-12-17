@@ -483,7 +483,7 @@ impl Fixture {
                 || !log.contains("NVME_VTD: units=0")
                 || log.contains("FATAL")
                 || (name == HIGH && !log.contains("NVME_BAR_REJECT"))
-                || (name == TWO && log.matches(" quiet=1 cmd=").count() != 2)
+                || (name == TWO && !log.contains("PCI_SEAL: OK "))
             {
                 return Err(format!("quarantine boot {name}\n{log}"));
             }

@@ -121,6 +121,13 @@ fn slice_prefix(buf: &[u8; MAX_V1_EMIT_BYTES], len: usize) -> (s: &[u8])
     vstd::slice::slice_subrange(buf.as_slice(), 0, len)
 }
 
+fn slice_prefix_dyn(buf: &[u8], len: usize) -> (s: &[u8])
+    requires len <= buf.len(),
+    ensures s@ =~= buf@.subrange(0, len as int),
+{
+    vstd::slice::slice_subrange(buf, 0, len)
+}
+
 // ============================================================================
 // Section 1: Narrow Ring-3 IR v1 Subset Predicate
 // ============================================================================
@@ -882,525 +889,538 @@ use vstd::prelude::*;
 
 verus! {
 
-struct ByteWriter {
-    buf: [u8; MAX_V1_EMIT_BYTES],
-    len: usize,
+spec fn view_bytes(buf: Seq<u8>, len: usize) -> Seq<u8> {
+    buf.subrange(0, len as int)
 }
 
-impl ByteWriter {
-    spec fn view_bytes(self) -> Seq<u8> {
-        self.buf@.subrange(0, self.len as int)
+fn push_byte(buf: &mut [u8], len: &mut usize, b: u8) -> (ok: bool)
+    requires *old(len) <= old(buf).len(),
+    ensures
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        ok <==> *old(len) < old(buf).len(),
+        ok ==> *final(len) == *old(len) + 1
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)).push(b),
+        !ok ==> final(buf)@ =~= old(buf)@ && *final(len) == *old(len),
+{
+    if *len >= buf.len() {
+        return false;
     }
+    let pos = *len;
+    buf[pos] = b;
+    *len = pos + 1;
+    true
+}
 
-    fn new() -> (w: Self)
-        ensures
-            w.len == 0,
-            w.view_bytes() =~= Seq::<u8>::empty(),
-    {
-        ByteWriter {
-            buf: [0u8; MAX_V1_EMIT_BYTES],
-            len: 0,
-        }
+fn push_slice(buf: &mut [u8], len: &mut usize, s: &[u8]) -> (ok: bool)
+    requires *old(len) <= old(buf).len(),
+    ensures
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        ok <==> *old(len) + s.len() <= old(buf).len(),
+        ok ==> *final(len) == *old(len) + s.len()
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + s@,
+{
+    if s.len() > buf.len() - *len {
+        return false;
     }
-
-    fn push_byte(&mut self, b: u8) -> (ok: bool)
-        requires old(self).len <= MAX_V1_EMIT_BYTES,
-        ensures
-            final(self).len <= MAX_V1_EMIT_BYTES,
-            ok <==> old(self).len < MAX_V1_EMIT_BYTES,
-            ok ==> final(self).len == old(self).len + 1
-                && final(self).view_bytes() =~= old(self).view_bytes().push(b),
-            !ok ==> *final(self) == *old(self),
+    let ghost orig = view_bytes(buf@, *len);
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            0 <= i <= s.len(),
+            buf.len() == old(buf).len(),
+            *len <= buf.len(),
+            *len + (s.len() - i) <= buf.len(),
+            *len == *old(len) + i,
+            view_bytes(buf@, *len) =~= orig + s@.subrange(0, i as int),
+        decreases s.len() - i,
     {
-        if self.len >= MAX_V1_EMIT_BYTES {
-            return false;
-        }
-        let pos = self.len;
-        self.buf[pos] = b;
-        self.len = pos + 1;
-        true
-    }
-
-    fn push_slice(&mut self, s: &[u8]) -> (ok: bool)
-        requires old(self).len <= MAX_V1_EMIT_BYTES,
-        ensures
-            final(self).len <= MAX_V1_EMIT_BYTES,
-            ok <==> old(self).len + s.len() <= MAX_V1_EMIT_BYTES,
-            ok ==> final(self).len == old(self).len + s.len()
-                && final(self).view_bytes() =~= old(self).view_bytes() + s@,
-    {
-        if s.len() > MAX_V1_EMIT_BYTES - self.len {
-            return false;
-        }
-        let ghost orig = self.view_bytes();
-        let mut i: usize = 0;
-        while i < s.len()
-            invariant
-                0 <= i <= s.len(),
-                self.len <= MAX_V1_EMIT_BYTES,
-                self.len + (s.len() - i) <= MAX_V1_EMIT_BYTES,
-                self.view_bytes() =~= orig + s@.subrange(0, i as int),
-            decreases s.len() - i,
-        {
-            let pushed = self.push_byte(s[i]);
-            proof {
-                assert(pushed);
-                assert(s@.subrange(0, i as int + 1) =~= s@.subrange(0, i as int).push(s@[i as int]));
-            }
-            i = i + 1;
-        }
+        let pushed = push_byte(buf, len, s[i]);
         proof {
-            assert(s@.subrange(0, s.len() as int) =~= s@);
+            assert(pushed);
+            assert(s@.subrange(0, i as int + 1) =~= s@.subrange(0, i as int).push(s@[i as int]));
         }
-        true
+        i = i + 1;
     }
-
-    fn push_le32(&mut self, v: u32) -> (ok: bool)
-        requires old(self).len <= MAX_V1_EMIT_BYTES,
-        ensures
-            final(self).len <= MAX_V1_EMIT_BYTES,
-            ok <==> old(self).len + 4 <= MAX_V1_EMIT_BYTES,
-            ok ==> final(self).view_bytes() =~= old(self).view_bytes() + spec_le32(v),
-    {
-        let b0 = (v & 0xFFu32) as u8;
-        let b1 = ((v >> 8u32) & 0xFFu32) as u8;
-        let b2 = ((v >> 16u32) & 0xFFu32) as u8;
-        let b3 = ((v >> 24u32) & 0xFFu32) as u8;
-        let arr: [u8; 4] = [b0, b1, b2, b3];
-        self.push_slice(&arr)
+    proof {
+        assert(s@.subrange(0, s.len() as int) =~= s@);
     }
-
-    fn push_le64(&mut self, v: u64) -> (ok: bool)
-        requires old(self).len <= MAX_V1_EMIT_BYTES,
-        ensures
-            final(self).len <= MAX_V1_EMIT_BYTES,
-            ok <==> old(self).len + 8 <= MAX_V1_EMIT_BYTES,
-            ok ==> final(self).view_bytes() =~= old(self).view_bytes() + spec_le64(v),
-    {
-        let arr: [u8; 8] = [
-            (v & 0xFFu64) as u8,
-            ((v >> 8u64) & 0xFFu64) as u8,
-            ((v >> 16u64) & 0xFFu64) as u8,
-            ((v >> 24u64) & 0xFFu64) as u8,
-            ((v >> 32u64) & 0xFFu64) as u8,
-            ((v >> 40u64) & 0xFFu64) as u8,
-            ((v >> 48u64) & 0xFFu64) as u8,
-            ((v >> 56u64) & 0xFFu64) as u8,
-        ];
-        self.push_slice(&arr)
-    }
-}
-
-fn emit_mov_rax_imm64(w: &mut ByteWriter, val: i64) -> (ok: bool)
-    requires old(w).len <= MAX_V1_EMIT_BYTES,
-    ensures
-        final(w).len <= MAX_V1_EMIT_BYTES,
-        ok <==> old(w).len + 10 <= MAX_V1_EMIT_BYTES,
-        ok ==> final(w).len == old(w).len + 10
-            && final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_mov_rax_imm64(val),
-{
-    let ghost orig = w.view_bytes();
-    if !w.push_slice(&[0x48u8, 0xB8u8]) { return false; }
-    if !w.push_le64(val as u64) { return false; }
-    proof { assert(w.view_bytes() =~= orig + spec_emit_mov_rax_imm64(val)); }
     true
 }
 
-fn emit_store_reg(w: &mut ByteWriter, r: u8) -> (ok: bool)
-    requires old(w).len <= MAX_V1_EMIT_BYTES, (r as int) < MAX_REGS,
+fn push_le32(buf: &mut [u8], len: &mut usize, v: u32) -> (ok: bool)
+    requires *old(len) <= old(buf).len(),
     ensures
-        final(w).len <= MAX_V1_EMIT_BYTES,
-        ok <==> old(w).len + 8 <= MAX_V1_EMIT_BYTES,
-        ok ==> final(w).len == old(w).len + 8
-            && final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_store_reg(r),
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        ok <==> *old(len) + 4 <= old(buf).len(),
+        ok ==> *final(len) == *old(len) + 4
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_le32(v),
 {
-    let ghost orig = w.view_bytes();
-    if !w.push_slice(&[0x48u8, 0x89u8, 0x84u8, 0x24u8]) { return false; }
-    if !w.push_le32((r as u32) * 8u32) { return false; }
-    proof { assert(w.view_bytes() =~= orig + spec_emit_store_reg(r)); }
+    let b0 = (v & 0xFFu32) as u8;
+    let b1 = ((v >> 8u32) & 0xFFu32) as u8;
+    let b2 = ((v >> 16u32) & 0xFFu32) as u8;
+    let b3 = ((v >> 24u32) & 0xFFu32) as u8;
+    let arr: [u8; 4] = [b0, b1, b2, b3];
+    push_slice(buf, len, &arr)
+}
+
+fn push_le64(buf: &mut [u8], len: &mut usize, v: u64) -> (ok: bool)
+    requires *old(len) <= old(buf).len(),
+    ensures
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        ok <==> *old(len) + 8 <= old(buf).len(),
+        ok ==> *final(len) == *old(len) + 8
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_le64(v),
+{
+    let arr: [u8; 8] = [
+        (v & 0xFFu64) as u8,
+        ((v >> 8u64) & 0xFFu64) as u8,
+        ((v >> 16u64) & 0xFFu64) as u8,
+        ((v >> 24u64) & 0xFFu64) as u8,
+        ((v >> 32u64) & 0xFFu64) as u8,
+        ((v >> 40u64) & 0xFFu64) as u8,
+        ((v >> 48u64) & 0xFFu64) as u8,
+        ((v >> 56u64) & 0xFFu64) as u8,
+    ];
+    push_slice(buf, len, &arr)
+}
+
+fn emit_mov_rax_imm64(buf: &mut [u8], len: &mut usize, val: i64) -> (ok: bool)
+    requires *old(len) <= old(buf).len(),
+    ensures
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        ok <==> *old(len) + 10 <= old(buf).len(),
+        ok ==> *final(len) == *old(len) + 10
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_mov_rax_imm64(val),
+{
+    let ghost orig = view_bytes(buf@, *len);
+    if !push_slice(buf, len, &[0x48u8, 0xB8u8]) { return false; }
+    if !push_le64(buf, len, val as u64) { return false; }
+    proof { assert(view_bytes(buf@, *len) =~= orig + spec_emit_mov_rax_imm64(val)); }
     true
 }
 
-fn emit_load_reg(w: &mut ByteWriter, r: u8) -> (ok: bool)
-    requires old(w).len <= MAX_V1_EMIT_BYTES, (r as int) < MAX_REGS,
+fn emit_store_reg(buf: &mut [u8], len: &mut usize, r: u8) -> (ok: bool)
+    requires *old(len) <= old(buf).len(), (r as int) < MAX_REGS,
     ensures
-        final(w).len <= MAX_V1_EMIT_BYTES,
-        ok <==> old(w).len + 8 <= MAX_V1_EMIT_BYTES,
-        ok ==> final(w).len == old(w).len + 8
-            && final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_load_reg(r),
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        ok <==> *old(len) + 8 <= old(buf).len(),
+        ok ==> *final(len) == *old(len) + 8
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_store_reg(r),
 {
-    let ghost orig = w.view_bytes();
-    if !w.push_slice(&[0x48u8, 0x8Bu8, 0x84u8, 0x24u8]) { return false; }
-    if !w.push_le32((r as u32) * 8u32) { return false; }
-    proof { assert(w.view_bytes() =~= orig + spec_emit_load_reg(r)); }
+    let ghost orig = view_bytes(buf@, *len);
+    if !push_slice(buf, len, &[0x48u8, 0x89u8, 0x84u8, 0x24u8]) { return false; }
+    if !push_le32(buf, len, (r as u32) * 8u32) { return false; }
+    proof { assert(view_bytes(buf@, *len) =~= orig + spec_emit_store_reg(r)); }
     true
 }
 
-fn emit_load_ctx_ptr(w: &mut ByteWriter, modrm: u8, disp32: u32) -> (ok: bool)
-    requires old(w).len <= MAX_V1_EMIT_BYTES,
+fn emit_load_reg(buf: &mut [u8], len: &mut usize, r: u8) -> (ok: bool)
+    requires *old(len) <= old(buf).len(), (r as int) < MAX_REGS,
     ensures
-        final(w).len <= MAX_V1_EMIT_BYTES,
-        ok <==> old(w).len + 7 <= MAX_V1_EMIT_BYTES,
-        ok ==> final(w).len == old(w).len + 7
-            && final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_load_ctx_ptr(modrm, disp32),
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        ok <==> *old(len) + 8 <= old(buf).len(),
+        ok ==> *final(len) == *old(len) + 8
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_load_reg(r),
 {
-    let ghost orig = w.view_bytes();
-    if !w.push_slice(&[0x4Cu8, 0x8Bu8, modrm]) { return false; }
-    if !w.push_le32(disp32) { return false; }
-    proof { assert(w.view_bytes() =~= orig + spec_emit_load_ctx_ptr(modrm, disp32)); }
+    let ghost orig = view_bytes(buf@, *len);
+    if !push_slice(buf, len, &[0x48u8, 0x8Bu8, 0x84u8, 0x24u8]) { return false; }
+    if !push_le32(buf, len, (r as u32) * 8u32) { return false; }
+    proof { assert(view_bytes(buf@, *len) =~= orig + spec_emit_load_reg(r)); }
     true
 }
 
-fn emit_row_loop_from_slice(w: &mut ByteWriter, body: &[u8]) -> (ok: bool)
-    requires old(w).len <= MAX_V1_EMIT_BYTES, body.len() <= 256,
+fn emit_load_ctx_ptr(buf: &mut [u8], len: &mut usize, modrm: u8, disp32: u32) -> (ok: bool)
+    requires *old(len) <= old(buf).len(),
     ensures
-        final(w).len <= MAX_V1_EMIT_BYTES,
-        ok <==> old(w).len + body.len() + 17 <= MAX_V1_EMIT_BYTES,
-        ok ==> final(w).len == old(w).len + body.len() + 17
-            && final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_row_loop(body@),
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        ok <==> *old(len) + 7 <= old(buf).len(),
+        ok ==> *final(len) == *old(len) + 7
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_load_ctx_ptr(modrm, disp32),
 {
-    let ghost orig = w.view_bytes();
+    let ghost orig = view_bytes(buf@, *len);
+    if !push_slice(buf, len, &[0x4Cu8, 0x8Bu8, modrm]) { return false; }
+    if !push_le32(buf, len, disp32) { return false; }
+    proof { assert(view_bytes(buf@, *len) =~= orig + spec_emit_load_ctx_ptr(modrm, disp32)); }
+    true
+}
+
+fn emit_row_loop_from_slice(buf: &mut [u8], len: &mut usize, body: &[u8]) -> (ok: bool)
+    requires *old(len) <= old(buf).len(), body.len() <= 256,
+    ensures
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        ok <==> *old(len) + body.len() + 17 <= old(buf).len(),
+        ok ==> *final(len) == *old(len) + body.len() + 17
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_row_loop(body@),
+{
+    let ghost orig = view_bytes(buf@, *len);
     let skip_fwd: u32 = (body.len() as u32) + 8u32;
     let back_rel: u32 = (0u32).wrapping_sub((body.len() as u32) + 17u32);
-    if !w.push_slice(&[0x49u8, 0x39u8, 0xD0u8, 0x0Fu8, 0x83u8]) { return false; }
-    if !w.push_le32(skip_fwd) { return false; }
-    if !w.push_slice(body) { return false; }
-    if !w.push_slice(&[0x49u8, 0xFFu8, 0xC0u8, 0xE9u8]) { return false; }
-    if !w.push_le32(back_rel) { return false; }
-    proof { assert(w.view_bytes() =~= orig + spec_emit_row_loop(body@)); }
+    if !push_slice(buf, len, &[0x49u8, 0x39u8, 0xD0u8, 0x0Fu8, 0x83u8]) { return false; }
+    if !push_le32(buf, len, skip_fwd) { return false; }
+    if !push_slice(buf, len, body) { return false; }
+    if !push_slice(buf, len, &[0x49u8, 0xFFu8, 0xC0u8, 0xE9u8]) { return false; }
+    if !push_le32(buf, len, back_rel) { return false; }
+    proof { assert(view_bytes(buf@, *len) =~= orig + spec_emit_row_loop(body@)); }
     true
 }
 
-fn emit_stack_disp32(w: &mut ByteWriter, op: u8, modrm: u8, disp32: u32) -> (ok: bool)
-    requires old(w).len <= MAX_V1_EMIT_BYTES,
+fn emit_stack_disp32(buf: &mut [u8], len: &mut usize, op: u8, modrm: u8, disp32: u32) -> (ok: bool)
+    requires *old(len) <= old(buf).len(),
     ensures
-        final(w).len <= MAX_V1_EMIT_BYTES,
-        ok <==> old(w).len + 8 <= MAX_V1_EMIT_BYTES,
-        ok ==> final(w).len == old(w).len + 8
-            && final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_stack_disp32(op, modrm, disp32),
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        ok <==> *old(len) + 8 <= old(buf).len(),
+        ok ==> *final(len) == *old(len) + 8
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_stack_disp32(op, modrm, disp32),
 {
-    let ghost orig = w.view_bytes();
-    if !w.push_slice(&[0x48u8, op, modrm, 0x24u8]) { return false; }
-    if !w.push_le32(disp32) { return false; }
-    proof { assert(w.view_bytes() =~= orig + spec_emit_stack_disp32(op, modrm, disp32)); }
+    let ghost orig = view_bytes(buf@, *len);
+    if !push_slice(buf, len, &[0x48u8, op, modrm, 0x24u8]) { return false; }
+    if !push_le32(buf, len, disp32) { return false; }
+    proof { assert(view_bytes(buf@, *len) =~= orig + spec_emit_stack_disp32(op, modrm, disp32)); }
     true
 }
 
-fn emit_imul_stack(w: &mut ByteWriter, modrm: u8, disp32: u32) -> (ok: bool)
-    requires old(w).len <= MAX_V1_EMIT_BYTES,
+fn emit_imul_stack(buf: &mut [u8], len: &mut usize, modrm: u8, disp32: u32) -> (ok: bool)
+    requires *old(len) <= old(buf).len(),
     ensures
-        final(w).len <= MAX_V1_EMIT_BYTES,
-        ok <==> old(w).len + 9 <= MAX_V1_EMIT_BYTES,
-        ok ==> final(w).len == old(w).len + 9
-            && final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_imul_stack(modrm, disp32),
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        ok <==> *old(len) + 9 <= old(buf).len(),
+        ok ==> *final(len) == *old(len) + 9
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_imul_stack(modrm, disp32),
 {
-    let ghost orig = w.view_bytes();
-    if !w.push_slice(&[0x48u8, 0x0Fu8, 0xAFu8, modrm, 0x24u8]) { return false; }
-    if !w.push_le32(disp32) { return false; }
-    proof { assert(w.view_bytes() =~= orig + spec_emit_imul_stack(modrm, disp32)); }
+    let ghost orig = view_bytes(buf@, *len);
+    if !push_slice(buf, len, &[0x48u8, 0x0Fu8, 0xAFu8, modrm, 0x24u8]) { return false; }
+    if !push_le32(buf, len, disp32) { return false; }
+    proof { assert(view_bytes(buf@, *len) =~= orig + spec_emit_imul_stack(modrm, disp32)); }
     true
 }
 
-fn emit_q16_part1(bw: &mut ByteWriter) -> (ok: bool)
-    requires old(bw).len <= MAX_V1_EMIT_BYTES,
+fn emit_q16_part1(buf: &mut [u8], len: &mut usize) -> (ok: bool)
+    requires *old(len) <= old(buf).len(),
     ensures
-        final(bw).len <= MAX_V1_EMIT_BYTES,
-        old(bw).len + 35 <= MAX_V1_EMIT_BYTES ==> ok,
-        ok ==> final(bw).len == old(bw).len + 35
-            && final(bw).view_bytes() =~= old(bw).view_bytes() + spec_q16_part1(),
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        *old(len) + 35 <= old(buf).len() ==> ok,
+        ok ==> *final(len) == *old(len) + 35
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_q16_part1(),
 {
-    let ghost orig = bw.view_bytes();
-    if !bw.push_slice(&[0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]) { return false; }
-    if !bw.push_slice(&[0x48u8, 0x89u8, 0xC1u8]) { return false; }
-    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xE1u8, 32u8]) { return false; }
-    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xE9u8, 32u8]) { return false; }
-    if !emit_stack_disp32(bw, 0x89u8, 0x8Cu8, SCRATCH_A0_OFF) { return false; }
-    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xF8u8, 32u8]) { return false; }
-    if !emit_stack_disp32(bw, 0x89u8, 0x84u8, SCRATCH_A1_OFF) { return false; }
+    let ghost orig = view_bytes(buf@, *len);
+    if !push_slice(buf, len, &[0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]) { return false; }
+    if !push_slice(buf, len, &[0x48u8, 0x89u8, 0xC1u8]) { return false; }
+    if !push_slice(buf, len, &[0x48u8, 0xC1u8, 0xE1u8, 32u8]) { return false; }
+    if !push_slice(buf, len, &[0x48u8, 0xC1u8, 0xE9u8, 32u8]) { return false; }
+    if !emit_stack_disp32(buf, len, 0x89u8, 0x8Cu8, SCRATCH_A0_OFF) { return false; }
+    if !push_slice(buf, len, &[0x48u8, 0xC1u8, 0xF8u8, 32u8]) { return false; }
+    if !emit_stack_disp32(buf, len, 0x89u8, 0x84u8, SCRATCH_A1_OFF) { return false; }
     proof {
         reveal(spec_q16_part1);
-        assert(bw.view_bytes() =~= orig + spec_q16_part1());
+        assert(view_bytes(buf@, *len) =~= orig + spec_q16_part1());
     }
     true
 }
 
-fn emit_q16_part2(bw: &mut ByteWriter) -> (ok: bool)
-    requires old(bw).len <= MAX_V1_EMIT_BYTES,
+fn emit_q16_part2(buf: &mut [u8], len: &mut usize) -> (ok: bool)
+    requires *old(len) <= old(buf).len(),
     ensures
-        final(bw).len <= MAX_V1_EMIT_BYTES,
-        old(bw).len + 35 <= MAX_V1_EMIT_BYTES ==> ok,
-        ok ==> final(bw).len == old(bw).len + 35
-            && final(bw).view_bytes() =~= old(bw).view_bytes() + spec_q16_part2(),
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        *old(len) + 35 <= old(buf).len() ==> ok,
+        ok ==> *final(len) == *old(len) + 35
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_q16_part2(),
 {
-    let ghost orig = bw.view_bytes();
-    if !bw.push_slice(&[0x4Bu8, 0x8Bu8, 0x04u8, 0xC3u8]) { return false; }
-    if !bw.push_slice(&[0x48u8, 0x89u8, 0xC1u8]) { return false; }
-    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xE1u8, 32u8]) { return false; }
-    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xE9u8, 32u8]) { return false; }
-    if !emit_stack_disp32(bw, 0x89u8, 0x8Cu8, SCRATCH_B0_OFF) { return false; }
-    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xF8u8, 32u8]) { return false; }
-    if !emit_stack_disp32(bw, 0x89u8, 0x84u8, SCRATCH_B1_OFF) { return false; }
+    let ghost orig = view_bytes(buf@, *len);
+    if !push_slice(buf, len, &[0x4Bu8, 0x8Bu8, 0x04u8, 0xC3u8]) { return false; }
+    if !push_slice(buf, len, &[0x48u8, 0x89u8, 0xC1u8]) { return false; }
+    if !push_slice(buf, len, &[0x48u8, 0xC1u8, 0xE1u8, 32u8]) { return false; }
+    if !push_slice(buf, len, &[0x48u8, 0xC1u8, 0xE9u8, 32u8]) { return false; }
+    if !emit_stack_disp32(buf, len, 0x89u8, 0x8Cu8, SCRATCH_B0_OFF) { return false; }
+    if !push_slice(buf, len, &[0x48u8, 0xC1u8, 0xF8u8, 32u8]) { return false; }
+    if !emit_stack_disp32(buf, len, 0x89u8, 0x84u8, SCRATCH_B1_OFF) { return false; }
     proof {
         reveal(spec_q16_part2);
-        assert(bw.view_bytes() =~= orig + spec_q16_part2());
+        assert(view_bytes(buf@, *len) =~= orig + spec_q16_part2());
     }
     true
 }
 
-fn emit_q16_part3(bw: &mut ByteWriter) -> (ok: bool)
-    requires old(bw).len <= MAX_V1_EMIT_BYTES,
+fn emit_q16_part3(buf: &mut [u8], len: &mut usize) -> (ok: bool)
+    requires *old(len) <= old(buf).len(),
     ensures
-        final(bw).len <= MAX_V1_EMIT_BYTES,
-        old(bw).len + 37 <= MAX_V1_EMIT_BYTES ==> ok,
-        ok ==> final(bw).len == old(bw).len + 37
-            && final(bw).view_bytes() =~= old(bw).view_bytes() + spec_q16_part3(),
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        *old(len) + 37 <= old(buf).len() ==> ok,
+        ok ==> *final(len) == *old(len) + 37
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_q16_part3(),
 {
-    let ghost orig = bw.view_bytes();
-    if !emit_imul_stack(bw, 0x8Cu8, SCRATCH_A0_OFF) { return false; }
-    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xE9u8, 16u8]) { return false; }
-    if !emit_imul_stack(bw, 0x84u8, SCRATCH_A1_OFF) { return false; }
-    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xE0u8, 48u8]) { return false; }
-    if !bw.push_slice(&[0x48u8, 0x01u8, 0xC8u8]) { return false; }
-    if !emit_stack_disp32(bw, 0x89u8, 0x84u8, SCRATCH_ACC_OFF) { return false; }
+    let ghost orig = view_bytes(buf@, *len);
+    if !emit_imul_stack(buf, len, 0x8Cu8, SCRATCH_A0_OFF) { return false; }
+    if !push_slice(buf, len, &[0x48u8, 0xC1u8, 0xE9u8, 16u8]) { return false; }
+    if !emit_imul_stack(buf, len, 0x84u8, SCRATCH_A1_OFF) { return false; }
+    if !push_slice(buf, len, &[0x48u8, 0xC1u8, 0xE0u8, 48u8]) { return false; }
+    if !push_slice(buf, len, &[0x48u8, 0x01u8, 0xC8u8]) { return false; }
+    if !emit_stack_disp32(buf, len, 0x89u8, 0x84u8, SCRATCH_ACC_OFF) { return false; }
     proof {
         reveal(spec_q16_part3);
-        assert(bw.view_bytes() =~= orig + spec_q16_part3());
+        assert(view_bytes(buf@, *len) =~= orig + spec_q16_part3());
     }
     true
 }
 
-fn emit_q16_part4(bw: &mut ByteWriter) -> (ok: bool)
-    requires old(bw).len <= MAX_V1_EMIT_BYTES,
+fn emit_q16_part4(buf: &mut [u8], len: &mut usize) -> (ok: bool)
+    requires *old(len) <= old(buf).len(),
     ensures
-        final(bw).len <= MAX_V1_EMIT_BYTES,
-        old(bw).len + 53 <= MAX_V1_EMIT_BYTES ==> ok,
-        ok ==> final(bw).len == old(bw).len + 53
-            && final(bw).view_bytes() =~= old(bw).view_bytes() + spec_q16_part4(),
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        *old(len) + 53 <= old(buf).len() ==> ok,
+        ok ==> *final(len) == *old(len) + 53
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_q16_part4(),
 {
-    let ghost orig = bw.view_bytes();
-    if !emit_stack_disp32(bw, 0x8Bu8, 0x84u8, SCRATCH_A0_OFF) { return false; }
-    if !emit_imul_stack(bw, 0x84u8, SCRATCH_B1_OFF) { return false; }
-    if !emit_stack_disp32(bw, 0x8Bu8, 0x8Cu8, SCRATCH_A1_OFF) { return false; }
-    if !emit_imul_stack(bw, 0x8Cu8, SCRATCH_B0_OFF) { return false; }
-    if !bw.push_slice(&[0x48u8, 0x01u8, 0xC8u8]) { return false; }
-    if !bw.push_slice(&[0x48u8, 0xC1u8, 0xE0u8, 16u8]) { return false; }
-    if !emit_stack_disp32(bw, 0x03u8, 0x84u8, SCRATCH_ACC_OFF) { return false; }
-    if !bw.push_slice(&[0x4Bu8, 0x89u8, 0x04u8, 0xC1u8]) { return false; }
+    let ghost orig = view_bytes(buf@, *len);
+    if !emit_stack_disp32(buf, len, 0x8Bu8, 0x84u8, SCRATCH_A0_OFF) { return false; }
+    if !emit_imul_stack(buf, len, 0x84u8, SCRATCH_B1_OFF) { return false; }
+    if !emit_stack_disp32(buf, len, 0x8Bu8, 0x8Cu8, SCRATCH_A1_OFF) { return false; }
+    if !emit_imul_stack(buf, len, 0x8Cu8, SCRATCH_B0_OFF) { return false; }
+    if !push_slice(buf, len, &[0x48u8, 0x01u8, 0xC8u8]) { return false; }
+    if !push_slice(buf, len, &[0x48u8, 0xC1u8, 0xE0u8, 16u8]) { return false; }
+    if !emit_stack_disp32(buf, len, 0x03u8, 0x84u8, SCRATCH_ACC_OFF) { return false; }
+    if !push_slice(buf, len, &[0x4Bu8, 0x89u8, 0x04u8, 0xC1u8]) { return false; }
     proof {
         reveal(spec_q16_part4);
-        assert(bw.view_bytes() =~= orig + spec_q16_part4());
+        assert(view_bytes(buf@, *len) =~= orig + spec_q16_part4());
     }
     true
 }
 
-fn emit_op_q16_mul_wide(w: &mut ByteWriter, dst: u8, a: u8, b: u8) -> (ok: bool)
+fn emit_op_q16_mul_wide(buf: &mut [u8], len: &mut usize, dst: u8, a: u8, b: u8) -> (ok: bool)
     requires
-        old(w).len <= MAX_V1_EMIT_BYTES,
+        *old(len) <= old(buf).len(),
         (dst as int) < MAX_REGIONS,
         (a as int) < MAX_REGIONS,
         (b as int) < MAX_REGIONS,
     ensures
-        final(w).len <= MAX_V1_EMIT_BYTES,
-        old(w).len + 217 <= MAX_V1_EMIT_BYTES ==> ok,
-        ok ==> final(w).len == old(w).len + 217
-            && final(w).view_bytes() =~= old(w).view_bytes()
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        *old(len) + 217 <= old(buf).len() ==> ok,
+        ok ==> *final(len) == *old(len) + 217
+            && view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len))
                 + spec_emit_op(OpV1::MapBin { dst, a, b, op: BinOpV1::Q16MulWide }),
 {
-    let ghost orig = w.view_bytes();
-    if !emit_stack_disp32(w, 0x89u8, 0x8Cu8, SCRATCH_RCX_OFF) { return false; }
-    if !emit_load_ctx_ptr(w, 0x89u8, (dst as u32) * 8u32) { return false; }
-    if !emit_load_ctx_ptr(w, 0x91u8, (a as u32) * 8u32) { return false; }
-    if !emit_load_ctx_ptr(w, 0x99u8, (b as u32) * 8u32) { return false; }
-    if !w.push_slice(&[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
-    let mut bw = ByteWriter::new();
-    if !emit_q16_part1(&mut bw) { return false; }
-    if !emit_q16_part2(&mut bw) { return false; }
-    if !emit_q16_part3(&mut bw) { return false; }
-    if !emit_q16_part4(&mut bw) { return false; }
+    let ghost orig = view_bytes(buf@, *len);
+    if !emit_stack_disp32(buf, len, 0x89u8, 0x8Cu8, SCRATCH_RCX_OFF) { return false; }
+    if !emit_load_ctx_ptr(buf, len, 0x89u8, (dst as u32) * 8u32) { return false; }
+    if !emit_load_ctx_ptr(buf, len, 0x91u8, (a as u32) * 8u32) { return false; }
+    if !emit_load_ctx_ptr(buf, len, 0x99u8, (b as u32) * 8u32) { return false; }
+    if !push_slice(buf, len, &[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
+    let mut bbuf: [u8; 256] = [0u8; 256];
+    let mut blen: usize = 0;
+    if !emit_q16_part1(&mut bbuf, &mut blen) { return false; }
+    if !emit_q16_part2(&mut bbuf, &mut blen) { return false; }
+    if !emit_q16_part3(&mut bbuf, &mut blen) { return false; }
+    if !emit_q16_part4(&mut bbuf, &mut blen) { return false; }
     proof {
         reveal(spec_emit_q16_mul_wide_body);
-        assert(bw.view_bytes() =~= spec_emit_q16_mul_wide_body());
-        assert(bw.len == 160);
+        assert(view_bytes(bbuf@, blen) =~= spec_emit_q16_mul_wide_body());
+        assert(blen == 160);
     }
-    let body_slice = slice_prefix(&bw.buf, bw.len);
-    if !emit_row_loop_from_slice(w, body_slice) { return false; }
-    if !emit_stack_disp32(w, 0x8Bu8, 0x8Cu8, SCRATCH_RCX_OFF) { return false; }
+    let body_slice = slice_prefix_dyn(&bbuf, blen);
+    if !emit_row_loop_from_slice(buf, len, body_slice) { return false; }
+    if !emit_stack_disp32(buf, len, 0x8Bu8, 0x8Cu8, SCRATCH_RCX_OFF) { return false; }
     proof {
         reveal(spec_emit_op);
-        assert(w.view_bytes() =~= orig + spec_emit_op(OpV1::MapBin { dst, a, b, op: BinOpV1::Q16MulWide }));
+        assert(view_bytes(buf@, *len) =~= orig + spec_emit_op(OpV1::MapBin { dst, a, b, op: BinOpV1::Q16MulWide }));
     }
     true
 }
 
-fn emit_unop_alu(bw: &mut ByteWriter, uop: UnOpV1) -> (ok: bool)
+fn emit_unop_alu(buf: &mut [u8], len: &mut usize, uop: UnOpV1) -> (ok: bool)
     requires
-        old(bw).len == 4,
+        *old(len) == 4,
+        old(buf).len() >= 256,
         spec_unop_v1_supported(uop),
     ensures
+        final(buf).len() == old(buf).len(),
         ok,
-        final(bw).len == old(bw).len + spec_emit_unop_alu(uop).len(),
-        final(bw).view_bytes() =~= old(bw).view_bytes() + spec_emit_unop_alu(uop),
+        *final(len) == *old(len) + spec_emit_unop_alu(uop).len(),
+        view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_unop_alu(uop),
 {
     proof { reveal(spec_emit_unop_alu); }
     match uop {
         UnOpV1::Copy => {}
         UnOpV1::Neg => {
-            if !bw.push_slice(&[0x4Du8, 0x31u8, 0xDBu8, 0x49u8, 0x29u8, 0xC3u8, 0x4Cu8, 0x89u8, 0xD8u8]) { return false; }
+            if !push_slice(buf, len, &[0x4Du8, 0x31u8, 0xDBu8, 0x49u8, 0x29u8, 0xC3u8, 0x4Cu8, 0x89u8, 0xD8u8]) { return false; }
         }
         UnOpV1::BitNot => {
-            if !bw.push_slice(&[0x49u8, 0xBBu8]) { return false; }
-            if !bw.push_le64(0xFFFF_FFFF_FFFF_FFFFu64) { return false; }
-            if !bw.push_slice(&[0x4Cu8, 0x31u8, 0xD8u8]) { return false; }
+            if !push_slice(buf, len, &[0x49u8, 0xBBu8]) { return false; }
+            if !push_le64(buf, len, 0xFFFF_FFFF_FFFF_FFFFu64) { return false; }
+            if !push_slice(buf, len, &[0x4Cu8, 0x31u8, 0xD8u8]) { return false; }
         }
         UnOpV1::LogNot => {
-            if !bw.push_slice(&[0x4Du8, 0x31u8, 0xDBu8, 0x4Cu8, 0x39u8, 0xD8u8]) { return false; }
-            if !emit_mov_rax_imm64(bw, 0i64) { return false; }
-            if !bw.push_slice(&[0x40u8, 0x0Fu8, 0x94u8, 0xC0u8]) { return false; }
+            if !push_slice(buf, len, &[0x4Du8, 0x31u8, 0xDBu8, 0x4Cu8, 0x39u8, 0xD8u8]) { return false; }
+            if !emit_mov_rax_imm64(buf, len, 0i64) { return false; }
+            if !push_slice(buf, len, &[0x40u8, 0x0Fu8, 0x94u8, 0xC0u8]) { return false; }
         }
         _ => { return false; }
     }
     true
 }
 
-fn emit_op_map_un(w: &mut ByteWriter, dst: u8, src: u8, uop: UnOpV1) -> (ok: bool)
-    requires old(w).len <= MAX_V1_EMIT_BYTES, (dst as int) < MAX_REGIONS, (src as int) < MAX_REGIONS, spec_unop_v1_supported(uop),
+fn emit_op_map_un(buf: &mut [u8], len: &mut usize, dst: u8, src: u8, uop: UnOpV1) -> (ok: bool)
+    requires *old(len) <= old(buf).len(), (dst as int) < MAX_REGIONS, (src as int) < MAX_REGIONS, spec_unop_v1_supported(uop),
     ensures
-        final(w).len <= MAX_V1_EMIT_BYTES,
-        old(w).len + spec_op_byte_count(OpV1::MapUn { dst, src, op: uop }) <= MAX_V1_EMIT_BYTES ==> ok,
-        ok ==> final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_op(OpV1::MapUn { dst, src, op: uop })
-            && final(w).len == old(w).len + spec_op_byte_count(OpV1::MapUn { dst, src, op: uop }),
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        *old(len) + spec_op_byte_count(OpV1::MapUn { dst, src, op: uop }) <= old(buf).len() ==> ok,
+        ok ==> view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_op(OpV1::MapUn { dst, src, op: uop })
+            && *final(len) == *old(len) + spec_op_byte_count(OpV1::MapUn { dst, src, op: uop }),
 {
-    let ghost orig = w.view_bytes();
-    if !emit_load_ctx_ptr(w, 0x89u8, (dst as u32) * 8u32) { return false; }
-    if !emit_load_ctx_ptr(w, 0x91u8, (src as u32) * 8u32) { return false; }
-    if !w.push_slice(&[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
-    let mut bw = ByteWriter::new();
-    if !bw.push_slice(&[0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]) { return false; }
+    let ghost orig = view_bytes(buf@, *len);
+    if !emit_load_ctx_ptr(buf, len, 0x89u8, (dst as u32) * 8u32) { return false; }
+    if !emit_load_ctx_ptr(buf, len, 0x91u8, (src as u32) * 8u32) { return false; }
+    if !push_slice(buf, len, &[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
+    let mut bbuf: [u8; 256] = [0u8; 256];
+    let mut blen: usize = 0;
+    if !push_slice(&mut bbuf, &mut blen, &[0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]) { return false; }
     proof { lemma_unop_len(uop); }
-    if !emit_unop_alu(&mut bw, uop) { return false; }
-    if !bw.push_slice(&[0x4Bu8, 0x89u8, 0x04u8, 0xC1u8]) { return false; }
+    if !emit_unop_alu(&mut bbuf, &mut blen, uop) { return false; }
+    if !push_slice(&mut bbuf, &mut blen, &[0x4Bu8, 0x89u8, 0x04u8, 0xC1u8]) { return false; }
     proof {
-        assert(bw.view_bytes() =~=
+        assert(view_bytes(bbuf@, blen) =~=
             seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]
                 + spec_emit_unop_alu(uop)
                 + seq![0x4Bu8, 0x89u8, 0x04u8, 0xC1u8]);
     }
-    let body_slice = slice_prefix(&bw.buf, bw.len);
-    if !emit_row_loop_from_slice(w, body_slice) { return false; }
+    let body_slice = slice_prefix_dyn(&bbuf, blen);
+    if !emit_row_loop_from_slice(buf, len, body_slice) { return false; }
     proof {
         reveal(spec_emit_op);
-        assert(w.view_bytes() =~= orig + spec_emit_op(OpV1::MapUn { dst, src, op: uop }));
+        assert(view_bytes(buf@, *len) =~= orig + spec_emit_op(OpV1::MapUn { dst, src, op: uop }));
     }
     true
 }
 
-fn emit_binop_alu(bw: &mut ByteWriter, bop: BinOpV1) -> (ok: bool)
+fn emit_binop_alu(buf: &mut [u8], len: &mut usize, bop: BinOpV1) -> (ok: bool)
     requires
-        old(bw).len == 4,
+        *old(len) == 4,
+        old(buf).len() >= 256,
         spec_binop_v1_supported(bop),
         !matches!(bop, BinOpV1::Q16MulWide),
     ensures
+        final(buf).len() == old(buf).len(),
         ok,
-        final(bw).len == old(bw).len + spec_emit_binop_mem_r11(bop).len(),
-        final(bw).view_bytes() =~= old(bw).view_bytes() + spec_emit_binop_mem_r11(bop),
+        *final(len) == *old(len) + spec_emit_binop_mem_r11(bop).len(),
+        view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_binop_mem_r11(bop),
 {
     proof { reveal(spec_emit_binop_mem_r11); }
     match bop {
-        BinOpV1::Add => { if !bw.push_slice(&[0x4Bu8, 0x03u8, 0x04u8, 0xC3u8]) { return false; } }
-        BinOpV1::Sub => { if !bw.push_slice(&[0x4Bu8, 0x2Bu8, 0x04u8, 0xC3u8]) { return false; } }
-        BinOpV1::Mul => { if !bw.push_slice(&[0x4Bu8, 0x0Fu8, 0xAFu8, 0x04u8, 0xC3u8]) { return false; } }
-        BinOpV1::And => { if !bw.push_slice(&[0x4Bu8, 0x23u8, 0x04u8, 0xC3u8]) { return false; } }
-        BinOpV1::Or  => { if !bw.push_slice(&[0x4Bu8, 0x0Bu8, 0x04u8, 0xC3u8]) { return false; } }
-        BinOpV1::Xor => { if !bw.push_slice(&[0x4Bu8, 0x33u8, 0x04u8, 0xC3u8]) { return false; } }
+        BinOpV1::Add => { if !push_slice(buf, len, &[0x4Bu8, 0x03u8, 0x04u8, 0xC3u8]) { return false; } }
+        BinOpV1::Sub => { if !push_slice(buf, len, &[0x4Bu8, 0x2Bu8, 0x04u8, 0xC3u8]) { return false; } }
+        BinOpV1::Mul => { if !push_slice(buf, len, &[0x4Bu8, 0x0Fu8, 0xAFu8, 0x04u8, 0xC3u8]) { return false; } }
+        BinOpV1::And => { if !push_slice(buf, len, &[0x4Bu8, 0x23u8, 0x04u8, 0xC3u8]) { return false; } }
+        BinOpV1::Or  => { if !push_slice(buf, len, &[0x4Bu8, 0x0Bu8, 0x04u8, 0xC3u8]) { return false; } }
+        BinOpV1::Xor => { if !push_slice(buf, len, &[0x4Bu8, 0x33u8, 0x04u8, 0xC3u8]) { return false; } }
         BinOpV1::Eq  => {
-            if !bw.push_slice(&[0x4Bu8, 0x3Bu8, 0x04u8, 0xC3u8]) { return false; }
-            if !emit_mov_rax_imm64(bw, 0i64) { return false; }
-            if !bw.push_slice(&[0x40u8, 0x0Fu8, 0x94u8, 0xC0u8]) { return false; }
+            if !push_slice(buf, len, &[0x4Bu8, 0x3Bu8, 0x04u8, 0xC3u8]) { return false; }
+            if !emit_mov_rax_imm64(buf, len, 0i64) { return false; }
+            if !push_slice(buf, len, &[0x40u8, 0x0Fu8, 0x94u8, 0xC0u8]) { return false; }
         }
         BinOpV1::LtS => {
-            if !bw.push_slice(&[0x4Bu8, 0x3Bu8, 0x04u8, 0xC3u8]) { return false; }
-            if !emit_mov_rax_imm64(bw, 0i64) { return false; }
-            if !bw.push_slice(&[0x40u8, 0x0Fu8, 0x9Cu8, 0xC0u8]) { return false; }
+            if !push_slice(buf, len, &[0x4Bu8, 0x3Bu8, 0x04u8, 0xC3u8]) { return false; }
+            if !emit_mov_rax_imm64(buf, len, 0i64) { return false; }
+            if !push_slice(buf, len, &[0x40u8, 0x0Fu8, 0x9Cu8, 0xC0u8]) { return false; }
         }
         BinOpV1::LtU => {
-            if !bw.push_slice(&[0x4Bu8, 0x3Bu8, 0x04u8, 0xC3u8]) { return false; }
-            if !emit_mov_rax_imm64(bw, 0i64) { return false; }
-            if !bw.push_slice(&[0x40u8, 0x0Fu8, 0x92u8, 0xC0u8]) { return false; }
+            if !push_slice(buf, len, &[0x4Bu8, 0x3Bu8, 0x04u8, 0xC3u8]) { return false; }
+            if !emit_mov_rax_imm64(buf, len, 0i64) { return false; }
+            if !push_slice(buf, len, &[0x40u8, 0x0Fu8, 0x92u8, 0xC0u8]) { return false; }
         }
         _ => { return false; }
     }
     true
 }
 
-fn emit_op_map_bin(w: &mut ByteWriter, dst: u8, a: u8, b: u8, bop: BinOpV1) -> (ok: bool)
+fn emit_op_map_bin(buf: &mut [u8], len: &mut usize, dst: u8, a: u8, b: u8, bop: BinOpV1) -> (ok: bool)
     requires
-        old(w).len <= MAX_V1_EMIT_BYTES,
+        *old(len) <= old(buf).len(),
         (dst as int) < MAX_REGIONS,
         (a as int) < MAX_REGIONS,
         (b as int) < MAX_REGIONS,
         spec_binop_v1_supported(bop),
     ensures
-        final(w).len <= MAX_V1_EMIT_BYTES,
-        old(w).len + spec_op_byte_count(OpV1::MapBin { dst, a, b, op: bop }) <= MAX_V1_EMIT_BYTES ==> ok,
-        ok ==> final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_op(OpV1::MapBin { dst, a, b, op: bop })
-            && final(w).len == old(w).len + spec_op_byte_count(OpV1::MapBin { dst, a, b, op: bop }),
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        *old(len) + spec_op_byte_count(OpV1::MapBin { dst, a, b, op: bop }) <= old(buf).len() ==> ok,
+        ok ==> view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_op(OpV1::MapBin { dst, a, b, op: bop })
+            && *final(len) == *old(len) + spec_op_byte_count(OpV1::MapBin { dst, a, b, op: bop }),
 {
     if matches!(bop, BinOpV1::Q16MulWide) {
-        return emit_op_q16_mul_wide(w, dst, a, b);
+        return emit_op_q16_mul_wide(buf, len, dst, a, b);
     }
-    let ghost orig = w.view_bytes();
-    if !emit_load_ctx_ptr(w, 0x89u8, (dst as u32) * 8u32) { return false; }
-    if !emit_load_ctx_ptr(w, 0x91u8, (a as u32) * 8u32) { return false; }
-    if !emit_load_ctx_ptr(w, 0x99u8, (b as u32) * 8u32) { return false; }
-    if !w.push_slice(&[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
-    let mut bw = ByteWriter::new();
-    if !bw.push_slice(&[0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]) { return false; }
+    let ghost orig = view_bytes(buf@, *len);
+    if !emit_load_ctx_ptr(buf, len, 0x89u8, (dst as u32) * 8u32) { return false; }
+    if !emit_load_ctx_ptr(buf, len, 0x91u8, (a as u32) * 8u32) { return false; }
+    if !emit_load_ctx_ptr(buf, len, 0x99u8, (b as u32) * 8u32) { return false; }
+    if !push_slice(buf, len, &[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
+    let mut bbuf: [u8; 256] = [0u8; 256];
+    let mut blen: usize = 0;
+    if !push_slice(&mut bbuf, &mut blen, &[0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]) { return false; }
     proof { lemma_binop_len(bop); }
-    if !emit_binop_alu(&mut bw, bop) { return false; }
-    if !bw.push_slice(&[0x4Bu8, 0x89u8, 0x04u8, 0xC1u8]) { return false; }
+    if !emit_binop_alu(&mut bbuf, &mut blen, bop) { return false; }
+    if !push_slice(&mut bbuf, &mut blen, &[0x4Bu8, 0x89u8, 0x04u8, 0xC1u8]) { return false; }
     proof {
-        assert(bw.view_bytes() =~=
+        assert(view_bytes(bbuf@, blen) =~=
             seq![0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]
                 + spec_emit_binop_mem_r11(bop)
                 + seq![0x4Bu8, 0x89u8, 0x04u8, 0xC1u8]);
     }
-    let body_slice = slice_prefix(&bw.buf, bw.len);
-    if !emit_row_loop_from_slice(w, body_slice) { return false; }
+    let body_slice = slice_prefix_dyn(&bbuf, blen);
+    if !emit_row_loop_from_slice(buf, len, body_slice) { return false; }
     proof {
         reveal(spec_emit_op);
-        assert(w.view_bytes() =~= orig + spec_emit_op(OpV1::MapBin { dst, a, b, op: bop }));
+        assert(view_bytes(buf@, *len) =~= orig + spec_emit_op(OpV1::MapBin { dst, a, b, op: bop }));
     }
     true
 }
 
-fn emit_op_map_select(w: &mut ByteWriter, dst: u8, cond: u8, t: u8, f: u8) -> (ok: bool)
+fn emit_op_map_select(buf: &mut [u8], len: &mut usize, dst: u8, cond: u8, t: u8, f: u8) -> (ok: bool)
     requires
-        old(w).len <= MAX_V1_EMIT_BYTES,
+        *old(len) <= old(buf).len(),
         (dst as int) < MAX_REGIONS,
         (cond as int) < MAX_REGIONS,
         (t as int) < MAX_REGIONS,
         (f as int) < MAX_REGIONS,
     ensures
-        final(w).len <= MAX_V1_EMIT_BYTES,
-        old(w).len + 72 <= MAX_V1_EMIT_BYTES ==> ok,
-        ok ==> final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_op(OpV1::MapSelect { dst, cond, t, f })
-            && final(w).len == old(w).len + 72,
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        *old(len) + 72 <= old(buf).len() ==> ok,
+        ok ==> view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_op(OpV1::MapSelect { dst, cond, t, f })
+            && *final(len) == *old(len) + 72,
 {
-    let ghost orig = w.view_bytes();
-    if !emit_load_ctx_ptr(w, 0x89u8, (dst as u32) * 8u32) { return false; }
-    if !w.push_slice(&[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
-    let mut bw = ByteWriter::new();
-    if !emit_load_ctx_ptr(&mut bw, 0x91u8, (cond as u32) * 8u32) { return false; }
-    if !bw.push_slice(&[0x4Fu8, 0x8Bu8, 0x1Cu8, 0xC2u8]) { return false; }
-    if !emit_load_ctx_ptr(&mut bw, 0x91u8, (f as u32) * 8u32) { return false; }
-    if !bw.push_slice(&[0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]) { return false; }
-    if !emit_load_ctx_ptr(&mut bw, 0x91u8, (t as u32) * 8u32) { return false; }
-    if !bw.push_slice(&[0x4Fu8, 0x8Bu8, 0x14u8, 0xC2u8]) { return false; }
-    if !bw.push_slice(&[0x49u8, 0x83u8, 0xFBu8, 0x00u8]) { return false; }
-    if !bw.push_slice(&[0x49u8, 0x0Fu8, 0x45u8, 0xC2u8]) { return false; }
-    if !bw.push_slice(&[0x4Bu8, 0x89u8, 0x04u8, 0xC1u8]) { return false; }
+    let ghost orig = view_bytes(buf@, *len);
+    if !emit_load_ctx_ptr(buf, len, 0x89u8, (dst as u32) * 8u32) { return false; }
+    if !push_slice(buf, len, &[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
+    let mut bbuf: [u8; 256] = [0u8; 256];
+    let mut blen: usize = 0;
+    if !emit_load_ctx_ptr(&mut bbuf, &mut blen, 0x91u8, (cond as u32) * 8u32) { return false; }
+    if !push_slice(&mut bbuf, &mut blen, &[0x4Fu8, 0x8Bu8, 0x1Cu8, 0xC2u8]) { return false; }
+    if !emit_load_ctx_ptr(&mut bbuf, &mut blen, 0x91u8, (f as u32) * 8u32) { return false; }
+    if !push_slice(&mut bbuf, &mut blen, &[0x4Bu8, 0x8Bu8, 0x04u8, 0xC2u8]) { return false; }
+    if !emit_load_ctx_ptr(&mut bbuf, &mut blen, 0x91u8, (t as u32) * 8u32) { return false; }
+    if !push_slice(&mut bbuf, &mut blen, &[0x4Fu8, 0x8Bu8, 0x14u8, 0xC2u8]) { return false; }
+    if !push_slice(&mut bbuf, &mut blen, &[0x49u8, 0x83u8, 0xFBu8, 0x00u8]) { return false; }
+    if !push_slice(&mut bbuf, &mut blen, &[0x49u8, 0x0Fu8, 0x45u8, 0xC2u8]) { return false; }
+    if !push_slice(&mut bbuf, &mut blen, &[0x4Bu8, 0x89u8, 0x04u8, 0xC1u8]) { return false; }
     proof {
-        assert(bw.view_bytes() =~=
+        assert(view_bytes(bbuf@, blen) =~=
             spec_emit_load_ctx_ptr(0x91u8, ((cond as int) * 8) as u32)
                 + seq![0x4Fu8, 0x8Bu8, 0x1Cu8, 0xC2u8]
                 + spec_emit_load_ctx_ptr(0x91u8, ((f as int) * 8) as u32)
@@ -1411,109 +1431,114 @@ fn emit_op_map_select(w: &mut ByteWriter, dst: u8, cond: u8, t: u8, f: u8) -> (o
                 + seq![0x49u8, 0x0Fu8, 0x45u8, 0xC2u8]
                 + seq![0x4Bu8, 0x89u8, 0x04u8, 0xC1u8]);
     }
-    let body_slice = slice_prefix(&bw.buf, bw.len);
-    if !emit_row_loop_from_slice(w, body_slice) { return false; }
+    let body_slice = slice_prefix_dyn(&bbuf, blen);
+    if !emit_row_loop_from_slice(buf, len, body_slice) { return false; }
     proof {
         reveal(spec_emit_op);
-        assert(w.view_bytes() =~= orig + spec_emit_op(OpV1::MapSelect { dst, cond, t, f }));
+        assert(view_bytes(buf@, *len) =~= orig + spec_emit_op(OpV1::MapSelect { dst, cond, t, f }));
     }
     true
 }
 
-fn emit_op_set_const(w: &mut ByteWriter, dst: u8, val: i64) -> (ok: bool)
-    requires old(w).len <= MAX_V1_EMIT_BYTES, spec_op_v1_supported(OpV1::SetConst { dst, val }),
+fn emit_op_set_const(buf: &mut [u8], len: &mut usize, dst: u8, val: i64) -> (ok: bool)
+    requires *old(len) <= old(buf).len(), spec_op_v1_supported(OpV1::SetConst { dst, val }),
     ensures ({
         let op = OpV1::SetConst { dst, val };
-        &&& final(w).len <= MAX_V1_EMIT_BYTES
-        &&& old(w).len + spec_op_byte_count(op) <= MAX_V1_EMIT_BYTES ==> ok
-        &&& ok ==> final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_op(op)
-            && final(w).len == old(w).len + spec_op_byte_count(op)
+        &&& final(buf).len() == old(buf).len()
+        &&& *final(len) <= final(buf).len()
+        &&& *old(len) + spec_op_byte_count(op) <= old(buf).len() ==> ok
+        &&& ok ==> view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_op(op)
+            && *final(len) == *old(len) + spec_op_byte_count(op)
     }),
 {
     let ghost op = OpV1::SetConst { dst, val };
-    let ghost orig = w.view_bytes();
-    if !emit_mov_rax_imm64(w, val) { return false; }
-    if !emit_store_reg(w, dst) { return false; }
+    let ghost orig = view_bytes(buf@, *len);
+    if !emit_mov_rax_imm64(buf, len, val) { return false; }
+    if !emit_store_reg(buf, len, dst) { return false; }
     proof {
         reveal(spec_emit_op);
-        assert(w.view_bytes() =~= orig + spec_emit_op(op));
+        assert(view_bytes(buf@, *len) =~= orig + spec_emit_op(op));
     }
     true
 }
 
-fn emit_op_fill(w: &mut ByteWriter, dst: u8, val_reg: u8) -> (ok: bool)
-    requires old(w).len <= MAX_V1_EMIT_BYTES, spec_op_v1_supported(OpV1::Fill { dst, val_reg }),
+fn emit_op_fill(buf: &mut [u8], len: &mut usize, dst: u8, val_reg: u8) -> (ok: bool)
+    requires *old(len) <= old(buf).len(), spec_op_v1_supported(OpV1::Fill { dst, val_reg }),
     ensures ({
         let op = OpV1::Fill { dst, val_reg };
-        &&& final(w).len <= MAX_V1_EMIT_BYTES
-        &&& old(w).len + spec_op_byte_count(op) <= MAX_V1_EMIT_BYTES ==> ok
-        &&& ok ==> final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_op(op)
-            && final(w).len == old(w).len + spec_op_byte_count(op)
+        &&& final(buf).len() == old(buf).len()
+        &&& *final(len) <= final(buf).len()
+        &&& *old(len) + spec_op_byte_count(op) <= old(buf).len() ==> ok
+        &&& ok ==> view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_op(op)
+            && *final(len) == *old(len) + spec_op_byte_count(op)
     }),
 {
     let ghost op = OpV1::Fill { dst, val_reg };
-    let ghost orig = w.view_bytes();
-    if !emit_load_ctx_ptr(w, 0x89u8, (dst as u32) * 8u32) { return false; }
-    if !emit_load_reg(w, val_reg) { return false; }
-    if !w.push_slice(&[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
+    let ghost orig = view_bytes(buf@, *len);
+    if !emit_load_ctx_ptr(buf, len, 0x89u8, (dst as u32) * 8u32) { return false; }
+    if !emit_load_reg(buf, len, val_reg) { return false; }
+    if !push_slice(buf, len, &[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
     let body: [u8; 4] = [0x4Bu8, 0x89u8, 0x04u8, 0xC1u8];
-    if !emit_row_loop_from_slice(w, &body) { return false; }
+    if !emit_row_loop_from_slice(buf, len, &body) { return false; }
     proof {
         reveal(spec_emit_op);
-        assert(w.view_bytes() =~= orig + spec_emit_op(op));
+        assert(view_bytes(buf@, *len) =~= orig + spec_emit_op(op));
     }
     true
 }
 
-fn emit_op_reduce_add(w: &mut ByteWriter, dst_reg: u8, src: u8) -> (ok: bool)
-    requires old(w).len <= MAX_V1_EMIT_BYTES, spec_op_v1_supported(OpV1::Reduce { dst_reg, src, op: RedOp::Add }),
+fn emit_op_reduce_add(buf: &mut [u8], len: &mut usize, dst_reg: u8, src: u8) -> (ok: bool)
+    requires *old(len) <= old(buf).len(), spec_op_v1_supported(OpV1::Reduce { dst_reg, src, op: RedOp::Add }),
     ensures ({
         let op = OpV1::Reduce { dst_reg, src, op: RedOp::Add };
-        &&& final(w).len <= MAX_V1_EMIT_BYTES
-        &&& old(w).len + spec_op_byte_count(op) <= MAX_V1_EMIT_BYTES ==> ok
-        &&& ok ==> final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_op(op)
-            && final(w).len == old(w).len + spec_op_byte_count(op)
+        &&& final(buf).len() == old(buf).len()
+        &&& *final(len) <= final(buf).len()
+        &&& *old(len) + spec_op_byte_count(op) <= old(buf).len() ==> ok
+        &&& ok ==> view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_op(op)
+            && *final(len) == *old(len) + spec_op_byte_count(op)
     }),
 {
     let ghost op = OpV1::Reduce { dst_reg, src, op: RedOp::Add };
-    let ghost orig = w.view_bytes();
-    if !emit_load_ctx_ptr(w, 0x91u8, (src as u32) * 8u32) { return false; }
-    if !w.push_slice(&[0x48u8, 0x31u8, 0xC0u8]) { return false; }
-    if !w.push_slice(&[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
+    let ghost orig = view_bytes(buf@, *len);
+    if !emit_load_ctx_ptr(buf, len, 0x91u8, (src as u32) * 8u32) { return false; }
+    if !push_slice(buf, len, &[0x48u8, 0x31u8, 0xC0u8]) { return false; }
+    if !push_slice(buf, len, &[0x4Du8, 0x31u8, 0xC0u8]) { return false; }
     let body: [u8; 4] = [0x4Bu8, 0x03u8, 0x04u8, 0xC2u8];
-    if !emit_row_loop_from_slice(w, &body) { return false; }
-    if !emit_store_reg(w, dst_reg) { return false; }
+    if !emit_row_loop_from_slice(buf, len, &body) { return false; }
+    if !emit_store_reg(buf, len, dst_reg) { return false; }
     proof {
         reveal(spec_emit_op);
-        assert(w.view_bytes() =~= orig + spec_emit_op(op));
+        assert(view_bytes(buf@, *len) =~= orig + spec_emit_op(op));
     }
     true
 }
 
-fn emit_single_op_exec(w: &mut ByteWriter, op: OpV1) -> (ok: bool)
-    requires old(w).len <= MAX_V1_EMIT_BYTES, spec_op_v1_supported(op),
+fn emit_single_op_exec(buf: &mut [u8], len: &mut usize, op: OpV1) -> (ok: bool)
+    requires *old(len) <= old(buf).len(), spec_op_v1_supported(op),
     ensures
-        final(w).len <= MAX_V1_EMIT_BYTES,
-        old(w).len + spec_op_byte_count(op) <= MAX_V1_EMIT_BYTES ==> ok,
-        ok ==> final(w).view_bytes() =~= old(w).view_bytes() + spec_emit_op(op)
-            && final(w).len == old(w).len + spec_op_byte_count(op),
+        final(buf).len() == old(buf).len(),
+        *final(len) <= final(buf).len(),
+        *old(len) + spec_op_byte_count(op) <= old(buf).len() ==> ok,
+        ok ==> view_bytes(final(buf)@, *final(len)) =~= view_bytes(old(buf)@, *old(len)) + spec_emit_op(op)
+            && *final(len) == *old(len) + spec_op_byte_count(op),
 {
     match op {
-        OpV1::SetConst { dst, val } => emit_op_set_const(w, dst, val),
-        OpV1::Fill { dst, val_reg } => emit_op_fill(w, dst, val_reg),
-        OpV1::MapUn { dst, src, op: uop } => emit_op_map_un(w, dst, src, uop),
-        OpV1::MapBin { dst, a, b, op: bop } => emit_op_map_bin(w, dst, a, b, bop),
-        OpV1::MapSelect { dst, cond, t, f } => emit_op_map_select(w, dst, cond, t, f),
-        OpV1::Reduce { dst_reg, src, op: RedOp::Add } => emit_op_reduce_add(w, dst_reg, src),
+        OpV1::SetConst { dst, val } => emit_op_set_const(buf, len, dst, val),
+        OpV1::Fill { dst, val_reg } => emit_op_fill(buf, len, dst, val_reg),
+        OpV1::MapUn { dst, src, op: uop } => emit_op_map_un(buf, len, dst, src, uop),
+        OpV1::MapBin { dst, a, b, op: bop } => emit_op_map_bin(buf, len, dst, a, b, bop),
+        OpV1::MapSelect { dst, cond, t, f } => emit_op_map_select(buf, len, dst, cond, t, f),
+        OpV1::Reduce { dst_reg, src, op: RedOp::Add } => emit_op_reduce_add(buf, len, dst_reg, src),
         _ => false,
     }
 }
 
-fn emit_prog_bytes_exec(
+fn emit_prog_bytes_into(
     prog: &[OpV1],
     has_scalar_export: bool,
     export_scalar_reg: u8,
-) -> (res: Result<ByteWriter, EmitV1Err>)
+    out_buf: &mut [u8; MAX_V1_EMIT_BYTES],
+) -> (res: Result<usize, EmitV1Err>)
     requires
         1 <= prog.len() <= MAX_V1_EMIT_OPS,
         forall|k: int| 0 <= k < prog.len() ==> spec_op_v1_supported(#[trigger] prog@[k]),
@@ -1522,72 +1547,72 @@ fn emit_prog_bytes_exec(
     ensures
         res.is_ok(),
         match res {
-            Ok(w) => {
-                &&& w.len as nat == spec_prog_byte_count(prog@, has_scalar_export)
-                &&& w.len <= MAX_V1_PROG_BOUND_BYTES
-                &&& w.len <= MAX_V1_EMIT_BYTES
-                &&& w.view_bytes() =~= spec_emit_prog_v1(prog@, has_scalar_export, export_scalar_reg)
+            Ok(out_len) => {
+                &&& out_len as nat == spec_prog_byte_count(prog@, has_scalar_export)
+                &&& out_len <= MAX_V1_PROG_BOUND_BYTES
+                &&& out_len <= MAX_V1_EMIT_BYTES
+                &&& final(out_buf)@.subrange(0, out_len as int) =~= spec_emit_prog_v1(prog@, has_scalar_export, export_scalar_reg)
             }
             Err(_) => false,
         },
 {
-    let mut w = ByteWriter::new();
+    let mut len: usize = 0;
     // Prologue: sub rsp, 304
-    if !w.push_slice(&[0x48u8, 0x81u8, 0xECu8]) { return Err(EmitV1Err::BufferOverflow); }
-    if !w.push_le32(V1_FRAME_BYTES) { return Err(EmitV1Err::BufferOverflow); }
-    proof { assert(w.view_bytes() =~= spec_emit_prologue()); }
+    if !push_slice(out_buf, &mut len, &[0x48u8, 0x81u8, 0xECu8]) { return Err(EmitV1Err::BufferOverflow); }
+    if !push_le32(out_buf, &mut len, V1_FRAME_BYTES) { return Err(EmitV1Err::BufferOverflow); }
+    proof { assert(view_bytes(out_buf@, len) =~= spec_emit_prologue()); }
 
     let mut j: usize = 0;
     while j < prog.len()
         invariant
             0 <= j <= prog.len() <= MAX_V1_EMIT_OPS,
             spec_prog_byte_count(prog@, has_scalar_export) <= MAX_V1_EMIT_BYTES as nat,
-            w.len as nat == 7nat + spec_ops_prefix_byte_count(prog@, j as int),
-            w.len <= MAX_V1_EMIT_BYTES,
+            len as nat == 7nat + spec_ops_prefix_byte_count(prog@, j as int),
+            len <= MAX_V1_EMIT_BYTES,
             forall|k: int| 0 <= k < prog.len() ==> spec_op_v1_supported(#[trigger] prog@[k]),
-            w.view_bytes() =~= spec_emit_prologue() + spec_emit_ops_prefix(prog@, j as int),
+            view_bytes(out_buf@, len) =~= spec_emit_prologue() + spec_emit_ops_prefix(prog@, j as int),
         decreases prog.len() - j,
     {
         let ghost prev_ops = spec_emit_ops_prefix(prog@, j as int);
         proof {
             lemma_ops_prefix_byte_count_mono(prog@, j as int + 1, prog.len() as int);
         }
-        if !emit_single_op_exec(&mut w, prog[j]) {
+        if !emit_single_op_exec(out_buf, &mut len, prog[j]) {
             return Err(EmitV1Err::BufferOverflow);
         }
         proof {
             assert(spec_emit_ops_prefix(prog@, j as int + 1) =~= prev_ops + spec_emit_op(prog@[j as int]));
-            assert(w.view_bytes() =~= spec_emit_prologue() + spec_emit_ops_prefix(prog@, j as int + 1));
+            assert(view_bytes(out_buf@, len) =~= spec_emit_prologue() + spec_emit_ops_prefix(prog@, j as int + 1));
         }
         j = j + 1;
     }
 
     if has_scalar_export {
-        if !emit_load_ctx_ptr(&mut w, 0x91u8, ATTEMPT_CTX_SCALAR_OUT_OFF) {
+        if !emit_load_ctx_ptr(out_buf, &mut len, 0x91u8, ATTEMPT_CTX_SCALAR_OUT_OFF) {
             return Err(EmitV1Err::BufferOverflow);
         }
-        if !emit_load_reg(&mut w, export_scalar_reg) {
+        if !emit_load_reg(out_buf, &mut len, export_scalar_reg) {
             return Err(EmitV1Err::BufferOverflow);
         }
-        if !w.push_slice(&[0x49u8, 0x89u8, 0x02u8]) {
+        if !push_slice(out_buf, &mut len, &[0x49u8, 0x89u8, 0x02u8]) {
             return Err(EmitV1Err::BufferOverflow);
         }
     }
     proof {
-        assert(w.view_bytes() =~=
+        assert(view_bytes(out_buf@, len) =~=
             spec_emit_prologue()
                 + spec_emit_ops_prefix(prog@, prog.len() as int)
                 + spec_emit_scalar_export(has_scalar_export, export_scalar_reg));
     }
 
     // Epilogue: add rsp, 304; ud2
-    if !w.push_slice(&[0x48u8, 0x81u8, 0xC4u8]) { return Err(EmitV1Err::BufferOverflow); }
-    if !w.push_le32(V1_FRAME_BYTES) { return Err(EmitV1Err::BufferOverflow); }
-    if !w.push_slice(&[0x0Fu8, 0x0Bu8]) { return Err(EmitV1Err::BufferOverflow); }
+    if !push_slice(out_buf, &mut len, &[0x48u8, 0x81u8, 0xC4u8]) { return Err(EmitV1Err::BufferOverflow); }
+    if !push_le32(out_buf, &mut len, V1_FRAME_BYTES) { return Err(EmitV1Err::BufferOverflow); }
+    if !push_slice(out_buf, &mut len, &[0x0Fu8, 0x0Bu8]) { return Err(EmitV1Err::BufferOverflow); }
     proof {
-        assert(w.view_bytes() =~= spec_emit_prog_v1(prog@, has_scalar_export, export_scalar_reg));
+        assert(view_bytes(out_buf@, len) =~= spec_emit_prog_v1(prog@, has_scalar_export, export_scalar_reg));
     }
-    Ok(w)
+    Ok(len)
 }
 
 } // verus! (emit_core::bytes)
@@ -1679,42 +1704,65 @@ impl EmittedV1Block {
     pub fn export_scalar_reg(&self) -> (v: u8) ensures v == self.spec_export_scalar_reg() { self.export_scalar_reg }
 }
 
-/// Gate 8 total public Ring-3 IR v1 compiler (`0` `requires`).
-/// Validates the narrow subset (including exact 4-limb `Q16MulWide`), RO-input confinement,
-/// scalar register initialization, and exact 4 KiB / 512-instruction page budgets,
-/// emits exact deterministic x86-64 bytes, proves exact IR mask equality, verifies runtime
-/// `validator::validate_block` acceptance, and proves full executable completeness:
-/// `res.is_ok() <==> spec_prog_v1_subset_ok(...)` (retaining runtime validation while
-/// formally proving neither `BufferOverflow` nor `ValidatorRejected` can occur).
-pub fn emit_v1_ring3(
+/// Compact metadata returned by zero-stack `emit_v1_ring3_into` (`< 96 B` on stack;
+/// emitted bytes are written directly into caller-supplied static/BSS `[u8; MAX_V1_EMIT_BYTES]`).
+#[derive(Copy, Clone)]
+pub struct EmittedV1Meta {
+    pub len: usize,
+    pub insn_count: usize,
+    pub digest: u64,
+    pub sha256: Sha256Digest,
+    pub reads_mask: u16,
+    pub writes_mask: u16,
+    pub reg_reads_mask: u32,
+    pub reg_writes_mask: u32,
+    pub has_scalar_export: bool,
+    pub export_scalar_reg: u8,
+}
+
+/// Gate 8 total zero-stack public Ring-3 IR v1 compiler (`0` `requires`).
+/// Writes verified, `validator::validate_block`-admitted x86-64 machine bytes directly into
+/// caller-owned `out_buf` (avoiding any `4 KiB` stack allocation in bare-metal kernel contexts)
+/// and proves the exact same completeness, mask, refinement, and admission guarantees as
+/// `emit_v1_ring3`.
+pub fn emit_v1_ring3_into(
     prog: &[OpV1],
     ro_input_mask: u16,
     has_scalar_export: bool,
     export_scalar_reg: u8,
-) -> (res: Result<EmittedV1Block, EmitV1Err>)
+    out_buf: &mut [u8; MAX_V1_EMIT_BYTES],
+) -> (res: Result<EmittedV1Meta, EmitV1Err>)
     ensures
         res.is_ok() <==> spec_prog_v1_subset_ok(prog@, ro_input_mask, has_scalar_export, export_scalar_reg),
         match res {
-            Ok(eb) => {
+            Ok(meta) => {
+                let b = final(out_buf)@.subrange(0, meta.len as int);
                 &&& spec_prog_v1_subset_ok(prog@, ro_input_mask, has_scalar_export, export_scalar_reg)
-                &&& eb.spec_bytes() =~= spec_emit_prog_v1(prog@, has_scalar_export, export_scalar_reg)
-                &&& eb.spec_len() as nat == spec_prog_byte_count(prog@, has_scalar_export)
-                &&& eb.spec_len() <= MAX_V1_PROG_BOUND_BYTES
-                &&& eb.spec_reads_mask() == spec_slice_reads(prog@, 0, prog.len() as int)
-                &&& eb.spec_writes_mask() == spec_slice_writes(prog@, 0, prog.len() as int)
-                &&& eb.spec_reg_reads_mask() == spec_slice_reg_reads(prog@, 0, prog.len() as int)
-                &&& eb.spec_reg_writes_mask() == spec_slice_reg_writes(prog@, 0, prog.len() as int)
-                &&& (eb.spec_writes_mask() & ro_input_mask) == 0u16
-                &&& eb.spec_has_scalar_export() == has_scalar_export
-                &&& eb.spec_export_scalar_reg() == export_scalar_reg
-                &&& spec_stream_valid(eb.spec_bytes(), 0, MAX_BLOCK_INSNS as int)
-                &&& spec_stream_branches_aligned(eb.spec_bytes(), 0)
-                &&& !spec_stream_uses_avx2(eb.spec_bytes(), 0)
+                &&& 2 <= meta.len <= MAX_V1_PROG_BOUND_BYTES
+                &&& meta.len <= MAX_V1_EMIT_BYTES
+                &&& b =~= spec_emit_prog_v1(prog@, has_scalar_export, export_scalar_reg)
+                &&& meta.len as nat == spec_prog_byte_count(prog@, has_scalar_export)
+                &&& meta.reads_mask == spec_slice_reads(prog@, 0, prog.len() as int)
+                &&& meta.writes_mask == spec_slice_writes(prog@, 0, prog.len() as int)
+                &&& meta.reg_reads_mask == spec_slice_reg_reads(prog@, 0, prog.len() as int)
+                &&& meta.reg_writes_mask == spec_slice_reg_writes(prog@, 0, prog.len() as int)
+                &&& (meta.writes_mask & ro_input_mask) == 0u16
+                &&& meta.has_scalar_export == has_scalar_export
+                &&& meta.export_scalar_reg == export_scalar_reg
+                &&& (meta.has_scalar_export ==> (meta.export_scalar_reg as int) < MAX_REGS)
+                &&& spec_stream_valid(b, 0, MAX_BLOCK_INSNS as int)
+                &&& spec_stream_branches_aligned(b, 0)
+                &&& !spec_stream_uses_avx2(b, 0)
+                &&& b[meta.len as int - 2] == 0x0Fu8
+                &&& b[meta.len as int - 1] == 0x0Bu8
+                &&& meta.digest == spec_block_digest(b)
+                &&& meta.sha256.words@ == spec_sha256(b)
             }
             Err(e) => {
                 &&& !spec_prog_v1_subset_ok(prog@, ro_input_mask, has_scalar_export, export_scalar_reg)
                 &&& e != EmitV1Err::BufferOverflow
                 &&& e != EmitV1Err::ValidatorRejected
+                &&& final(out_buf)@ =~= old(out_buf)@
             }
         },
 {
@@ -1799,8 +1847,8 @@ pub fn emit_v1_ring3(
         return Err(EmitV1Err::ProgramTooLarge);
     }
 
-    let w = emit_prog_bytes_exec(prog, has_scalar_export, export_scalar_reg)?;
-    let code_slice = slice_prefix(&w.buf, w.len);
+    let out_len = emit_prog_bytes_into(prog, has_scalar_export, export_scalar_reg, out_buf)?;
+    let code_slice = slice_prefix(out_buf, out_len);
     proof {
         crate::val_admit::lemma_emit_v1_universally_admitted(
             prog@,
@@ -1818,9 +1866,8 @@ pub fn emit_v1_ring3(
         return Err(EmitV1Err::ValidatorRejected);
     }
 
-    Ok(EmittedV1Block {
-        bytes: w.buf,
-        len: w.len,
+    Ok(EmittedV1Meta {
+        len: out_len,
         insn_count: rep.insn_count,
         digest: rep.digest,
         sha256: rep.sha256,
@@ -1833,11 +1880,67 @@ pub fn emit_v1_ring3(
     })
 }
 
+/// Gate 8 total public Ring-3 IR v1 compiler (`0` `requires`).
+/// Validates the narrow subset (including exact 4-limb `Q16MulWide`), RO-input confinement,
+/// scalar register initialization, and exact 4 KiB / 512-instruction page budgets,
+/// emits exact deterministic x86-64 bytes, proves exact IR mask equality, verifies runtime
+/// `validator::validate_block` acceptance, and proves full executable completeness:
+/// `res.is_ok() <==> spec_prog_v1_subset_ok(...)` (retaining runtime validation while
+/// formally proving neither `BufferOverflow` nor `ValidatorRejected` can occur).
+pub fn emit_v1_ring3(
+    prog: &[OpV1],
+    ro_input_mask: u16,
+    has_scalar_export: bool,
+    export_scalar_reg: u8,
+) -> (res: Result<EmittedV1Block, EmitV1Err>)
+    ensures
+        res.is_ok() <==> spec_prog_v1_subset_ok(prog@, ro_input_mask, has_scalar_export, export_scalar_reg),
+        match res {
+            Ok(eb) => {
+                &&& spec_prog_v1_subset_ok(prog@, ro_input_mask, has_scalar_export, export_scalar_reg)
+                &&& eb.spec_bytes() =~= spec_emit_prog_v1(prog@, has_scalar_export, export_scalar_reg)
+                &&& eb.spec_len() as nat == spec_prog_byte_count(prog@, has_scalar_export)
+                &&& eb.spec_len() <= MAX_V1_PROG_BOUND_BYTES
+                &&& eb.spec_reads_mask() == spec_slice_reads(prog@, 0, prog.len() as int)
+                &&& eb.spec_writes_mask() == spec_slice_writes(prog@, 0, prog.len() as int)
+                &&& eb.spec_reg_reads_mask() == spec_slice_reg_reads(prog@, 0, prog.len() as int)
+                &&& eb.spec_reg_writes_mask() == spec_slice_reg_writes(prog@, 0, prog.len() as int)
+                &&& (eb.spec_writes_mask() & ro_input_mask) == 0u16
+                &&& eb.spec_has_scalar_export() == has_scalar_export
+                &&& eb.spec_export_scalar_reg() == export_scalar_reg
+                &&& spec_stream_valid(eb.spec_bytes(), 0, MAX_BLOCK_INSNS as int)
+                &&& spec_stream_branches_aligned(eb.spec_bytes(), 0)
+                &&& !spec_stream_uses_avx2(eb.spec_bytes(), 0)
+            }
+            Err(e) => {
+                &&& !spec_prog_v1_subset_ok(prog@, ro_input_mask, has_scalar_export, export_scalar_reg)
+                &&& e != EmitV1Err::BufferOverflow
+                &&& e != EmitV1Err::ValidatorRejected
+            }
+        },
+{
+    let mut bytes = [0u8; MAX_V1_EMIT_BYTES];
+    let meta = emit_v1_ring3_into(prog, ro_input_mask, has_scalar_export, export_scalar_reg, &mut bytes)?;
+    Ok(EmittedV1Block {
+        bytes,
+        len: meta.len,
+        insn_count: meta.insn_count,
+        digest: meta.digest,
+        sha256: meta.sha256,
+        reads_mask: meta.reads_mask,
+        writes_mask: meta.writes_mask,
+        reg_reads_mask: meta.reg_reads_mask,
+        reg_writes_mask: meta.reg_writes_mask,
+        has_scalar_export: meta.has_scalar_export,
+        export_scalar_reg: meta.export_scalar_reg,
+    })
+}
+
 } // verus! (emit_core::bytes::api)
 } // mod api
 } // mod bytes
 
-pub use self::bytes::api::{emit_v1_ring3, EmittedV1Block};
+pub use self::bytes::api::{emit_v1_ring3, emit_v1_ring3_into, EmittedV1Block, EmittedV1Meta};
 } // mod emit_core
 
 // ============================================================================

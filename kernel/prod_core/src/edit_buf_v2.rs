@@ -15,7 +15,7 @@ pub struct EditBuf {
 }
 
 const NEW_TEMPLATE_SOURCE: [&[u8]; 10] = [
-    b"// New Sandboxed Ring-3 Dom 3 Demo Kernel",
+    b"// New Dual-Wall Verified Ring-3 Dom 3 Block",
     b"const N = 32;",
     b"const GAIN = 2;",
     b"const BIAS = 1;",
@@ -28,13 +28,13 @@ const NEW_TEMPLATE_SOURCE: [&[u8]; 10] = [
 ];
 
 const DEFAULT_ENGINE_SOURCE: [&[u8]; 16] = [
-    b"// Sandboxed Ring-3 Dom 3 Demo Kernel (unverified JIT)",
+    b"// Verified Wall-1 block_emit_v1 + Ring-3 Dom 3 Kernel",
     b"// Tab: switch pane | Arrows: move | Ctrl+R: run",
     b"const N = 32;",
     b"const GAIN = 3;",
     b"const BIAS = 7;",
     b"",
-    b"// Seeded in Dom 3 U_RW data page (R8):",
+    b"// Seeded in Dom 3 U_RW data page (AttemptCtxV1):",
     b"//   px[i] = i*4, vx[i] = 2+(i&3), hp[i] = 100",
     b"beat CreateEngine {",
     b"    px = px + vx;",

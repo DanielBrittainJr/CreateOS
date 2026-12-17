@@ -1,65 +1,94 @@
-//! Unverified Sandboxed Ring-3 `Dom 3` Demo Block-to-x86-64 Compiler & Runner.
+//! Dual-Wall Verified Ring-3 `Dom 3` Workstation Block Compiler & Runner (`Phase 16A`).
 //!
-//! Security scope: this module is `#![forbid(unsafe_code)]` safe Rust, **NOT** Verus-verified
-//! and **NOT** routed through `block_emit`/`validator`. Isolation relies on Wall 2 hardware
-//! containment only (Ring-3 CPL=3, per-domain KPTI CR3, W^X audited PML4, clean XSAVE, and
-//! hardware LAPIC preemption timer on `VEC_BEAT_TIMER` = 64). Zero floats, zero SIMD, zero
-//! signed division, zero heap allocation, and zero hardcoded outputs.
+//! Security scope (honest TCB boundary):
+//!   - **Wall 1 (Formally Verified Compiler + Validator):**
+//!     `OpV1 -> x86-64` code generation, read-only region confinement (`RO_INPUT_MASK`),
+//!     4 KiB / 512-instruction bounds, byte-level x86-64 semantic refinement
+//!     (`lemma_emit_v1_exec_refines_ir_v1`), and static machine-code admission
+//!     (`validator::validate_block`) are executed by Verus-proved `block_emit_v1::emit_v1_ring3_into`
+//!     and `validator::validate_block` (0 `unsafe`, 0 `assume`/`admit`, Gate 8 total).
+//!   - **Wall 2 (Hardware Ring-3 Containment):**
+//!     Emitted code runs at genuine `CPL=3, CS=0x33` in `Dom 3` with per-domain KPTI `CR3`,
+//!     W^X-audited PML4 (`U_RX` code, `U_RW + NX` stack/data/priv), clean audited `XSAVE`,
+//!     `IBPB` + `VERW`, and hardware LAPIC preemption timer (`VEC_BEAT_TIMER` = 64).
+//!   - **Unverified Frontend Boundary:**
+//!     Text parsing & lowering from `EditBuf` source lines into `block_ir_v1::OpV1` is
+//!     `#![forbid(unsafe_code)]` safe Rust (not Verus-proved). Even if the parser were
+//!     buggy, Wall 1 rejects any invalid IR, RO-region write, or non-validator-admitted
+//!     machine code before staging, and Wall 2 hardware-confines execution.
 //!
-//! Pipeline:
-//!   1. Parses live editable `EditBuf` (`const NAME = INT;`, `beat Name { ... }`, assignments,
-//!      binary arithmetic `+ - * & | ^ << >>`, and `max(a, b)` / `min(a, b)`).
-//!   2. Compiles directly to bounded native x86-64 machine code targeting `R8` (`PROD_DATA_VA`,
-//!      `4,096 B` `U_RW`), returning `scalar = sum(out[0..N])` in `RDI` via `int 0x80`.
-//!   3. Stages into Ring-3 `Dom 3` via `ProdRuntime::stage_prod_domain(3, code, false)` (`U_RX`
-//!      code page, `W^X` audited PML4, clean `XSAVE`, own `CR3`), seeds `px/vx/hp/py/vy` into
-//!      `Dom 3`'s `PROD_DATA_VA`, runs real hardware `CPL=3, CS=0x33` execution until `int 0x80`,
-//!      reads back computed `out[0..N]`, and hashes `out[0..N]` with Verus FIPS 180-4 `sha256`!
+//! Zero floats, zero SIMD, zero signed division, zero heap allocation, zero 4 KiB stack frames.
 #![forbid(unsafe_code)]
 
+use block_emit_v1::{
+    emit_v1_ring3_into, EmitV1Err, MAX_V1_EMIT_BYTES, MAX_V1_EMIT_OPS,
+};
+use block_ir_v1::{BinOpV1, OpV1, RedOp, UnOpV1};
 use kernel_hal::cpu::rdtsc_serialized;
+use kernel_hal::prod_kpti::{PROD_CODE_VA, PROD_DATA_VA, PROD_PRIV_VA};
 use kernel_hal::types::ProdRuntime;
 use sha256::sha256_bytes;
+use validator::{validate_block, MAX_BLOCK_INSNS};
 
 use crate::edit_buf_v2::EditBuf;
 
 pub const MAX_JIT_UNITS: usize = 64;
 const MAX_CONSTS: usize = 10;
 const MAX_STMTS: usize = 24;
-const MAX_CODE_BYTES: usize = 1024;
-const VEC_SYSCALL: u64 = 0x80;
+const VEC_UD: u64 = 6;
 
-// `PROD_DATA_VA` (`R8`) 4,096-byte `U_RW` array layout (`64` x `i64` = `512 B` each):
-const OFF_OUT: u32 = 0;
-const OFF_PX: u32 = 512;
-const OFF_VX: u32 = 1024;
-const OFF_HP: u32 = 1536;
-const OFF_PY: u32 = 2048;
-const OFF_VY: u32 = 2560;
+// `PROD_DATA_VA` (frame slot 2, 4,096 B `U_RW+NX`): 8 disjoint 512-byte regions (`64 x i64` each).
+const REG_OUT: u8 = 0; // [0..512)
+const REG_PX: u8 = 1;  // [512..1024)
+const REG_VX: u8 = 2;  // [1024..1536)
+const REG_HP: u8 = 3;  // [1536..2048)
+const REG_PY: u8 = 4;  // [2048..2560)
+const REG_VY: u8 = 5;  // [2560..3072)
+const REG_VAL: u8 = 6; // [3072..3584)
+const REG_IDX: u8 = 7; // [3584..4096) — strictly read-only (`RO_INPUT_MASK`)!
+
+// `PROD_PRIV_VA` (frame slot 3, 4,096 B `U_RW+NX`):
+//   [0..128)   : `AttemptCtxV1.region_ptrs[0..16]` (`RCX` points to `PROD_PRIV_VA`)
+//   [128..136) : `AttemptCtxV1.scalar_out_ptr` = `PROD_PRIV_VA + 136`
+//   [136..144) : `scalar_out` (`i64`, written by verified scalar export epilogue)
+//   [512..2560): scratch regions `8..12` (`512 B` each)
+const OFF_SCALAR_OUT_PTR: usize = 128;
+const OFF_SCALAR_OUT: usize = 136;
+const REG_TMP0: u8 = 8;  // [512..1024)
+const REG_TMP1: u8 = 9;  // [1024..1536)
+const REG_TMP2: u8 = 10; // [1536..2048)
+
+/// Region `7` (`i` loop index) and unused slots `12..15` are strictly read-only to Wall 1!
+const RO_INPUT_MASK: u16 =
+    (1u16 << REG_IDX) | (1u16 << 12) | (1u16 << 13) | (1u16 << 14) | (1u16 << 15);
+
+/// Scalar IR register `31` (`MAX_REGS - 1`) is reserved for final `Reduce(Add)` scalar export.
+const EXPORT_SCALAR_REG: u8 = 31;
+const MAX_CONST_SCALAR_REGS: usize = 31;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum VarId {
-    Px,  // R9  (9)
-    Vx,  // R10 (10)
-    Hp,  // R12 (12)
-    Py,  // R13 (13)
-    Vy,  // R14 (14)
-    Val, // R15 (15)
-    Out, // RDX (2)
-    Idx, // RCX (1, read-only loop index)
+    Px,
+    Vx,
+    Hp,
+    Py,
+    Vy,
+    Val,
+    Out,
+    Idx,
 }
 
 impl VarId {
-    fn reg_code(self) -> u8 {
+    fn region_id(self) -> u8 {
         match self {
-            VarId::Px => 9,
-            VarId::Vx => 10,
-            VarId::Hp => 12,
-            VarId::Py => 13,
-            VarId::Vy => 14,
-            VarId::Val => 15,
-            VarId::Out => 2,
-            VarId::Idx => 1,
+            VarId::Out => REG_OUT,
+            VarId::Px => REG_PX,
+            VarId::Vx => REG_VX,
+            VarId::Hp => REG_HP,
+            VarId::Py => REG_PY,
+            VarId::Vy => REG_VY,
+            VarId::Val => REG_VAL,
+            VarId::Idx => REG_IDX,
         }
     }
 
@@ -91,6 +120,7 @@ enum BinOp {
 
 #[derive(Copy, Clone)]
 struct Stmt {
+    line: usize,
     dst: VarId,
     op: BinOp,
     lhs: Operand,
@@ -121,9 +151,14 @@ pub struct JitScratch {
     const_count: usize,
     stmts: [Stmt; MAX_STMTS],
     stmt_count: usize,
-    code: [u8; MAX_CODE_BYTES],
+    ops: [OpV1; MAX_V1_EMIT_OPS],
+    op_count: usize,
+    scalar_const_vals: [i64; MAX_CONST_SCALAR_REGS],
+    scalar_const_count: usize,
+    code: [u8; MAX_V1_EMIT_BYTES],
     code_len: usize,
     insn_count: usize,
+    code_sha_word0: u32,
     out_bytes: [u8; MAX_JIT_UNITS * 8],
 }
 
@@ -133,15 +168,21 @@ impl JitScratch {
             consts: [ConstDef::empty(); MAX_CONSTS],
             const_count: 0,
             stmts: [Stmt {
+                line: 1,
                 dst: VarId::Out,
                 op: BinOp::Copy,
                 lhs: Operand::Imm(0),
                 rhs: Operand::Imm(0),
             }; MAX_STMTS],
             stmt_count: 0,
-            code: [0u8; MAX_CODE_BYTES],
+            ops: [OpV1::SetConst { dst: 0, val: 0 }; MAX_V1_EMIT_OPS],
+            op_count: 0,
+            scalar_const_vals: [0i64; MAX_CONST_SCALAR_REGS],
+            scalar_const_count: 0,
+            code: [0u8; MAX_V1_EMIT_BYTES],
             code_len: 0,
             insn_count: 0,
+            code_sha_word0: 0,
             out_bytes: [0u8; MAX_JIT_UNITS * 8],
         }
     }
@@ -157,9 +198,17 @@ impl JitScratch {
         }
         self.const_count = 0;
         self.stmt_count = 0;
+        self.op_count = 0;
+        let mut r = 0usize;
+        while r < MAX_CONST_SCALAR_REGS {
+            self.scalar_const_vals[r] = 0;
+            r += 1;
+        }
+        self.scalar_const_count = 0;
         kernel_hal::secret::explicit_zero_slice(&mut self.code);
         self.code_len = 0;
         self.insn_count = 0;
+        self.code_sha_word0 = 0;
         kernel_hal::secret::explicit_zero_slice(&mut self.out_bytes);
     }
 
@@ -200,6 +249,7 @@ pub struct R3RunReceipt {
     pub scalar: i64,
     pub out8: [i64; 8],
     pub sha_word0: u32,
+    pub code_sha_word0: u32,
 }
 
 fn trim_slice(mut s: &[u8]) -> &[u8] {
@@ -332,7 +382,6 @@ fn parse_rhs_expr(scratch: &JitScratch, raw: &[u8]) -> Option<(BinOp, Operand, O
     if expr.is_empty() {
         return None;
     }
-    // Check `max(a, b)` or `min(a, b)`
     if (expr.starts_with(b"max(") || expr.starts_with(b"min(")) && expr[expr.len() - 1] == b')' {
         let op = if expr[1] == b'a' { BinOp::Max } else { BinOp::Min };
         let inner = &expr[4..expr.len() - 1];
@@ -341,7 +390,6 @@ fn parse_rhs_expr(scratch: &JitScratch, raw: &[u8]) -> Option<(BinOp, Operand, O
         let rhs = parse_operand(scratch, &inner[comma + 1..])?;
         return Some((op, lhs, rhs));
     }
-    // Check 2-char shift operators `<<` and `>>`
     let mut i = 1usize;
     while i + 1 < expr.len() {
         if expr[i] == b'<' && expr[i + 1] == b'<' {
@@ -356,7 +404,6 @@ fn parse_rhs_expr(scratch: &JitScratch, raw: &[u8]) -> Option<(BinOp, Operand, O
         }
         i += 1;
     }
-    // Check 1-char binary operators `+`, `-`, `*`, `&`, `|`, `^` (skipping leading unary sign at i==0)
     i = 1usize;
     while i < expr.len() {
         let op = match expr[i] {
@@ -375,7 +422,6 @@ fn parse_rhs_expr(scratch: &JitScratch, raw: &[u8]) -> Option<(BinOp, Operand, O
         }
         i += 1;
     }
-    // Simple copy: `dst = operand`
     let lhs = parse_operand(scratch, expr)?;
     Some((BinOp::Copy, lhs, Operand::Imm(0)))
 }
@@ -478,7 +524,7 @@ fn parse_program(edit: &EditBuf, scratch: &mut JitScratch) -> Result<usize, R3Co
             if scratch.stmt_count >= MAX_STMTS {
                 return Err(R3CompileErr { line: line_no, msg: b"too many stmts in beat (max 24)" });
             }
-            scratch.stmts[scratch.stmt_count] = Stmt { dst, op, lhs, rhs };
+            scratch.stmts[scratch.stmt_count] = Stmt { line: line_no, dst, op, lhs, rhs };
             scratch.stmt_count += 1;
         }
         row += 1;
@@ -494,194 +540,181 @@ fn parse_program(edit: &EditBuf, scratch: &mut JitScratch) -> Result<usize, R3Co
 }
 
 // ===========================================================================
-// Native x86-64 Machine-Code Emitter (Ring-3 `Dom 3`, `R8 = PROD_DATA_VA`)
+// Verified Wall-1 Lowering (`Stmt` -> `block_ir_v1::OpV1` -> `block_emit_v1`)
 // ===========================================================================
 
-#[inline(never)]
-fn emit_bytes(scratch: &mut JitScratch, bytes: &[u8]) -> bool {
-    if scratch.code_len + bytes.len() > MAX_CODE_BYTES {
-        return false;
+fn push_op(scratch: &mut JitScratch, op: OpV1, line: usize) -> Result<(), R3CompileErr> {
+    if scratch.op_count >= MAX_V1_EMIT_OPS {
+        return Err(R3CompileErr { line, msg: b"block exceeds 32 verified IR ops" });
     }
+    scratch.ops[scratch.op_count] = op;
+    scratch.op_count += 1;
+    Ok(())
+}
+
+fn intern_scalar_const(scratch: &mut JitScratch, val: i64, line: usize) -> Result<u8, R3CompileErr> {
     let mut i = 0usize;
-    while i < bytes.len() {
-        scratch.code[scratch.code_len] = bytes[i];
-        scratch.code_len += 1;
+    while i < scratch.scalar_const_count {
+        if scratch.scalar_const_vals[i] == val {
+            return Ok(i as u8);
+        }
         i += 1;
     }
-    scratch.insn_count += 1;
-    true
+    if scratch.scalar_const_count >= MAX_CONST_SCALAR_REGS {
+        return Err(R3CompileErr { line, msg: b"too many distinct constants (max 31)" });
+    }
+    let reg = scratch.scalar_const_count as u8;
+    scratch.scalar_const_vals[scratch.scalar_const_count] = val;
+    scratch.scalar_const_count += 1;
+    push_op(scratch, OpV1::SetConst { dst: reg, val }, line)?;
+    Ok(reg)
 }
 
-#[inline(never)]
-fn emit_load_r8_rcx8_disp(scratch: &mut JitScratch, dst: VarId, disp: u32) -> bool {
-    let rc = dst.reg_code();
-    let rex = 0x49u8 | ((rc >> 3) << 2);
-    let modrm = 0x84u8 | ((rc & 7) << 3);
-    let d = disp.to_le_bytes();
-    emit_bytes(scratch, &[rex, 0x8B, modrm, 0xC8, d[0], d[1], d[2], d[3]])
-}
-
-#[inline(never)]
-fn emit_store_r8_rcx8_disp(scratch: &mut JitScratch, src: VarId, disp: u32) -> bool {
-    let rc = src.reg_code();
-    let rex = 0x49u8 | ((rc >> 3) << 2);
-    let modrm = 0x84u8 | ((rc & 7) << 3);
-    let d = disp.to_le_bytes();
-    emit_bytes(scratch, &[rex, 0x89, modrm, 0xC8, d[0], d[1], d[2], d[3]])
-}
-
-#[inline(never)]
-fn emit_load_rax(scratch: &mut JitScratch, op: Operand) -> bool {
-    match op {
-        Operand::Var(v) => {
-            let rc = v.reg_code();
-            let rex = 0x48u8 | ((rc >> 3) << 2);
-            let modrm = 0xC0u8 | ((rc & 7) << 3);
-            emit_bytes(scratch, &[rex, 0x89, modrm])
-        }
-        Operand::Imm(imm) => {
-            let b = (imm as u64).to_le_bytes();
-            emit_bytes(scratch, &[0x48, 0xB8, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+fn materialize_operand(
+    scratch: &mut JitScratch,
+    opnd: Operand,
+    tmp_region: u8,
+    line: usize,
+) -> Result<u8, R3CompileErr> {
+    match opnd {
+        Operand::Var(v) => Ok(v.region_id()),
+        Operand::Imm(val) => {
+            let sreg = intern_scalar_const(scratch, val, line)?;
+            push_op(scratch, OpV1::Fill { dst: tmp_region, val_reg: sreg }, line)?;
+            Ok(tmp_region)
         }
     }
 }
 
-#[inline(never)]
-fn emit_load_rbx(scratch: &mut JitScratch, op: Operand) -> bool {
-    match op {
-        Operand::Var(v) => {
-            let rc = v.reg_code();
-            let rex = 0x48u8 | ((rc >> 3) << 2);
-            let modrm = 0xC3u8 | ((rc & 7) << 3);
-            emit_bytes(scratch, &[rex, 0x89, modrm])
-        }
-        Operand::Imm(imm) => {
-            let b = (imm as u64).to_le_bytes();
-            emit_bytes(scratch, &[0x48, 0xBB, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-        }
-    }
+fn map_emit_v1_err(e: EmitV1Err) -> R3CompileErr {
+    let msg: &'static [u8] = match e {
+        EmitV1Err::EmptyProgram => b"wall1: empty IR program",
+        EmitV1Err::TooManyOps => b"wall1: exceeds 32 IR ops",
+        EmitV1Err::UnsupportedOp => b"wall1: unsupported IR op",
+        EmitV1Err::InvalidIndex => b"wall1: invalid region or reg",
+        EmitV1Err::UninitializedScalarReg => b"wall1: uninitialized scalar reg",
+        EmitV1Err::WritesReadOnlyRegion => b"wall1: RO region write rejected",
+        EmitV1Err::InvalidScalarExport => b"wall1: invalid scalar export",
+        EmitV1Err::ProgramTooLarge => b"wall1: exceeds 4 KiB / 512 insns",
+        EmitV1Err::BufferOverflow => b"wall1: code buffer overflow",
+        EmitV1Err::ValidatorRejected => b"wall1: validator rejected code",
+    };
+    R3CompileErr { line: 1, msg }
 }
 
+/// Lowers parsed `scratch.stmts` to `block_ir_v1::OpV1` and compiles + validates directly into
+/// `scratch.code` via Verus-proved `block_emit_v1::emit_v1_ring3_into` (invoking
+/// `validator::validate_block` inside the verified compiler).
 #[inline(never)]
-fn emit_store_dst_from_rax(scratch: &mut JitScratch, dst: VarId) -> bool {
-    let rc = dst.reg_code();
-    let rex = 0x48u8 | (rc >> 3);
-    let modrm = 0xC0u8 | (rc & 7);
-    emit_bytes(scratch, &[rex, 0x89, modrm])
-}
-
-#[inline(never)]
-fn emit_x86_kernel(scratch: &mut JitScratch, n_units: usize) -> Result<(), R3CompileErr> {
+fn lower_and_emit_v1(scratch: &mut JitScratch) -> Result<(), R3CompileErr> {
+    scratch.op_count = 0;
+    scratch.scalar_const_count = 0;
     scratch.code_len = 0;
     scratch.insn_count = 0;
+    scratch.code_sha_word0 = 0;
 
-    // Prologue: rcx = 0 (i), r11 = 0 (scalar accumulator)
-    let mut ok = emit_bytes(scratch, &[0x31, 0xC9]); // xor ecx, ecx
-    ok &= emit_bytes(scratch, &[0x45, 0x31, 0xDB]);  // xor r11d, r11d
-
-    // Loop header: load unit arrays from `[r8 + rcx*8 + disp]`
-    let loop_start = scratch.code_len;
-    ok &= emit_load_r8_rcx8_disp(scratch, VarId::Px, OFF_PX);
-    ok &= emit_load_r8_rcx8_disp(scratch, VarId::Vx, OFF_VX);
-    ok &= emit_load_r8_rcx8_disp(scratch, VarId::Hp, OFF_HP);
-    ok &= emit_load_r8_rcx8_disp(scratch, VarId::Py, OFF_PY);
-    ok &= emit_load_r8_rcx8_disp(scratch, VarId::Vy, OFF_VY);
-    ok &= emit_bytes(scratch, &[0x45, 0x31, 0xFF]); // xor r15d, r15d (val = 0)
-    ok &= emit_bytes(scratch, &[0x31, 0xD2]);       // xor edx, edx   (out = 0)
-
-    // Compiled user statements
-    let mut si = 0usize;
-    while si < scratch.stmt_count && ok {
-        let st = scratch.stmts[si];
-        ok &= emit_load_rax(scratch, st.lhs);
+    let stmt_count = scratch.stmt_count;
+    let mut s = 0usize;
+    while s < stmt_count {
+        let st = scratch.stmts[s];
+        let dst = st.dst.region_id();
         match st.op {
-            BinOp::Copy => {}
-            BinOp::Add => {
-                ok &= emit_load_rbx(scratch, st.rhs);
-                ok &= emit_bytes(scratch, &[0x48, 0x01, 0xD8]); // add rax, rbx
-            }
-            BinOp::Sub => {
-                ok &= emit_load_rbx(scratch, st.rhs);
-                ok &= emit_bytes(scratch, &[0x48, 0x29, 0xD8]); // sub rax, rbx
-            }
-            BinOp::Mul => {
-                ok &= emit_load_rbx(scratch, st.rhs);
-                ok &= emit_bytes(scratch, &[0x48, 0x0F, 0xAF, 0xC3]); // imul rax, rbx
-            }
-            BinOp::BitAnd => {
-                ok &= emit_load_rbx(scratch, st.rhs);
-                ok &= emit_bytes(scratch, &[0x48, 0x21, 0xD8]); // and rax, rbx
-            }
-            BinOp::BitOr => {
-                ok &= emit_load_rbx(scratch, st.rhs);
-                ok &= emit_bytes(scratch, &[0x48, 0x09, 0xD8]); // or rax, rbx
-            }
-            BinOp::BitXor => {
-                ok &= emit_load_rbx(scratch, st.rhs);
-                ok &= emit_bytes(scratch, &[0x48, 0x31, 0xD8]); // xor rax, rbx
+            BinOp::Copy => match st.lhs {
+                Operand::Var(v) => {
+                    push_op(scratch, OpV1::MapUn { dst, src: v.region_id(), op: UnOpV1::Copy }, st.line)?;
+                }
+                Operand::Imm(val) => {
+                    let sreg = intern_scalar_const(scratch, val, st.line)?;
+                    push_op(scratch, OpV1::Fill { dst, val_reg: sreg }, st.line)?;
+                }
+            },
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                let ra = materialize_operand(scratch, st.lhs, REG_TMP0, st.line)?;
+                let rb = materialize_operand(scratch, st.rhs, REG_TMP1, st.line)?;
+                let bop = match st.op {
+                    BinOp::Add => BinOpV1::Add,
+                    BinOp::Sub => BinOpV1::Sub,
+                    BinOp::Mul => BinOpV1::Mul,
+                    BinOp::BitAnd => BinOpV1::And,
+                    BinOp::BitOr => BinOpV1::Or,
+                    _ => BinOpV1::Xor,
+                };
+                push_op(scratch, OpV1::MapBin { dst, a: ra, b: rb, op: bop }, st.line)?;
             }
             BinOp::Shl => match st.rhs {
-                Operand::Imm(sh) => {
-                    let s = (sh as u8) & 63;
-                    ok &= emit_bytes(scratch, &[0x48, 0xC1, 0xE0, s]); // shl rax, imm8
+                Operand::Imm(k) if k >= 0 && k < 64 => {
+                    let scale = (1u64.wrapping_shl(k as u32)) as i64;
+                    let ra = materialize_operand(scratch, st.lhs, REG_TMP0, st.line)?;
+                    let rb = materialize_operand(scratch, Operand::Imm(scale), REG_TMP1, st.line)?;
+                    push_op(scratch, OpV1::MapBin { dst, a: ra, b: rb, op: BinOpV1::Mul }, st.line)?;
                 }
-                Operand::Var(_) => {
-                    ok &= emit_load_rbx(scratch, st.rhs);
-                    ok &= emit_bytes(scratch, &[0x51]);             // push rcx
-                    ok &= emit_bytes(scratch, &[0x48, 0x89, 0xD9]); // mov rcx, rbx
-                    ok &= emit_bytes(scratch, &[0x48, 0xD3, 0xE0]); // shl rax, cl
-                    ok &= emit_bytes(scratch, &[0x59]);             // pop rcx
-                }
-            },
-            BinOp::Sar => match st.rhs {
-                Operand::Imm(sh) => {
-                    let s = (sh as u8) & 63;
-                    ok &= emit_bytes(scratch, &[0x48, 0xC1, 0xF8, s]); // sar rax, imm8
-                }
-                Operand::Var(_) => {
-                    ok &= emit_load_rbx(scratch, st.rhs);
-                    ok &= emit_bytes(scratch, &[0x51]);             // push rcx
-                    ok &= emit_bytes(scratch, &[0x48, 0x89, 0xD9]); // mov rcx, rbx
-                    ok &= emit_bytes(scratch, &[0x48, 0xD3, 0xF8]); // sar rax, cl
-                    ok &= emit_bytes(scratch, &[0x59]);             // pop rcx
+                _ => {
+                    return Err(R3CompileErr {
+                        line: st.line,
+                        msg: b"wall1: << requires const 0..63",
+                    });
                 }
             },
+            BinOp::Sar => {
+                return Err(R3CompileErr {
+                    line: st.line,
+                    msg: b"wall1: >> unsupported in IR v1",
+                });
+            }
             BinOp::Max => {
-                ok &= emit_load_rbx(scratch, st.rhs);
-                ok &= emit_bytes(scratch, &[0x48, 0x39, 0xD8]);       // cmp rax, rbx
-                ok &= emit_bytes(scratch, &[0x48, 0x0F, 0x4C, 0xC3]); // cmovl rax, rbx
+                let ra = materialize_operand(scratch, st.lhs, REG_TMP0, st.line)?;
+                let rb = materialize_operand(scratch, st.rhs, REG_TMP1, st.line)?;
+                push_op(scratch, OpV1::MapBin { dst: REG_TMP2, a: ra, b: rb, op: BinOpV1::LtS }, st.line)?;
+                push_op(scratch, OpV1::MapSelect { dst, cond: REG_TMP2, t: rb, f: ra }, st.line)?;
             }
             BinOp::Min => {
-                ok &= emit_load_rbx(scratch, st.rhs);
-                ok &= emit_bytes(scratch, &[0x48, 0x39, 0xD8]);       // cmp rax, rbx
-                ok &= emit_bytes(scratch, &[0x48, 0x0F, 0x4F, 0xC3]); // cmovg rax, rbx
+                let ra = materialize_operand(scratch, st.lhs, REG_TMP0, st.line)?;
+                let rb = materialize_operand(scratch, st.rhs, REG_TMP1, st.line)?;
+                push_op(scratch, OpV1::MapBin { dst: REG_TMP2, a: ra, b: rb, op: BinOpV1::LtS }, st.line)?;
+                push_op(scratch, OpV1::MapSelect { dst, cond: REG_TMP2, t: ra, f: rb }, st.line)?;
             }
         }
-        ok &= emit_store_dst_from_rax(scratch, st.dst);
-        si += 1;
+        s += 1;
     }
 
-    // Store unit results back into `Dom 3` `U_RW` data page + accumulate scalar in `r11`
-    ok &= emit_store_r8_rcx8_disp(scratch, VarId::Out, OFF_OUT);
-    ok &= emit_store_r8_rcx8_disp(scratch, VarId::Px, OFF_PX);
-    ok &= emit_store_r8_rcx8_disp(scratch, VarId::Hp, OFF_HP);
-    ok &= emit_bytes(scratch, &[0x49, 0x01, 0xD3]);                 // add r11, rdx
-    ok &= emit_bytes(scratch, &[0x48, 0xFF, 0xC1]);                 // inc rcx
-    ok &= emit_bytes(scratch, &[0x48, 0x83, 0xF9, n_units as u8]);  // cmp rcx, N
-    let jl_pos = scratch.code_len;
-    let rel32 = (loop_start as i32).wrapping_sub((jl_pos + 6) as i32).to_le_bytes();
-    ok &= emit_bytes(scratch, &[0x0F, 0x8C, rel32[0], rel32[1], rel32[2], rel32[3]]); // jl loop_start
+    // Export scalar = wrapping sum(out[0..N]) directly via verified `Reduce(Add)` -> `[rcx + 128]`.
+    push_op(
+        scratch,
+        OpV1::Reduce { dst_reg: EXPORT_SCALAR_REG, src: REG_OUT, op: RedOp::Add },
+        1,
+    )?;
 
-    // Ring-3 Epilogue: return `scalar` (`r11`) in `RDI`, `RAX = 0`, trap `int 0x80`!
-    ok &= emit_bytes(scratch, &[0x4C, 0x89, 0xDF]); // mov rdi, r11
-    ok &= emit_bytes(scratch, &[0x31, 0xC0]);       // xor eax, eax
-    ok &= emit_bytes(scratch, &[0xCD, 0x80]);       // int 0x80 (CPL=3, CS=0x33!)
-    ok &= emit_bytes(scratch, &[0x0F, 0x0B]);       // ud2
+    let meta = match emit_v1_ring3_into(
+        &scratch.ops[..scratch.op_count],
+        RO_INPUT_MASK,
+        true,
+        EXPORT_SCALAR_REG,
+        &mut scratch.code,
+    ) {
+        Ok(m) => m,
+        Err(e) => return Err(map_emit_v1_err(e)),
+    };
 
-    if !ok {
-        return Err(R3CompileErr { line: 1, msg: b"code exceeds 1024 B limit" });
-    }
+    scratch.code_len = meta.len;
+    scratch.insn_count = meta.insn_count;
+    scratch.code_sha_word0 = meta.sha256.words[0];
     Ok(())
+}
+
+/// Boot-time Wall-1 negative self-test: proves `emit_v1_ring3_into` rejects RO-region writes
+/// and `validator::validate_block` rejects hostile machine code (`int 0x80`, `ret`, `syscall`).
+#[inline(never)]
+pub fn wall1_boot_selftest(scratch: &mut JitScratch) -> bool {
+    let ro_attack = [OpV1::MapUn { dst: REG_IDX, src: REG_OUT, op: UnOpV1::Copy }];
+    let ro_denied = matches!(
+        emit_v1_ring3_into(&ro_attack, RO_INPUT_MASK, false, 0, &mut scratch.code),
+        Err(EmitV1Err::WritesReadOnlyRegion)
+    );
+    let int80_denied = validate_block(&[0xCD, 0x80, 0x0F, 0x0B], MAX_BLOCK_INSNS).is_err();
+    let ret_denied = validate_block(&[0xC3], MAX_BLOCK_INSNS).is_err();
+    let syscall_denied = validate_block(&[0x0F, 0x05, 0x0F, 0x0B], MAX_BLOCK_INSNS).is_err();
+    scratch.scrub_zero();
+    ro_denied && int80_denied && ret_denied && syscall_denied
 }
 
 fn ticks_to_us(ticks: u64, tsc_hz: u64) -> u64 {
@@ -695,9 +728,10 @@ fn ticks_to_us(ticks: u64, tsc_hz: u64) -> u64 {
     }
 }
 
-/// Compiles `edit` to native x86-64, stages into Ring-3 `Dom 3` (`U_RX` + `W^X` audited PML4),
-/// runs real hardware `CPL=3` execution exiting via `int 0x80`, and hashes `out[0..N]` with
-/// Verus FIPS 180-4 SHA-256.
+/// Compiles `edit` via Verus-proved Wall 1 (`block_emit_v1::emit_v1_ring3_into` +
+/// `validator::validate_block`), stages into Wall 2 Ring-3 `Dom 3` (`U_RX` + `W^X` audited PML4),
+/// runs real hardware `CPL=3` execution under LAPIC preemption exiting at the exact final `ud2`
+/// (`#UD`, vector `6`), and hashes `out[0..N]` with Verus FIPS 180-4 SHA-256.
 #[inline(never)]
 pub fn compile_and_run_dom3(
     rt: &ProdRuntime,
@@ -708,16 +742,21 @@ pub fn compile_and_run_dom3(
 
     let t0 = rdtsc_serialized().raw();
     let n_units = parse_program(edit, scratch)?;
-    emit_x86_kernel(scratch, n_units)?;
+    lower_and_emit_v1(scratch)?;
     let t1 = rdtsc_serialized().raw();
 
-    // Stage freshly compiled code into Ring-3 `Dom 3` (zeroes frames, audits PML4 W^X + XSAVE!)
-    let mut regs = match rt.stage_prod_domain(3, &scratch.code[..scratch.code_len], false) {
+    if scratch.code_len < 2 || scratch.code_len > MAX_V1_EMIT_BYTES {
+        return Err(R3CompileErr { line: 1, msg: b"wall1: invalid emitted length" });
+    }
+
+    // Stage freshly verified code into Ring-3 `Dom 3` with `map_priv = true` (`PROD_PRIV_VA` mapped `U_RW+NX`).
+    let mut regs = match rt.stage_prod_domain(3, &scratch.code[..scratch.code_len], true) {
         Some(r) => r,
         None => return Err(R3CompileErr { line: 1, msg: b"Dom 3 W^X stage failed" }),
     };
 
-    // Seed input columns into `Dom 3`'s `U_RW` data frame (slot 2 = `PROD_DATA_VA`, R8)
+    // Seed input columns into `Dom 3`'s `U_RW` data frame (slot 2 = `PROD_DATA_VA`).
+    // `REG_OUT` (offset 0) and `REG_VAL` (offset 3072) are already zeroed by `stage_prod_domain`.
     let mut i = 0usize;
     while i < n_units {
         let off = i * 8;
@@ -726,27 +765,57 @@ pub fn compile_and_run_dom3(
         let hp = 100u64;
         let py = (i as u64) * 2;
         let vy = 1u64;
-        if !rt.write_prod_frame_u64(3, 2, (OFF_PX as usize) + off, px)
-            || !rt.write_prod_frame_u64(3, 2, (OFF_VX as usize) + off, vx)
-            || !rt.write_prod_frame_u64(3, 2, (OFF_HP as usize) + off, hp)
-            || !rt.write_prod_frame_u64(3, 2, (OFF_PY as usize) + off, py)
-            || !rt.write_prod_frame_u64(3, 2, (OFF_VY as usize) + off, vy)
+        let idx_val = i as u64;
+        if !rt.write_prod_frame_u64(3, 2, (REG_PX as usize) * 512 + off, px)
+            || !rt.write_prod_frame_u64(3, 2, (REG_VX as usize) * 512 + off, vx)
+            || !rt.write_prod_frame_u64(3, 2, (REG_HP as usize) * 512 + off, hp)
+            || !rt.write_prod_frame_u64(3, 2, (REG_PY as usize) * 512 + off, py)
+            || !rt.write_prod_frame_u64(3, 2, (REG_VY as usize) * 512 + off, vy)
+            || !rt.write_prod_frame_u64(3, 2, (REG_IDX as usize) * 512 + off, idx_val)
         {
             return Err(R3CompileErr { line: 1, msg: b"Dom 3 data seed failed" });
         }
         i += 1;
     }
 
-    // Execute REAL Hardware Ring-3 (`CPL=3, CS=0x33`, own `CR3`, `IBPB`, `VERW`) -> `int 0x80`!
+    // Populate `AttemptCtxV1` in `Dom 3`'s private frame (slot 3 = `PROD_PRIV_VA`):
+    //   region_ptrs[0..8]   -> `PROD_DATA_VA + r * 512`
+    //   region_ptrs[8..12]  -> `PROD_PRIV_VA + 512 + (r - 8) * 512`
+    //   region_ptrs[12..16] -> 0 (RO-protected unused slots)
+    //   scalar_out_ptr      -> `PROD_PRIV_VA + 136`
+    let mut r = 0usize;
+    while r < 8 {
+        if !rt.write_prod_frame_u64(3, 3, r * 8, PROD_DATA_VA + (r as u64) * 512) {
+            return Err(R3CompileErr { line: 1, msg: b"Dom 3 ctx seed failed" });
+        }
+        r += 1;
+    }
+    while r < 12 {
+        if !rt.write_prod_frame_u64(3, 3, r * 8, PROD_PRIV_VA + 512 + ((r - 8) as u64) * 512) {
+            return Err(R3CompileErr { line: 1, msg: b"Dom 3 ctx scratch seed failed" });
+        }
+        r += 1;
+    }
+    if !rt.write_prod_frame_u64(3, 3, OFF_SCALAR_OUT_PTR, PROD_PRIV_VA + (OFF_SCALAR_OUT as u64))
+        || !rt.write_prod_frame_u64(3, 3, OFF_SCALAR_OUT, 0)
+    {
+        return Err(R3CompileErr { line: 1, msg: b"Dom 3 scalar port seed failed" });
+    }
+
+    // `block_emit_v1` Win64/KPTI ABI: `RCX = AttemptCtxV1 VA`, `RDX = nrows`.
+    regs.set_rcx_rdx(PROD_PRIV_VA, n_units as u64);
+
+    // Execute REAL Hardware Ring-3 (`CPL=3, CS=0x33`, own `CR3`, `IBPB`, `VERW`, LAPIC timer) -> `ud2`!
     let t2 = rdtsc_serialized().raw();
     rt.run_prod_domain(&mut regs);
     let t3 = rdtsc_serialized().raw();
 
-    if regs.trap_vec() != VEC_SYSCALL {
-        return Err(R3CompileErr { line: 1, msg: b"Ring-3 domain trapped fault" });
+    let expected_ud2_rip = PROD_CODE_VA.wrapping_add((scratch.code_len as u64).wrapping_sub(2));
+    if regs.trap_vec() != VEC_UD || regs.rip() != expected_ud2_rip {
+        return Err(R3CompileErr { line: 1, msg: b"Ring-3 domain trapped unexpected fault" });
     }
 
-    let scalar = regs.rdi() as i64;
+    let scalar = rt.read_prod_frame_u64(3, 3, OFF_SCALAR_OUT).unwrap_or(0) as i64;
     let mut out8 = [0i64; 8];
     let mut j = 0usize;
     while j < n_units {
@@ -776,6 +845,7 @@ pub fn compile_and_run_dom3(
         scalar,
         out8,
         sha_word0: digest.words[0],
+        code_sha_word0: scratch.code_sha_word0,
     })
 }
 

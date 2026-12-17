@@ -778,6 +778,17 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
     }
     log_str("PROD_R3_PREEMPT: OK vec=64 infinite_loop_preempted=1\n");
 
+    // --- 8c. Phase 16A Wall-1 Verified Compiler & Validator Negative Self-Test ---
+    init_prod_jit_slot();
+    let wall1_ok = PROD_JIT_SCRATCH.with(|slot| match slot.as_mut() {
+        Some(sc) => crate::r3_jit_v2::wall1_boot_selftest(sc),
+        None => false,
+    });
+    if !wall1_ok {
+        halt_with_fatal("FATAL: Phase 16A Wall-1 negative self-test failed\n");
+    }
+    log_str("PROD_WALL1_SELFTEST: OK ro_deny=1 bad_isa_deny=1\n");
+
     // --- 9. Synchronous `H1`–`H6` Barrier Revocation (`Dom 4`) + Factotum Nonleakage Step ---
     let bg: u32 = if rt.info().gop.pixel_format == 1 { 0x0009_0D14 } else { 0x0014_0D09 };
     let bundle = match rt.execute_prod_revoke_barrier(4, bg) {
@@ -1648,6 +1659,8 @@ fn log_r3_run_result(res: &Result<crate::r3_jit_v2::R3RunReceipt, crate::r3_jit_
             log_i64_serial(rec.out8[2]);
             log_str(" sha8=");
             log_hex8_serial(rec.sha_word0);
+            log_str(" wall1=v1 code_sha8=");
+            log_hex8_serial(rec.code_sha_word0);
             log_str(" compile_us=");
             log_dec(rec.compile_us);
             log_str(" run_us=");
@@ -1731,7 +1744,7 @@ fn execute_live_r3_run(
             let mut p3 = 0usize;
             let mut hex = [0u8; 8];
             format_u32_hex8(rec.sha_word0, &mut hex);
-            append_bytes(&mut l3, &mut p3, b"Dom3 CPL=3 | N=");
+            append_bytes(&mut l3, &mut p3, b"Wall1+R3 | N=");
             append_u64(&mut l3, &mut p3, rec.n as u64);
             append_bytes(&mut l3, &mut p3, b" | insns ");
             append_u64(&mut l3, &mut p3, rec.insns as u64);

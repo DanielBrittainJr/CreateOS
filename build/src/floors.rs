@@ -20,7 +20,7 @@ pub const FLOORS: [(&str, usize); 74] = [
     ("beat_pub_v2_geom", 46),
     ("block_algebra_v1", 30),
     ("block_emit", 334),
-    ("block_emit_v1", 336),
+    ("block_emit_v1", 338),
     ("block_emit_v2_isa", 46),
     ("block_emit_v2_ops", 130),
     ("block_emit_v3_ctrl", 11),

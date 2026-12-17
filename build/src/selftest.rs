@@ -147,7 +147,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 118] = [
+const CANARIES: [Canary; 119] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -991,6 +991,11 @@ const CANARIES: [Canary; 118] = [
         name: "P15C-N2", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"], scope: None,
         target: "decode_superblock_v3_authenticated", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("decode_superblock_v3_authenticated", "if !ct_eq_32_pure(&got_mac, &stored_mac) {", "if false && !ct_eq_32_pure(&got_mac, &stored_mac) {")],
+    },
+    Canary {
+        name: "P16A-N1", krate: "block_emit_v1", deps: &["block_ir_v1", "sha256", "validator"], scope: Some("emit_core::bytes::api"),
+        target: "emit_v1_ring3_into", diagnostic: "requires not satisfied", auxiliary: 3,
+        edits: &[("emit_v1_ring3_into", "if (ow & ro_input_mask) != 0u16 {", "if false && (ow & ro_input_mask) != 0u16 {")],
     },
 ];
 

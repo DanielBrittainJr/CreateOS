@@ -1,10 +1,12 @@
 //! Layer 2 Production Core (`kernel_prod_core`) — `#![forbid(unsafe_code)]` Microkernel v2 Workstation.
 //!
 //! Links Verus-verified nucleus, session, display-gate, LBA-wall, AEAD/Argon2id memory-safety,
-//! SHA-256, and editor (`app_foundation_v1`, `app_edit_v1`) crates, alongside unverified safe-Rust
+//! SHA-256, editor (`app_foundation_v1`, `app_edit_v1`), and Ring-3 compiler/validator
+//! (`block_ir_v1`, `block_emit_v1`, `validator`) crates, alongside unverified safe-Rust
 //! Ring-0 workstation UI (`surface_v2`, `glyphs_v2`, `spring_v2`), NVMe CoW vault orchestration
-//! (`vault_fs_v2`), and the sandboxed Ring-3 demo compiler (`r3_jit_v2`, isolated by Wall 2 Ring-3
-//! KPTI + W^X + LAPIC preemption timer rather than `block_emit`/`validator`).
+//! (`vault_fs_v2`), and the live workstation compiler driver (`r3_jit_v2`: safe-Rust text-to-`OpV1`
+//! lowering fronted by Verus-proved Wall 1 `block_emit_v1` + `validator::validate_block` and
+//! executed under Wall 2 Ring-3 KPTI + W^X + LAPIC preemption + VT-d).
 //! Contains zero `Mode::Verify` test harnesses and zero legacy `DOM1`/`DOM2`/`V1`/`V1L` domains.
 
 #![no_std]
@@ -16,6 +18,8 @@ extern crate app_foundation_v1;
 extern crate argon2id_mem;
 extern crate auth_fsm;
 extern crate aux_ps2;
+extern crate block_emit_v1;
+extern crate block_ir_v1;
 extern crate boot_guards;
 extern crate boot_parse_v2;
 extern crate kbd_ps2;
@@ -35,6 +39,7 @@ extern crate session_v2;
 extern crate sha256;
 extern crate sys_theorem_v2;
 extern crate tpm2_aem;
+extern crate validator;
 extern crate vtd_nvme_rw;
 
 pub mod boot;

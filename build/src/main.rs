@@ -965,6 +965,7 @@ fn build_prod_kernel(
         "aead_chacha20", "argon2id_mem", "lba_wall", "vtd_nvme_rw", "nvme_rw_walled",
         "tpm2_aem", "prod_display_v2", "sys_theorem_v2", "auth_fsm", "kbd_ps2", "aux_ps2", "session_v2",
         "app_foundation_v1", "app_edit_v1",
+        "block_ir_v1", "block_emit_v1", "validator",
     ] {
         let rpath = rlibs
             .get(cname)

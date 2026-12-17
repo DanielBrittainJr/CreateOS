@@ -145,6 +145,14 @@ impl ProdDomainRegs {
         self.ctx.rdx = v2;
         self.ctx.r10 = v3;
     }
+
+    /// Sets Ring-3 Win64/KPTI argument registers `RCX` (read-only `AttemptCtxV1` VA) and
+    /// `RDX` (`nrows`) for Verus-proved `block_emit_v1` kernels.
+    #[inline(always)]
+    pub fn set_rcx_rdx(&mut self, rcx: u64, rdx: u64) {
+        self.ctx.rcx = rcx;
+        self.ctx.rdx = rdx;
+    }
 }
 
 #[inline(never)]

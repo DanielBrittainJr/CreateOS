@@ -4712,8 +4712,13 @@ pub fn run_prod_phase6_interactive_oracle(
             .find(|l| l.starts_with("PROD_R3_RUN: OK "))
             .ok_or("Oracle #26 missing PROD_R3_RUN #1 line")?
             .to_string();
-        if !run1_line.contains("scalar=6512 out0=13 out1=28 out2=43 sha8=") {
-            return Err(format!("Oracle #26 Run #1 mathematical mismatch: `{run1_line}`"));
+        if !run1_line.contains("scalar=6512 out0=13 out1=28 out2=43 sha8=")
+            || !run1_line.contains(" wall1=v1 code_sha8=")
+        {
+            return Err(format!("Oracle #26 Run #1 mathematical/Wall-1 mismatch: `{run1_line}`"));
+        }
+        if !s_run1.contains("PROD_WALL1_SELFTEST: OK ro_deny=1 bad_isa_deny=1") {
+            return Err("Oracle #26 missing Phase 16A PROD_WALL1_SELFTEST receipt".into());
         }
         let sha8_1 = run1_line
             .split_ascii_whitespace()
@@ -4823,7 +4828,7 @@ pub fn run_prod_phase6_interactive_oracle(
             }
             thread::sleep(Duration::from_millis(35));
         }
-        if !run3_line.contains(&format!("scalar=19088 out0=25 out1=70 out2=115 sha8={sha8_2}")) {
+        if !run3_line.contains(&format!("scalar=19088 out0=25 out1=70 out2=115 sha8={sha8_2} wall1=v1 code_sha8=")) {
             return Err(format!("Oracle #26 Run #3 (post-SuperL NVMe load) mismatch: `{run3_line}`"));
         }
         check_bar(&mut writer, &mut reader, "VAULT_LOADED_AND_RAN")?;

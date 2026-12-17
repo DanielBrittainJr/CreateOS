@@ -1146,6 +1146,7 @@ impl ProdRuntime {
                     lock_origin: None,
                     reboot_origin: None,
                     key: None,
+                    aux_byte: None,
                 };
             };
             kbd.poll();
@@ -1157,18 +1158,33 @@ impl ProdRuntime {
                 None
             };
             let key = kbd.pop().map(|(ev, _, _)| (auth_fsm::InputOrigin::physical_ps2(), ev));
+            let aux_byte = kbd.pop_aux();
             ProdSessionKbdPoll {
                 lock_origin,
                 reboot_origin,
                 key,
+                aux_byte,
             }
         })
+    }
+
+    /// Enables or disables polled PS/2 AUX mouse capture (`aux_capture`, `aux_dis`).
+    /// Strictly disabled while `Locked` and on `Super+L` / `Ctrl+Alt+Del`.
+    #[inline(never)]
+    pub fn set_prod_session_aux(&self, enable: bool) {
+        let hz = self.timer_report().tsc_hz;
+        PROD_SESSION_KBD.with(|cell| {
+            if let Some(kbd) = cell.as_mut() {
+                kbd.set_aux_studio(enable, hz);
+            }
+        });
     }
 
     pub fn drain_and_restore_prod_keyboard(&self) {
         let hz = self.timer_report().tsc_hz;
         PROD_SESSION_KBD.with(|cell| {
             if let Some(kbd) = cell.as_mut() {
+                kbd.disable_aux_studio(hz);
                 let _ = kbd.drain_queues(hz);
                 kbd.scrub_secrets();
                 kbd.restore();
@@ -2877,6 +2893,7 @@ pub struct ProdSessionKbdPoll {
     pub lock_origin: Option<auth_fsm::InputOrigin>,
     pub reboot_origin: Option<auth_fsm::InputOrigin>,
     pub key: Option<(auth_fsm::InputOrigin, kbd_ps2::KeyEvent)>,
+    pub aux_byte: Option<(u8, u8)>,
 }
 
 // Release constructor temporaries before calling the command loop.

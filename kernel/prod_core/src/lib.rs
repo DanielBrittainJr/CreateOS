@@ -9,6 +9,7 @@
 extern crate aead_chacha20;
 extern crate argon2id_mem;
 extern crate auth_fsm;
+extern crate aux_ps2;
 extern crate boot_guards;
 extern crate boot_parse_v2;
 extern crate kbd_ps2;
@@ -34,6 +35,7 @@ pub mod boot;
 pub mod edit_buf_v2;
 pub mod glyphs_v2;
 pub mod nvme_probe;
+pub mod r3_disp_v2;
 pub mod r3_jit_v2;
 pub mod spring_v2;
 pub mod surface_v2;

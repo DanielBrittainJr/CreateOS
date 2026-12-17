@@ -163,6 +163,26 @@ impl JitScratch {
             i += 1;
         }
     }
+
+    #[inline(never)]
+    pub fn read_out_samples32(&self, dst: &mut [i64; 32]) {
+        let mut i = 0usize;
+        while i < 32 {
+            let b = i * 8;
+            let raw = u64::from_le_bytes([
+                self.out_bytes[b],
+                self.out_bytes[b + 1],
+                self.out_bytes[b + 2],
+                self.out_bytes[b + 3],
+                self.out_bytes[b + 4],
+                self.out_bytes[b + 5],
+                self.out_bytes[b + 6],
+                self.out_bytes[b + 7],
+            ]);
+            dst[i] = raw as i64;
+            i += 1;
+        }
+    }
 }
 
 #[derive(Copy, Clone)]

@@ -225,6 +225,7 @@ impl Keyboard {
         result
     }
 
+    #[inline(never)]
     fn wait_ibf_clear(timeout: u64) -> bool {
         let start = now();
         let mut spins = 0u32;
@@ -242,86 +243,76 @@ impl Keyboard {
         false
     }
 
-    fn drain_aux_bounded(timeout: u64) {
+    #[inline(never)]
+    fn drain_aux_bounded(timeout: u64, wait_ack: bool) {
         let start = now();
-        let mut drained = 0u32;
-        while drained < MAX_DRAIN && now().wrapping_sub(start) < timeout {
+        let mut iter = 0u32;
+        let limit = if wait_ack { MAX_IBF_SPINS } else { MAX_DRAIN };
+        while iter < limit && now().wrapping_sub(start) < timeout {
             let s = status();
-            if s == 0xff || s & 1 == 0 {
+            if s == 0xff {
                 break;
             }
-            let _ = read();
-            drained += 1;
-            pause_spin();
+            if s & 1 == 0 {
+                if !wait_ack {
+                    break;
+                }
+                pause_spin();
+            } else {
+                let d = read();
+                if wait_ack && (s & 0x20) != 0 && (d == 0xfa || d == 0xfe || d == 0xfc) {
+                    break;
+                }
+            }
+            iter += 1;
         }
     }
 
-    /// Enable polled PS/2 AUX capture strictly while inside Studio (IRQ12 stays masked).
-    /// Fails softly on laptops without a PS/2 AUX stream; never blocks beyond bounded timeouts.
     #[inline(never)]
-    pub fn enable_aux_studio(&mut self, hz: u64) {
+    fn send_port_byte(port: u16, val: u8, timeout: u64) -> bool {
+        if Self::wait_ibf_clear(timeout) {
+            unsafe { outb(port, val) };
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(never)]
+    pub fn set_aux_studio(&mut self, enable: bool, hz: u64) {
         self.aux_head = 0;
         self.aux_tail = 0;
         self.aux_len = 0;
         self.studio_f5 = false;
-        self.aux_capture = true;
+        self.aux_capture = enable;
         if self.stage != Stage::Ready {
             return;
         }
         let timeout = (hz / 50).max(1);
-        // 0xA8: Enable AUX port clock (CCB IRQ12 stays 0 for polled mode).
-        if Self::wait_ibf_clear(timeout) {
-            unsafe { outb(STATUS, 0xa8) };
-        }
-        // 0xD4 + 0xF4: Enable PS/2 mouse/touchpad data reporting; consume bounded ACK (0xFA).
-        if Self::wait_ibf_clear(timeout) {
-            unsafe { outb(STATUS, 0xd4) };
-            if Self::wait_ibf_clear(timeout) {
-                unsafe { outb(DATA, 0xf4) };
-                let ack_start = now();
-                let mut spins = 0u32;
-                while spins < MAX_IBF_SPINS && now().wrapping_sub(ack_start) < timeout {
-                    let s = status();
-                    if s == 0xff {
-                        break;
-                    }
-                    if s & 1 != 0 {
-                        let d = read();
-                        if (s & 0x20) != 0 && (d == 0xfa || d == 0xfe || d == 0xfc) {
-                            break;
-                        }
-                    } else {
-                        pause_spin();
-                    }
-                    spins += 1;
-                }
+        if enable {
+            let _ = Self::send_port_byte(STATUS, 0xa8, timeout);
+            if Self::send_port_byte(STATUS, 0xd4, timeout) && Self::send_port_byte(DATA, 0xf4, timeout) {
+                Self::drain_aux_bounded(timeout, true);
             }
+        } else {
+            if Self::send_port_byte(STATUS, 0xd4, timeout) && Self::send_port_byte(DATA, 0xf5, timeout) {
+                Self::drain_aux_bounded(timeout, false);
+            }
+            let _ = Self::send_port_byte(STATUS, 0xa7, timeout);
+            Self::drain_aux_bounded(timeout, false);
         }
     }
 
+    /// Enable polled PS/2 AUX capture strictly while inside Studio (IRQ12 stays masked).
+    #[inline(always)]
+    pub fn enable_aux_studio(&mut self, hz: u64) {
+        self.set_aux_studio(true, hz);
+    }
+
     /// Cleanly disable PS/2 AUX capture and restore `aux_dis=1` on every Studio exit.
-    #[inline(never)]
+    #[inline(always)]
     pub fn disable_aux_studio(&mut self, hz: u64) {
-        self.aux_capture = false;
-        self.studio_f5 = false;
-        self.aux_head = 0;
-        self.aux_tail = 0;
-        self.aux_len = 0;
-        if self.stage != Stage::Ready {
-            return;
-        }
-        let timeout = (hz / 100).max(1);
-        if Self::wait_ibf_clear(timeout) {
-            unsafe { outb(STATUS, 0xd4) };
-            if Self::wait_ibf_clear(timeout) {
-                unsafe { outb(DATA, 0xf5) };
-                Self::drain_aux_bounded(timeout);
-            }
-        }
-        if Self::wait_ibf_clear(timeout) {
-            unsafe { outb(STATUS, 0xa7) };
-        }
-        Self::drain_aux_bounded(timeout);
+        self.set_aux_studio(false, hz);
     }
 
     pub fn pop_aux(&mut self) -> Option<(u8, u8)> {
@@ -407,7 +398,7 @@ impl Keyboard {
     pub fn drain_queues(&mut self, hz: u64) -> bool {
         self.scrub_secrets();
         if self.stage != Stage::Absent {
-            Self::drain_aux_bounded((hz / 100).max(1));
+            Self::drain_aux_bounded((hz / 100).max(1), false);
         }
         self.ring.pop().is_none() && (self.stage == Stage::Absent || (status() & 1) == 0 || status() == 0xff)
     }

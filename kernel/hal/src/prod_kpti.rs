@@ -739,22 +739,10 @@ pub(crate) unsafe fn draw_prod_workspace_rect(
     true
 }
 
-/// Phase 8A Clipped Workspace Span Presenter: blits `pixels` strictly below the `36 px`
-/// Layer-0 `TrustedBar` (`y >= TRUSTED_BAR_H`) onto `PAT1=WC` GOP framebuffer.
 #[inline(never)]
-pub(crate) unsafe fn present_prod_workspace_span(
-    gop: GopInfo,
-    x: u32,
-    y: u32,
-    pixels: &[u32],
-) -> bool {
+unsafe fn blit_gop_span_checked(gop: GopInfo, x: u32, y: u32, pixels: &[u32]) -> bool {
     let n = pixels.len();
-    if n == 0
-        || crate::fb::bytes(&gop).is_none()
-        || y < TRUSTED_BAR_H
-        || y >= gop.v_res
-        || (x as u64) + (n as u64) > gop.h_res as u64
-    {
+    if n == 0 || crate::fb::bytes(&gop).is_none() || y >= gop.v_res || (x as u64) + (n as u64) > gop.h_res as u64 {
         return false;
     }
     let fb = gop.fb_base.raw() as *mut u32;
@@ -767,31 +755,27 @@ pub(crate) unsafe fn present_prod_workspace_span(
     true
 }
 
+/// Phase 8A Clipped Workspace Span Presenter: blits `pixels` strictly below the `36 px`
+/// Layer-0 `TrustedBar` (`y >= TRUSTED_BAR_H`) onto `PAT1=WC` GOP framebuffer.
+#[inline(always)]
+pub(crate) unsafe fn present_prod_workspace_span(
+    gop: GopInfo,
+    x: u32,
+    y: u32,
+    pixels: &[u32],
+) -> bool {
+    y >= TRUSTED_BAR_H && blit_gop_span_checked(gop, x, y, pixels)
+}
+
 /// Phase 8A Layer-0 `TrustedBar` Span Presenter: blits `pixels` strictly inside `y < 36`.
-#[inline(never)]
+#[inline(always)]
 pub(crate) unsafe fn present_prod_bar_span(
     gop: GopInfo,
     x: u32,
     y: u32,
     pixels: &[u32],
 ) -> bool {
-    let n = pixels.len();
-    if n == 0
-        || crate::fb::bytes(&gop).is_none()
-        || y >= TRUSTED_BAR_H
-        || y >= gop.v_res
-        || (x as u64) + (n as u64) > gop.h_res as u64
-    {
-        return false;
-    }
-    let fb = gop.fb_base.raw() as *mut u32;
-    let row = fb.add((y as usize) * (gop.ppsl as usize) + (x as usize));
-    let mut i = 0usize;
-    while i < n {
-        ptr::write_volatile(row.add(i), pixels[i]);
-        i += 1;
-    }
-    true
+    y < TRUSTED_BAR_H && blit_gop_span_checked(gop, x, y, pixels)
 }
 
 /// Flushes buffered `PAT1=WC` framebuffer writes cleanly (`sfence`).

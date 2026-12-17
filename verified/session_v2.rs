@@ -57,6 +57,100 @@ pub const UNLOCKED_KEY_END: u8 = 0x85u8;
 pub const UNLOCKED_KEY_DELETE: u8 = 0x86u8;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
+pub enum WorkspaceHitTarget {
+    TrustedBarBlocked,
+    EditorRunPill,
+    EditorLine(usize),
+    EditorPane,
+    ViewportPane,
+    WorkShellPane,
+    None,
+}
+
+pub open spec fn spec_hit_is_safe(t: WorkspaceHitTarget, py: u16, line_count: usize) -> bool {
+    &&& ((py as u32) < TRUSTED_BAR_H ==> t == WorkspaceHitTarget::TrustedBarBlocked)
+    &&& (match t {
+        WorkspaceHitTarget::EditorLine(idx) => idx < line_count && idx < 32usize,
+        _ => true,
+    })
+}
+
+/// Gate-8-total verified workspace hit-tester matching `surface_v2::compute_pane_layout`:
+///   - Mathematically blocks ALL clicks inside the `36 px` Layer-0 `TrustedBar` (`y < 36`)!
+///   - Maps clicks on `CTRL+R RUN` pill, individual Editor code lines (`0..line_count`),
+///     Editor pane, Viewport pane, and WorkShell pane with zero arithmetic overflow!
+#[inline(never)]
+pub fn hit_test_workspace(
+    px: u16,
+    py: u16,
+    sw: u32,
+    sh: u32,
+    line_count: usize,
+) -> (target: WorkspaceHitTarget)
+    ensures
+        spec_hit_is_safe(target, py, line_count),
+        (py as u32) < TRUSTED_BAR_H ==> target == WorkspaceHitTarget::TrustedBarBlocked,
+{
+    let x: u32 = px as u32;
+    let y: u32 = py as u32;
+    if y < TRUSTED_BAR_H {
+        return WorkspaceHitTarget::TrustedBarBlocked;
+    }
+    if sw < MIN_SCREEN_W || sw > MAX_SCREEN_W || sh < MIN_SCREEN_H || sh > MAX_SCREEN_H {
+        return WorkspaceHitTarget::None;
+    }
+    if x >= sw || y >= sh {
+        return WorkspaceHitTarget::None;
+    }
+    let pad: u32 = 16u32;
+    let gap: u32 = 12u32;
+    let hdr_h: u32 = 34u32;
+    let avail_w: u32 = sw - (pad * 2u32 + gap);
+    let avail_h: u32 = sh - (TRUSTED_BAR_H + pad * 2u32);
+    let lw: u32 = (avail_w * 52u32) / 100u32;
+    let left_x0: u32 = pad;
+    let left_y0: u32 = TRUSTED_BAR_H + pad;
+    let left_x1: u32 = left_x0 + lw;
+    let left_y1: u32 = left_y0 + avail_h;
+
+    if x >= left_x0 && x < left_x1 && y >= left_y0 && y < left_y1 {
+        let lx: u32 = x - left_x0;
+        let ly: u32 = y - left_y0;
+        let run_pill_w: u32 = 132u32;
+        if ly < hdr_h && lw > run_pill_w + 12u32 && lx >= lw - (run_pill_w + 12u32) && lx < lw - 12u32 {
+            return WorkspaceHitTarget::EditorRunPill;
+        }
+        let row_h: u32 = if avail_h >= 960u32 { 28u32 } else { 20u32 };
+        let body_top: u32 = hdr_h + 12u32;
+        if ly >= body_top && avail_h > 32u32 && ly < avail_h - 32u32 {
+            let lidx: usize = ((ly - body_top) / row_h) as usize;
+            let capped: usize = if line_count > 32usize { 32usize } else { line_count };
+            if lidx < capped {
+                return WorkspaceHitTarget::EditorLine(lidx);
+            }
+        }
+        return WorkspaceHitTarget::EditorPane;
+    }
+
+    let rx0: u32 = left_x1 + gap;
+    let rw: u32 = avail_w - lw;
+    let rx1: u32 = rx0 + rw;
+    let vp_h: u32 = ((avail_h - gap) * 54u32) / 100u32;
+    let vp_y0: u32 = left_y0;
+    let vp_y1: u32 = vp_y0 + vp_h;
+    if x >= rx0 && x < rx1 && y >= vp_y0 && y < vp_y1 {
+        return WorkspaceHitTarget::ViewportPane;
+    }
+
+    let sh_y0: u32 = vp_y1 + gap;
+    let sh_y1: u32 = left_y1;
+    if x >= rx0 && x < rx1 && y >= sh_y0 && y < sh_y1 {
+        return WorkspaceHitTarget::WorkShellPane;
+    }
+    WorkspaceHitTarget::None
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum SessionKeyCmd {
     Printable(u8),
     Backspace,
@@ -672,6 +766,19 @@ impl ProdSessionState {
         }
         rect_valid(rect, self.screen_w, self.screen_h)
     }
+
+    /// Phase 9 Trusted-Path pointer gate: permits routing PS/2 AUX pointer events ONLY when
+    /// `Unlocked` (`workspace_visible`) AND strictly below the `36 px` Layer-0 `TrustedBar`.
+    #[inline(never)]
+    pub fn can_route_pointer(&self, py: u16) -> (ok: bool)
+        ensures
+            ok == (self.workspace_visible_spec() && !self.reboot_requested_spec() && (py as u32) >= TRUSTED_BAR_H),
+            self.auth_mode_spec() != AuthMode::Unlocked ==> !ok,
+            (py as u32) < TRUSTED_BAR_H ==> !ok,
+    {
+        proof { use_type_invariant(self); }
+        self.workspace_visible && !self.reboot_requested && (py as u32) >= TRUSTED_BAR_H
+    }
 }
 
 // ===========================================================================
@@ -727,6 +834,18 @@ pub proof fn theorem_session_couples_sys_theorem(tracked s: &ProdSessionState, p
         p.wm_pixel_caps == 0u16,
         p.ai_pixel_caps == 0u16,
         p.vault_clear_bytes_on_disk == 0u64,
+{
+    use_type_invariant(s);
+}
+
+pub proof fn theorem_pointer_never_bypasses_lock_or_bar(
+    tracked s: &ProdSessionState,
+    py: u16,
+)
+    requires
+        s.auth_mode_spec() != AuthMode::Unlocked || (py as u32) < TRUSTED_BAR_H,
+    ensures
+        !(s.workspace_visible_spec() && !s.reboot_requested_spec() && (py as u32) >= TRUSTED_BAR_H),
 {
     use_type_invariant(s);
 }

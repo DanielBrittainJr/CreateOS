@@ -2411,13 +2411,14 @@ fn run_pipeline_inner(
         && verify_asmref.scrub_now_proved
         && verify_asmref.verify_passphrase_proved
         && verify_asmref.apply_t8_proved
-        && verify_asmref.total_proved_fns == 6;
+        && verify_asmref.gdt_reload_proved
+        && verify_asmref.total_proved_fns == 7;
     run_gated(&mut supplemental, verify_asmref_ok)?;
     if !verify_asmref_ok {
         return Err(format!("FAIL Verify Micro-asmrefine: {verify_asmref:?}"));
     }
     println!(
-        "PASS [Micro-asmrefine verify] Z3 QF_BV unsat ({}/6 fns, {} insns, {}B): ct_eq_32={}, scrub_stack={} ({}B), scrub_all={}, scrub_now={}, verify_pass={}, apply_t8={} ({}ms).",
+        "PASS [Micro-asmrefine verify] Z3 QF_BV unsat ({}/7 fns, {} insns, {}B): ct_eq_32={}, scrub_stack={} ({}B), scrub_all={}, scrub_now={}, verify_pass={}, apply_t8={}, gdt_reload={} ({}ms).",
         verify_asmref.total_proved_fns,
         verify_asmref.total_proved_insns,
         verify_asmref.total_proved_bytes,
@@ -2428,6 +2429,7 @@ fn run_pipeline_inner(
         verify_asmref.scrub_now_insns,
         verify_asmref.verify_passphrase_insns,
         verify_asmref.apply_t8_insns,
+        verify_asmref.gdt_reload_insns,
         verify_asmref.elapsed_ms
     );
 
@@ -2542,13 +2544,17 @@ fn run_pipeline_inner(
         && prod_asmref.verify_passphrase_proved
         && prod_asmref.apply_t8_proved
         && prod_asmref.stage_domain_proved
-        && prod_asmref.total_proved_fns == 16;
+        && prod_asmref.run_domain_proved
+        && prod_asmref.write_frame_proved
+        && prod_asmref.blit_span_proved
+        && prod_asmref.gdt_reload_proved
+        && prod_asmref.total_proved_fns == 20;
     run_gated(&mut prod_gate, prod_asmref_ok)?;
     if !prod_asmref_ok {
         return Err(format!("FAIL Prod Micro-asmrefine: {prod_asmref:?}"));
     }
     println!(
-        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/16 fns, {} insns, {}B): ct32={}, ct16={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={} ({}ms).",
+        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/20 fns, {} insns, {}B): ct32={}, ct16={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={}, run_dom={}, wr_frame={}, blit_span={}, gdt_reload={} ({}ms).",
         prod_asmref.total_proved_fns,
         prod_asmref.total_proved_insns,
         prod_asmref.total_proved_bytes,
@@ -2569,6 +2575,10 @@ fn run_pipeline_inner(
         prod_asmref.verify_passphrase_insns,
         prod_asmref.apply_t8_insns,
         prod_asmref.stage_domain_insns,
+        prod_asmref.run_domain_insns,
+        prod_asmref.write_frame_insns,
+        prod_asmref.blit_span_insns,
+        prod_asmref.gdt_reload_insns,
         prod_asmref.elapsed_ms
     );
 

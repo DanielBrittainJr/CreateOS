@@ -324,7 +324,7 @@ impl ShellLog {
     pub fn seed_boot_receipts(&mut self, info: WorkViewInfo) {
         self.clear();
         self.push(COL_IVORY, b"createos$ status --proofs");
-        self.push(COL_SAGE, b"PASS  Verus 72/72 (4893) | Z3 QF_BV 16/16");
+        self.push(COL_SAGE, b"PASS  Verus 72/72 (4893) | Z3 QF_BV 20/20");
         let mut vbuf = [0u8; 48];
         let vlen = build_pill_u64(b"PASS  VT-d units=", info.vtd_units as u64, b" | 6 Ring-3 KPTI domains", &mut vbuf);
         self.push(COL_SAGE, &vbuf[..vlen]);

@@ -1683,6 +1683,9 @@ pub fn run_self_test_ex(
         let dir = &tdir;
         let gate = scope.spawn(move || real_mutations(lock, root, dir, snapshots));
         let tests = run_temp_tests(lock, dir);
+        if let Err(ref e) = tests {
+            println!("FAIL [run_temp_tests]: {e}");
+        }
         gate.join().map_err(|_| "Gate 2b thread panicked")??;
         tests
     });
@@ -3058,6 +3061,131 @@ fn run_temp_tests(
             return Err("FAIL [G5c-N20 Micro-asmrefine]: writable+executable U_RWX code PTE in stage_prod_domain was NOT caught by Z3!".into());
         }
         println!("  PASS [Micro-asmrefine G5c-N17/N18/N19/N20] Z3 QF_BV proved Phase 6 controls unsat and rejected Super+L y0=0 bar wipe, 64B secret scrub gap, EFER.SCE=1, & U_RWX code PTE.");
+
+        // Phase 11B Z3 `QF_BV` `Micro-asmrefine` positive + negative controls (`G5c-N21`, `G5c-N22`, `G5c-N23`, `G5c-N24`)!
+        let mref_p11b_map = concat!(
+            "Preferred load address is 0000000140000000\n",
+            " 0001:00001000       hal_explicit_zero          0000000140001000 f\n",
+            " 0001:00001100       hal_scrub_stack_below      0000000140001100 f\n",
+            " 0001:00001200       ct_eq_32                   0000000140001200 f\n",
+            " 0001:00001300       ct_eq_16                   0000000140001300 f\n",
+            " 0001:00001400       _RNvNtCs0_10kernel_hal3cpu14verw_mds_clear 0000000140001400 f\n",
+            " 0001:00001420       _RNvCs0_6sha25612sha256_bytes 0000000140001420 f\n",
+            " 0001:00001440       _RNvNtCs0_10kernel_hal3cpu10fatal_halt 0000000140001440 f\n",
+            " 0001:00001460       memset                     0000000140001460 f\n",
+            " 0005:000000c9       kpti_prod_run_user         00000001401840c9 f\n",
+            " 0001:00002600       _RNvNtCs0_10kernel_hal9prod_kpti20run_prod_domain_once 0000000140002600 f\n",
+            " 0001:00002700       _RNvNtCs0_10kernel_hal9prod_kpti20write_prod_frame_u64 0000000140002700 f\n",
+            " 0001:00002800       _RNvNtCs0_10kernel_hal9prod_kpti21blit_gop_span_checked 0000000140002800 f\n",
+            " 0001:00002a00       l0_reload_gdt_and_tss      0000000140002a00 f\n",
+            " 0001:00002b00       end_sentinel               0000000140002b00 f\n",
+        );
+        let mref_p11b_full = format!(
+            "{mref_p6_full}\
+              140002600: 48 83 b9 d0 00 00 00 0f\tcmp\tqword ptr [rcx + 0xd0], 0xf\n\
+              140002608: 77 30\tja\t0x14000263a\n\
+              14000260a: 48 8b 05 00 00 00 00\tmov\trax, qword ptr [rip + 0x100]\n\
+              140002611: 48 85 c0\ttest\trax, rax\n\
+              140002614: 0f 95 c2\tsetne\tdl\n\
+              140002617: 4c 39 d0\tcmp\trax, r10\n\
+              14000261a: 0f 95 c0\tsetne\tal\n\
+              14000261d: b9 49 00 00 00\tmov\tecx, 0x49\n\
+              140002622: b8 01 00 00 00\tmov\teax, 0x1\n\
+              140002627: 31 d2\txor\tedx, edx\n\
+              140002629: 0f 30\twrmsr\n\
+              14000262b: 4c 89 15 00 00 00 00\tmov\tqword ptr [rip + 0x100], r10\n\
+              140002632: 48 89 41 28\tmov\tqword ptr [rcx + 0x28], rax\n\
+              140002636: e9 00 00 00 00\tjmp\t0x1401840c9\n\
+              14000263a: e8 00 00 00 00\tcall\t0x140001440\n\
+              14000263f: 0f 0b\tud2\n\
+              140002700: 48 83 f9 10\tcmp\trcx, 0x10\n\
+              140002704: 0f 92 c0\tsetb\tal\n\
+              140002707: 48 83 fa 04\tcmp\trdx, 0x4\n\
+              14000270b: 41 0f 92 c2\tsetb\tr10b\n\
+              14000270f: 49 81 f8 f9 0f 00 00\tcmp\tr8, 0xff9\n\
+              140002716: 41 0f 92 c3\tsetb\tr11b\n\
+              14000271a: 41 f6 c0 07\ttest\tr8b, 0x7\n\
+              14000271e: 0f 94 c0\tsete\tal\n\
+              140002721: 75 10\tjne\t0x140002733\n\
+              140002723: 48 c1 e1 0e\tshl\trcx, 0xe\n\
+              140002727: 48 c1 e2 0c\tshl\trdx, 0xc\n\
+              14000272b: 4d 89 0c 10\tmov\tqword ptr [r8 + rdx], r9\n\
+              140002733: c3\tret\n\
+              140002800: 48 85 f6\ttest\trsi, rsi\n\
+              140002803: 83 79 1c 01\tcmp\tdword ptr [rcx + 0x1c], 0x1\n\
+              140002807: 41 39 fa\tcmp\tr10d, edi\n\
+              14000280a: 44 8d 9f ff f0 ff ff\tlea\tr11d, [rdi - 0xf01]\n\
+              140002811: 41 81 fb 3f f2 ff ff\tcmp\tr11d, 0xfffff23f\n\
+              140002818: 44 8d 9b 8f f7 ff ff\tlea\tr11d, [rbx - 0x871]\n\
+              14000281f: 41 81 fb c0 f7 ff ff\tcmp\tr11d, 0xfffff7c0\n\
+              140002826: 4d 85 db\ttest\tr11, r11\n\
+              140002829: 41 f6 c3 07\ttest\tr11b, 0x7\n\
+              14000282d: 48 01 c8\tadd\trax, rcx\n\
+              140002830: 41 39 d8\tcmp\tr8d, ebx\n\
+              140002833: 49 0f af da\timul\trbx, r10\n\
+              140002837: 48 c1 e3 02\tshl\trbx, 0x2\n\
+              14000283b: 48 39 cb\tcmp\trbx, rcx\n\
+              14000283e: 48 39 f9\tcmp\trcx, rdi\n\
+              140002841: 41 89 04 93\tmov\tdword ptr [r11 + 4*rdx], eax\n\
+              140002845: c3\tret\n\
+              140002a00: 0f 01 11\tlgdt\t[rcx]\n\
+              140002a03: 6a 08\tpush\t0x8\n\
+              140002a05: 48 8d 05 03 00 00 00\tlea\trax, [rip + 0x3]\n\
+              140002a0c: 50\tpush\trax\n\
+              140002a0d: 48 cb\tretfq\n\
+              140002a0f: 66 b8 10 00\tmov\tax, 0x10\n\
+              140002a13: 66 8e d8\tmov\tds, ax\n\
+              140002a16: 66 8e c0\tmov\tes, ax\n\
+              140002a19: 66 8e d0\tmov\tss, ax\n\
+              140002a1c: 31 c0\txor\teax, eax\n\
+              140002a1e: 66 8e e0\tmov\tfs, ax\n\
+              140002a21: 66 8e e8\tmov\tgs, ax\n\
+              140002a24: 0f 00 d0\tlldt\tax\n\
+              140002a27: 0f 00 da\tltr\tdx\n\
+              140002a2a: c3\tret\n"
+        );
+        let p11b_rep = verify_micro_asmrefine_str(z3_path, &mref_p11b_full, mref_p11b_map, false)
+            .map_err(|e| format!("FAIL [Phase 11B Micro-asmrefine clean control]: {e}"))?;
+        if !(p11b_rep.run_domain_proved
+            && p11b_rep.write_frame_proved
+            && p11b_rep.blit_span_proved
+            && p11b_rep.gdt_reload_proved)
+        {
+            return Err(format!("FAIL [Phase 11B Micro-asmrefine clean flags]: {p11b_rep:?}"));
+        }
+        // G5c-N21: Tampering IBPB MSR `0x49` -> `0x48` in `run_prod_domain_once` MUST be caught by Z3 (`sat`)!
+        let mref_n21 = mref_p11b_full.replace(
+            "14000261d: b9 49 00 00 00\tmov\tecx, 0x49\n",
+            "14000261d: b9 48 00 00 00\tmov\tecx, 0x48\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n21, mref_p11b_map, false).is_ok() {
+            return Err("FAIL [G5c-N21 Micro-asmrefine]: wrong IBPB MSR 0x48 in run_prod_domain_once was NOT caught by Z3!".into());
+        }
+        // G5c-N22: Relaxing `byte_off` bound `0xff9` -> `0x1001` (admitting aligned `off = 4096`, writing 8B past 4 KiB frame!) MUST be caught by Z3 (`sat`)!
+        let mref_n22 = mref_p11b_full.replace(
+            "14000270f: 49 81 f8 f9 0f 00 00\tcmp\tr8, 0xff9\n",
+            "14000270f: 49 81 f8 01 10 00 00\tcmp\tr8, 0x1001\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n22, mref_p11b_map, false).is_ok() {
+            return Err("FAIL [G5c-N22 Micro-asmrefine]: out-of-frame offset 0x1001 in write_prod_frame_u64 was NOT caught by Z3!".into());
+        }
+        // G5c-N23: Weakening fb_size shift `shl rbx, 0x2` (4 B/px) -> `shl rbx, 0x1` (2 B/px) in `blit_gop_span_checked` MUST be caught by Z3 (`sat`)!
+        let mref_n23 = mref_p11b_full.replace(
+            "140002837: 48 c1 e3 02\tshl\trbx, 0x2\n",
+            "140002837: 48 c1 e3 01\tshl\trbx, 0x1\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n23, mref_p11b_map, false).is_ok() {
+            return Err("FAIL [G5c-N23 Micro-asmrefine]: half-size fb check (2 B/px) in blit_gop_span_checked was NOT caught by Z3!".into());
+        }
+        // G5c-N24: Tampering GDT CS selector `push 0x8` (RPL=0) -> `push 0xb` (RPL=3!) in `l0_reload_gdt_and_tss` MUST be caught by Z3 (`sat`)!
+        let mref_n24 = mref_p11b_full.replace(
+            "140002a03: 6a 08\tpush\t0x8\n",
+            "140002a03: 6a 0b\tpush\t0xb\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n24, mref_p11b_map, false).is_ok() {
+            return Err("FAIL [G5c-N24 Micro-asmrefine]: RPL=3 CS selector 0xb in l0_reload_gdt_and_tss was NOT caught by Z3!".into());
+        }
+        println!("  PASS [Micro-asmrefine G5c-N21/N22/N23/N24] Z3 QF_BV proved Phase 11B controls unsat and rejected wrong IBPB MSR, frame OOB 0x1001, 2B/px fb check, & RPL=3 CS.");
 
         // Real .efi compilation for Gate 5 SSE plant & Gate 6 .pdata ceiling plant
         let efi_src = tdir.join("efi_test.rs");

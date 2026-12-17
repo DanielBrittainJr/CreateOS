@@ -12,7 +12,9 @@ use aead_chacha20::{
 use argon2id_mem::{block_coords, verify_rfc7693_and_rfc9106_kats};
 use boot_parse_v2::is_valid_tpm2_crb_config;
 use kernel_hal::cpu::clflush_slice;
-use kernel_hal::secret::{ct_eq_16, explicit_zero_slice, hal_scrub_stack_below};
+use kernel_hal::secret::{
+    ct_eq_16, explicit_zero_slice, explicit_zero_u64_slice, hal_scrub_stack_below, SecretLease,
+};
 use kernel_hal::{StaticBuf, StaticU64Buf};
 use lba_wall::{ieee_crc32, verify_crc32_check_value, LbaWall, CREATEOS_VAULT_TYPE_GUID};
 use nvme_rw_walled::{
@@ -39,11 +41,26 @@ static VAULT_TPM_BUF: StaticBuf<256> = StaticBuf::new();
 
 #[inline(never)]
 fn zero_u64_slice(s: &mut [u64]) {
-    let mut i = 0usize;
-    while i < s.len() {
-        s[i] = 0;
-        i += 1;
-    }
+    explicit_zero_u64_slice(s);
+}
+
+/// Phase 15B: Derives the session Vault Master Key directly from the typed passphrase sealed in
+/// `lease` + per-vault 16-byte `salt` using the off-stack `.bss` Argon2id buffers (zero stack bloat!).
+#[inline(never)]
+pub(crate) fn derive_vmk_from_lease(
+    lease: &SecretLease,
+    salt: &[u8; 16],
+    out_key: &mut [u8; 32],
+) -> bool {
+    ARGON_MEM.with(|mem| {
+        ARGON_SCRATCH_R.with(|sr| {
+            ARGON_SCRATCH_Z.with(|sz| {
+                ARGON_ADDR_BLK.with(|ab| {
+                    lease.derive_vault_key_argon2id(salt, mem, sr, sz, ab, out_key)
+                })
+            })
+        })
+    })
 }
 
 #[derive(Copy, Clone)]

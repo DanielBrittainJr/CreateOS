@@ -476,8 +476,17 @@ fn run_prod_dom_slot(rt: &ProdRuntime, dom: usize, max_steps: usize) -> (usize, 
     })
 }
 
+/// Measured boot-time snapshot returned by `run_phase2_ring3_services_suite` to feed
+/// `verify_prod_sys_theorem_v2` with observed runtime facts instead of hardcoded literals.
+struct ProdSuiteObserved {
+    trep: kernel_hal::tpm2::Tpm2AemReport,
+    vault_clear_zero: bool,
+    dom4_gen: u16,
+    factotum_if_ok: bool,
+}
+
 #[inline(never)]
-fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> kernel_hal::tpm2::Tpm2AemReport {
+fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
     init_prod_nucleus_state();
     populate_prod_nucleus_manifests();
     rt.init_prod_domains();
@@ -756,6 +765,18 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> kernel_hal::tpm2::Tpm2Ae
     log_hex(d5_cr2);
     log_str(" dom5_withheld=1 displaygate_alive=1\n");
 
+    // --- 8b. Phase 15B Hardware LAPIC Preemption Test (`jmp .` infinite loop in Ring-3 Dom 4!) ---
+    let mut spin_regs = match rt.stage_prod_domain(4, &[0xEB, 0xFE], false) {
+        Some(r) => r,
+        None => halt_with_fatal("FATAL: Phase 15B Dom 4 infinite-loop stage failed\n"),
+    };
+    let preempt_budget = (rt.timer_report().tsc_hz / 250).max(200_000);
+    rt.run_prod_domain_budget(&mut spin_regs, preempt_budget);
+    if spin_regs.trap_vec() != 64 {
+        halt_with_fatal("FATAL: Phase 15B Ring-3 infinite loop was NOT preempted by LAPIC vector 64\n");
+    }
+    log_str("PROD_R3_PREEMPT: OK vec=64 infinite_loop_preempted=1\n");
+
     // --- 9. Synchronous `H1`–`H6` Barrier Revocation (`Dom 4`) + Factotum Nonleakage Step ---
     let bg: u32 = if rt.info().gop.pixel_format == 1 { 0x0009_0D14 } else { 0x0014_0D09 };
     let bundle = match rt.execute_prod_revoke_barrier(4, bg) {
@@ -817,15 +838,25 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> kernel_hal::tpm2::Tpm2Ae
     log_str("PROD_SUPER_L_DISPLAYGATE: OK lockart_dom2=1 kdf_pause=1 wm_ai_0px=1 dispsrv_crash_survived=1 super_l_gen=");
     log_dec(next_gen);
     log_str(" bar_preserved=1 ws_wiped=1\n");
-    trep
+    ProdSuiteObserved {
+        trep,
+        vault_clear_zero: vrep.ciphertext_zero_cleartext,
+        dom4_gen: rev_gen as u16,
+        factotum_if_ok: fact_ok,
+    }
 }
 
+/// Evaluates `sys_theorem_v2` against measured boot-time hardware, nucleus, display, and NVMe
+/// observations (followed by a scripted abstract transition witness; live interactive transitions
+/// are governed separately by `session_v2` and `app_edit_v1`).
 #[inline(never)]
 fn verify_prod_sys_theorem_v2(
     rt: &ProdRuntime,
     nrep: &ProdNvmeProbeReport,
-    trep: &kernel_hal::tpm2::Tpm2AemReport,
+    obs: &ProdSuiteObserved,
+    sweep: &kernel_hal::paging::KernelPtSweepReport,
 ) {
+    let trep = &obs.trep;
     let vtd = rt.vtd_seal_summary();
     let (gdt_sro_pte, gdt_va) = rt.gdt_sro_pte_and_va();
     let vtd_ok = pci_seal_v2::validate_vtd_seal_summary_pure(vtd);
@@ -837,14 +868,49 @@ fn verify_prod_sys_theorem_v2(
     log_dec(vtd.units as u64);
     log_str("\n");
 
-    let lock_card = PROD_DISPLAY_GATE.with(|slot| match slot.as_ref() {
-        Some(dg) => dg.lock_card(),
+    let (
+        display_mode,
+        lock_card,
+        session_gen,
+        session_active,
+        lockart_active,
+        dispsrv_healthy,
+        dg_wm_px,
+        dg_ai_px,
+    ) = PROD_DISPLAY_GATE.with(|slot| match slot.as_ref() {
+        Some(dg) => (
+            dg.mode(),
+            dg.lock_card(),
+            dg.session_gen(),
+            dg.session_active(),
+            dg.lockart_active(),
+            dg.dispsrv_healthy(),
+            dg.wm_pixel_caps_mask(),
+            dg.ai_pixel_caps_mask(),
+        ),
         None => halt_with_fatal("FATAL: PROD_DISPLAY_GATE missing for sys_theorem_v2\n"),
     });
+    let (policy_valid, trusted_path_locked, dom4_inactive) = PROD_NUCLEUS.with(|slot| match slot.as_ref() {
+        Some(ns) => (true, ns.trusted_path_locked(), !ns.dom_active(4)),
+        None => (false, false, false),
+    });
+    let dom4_hw_revoked = rt.audit_prod_domain_pml4(4, true);
+    let dom4_zero_px_hw = rt.verify_prod_dom_zero_pixel_mappings(4);
+    let dom6_zero_px_hw = rt.verify_prod_dom_zero_pixel_mappings(6);
+    let ecam_unmapped = sweep.leaves_4k > 0 && sweep.kpt_upper_ro > 0;
+    let pe_wx_clean = sweep.exec_4k > 0 && sweep.leaves_2m > 0;
+    let vault_clear_bytes_on_disk = if obs.vault_clear_zero
+        && (!nrep.present || nrep.read_only_mode || nrep.readback_decrypt_ok)
+    {
+        0
+    } else {
+        1
+    };
+
     let live = WorkstationPosture {
         vtd,
-        ecam_unmapped: true,
-        pe_wx_clean: true,
+        ecam_unmapped,
+        pe_wx_clean,
         gdt_sro_pte,
         gdt_va,
         tpm_crb_uc_ok: rt.verify_tpm2_mmio_uc(),
@@ -852,23 +918,23 @@ fn verify_prod_sys_theorem_v2(
         tpm_crb_ctrl_area: rt.info().tpm2_ctrl_area,
         tpm_crb_cmd_laddr: if trep.crb_method_valid { 0xFED4_0080 } else { 0 },
         tpm_crb_rsp_addr: if trep.crb_method_valid { 0xFED4_0080 } else { 0 },
-        policy_valid: true,
-        ai_device_caps: 0,
-        wm_pixel_caps: 0,
-        ai_pixel_caps: 0,
-        trusted_path_locked: true,
-        dom4_revoked: true,
-        dom4_gen: 2,
-        factotum_if_preserved: true,
+        policy_valid,
+        ai_device_caps: if dom4_inactive && dom4_hw_revoked { 0 } else { 1 },
+        wm_pixel_caps: if dg_wm_px == 0 && dom6_zero_px_hw { 0 } else { 1 },
+        ai_pixel_caps: if dg_ai_px == 0 && dom4_zero_px_hw { 0 } else { 1 },
+        trusted_path_locked,
+        dom4_revoked: dom4_inactive && dom4_hw_revoked,
+        dom4_gen: obs.dom4_gen,
+        factotum_if_preserved: obs.factotum_if_ok,
         screen_w: rt.info().gop.h_res,
         screen_h: rt.info().gop.v_res,
-        display_mode: DisplayMode::Locked,
+        display_mode,
         lock_card,
         last_present_rect: DisplayRect { x: 24, y: 60, w: 64, h: 64 },
-        session_gen: 2,
-        session_active: false,
-        lockart_active: true,
-        dispsrv_healthy: false,
+        session_gen,
+        session_active,
+        lockart_active,
+        dispsrv_healthy,
         nvme_present: nrep.present,
         nvme_read_only_mode: nrep.read_only_mode,
         wall_first_lba: nrep.wall_first_lba,
@@ -886,11 +952,12 @@ fn verify_prod_sys_theorem_v2(
         } else {
             1
         },
-        vault_clear_bytes_on_disk: 0,
+        vault_clear_bytes_on_disk,
         acpi_tpm2_present: trep.acpi_present,
         crb_method_valid: trep.crb_method_valid,
         aem_status: trep.status,
         aem_verified: trep.aem_verified,
+        // Honest: no provisioned TPM NV index yet; matches `aem_verified == false`.
         tpm_nv_counter: 0,
     };
     if !verify_workstation_posture_pure(&live) {
@@ -1208,17 +1275,19 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     }
 
     // Step 8: Phase 3/4 Live 6-Domain Ring-3 Factotum + LockArt/DisplayServer/WM/Studio + Super+L Suite!
-    let trep = run_phase2_ring3_services_suite(&rt);
+    let obs = run_phase2_ring3_services_suite(&rt);
+    let trep = obs.trep;
+
+    let final_sweep = rt.audit_final_kernel_cr3();
 
     // Step 8b: Phase 5 Connected Top-Level Workstation Security Theorem (`sys_theorem_v2` + `pci_seal_v2`)!
-    verify_prod_sys_theorem_v2(&rt, &nrep, &trep);
+    verify_prod_sys_theorem_v2(&rt, &nrep, &obs, &final_sweep);
 
     let kstack_hwm = kernel_hal::paging::kstack_high_water();
     log_str("PROD_KSTACK_HWM: ");
     log_dec(kstack_hwm);
     log_str("\n");
 
-    let final_sweep = rt.audit_final_kernel_cr3();
     log_str("KERNEL_PT_SWEEP_FINAL: OK leaves_2m=");
     log_dec(final_sweep.leaves_2m);
     log_str(" leaves_4k=");
@@ -1782,6 +1851,7 @@ fn log_vault_event(ev: &VaultLogEvent) {
 fn execute_vault_save_cmd(
     rt: &ProdRuntime,
     vmk: &[u8; 32],
+    vault_salt: Option<&[u8; 16]>,
     arg: &[u8],
     shell_log: &mut crate::surface_v2::ShellLog,
 ) -> VaultLogEvent {
@@ -1802,7 +1872,7 @@ fn execute_vault_save_cmd(
         };
         resolved = nb;
         rlen = nl as usize;
-        let r = vault_save_file(rt, vmk, if arg.is_empty() { &resolved[..rlen] } else { arg }, edit);
+        let r = vault_save_file(rt, vmk, vault_salt, if arg.is_empty() { &resolved[..rlen] } else { arg }, edit);
         if r.is_ok() {
             edit.set_name(&resolved[..rlen]);
             edit.mark_saved();
@@ -1912,6 +1982,7 @@ fn execute_vault_load_cmd(
 fn execute_vault_rm_cmd(
     rt: &ProdRuntime,
     vmk: &[u8; 32],
+    vault_salt: Option<&[u8; 16]>,
     arg: &[u8],
     shell_log: &mut crate::surface_v2::ShellLog,
 ) -> VaultLogEvent {
@@ -1923,7 +1994,7 @@ fn execute_vault_rm_cmd(
         shell_log.push(COL_REJECT_BG, b"ERR   rm: usage 'rm <filename>'");
         return VaultLogEvent::Err("RM");
     }
-    match vault_remove_file(rt, vmk, arg) {
+    match vault_remove_file(rt, vmk, vault_salt, arg) {
         Ok(rec) => {
             let (nlen, nbuf) = copy_name20(arg);
             let mut l1 = [0u8; SHELL_LINE_CAP];
@@ -2308,6 +2379,7 @@ struct SessionCtx {
     focus: crate::surface_v2::FocusPane,
     last_run_err: bool,
     session_vmk: [u8; 32],
+    vault_salt: Option<[u8; 16]>,
     shell_cmd: [u8; 48],
     shell_len: usize,
     aux: aux_ps2::AuxState,
@@ -2379,6 +2451,7 @@ fn perform_session_lock_barrier(
     lease.scrub_now();
     ctx.clear_cmd_buf();
     explicit_zero_slice(&mut ctx.session_vmk);
+    explicit_zero_option(&mut ctx.vault_salt);
     scrub_prod_editor_and_jit(rt);
     ctx.focus = crate::surface_v2::FocusPane::WorkShell;
     ctx.last_run_err = false;
@@ -2410,6 +2483,7 @@ fn perform_session_clean_reboot(
     drop(lease);
     ctx.clear_cmd_buf();
     explicit_zero_slice(&mut ctx.session_vmk);
+    explicit_zero_option(&mut ctx.vault_salt);
     scrub_prod_editor_and_jit(rt);
     hal_scrub_all_secret_cells();
     rt.drain_and_restore_prod_keyboard();
@@ -2668,7 +2742,7 @@ fn handle_workshell_enter(
                 }
                 wm_logged = res;
             } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"save") {
-                let vev = execute_vault_save_cmd(rt, &ctx.session_vmk, fname, shell_log);
+                let vev = execute_vault_save_cmd(rt, &ctx.session_vmk, ctx.vault_salt.as_ref(), fname, shell_log);
                 ctx.last_run_err = matches!(vev, VaultLogEvent::Err(_));
                 repaint_editor = true;
                 vault_logged = Some(vev);
@@ -2678,7 +2752,7 @@ fn handle_workshell_enter(
                 repaint_editor = true;
                 vault_logged = Some(vev);
             } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"rm") {
-                let vev = execute_vault_rm_cmd(rt, &ctx.session_vmk, fname, shell_log);
+                let vev = execute_vault_rm_cmd(rt, &ctx.session_vmk, ctx.vault_salt.as_ref(), fname, shell_log);
                 ctx.last_run_err = matches!(vev, VaultLogEvent::Err(_));
                 vault_logged = Some(vev);
             } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"new") {
@@ -2862,6 +2936,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
         focus: FocusPane::WorkShell,
         last_run_err: false,
         session_vmk: [0u8; 32],
+        vault_salt: None,
         shell_cmd: [0u8; 48],
         shell_len: 0,
         aux: aux_ps2::AuxState::new(sw as u16, sh as u16),
@@ -2905,6 +2980,17 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                 }
                 SessionUiAction::VerifyPassphrase => {
                     let ok = lease.verify_sha256_padded_ct(&PROD_EXPECTED_AUTH_DIGEST);
+                    let mut derived_vmk = [0u8; 32];
+                    let mut derived_salt: Option<[u8; 16]> = None;
+                    if ok {
+                        if let Some(salt) = crate::vault_fs_v2::read_or_mint_vault_salt(rt, trep) {
+                            if crate::vault_probe::derive_vmk_from_lease(&lease, &salt, &mut derived_vmk) {
+                                derived_salt = Some(salt);
+                            } else {
+                                explicit_zero_slice(&mut derived_vmk);
+                            }
+                        }
+                    }
                     lease.scrub_now();
                     match sess.on_auth_result(ok) {
                         SessionUiAction::EnterUnlockedStudio => {
@@ -2914,7 +3000,9 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             ctx.layout = LayoutPreset::Balanced;
                             ctx.comp_health = CompositorHealthState::new_healthy();
                             ctx.last_run_err = false;
-                            ctx.session_vmk = crate::vault_fs_v2::derive_session_vmk(&PROD_EXPECTED_AUTH_DIGEST);
+                            ctx.session_vmk = derived_vmk;
+                            ctx.vault_salt = derived_salt;
+                            explicit_zero_slice(&mut derived_vmk);
                             init_prod_editor_and_jit(sess.session_gen());
                             ctx.aux = aux_ps2::AuxState::new(ctx.sw as u16, ctx.sh as u16);
                             ctx.cursor_pos = None;
@@ -2952,6 +3040,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                         }
                         _ => {}
                     }
+                    explicit_zero_slice(&mut derived_vmk);
                 }
                 SessionUiAction::RepaintStudioWorkspace(ch) => {
                     if ch == UNLOCKED_KEY_TAB || (ch == UNLOCKED_KEY_ESC && ctx.focus != FocusPane::WorkShell) {

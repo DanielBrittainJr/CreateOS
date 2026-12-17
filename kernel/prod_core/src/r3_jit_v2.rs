@@ -1,7 +1,10 @@
-//! Phase 8C Pure-Rust Native Block-to-x86-64 Compiler & Hardware Ring-3 `Dom 3` Runner.
+//! Unverified Sandboxed Ring-3 `Dom 3` Demo Block-to-x86-64 Compiler & Runner.
 //!
-//! Strictly `#![forbid(unsafe_code)]`, zero floats, zero SIMD, zero signed division,
-//! zero heap allocation, and ZERO hardcoded outputs.
+//! Security scope: this module is `#![forbid(unsafe_code)]` safe Rust, **NOT** Verus-verified
+//! and **NOT** routed through `block_emit`/`validator`. Isolation relies on Wall 2 hardware
+//! containment only (Ring-3 CPL=3, per-domain KPTI CR3, W^X audited PML4, clean XSAVE, and
+//! hardware LAPIC preemption timer on `VEC_BEAT_TIMER` = 64). Zero floats, zero SIMD, zero
+//! signed division, zero heap allocation, and zero hardcoded outputs.
 //!
 //! Pipeline:
 //!   1. Parses live editable `EditBuf` (`const NAME = INT;`, `beat Name { ... }`, assignments,

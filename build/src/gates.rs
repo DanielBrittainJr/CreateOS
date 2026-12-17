@@ -1509,12 +1509,13 @@ pub fn audit_efi_secret_hygiene_str(
     let verify_sym = find_sym("hal_verify_passphrase_ct");
     let lease_scrub_sym = find_sym("scrub_now");
 
-    // Phase 15A anti-DSE scrubbers in `createos-prod.efi` (`kernel_prod_core`).
+    // Phase 15A/15B anti-DSE scrubbers in `createos-prod.efi` (`kernel_prod_core` + `kernel_hal`).
     let is_prod_binary = syms.values().any(|n| n.contains("kernel_prod_core"));
     let zero_slice_sym = find_sym_substr("explicit_zero_slice");
     let prod_scrub_sym = find_sym_substr("25scrub_prod_editor_and_jit");
     let clear_cmd_sym = find_sym_substr("13clear_cmd_buf");
     let jit_scrub_sym = find_sym_substr("10JitScratch10scrub_zero");
+    let vmk_kdf_sym = find_sym("hal_derive_vault_key_argon2id");
     if is_prod_binary {
         if prod_scrub_sym.is_none() {
             violations.push("Gate 5c P15A: missing `scrub_prod_editor_and_jit` symbol in prod link map".into());
@@ -1524,6 +1525,9 @@ pub fn audit_efi_secret_hygiene_str(
         }
         if jit_scrub_sym.is_none() {
             violations.push("Gate 5c P15A: missing `JitScratch::scrub_zero` symbol in prod link map".into());
+        }
+        if vmk_kdf_sym.is_none() {
+            violations.push("Gate 5c P15B: missing `hal_derive_vault_key_argon2id` symbol in prod link map".into());
         }
     }
 
@@ -1573,6 +1577,7 @@ pub fn audit_efi_secret_hygiene_str(
     let prod_scrub_range = to_range(prod_scrub_sym);
     let clear_cmd_range = to_range(clear_cmd_sym);
     let jit_scrub_range = to_range(jit_scrub_sym);
+    let vmk_kdf_range = to_range(vmk_kdf_sym);
     let scrub_range = to_range(scrub_sym);
     let ct_range = to_range(ct_sym);
     let ct16_range = to_range(ct16_sym);
@@ -1587,6 +1592,8 @@ pub fn audit_efi_secret_hygiene_str(
     let mut prod_scrub_zero_calls = 0usize;
     let mut clear_cmd_calls_zero = false;
     let mut jit_scrub_zero_calls = 0usize;
+    let mut vmk_kdf_zero_calls = 0usize;
+    let mut vmk_kdf_calls_scrub_stack = false;
     let mut scrub_stack_calls_zero = false;
     let mut all_scrub_calls_zero = false;
     let mut lease_scrub_calls_zero = false;
@@ -1635,6 +1642,9 @@ pub fn audit_efi_secret_hygiene_str(
                 if in_range(addr, verify_range) {
                     verify_zero_calls += 1;
                 }
+                if in_range(addr, vmk_kdf_range) {
+                    vmk_kdf_zero_calls += 1;
+                }
             }
             if is_zero_target {
                 if in_range(addr, prod_scrub_range) {
@@ -1652,6 +1662,9 @@ pub fn audit_efi_secret_hygiene_str(
             }
             if scrub_va.is_some() && target == scrub_va && in_range(addr, verify_range) {
                 verify_calls_scrub_stack = true;
+            }
+            if scrub_va.is_some() && target == scrub_va && in_range(addr, vmk_kdf_range) {
+                vmk_kdf_calls_scrub_stack = true;
             }
         }
 
@@ -1763,6 +1776,14 @@ pub fn audit_efi_secret_hygiene_str(
         violations.push(format!(
             "Gate 5c P15A: `JitScratch::scrub_zero` must invoke `hal_explicit_zero` / `explicit_zero_slice` for consts, code, and out_bytes, found {jit_scrub_zero_calls} calls"
         ));
+    }
+    if vmk_kdf_sym.is_some() && vmk_kdf_zero_calls < 5 {
+        violations.push(format!(
+            "Gate 5c P15B: `hal_derive_vault_key_argon2id` must zero pwd_buf + 4 Argon2 scratch buffers via `hal_explicit_zero`, found {vmk_kdf_zero_calls} calls"
+        ));
+    }
+    if vmk_kdf_sym.is_some() && !vmk_kdf_calls_scrub_stack {
+        violations.push("Gate 5c P15B: `hal_derive_vault_key_argon2id` does not call `hal_scrub_stack_below`".into());
     }
 
     Ok(SecretHygieneReport {
@@ -2044,19 +2065,20 @@ pub fn check_no_verify_cfg_drift(files: &[std::path::PathBuf]) -> Result<(), Str
 }
 
 // ===========================================================================
-// Phase 3: Post-Link Z3 `QF_BV` Binary Equivalence (`Micro-asmrefine`)
+// Post-Link Disassembly Audits + Z3 `QF_BV` Checks (`Micro-asmrefine` / Binary Fingerprints)
 //
-// Modeled directly on seL4 `SEL4GraphRefine.thy`: decodes actual linked x86-64
-// machine instructions from `llvm-objdump -d --x86-asm-syntax=intel` under a
-// strict closed-world decoder (any unrecognized instruction/operand fails
-// closed!) and proves via pinned `z3.exe` (`QF_BV`, `unsat`):
-//   1. `ct_eq_32`: address-independent straight-line execution, `rsp_exit == rsp_0`,
-//      and `al_exit == 1 <==> forall i in 0..32. A[i] == B[i]`.
-//   2. `ct_eq_16`: address-independent straight-line execution, `rsp_exit == rsp_0`,
-//      and `al_exit == 1 <==> forall i in 0..16. A[i] == B[i]`.
-//   3. `hal_scrub_stack_below`: `rsp_exit == rsp_0`, stack alloc `>= 0xC30`,
-//      and live `call hal_explicit_zero` passes `rcx <= rsp_0 - 8`, `rdx >= 0xC00`,
-//      and `rcx + rdx <= rsp_0` (defeats fake `.pdata` / truncated scrub!).
+// Scope & honesty note: NOT seL4-style whole-kernel graph refinement (`SEL4GraphRefine.thy`).
+// These 34 post-link checks over `llvm-objdump -d --x86-asm-syntax=intel` split into two tiers:
+//   - Tier A (15/34 CFG Symbolic Execution): decodes instructions and symbolically executes
+//     control-flow paths into `z3.exe` (`QF_BV`, `unsat`) — `ct_eq_32`, `ct_eq_16`,
+//     `hal_scrub_stack_below`, `scrub_now`, `verify_tpm2_mmio_uc`, `flip_prod_surface_ro`,
+//     `verify_prod_dom_zero_pixel_mappings`, `present_prod_rect_clipped`,
+//     `audit_prod_domain_pml4`, `execute_prod_revoke_barrier`, `flip_prod_surface_ring_ro`,
+//     `map_prod_surface_ring_d3`, `finish_and_unmap_prod_surface_ring`, and `hal_explicit_zero`.
+//   - Tier B (19/34 Binary Fingerprints + Z3 Side Queries): closed-world linear disassembly
+//     pattern checks extracting immediate masks/selectors/guards and checking bit-vector
+//     properties with Z3 (4 of which check extracted constants only). Tied to the pinned LLVM
+//     toolchain's codegen and intended as post-link regression gates, not full binary refinement.
 // ===========================================================================
 
 #[derive(Debug, Clone)]

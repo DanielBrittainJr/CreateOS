@@ -793,6 +793,13 @@ impl ProdSessionState {
         }
     }
 
+    pub open spec fn spec_super_l_admitted(self, origin: InputOrigin, receipt_gen: u64) -> bool {
+        origin.is_physical_spec()
+            && self.auth_mode_spec() != AuthMode::SealedHalt
+            && !self.reboot_requested_spec()
+            && receipt_gen == self.session_gen_spec()
+    }
+
     /// Physical `Super+L` / `Ctrl+Alt+L` atomic lock barrier transition.
     /// Consumes a non-`Copy` hardware `DisplayLockReceipt` matching `self.session_gen` AND
     /// requires `origin.is_physical()` (synthetic events are mathematically rejected!).
@@ -803,6 +810,7 @@ impl ProdSessionState {
         receipt: DisplayLockReceipt,
     ) -> (ok: bool)
         ensures
+            ok <==> old(self).spec_super_l_admitted(origin, receipt.session_gen_spec()),
             !origin.is_physical_spec() ==> (!ok && *final(self) == *old(self)),
             (receipt.session_gen_spec() != old(self).session_gen_spec()) ==> (!ok && *final(self) == *old(self)),
             ok ==> (
@@ -952,11 +960,15 @@ pub proof fn theorem_locked_zero_workspace_exposure(tracked s: &ProdSessionState
     use_type_invariant(s);
 }
 
-pub proof fn theorem_synthetic_cannot_spoof_super_l(origin: InputOrigin)
+pub proof fn theorem_synthetic_cannot_spoof_super_l(
+    s: ProdSessionState,
+    origin: InputOrigin,
+    receipt_gen: u64,
+)
     requires
         !origin.is_physical_spec(),
     ensures
-        !origin.is_physical_spec(),
+        !s.spec_super_l_admitted(origin, receipt_gen),
 {
 }
 

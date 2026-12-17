@@ -535,16 +535,26 @@ pub fn validate_vtd_seal_summary_pure(s: VtdSealSummary) -> (ok: bool)
 }
 
 // ---------------------------------------------------------------------------
-// 7. Kernel 4 KiB Identity Supervisor Read-Only + No-Execute PTE Audit
+// 7. Kernel 4 KiB Identity Supervisor Read-Only + No-Execute PTE Bit Predicate
+//    (Scope: verified x86-64 PTE bit-layout predicate; hardware MMU semantics trusted.)
 // ---------------------------------------------------------------------------
 
+pub open spec fn spec_pte_is_present_4k(pte: u64) -> bool {
+    (pte & PTE_P) != 0 && (pte & PTE_PS) == 0
+}
+
+pub open spec fn spec_pte_identity_mapped_4k(pte: u64, va: u64) -> bool {
+    (pte & PHYS_ADDR_MASK_4K) == (va & !0xFFFu64)
+}
+
+pub open spec fn spec_pte_supervisor_ro_nx(pte: u64) -> bool {
+    (pte & PTE_RW) == 0 && (pte & PTE_US) == 0 && (pte & PTE_XD) != 0
+}
+
 pub open spec fn spec_kernel_sro_pte_valid(pte: u64, va: u64) -> bool {
-    (pte & PTE_P) != 0
-        && (pte & PHYS_ADDR_MASK_4K) == (va & !0xFFFu64)
-        && (pte & PTE_RW) == 0
-        && (pte & PTE_US) == 0
-        && (pte & PTE_PS) == 0
-        && (pte & PTE_XD) != 0
+    spec_pte_is_present_4k(pte)
+        && spec_pte_identity_mapped_4k(pte, va)
+        && spec_pte_supervisor_ro_nx(pte)
 }
 
 #[inline(never)]

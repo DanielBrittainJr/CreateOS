@@ -1,0 +1,8 @@
+# Pin lockfile line endings so Gate 1 SHA-256 verification of tools/sysroot.lock.json
+# and tools/qemu.lock.json is identical regardless of host git core.autocrlf settings.
+tools/*.lock.json text eol=crlf
+
+# Normalize Rust sources, TOML manifests, and Markdown docs to LF across checkouts.
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf

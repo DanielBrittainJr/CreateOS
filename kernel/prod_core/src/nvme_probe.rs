@@ -9,7 +9,7 @@ use kernel_hal::ProdNvmeSession;
 use kernel_hal::secret::explicit_zero_slice;
 use kernel_hal::types::ProdRuntime;
 use kernel_hal::StaticBuf;
-use lba_wall::LbaWall;
+use lba_wall::{ieee_crc32, LbaWall};
 use nvme_rw_walled::{
     audit_walled_io_sqe, build_flush_sqe, build_walled_write_sqe, decode_superblock_checked,
     encode_superblock, next_cow_plan, pick_active_superblock, VaultSuperblock,
@@ -43,7 +43,10 @@ pub(crate) fn mint_session_lba_wall(sess: &mut kernel_hal::ProdNvmeSession) -> O
                     let r2 = r1 && sess.read_bytes(1024, ent);
                     let r3 = r2 && sess.read_bytes((sess.nsze() - 1) * 512, bak);
                     let w = if r3 {
-                        LbaWall::verify_gpt_and_mint(mbr, pri, bak, ent, sess.nsze(), 512)
+                        match LbaWall::verify_gpt_and_mint(mbr, pri, bak, ent, sess.nsze(), 512) {
+                            Some(wall) if sess.bind_verified_wall(&wall) => Some(wall),
+                            _ => None,
+                        }
                     } else {
                         None
                     };
@@ -91,42 +94,138 @@ pub(crate) fn read_4k_lba(
     sess.submit_walled_io(wall, &sqe) && sess.read_rx_bytes(dst)
 }
 
-/// Reads dual CoW superblocks (`SB_A` and `SB_B`) strictly read-only and selects the highest
-/// valid CRC32-verified epoch via Verus `pick_active_superblock`.
+/// Explicit 3-way result of reading `SB_A` and `SB_B` (never conflates NVMe I/O error or
+/// superblock corruption with an unformatted blank vault!).
+#[derive(Copy, Clone)]
+pub(crate) enum SbReadState {
+    Active {
+        is_a: bool,
+        sb: VaultSuperblock,
+        salt: Option<[u8; 16]>,
+    },
+    Unformatted,
+    IoOrCorrupt,
+}
+
+const SB_SALT_MAGIC: [u8; 4] = *b"SLT2";
+const SB_SALT_OFF: usize = 60; // [60..64] magic, [64..80] salt, [80..84] IEEE CRC32([60..80])
+
+pub(crate) fn encode_sb_salt_trailer(page: &mut [u8; 4096], salt: &[u8; 16]) {
+    let mut i = 0usize;
+    while i < 4 {
+        page[SB_SALT_OFF + i] = SB_SALT_MAGIC[i];
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 16 {
+        page[SB_SALT_OFF + 4 + j] = salt[j];
+        j += 1;
+    }
+    let crc = ieee_crc32(&page[SB_SALT_OFF..SB_SALT_OFF + 20]).to_le_bytes();
+    let mut c = 0usize;
+    while c < 4 {
+        page[SB_SALT_OFF + 20 + c] = crc[c];
+        c += 1;
+    }
+}
+
+pub(crate) fn decode_sb_salt_trailer(page: &[u8; 4096]) -> Option<[u8; 16]> {
+    if page[SB_SALT_OFF] != SB_SALT_MAGIC[0]
+        || page[SB_SALT_OFF + 1] != SB_SALT_MAGIC[1]
+        || page[SB_SALT_OFF + 2] != SB_SALT_MAGIC[2]
+        || page[SB_SALT_OFF + 3] != SB_SALT_MAGIC[3]
+    {
+        return None;
+    }
+    let stored = u32::from_le_bytes([
+        page[SB_SALT_OFF + 20],
+        page[SB_SALT_OFF + 21],
+        page[SB_SALT_OFF + 22],
+        page[SB_SALT_OFF + 23],
+    ]);
+    if ieee_crc32(&page[SB_SALT_OFF..SB_SALT_OFF + 20]) != stored {
+        return None;
+    }
+    let mut salt = [0u8; 16];
+    let mut nonzero = 0u8;
+    let mut j = 0usize;
+    while j < 16 {
+        let b = page[SB_SALT_OFF + 4 + j];
+        salt[j] = b;
+        nonzero |= b;
+        j += 1;
+    }
+    if nonzero == 0 {
+        return None;
+    }
+    Some(salt)
+}
+
+fn page_is_all_zero(page: &[u8; 4096]) -> bool {
+    let mut i = 0usize;
+    while i < 4096 {
+        if page[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Reads dual CoW superblocks (`SB_A` and `SB_B`) strictly read-only, selects the highest
+/// valid CRC32-verified epoch `>= min_epoch_floor`, and distinguishes blank disks from I/O errors!
 #[inline(never)]
 pub(crate) fn read_active_superblock(
     sess: &mut ProdNvmeSession,
     wall: &LbaWall,
     tmp_page: &mut [u8; 4096],
-) -> Option<(bool, VaultSuperblock)> {
+    min_epoch_floor: u64,
+) -> SbReadState {
     let step: u64 = if wall.sector_bytes() == 512 { 8 } else { 1 };
     let lba_a = wall.first_lba();
     let lba_b = lba_a + step;
 
     let mut sb_bytes = [0u8; 60];
-    let dec_a = if read_4k_lba(sess, wall, 30, lba_a, tmp_page) {
-        let mut i = 0usize;
-        while i < 60 {
-            sb_bytes[i] = tmp_page[i];
-            i += 1;
-        }
-        decode_superblock_checked(&sb_bytes)
-    } else {
-        None
-    };
+    let ok_a = read_4k_lba(sess, wall, 30, lba_a, tmp_page);
+    if !ok_a {
+        explicit_zero_slice(&mut sb_bytes);
+        return SbReadState::IoOrCorrupt;
+    }
+    let a_zero = page_is_all_zero(tmp_page);
+    let salt_a = decode_sb_salt_trailer(tmp_page);
+    let mut i = 0usize;
+    while i < 60 {
+        sb_bytes[i] = tmp_page[i];
+        i += 1;
+    }
+    let dec_a = decode_superblock_checked(&sb_bytes);
 
-    let dec_b = if read_4k_lba(sess, wall, 31, lba_b, tmp_page) {
-        let mut i = 0usize;
-        while i < 60 {
-            sb_bytes[i] = tmp_page[i];
-            i += 1;
-        }
-        decode_superblock_checked(&sb_bytes)
-    } else {
-        None
-    };
+    let ok_b = read_4k_lba(sess, wall, 31, lba_b, tmp_page);
+    if !ok_b {
+        explicit_zero_slice(&mut sb_bytes);
+        return SbReadState::IoOrCorrupt;
+    }
+    let b_zero = page_is_all_zero(tmp_page);
+    let salt_b = decode_sb_salt_trailer(tmp_page);
+    let mut j = 0usize;
+    while j < 60 {
+        sb_bytes[j] = tmp_page[j];
+        j += 1;
+    }
+    let dec_b = decode_superblock_checked(&sb_bytes);
     explicit_zero_slice(&mut sb_bytes);
-    pick_active_superblock(dec_a, dec_b, 0)
+
+    match pick_active_superblock(dec_a, dec_b, min_epoch_floor) {
+        Some((true, sb)) => SbReadState::Active { is_a: true, sb, salt: salt_a },
+        Some((false, sb)) => SbReadState::Active { is_a: false, sb, salt: salt_b },
+        None => {
+            if a_zero && b_zero && min_epoch_floor == 0 {
+                SbReadState::Unformatted
+            } else {
+                SbReadState::IoOrCorrupt
+            }
+        }
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -251,12 +350,12 @@ pub fn run_prod_nvme_probe(rt: &ProdRuntime) -> ProdNvmeProbeReport {
         // boot-probe `epoch=2` transaction! Keep 0 writes and preserve user encrypted files intact.
         let existing_sb = NVME_READ_BUF.with(|read_buf| {
             explicit_zero_slice(read_buf);
-            let active = read_active_superblock(sess, &wall, read_buf);
+            let active = read_active_superblock(sess, &wall, read_buf, 0);
             explicit_zero_slice(read_buf);
             clflush_slice(read_buf);
             active
         });
-        if let Some((_is_a, sb)) = existing_sb {
+        if let SbReadState::Active { sb, .. } = existing_sb {
             if sb.epoch >= 3 {
                 rep.existing_vault_preserved = true;
                 rep.existing_epoch = sb.epoch;
@@ -352,12 +451,33 @@ pub fn run_prod_nvme_probe(rt: &ProdRuntime) -> ProdNvmeProbeReport {
 
                                             let rd_data_ok = rd_sb_ok
                                                 && read_4k_lba(sess, &wall, 25, plan.target_data_lba, read_buf);
-                                            rep.readback_decrypt_ok = rd_data_ok
+                                            let mut dec_ok = rd_data_ok
                                                 && matches!(sb_dec, Some(sb) if sb.epoch == 2 && sb.nonce_counter == 2 && sb.root_tag == tag)
                                                 && aead_decrypt_in_place(&vmk, &nonce, &aad, read_buf, &tag)
                                                 && read_buf[0] == b'F'
                                                 && read_buf[7] == b'M'
                                                 && read_buf[35] == b'2';
+                                            // Phase 15B: Exercise >64 completions across the 64-slot IOCQ phase flip (1 -> 0)!
+                                            if dec_ok {
+                                                let mut wrap_i = 0u16;
+                                                while wrap_i < 66 {
+                                                    if !read_4k_lba(sess, &wall, 100 + wrap_i, plan.target_sb_lba, read_buf) {
+                                                        dec_ok = false;
+                                                        break;
+                                                    }
+                                                    wrap_i += 1;
+                                                }
+                                                let mut chk2 = [0u8; 60];
+                                                let mut ci2 = 0usize;
+                                                while ci2 < 60 {
+                                                    chk2[ci2] = read_buf[ci2];
+                                                    ci2 += 1;
+                                                }
+                                                dec_ok = dec_ok
+                                                    && matches!(decode_superblock_checked(&chk2), Some(sb) if sb.epoch == 2);
+                                                explicit_zero_slice(&mut chk2);
+                                            }
+                                            rep.readback_decrypt_ok = dec_ok;
                                         }
                                     }
                                 }

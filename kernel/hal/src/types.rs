@@ -1064,14 +1064,22 @@ impl TimerReady {
             let (xcr0, xsave_sz) = enable_avx2_xcr0(&info.features);
             let (mxcsr, xstate_bv) = build_and_seal_clean_xsave_page();
             let avx = Avx2SealReport { xcr0, xsave_sz, mxcsr, xstate_bv };
-            (ProdRuntime { _sealed: () }, avx)
+            (
+                ProdRuntime {
+                    timer_mode: self.timer_mode,
+                    is_x2apic: self.is_x2apic,
+                    _sealed: (),
+                },
+                avx,
+            )
         }
     }
 }
 
-/// Phase 0 Thin Production Microkernel v2 Runtime (`createos-prod.efi`).
-/// Zero legacy `DOM1`/`DOM2`/`V1`/`V1L`, zero Ring-0 UI/editor/parser/selftest coupling.
+/// Production Microkernel v2 Runtime (`createos-prod.efi`).
 pub struct ProdRuntime {
+    timer_mode: TimerMode,
+    is_x2apic: bool,
     _sealed: (),
 }
 
@@ -1240,9 +1248,26 @@ impl ProdRuntime {
 
     #[inline(always)]
     pub fn run_prod_domain(&self, regs: &mut crate::prod_kpti::ProdDomainRegs) {
+        let tr = self.timer_report();
+        let default_budget = (tr.tsc_hz / 20).max(1_000_000);
+        self.run_prod_domain_budget(regs, default_budget);
+    }
+
+    #[inline(always)]
+    pub fn run_prod_domain_budget(&self, regs: &mut crate::prod_kpti::ProdDomainRegs, budget_ticks: u64) {
         let f = self.info().features;
+        let tr = self.timer_report();
         unsafe {
-            crate::prod_kpti::run_prod_domain_once(regs, f.has_md_clear, f.has_ibrs_ibpb);
+            crate::prod_kpti::run_prod_domain_with_deadline(
+                regs,
+                f.has_md_clear,
+                f.has_ibrs_ibpb,
+                self.timer_mode,
+                self.is_x2apic,
+                tr.tsc_hz,
+                tr.lapic_hz,
+                budget_ticks,
+            );
         }
     }
 

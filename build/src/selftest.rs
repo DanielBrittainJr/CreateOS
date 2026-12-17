@@ -2364,6 +2364,7 @@ fn run_temp_tests(
             " 0001:00001700 _RNvNtCs0_16kernel_prod_core4boot25scrub_prod_editor_and_jit 0000000140001700 f\n",
             " 0001:00001800 _RNvMNtCs0_16kernel_prod_core4bootNtB2_10SessionCtx13clear_cmd_buf 0000000140001800 f\n",
             " 0001:00001900 _RNvMNtCs0_16kernel_prod_core9r3_jit_v2NtB2_10JitScratch10scrub_zero 0000000140001900 f\n",
+            " 0001:00001a00 hal_derive_vault_key_argon2id 0000000140001a00 f\n",
         );
         let g5c_p15a_good = format!(
             "{}{}",
@@ -2379,6 +2380,13 @@ fn run_temp_tests(
                 "  140001905: e8 f6 fc ff ff\tcall\t0x140001600\n",
                 "  14000190a: e8 f1 fc ff ff\tcall\t0x140001600\n",
                 "  14000190f: c3\tret\n",
+                "  140001a00: e8 fb f5 ff ff\tcall\t0x140001000\n",
+                "  140001a05: e8 f6 f5 ff ff\tcall\t0x140001000\n",
+                "  140001a0a: e8 f1 f5 ff ff\tcall\t0x140001000\n",
+                "  140001a0f: e8 ec f5 ff ff\tcall\t0x140001000\n",
+                "  140001a14: e8 e7 f5 ff ff\tcall\t0x140001000\n",
+                "  140001a19: e8 e2 f6 ff ff\tcall\t0x140001100\n",
+                "  140001a1e: c3\tret\n",
             )
         );
         let g5c_p15a_ok = audit_efi_secret_hygiene_str(&g5c_p15a_good, g5c_p15a_map, &[(0x1100, 3104)], vec![])?;
@@ -2399,6 +2407,16 @@ fn run_temp_tests(
         let g5c_p15a_n3 = g5c_p15a_good.replace("  14000190a: e8 f1 fc ff ff\tcall\t0x140001600\n", "  14000190a: 90\tnop\n");
         if audit_efi_secret_hygiene_str(&g5c_p15a_n3, g5c_p15a_map, &[(0x1100, 3104)], vec![])?.violations.is_empty() {
             return Err("FAIL [Gate 5c G5c-P15A-3 DSE in JitScratch::scrub_zero]: NOT CAUGHT!".into());
+        }
+        // G5c-P15B-1: drop one `hal_explicit_zero` from `hal_derive_vault_key_argon2id`
+        let g5c_p15b_n1 = g5c_p15a_good.replace("  140001a14: e8 e7 f5 ff ff\tcall\t0x140001000\n", "  140001a14: 90\tnop\n");
+        if audit_efi_secret_hygiene_str(&g5c_p15b_n1, g5c_p15a_map, &[(0x1100, 3104)], vec![])?.violations.is_empty() {
+            return Err("FAIL [Gate 5c G5c-P15B-1 DSE in hal_derive_vault_key_argon2id]: NOT CAUGHT!".into());
+        }
+        // G5c-P15B-2: drop `hal_scrub_stack_below` from `hal_derive_vault_key_argon2id`
+        let g5c_p15b_n2 = g5c_p15a_good.replace("  140001a19: e8 e2 f6 ff ff\tcall\t0x140001100\n", "  140001a19: 90\tnop\n");
+        if audit_efi_secret_hygiene_str(&g5c_p15b_n2, g5c_p15a_map, &[(0x1100, 3104)], vec![])?.violations.is_empty() {
+            return Err("FAIL [Gate 5c G5c-P15B-2 missing stack scrub in hal_derive_vault_key_argon2id]: NOT CAUGHT!".into());
         }
         // Negative 6: Gate 2 `forget` / `ManuallyDrop` / `MaybeUninit` / `hal_sealed_token` bans MUST catch ALL!
         let empty_allow: BTreeSet<&str> = BTreeSet::new();

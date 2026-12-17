@@ -1,7 +1,11 @@
-//! Layer 2 Production Core (`kernel_prod_core`) — Thin `#![forbid(unsafe_code)]` Microkernel v2 Nucleus.
+//! Layer 2 Production Core (`kernel_prod_core`) — `#![forbid(unsafe_code)]` Microkernel v2 Workstation.
 //!
-//! Zero Ring-0 UI, zero editor/studio/console, zero font tables, zero `blang_v3_front` parser,
-//! zero `Mode::Verify` test harnesses, and zero legacy `DOM1`/`DOM2`/`V1`/`V1L` domains.
+//! Links Verus-verified nucleus, session, display-gate, LBA-wall, AEAD/Argon2id memory-safety,
+//! SHA-256, and editor (`app_foundation_v1`, `app_edit_v1`) crates, alongside unverified safe-Rust
+//! Ring-0 workstation UI (`surface_v2`, `glyphs_v2`, `spring_v2`), NVMe CoW vault orchestration
+//! (`vault_fs_v2`), and the sandboxed Ring-3 demo compiler (`r3_jit_v2`, isolated by Wall 2 Ring-3
+//! KPTI + W^X + LAPIC preemption timer rather than `block_emit`/`validator`).
+//! Contains zero `Mode::Verify` test harnesses and zero legacy `DOM1`/`DOM2`/`V1`/`V1L` domains.
 
 #![no_std]
 #![forbid(unsafe_code)]

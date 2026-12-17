@@ -15,7 +15,7 @@ pub struct EditBuf {
 }
 
 const NEW_TEMPLATE_SOURCE: [&[u8]; 10] = [
-    b"// New Ring-3 Dom 3 Block Kernel",
+    b"// New Sandboxed Ring-3 Dom 3 Demo Kernel",
     b"const N = 32;",
     b"const GAIN = 2;",
     b"const BIAS = 1;",
@@ -28,7 +28,7 @@ const NEW_TEMPLATE_SOURCE: [&[u8]; 10] = [
 ];
 
 const DEFAULT_ENGINE_SOURCE: [&[u8]; 16] = [
-    b"// Verified Ring-3 Dom 3 Block Kernel (live editable)",
+    b"// Sandboxed Ring-3 Dom 3 Demo Kernel (unverified JIT)",
     b"// Tab: switch pane | Arrows: move | Ctrl+R: run",
     b"const N = 32;",
     b"const GAIN = 3;",

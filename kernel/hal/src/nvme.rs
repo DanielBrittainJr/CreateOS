@@ -1136,6 +1136,9 @@ pub struct ProdNvmeSession {
     c: Controller,
     io_tail: u16,
     io_head: u16,
+    io_phase: bool,
+    bound_nsid: u32,
+    bound_wall: Option<(u64, u64, u32)>,
     rx_lo: u64,
     rx_hi: u64,
     tx_lo: u64,
@@ -1145,6 +1148,23 @@ pub struct ProdNvmeSession {
 }
 
 impl ProdNvmeSession {
+    /// Binds one GPT-verified `LbaWall` to this NVMe session and namespace (`nsid = 1`).
+    /// Prevents any subsequent caller from swapping an unrelated wall or targeting another namespace.
+    #[inline(never)]
+    pub fn bind_verified_wall(&mut self, wall: &lba_wall::LbaWall) -> bool {
+        if wall.sector_bytes() != self.c.bytes
+            || wall.last_lba() >= self.c.nsze
+            || wall.first_lba() > wall.last_lba()
+        {
+            return false;
+        }
+        let bounds = (wall.first_lba(), wall.last_lba(), wall.sector_bytes());
+        if let Some(prev) = self.bound_wall {
+            return prev == bounds;
+        }
+        self.bound_wall = Some(bounds);
+        true
+    }
     pub fn nsze(&self) -> u64 {
         self.c.nsze
     }
@@ -1195,7 +1215,13 @@ impl ProdNvmeSession {
             blocks - 1, 0, 0, 0,
         ];
         let ok = unsafe {
-            submit_io_sqe_and_wait_raw(&self.c, &mut self.io_tail, &mut self.io_head, &cmd)
+            submit_io_sqe_and_wait_raw(
+                &self.c,
+                &mut self.io_tail,
+                &mut self.io_head,
+                &mut self.io_phase,
+                &cmd,
+            )
         };
         if ok {
             unsafe {
@@ -1245,17 +1271,38 @@ impl ProdNvmeSession {
     }
 
     /// Submits one Verus-audited (`audit_walled_io_sqe`) I/O command and waits for CQE.
-    /// Hard-refuses ANY non-Read opcode (`opc != 0x02`) when `!allow_write` (bare-metal `Boot A`)!
+    /// Hard-refuses ANY non-Read opcode (`opc != 0x02`) when `!allow_write` (bare-metal `Boot A`),
+    /// enforces `nsid == bound_nsid`, and requires `wall` to match the session's bound `LbaWall`!
     #[inline(never)]
     pub fn submit_walled_io(&mut self, wall: &lba_wall::LbaWall, cmd: &[u32; 16]) -> bool {
         let opc = cmd[0] & 0xFF;
         if !self.allow_write && opc != 0x02 {
             return false;
         }
+        if cmd[1] != self.bound_nsid {
+            return false;
+        }
+        let Some((bfirst, blast, bsec)) = self.bound_wall else {
+            return false;
+        };
+        if wall.first_lba() != bfirst
+            || wall.last_lba() != blast
+            || wall.sector_bytes() != bsec
+        {
+            return false;
+        }
         if !nvme_rw_walled::audit_walled_io_sqe(cmd, wall, self.rx_lo, self.rx_hi, self.tx_lo, self.tx_hi) {
             return false;
         }
-        unsafe { submit_io_sqe_and_wait_raw(&self.c, &mut self.io_tail, &mut self.io_head, cmd) }
+        unsafe {
+            submit_io_sqe_and_wait_raw(
+                &self.c,
+                &mut self.io_tail,
+                &mut self.io_head,
+                &mut self.io_phase,
+                cmd,
+            )
+        }
     }
 }
 
@@ -1264,6 +1311,7 @@ unsafe fn submit_io_sqe_and_wait_raw(
     c: &Controller,
     io_tail: &mut u16,
     io_head: &mut u16,
+    io_phase: &mut bool,
     cmd: &[u32; 16],
 ) -> bool {
     let old_tail = *io_tail;
@@ -1285,16 +1333,20 @@ unsafe fn submit_io_sqe_and_wait_raw(
     }
     *io_tail = new_tail;
     let head = *io_head;
+    let want_phase: u32 = if *io_phase { 1 } else { 0 };
     let cq_entry = (c.queue.base.wrapping_add(4096 + 8192).wrapping_add((head as u64) << 4)) as *const u32;
     let start = rdtsc();
     let budget = ticks(5000);
     loop {
         let dw3 = read_volatile(cq_entry.add(3));
         core::sync::atomic::compiler_fence(SeqCst);
-        if ((dw3 >> 16) & 1) == 1 {
+        if ((dw3 >> 16) & 1) == want_phase {
             let status = (dw3 >> 17) & 0x7FFF;
             let next_head = (head + 1) & 63;
             *io_head = next_head;
+            if next_head == 0 {
+                *io_phase = !*io_phase;
+            }
             if mmio(c.bar, c.stride, cq_db, next_head as u64).is_none() {
                 return false;
             }
@@ -1366,6 +1418,9 @@ unsafe fn with_prod_nvme_session_dyn(
             c,
             io_tail,
             io_head,
+            io_phase: true,
+            bound_nsid: 1,
+            bound_wall: None,
             rx_lo,
             rx_hi,
             tx_lo,

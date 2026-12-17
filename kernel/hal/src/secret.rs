@@ -65,6 +65,12 @@ pub fn explicit_zero_slice(buf: &mut [u8]) {
     hal_explicit_zero(buf.as_mut_ptr(), buf.len());
 }
 
+/// Safe `u64` slice wrapper over `hal_explicit_zero` (anti-DSE for Argon2id scratch slabs).
+#[inline(never)]
+pub fn explicit_zero_u64_slice(buf: &mut [u64]) {
+    hal_explicit_zero(buf.as_mut_ptr().cast::<u8>(), buf.len().saturating_mul(8));
+}
+
 /// Phase 15A safe volatile zeroing of any `Option<T>` static `.bss` cell (`+0` asm, zero UB):
 /// drops the inner value first (`*slot = None`), volatile-zeros every payload + padding byte
 /// via `hal_explicit_zero`, and restores a valid `None` via `ptr::write`.
@@ -272,6 +278,63 @@ pub extern "C" fn hal_verify_passphrase_ct(
     matched
 }
 
+/// Phase 15B: Derives the 32-byte Vault Master Key directly from the typed passphrase sealed in
+/// `SECRET_VAULT[slot]` plus a per-vault 16-byte `salt` via verified `argon2id_mem` (`m=32 KiB,
+/// t=3, p=4`, RFC 9106 §5.3 profile; full 64 MiB profile awaits dynamic slab allocator).
+/// Audited post-link by Gate 5c for anti-DSE `hal_explicit_zero` + `hal_scrub_stack_below`.
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn hal_derive_vault_key_argon2id(
+    slot: usize,
+    len: usize,
+    salt: &[u8; 16],
+    work_mem: &mut [u64; 4096],
+    scratch_r: &mut [u64; 128],
+    scratch_z: &mut [u64; 128],
+    addr_blk: &mut [u64; 128],
+    out_key: &mut [u8; 32],
+) -> bool {
+    hal_explicit_zero(out_key.as_mut_ptr(), out_key.len());
+    if slot >= SECRET_SLOT_COUNT || len == 0 || len > MAX_PASSWORD_BYTES {
+        hal_scrub_stack_below();
+        return false;
+    }
+    let mut pwd_buf = [0u8; MAX_PASSWORD_BYTES];
+    let slot_ptr = unsafe { slot_base_ptr(slot) as *const u8 };
+    let mut k = 0usize;
+    while k < MAX_PASSWORD_BYTES {
+        let raw = unsafe { ptr::read_volatile(slot_ptr.add(k)) };
+        let mask = ((k < len) as u8).wrapping_neg();
+        pwd_buf[k] = raw & mask;
+        k += 1;
+    }
+    let ok = match argon2id_mem::Argon2Params::new(32u32, 3u32, 4u32, true) {
+        Some(params) => argon2id_mem::argon2id_compute_full(
+            &params,
+            &pwd_buf[..len],
+            salt,
+            &[],
+            b"CreateOS-VMK-Argon2id-v2",
+            work_mem,
+            scratch_r,
+            scratch_z,
+            addr_blk,
+            out_key,
+        ),
+        None => false,
+    };
+    if !ok {
+        hal_explicit_zero(out_key.as_mut_ptr(), out_key.len());
+    }
+    hal_explicit_zero(pwd_buf.as_mut_ptr(), pwd_buf.len());
+    hal_explicit_zero(work_mem.as_mut_ptr().cast::<u8>(), work_mem.len() * 8);
+    hal_explicit_zero(scratch_r.as_mut_ptr().cast::<u8>(), scratch_r.len() * 8);
+    hal_explicit_zero(scratch_z.as_mut_ptr().cast::<u8>(), scratch_z.len() * 8);
+    hal_explicit_zero(addr_blk.as_mut_ptr().cast::<u8>(), addr_blk.len() * 8);
+    hal_scrub_stack_below();
+    ok
+}
+
 /// Exclusive, non-Copy, non-Clone handle to one fixed-address HAL secret vault slot.
 /// Safe `kernel_core` code can NEVER extract raw secret bytes; dropping or locking scrubs via
 /// `hal_explicit_zero` + `clflush_range` + `hal_scrub_stack_below`.
@@ -353,6 +416,30 @@ impl SecretLease {
     #[inline(never)]
     pub fn verify_sha256_padded_ct(&self, expected_digest: &[u8; 32]) -> bool {
         hal_verify_passphrase_ct(self.slot, self.len, expected_digest)
+    }
+
+    /// Derives a 32-byte Vault Master Key directly from the typed passphrase held in this lease
+    /// plus `salt` via verified `argon2id_mem`, scrubbing all temporary buffers before returning.
+    #[inline(never)]
+    pub fn derive_vault_key_argon2id(
+        &self,
+        salt: &[u8; 16],
+        work_mem: &mut [u64; 4096],
+        scratch_r: &mut [u64; 128],
+        scratch_z: &mut [u64; 128],
+        addr_blk: &mut [u64; 128],
+        out_key: &mut [u8; 32],
+    ) -> bool {
+        hal_derive_vault_key_argon2id(
+            self.slot,
+            self.len,
+            salt,
+            work_mem,
+            scratch_r,
+            scratch_z,
+            addr_blk,
+            out_key,
+        )
     }
 }
 

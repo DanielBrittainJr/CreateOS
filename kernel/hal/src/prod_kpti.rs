@@ -32,7 +32,8 @@ use validator::{
     XSTATE_BV_CLEAN,
 };
 
-use crate::cpu::{fatal_halt, mfence, read_cr3, sfence, verw_mds_clear, write_cr3, wrmsr};
+use crate::apic::{lapic_eoi_now, lapic_write};
+use crate::cpu::{fatal_halt, mfence, rdtsc, read_cr3, sfence, verw_mds_clear, write_cr3, wrmsr};
 use crate::kpti::{
     __kpti_start, kpti_prod_run_user, IST1_GUARDED, IST2_GUARDED, IST3_GUARDED,
     KPTI_ENTRY_STACK, KPTI_GDT_PAGE, KPTI_IDT_PAGE, Page4K, PageTable, ProdUserContext,
@@ -461,6 +462,59 @@ pub(crate) unsafe fn run_prod_domain_once(
     kpti_prod_run_user(ptr::addr_of_mut!(regs.ctx));
 }
 
+/// Phase 15B: Executes one Ring-3 quantum under a hardware LAPIC preemption deadline (`VEC_BEAT_TIMER` = 64)
+/// so an infinite-loop or non-trapping Ring-3 domain can never hang the workstation!
+#[inline(never)]
+pub(crate) unsafe fn run_prod_domain_with_deadline(
+    regs: &mut ProdDomainRegs,
+    has_md_clear: bool,
+    has_ibrs_ibpb: bool,
+    timer_mode: boot_guards::TimerMode,
+    is_x2apic: bool,
+    tsc_hz: u64,
+    lapic_hz: u64,
+    budget_ticks: u64,
+) {
+    let ticks = if budget_ticks == 0 {
+        (tsc_hz / 20).max(1_000_000)
+    } else {
+        budget_ticks
+    };
+    if timer_mode == boot_guards::TimerMode::TscDeadline {
+        if !is_x2apic {
+            mfence();
+        }
+        wrmsr(0x6E0, rdtsc().wrapping_add(ticks));
+    } else {
+        let mut cnt = if tsc_hz > 0 && lapic_hz > 0 {
+            (ticks.wrapping_mul(lapic_hz)) / tsc_hz
+        } else {
+            100_000
+        };
+        if cnt == 0 {
+            cnt = 1;
+        }
+        if cnt > 0xFFFF_FFFF {
+            cnt = 0xFFFF_FFFF;
+        }
+        lapic_write(0x380, cnt as u32);
+    }
+
+    run_prod_domain_once(regs, has_md_clear, has_ibrs_ibpb);
+
+    if timer_mode == boot_guards::TimerMode::TscDeadline {
+        wrmsr(0x6E0, 0);
+        if !is_x2apic {
+            mfence();
+        }
+    } else {
+        lapic_write(0x380, 0);
+    }
+    if regs.ctx.trap_vec >= 32 && regs.ctx.trap_vec != 255 {
+        lapic_eoi_now();
+    }
+}
+
 #[inline(never)]
 pub(crate) unsafe fn write_prod_frame_u64(dom: usize, frame_slot: usize, byte_off: usize, val: u64) -> bool {
     if dom >= MAX_DOMAINS || frame_slot >= 4 || byte_off > 4088 || (byte_off & 7) != 0 {
@@ -575,7 +629,8 @@ pub(crate) unsafe fn execute_prod_revoke_barrier(
     let dma_quiet = !crate::nvme::live();
     let dma_r = DmaQuietReceipt::mint_hw_dma_receipt(if dma_quiet { 0 } else { 1 }, dma_quiet);
 
-    // H6: Trusted-path HID drain (PS/2 IRQ1/12 masked, zero active untrusted input sinks).
+    // H6: Trusted-path HID invariant receipt (relies on boot-time 8259 PIC/IOAPIC IRQ1+12 masking
+    // from `init_lapic_and_timers` and zero active untrusted HID sinks; not re-polled on port 0x64 here).
     let hid_r = HidDrainReceipt::mint_hw_hid_receipt(0, true, true);
 
     assemble_barrier_bundle(vspace_r, spec_r, disp_r, dma_r, hid_r)

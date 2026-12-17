@@ -706,18 +706,24 @@ pub fn step_workstation_posture_exec(
 // 5. Top-Level Connected Inductive Security Theorems
 // ===========================================================================
 
-/// **Theorem 1 — Base Case `I(S_0, P)`:**
-/// Any initial workstation posture admitted by `verify_workstation_posture_pure` establishes the
-/// complete 5-subsystem security invariant `spec_system_invariants(s0)`.
-pub proof fn theorem_sys_init_establishes_invariants(s0: WorkstationPosture)
+/// **Theorem 1 — Hostile-Action Rejection under `I(S, P)`:**
+/// From ANY workstation posture satisfying `spec_system_invariants(s0)`, hostile Ring-3 presents
+/// from WM or AI Clerk, any present overlapping `TrustedBar` (`y < 36`), and any non-allowlisted
+/// NVMe opcode (e.g., Format NVM `0x80`) leave the abstract posture strictly unchanged!
+pub proof fn theorem_sys_init_establishes_invariants(
+    s0: WorkstationPosture,
+    rect: DisplayRect,
+    bad_rect: DisplayRect,
+    lba: u64,
+)
     requires
-        spec_hw_quarantine_inv(s0),
-        spec_authority_inv(s0),
-        spec_display_inv(s0),
-        spec_storage_inv(s0),
-        spec_attestation_inv(s0),
-    ensures
         spec_system_invariants(s0),
+        bad_rect.y < TRUSTED_BAR_H,
+    ensures
+        spec_step_workstation(s0, WorkstationOp::PresentRing3 { src_dom: DOM_WM, rect }) == s0,
+        spec_step_workstation(s0, WorkstationOp::PresentRing3 { src_dom: DOM_AI_CLERK, rect }) == s0,
+        spec_step_workstation(s0, WorkstationOp::PresentRing3 { src_dom: DOM_DISPLAY_SRV, rect: bad_rect }) == s0,
+        spec_step_workstation(s0, WorkstationOp::WalledNvmeOp { target_lba: lba, opcode: 0x80u16 }) == s0,
 {
 }
 

@@ -31,7 +31,7 @@ use kernel_hal::types::ProdRuntime;
 use prod_display_v2::DisplayRect;
 use session_v2::{validate_multipage_ring_transfer, CompositorHealthState};
 
-use crate::surface_v2::{theme_palette, ThemeId, COL_BADGE_EMERALD};
+use crate::surface_v2::{COL_BADGE_EMERALD, STUDIO_PAL};
 
 pub const R3_TILE_W: usize = 256;
 pub const R3_TILE_H: usize = 48;
@@ -400,7 +400,6 @@ const DOM5_HOSTILE_WX_CRASH_CODE: &[u8] = &[
 #[inline(never)]
 pub fn run_r3_viewport_compositor(
     rt: &ProdRuntime,
-    theme: ThemeId,
     samples: &[i64; 32],
     health: &mut CompositorHealthState,
     tile: &mut R3TileSurface,
@@ -419,7 +418,7 @@ pub fn run_r3_viewport_compositor(
         return None;
     }
 
-    let pal = theme_palette(theme);
+    let pal = STUDIO_PAL;
     let d3_code = emit_dom3_producer();
     let d5_code = emit_dom5_compositor();
 

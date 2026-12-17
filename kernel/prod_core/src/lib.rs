@@ -3,7 +3,7 @@
 //! Links Verus-verified nucleus, session, display-gate, LBA-wall, AEAD/Argon2id memory-safety,
 //! SHA-256, editor (`app_foundation_v1`, `app_edit_v1`), and Ring-3 compiler/validator
 //! (`block_ir_v1`, `block_emit_v1`, `validator`) crates, alongside unverified safe-Rust
-//! Ring-0 workstation UI (`surface_v2`, `glyphs_v2`, `spring_v2`), NVMe CoW vault orchestration
+//! Ring-0 workstation UI (`surface_v2`, `glyphs_v2`), NVMe CoW vault orchestration
 //! (`vault_fs_v2`), and the live workstation compiler driver (`r3_jit_v2`: safe-Rust text-to-`OpV1`
 //! lowering fronted by Verus-proved Wall 1 `block_emit_v1` + `validator::validate_block` and
 //! executed under Wall 2 Ring-3 KPTI + W^X + LAPIC preemption + VT-d).
@@ -51,7 +51,6 @@ pub mod nvme_probe;
 pub mod r3_disp_v2;
 pub mod r3_jit_v2;
 pub mod r3_services_v2;
-pub mod spring_v2;
 pub mod surface_v2;
 pub mod vault_fs_v2;
 pub mod vault_probe;

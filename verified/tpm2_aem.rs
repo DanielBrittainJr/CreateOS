@@ -19,6 +19,7 @@ pub const TPM2_ST_NO_SESSIONS: u16        = 0x8001u16;
 pub const TPM2_ST_SESSIONS: u16           = 0x8002u16;
 pub const TPM2_RC_SUCCESS: u32            = 0x0000_0000u32;
 
+pub const TPM2_CC_NV_DEFINE_SPACE: u32    = 0x0000_012Au32;
 pub const TPM2_CC_NV_INCREMENT: u32       = 0x0000_014Au32;
 pub const TPM2_CC_NV_READ: u32            = 0x0000_014Eu32;
 pub const TPM2_CC_UNSEAL: u32             = 0x0000_015Eu32;
@@ -31,8 +32,15 @@ pub const TPM2_CC_POLICY_PCR: u32         = 0x0000_017Fu32;
 pub const TPM2_ALG_SHA256: u16            = 0x000Bu16;
 pub const TPM2_ALG_NULL: u16              = 0x0010u16;
 pub const TPM2_SE_POLICY: u8              = 0x01u8;
+pub const TPM2_RH_OWNER: u32              = 0x4000_0001u32;
 pub const TPM2_RH_NULL: u32               = 0x4000_0007u32;
 pub const TPM2_RS_PW: u32                 = 0x4000_0009u32;
+
+/// Canonical CreateOS persistent TPM 2.0 handles (`Phase 16B`).
+pub const TPM2_NV_COUNTER_INDEX: u32      = 0x0140_0020u32;
+pub const TPM2_AEM_SEAL_HANDLE: u32       = 0x8100_0020u32;
+/// `TPMA_NV_OWNERWRITE | AUTHWRITE | TPM_NT_COUNTER(1<<4) | OWNERREAD | AUTHREAD`.
+pub const TPMA_NV_COUNTER_ATTRS: u32      = 0x0006_0016u32;
 
 /// PCR mask selecting PCRs 0, 2, 4, 7 (`(1<<0) | (1<<2) | (1<<4) | (1<<7) == 0x95`).
 pub const TPM2_PCR_MASK_0247: u8          = 0x95u8;
@@ -169,6 +177,7 @@ pub fn encode_pcr_read_0247(buf: &mut [u8]) -> (res: Option<usize>)
 }
 
 /// Encodes `TPM2_StartAuthSession` (TPM2_SE_POLICY, SHA-256, 32-byte `nonce_caller`, 59 bytes).
+#[inline(never)]
 pub fn encode_start_auth_session(buf: &mut [u8], nonce_caller: &[u8; 32]) -> (res: Option<usize>)
     ensures
         final(buf).len() == old(buf).len(),
@@ -207,6 +216,7 @@ pub fn encode_start_auth_session(buf: &mut [u8], nonce_caller: &[u8; 32]) -> (re
 }
 
 /// Encodes `TPM2_PolicyPCR` binding `session_handle` to `pcr_digest` over SHA-256 PCRs `{0, 2, 4, 7}` (58 bytes).
+#[inline(never)]
 pub fn encode_policy_pcr_0247(
     buf: &mut [u8],
     session_handle: u32,
@@ -251,6 +261,7 @@ pub fn encode_policy_pcr_0247(
 }
 
 /// Encodes `TPM2_Unseal` with policy `session_handle` (27 bytes).
+#[inline(never)]
 pub fn encode_unseal(buf: &mut [u8], item_handle: u32, session_handle: u32) -> (res: Option<usize>)
     ensures
         final(buf).len() == old(buf).len(),
@@ -296,6 +307,7 @@ pub fn encode_flush_context(buf: &mut [u8], handle: u32) -> (res: Option<usize>)
 }
 
 /// Encodes `TPM2_NV_Read` for 8-byte monotonic rollback counter (35 bytes).
+#[inline(never)]
 pub fn encode_nv_read(buf: &mut [u8], nv_index: u32, size: u16) -> (res: Option<usize>)
     ensures
         final(buf).len() == old(buf).len(),
@@ -324,6 +336,7 @@ pub fn encode_nv_read(buf: &mut [u8], nv_index: u32, size: u16) -> (res: Option<
 }
 
 /// Encodes `TPM2_NV_Increment` (31 bytes).
+#[inline(never)]
 pub fn encode_nv_increment(buf: &mut [u8], nv_index: u32) -> (res: Option<usize>)
     ensures
         final(buf).len() == old(buf).len(),
@@ -349,6 +362,42 @@ pub fn encode_nv_increment(buf: &mut [u8], nv_index: u32) -> (res: Option<usize>
     Some(31)
 }
 
+/// Encodes `TPM2_NV_DefineSpace` for an 8-byte `TPM_NT_COUNTER` monotonic NV counter
+/// under `TPM2_RH_OWNER` with empty PW auth (45 bytes).
+pub fn encode_nv_define_space_counter(buf: &mut [u8], nv_index: u32) -> (res: Option<usize>)
+    ensures
+        final(buf).len() == old(buf).len(),
+        res.is_some() <==> old(buf).len() >= 45,
+        res.is_some() ==> (
+            res.unwrap() == 45usize
+            && crb_cmd_header_valid(final(buf)@, 45, TPM2_ST_SESSIONS, TPM2_CC_NV_DEFINE_SPACE)
+            && be32_spec(final(buf)[31], final(buf)[32], final(buf)[33], final(buf)[34]) == nv_index
+            && be32_spec(final(buf)[37], final(buf)[38], final(buf)[39], final(buf)[40]) == TPMA_NV_COUNTER_ATTRS
+            && be16_spec(final(buf)[43], final(buf)[44]) == 8u16
+        ),
+{
+    if buf.len() < 45 {
+        return None;
+    }
+    put_be16(buf, 0, TPM2_ST_SESSIONS);
+    put_be32(buf, 2, 45u32);
+    put_be32(buf, 6, TPM2_CC_NV_DEFINE_SPACE);
+    put_be32(buf, 10, TPM2_RH_OWNER);         // authHandle = TPM_RH_OWNER
+    put_be32(buf, 14, 9u32);                  // authorizationSize = 9
+    put_be32(buf, 18, TPM2_RS_PW);            // PW session
+    put_be16(buf, 22, 0u16);                  // nonce
+    buf[24] = 0u8;                            // attrs
+    put_be16(buf, 25, 0u16);                  // hmac
+    put_be16(buf, 27, 0u16);                  // auth.size = 0
+    put_be16(buf, 29, 14u16);                 // publicInfo.size = 14
+    put_be32(buf, 31, nv_index);              // nvIndex
+    put_be16(buf, 35, TPM2_ALG_SHA256);       // nameAlg = SHA-256
+    put_be32(buf, 37, TPMA_NV_COUNTER_ATTRS); // TPMA_NV_COUNTER + owner/auth RW
+    put_be16(buf, 41, 0u16);                  // authPolicy.size = 0
+    put_be16(buf, 43, 8u16);                  // dataSize = 8 bytes (u64 counter)
+    Some(45)
+}
+
 // ===========================================================================
 // 2. Verified CRB Response Parser & Zero-Secret-On-Error Unseal
 // ===========================================================================
@@ -360,6 +409,7 @@ pub struct CrbRespHeader {
     pub rc: u32,
 }
 
+#[inline(never)]
 pub fn parse_crb_response_header(buf: &[u8]) -> (res: Option<CrbRespHeader>)
     ensures
         res.is_some() ==> (
@@ -393,6 +443,7 @@ pub fn parse_crb_response_header(buf: &[u8]) -> (res: Option<CrbRespHeader>)
 ///   - Returns `true` ONLY when `hdr.tag == TPM2_ST_SESSIONS`, `hdr.rc == TPM2_RC_SUCCESS`,
 ///     `paramSize >= 34`, and `outData.size == 32`.
 ///   - On ANY failure (including policy mismatch `TPM_RC_POLICY_FAIL`), zeroes 100% of `out_secret`!
+#[inline(never)]
 pub fn parse_unseal_response(buf: &[u8], out_secret: &mut [u8; 32]) -> (ok: bool)
     ensures
         ok ==> (
@@ -452,6 +503,130 @@ pub fn parse_unseal_response(buf: &[u8], out_secret: &mut [u8; 32]) -> (ok: bool
         i = i + 1;
     }
     true
+}
+
+/// Parses a `TPM2_PCR_Read` response for SHA-256 PCRs `{0, 2, 4, 7}` (`4 x 32 B = 128 B`).
+/// Zeroes 100% of `out_pcrs` on any malformed header, non-zero RC, wrong PCR selection, or
+/// digest count/size mismatch.
+#[inline(never)]
+pub fn parse_pcr_read_0247_digests(buf: &[u8], out_pcrs: &mut [u8; 128]) -> (ok: bool)
+    ensures
+        ok ==> (
+            buf.len() >= 164
+            && be16_spec(buf[0], buf[1]) == TPM2_ST_NO_SESSIONS
+            && be32_spec(buf[6], buf[7], buf[8], buf[9]) == TPM2_RC_SUCCESS
+            && buf[21] == TPM2_PCR_MASK_0247
+            && be32_spec(buf[24], buf[25], buf[26], buf[27]) == 4u32
+        ),
+        !ok ==> (forall|i: int| 0 <= i < 128 ==> final(out_pcrs)[i] == 0u8),
+{
+    let mut z0: usize = 0;
+    while z0 < 128
+        invariant 0 <= z0 <= 128, forall|k: int| 0 <= k < z0 ==> out_pcrs[k] == 0u8,
+        decreases 128 - z0,
+    {
+        out_pcrs[z0] = 0u8;
+        z0 = z0 + 1;
+    }
+    let hdr = match parse_crb_response_header(buf) {
+        Some(h) => h,
+        None => return false,
+    };
+    if hdr.tag != TPM2_ST_NO_SESSIONS || hdr.rc != TPM2_RC_SUCCESS || hdr.size < 164u32 {
+        return false;
+    }
+    if get_be32(buf, 14) != 1u32
+        || get_be16(buf, 18) != TPM2_ALG_SHA256
+        || buf[20] != 3u8
+        || buf[21] != TPM2_PCR_MASK_0247
+        || buf[22] != 0u8
+        || buf[23] != 0u8
+        || get_be32(buf, 24) != 4u32
+    {
+        return false;
+    }
+    if get_be16(buf, 28) != 32u16
+        || get_be16(buf, 62) != 32u16
+        || get_be16(buf, 96) != 32u16
+        || get_be16(buf, 130) != 32u16
+    {
+        return false;
+    }
+    let mut p: usize = 0;
+    while p < 4
+        invariant
+            0 <= p <= 4,
+            buf.len() >= 164,
+        decreases 4 - p,
+    {
+        let src_base = 30usize + p * 34usize;
+        let dst_base = p * 32usize;
+        let mut j: usize = 0;
+        while j < 32
+            invariant
+                0 <= j <= 32,
+                0 <= p < 4,
+                src_base == 30usize + p * 34usize,
+                dst_base == p * 32usize,
+                buf.len() >= 164,
+            decreases 32 - j,
+        {
+            out_pcrs[dst_base + j] = buf[src_base + j];
+            j = j + 1;
+        }
+        p = p + 1;
+    }
+    true
+}
+
+/// Parses a `TPM2_StartAuthSession` response, returning the non-zero `sessionHandle` iff
+/// `tag == TPM2_ST_NO_SESSIONS`, `rc == TPM2_RC_SUCCESS`, and `size >= 14`.
+#[inline(never)]
+pub fn parse_start_auth_session_response(buf: &[u8]) -> (res: Option<u32>)
+    ensures
+        res.is_some() ==> (
+            buf.len() >= 14
+            && be16_spec(buf[0], buf[1]) == TPM2_ST_NO_SESSIONS
+            && be32_spec(buf[6], buf[7], buf[8], buf[9]) == TPM2_RC_SUCCESS
+            && res.unwrap() != 0u32
+            && res.unwrap() == be32_spec(buf[10], buf[11], buf[12], buf[13])
+        ),
+{
+    let hdr = parse_crb_response_header(buf)?;
+    if hdr.tag != TPM2_ST_NO_SESSIONS || hdr.rc != TPM2_RC_SUCCESS || hdr.size < 14u32 {
+        return None;
+    }
+    let handle = get_be32(buf, 10);
+    if handle == 0u32 {
+        return None;
+    }
+    Some(handle)
+}
+
+/// Parses a `TPM2_NV_Read` response carrying an 8-byte big-endian monotonic NV counter.
+/// Refuses any non-zero RC, wrong tag, truncated parameter area, or `data.size != 8`.
+#[inline(never)]
+pub fn parse_nv_read_u64_response(buf: &[u8]) -> (res: Option<u64>)
+    ensures
+        res.is_some() ==> (
+            buf.len() >= 24
+            && be16_spec(buf[0], buf[1]) == TPM2_ST_SESSIONS
+            && be32_spec(buf[6], buf[7], buf[8], buf[9]) == TPM2_RC_SUCCESS
+            && be16_spec(buf[14], buf[15]) == 8u16
+        ),
+{
+    let hdr = parse_crb_response_header(buf)?;
+    if hdr.tag != TPM2_ST_SESSIONS || hdr.rc != TPM2_RC_SUCCESS || hdr.size < 24u32 {
+        return None;
+    }
+    let param_sz = get_be32(buf, 10);
+    let data_sz = get_be16(buf, 14);
+    if param_sz < 10u32 || param_sz > hdr.size - 14u32 || data_sz != 8u16 {
+        return None;
+    }
+    let hi = get_be32(buf, 16) as u64;
+    let lo = get_be32(buf, 20) as u64;
+    Some((hi << 32u64) | lo)
 }
 
 // ===========================================================================

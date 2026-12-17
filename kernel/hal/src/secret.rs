@@ -15,7 +15,7 @@
 use core::cell::UnsafeCell;
 use core::hint::black_box;
 use core::ptr;
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 pub const SECRET_SLOT_BYTES: usize = 128;
 pub const MAX_PASSWORD_BYTES: usize = 64;
@@ -188,6 +188,49 @@ static BOOT_RNG_VALID: AtomicBool = AtomicBool::new(false);
 static FATAL_SCRUB_HOOK: AtomicUsize = AtomicUsize::new(0);
 static FATAL_SCRUB_RUNNING: AtomicBool = AtomicBool::new(false);
 
+// Phase 16B: Physical 64 MiB VT-d-isolated (`ProtectedPool`, `P = 0`) Argon2id slab registry.
+pub const ARGON2_64MIB_BYTES: usize = 65_536 * 1024;
+pub const ARGON2_64MIB_WORDS: usize = 65_536 * 128;
+static ARGON2_SLAB_PHYS: AtomicU64 = AtomicU64::new(0);
+static ARGON2_SLAB_BYTES: AtomicUsize = AtomicUsize::new(0);
+static ARGON2_SLAB_BUSY: AtomicBool = AtomicBool::new(false);
+static ARGON2_SLAB_DIRTY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn register_argon2_64m_slab(base: u64, bytes: usize) {
+    if base != 0 && (base & 0x1F_FFFF) == 0 && bytes >= ARGON2_64MIB_BYTES {
+        ARGON2_SLAB_PHYS.store(base, Ordering::Release);
+        ARGON2_SLAB_BYTES.store(bytes, Ordering::Release);
+    }
+}
+
+#[inline(always)]
+pub fn argon2_64m_slab_info() -> (u64, usize) {
+    (
+        ARGON2_SLAB_PHYS.load(Ordering::Acquire),
+        ARGON2_SLAB_BYTES.load(Ordering::Acquire),
+    )
+}
+
+#[inline(never)]
+fn hal_scrub_argon2_64m_slab_force() {
+    let pa = ARGON2_SLAB_PHYS.load(Ordering::Acquire);
+    let bytes = ARGON2_SLAB_BYTES.load(Ordering::Acquire);
+    if pa == 0 || bytes < ARGON2_64MIB_BYTES {
+        ARGON2_SLAB_DIRTY.store(false, Ordering::Release);
+        return;
+    }
+    let ptr = pa as *mut u64;
+    let mut i = 0usize;
+    unsafe {
+        while i < ARGON2_64MIB_WORDS {
+            ptr::write_volatile(ptr.add(i), 0u64);
+            i = i.wrapping_add(1);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+    ARGON2_SLAB_DIRTY.store(false, Ordering::Release);
+}
+
 /// Non-generic helper combining `hal_explicit_zero` + `clflush_range` (avoids per-callsite
 /// monomorphization bloat while keeping `hal_scrub_all_secret_cells` / `scrub_now` inline for Z3).
 #[inline(never)]
@@ -237,6 +280,9 @@ pub(crate) fn hal_run_fatal_scrub_hook() {
     let src = BOOT_RNG_SEED.bytes.get().cast::<u8>();
     BOOT_RNG_VALID.store(false, Ordering::Release);
     hal_zero_and_clflush_raw(src, 32);
+    if ARGON2_SLAB_DIRTY.load(Ordering::Acquire) {
+        hal_scrub_argon2_64m_slab_force();
+    }
     if FATAL_SCRUB_RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -343,9 +389,10 @@ pub extern "C" fn hal_verify_passphrase_ct(
     matched
 }
 
-/// Phase 15B: Derives the 32-byte Vault Master Key directly from the typed passphrase sealed in
-/// `SECRET_VAULT[slot]` plus a per-vault 16-byte `salt` via verified `argon2id_mem` (`m=32 KiB,
-/// t=3, p=4`, RFC 9106 §5.3 profile; full 64 MiB profile awaits dynamic slab allocator).
+/// Phase 16B: Derives the 32-byte Vault Master Key directly from the typed passphrase sealed in
+/// `SECRET_VAULT[slot]` plus a per-vault 16-byte `salt` via verified `argon2id_mem` using the
+/// full RFC 9106 production profile (`Argon2Params::production_64mib()`: `m = 65,536 KiB = 64 MiB`,
+/// `t = 3`, `p = 4`) backed by the VT-d-isolated (`ProtectedPool`, `P = 0`) physical `64 MiB` slab.
 /// Audited post-link by Gate 5c for anti-DSE `hal_explicit_zero` + `hal_scrub_stack_below`.
 #[no_mangle]
 #[inline(never)]
@@ -353,7 +400,6 @@ pub extern "C" fn hal_derive_vault_key_argon2id(
     slot: usize,
     len: usize,
     salt: &[u8; 16],
-    work_mem: &mut [u64; 4096],
     scratch_r: &mut [u64; 128],
     scratch_z: &mut [u64; 128],
     addr_blk: &mut [u64; 128],
@@ -361,6 +407,19 @@ pub extern "C" fn hal_derive_vault_key_argon2id(
 ) -> bool {
     hal_explicit_zero(out_key.as_mut_ptr(), out_key.len());
     if slot >= SECRET_SLOT_COUNT || len == 0 || len > MAX_PASSWORD_BYTES {
+        hal_scrub_stack_below();
+        return false;
+    }
+    let pa = ARGON2_SLAB_PHYS.load(Ordering::Acquire);
+    let slab_bytes = ARGON2_SLAB_BYTES.load(Ordering::Acquire);
+    if pa == 0 || (pa & 0x1F_FFFF) != 0 || slab_bytes < ARGON2_64MIB_BYTES {
+        hal_scrub_stack_below();
+        return false;
+    }
+    if ARGON2_SLAB_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
         hal_scrub_stack_below();
         return false;
     }
@@ -373,26 +432,28 @@ pub extern "C" fn hal_derive_vault_key_argon2id(
         pwd_buf[k] = raw & mask;
         k += 1;
     }
-    let ok = match argon2id_mem::Argon2Params::new(32u32, 3u32, 4u32, true) {
-        Some(params) => argon2id_mem::argon2id_compute_full(
-            &params,
-            &pwd_buf[..len],
-            salt,
-            &[],
-            b"CreateOS-VMK-Argon2id-v2",
-            work_mem,
-            scratch_r,
-            scratch_z,
-            addr_blk,
-            out_key,
-        ),
-        None => false,
-    };
+    ARGON2_SLAB_DIRTY.store(true, Ordering::Release);
+    let slab_mem = unsafe { core::slice::from_raw_parts_mut(pa as *mut u64, ARGON2_64MIB_WORDS) };
+    let params = argon2id_mem::Argon2Params::production_64mib();
+    let ok = argon2id_mem::argon2id_compute_full(
+        &params,
+        &pwd_buf[..len],
+        salt,
+        &[],
+        b"CreateOS-VMK-Argon2id-v3-64M",
+        slab_mem,
+        scratch_r,
+        scratch_z,
+        addr_blk,
+        out_key,
+    );
     if !ok {
         hal_explicit_zero(out_key.as_mut_ptr(), out_key.len());
     }
+    hal_scrub_argon2_64m_slab_force();
+    hal_explicit_zero(pa as *mut u8, 4096);
+    ARGON2_SLAB_BUSY.store(false, Ordering::Release);
     hal_explicit_zero(pwd_buf.as_mut_ptr(), pwd_buf.len());
-    hal_explicit_zero(work_mem.as_mut_ptr().cast::<u8>(), work_mem.len() * 8);
     hal_explicit_zero(scratch_r.as_mut_ptr().cast::<u8>(), scratch_r.len() * 8);
     hal_explicit_zero(scratch_z.as_mut_ptr().cast::<u8>(), scratch_z.len() * 8);
     hal_explicit_zero(addr_blk.as_mut_ptr().cast::<u8>(), addr_blk.len() * 8);
@@ -484,12 +545,12 @@ impl SecretLease {
     }
 
     /// Derives a 32-byte Vault Master Key directly from the typed passphrase held in this lease
-    /// plus `salt` via verified `argon2id_mem`, scrubbing all temporary buffers before returning.
-    #[inline(never)]
+    /// plus `salt` via verified `argon2id_mem` (`production_64mib` on the physical `64 MiB` slab),
+    /// scrubbing all temporary buffers and the `64 MiB` slab before returning.
+    #[inline(always)]
     pub fn derive_vault_key_argon2id(
         &self,
         salt: &[u8; 16],
-        work_mem: &mut [u64; 4096],
         scratch_r: &mut [u64; 128],
         scratch_z: &mut [u64; 128],
         addr_blk: &mut [u64; 128],
@@ -499,7 +560,6 @@ impl SecretLease {
             self.slot,
             self.len,
             salt,
-            work_mem,
             scratch_r,
             scratch_z,
             addr_blk,

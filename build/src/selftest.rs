@@ -147,7 +147,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 119] = [
+const CANARIES: [Canary; 121] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -996,6 +996,16 @@ const CANARIES: [Canary; 119] = [
         name: "P16A-N1", krate: "block_emit_v1", deps: &["block_ir_v1", "sha256", "validator"], scope: Some("emit_core::bytes::api"),
         target: "emit_v1_ring3_into", diagnostic: "requires not satisfied", auxiliary: 3,
         edits: &[("emit_v1_ring3_into", "if (ow & ro_input_mask) != 0u16 {", "if false && (ow & ro_input_mask) != 0u16 {")],
+    },
+    Canary {
+        name: "P16B-N1", krate: "hw_seal_v2", deps: &["boot_guards", "cap_pt", "ptable", "vtd", "vtd_nvme", "vtd_nvme_rw", "pci_seal_v2"], scope: None,
+        target: "select_prod_huge_pool_profile_pure", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("select_prod_huge_pool_profile_pure", "(37usize, 4usize)", "(16usize, 4usize)")],
+    },
+    Canary {
+        name: "P16B-N2", krate: "tpm2_aem", deps: &[], scope: None,
+        target: "parse_nv_read_u64_response", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("parse_nv_read_u64_response", "if hdr.tag != TPM2_ST_SESSIONS || hdr.rc != TPM2_RC_SUCCESS || hdr.size < 24u32 {", "if hdr.tag != TPM2_ST_SESSIONS || hdr.size < 24u32 {")],
     },
 ];
 

@@ -17,7 +17,6 @@
 use core::ptr;
 
 use cap_pt::{allowed_rights, encode_canonical_pte, FrameType, View};
-use noninterference_lock::{admit_ring3_rect, LockVisMode, ScreenRect};
 use prod_display_v2::{DisplayLockReceipt, DisplayRect, TRUSTED_BAR_H};
 use nuc_policy_v2::{
     assemble_barrier_bundle, DisplayScrubReceipt, DmaQuietReceipt, HidDrainReceipt,
@@ -713,38 +712,6 @@ pub(crate) fn check_gop_valid(gop: &GopInfo) -> bool {
     crate::fb::bytes(gop).is_some()
 }
 
-/// Layer-0 `DisplayGate` Clipped Presenter (`y >= 36`, NEVER touches `0..36` `TrustedBar`!):
-/// Validates the destination client rect through frozen Verus `noninterference_lock::admit_ring3_rect`
-/// before blitting a `64x64` preview tile from `Dom 5` (`DisplayServer`)'s committed surface frame
-/// directly to `PAT1=WC` GOP + `sfence()`!
-#[inline(never)]
-pub(crate) unsafe fn present_prod_surface_below_bar(src_dom: usize, gop: GopInfo) -> bool {
-    if src_dom >= MAX_DOMAINS || !check_gop_valid(&gop) {
-        return false;
-    }
-    let sw = gop.h_res as u16;
-    let sh = gop.v_res as u16;
-    if sw < 256 || sh < 160 {
-        return false;
-    }
-    // Verify negative control: a rect overlapping TrustedBar (`y = 0..48`) MUST be rejected!
-    let auth_box = ScreenRect { x: 0, y: 0, w: 0, h: 0 };
-    let bad_rect = ScreenRect { x: 16, y: 0, w: 128, h: 48 };
-    if admit_ring3_rect(LockVisMode::Unlocked, false, sw, bad_rect, auth_box) {
-        return false;
-    }
-    // Valid client rect strictly below the 36 px Layer-0 TrustedBar (`y = 48..112`)!
-    let client_rect = ScreenRect { x: 24, y: 48, w: 64, h: 64 };
-    if !admit_ring3_rect(LockVisMode::Unlocked, false, sw, client_rect, auth_box) {
-        return false;
-    }
-    let surf_ptr = (*ptr::addr_of!(PROD_DOM_FRAMES[src_dom][2])).0.as_ptr() as *const u32;
-    let accent = ptr::read_volatile(surf_ptr.add(16)); // Read committed pixel color from surface!
-    fill_gop_rect(&gop, 24, 48, 88, 112, accent);
-    sfence();
-    true
-}
-
 /// Shared `PAT1=WC` solid rectangle fill helper (`+0` asm).
 #[inline(never)]
 pub(crate) unsafe fn fill_gop_rect(
@@ -771,34 +738,6 @@ pub(crate) unsafe fn fill_gop_rect(
         }
         y += 1;
     }
-}
-
-/// Phase 6 Layer-0 `DisplayGate` workspace rectangle painter (`rect.y >= 36`, NEVER touches `0..36` `TrustedBar`!).
-#[inline(never)]
-pub(crate) unsafe fn draw_prod_workspace_rect(
-    gop: GopInfo,
-    rect: DisplayRect,
-    color: u32,
-) -> bool {
-    if crate::fb::bytes(&gop).is_none()
-        || rect.y < TRUSTED_BAR_H
-        || rect.w == 0
-        || rect.h == 0
-        || (rect.x as u64) + (rect.w as u64) > gop.h_res as u64
-        || (rect.y as u64) + (rect.h as u64) > gop.v_res as u64
-    {
-        return false;
-    }
-    fill_gop_rect(
-        &gop,
-        rect.x as usize,
-        rect.y as usize,
-        (rect.x + rect.w) as usize,
-        (rect.y + rect.h) as usize,
-        color,
-    );
-    sfence();
-    true
 }
 
 #[inline(never)]
@@ -844,40 +783,6 @@ pub(crate) unsafe fn present_prod_bar_span(
 #[inline(always)]
 pub(crate) unsafe fn flush_prod_fb() {
     sfence();
-}
-
-/// Phase 3 Layer-0 `DisplayGate`: paints the `36 px` `TrustedBar` (`0..36`) and centered
-/// Ring-0 Lock Card on `PAT1=WC` GOP FB (honest TPM2 badge color: emerald if sealed,
-/// amber `0x00D8_962E` when `DegradedNoTpm`).
-#[inline(never)]
-pub(crate) unsafe fn draw_prod_lock_surface_and_bar(
-    gop: GopInfo,
-    card: DisplayRect,
-    tpm_aem_verified: bool,
-) -> bool {
-    if !check_gop_valid(&gop) || gop.h_res < 640 || gop.v_res < 480 {
-        return false;
-    }
-    let w = gop.h_res as usize;
-    let h = gop.v_res as usize;
-    let bar_h = TRUSTED_BAR_H as usize;
-    let badge: u32 = if tpm_aem_verified { 0x0022_C58B } else { 0x00D8_962E };
-
-    fill_gop_rect(&gop, 0, 0, w, bar_h - 1, 0x0011_161C);
-    fill_gop_rect(&gop, 0, bar_h - 1, w, bar_h, 0x002B_3746);
-    fill_gop_rect(&gop, 0, bar_h, w, h, 0x000A_0D12);
-    fill_gop_rect(&gop, 12, 12, 24, 24, badge);
-
-    let cx0 = card.x as usize;
-    let cy0 = card.y as usize;
-    let cx1 = (card.x + card.w) as usize;
-    let cy1 = (card.y + card.h) as usize;
-    if cy0 >= bar_h && cx1 <= w && cy1 <= h && cx1 > cx0 + 2 && cy1 > cy0 + 2 {
-        fill_gop_rect(&gop, cx0, cy0, cx1, cy1, 0x0046_5A72);
-        fill_gop_rect(&gop, cx0 + 1, cy0 + 1, cx1 - 1, cy1 - 1, 0x0017_1E28);
-    }
-    sfence();
-    true
 }
 
 /// Phase 3 Clipped Presenter: paints an already-admitted `DisplayRect` (`rect.y >= 36`) using the

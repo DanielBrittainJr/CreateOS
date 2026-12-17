@@ -959,11 +959,11 @@ fn build_prod_kernel(
         .cloned()
         .collect();
     for cname in [
-        "boot_guards", "boot_parse_v2", "pci_seal_v2", "sha256",
+        "boot_guards", "boot_parse_v2", "pci_seal_v2", "hw_seal_v2", "sha256",
         "nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2",
         "nuc_init_v2", "nuc_syscall_v2", "nuc_if_v2",
         "aead_chacha20", "argon2id_mem", "lba_wall", "vtd_nvme_rw", "nvme_rw_walled",
-        "tpm2_aem", "prod_display_v2", "sys_theorem_v2", "auth_fsm", "kbd_ps2", "aux_ps2", "session_v2",
+        "tpm2_aem", "prod_display_v2", "noninterference_lock", "sys_theorem_v2", "auth_fsm", "kbd_ps2", "aux_ps2", "session_v2",
         "app_foundation_v1", "app_edit_v1",
         "block_ir_v1", "block_emit_v1", "validator",
     ] {

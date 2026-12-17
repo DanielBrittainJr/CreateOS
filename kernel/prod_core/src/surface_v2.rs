@@ -657,6 +657,201 @@ pub fn paint_trusted_bar(
     rt.flush_prod_fb();
 }
 
+/// Shared safe Layer-2 36 px `TrustedBar` solid + 12x12 badge painter (`-400 B` vs duplicate loops).
+#[inline(never)]
+fn fill_bar_with_badge(
+    rt: &ProdRuntime,
+    w: usize,
+    bar_col: u32,
+    div_col: u32,
+    badge_col: u32,
+) -> bool {
+    let mut strip = [0u32; STRIP_W];
+    let mut y = 0usize;
+    while y < TRUSTED_BAR_H as usize {
+        let base_col = if y == (TRUSTED_BAR_H as usize - 1) { div_col } else { bar_col };
+        let mut x0 = 0usize;
+        while x0 < w {
+            let n = (w - x0).min(STRIP_W);
+            let mut i = 0usize;
+            while i < n {
+                let x = x0 + i;
+                strip[i] = if y >= 12 && y < 24 && x >= 12 && x < 24 { badge_col } else { base_col };
+                i += 1;
+            }
+            if !rt.present_prod_bar_span(x0 as u32, y as u32, &strip[..n]) {
+                return false;
+            }
+            x0 += n;
+        }
+        y += 1;
+    }
+    true
+}
+
+/// Shared safe Layer-2 workspace solid-rectangle fill via `present_prod_workspace_span`
+/// (lets `/OPT:REF` drop `draw_prod_workspace_rect` from `unsafe` HAL `-256 B`!).
+#[inline(never)]
+fn fill_ws_rect(rt: &ProdRuntime, rect: DisplayRect, color: u32) -> bool {
+    if rect.y < TRUSTED_BAR_H || rect.w == 0 || rect.h == 0 {
+        return false;
+    }
+    let mut strip = [color; STRIP_W];
+    let mut dy = 0u32;
+    while dy < rect.h {
+        let mut dx = 0u32;
+        while dx < rect.w {
+            let n = ((rect.w - dx) as usize).min(STRIP_W);
+            if !rt.present_prod_workspace_span(rect.x + dx, rect.y + dy, &strip[..n]) {
+                return false;
+            }
+            dx += n as u32;
+        }
+        dy += 1;
+    }
+    let _ = &mut strip[0];
+    true
+}
+
+/// Phase 16B eviction from Layer-1 `unsafe` HAL into safe Layer-2 `kernel_prod_core`:
+/// paints the minimal 36 px Layer-0 TrustedBar + emerald heartbeat mark.
+#[inline(never)]
+pub fn draw_prod_heartbeat(rt: &ProdRuntime) -> bool {
+    let g = rt.info().gop;
+    if g.h_res < 640 || g.v_res < 480 || g.ppsl < g.h_res {
+        return false;
+    }
+    let (bg, bar, accent) = if g.pixel_format == 1 {
+        (0x0009_0D14u32, 0x0012_1C2Bu32, 0x003B_D6A0u32)
+    } else {
+        (0x0014_0D09u32, 0x002B_1C12u32, 0x00A0_D63Bu32)
+    };
+    if !fill_bar_with_badge(rt, g.h_res as usize, bar, accent, accent)
+        || !fill_ws_rect(
+            rt,
+            DisplayRect { x: 0, y: TRUSTED_BAR_H, w: g.h_res, h: g.v_res - TRUSTED_BAR_H },
+            bg,
+        )
+    {
+        return false;
+    }
+    rt.flush_prod_fb();
+    true
+}
+
+/// Phase 16B eviction from Layer-1 `unsafe` HAL into safe Layer-2 `kernel_prod_core`:
+/// paints the 36 px `TrustedBar` (`0..36`) and centered Lock Card (pixel-identical to Phase 3).
+#[inline(never)]
+pub fn draw_prod_lock_surface_and_bar(
+    rt: &ProdRuntime,
+    card: DisplayRect,
+    tpm_aem_verified: bool,
+) -> bool {
+    let g = rt.info().gop;
+    if g.h_res < 640 || g.v_res < 480 || g.ppsl < g.h_res {
+        return false;
+    }
+    let badge: u32 = if tpm_aem_verified { 0x0022_C58B } else { 0x00D8_962E };
+    if !fill_bar_with_badge(rt, g.h_res as usize, 0x0011_161C, 0x002B_3746, badge)
+        || !fill_ws_rect(
+            rt,
+            DisplayRect { x: 0, y: TRUSTED_BAR_H, w: g.h_res, h: g.v_res - TRUSTED_BAR_H },
+            0x000A_0D12,
+        )
+    {
+        return false;
+    }
+    if card.y >= TRUSTED_BAR_H
+        && (card.x + card.w) <= g.h_res
+        && (card.y + card.h) <= g.v_res
+        && card.w > 2
+        && card.h > 2
+    {
+        let _ = fill_ws_rect(rt, card, 0x0046_5A72);
+        let _ = fill_ws_rect(
+            rt,
+            DisplayRect { x: card.x + 1, y: card.y + 1, w: card.w - 2, h: card.h - 2 },
+            0x0017_1E28,
+        );
+    }
+    rt.flush_prod_fb();
+    true
+}
+
+/// Phase 16B eviction from Layer-1 `unsafe` HAL into safe Layer-2 `kernel_prod_core`:
+/// validates TrustedBar exclusion via Verus `noninterference_lock::admit_ring3_rect` and
+/// delegates the clipped `64x64` tile present to Z3-verified `present_prod_rect_clipped`.
+#[inline(never)]
+pub fn present_prod_surface_below_bar(rt: &ProdRuntime, src_dom: usize) -> bool {
+    let g = rt.info().gop;
+    if g.h_res < 256 || g.v_res < 160 || g.ppsl < g.h_res {
+        return false;
+    }
+    let sw = g.h_res as u16;
+    let auth_box = noninterference_lock::ScreenRect { x: 0, y: 0, w: 0, h: 0 };
+    let bad_rect = noninterference_lock::ScreenRect { x: 16, y: 0, w: 128, h: 48 };
+    if noninterference_lock::admit_ring3_rect(
+        noninterference_lock::LockVisMode::Unlocked,
+        false,
+        sw,
+        bad_rect,
+        auth_box,
+    ) {
+        return false;
+    }
+    let client_rect = noninterference_lock::ScreenRect { x: 24, y: 48, w: 64, h: 64 };
+    if !noninterference_lock::admit_ring3_rect(
+        noninterference_lock::LockVisMode::Unlocked,
+        false,
+        sw,
+        client_rect,
+        auth_box,
+    ) {
+        return false;
+    }
+    rt.present_prod_rect_clipped(src_dom, DisplayRect { x: 24, y: 48, w: 64, h: 64 })
+}
+
+/// Phase 16B eviction from Layer-1 `unsafe` HAL into safe Layer-2 `kernel_prod_core`:
+/// paints the 62-cell checksummed optical telemetry barcode using Verus `hw_seal_v2`.
+#[inline(never)]
+pub fn paint_prod_optical_telemetry(rt: &ProdRuntime, payload: &[u8; 7]) {
+    let g = rt.info().gop;
+    let Some(lay) = hw_seal_v2::telemetry_bar_layout_pure(
+        g.fb_base.raw(),
+        g.fb_size,
+        g.ppsl,
+        g.h_res,
+        g.v_res,
+    ) else {
+        return;
+    };
+    let bg_color: u32 = if payload[0] == 0xFF { 0x000A_4A24 } else { 0x006A_1010 };
+    let _ = fill_bar_with_badge(rt, g.h_res as usize, bg_color, bg_color, bg_color);
+    let _ = fill_ws_rect(
+        rt,
+        DisplayRect { x: 0, y: TRUSTED_BAR_H, w: g.h_res, h: g.v_res - TRUSTED_BAR_H },
+        bg_color,
+    );
+    let mut cell = 0u32;
+    while cell < 62 {
+        let col: u32 = if hw_seal_v2::telemetry_cell_bit_pure(payload, cell) { 0x00FF_FFFF } else { 0 };
+        let x0 = lay.margin_x.wrapping_add((cell as usize).wrapping_mul(lay.cell_w));
+        let _ = fill_ws_rect(
+            rt,
+            DisplayRect {
+                x: x0 as u32,
+                y: lay.y0 as u32,
+                w: lay.cell_w as u32,
+                h: (lay.y1 - lay.y0) as u32,
+            },
+            col,
+        );
+        cell = cell.wrapping_add(1);
+    }
+    rt.flush_prod_fb();
+}
+
 // ===========================================================================
 // 2. Realistic Rain-on-Glass Lock Screen (Membrane 1, ZERO RoseIce!)
 // ===========================================================================

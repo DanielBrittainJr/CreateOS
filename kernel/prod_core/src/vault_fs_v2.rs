@@ -52,6 +52,7 @@ static VAULT_ENTROPY_CTR: KCell<u64> = KCell::new();
 
 /// In-session monotonic epoch floor (prevents mid-session rollback).
 static VAULT_MIN_EPOCH: KCell<u64> = KCell::new();
+static VAULT_TPM_NV_ACTIVE: KCell<bool> = KCell::new();
 
 /// Active unlocked session vault secrets kept in `.bss` (never on stack) so `prod_fatal_scrub_all`
 /// always wipes them on fatal halt, exception, panic, `Super+L`, or reboot.
@@ -327,6 +328,12 @@ pub fn init_vault_entropy(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2AemRepo
         }
     });
     VAULT_ENTROPY_CTR.with(|c| *c = Some(1));
+    if trep.nv_counter > 0 {
+        vault_floor_raise(trep.nv_counter);
+        VAULT_TPM_NV_ACTIVE.with(|f| *f = Some(true));
+    } else {
+        VAULT_TPM_NV_ACTIVE.with(|f| *f = Some(false));
+    }
     explicit_zero_slice(&mut uefi_seed);
     explicit_zero_slice(&mut inp);
     explicit_zero_slice(&mut mixed);
@@ -504,6 +511,7 @@ fn decrypt_page_siv(
 
 #[inline(never)]
 fn commit_dir_and_sb_v3(
+    rt: &ProdRuntime,
     sess: &mut ProdNvmeSession,
     wall: &LbaWall,
     plan: &nvme_rw_walled::CowCommitPlan,
@@ -548,6 +556,32 @@ fn commit_dir_and_sb_v3(
     explicit_zero_slice(&mut sb_bytes);
     if !write_4k_and_flush(sess, wall, 44, 45, plan.target_sb_lba, plan.nlb_per_4k, sb_page) {
         return Err(VaultErr { msg: b"NVMe walled SB write/flush failed" });
+    }
+    let tpm_active = VAULT_TPM_NV_ACTIVE.with(|f| f.unwrap_or(false));
+    if tpm_active {
+        let mut cmd = [0u8; 64];
+        let mut rsp = [0u8; 64];
+        if let Some(len) = tpm2_aem::encode_nv_increment(&mut cmd, tpm2_aem::TPM2_NV_COUNTER_INDEX) {
+            if let Ok(n) = rt.tpm2_crb_transact(&cmd[..len], &mut rsp) {
+                if tpm2_aem::parse_crb_response_header(&rsp[..n])
+                    .is_some_and(|h| h.rc == tpm2_aem::TPM2_RC_SUCCESS)
+                {
+                    if let Some(rlen) =
+                        tpm2_aem::encode_nv_read(&mut cmd, tpm2_aem::TPM2_NV_COUNTER_INDEX, 8)
+                    {
+                        if let Ok(rn) = rt.tpm2_crb_transact(&cmd[..rlen], &mut rsp) {
+                            if let Some(ctr) = tpm2_aem::parse_nv_read_u64_response(&rsp[..rn]) {
+                                if ctr > 0 {
+                                    vault_floor_raise(ctr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        explicit_zero_slice(&mut cmd);
+        explicit_zero_slice(&mut rsp);
     }
     vault_floor_raise(plan.new_epoch);
     sec.from_disk_keyslot = true;
@@ -994,7 +1028,7 @@ pub fn vault_save_file(
                                 ti += 1;
                             }
 
-                            commit_dir_and_sb_v3(sess, &wall, &plan, sec, dir_buf, sb_page)?;
+                            commit_dir_and_sb_v3(rt, sess, &wall, &plan, sec, dir_buf, sb_page)?;
                             Ok(VaultOpReceipt {
                                 epoch: plan.new_epoch,
                                 slot: plan.target_data_slot,
@@ -1211,7 +1245,7 @@ pub fn vault_remove_file(
                             s += 1;
                         }
 
-                        commit_dir_and_sb_v3(sess, &wall, &plan, sec, dir_buf, sb_page)?;
+                        commit_dir_and_sb_v3(rt, sess, &wall, &plan, sec, dir_buf, sb_page)?;
                         Ok(VaultRmReceipt {
                             epoch: plan.new_epoch,
                             remaining,

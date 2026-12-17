@@ -543,7 +543,9 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
     let (wire_encoders_ok, policy_fail_zeroed, rollback_blocked) = verify_tpm2_wire_protocol_loopback();
     let trep = rt.probe_prod_tpm2_aem(2);
     let degraded_honest = !trep.crb_method_valid && trep.status == AemStatus::DegradedNoTpm && !trep.aem_verified;
-    let hw_honest = trep.crb_method_valid && !trep.aem_verified;
+    let hw_honest = trep.crb_method_valid
+        && ((trep.aem_verified && trep.status == AemStatus::HardwareTpm2Sealed && trep.nv_counter > 0)
+            || (!trep.aem_verified && trep.status == AemStatus::HardwareTpm2PolicyMismatch));
     if !wire_encoders_ok || !policy_fail_zeroed || !rollback_blocked || (!degraded_honest && !hw_honest) {
         halt_with_fatal("FATAL: Phase 2 TPM2 CRB AEM probe failed\n");
     }
@@ -561,7 +563,19 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
     log_dec(trep.pcr_read_ok as u64);
     log_str(" crb_stage=");
     log_dec(trep.crb_fail_stage as u64);
+    log_str(" nv_ctr=");
+    log_dec(trep.nv_counter);
     log_str("\n");
+
+    let (slab_pa, slab_bytes) = rt.argon2_slab_info();
+    if slab_pa == 0 || slab_bytes < kernel_hal::secret::ARGON2_64MIB_BYTES {
+        halt_with_fatal("FATAL: Phase 16B physical 64 MiB Argon2id slab missing\n");
+    }
+    log_str("PROD_KDF_SLAB: OK pa=");
+    log_hex(slab_pa);
+    log_str(" mib=");
+    log_dec((slab_bytes >> 20) as u64);
+    log_str(" vtd_p0=1\n");
 
     // --- 1b. Phase 3 Layer-0 `DisplayGate` + Ring-3 `Dom 2` (`LockArt`, `Membrane 1`) ---
     let sw = rt.info().gop.h_res;
@@ -575,7 +589,7 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
         *slot = Some(dg);
         card
     });
-    if !rt.draw_prod_lock_surface_and_bar(lock_card, trep.aem_verified) {
+    if !crate::surface_v2::draw_prod_lock_surface_and_bar(rt, lock_card, trep.aem_verified) {
         halt_with_fatal("FATAL: draw_prod_lock_surface_and_bar failed\n");
     }
     // Run Ring-3 Dom 2 (`LockArt`) while trusted_path_lock == true -> keyboard MUST be denied!
@@ -715,7 +729,7 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
     let (sc5a, v5a, _, _) = run_prod_dom_slot(rt, 5, 6);
     let d5_pix = (rt.read_prod_frame_u64(5, 2, 0).unwrap_or(0) & 0xFFFF_FFFF) as u32;
     let d5_magic = rt.read_prod_frame_u64(5, 2, 8).unwrap_or(0);
-    let disp_present_ok = rt.present_prod_surface_below_bar(3);
+    let disp_present_ok = crate::surface_v2::present_prod_surface_below_bar(rt, 3);
     if v5a != VEC_SYSCALL
         || sc5a != 1
         || d5_pix != SURF_PIXEL_COLOR
@@ -815,8 +829,8 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
     // --- 10. Phase 3 Unconditional `Super+L` Lock Barrier (Survives `DisplayServer` Crash!) ---
     // Repaint canonical Layer-0 36 px TrustedBar + workspace tile, mark Dom 5 crashed, then execute
     // physical `Super+L` barrier which wipes 100% of `y >= 36` while preserving `0..36` TrustedBar!
-    if !rt.draw_prod_lock_surface_and_bar(lock_card, trep.aem_verified)
-        || !rt.present_prod_surface_below_bar(3)
+    if !crate::surface_v2::draw_prod_lock_surface_and_bar(rt, lock_card, trep.aem_verified)
+        || !crate::surface_v2::present_prod_surface_below_bar(rt, 3)
     {
         halt_with_fatal("FATAL: Phase 3 pre-Super+L display setup failed\n");
     }
@@ -963,8 +977,7 @@ fn verify_prod_sys_theorem_v2(
         crb_method_valid: trep.crb_method_valid,
         aem_status: trep.status,
         aem_verified: trep.aem_verified,
-        // Honest: no provisioned TPM NV index yet; matches `aem_verified == false`.
-        tpm_nv_counter: 0,
+        tpm_nv_counter: trep.nv_counter,
     };
     if !verify_workstation_posture_pure(&live) {
         halt_with_fatal("FATAL: Phase 5 sys_theorem_v2 live posture invariant failed\n");
@@ -1214,7 +1227,7 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     log_str("PROD_SECRET_HYGIENE: OK\n");
 
     // Paint minimal 36 px Layer-0 TrustedBar + emerald heartbeat mark BEFORE clipped surface present!
-    if !rt.draw_prod_heartbeat() {
+    if !crate::surface_v2::draw_prod_heartbeat(&rt) {
         halt_with_fatal("FATAL: prod GOP heartbeat draw failed\n");
     }
     log_str("PROD_HEARTBEAT: OK\n");
@@ -1346,7 +1359,7 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     let b4: u8 = 0x3F; // All 6 Ring-3 domains + Super+L + final CR3 sweep OK
     let b5: u8 = ((kstack_hwm / 64).min(255)) as u8;
     let b6: u8 = b0 ^ b1 ^ b2 ^ b3 ^ b4 ^ b5;
-    rt.paint_prod_optical_telemetry(&[b0, b1, b2, b3, b4, b5, b6]);
+    crate::surface_v2::paint_prod_optical_telemetry(&rt, &[b0, b1, b2, b3, b4, b5, b6]);
 
     hold_and_cold_reboot(rt.timer_report().tsc_hz);
 }
@@ -3020,12 +3033,24 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                     paint_lock_card(rt, ctx.lock_card, linfo);
                 }
                 SessionUiAction::VerifyPassphrase => {
+                    let t_kdf0 = kernel_hal::cpu::rdtsc_serialized().raw();
                     let unlock_res = crate::vault_fs_v2::unlock_or_enroll_vault(
                         rt,
                         &lease,
                         &PROD_EXPECTED_AUTH_DIGEST,
                     );
+                    let t_kdf1 = kernel_hal::cpu::rdtsc_serialized().raw();
+                    let kdf_ms = {
+                        let hz = rt.timer_report().tsc_hz;
+                        let khz = hz / 1_000;
+                        if khz > 0 { t_kdf1.wrapping_sub(t_kdf0) / khz } else { 0 }
+                    };
                     let ok = !matches!(unlock_res, crate::vault_fs_v2::VaultUnlockResult::AuthRejected);
+                    if ok {
+                        log_str("PROD_KDF_64M: OK m_kib=65536 t=3 p=4 ms=");
+                        log_dec(kdf_ms);
+                        log_str("\n");
+                    }
                     lease.scrub_now();
                     match sess.on_auth_result(ok) {
                         SessionUiAction::EnterUnlockedStudio => {

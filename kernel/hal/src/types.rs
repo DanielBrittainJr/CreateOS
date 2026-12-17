@@ -589,11 +589,9 @@ unsafe fn carve_huge_pool_range(
     info: &BootInfo,
     acpi: &AcpiInfo,
     lapic: u64,
+    slabs: usize,
+    staging: usize,
 ) -> (u64, usize, usize, u64, ExclusionTable) {
-    let (slabs, staging) = hw_seal_v2::select_huge_pool_profile_pure(
-        info.features.is_hypervisor,
-        info.boot_mode == BootMode::Session,
-    );
     let size = (slabs as u64) << 21;
     let mut ex = ExclusionTable::new();
     let (smrr_b, smrr_e) = crate::cpu::smrr_range().unwrap_or((0, 0));
@@ -648,6 +646,12 @@ unsafe fn carve_huge_pool_range(
     }
     let elapsed = crate::cpu::rdtsc_serialized().raw().wrapping_sub(before);
     HUGE_ZERO.with(|cell| *cell = Some((base, elapsed, slabs, staging)));
+    if slabs > staging + 32 {
+        crate::secret::register_argon2_64m_slab(
+            base.wrapping_add(((staging + 1) as u64) << 21),
+            (slabs - staging - 1) << 21,
+        );
+    }
     (base, slabs, staging, end, ex)
 }
 
@@ -887,8 +891,13 @@ impl KStackSealed {
     #[inline(never)]
     pub fn seal_vtd_and_unmap_dmar(self) -> (VtdLocked, VtdSealReport) {
         unsafe {
+            let info = boot_info();
+            let (slabs, staging) = hw_seal_v2::select_huge_pool_profile_pure(
+                info.features.is_hypervisor,
+                info.boot_mode == BootMode::Session,
+            );
             let (base, slabs, staging, end, ex) =
-                carve_huge_pool_range(boot_info(), boot_acpi(), self.apic_phys_base);
+                carve_huge_pool_range(info, boot_acpi(), self.apic_phys_base, slabs, staging);
             register_huge_pool(base, slabs, staging, end, ex);
         }
         self.seal_vtd_common(false)
@@ -897,7 +906,10 @@ impl KStackSealed {
     #[inline(never)]
     pub fn seal_vtd_and_unmap_dmar_prod_rw(self) -> (VtdLocked, VtdSealReport) {
         unsafe {
-            let _ = carve_huge_pool_range(boot_info(), boot_acpi(), self.apic_phys_base);
+            let info = boot_info();
+            let (slabs, staging) =
+                hw_seal_v2::select_prod_huge_pool_profile_pure(info.features.is_hypervisor);
+            let _ = carve_huge_pool_range(info, boot_acpi(), self.apic_phys_base, slabs, staging);
         }
         self.seal_vtd_common(true)
     }
@@ -1137,36 +1149,9 @@ impl ProdRuntime {
         unsafe { paging::gdt_sro_pte_and_va() }
     }
 
-    #[inline(never)]
-    pub fn draw_prod_heartbeat(&self) -> bool {
-        let g = self.info().gop;
-        if !crate::prod_kpti::check_gop_valid(&g) {
-            return false;
-        }
-        let w = g.h_res as usize;
-        let h = g.v_res as usize;
-        let (bg, bar, accent) = if g.pixel_format == 1 {
-            (0x0009_0D14u32, 0x0012_1C2Bu32, 0x003B_D6A0u32)
-        } else {
-            (0x0014_0D09u32, 0x002B_1C12u32, 0x00A0_D63Bu32)
-        };
-        unsafe {
-            crate::prod_kpti::fill_gop_rect(&g, 0, 0, w, 35, bar);
-            crate::prod_kpti::fill_gop_rect(&g, 0, 35, w, 36, accent);
-            crate::prod_kpti::fill_gop_rect(&g, 0, 36, w, h, bg);
-            crate::prod_kpti::fill_gop_rect(&g, 12, 12, 24, 24, accent);
-            crate::cpu::sfence();
-        }
-        true
-    }
-
     #[inline(always)]
-    pub fn draw_prod_workspace_rect(
-        &self,
-        rect: prod_display_v2::DisplayRect,
-        color: u32,
-    ) -> bool {
-        unsafe { crate::prod_kpti::draw_prod_workspace_rect(self.info().gop, rect, color) }
+    pub fn argon2_slab_info(&self) -> (u64, usize) {
+        crate::secret::argon2_64m_slab_info()
     }
 
     pub fn start_prod_session_keyboard(&self) {
@@ -1330,13 +1315,13 @@ impl ProdRuntime {
     }
 
     #[inline(always)]
-    pub fn present_prod_surface_below_bar(&self, src_dom: usize) -> bool {
-        unsafe { crate::prod_kpti::present_prod_surface_below_bar(src_dom, self.info().gop) }
+    pub fn probe_prod_tpm2_aem(&self, disk_epoch: u64) -> crate::tpm2::Tpm2AemReport {
+        unsafe { crate::tpm2::probe_and_attest_tpm2_aem(self.info(), disk_epoch) }
     }
 
     #[inline(always)]
-    pub fn probe_prod_tpm2_aem(&self, disk_epoch: u64) -> crate::tpm2::Tpm2AemReport {
-        unsafe { crate::tpm2::probe_and_attest_tpm2_aem(self.info(), disk_epoch) }
+    pub fn tpm2_crb_transact(&self, cmd: &[u8], resp_out: &mut [u8]) -> Result<usize, u8> {
+        unsafe { crate::tpm2::tpm2_crb_transact_checked(self.info(), cmd, resp_out) }
     }
 
     #[inline(always)]
@@ -1351,30 +1336,6 @@ impl ProdRuntime {
                 f,
             )
         }
-    }
-
-    #[inline(always)]
-    pub fn paint_prod_optical_telemetry(&self, payload: &[u8; 7]) {
-        let g = self.info().gop;
-        unsafe {
-            crate::ring3::paint_optical_telemetry_bar(
-                g.fb_base.raw(),
-                g.fb_size,
-                g.ppsl,
-                g.h_res,
-                g.v_res,
-                payload,
-            );
-        }
-    }
-
-    #[inline(always)]
-    pub fn draw_prod_lock_surface_and_bar(
-        &self,
-        card: prod_display_v2::DisplayRect,
-        tpm_aem_verified: bool,
-    ) -> bool {
-        unsafe { crate::prod_kpti::draw_prod_lock_surface_and_bar(self.info().gop, card, tpm_aem_verified) }
     }
 
     #[inline(always)]

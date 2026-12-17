@@ -3660,8 +3660,8 @@ pub fn run_prod_phase3_nvme_oracle(
             let leaves_l1 = mem(l1, 512, "g")?;
             let base = leaves_l1[0] & PA;
             const TWO_M: u64 = 2 * 1024 * 1024;
-            if base < TWO_M || (base % TWO_M) != 0 || base + 32 * 1024 * 1024 > 256 * 1024 * 1024 {
-                return Err(format!("Oracle #23 bad pool base {base:#x}"));
+            if base < TWO_M || (base % TWO_M) != 0 || base + 74 * 1024 * 1024 > 256 * 1024 * 1024 {
+                return Err(format!("Oracle #23 bad 74 MiB prod pool base {base:#x}"));
             }
             for j in 0..512usize {
                 let w = if j > 20 {
@@ -4690,7 +4690,13 @@ pub fn run_prod_phase6_interactive_oracle(
         for k in ["c", "r", "e", "a", "t", "e", "o", "s", "ret"] {
             send_key(&mut writer, &mut reader, k, 20, 65)?;
         }
-        let _ = wait_serial("PROD_SESSION: UNLOCKED gen=3", Duration::from_secs(20))?;
+        let s_u1 = wait_serial("PROD_SESSION: UNLOCKED gen=3", Duration::from_secs(90))?;
+        if !s_u1.contains("PROD_KDF_SLAB: OK pa=") || !s_u1.contains(" mib=64 vtd_p0=1") {
+            return Err("Oracle #26 missing Phase 16B PROD_KDF_SLAB 64 MiB receipt".into());
+        }
+        if !s_u1.contains("PROD_KDF_64M: OK m_kib=65536 t=3 p=4 ms=") {
+            return Err("Oracle #26 missing Phase 16B PROD_KDF_64M 64 MiB receipt".into());
+        }
         check_bar(&mut writer, &mut reader, "UNLOCKED")?;
         let p_tab3 = read_px(&mut writer, &mut reader, tab_pt.0, tab_pt.1)?;
         let p_c0_3 = read_px(&mut writer, &mut reader, caret0_pt.0, caret0_pt.1)?;
@@ -4790,7 +4796,7 @@ pub fn run_prod_phase6_interactive_oracle(
         for k in ["c", "r", "e", "a", "t", "e", "o", "s", "ret"] {
             send_key(&mut writer, &mut reader, k, 20, 65)?;
         }
-        let _ = wait_serial("PROD_SESSION: UNLOCKED gen=5 keyslot=1 ep=1", Duration::from_secs(20))?;
+        let _ = wait_serial("PROD_SESSION: UNLOCKED gen=5 keyslot=1 ep=1", Duration::from_secs(90))?;
         for k in ["l", "s", "ret"] {
             send_key(&mut writer, &mut reader, k, 20, 60)?;
         }

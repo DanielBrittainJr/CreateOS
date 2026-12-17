@@ -16,9 +16,13 @@ use core::cell::UnsafeCell;
 use core::ptr;
 
 use boot_parse_v2::{is_valid_tpm2_crb_config, TPM2_CRB_CTRL_AREA_STD, TPM2_METHOD_CRB};
+use sha256::{digest_to_be_bytes, sha256_bytes};
 use tpm2_aem::{
-    encode_get_capability, encode_pcr_read_0247, parse_crb_response_header, AemSealState,
-    AemStatus, TPM2_RC_SUCCESS,
+    encode_flush_context, encode_get_capability, encode_nv_read,
+    encode_pcr_read_0247, encode_policy_pcr_0247, encode_start_auth_session, encode_unseal,
+    parse_crb_response_header, parse_nv_read_u64_response, parse_pcr_read_0247_digests,
+    parse_start_auth_session_response, parse_unseal_response, AemSealState, AemStatus,
+    TPM2_AEM_SEAL_HANDLE, TPM2_NV_COUNTER_INDEX, TPM2_RC_SUCCESS,
 };
 
 use crate::cpu::{cpu_pause, mfence};
@@ -51,13 +55,28 @@ const CRB_CTRL_STS_ERROR: u32 = 0x01;
 const CRB_CTRL_STS_IDLE: u32 = 0x02;
 const CRB_POLL_LIMIT: u32 = 1_000_000;
 
+#[repr(C)]
+struct Tpm2WorkArea {
+    cmd: [u8; 256],
+    resp: [u8; 256],
+    pcr128: [u8; 128],
+    pcr_digest: [u8; 32],
+    unsealed: [u8; 32],
+}
+
 struct Tpm2ScratchCell {
-    buf: UnsafeCell<[u8; 256]>,
+    work: UnsafeCell<Tpm2WorkArea>,
 }
 unsafe impl Sync for Tpm2ScratchCell {}
 
 static TPM2_SCRATCH: Tpm2ScratchCell = Tpm2ScratchCell {
-    buf: UnsafeCell::new([0u8; 256]),
+    work: UnsafeCell::new(Tpm2WorkArea {
+        cmd: [0u8; 256],
+        resp: [0u8; 256],
+        pcr128: [0u8; 128],
+        pcr_digest: [0u8; 32],
+        unsealed: [0u8; 32],
+    }),
 };
 
 #[derive(Copy, Clone)]
@@ -72,6 +91,10 @@ pub struct Tpm2AemReport {
     pub pcr_read_rc: u32,
     pub pcr_read_ok: bool,
     pub pcr0_prefix: u32,
+    pub nv_read_rc: u32,
+    pub nv_counter: u64,
+    pub policy_rc: u32,
+    pub unseal_rc: u32,
 }
 
 #[inline(always)]
@@ -195,11 +218,42 @@ unsafe fn crb_submit_cmd(cmd: &[u8], resp_out: &mut [u8]) -> Result<usize, u8> {
     Ok(resp_sz)
 }
 
+#[inline(never)]
+unsafe fn crb_run_step(w: &mut Tpm2WorkArea, enc_len: Option<usize>) -> Result<(usize, u32), u8> {
+    let len = match enc_len {
+        Some(l) => l,
+        None => return Err(5),
+    };
+    hal_explicit_zero(w.resp.as_mut_ptr(), 256);
+    let rlen = crb_submit_cmd(&w.cmd[..len], &mut w.resp)?;
+    match parse_crb_response_header(&w.resp[..rlen]) {
+        Some(hdr) => Ok((rlen, hdr.rc)),
+        None => Err(5),
+    }
+}
+
 /// Probes ACPI `TPM2` + CRB MMIO (`0xFED4_0000` `UC`), validates `start_method == 7` & `ctrl_area == 0xFED4_0040`
-/// via Verus `boot_parse_v2`, runs read-only `TPM2_GetCapability` + `TPM2_PCR_Read(0, 2, 4, 7)` on real silicon,
-/// and constructs the sealed `AemSealState` honestly (`DegradedNoTpm` when absent or non-CRB).
+/// via Verus `boot_parse_v2`, executes live `TPM2_GetCapability` + `TPM2_PCR_Read(0, 2, 4, 7)` +
+/// `TPM2_NV_Read(0x0140_0020)` + `TPM2_StartAuthSession` + `TPM2_PolicyPCR(0, 2, 4, 7)` +
+/// `TPM2_Unseal(0x8100_0020)` + `TPM2_FlushContext`, and constructs `AemSealState` from real hardware RCs.
 #[inline(never)]
 pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64) -> Tpm2AemReport {
+    let mut rep = Tpm2AemReport {
+        acpi_present: info.tpm2_present,
+        crb_method_valid: false,
+        crb_ready: false,
+        crb_fail_stage: 0,
+        status: AemStatus::DegradedNoTpm,
+        aem_verified: false,
+        hw_cap_rc: 0xFFFF_FFFF,
+        pcr_read_rc: 0xFFFF_FFFF,
+        pcr_read_ok: false,
+        pcr0_prefix: 0,
+        nv_read_rc: 0xFFFF_FFFF,
+        nv_counter: 0,
+        policy_rc: 0xFFFF_FFFF,
+        unseal_rc: 0xFFFF_FFFF,
+    };
     let crb_method_valid = info.tpm2_present
         && is_valid_tpm2_crb_config(
             info.tpm2_start_method,
@@ -207,105 +261,102 @@ pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64)
             CRB_DATA_BUF_DEFAULT,
             CRB_DATA_BUF_DEFAULT,
         );
-    if !crb_method_valid {
-        let st = AemSealState::from_verified_aem(
-            false,
-            false,
-            0xFFFF_FFFF,
-            0xFFFF_FFFF,
-            0,
-            disk_epoch,
-        );
-        return Tpm2AemReport {
-            acpi_present: info.tpm2_present,
-            crb_method_valid: false,
-            crb_ready: false,
-            crb_fail_stage: 0,
-            status: st.status(),
-            aem_verified: st.is_aem_verified(),
-            hw_cap_rc: 0xFFFF_FFFF,
-            pcr_read_rc: 0xFFFF_FFFF,
-            pcr_read_ok: false,
-            pcr0_prefix: 0,
-        };
-    }
+    if crb_method_valid {
+        rep.crb_method_valid = true;
 
-    // Bare-metal hardware TPM 2.0 CRB probe (read-only GetCapability + PCR_Read(0, 2, 4, 7))
-    let buf = &mut *TPM2_SCRATCH.buf.get();
-    hal_explicit_zero(buf.as_mut_ptr(), 256);
-    let mut resp = [0u8; 256];
-    let mut crb_ready = false;
-    let mut crb_fail_stage = 0u8;
-    let mut hw_cap_rc = 0xFFFF_FFFFu32;
-    let mut pcr_read_rc = 0xFFFF_FFFFu32;
-    let mut pcr_read_ok = false;
-    let mut pcr0_prefix = 0u32;
+        let w = &mut *TPM2_SCRATCH.work.get();
+        hal_explicit_zero(w as *mut Tpm2WorkArea as *mut u8, core::mem::size_of::<Tpm2WorkArea>());
 
-    if let Some(len) = encode_get_capability(buf, 6, 0x100, 1) {
-        match crb_submit_cmd(&buf[..len], &mut resp) {
-            Ok(rlen) => {
-                if let Some(hdr) = parse_crb_response_header(&resp[..rlen]) {
-                    hw_cap_rc = hdr.rc;
-                    crb_ready = hdr.rc == TPM2_RC_SUCCESS;
-                    if !crb_ready {
-                        crb_fail_stage = 6;
-                    }
-                } else {
-                    crb_fail_stage = 5;
-                }
+        let l0 = encode_get_capability(&mut w.cmd, 6, 0x100, 1);
+        match crb_run_step(w, l0) {
+            Ok((_, rc)) => {
+                rep.hw_cap_rc = rc;
+                rep.crb_ready = rc == TPM2_RC_SUCCESS;
+                if !rep.crb_ready { rep.crb_fail_stage = 6; }
             }
-            Err(st_err) => {
-                crb_fail_stage = st_err;
-            }
+            Err(e) => rep.crb_fail_stage = e,
         }
-    }
-    if crb_ready {
-        hal_explicit_zero(buf.as_mut_ptr(), 256);
-        hal_explicit_zero(resp.as_mut_ptr(), 256);
-        if let Some(len) = encode_pcr_read_0247(buf) {
-            match crb_submit_cmd(&buf[..len], &mut resp) {
-                Ok(rlen) => {
-                    if let Some(hdr) = parse_crb_response_header(&resp[..rlen]) {
-                        pcr_read_rc = hdr.rc;
-                        pcr_read_ok = hdr.rc == TPM2_RC_SUCCESS && rlen >= 34;
-                        if pcr_read_ok {
-                            pcr0_prefix = u32::from_be_bytes([resp[30], resp[31], resp[32], resp[33]]);
-                        } else {
-                            crb_fail_stage = 7;
-                        }
+        if rep.crb_ready {
+            let l1 = encode_pcr_read_0247(&mut w.cmd);
+            match crb_run_step(w, l1) {
+                Ok((rlen, rc)) => {
+                    rep.pcr_read_rc = rc;
+                    rep.pcr_read_ok = parse_pcr_read_0247_digests(&w.resp[..rlen], &mut w.pcr128);
+                    if rep.pcr_read_ok {
+                        rep.pcr0_prefix = u32::from_be_bytes([w.pcr128[0], w.pcr128[1], w.pcr128[2], w.pcr128[3]]);
+                        w.pcr_digest = digest_to_be_bytes(&sha256_bytes(&w.pcr128));
                     } else {
-                        crb_fail_stage = 7;
+                        rep.crb_fail_stage = 7;
                     }
                 }
-                Err(_) => {
-                    crb_fail_stage = 7;
+                Err(_) => rep.crb_fail_stage = 7,
+            }
+            let l2 = encode_nv_read(&mut w.cmd, TPM2_NV_COUNTER_INDEX, 8);
+            if let Ok((rlen, rc)) = crb_run_step(w, l2) {
+                rep.nv_read_rc = rc;
+                if let Some(v) = parse_nv_read_u64_response(&w.resp[..rlen]) {
+                    rep.nv_counter = v;
                 }
             }
         }
+        if rep.crb_ready && rep.pcr_read_ok {
+            let l3 = encode_start_auth_session(&mut w.cmd, &w.pcr_digest);
+            if let Ok((rlen, _)) = crb_run_step(w, l3) {
+                if let Some(sh) = parse_start_auth_session_response(&w.resp[..rlen]) {
+                    let l4 = encode_policy_pcr_0247(&mut w.cmd, sh, &w.pcr_digest);
+                    if let Ok((_, prc)) = crb_run_step(w, l4) {
+                        rep.policy_rc = prc;
+                    }
+                    if rep.policy_rc == TPM2_RC_SUCCESS {
+                        let l5 = encode_unseal(&mut w.cmd, TPM2_AEM_SEAL_HANDLE, sh);
+                        if let Ok((urlen, urc)) = crb_run_step(w, l5) {
+                            rep.unseal_rc = if parse_unseal_response(&w.resp[..urlen], &mut w.unsealed) {
+                                urc
+                            } else if urc == TPM2_RC_SUCCESS {
+                                0xFFFF_FFFE
+                            } else {
+                                urc
+                            };
+                        }
+                    }
+                    let l6 = encode_flush_context(&mut w.cmd, sh);
+                    let _ = crb_run_step(w, l6);
+                }
+            }
+        }
+        hal_explicit_zero(w as *mut Tpm2WorkArea as *mut u8, core::mem::size_of::<Tpm2WorkArea>());
     }
-    hal_explicit_zero(buf.as_mut_ptr(), 256);
-    hal_explicit_zero(resp.as_mut_ptr(), 256);
 
-    // Without a provisioned persistent AEM NV/seal handle yet, unseal_rc stays non-zero so bare-metal
-    // honestly reports HardwareTpm2PolicyMismatch (never fakes `aem_verified = true`).
     let st = AemSealState::from_verified_aem(
-        true,
-        crb_ready,
-        hw_cap_rc,
-        0xFFFF_FFFF,
-        0,
+        crb_method_valid,
+        rep.crb_ready,
+        rep.policy_rc,
+        rep.unseal_rc,
+        rep.nv_counter,
         disk_epoch,
     );
-    Tpm2AemReport {
-        acpi_present: true,
-        crb_method_valid: true,
-        crb_ready,
-        crb_fail_stage,
-        status: st.status(),
-        aem_verified: st.is_aem_verified(),
-        hw_cap_rc,
-        pcr_read_rc,
-        pcr_read_ok,
-        pcr0_prefix,
+    rep.status = st.status();
+    rep.aem_verified = st.is_aem_verified();
+    rep
+}
+
+/// Phase 16B: Safe raw CRB command transport for post-boot Layer-2 NV counter maintenance
+/// (never mints `AemSealState`; strictly validates ACPI CRB config + UC aperture bounds).
+#[inline(never)]
+pub(crate) unsafe fn tpm2_crb_transact_checked(
+    info: &BootInfo,
+    cmd: &[u8],
+    resp_out: &mut [u8],
+) -> Result<usize, u8> {
+    if !info.tpm2_present
+        || !is_valid_tpm2_crb_config(
+            info.tpm2_start_method,
+            info.tpm2_ctrl_area,
+            CRB_DATA_BUF_DEFAULT,
+            CRB_DATA_BUF_DEFAULT,
+        )
+    {
+        return Err(1);
     }
+    crb_submit_cmd(cmd, resp_out)
 }

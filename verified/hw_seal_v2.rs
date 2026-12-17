@@ -663,6 +663,28 @@ pub fn select_huge_pool_profile_pure(
     }
 }
 
+/// Phase 16B: Production HugePool profile guaranteeing `>= 32` contiguous `2 MiB`
+/// VT-d-isolated (`ProtectedPool`, `P = 0`) slabs (`>= 64 MiB`) for full RFC 9106
+/// `Argon2Params::production_64mib()` on BOTH QEMU (`37` slabs = `74 MiB`, `32` protected)
+/// and bare metal (`64` slabs = `128 MiB`, `55` protected).
+#[inline(never)]
+pub fn select_prod_huge_pool_profile_pure(
+    is_hypervisor: bool,
+) -> (profile: (usize, usize))
+    ensures
+        profile.0 == (if is_hypervisor { 37usize } else { 64usize }),
+        profile.1 == (if is_hypervisor { 4usize } else { 8usize }),
+        profile.1 >= 2usize,
+        profile.0 >= profile.1 + 33usize,
+        profile.0 <= 64usize,
+{
+    if is_hypervisor {
+        (37usize, 4usize)
+    } else {
+        (64usize, 8usize)
+    }
+}
+
 pub open spec fn spec_huge_pool_window_valid(
     start: u64,
     slabs: usize,

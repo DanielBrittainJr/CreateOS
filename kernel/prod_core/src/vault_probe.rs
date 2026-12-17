@@ -23,9 +23,12 @@ use nvme_rw_walled::{
 };
 use sha256::{digest_to_be_bytes, sha256_bytes, verify_rfc4231_hmac_kat};
 use tpm2_aem::{
-    check_nv_monotonic_counter, encode_flush_context, encode_get_capability, encode_nv_increment,
-    encode_nv_read, encode_pcr_read_0247, encode_policy_pcr_0247, encode_start_auth_session,
-    encode_unseal, parse_unseal_response, TPM2_ST_SESSIONS,
+    check_nv_monotonic_counter, encode_flush_context, encode_get_capability,
+    encode_nv_define_space_counter, encode_nv_increment, encode_nv_read, encode_pcr_read_0247,
+    encode_policy_pcr_0247, encode_start_auth_session, encode_unseal, parse_nv_read_u64_response,
+    parse_pcr_read_0247_digests, parse_start_auth_session_response, parse_unseal_response,
+    TPM2_ALG_SHA256, TPM2_NV_COUNTER_INDEX, TPM2_PCR_MASK_0247, TPM2_ST_NO_SESSIONS,
+    TPM2_ST_SESSIONS,
 };
 use vtd_nvme_rw::{audit_leaf_rw, encode_leaf_rw, SLAB_2M};
 
@@ -59,20 +62,19 @@ pub(crate) fn scrub_argon_buffers() {
     VAULT_TPM_BUF.fatal_zero_raw();
 }
 
-/// Phase 15B: Derives the session Vault Master Key directly from the typed passphrase sealed in
-/// `lease` + per-vault 16-byte `salt` using the off-stack `.bss` Argon2id buffers (zero stack bloat!).
+/// Phase 16B: Derives the session Vault Master Key directly from the typed passphrase sealed in
+/// `lease` + per-vault 16-byte `salt` via full `Argon2Params::production_64mib()` (`m = 65,536 KiB`,
+/// `t = 3`, `p = 4`) backed by the physical VT-d-isolated (`ProtectedPool`, `P = 0`) `64 MiB` slab!
 #[inline(never)]
 pub(crate) fn derive_vmk_from_lease(
     lease: &SecretLease,
     salt: &[u8; 16],
     out_key: &mut [u8; 32],
 ) -> bool {
-    ARGON_MEM.with(|mem| {
-        ARGON_SCRATCH_R.with(|sr| {
-            ARGON_SCRATCH_Z.with(|sz| {
-                ARGON_ADDR_BLK.with(|ab| {
-                    lease.derive_vault_key_argon2id(salt, mem, sr, sz, ab, out_key)
-                })
+    ARGON_SCRATCH_R.with(|sr| {
+        ARGON_SCRATCH_Z.with(|sz| {
+            ARGON_ADDR_BLK.with(|ab| {
+                lease.derive_vault_key_argon2id(salt, sr, sz, ab, out_key)
             })
         })
     })
@@ -455,8 +457,16 @@ pub fn run_prod_vault_probe() -> ProdVaultProbeReport {
     rep
 }
 
-/// Deterministic safe loopback of all 8 Verus `tpm2_aem` wire encoders, policy-fail zeroing,
-/// NV monotonic anti-rollback rejection, and `boot_parse_v2::is_valid_tpm2_crb_config` bounds.
+#[inline(never)]
+fn reset_tpm_hdr(buf: &mut [u8], tag: u16, sz: u8) {
+    explicit_zero_slice(buf);
+    buf[0] = (tag >> 8) as u8;
+    buf[1] = (tag & 0xFF) as u8;
+    buf[5] = sz;
+}
+
+/// Deterministic safe loopback of all 9 Verus `tpm2_aem` wire encoders, response parsers,
+/// policy-fail zeroing, NV monotonic anti-rollback rejection, and `is_valid_tpm2_crb_config`.
 #[inline(never)]
 pub fn verify_tpm2_wire_protocol_loopback() -> (bool, bool, bool) {
     VAULT_TPM_BUF.with(|buf| {
@@ -470,16 +480,46 @@ pub fn verify_tpm2_wire_protocol_loopback() -> (bool, bool, bool) {
             && encode_policy_pcr_0247(buf, 0x0300_0000, &pcr_digest) == Some(58)
             && encode_unseal(buf, 0x8101_0001, 0x0300_0000) == Some(27)
             && encode_flush_context(buf, 0x0300_0000) == Some(14)
-            && encode_nv_read(buf, 0x0140_0001, 8) == Some(35)
-            && encode_nv_increment(buf, 0x0140_0001) == Some(31)
+            && encode_nv_read(buf, TPM2_NV_COUNTER_INDEX, 8) == Some(35)
+            && encode_nv_increment(buf, TPM2_NV_COUNTER_INDEX) == Some(31)
+            && encode_nv_define_space_counter(buf, TPM2_NV_COUNTER_INDEX) == Some(45)
             && is_valid_tpm2_crb_config(7, 0xFED4_0040, 0xFED4_0080, 0xFED4_0080)
             && !is_valid_tpm2_crb_config(6, 0xFED4_0040, 0xFED4_0080, 0xFED4_0080)
             && !is_valid_tpm2_crb_config(7, 0xFED4_0040, 0xFED4_4F80, 0xFED4_0080);
 
-        explicit_zero_slice(&mut buf[..64]);
-        buf[0] = (TPM2_ST_SESSIONS >> 8) as u8;
-        buf[1] = (TPM2_ST_SESSIONS & 0xFF) as u8;
-        buf[5] = 48u8;
+        reset_tpm_hdr(buf, TPM2_ST_NO_SESSIONS, 14);
+        buf[10] = 0x03u8;
+        let sess_ok = parse_start_auth_session_response(&buf[..14]) == Some(0x0300_0000);
+        buf[9] = 0x8Bu8;
+        let sess_rej = parse_start_auth_session_response(&buf[..14]).is_none();
+
+        reset_tpm_hdr(buf, TPM2_ST_SESSIONS, 24);
+        buf[13] = 10u8;
+        buf[15] = 8u8;
+        buf[23] = 42u8;
+        let nv_ok = parse_nv_read_u64_response(&buf[..24]) == Some(42u64);
+        buf[9] = 0x8Bu8;
+        let nv_rej = parse_nv_read_u64_response(&buf[..24]).is_none();
+
+        reset_tpm_hdr(buf, TPM2_ST_NO_SESSIONS, 164);
+        buf[17] = 1u8;
+        buf[19] = (TPM2_ALG_SHA256 & 0xFF) as u8;
+        buf[20] = 3u8;
+        buf[21] = TPM2_PCR_MASK_0247;
+        buf[27] = 4u8;
+        buf[29] = 32u8;
+        buf[63] = 32u8;
+        buf[97] = 32u8;
+        buf[131] = 32u8;
+        buf[30] = 0xABu8;
+        let mut pcr_out = [0xEEu8; 128];
+        let pcr_ok = parse_pcr_read_0247_digests(&buf[..164], &mut pcr_out) && pcr_out[0] == 0xABu8;
+        buf[9] = 0x01u8;
+        let pcr_rej = !parse_pcr_read_0247_digests(&buf[..164], &mut pcr_out) && pcr_out[0] == 0u8;
+        explicit_zero_slice(&mut pcr_out);
+        let codecs_ok = enc_ok && sess_ok && sess_rej && nv_ok && nv_rej && pcr_ok && pcr_rej;
+
+        reset_tpm_hdr(&mut buf[..64], TPM2_ST_SESSIONS, 48);
         buf[8] = 0x09u8;
         buf[9] = 0x9Du8;
         let mut secret_out = [0xCCu8; 32];
@@ -514,6 +554,6 @@ pub fn verify_tpm2_wire_protocol_loopback() -> (bool, bool, bool) {
         explicit_zero_slice(&mut secret_out);
         explicit_zero_slice(buf);
         clflush_slice(buf);
-        (enc_ok && good_ok, fail_ok && all_zero, rb_ok)
+        (codecs_ok && good_ok, fail_ok && all_zero, rb_ok)
     })
 }

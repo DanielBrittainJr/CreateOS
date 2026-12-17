@@ -589,6 +589,7 @@ pub open spec fn spec_digest_bytes(words: Seq<u32>) -> Seq<u8> {
 }
 
 /// Converts a `Sha256Digest` into big-endian 32-byte array. Gate 8 total.
+#[inline(never)]
 pub fn digest_to_be_bytes(d: &Sha256Digest) -> (out: [u8; 32])
     ensures
         out@ =~= spec_digest_bytes(d.words@),

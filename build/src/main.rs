@@ -2413,13 +2413,17 @@ fn run_pipeline_inner(
         && verify_asmref.verify_passphrase_proved
         && verify_asmref.apply_t8_proved
         && verify_asmref.gdt_reload_proved
-        && verify_asmref.total_proved_fns == 8;
+        && verify_asmref.seal_vtd_unit_proved
+        && verify_asmref.early_pci_bme_proved
+        && verify_asmref.seal_pci_ecam_proved
+        && verify_asmref.sweep_cr3_proved
+        && verify_asmref.total_proved_fns == 12;
     run_gated(&mut supplemental, verify_asmref_ok)?;
     if !verify_asmref_ok {
         return Err(format!("FAIL Verify Micro-asmrefine: {verify_asmref:?}"));
     }
     println!(
-        "PASS [Micro-asmrefine verify] Z3 QF_BV unsat ({}/8 fns, {} insns, {}B): ct_eq_32={}, explicit_zero={}, scrub_stack={} ({}B), scrub_all={}, scrub_now={}, verify_pass={}, apply_t8={}, gdt_reload={} ({}ms).",
+        "PASS [Micro-asmrefine verify] Z3 QF_BV unsat ({}/12 fns, {} insns, {}B): ct_eq_32={}, explicit_zero={}, scrub_stack={} ({}B), scrub_all={}, scrub_now={}, verify_pass={}, apply_t8={}, gdt_reload={}, vtd_unit={}, early_bme={}, pci_ecam={}, sweep_cr3={} ({}ms).",
         verify_asmref.total_proved_fns,
         verify_asmref.total_proved_insns,
         verify_asmref.total_proved_bytes,
@@ -2432,6 +2436,10 @@ fn run_pipeline_inner(
         verify_asmref.verify_passphrase_insns,
         verify_asmref.apply_t8_insns,
         verify_asmref.gdt_reload_insns,
+        verify_asmref.seal_vtd_unit_insns,
+        verify_asmref.early_pci_bme_insns,
+        verify_asmref.seal_pci_ecam_insns,
+        verify_asmref.sweep_cr3_insns,
         verify_asmref.elapsed_ms
     );
 
@@ -2555,13 +2563,17 @@ fn run_pipeline_inner(
         && prod_asmref.map_ring_d3_proved
         && prod_asmref.finish_ring_proved
         && prod_asmref.read_frame_proved
-        && prod_asmref.total_proved_fns == 25;
+        && prod_asmref.seal_vtd_unit_proved
+        && prod_asmref.early_pci_bme_proved
+        && prod_asmref.seal_pci_ecam_proved
+        && prod_asmref.sweep_cr3_proved
+        && prod_asmref.total_proved_fns == 29;
     run_gated(&mut prod_gate, prod_asmref_ok)?;
     if !prod_asmref_ok {
         return Err(format!("FAIL Prod Micro-asmrefine: {prod_asmref:?}"));
     }
     println!(
-        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/25 fns, {} insns, {}B): ct32={}, ct16={}, explicit_zero={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={}, run_dom={}, wr_frame={}, rd_frame={}, blit_span={}, gdt_reload={}, map_ring={}, flip_ring={}, finish_ring={} ({}ms).",
+        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/29 fns, {} insns, {}B): ct32={}, ct16={}, explicit_zero={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={}, run_dom={}, wr_frame={}, rd_frame={}, blit_span={}, gdt_reload={}, map_ring={}, flip_ring={}, finish_ring={}, vtd_unit={}, early_bme={}, pci_ecam={}, sweep_cr3={} ({}ms).",
         prod_asmref.total_proved_fns,
         prod_asmref.total_proved_insns,
         prod_asmref.total_proved_bytes,
@@ -2591,6 +2603,10 @@ fn run_pipeline_inner(
         prod_asmref.map_ring_d3_insns,
         prod_asmref.flip_ring_ro_insns,
         prod_asmref.finish_ring_insns,
+        prod_asmref.seal_vtd_unit_insns,
+        prod_asmref.early_pci_bme_insns,
+        prod_asmref.seal_pci_ecam_insns,
+        prod_asmref.sweep_cr3_insns,
         prod_asmref.elapsed_ms
     );
 

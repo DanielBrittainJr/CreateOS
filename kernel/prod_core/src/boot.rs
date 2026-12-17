@@ -2721,7 +2721,7 @@ fn handle_workshell_enter(
                 repaint_vp = true;
             } else if cmd == b"status" {
                 let hwm = kernel_hal::paging::kstack_high_water();
-                shell_log.push(COL_SAGE, b"PASS  Verus 72/72 (4904) | Z3 QF_BV 25/25");
+                shell_log.push(COL_SAGE, b"PASS  Verus 72/72 (4904) | Z3 QF_BV 29/29");
                 let mut kbuf = [0u8; 48];
                 let klen = build_pill_u64(b"PASS  KSTACK ", hwm, b" B | 6 Ring-3 KPTI domains", &mut kbuf);
                 shell_log.push(COL_SAGE, &kbuf[..klen]);

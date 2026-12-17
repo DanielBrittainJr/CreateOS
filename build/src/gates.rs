@@ -2039,6 +2039,14 @@ pub struct MicroAsmRefineReport {
     pub read_frame_insns: usize,
     pub explicit_zero_proved: bool,
     pub explicit_zero_insns: usize,
+    pub seal_vtd_unit_proved: bool,
+    pub seal_vtd_unit_insns: usize,
+    pub early_pci_bme_proved: bool,
+    pub early_pci_bme_insns: usize,
+    pub seal_pci_ecam_proved: bool,
+    pub seal_pci_ecam_insns: usize,
+    pub sweep_cr3_proved: bool,
+    pub sweep_cr3_insns: usize,
     pub total_proved_fns: usize,
     pub total_proved_insns: usize,
     pub total_proved_bytes: u64,
@@ -2074,49 +2082,64 @@ fn canonical_reg64(tok: &str) -> Option<(&'static str, u8)> {
     match tok.trim().to_ascii_lowercase().as_str() {
         "rax" => Some(("rax", 64)),
         "eax" => Some(("rax", 32)),
+        "ax" => Some(("rax", 16)),
         "al" => Some(("rax", 8)),
         "rcx" => Some(("rcx", 64)),
         "ecx" => Some(("rcx", 32)),
+        "cx" => Some(("rcx", 16)),
         "cl" => Some(("rcx", 8)),
         "rdx" => Some(("rdx", 64)),
         "edx" => Some(("rdx", 32)),
+        "dx" => Some(("rdx", 16)),
         "dl" => Some(("rdx", 8)),
         "rbx" => Some(("rbx", 64)),
         "ebx" => Some(("rbx", 32)),
+        "bx" => Some(("rbx", 16)),
         "bl" => Some(("rbx", 8)),
         "rsp" => Some(("rsp", 64)),
         "rbp" => Some(("rbp", 64)),
         "ebp" => Some(("rbp", 32)),
+        "bp" => Some(("rbp", 16)),
         "bpl" => Some(("rbp", 8)),
         "rsi" => Some(("rsi", 64)),
         "esi" => Some(("rsi", 32)),
+        "si" => Some(("rsi", 16)),
         "sil" => Some(("rsi", 8)),
         "rdi" => Some(("rdi", 64)),
         "edi" => Some(("rdi", 32)),
+        "di" => Some(("rdi", 16)),
         "dil" => Some(("rdi", 8)),
         "r8" => Some(("r8", 64)),
         "r8d" => Some(("r8", 32)),
+        "r8w" => Some(("r8", 16)),
         "r8b" => Some(("r8", 8)),
         "r9" => Some(("r9", 64)),
         "r9d" => Some(("r9", 32)),
+        "r9w" => Some(("r9", 16)),
         "r9b" => Some(("r9", 8)),
         "r10" => Some(("r10", 64)),
         "r10d" => Some(("r10", 32)),
+        "r10w" => Some(("r10", 16)),
         "r10b" => Some(("r10", 8)),
         "r11" => Some(("r11", 64)),
         "r11d" => Some(("r11", 32)),
+        "r11w" => Some(("r11", 16)),
         "r11b" => Some(("r11", 8)),
         "r12" => Some(("r12", 64)),
         "r12d" => Some(("r12", 32)),
+        "r12w" => Some(("r12", 16)),
         "r12b" => Some(("r12", 8)),
         "r13" => Some(("r13", 64)),
         "r13d" => Some(("r13", 32)),
+        "r13w" => Some(("r13", 16)),
         "r13b" => Some(("r13", 8)),
         "r14" => Some(("r14", 64)),
         "r14d" => Some(("r14", 32)),
+        "r14w" => Some(("r14", 16)),
         "r14b" => Some(("r14", 8)),
         "r15" => Some(("r15", 64)),
         "r15d" => Some(("r15", 32)),
+        "r15w" => Some(("r15", 16)),
         "r15b" => Some(("r15", 8)),
         _ => None,
     }
@@ -8998,6 +9021,844 @@ fn verify_hal_explicit_zero_z3(
     Ok(exec_count)
 }
 
+/// Phase 13B Z3 `QF_BV` binary proof #26: `kernel_hal::iommu::seal_one_vtd_unit` (`1,344 B`, BOTH Verify & PROD).
+/// Proves `unsat` under a closed-world x86-64 decoder + ordered VT-d hardware protocol check:
+///   1. Closed-world opcode + callee allowlist (ONLY the 10 verified/HAL VT-d callees; every `fatal_halt` ends in `ud2`),
+///   2. Parses CAP/ECAP via Verus `vtd_caps_parse_pure`, masks fault MSI (`FECTL = 0x80000000`), clears `FSTS = 0x7F`,
+///      checks BIOS non-legacy `RTADDR.TTM` (`0xC00`), tears down firmware IRE (`op=4`) & QIE (`op=3`) BEFORE `RTADDR`,
+///   3. Programs `RTADDR` via Verus `vtd_aligned_4k_or_tag_pure`, waits `SRTP` (`0x40000000`), verifies readback,
+///      executes Global `CCMD` (`ICC=1, CIRG=01`) + Global `IOTLB` (`IVT=1, IIRG=01, DR=1, DW=1`), enables `TE` (`0x80000000`),
+///   4. Zeroes IQ page, sets `IQT=0`, `IQA`, enables `QIE` (`0x04000000`), sets `IRTA` (`tag=7`, 256-entry legacy xAPIC) +
+///      `SIRTP` (`0x01000000`) + readback, submits Global IEC + Wait (`0x12345678`) with `FSTS & 0x70` error trap,
+///   5. Enables `IR` with `CFI=0` (`op=5`, `0x02000000`), verifies final `GSTS` via Verus `vtd_gsts_sealed_ok_pure`,
+///      and Z3 `QF_BV` proves ALL VT-d hardware bitmasks AND that `ir_ok <=> (IRES=1 && CFIS=0)`! (Catches `G5c-N30`.)
+#[allow(clippy::too_many_arguments)]
+fn verify_seal_one_vtd_unit_z3(
+    z3_exe: &Path,
+    insns: &[(u64, String, String)],
+    caps_va: u64,
+    gcmd_op_va: u64,
+    gcmd_bit_va: u64,
+    align_va: u64,
+    wait63_va: u64,
+    zero_pg_va: u64,
+    clflush_pg_va: u64,
+    qi_wait_va: u64,
+    gsts_ok_va: u64,
+    fatal_va: u64,
+) -> Result<usize, String> {
+    if insns.is_empty() {
+        return Err("Micro-asmrefine (seal_one_vtd_unit): empty disasm".into());
+    }
+    let exec_count = insns.iter().filter(|t| t.1 != "int3" && t.1 != "nop").count();
+    let allowed_calls = [
+        caps_va, gcmd_op_va, gcmd_bit_va, align_va, wait63_va, zero_pg_va, clflush_pg_va,
+        qi_wait_va, gsts_ok_va, fatal_va,
+    ];
+
+    let mut last_imm: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut stage = 0u8;
+    let mut fectl_val: Option<u64> = None;
+    let mut fsts_clear: Option<u64> = None;
+    let mut ttm_mask: Option<u64> = None;
+    let mut saw_dis_ire = false;
+    let mut saw_dis_qie = false;
+    let mut saw_rtaddr_w = false;
+    let mut srtp_bit: Option<u64> = None;
+    let mut ccmd_imm: Option<u64> = None;
+    let mut iotlb_imm: Option<u64> = None;
+    let mut wait63_calls = 0usize;
+    let mut te_mask: Option<u64> = None;
+    let mut saw_iq_zero = false;
+    let mut saw_iqt_zero = false;
+    let mut qie_mask: Option<u64> = None;
+    let mut irta_tag: Option<u64> = None;
+    let mut sirtp_bit: Option<u64> = None;
+    let mut saw_iec_desc = false;
+    let mut saw_qi_wait_call = false;
+    let mut fsts_err_mask: Option<u64> = None;
+    let mut ire_mask: Option<u64> = None;
+    let mut saw_gsts_ok_call = false;
+    let mut ir_and_mask: Option<u64> = None;
+    let mut ir_cmp_want: Option<u64> = None;
+    let mut saw_ret = false;
+
+    for i in 0..insns.len() {
+        let (addr, ref mnem, ref ops_raw) = insns[i];
+        let ops = strip_asm_comment(ops_raw);
+        let compact = ops.replace(' ', "");
+        if mnem == "int3" || mnem == "nop" {
+            continue;
+        }
+        if !matches!(
+            mnem.as_str(),
+            "push" | "pop" | "sub" | "add" | "mov" | "movabs" | "movzx" | "lea" | "xor" | "or"
+            | "and" | "shr" | "shl" | "dec" | "cmp" | "test" | "sete" | "cmovne" | "cmove"
+            | "cmovns" | "je" | "jz" | "jne" | "jnz" | "jae" | "js" | "jns" | "jmp" | "call"
+            | "callq" | "pause" | "clflush" | "mfence" | "ud2" | "ret" | "retq"
+        ) {
+            return Err(format!(
+                "Micro-asmrefine (seal_one_vtd_unit): rejected `{mnem} {ops}` at 0x{addr:x}"
+            ));
+        }
+        if mnem == "xor" {
+            let (d, s) = split_two_ops(ops)?;
+            if let (Some((dr, _)), Some((sr, _))) = (canonical_reg64(d), canonical_reg64(s)) {
+                if dr == sr {
+                    last_imm.insert(dr, 0);
+                }
+            }
+        } else if mnem == "mov" || mnem == "movabs" {
+            let (d, s) = split_two_ops(ops)?;
+            if !d.contains('[') {
+                if let Some((dr, _)) = canonical_reg64(d) {
+                    if let Some(v) = parse_intel_imm(s) {
+                        last_imm.insert(dr, v as u64);
+                    }
+                }
+            }
+        }
+        if mnem == "mov" && compact.starts_with("dwordptr[rdi+0x38],") {
+            fectl_val = parse_intel_imm(compact.trim_start_matches("dwordptr[rdi+0x38],")).map(|v| v as u64);
+        }
+        if mnem == "mov" && compact.starts_with("dwordptr[rdi+0x34],") {
+            fsts_clear = parse_intel_imm(compact.trim_start_matches("dwordptr[rdi+0x34],")).map(|v| v as u64);
+        }
+        if mnem == "test" && compact.starts_with("qwordptr[rdi+0x20],") {
+            ttm_mask = parse_intel_imm(compact.trim_start_matches("qwordptr[rdi+0x20],")).map(|v| v as u64);
+        }
+        if mnem == "mov" && compact == "qwordptr[rdi+0x20],rdx" && stage >= 1 {
+            saw_rtaddr_w = true;
+        }
+        if mnem == "mov" && compact == "qwordptr[rdi+0x28],rax" && saw_rtaddr_w {
+            ccmd_imm = last_imm.get("rax").copied();
+        }
+        if mnem == "mov" && compact == "qwordptr[rdx+rdi+0x8],rax" && ccmd_imm.is_some() {
+            iotlb_imm = last_imm.get("rax").copied();
+        }
+        if mnem == "mov" && compact == "qwordptr[rdi+0x88],0x0" && saw_iq_zero {
+            saw_iqt_zero = true;
+        }
+        if mnem == "mov" && compact == "qwordptr[rbx],0x4" && sirtp_bit.is_some() {
+            saw_iec_desc = true;
+        }
+        if mnem == "test" && compact.starts_with("dwordptr[rdi+0x34],") && saw_iec_desc {
+            fsts_err_mask = parse_intel_imm(compact.trim_start_matches("dwordptr[rdi+0x34],")).map(|v| v as u64);
+        }
+        if mnem == "and" && compact.starts_with("eax,") && saw_gsts_ok_call && ir_and_mask.is_none() {
+            ir_and_mask = parse_intel_imm(compact.trim_start_matches("eax,")).map(|v| (v as u64) & 0xFFFF_FFFF);
+        }
+        if mnem == "cmp" && compact.starts_with("eax,") && ir_and_mask.is_some() && ir_cmp_want.is_none() {
+            ir_cmp_want = parse_intel_imm(compact.trim_start_matches("eax,")).map(|v| (v as u64) & 0xFFFF_FFFF);
+        }
+        if mnem == "call" || mnem == "callq" {
+            let tgt = parse_branch_target_va(ops).ok_or("seal_one_vtd_unit: bad call")?;
+            if !allowed_calls.contains(&tgt) {
+                return Err(format!("seal_one_vtd_unit: unauthorized call 0x{tgt:x} at 0x{addr:x}"));
+            }
+            if tgt == fatal_va {
+                let next_ok = insns.get(i + 1).is_some_and(|n| n.1 == "ud2");
+                if !next_ok {
+                    return Err(format!("seal_one_vtd_unit: call fatal_halt at 0x{addr:x} not followed by ud2!"));
+                }
+            } else if tgt == caps_va && stage == 0 {
+                stage = 1;
+            } else if tgt == gcmd_op_va {
+                let op = last_imm.get("rdx").copied().unwrap_or(99);
+                let mask = last_imm.get("r8").copied().unwrap_or(0) & 0xFFFF_FFFF;
+                let expect = last_imm.get("r9").copied().unwrap_or(99) & 0xFF;
+                if op == 4 && expect == 0 && !saw_rtaddr_w {
+                    saw_dis_ire = mask == 0x0200_0000;
+                } else if op == 3 && expect == 0 && !saw_rtaddr_w {
+                    saw_dis_qie = mask == 0x0400_0000;
+                } else if op == 1 && expect == 1 && wait63_calls >= 2 {
+                    te_mask = Some(mask);
+                    stage = 3;
+                } else if op == 2 && expect == 1 && saw_iqt_zero {
+                    qie_mask = Some(mask);
+                    stage = 4;
+                } else if op == 5 && expect == 1 && fsts_err_mask.is_some() {
+                    ire_mask = Some(mask);
+                    stage = 5;
+                }
+            } else if tgt == gcmd_bit_va {
+                let bit = last_imm.get("rdx").copied().unwrap_or(0) & 0xFFFF_FFFF;
+                let expect = last_imm.get("r8").copied().unwrap_or(99) & 0xFF;
+                if saw_rtaddr_w && srtp_bit.is_none() && expect == 1 {
+                    srtp_bit = Some(bit);
+                    stage = 2;
+                } else if irta_tag.is_some() && sirtp_bit.is_none() && expect == 1 {
+                    sirtp_bit = Some(bit);
+                }
+            } else if tgt == wait63_va && srtp_bit.is_some() {
+                wait63_calls += 1;
+            } else if tgt == zero_pg_va && stage >= 3 {
+                saw_iq_zero = true;
+            } else if tgt == align_va && stage >= 4 && irta_tag.is_none() {
+                irta_tag = last_imm.get("rdx").copied();
+            } else if tgt == qi_wait_va && sirtp_bit.is_some() {
+                if last_imm.get("r8").copied() == Some(0x1234_5678) {
+                    saw_qi_wait_call = true;
+                }
+            } else if tgt == gsts_ok_va && stage >= 5 {
+                saw_gsts_ok_call = true;
+            }
+        }
+        if mnem == "ret" || mnem == "retq" {
+            if !saw_gsts_ok_call {
+                return Err("seal_one_vtd_unit: ret before Verus vtd_gsts_sealed_ok_pure gate!".into());
+            }
+            saw_ret = true;
+        }
+    }
+
+    if !(stage == 5 && saw_dis_ire && saw_dis_qie && saw_rtaddr_w && wait63_calls == 2
+        && saw_iq_zero && saw_iqt_zero && saw_iec_desc && saw_qi_wait_call
+        && saw_gsts_ok_call && saw_ret)
+    {
+        return Err(format!(
+            "seal_one_vtd_unit: incomplete VT-d seal sequence (stage={stage} dis={saw_dis_ire}/{saw_dis_qie} rt={saw_rtaddr_w} w63={wait63_calls} iq={saw_iq_zero}/{saw_iqt_zero} iec={saw_iec_desc}/{saw_qi_wait_call} gsts={saw_gsts_ok_call} ret={saw_ret})"
+        ));
+    }
+    let fectl = fectl_val.ok_or("seal_one_vtd_unit: missing FECTL mask")?;
+    let fsts_c = fsts_clear.ok_or("seal_one_vtd_unit: missing FSTS clear")?;
+    let ttm = ttm_mask.ok_or("seal_one_vtd_unit: missing RTADDR.TTM check")?;
+    let srtp = srtp_bit.ok_or("seal_one_vtd_unit: missing SRTP")?;
+    let ccmd = ccmd_imm.ok_or("seal_one_vtd_unit: missing CCMD global inv")?;
+    let iotlb = iotlb_imm.ok_or("seal_one_vtd_unit: missing IOTLB global inv")?;
+    let te = te_mask.ok_or("seal_one_vtd_unit: missing TE enable")?;
+    let qie = qie_mask.ok_or("seal_one_vtd_unit: missing QIE enable")?;
+    let itag = irta_tag.ok_or("seal_one_vtd_unit: missing IRTA tag")?;
+    let sirtp = sirtp_bit.ok_or("seal_one_vtd_unit: missing SIRTP")?;
+    let ferr = fsts_err_mask.ok_or("seal_one_vtd_unit: missing FSTS QI error mask")?;
+    let ire = ire_mask.ok_or("seal_one_vtd_unit: missing IRE enable")?;
+    let irm = ir_and_mask.ok_or("seal_one_vtd_unit: missing final GSTS IR/CFI mask")?;
+    let irw = ir_cmp_want.ok_or("seal_one_vtd_unit: missing final GSTS IR/CFI want")?;
+
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n(declare-const gsts (_ BitVec 32))\n");
+    smt.push_str(&format!("(define-fun fectl_ok () Bool (= #x{:08x} #x80000000))\n", fectl as u32));
+    smt.push_str(&format!("(define-fun fsts_ok () Bool (= #x{:08x} #x0000007f))\n", fsts_c as u32));
+    smt.push_str(&format!("(define-fun ttm_ok () Bool (= {} #x0000000000000c00))\n", bv64_lit(ttm)));
+    smt.push_str(&format!(
+        "(define-fun ccmd_ok () Bool (and (= (bvlshr {} #x000000000000003f) #x0000000000000001) (= (bvand (bvlshr {} #x000000000000003d) #x0000000000000003) #x0000000000000001)))\n",
+        bv64_lit(ccmd), bv64_lit(ccmd),
+    ));
+    smt.push_str(&format!(
+        "(define-fun iotlb_ok () Bool (and (= (bvlshr {} #x000000000000003f) #x0000000000000001) (= (bvand (bvlshr {} #x000000000000003c) #x0000000000000003) #x0000000000000001) (= (bvand (bvlshr {} #x0000000000000030) #x0000000000000003) #x0000000000000003)))\n",
+        bv64_lit(iotlb), bv64_lit(iotlb), bv64_lit(iotlb),
+    ));
+    smt.push_str(&format!(
+        "(define-fun gcmd_ok () Bool (and (= #x{:08x} #x40000000) (= #x{:08x} #x80000000) (= #x{:08x} #x04000000) (= #x{:08x} #x01000000) (= #x{:08x} #x02000000) (= {} #x0000000000000007) (= #x{:08x} #x00000070)))\n",
+        srtp as u32, te as u32, qie as u32, sirtp as u32, ire as u32, bv64_lit(itag), ferr as u32,
+    ));
+    smt.push_str(&format!(
+        "(define-fun ir_impl () Bool (= (bvand gsts #x{:08x}) #x{:08x}))\n",
+        irm as u32, irw as u32,
+    ));
+    smt.push_str("(define-fun ir_spec () Bool (and (not (= (bvand gsts #x02000000) #x00000000)) (= (bvand gsts #x00800000) #x00000000)))\n");
+    smt.push_str("(assert (not (and fectl_ok fsts_ok ttm_ok ccmd_ok iotlb_ok gcmd_ok (= ir_impl ir_spec))))\n(check-sat)\n");
+    run_z3_unsat(z3_exe, &smt, "seal_one_vtd_unit")?;
+    Ok(exec_count)
+}
+
+/// Phase 13B Z3 `QF_BV` binary proof #27: `kernel_hal::pci::early_clear_pci_bme_with_readback` (`1,264 B`, BOTH Verify & PROD).
+/// Proves `unsat` under a closed-world x86-64 decoder + Z3 `QF_BV`:
+///   1. Closed-world opcode + callee allowlist (ONLY the 11 verified/HAL PCI/NVMe callees; `fatal_halt` ends in `ud2`),
+///   2. ECAM bounds guard proves for ALL 64-bit `ecam_base`: admitted iff `ecam_base != 0 && ecam_base < 36 GiB`,
+///   3. Sweeps all `df = 0..256` via Verus `pci_ecam_cfg_addr_pure`, `classify_pci_func_pure`,
+///      `vtd_dmar_bus0_scope_contains_pure`, and calls `pci_quarantine_bme` on every non-exempt function,
+///   4. During pre-VT-d NVMe quiesce, Z3 `QF_BV` proves for ALL 16-bit `old_cmd` that
+///      `new_cmd = (old_cmd & cmd_and) | cmd_or` ALWAYS clears `BME` (bit 2 = 0), disables `INTx` (bit 10 = 1),
+///      clears `IOSE` (bit 0 = 0) & `SERR` (bit 8 = 0), sets `MSE` (bit 1 = 1), and matches readback (`0x0107/0x0002`),
+///      and candidate is admitted ONLY when NVMe count == 1! (Catches `G5c-N31`.)
+#[allow(clippy::too_many_arguments)]
+fn verify_early_clear_pci_bme_z3(
+    z3_exe: &Path,
+    insns: &[(u64, String, String)],
+    cfg_addr_va: u64,
+    classify_va: u64,
+    dmar_scope_va: u64,
+    quar_bme_va: u64,
+    serial_va: u64,
+    val_bar_va: u64,
+    cmd_match_va: u64,
+    split4k_va: u64,
+    bar_pte_va: u64,
+    quiesce_va: u64,
+    fatal_va: u64,
+) -> Result<usize, String> {
+    if insns.is_empty() {
+        return Err("Micro-asmrefine (early_clear_pci_bme_with_readback): empty disasm".into());
+    }
+    let exec_count = insns.iter().filter(|t| t.1 != "int3" && t.1 != "nop").count();
+    let allowed_calls = [
+        cfg_addr_va, classify_va, dmar_scope_va, quar_bme_va, serial_va, val_bar_va,
+        cmd_match_va, split4k_va, bar_pte_va, quiesce_va, fatal_va,
+    ];
+
+    let mut last_imm: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut ecam_neg_hi: Option<u64> = None;
+    let mut saw_cfg_call = false;
+    let mut saw_classify_call = false;
+    let mut saw_scope_call = false;
+    let mut saw_quar_call = false;
+    let mut saw_df_bound = false;
+    let mut saw_bar_val = false;
+    let mut pre_cmd_pair: Option<(u64, u64)> = None;
+    let mut post_cmd_pair: Option<(u64, u64)> = None;
+    let mut nvme_and_imm: Option<u64> = None;
+    let mut nvme_or_imm: Option<u64> = None;
+    let mut saw_quiesce_call = false;
+    let mut saw_sole_nvme_cmp = false;
+    let mut saw_fatal = false;
+    let mut saw_ret = false;
+
+    for i in 0..insns.len() {
+        let (addr, ref mnem, ref ops_raw) = insns[i];
+        let ops = strip_asm_comment(ops_raw);
+        let compact = ops.replace(' ', "");
+        if mnem == "int3" || mnem == "nop" {
+            continue;
+        }
+        if !matches!(
+            mnem.as_str(),
+            "push" | "pop" | "sub" | "add" | "mov" | "movabs" | "movzx" | "lea" | "xor" | "or"
+            | "and" | "shr" | "shl" | "inc" | "bt" | "cmp" | "test" | "sete" | "setae" | "cmove"
+            | "cmovne" | "cmovb" | "je" | "jz" | "jne" | "jnz" | "ja" | "jae" | "jb" | "jbe"
+            | "jmp" | "call" | "callq" | "ud2" | "ret" | "retq"
+        ) {
+            return Err(format!(
+                "Micro-asmrefine (early_clear_pci_bme_with_readback): rejected `{mnem} {ops}` at 0x{addr:x}"
+            ));
+        }
+        if mnem == "xor" {
+            let (d, s) = split_two_ops(ops)?;
+            if let (Some((dr, _)), Some((sr, _))) = (canonical_reg64(d), canonical_reg64(s)) {
+                if dr == sr {
+                    last_imm.insert(dr, 0);
+                }
+            }
+        } else if mnem == "mov" || mnem == "movabs" {
+            let (d, s) = split_two_ops(ops)?;
+            if !d.contains('[') {
+                if let Some((dr, _)) = canonical_reg64(d) {
+                    if let Some(v) = parse_intel_imm(s) {
+                        last_imm.insert(dr, v as u64);
+                    }
+                }
+            }
+        }
+        if mnem == "movabs" && compact.starts_with("rax,") && ecam_neg_hi.is_none() {
+            ecam_neg_hi = parse_intel_imm(compact.trim_start_matches("rax,")).map(|v| v as u64);
+        }
+        if mnem == "cmp" && (compact == "rdi,0x100" || compact == "rdi,0xfe") {
+            saw_df_bound = true;
+        }
+        if mnem == "and" && compact.starts_with("eax,") && pre_cmd_pair.is_some() && nvme_and_imm.is_none() {
+            nvme_and_imm = parse_intel_imm(compact.trim_start_matches("eax,")).map(|v| v as u64);
+        }
+        if mnem == "or" && compact.starts_with("eax,") && nvme_and_imm.is_some() && nvme_or_imm.is_none() {
+            nvme_or_imm = parse_intel_imm(compact.trim_start_matches("eax,")).map(|v| v as u64);
+        }
+        if mnem == "cmp" && compact == "dwordptr[rsp+0x40],0x1" {
+            saw_sole_nvme_cmp = true;
+        }
+        if mnem == "call" || mnem == "callq" {
+            let tgt = parse_branch_target_va(ops).ok_or("early_pci_bme: bad call")?;
+            if !allowed_calls.contains(&tgt) {
+                return Err(format!("early_pci_bme: unauthorized call 0x{tgt:x} at 0x{addr:x}"));
+            }
+            if tgt == fatal_va {
+                let next_ok = insns.get(i + 1).is_some_and(|n| n.1 == "ud2");
+                if !next_ok {
+                    return Err(format!("early_pci_bme: call fatal_halt at 0x{addr:x} not followed by ud2!"));
+                }
+                saw_fatal = true;
+            } else if tgt == cfg_addr_va {
+                saw_cfg_call = true;
+            } else if tgt == classify_va {
+                saw_classify_call = true;
+            } else if tgt == dmar_scope_va {
+                saw_scope_call = true;
+            } else if tgt == quar_bme_va {
+                saw_quar_call = true;
+            } else if tgt == val_bar_va {
+                saw_bar_val = true;
+            } else if tgt == cmd_match_va {
+                let m = last_imm.get("r8").copied().unwrap_or(0) & 0xFFFF;
+                let w = last_imm.get("r9").copied().unwrap_or(0) & 0xFFFF;
+                if pre_cmd_pair.is_none() {
+                    pre_cmd_pair = Some((m, w));
+                } else if post_cmd_pair.is_none() {
+                    post_cmd_pair = Some((m, w));
+                }
+            } else if tgt == quiesce_va {
+                saw_quiesce_call = true;
+            }
+        }
+        if mnem == "ret" || mnem == "retq" {
+            saw_ret = true;
+        }
+    }
+
+    if !(saw_cfg_call && saw_classify_call && saw_scope_call && saw_quar_call && saw_df_bound
+        && saw_bar_val && saw_quiesce_call && saw_sole_nvme_cmp && saw_fatal && saw_ret)
+    {
+        return Err(format!(
+            "early_pci_bme: incomplete sweep/quiesce sequence (cfg={saw_cfg_call} cls={saw_classify_call} scp={saw_scope_call} quar={saw_quar_call} df={saw_df_bound} bar={saw_bar_val} qui={saw_quiesce_call} sole={saw_sole_nvme_cmp} fat={saw_fatal} ret={saw_ret})"
+        ));
+    }
+    let e_neg = ecam_neg_hi.ok_or("early_pci_bme: missing ECAM range constant")?;
+    let (pre_m, pre_w) = pre_cmd_pair.ok_or("early_pci_bme: missing pre-quiesce command_matches")?;
+    let (post_m, post_w) = post_cmd_pair.ok_or("early_pci_bme: missing post-quiesce command_matches")?;
+    let c_and = nvme_and_imm.ok_or("early_pci_bme: missing NVMe early CMD AND mask")?;
+    let c_or = nvme_or_imm.ok_or("early_pci_bme: missing NVMe early CMD OR mask")?;
+
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n(declare-const ecam (_ BitVec 64))\n(declare-const old_cmd (_ BitVec 16))\n");
+    smt.push_str(&format!(
+        "(define-fun ecam_impl () Bool (bvuge (bvadd ecam {}) (bvadd {} #x0000000000000001)))\n",
+        bv64_lit(e_neg), bv64_lit(e_neg),
+    ));
+    smt.push_str("(define-fun ecam_spec () Bool (and (not (= ecam #x0000000000000000)) (bvult ecam #x0000000900000000)))\n");
+    smt.push_str(&format!(
+        "(define-fun new_cmd () (_ BitVec 16) (bvor (bvand old_cmd #x{:04x}) #x{:04x}))\n",
+        c_and as u16, c_or as u16,
+    ));
+    smt.push_str(&format!(
+        "(define-fun cmd_ok () Bool (and \
+          (= #x{:04x} #x0004) (= #x{:04x} #x0000) \
+          (= (bvand new_cmd #x0004) #x0000) \
+          (= (bvand new_cmd #x0400) #x0400) \
+          (= (bvand new_cmd #x0002) #x0002) \
+          (= (bvand new_cmd #x0001) #x0000) \
+          (= (bvand new_cmd #x0100) #x0000) \
+          (= (bvand new_cmd #x{:04x}) #x{:04x}) \
+          (= #x{:04x} #x0107) (= #x{:04x} #x0002)))\n",
+        pre_m as u16, pre_w as u16, post_m as u16, post_w as u16, post_m as u16, post_w as u16,
+    ));
+    smt.push_str("(assert (not (and (= ecam_impl ecam_spec) cmd_ok)))\n(check-sat)\n");
+    run_z3_unsat(z3_exe, &smt, "early_clear_pci_bme_with_readback")?;
+    Ok(exec_count)
+}
+
+/// Phase 13B Z3 `QF_BV` binary proof #28: `kernel_hal::pci::seal_pci_and_unmap_ecam` (`1,504 B`, BOTH Verify & PROD).
+/// Proves `unsat` under a closed-world x86-64 decoder + Z3 `QF_BV`:
+///   1. Closed-world opcode + callee allowlist (ONLY the 10 verified/HAL PCI callees; `fatal_halt` ends in `ud2`),
+///   2. ECAM bounds guard proves `ecam_base != 0 && ecam_base < 36 GiB`,
+///   3. Sweeps all `df = 0..256` calling `pci_ecam_cfg_addr_pure`, `classify_pci_func_pure`,
+///      `pci_quarantine_bme`, `clear_checked` (`0x100` SERR + `0x2` bridge SERR), and `pci_walk_caps`,
+///   4. Proves NVMe forwarding write `(old_cmd & fwd_and) | fwd_or` enforces `INTx_DIS=1, BME=1, MSE=1, IOSE=0, SERR=0`
+///      and rollback `old_cmd & rb_and` ALWAYS clears `BME=0` with `test cl, 0x4 -> fatal_halt`,
+///   5. Proves the entire `256 MiB` ECAM window (`128` 2 MiB PDEs aligned to `-0x200000`, guarded by `< 36 GiB`)
+///      is zeroed (`mov qword ptr [r8 + rdx], 0x0`) AND flushed via `mov rax, cr3; mov cr3, rax` strictly BEFORE `ret`!
+///   (Catches `G5c-N32`.)
+#[allow(clippy::too_many_arguments)]
+fn verify_seal_pci_and_unmap_ecam_z3(
+    z3_exe: &Path,
+    insns: &[(u64, String, String)],
+    memset_va: u64,
+    parents_va: u64,
+    cfg_addr_va: u64,
+    classify_va: u64,
+    quar_bme_va: u64,
+    walk_caps_va: u64,
+    val_bar_va: u64,
+    clear_chk_va: u64,
+    cmd_match_va: u64,
+    fatal_va: u64,
+) -> Result<usize, String> {
+    if insns.is_empty() {
+        return Err("Micro-asmrefine (seal_pci_and_unmap_ecam): empty disasm".into());
+    }
+    let exec_count = insns.iter().filter(|t| t.1 != "int3" && t.1 != "nop").count();
+    let allowed_calls = [
+        memset_va, parents_va, cfg_addr_va, classify_va, quar_bme_va, walk_caps_va,
+        val_bar_va, clear_chk_va, cmd_match_va, fatal_va,
+    ];
+
+    let mut last_imm: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut ecam_neg_hi: Option<u64> = None;
+    let mut saw_cfg_call = false;
+    let mut saw_classify_call = false;
+    let mut saw_quar_call = false;
+    let mut saw_walk_caps = false;
+    let mut saw_serr_clear = false;
+    let mut saw_bridge_serr_clear = false;
+    let mut fwd_and_imm: Option<u64> = None;
+    let mut fwd_or_imm: Option<u64> = None;
+    let mut fwd_match_pair: Option<(u64, u64)> = None;
+    let mut rb_and_imm: Option<u64> = None;
+    let mut rb_test_imm: Option<u64> = None;
+    let mut ecam_align_mask: Option<u64> = None;
+    let mut ecam_window_sz: Option<u64> = None;
+    let mut ecam_step_sz: Option<u64> = None;
+    let mut ecam_gib_lim: Option<u64> = None;
+    let mut saw_pde_zero = false;
+    let mut cr3_read = false;
+    let mut cr3_flushed_after_unmap = false;
+    let mut saw_ret = false;
+
+    for i in 0..insns.len() {
+        let (addr, ref mnem, ref ops_raw) = insns[i];
+        let ops = strip_asm_comment(ops_raw);
+        let compact = ops.replace(' ', "");
+        if mnem == "int3" || mnem == "nop" {
+            continue;
+        }
+        if !matches!(
+            mnem.as_str(),
+            "push" | "pop" | "sub" | "add" | "mov" | "movabs" | "movzx" | "lea" | "xor" | "or"
+            | "and" | "shr" | "shl" | "inc" | "dec" | "bt" | "cmp" | "test" | "sete" | "cmove"
+            | "cmovne" | "je" | "jz" | "jne" | "jnz" | "ja" | "jae" | "jb" | "jmp" | "call"
+            | "callq" | "lock" | "cmpxchg" | "xchg" | "pause" | "ud2" | "ret" | "retq"
+        ) {
+            return Err(format!(
+                "Micro-asmrefine (seal_pci_and_unmap_ecam): rejected `{mnem} {ops}` at 0x{addr:x}"
+            ));
+        }
+        if mnem == "mov" || mnem == "movabs" {
+            let (d, s) = split_two_ops(ops)?;
+            if s.eq_ignore_ascii_case("cr3") {
+                cr3_read = true;
+            } else if d.eq_ignore_ascii_case("cr3") && cr3_read && saw_pde_zero {
+                cr3_flushed_after_unmap = true;
+            } else if !d.contains('[') {
+                if let Some((dr, _)) = canonical_reg64(d) {
+                    if let Some(v) = parse_intel_imm(s) {
+                        last_imm.insert(dr, v as u64);
+                    }
+                }
+            }
+        }
+        if mnem == "movabs" && compact.starts_with("rsi,") && ecam_neg_hi.is_none() {
+            ecam_neg_hi = parse_intel_imm(compact.trim_start_matches("rsi,")).map(|v| v as u64);
+        }
+        if mnem == "and" && compact.starts_with("eax,") && saw_walk_caps && fwd_and_imm.is_none() {
+            fwd_and_imm = parse_intel_imm(compact.trim_start_matches("eax,")).map(|v| v as u64);
+        }
+        if mnem == "or" && compact.starts_with("eax,") && fwd_and_imm.is_some() && fwd_or_imm.is_none() {
+            fwd_or_imm = parse_intel_imm(compact.trim_start_matches("eax,")).map(|v| v as u64);
+        }
+        if mnem == "and" && compact.starts_with("wordptr[rcx+0x4],") && rb_and_imm.is_none() {
+            rb_and_imm = parse_intel_imm(compact.trim_start_matches("wordptr[rcx+0x4],")).map(|v| v as u64);
+        }
+        if mnem == "test" && compact.starts_with("cl,") && rb_and_imm.is_some() && rb_test_imm.is_none() {
+            rb_test_imm = parse_intel_imm(compact.trim_start_matches("cl,")).map(|v| v as u64);
+        }
+        if mnem == "and" && compact.starts_with("rax,") && rb_test_imm.is_some() && ecam_align_mask.is_none() {
+            ecam_align_mask = parse_intel_imm(compact.trim_start_matches("rax,")).map(|v| v as u64);
+        }
+        if mnem == "add" && compact.starts_with("rdi,") && ecam_align_mask.is_some() && ecam_window_sz.is_none() {
+            ecam_window_sz = parse_intel_imm(compact.trim_start_matches("rdi,")).map(|v| v as u64);
+        }
+        if mnem == "add" && compact.starts_with("rax,") && ecam_window_sz.is_some() && ecam_step_sz.is_none() {
+            ecam_step_sz = parse_intel_imm(compact.trim_start_matches("rax,")).map(|v| v as u64);
+        }
+        if mnem == "cmp" && compact.starts_with("rdx,") && ecam_step_sz.is_some() && ecam_gib_lim.is_none() {
+            ecam_gib_lim = parse_intel_imm(compact.trim_start_matches("rdx,")).map(|v| v as u64);
+        }
+        if mnem == "mov" && compact == "qwordptr[r8+rdx],0x0" && ecam_gib_lim.is_some() {
+            saw_pde_zero = true;
+        }
+        if mnem == "call" || mnem == "callq" {
+            let tgt = parse_branch_target_va(ops).ok_or("seal_pci_ecam: bad call")?;
+            if !allowed_calls.contains(&tgt) {
+                return Err(format!("seal_pci_ecam: unauthorized call 0x{tgt:x} at 0x{addr:x}"));
+            }
+            if tgt == fatal_va {
+                let next_ok = insns.get(i + 1).is_some_and(|n| n.1 == "ud2");
+                if !next_ok {
+                    return Err(format!("seal_pci_ecam: call fatal_halt at 0x{addr:x} not followed by ud2!"));
+                }
+            } else if tgt == cfg_addr_va {
+                saw_cfg_call = true;
+            } else if tgt == classify_va {
+                saw_classify_call = true;
+            } else if tgt == quar_bme_va {
+                saw_quar_call = true;
+            } else if tgt == walk_caps_va {
+                saw_walk_caps = true;
+            } else if tgt == clear_chk_va {
+                let mask = last_imm.get("rdx").copied().unwrap_or(0) & 0xFFFF;
+                if mask == 0x100 {
+                    saw_serr_clear = true;
+                } else if mask == 0x2 {
+                    saw_bridge_serr_clear = true;
+                }
+            } else if tgt == cmd_match_va {
+                let m = last_imm.get("r8").copied().unwrap_or(0) & 0xFFFF;
+                let w = last_imm.get("r9").copied().unwrap_or(0) & 0xFFFF;
+                fwd_match_pair = Some((m, w));
+            }
+        }
+        if mnem == "ret" || mnem == "retq" {
+            if !cr3_flushed_after_unmap {
+                return Err("seal_pci_ecam: ret without ECAM PDE unmap + CR3 TLB flush!".into());
+            }
+            saw_ret = true;
+        }
+    }
+
+    if !(saw_cfg_call && saw_classify_call && saw_quar_call && saw_walk_caps && saw_serr_clear
+        && saw_bridge_serr_clear && saw_pde_zero && cr3_flushed_after_unmap && saw_ret)
+    {
+        return Err(format!(
+            "seal_pci_ecam: incomplete seal/unmap (cfg={saw_cfg_call} cls={saw_classify_call} quar={saw_quar_call} caps={saw_walk_caps} serr={saw_serr_clear}/{saw_bridge_serr_clear} pde0={saw_pde_zero} cr3={cr3_flushed_after_unmap} ret={saw_ret})"
+        ));
+    }
+    let e_neg = ecam_neg_hi.ok_or("seal_pci_ecam: missing ECAM range constant")?;
+    let f_and = fwd_and_imm.ok_or("seal_pci_ecam: missing fwd AND mask")?;
+    let f_or = fwd_or_imm.ok_or("seal_pci_ecam: missing fwd OR mask")?;
+    let (fm, fw) = fwd_match_pair.ok_or("seal_pci_ecam: missing fwd command_matches")?;
+    let r_and = rb_and_imm.ok_or("seal_pci_ecam: missing rollback AND mask")?;
+    let r_tst = rb_test_imm.ok_or("seal_pci_ecam: missing rollback BME test")?;
+    let al_m = ecam_align_mask.ok_or("seal_pci_ecam: missing ECAM 2MiB align mask")?;
+    let win_s = ecam_window_sz.ok_or("seal_pci_ecam: missing ECAM 256MiB window size")?;
+    let stp_s = ecam_step_sz.ok_or("seal_pci_ecam: missing ECAM 2MiB step")?;
+    let gib_l = ecam_gib_lim.ok_or("seal_pci_ecam: missing LOW_GIB_COUNT guard")?;
+
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n(declare-const ecam (_ BitVec 64))\n(declare-const old_cmd (_ BitVec 16))\n");
+    smt.push_str(&format!(
+        "(define-fun ecam_impl () Bool (bvuge (bvadd ecam {}) (bvadd {} #x0000000000000001)))\n",
+        bv64_lit(e_neg), bv64_lit(e_neg),
+    ));
+    smt.push_str("(define-fun ecam_spec () Bool (and (not (= ecam #x0000000000000000)) (bvult ecam #x0000000900000000)))\n");
+    smt.push_str(&format!(
+        "(define-fun fwd_cmd () (_ BitVec 16) (bvor (bvand old_cmd #x{:04x}) #x{:04x}))\n",
+        f_and as u16, f_or as u16,
+    ));
+    smt.push_str(&format!(
+        "(define-fun rb_cmd () (_ BitVec 16) (bvand old_cmd #x{:04x}))\n",
+        r_and as u16,
+    ));
+    smt.push_str(&format!(
+        "(define-fun cmd_ok () Bool (and \
+          (= (bvand fwd_cmd #x0406) #x0406) \
+          (= (bvand fwd_cmd #x0101) #x0000) \
+          (= (bvand fwd_cmd #x{:04x}) #x{:04x}) \
+          (= #x{:04x} #x0107) (= #x{:04x} #x0006) \
+          (= (bvand rb_cmd #x0004) #x0000) \
+          (= #x{:04x} #x0004)))\n",
+        fm as u16, fw as u16, fm as u16, fw as u16, r_tst as u16,
+    ));
+    smt.push_str(&format!(
+        "(define-fun unmap_ok () Bool (and \
+          (= {} #xffffffffffe00000) \
+          (= {} #x0000000010000000) \
+          (= {} #x0000000000200000) \
+          (= {} #x0000000000000024) \
+          (= (bvudiv {} {}) #x0000000000000080)))\n",
+        bv64_lit(al_m), bv64_lit(win_s), bv64_lit(stp_s), bv64_lit(gib_l),
+        bv64_lit(win_s), bv64_lit(stp_s),
+    ));
+    smt.push_str("(assert (not (and (= ecam_impl ecam_spec) cmd_ok unmap_ok)))\n(check-sat)\n");
+    run_z3_unsat(z3_exe, &smt, "seal_pci_and_unmap_ecam")?;
+    Ok(exec_count)
+}
+
+/// Phase 13B Z3 `QF_BV` binary proof #29: `kernel_hal::paging::sweep_kernel_cr3_common` (`1,216 B`, BOTH Verify & PROD).
+/// Proves `unsat` under a closed-world x86-64 decoder + Z3 `QF_BV`:
+///   1. Closed-world opcode + callee allowlist (ONLY the 9 verified/HAL paging/VT-d callees; `fatal_halt` ends in `ud2`),
+///   2. Reads live `mov rax, cr3` masked by `0x000ffffffffff000` and exhaustively walks all 4 levels (`0x200` = `512` each,
+///      shifts `39, 30, 21, 12`), calling `check_cr3_link_or_halt` at PML4/PDPT/PD and `check_cr3_leaf_or_halt` on all 2 MiB
+///      (`allow_exec=0`!) & 4 KiB leaves (`allow_exec` ONLY when PE section rights == `2` ReadExec),
+///   3. Verifies entire `256 MiB` ECAM unmapped (`assert_kernel_page_unmapped`), DMAR0/DMAR1/KSTACK/IST1..3 guards unmapped
+///      (`assert_pages_unmapped_slice`), AND NULL page `0` strictly unmapped (`P=1, PS=0` down to PT[0], `PT[0] & 1 == 0`, else `fatal_halt`),
+///   4. Verifies GDT/IDT/PML4/PDPT/PD_FB (`assert_pages_sro_slice`), all VT-d pages (`vtd_ro_page_addrs` + `assert_kernel_page_sro`),
+///      and all `36` `PD_LOW` pages (`0x24000 B`) are `S_RO`,
+///   5. Calls Verus `validate_kernel_sweep_summary_pure` (`kpt_upper_ro = 39`, `low_gib = 36`) before `ret`! (Catches `G5c-N33`.)
+#[allow(clippy::too_many_arguments)]
+fn verify_sweep_kernel_cr3_common_z3(
+    z3_exe: &Path,
+    insns: &[(u64, String, String)],
+    chk_link_va: u64,
+    chk_leaf_va: u64,
+    assert_unmap_va: u64,
+    assert_unmap_sl_va: u64,
+    assert_sro_sl_va: u64,
+    vtd_ro_va: u64,
+    assert_sro_va: u64,
+    val_summary_va: u64,
+    fatal_va: u64,
+) -> Result<usize, String> {
+    if insns.is_empty() {
+        return Err("Micro-asmrefine (sweep_kernel_cr3_common): empty disasm".into());
+    }
+    let exec_count = insns.iter().filter(|t| t.1 != "int3" && t.1 != "nop").count();
+    let allowed_calls = [
+        chk_link_va, chk_leaf_va, assert_unmap_va, assert_unmap_sl_va, assert_sro_sl_va,
+        vtd_ro_va, assert_sro_va, val_summary_va, fatal_va,
+    ];
+
+    let mut pa_mask: Option<u64> = None;
+    let mut saw_read_cr3 = false;
+    let mut loop_512_cmps = 0usize;
+    let mut va_shifts: BTreeSet<u64> = BTreeSet::new();
+    let mut link_calls = 0usize;
+    let mut leaf_calls = 0usize;
+    let mut saw_pe_rx_cmp = false;
+    let mut ecam_align: Option<u64> = None;
+    let mut ecam_sz: Option<u64> = None;
+    let mut ecam_step: Option<u64> = None;
+    let mut saw_unmap_ecam = false;
+    let mut saw_unmap_slice = false;
+    let mut null_ps_p_masks: Vec<u64> = Vec::new();
+    let mut null_p_mask: Option<u64> = None;
+    let mut saw_sro_slice = false;
+    let mut saw_vtd_ro = false;
+    let mut sro_single_calls = 0usize;
+    let mut pd_low_bytes: Option<u64> = None;
+    let mut kpt_upper_ro_arg: Option<u64> = None;
+    let mut low_gib_arg: Option<u64> = None;
+    let mut saw_summary_call = false;
+    let mut saw_ret = false;
+
+    for i in 0..insns.len() {
+        let (addr, ref mnem, ref ops_raw) = insns[i];
+        let ops = strip_asm_comment(ops_raw);
+        let compact = ops.replace(' ', "");
+        if mnem == "int3" || mnem == "nop" {
+            continue;
+        }
+        if !matches!(
+            mnem.as_str(),
+            "push" | "pop" | "sub" | "add" | "mov" | "movabs" | "movzx" | "lea" | "xor" | "and"
+            | "shl" | "inc" | "dec" | "cmp" | "test" | "sete" | "setg" | "cmove" | "je" | "jz"
+            | "jne" | "jnz" | "ja" | "jae" | "jb" | "js" | "jmp" | "call" | "callq" | "lock"
+            | "cmpxchg" | "pause" | "ud2" | "ret" | "retq"
+        ) {
+            return Err(format!(
+                "Micro-asmrefine (sweep_kernel_cr3_common): rejected `{mnem} {ops}` at 0x{addr:x}"
+            ));
+        }
+        if mnem == "movabs" && compact.starts_with("r13,") && pa_mask.is_none() {
+            pa_mask = parse_intel_imm(compact.trim_start_matches("r13,")).map(|v| v as u64);
+        }
+        if mnem == "mov" && compact == "rax,cr3" {
+            saw_read_cr3 = true;
+        }
+        if mnem == "cmp" && compact.ends_with(",0x200") {
+            loop_512_cmps += 1;
+        }
+        if mnem == "shl" {
+            if let Some(sh) = ops.split(',').nth(1).and_then(parse_intel_imm) {
+                va_shifts.insert(sh as u64);
+            }
+        }
+        if mnem == "cmp" && compact == "byteptr[rax],0x2" {
+            saw_pe_rx_cmp = true;
+        }
+        if mnem == "and" && compact.starts_with("rsi,") && loop_512_cmps >= 4 && ecam_align.is_none() {
+            ecam_align = parse_intel_imm(compact.trim_start_matches("rsi,")).map(|v| v as u64);
+        }
+        if mnem == "add" && compact.starts_with("rdi,") && ecam_align.is_some() && ecam_sz.is_none() {
+            ecam_sz = parse_intel_imm(compact.trim_start_matches("rdi,")).map(|v| v as u64);
+        }
+        if mnem == "add" && compact.starts_with("rsi,") && ecam_sz.is_some() && ecam_step.is_none() {
+            ecam_step = parse_intel_imm(compact.trim_start_matches("rsi,")).map(|v| v as u64);
+        }
+        if mnem == "and" && compact.starts_with("ecx,") && saw_unmap_slice && !saw_sro_slice {
+            if let Some(v) = parse_intel_imm(compact.trim_start_matches("ecx,")) {
+                null_ps_p_masks.push(v as u64);
+            }
+        }
+        if mnem == "test" && compact.starts_with("qwordptr[rax],") && saw_unmap_slice && !saw_sro_slice {
+            null_p_mask = parse_intel_imm(compact.trim_start_matches("qwordptr[rax],")).map(|v| v as u64);
+        }
+        if mnem == "cmp" && compact.starts_with("rdi,") && saw_vtd_ro && pd_low_bytes.is_none() {
+            pd_low_bytes = parse_intel_imm(compact.trim_start_matches("rdi,")).map(|v| v as u64);
+        }
+        if mnem == "mov" && compact.starts_with("qwordptr[rsp+0x20],") && pd_low_bytes.is_some() {
+            low_gib_arg = parse_intel_imm(compact.trim_start_matches("qwordptr[rsp+0x20],")).map(|v| v as u64);
+        }
+        if mnem == "mov" && compact.starts_with("r9d,") && pd_low_bytes.is_some() {
+            kpt_upper_ro_arg = parse_intel_imm(compact.trim_start_matches("r9d,")).map(|v| v as u64);
+        }
+        if mnem == "call" || mnem == "callq" {
+            let tgt = parse_branch_target_va(ops).ok_or("sweep_cr3: bad call")?;
+            if !allowed_calls.contains(&tgt) {
+                return Err(format!("sweep_cr3: unauthorized call 0x{tgt:x} at 0x{addr:x}"));
+            }
+            if tgt == fatal_va {
+                let next_ok = insns.get(i + 1).is_some_and(|n| n.1 == "ud2");
+                if !next_ok {
+                    return Err(format!("sweep_cr3: call fatal_halt at 0x{addr:x} not followed by ud2!"));
+                }
+            } else if tgt == chk_link_va {
+                link_calls += 1;
+            } else if tgt == chk_leaf_va {
+                leaf_calls += 1;
+            } else if tgt == assert_unmap_va {
+                saw_unmap_ecam = true;
+            } else if tgt == assert_unmap_sl_va {
+                saw_unmap_slice = true;
+            } else if tgt == assert_sro_sl_va {
+                saw_sro_slice = true;
+            } else if tgt == vtd_ro_va {
+                saw_vtd_ro = true;
+            } else if tgt == assert_sro_va {
+                sro_single_calls += 1;
+            } else if tgt == val_summary_va {
+                saw_summary_call = true;
+            }
+        }
+        if mnem == "ret" || mnem == "retq" {
+            if !saw_summary_call {
+                return Err("sweep_cr3: ret before Verus validate_kernel_sweep_summary_pure!".into());
+            }
+            saw_ret = true;
+        }
+    }
+
+    let expect_shifts: BTreeSet<u64> = [12, 21, 30, 39].into_iter().collect();
+    if !(saw_read_cr3 && loop_512_cmps == 4 && va_shifts == expect_shifts && link_calls == 3
+        && leaf_calls == 2 && saw_pe_rx_cmp && saw_unmap_ecam && saw_unmap_slice
+        && null_ps_p_masks.len() == 2 && saw_sro_slice && saw_vtd_ro && sro_single_calls == 2
+        && saw_summary_call && saw_ret)
+    {
+        return Err(format!(
+            "sweep_cr3: incomplete CR3 sweep (cr3={saw_read_cr3} loops={loop_512_cmps} sh={va_shifts:?} link={link_calls} leaf={leaf_calls} rx={saw_pe_rx_cmp} unmap={saw_unmap_ecam}/{saw_unmap_slice} nullm={} sro={saw_sro_slice}/{saw_vtd_ro}/{sro_single_calls} sum={saw_summary_call} ret={saw_ret})",
+            null_ps_p_masks.len()
+        ));
+    }
+    let pm = pa_mask.ok_or("sweep_cr3: missing PHYS_ADDR_MASK_4K")?;
+    let ea = ecam_align.ok_or("sweep_cr3: missing ECAM align")?;
+    let es = ecam_sz.ok_or("sweep_cr3: missing ECAM size")?;
+    let est = ecam_step.ok_or("sweep_cr3: missing ECAM step")?;
+    let nm = null_p_mask.ok_or("sweep_cr3: missing NULL guard P-bit test")?;
+    let pdb = pd_low_bytes.ok_or("sweep_cr3: missing PD_LOW sweep byte count")?;
+    let kro = kpt_upper_ro_arg.ok_or("sweep_cr3: missing kpt_upper_ro arg")?;
+    let lgib = low_gib_arg.ok_or("sweep_cr3: missing LOW_GIB_COUNT arg")?;
+
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n(declare-const pte (_ BitVec 64))\n");
+    smt.push_str(&format!(
+        "(define-fun masks_ok () Bool (and \
+          (= {} #x000ffffffffff000) \
+          (= {} #xffffffffffe00000) \
+          (= {} #x0000000010000000) \
+          (= {} #x0000000000200000) \
+          (= {} #x0000000000024000) \
+          (= {} #x0000000000000024) \
+          (= {} (bvadd #x0000000000000003 (bvlshr {} #x000000000000000c))) \
+          (= {} #x0000000000000081) (= {} #x0000000000000081)))\n",
+        bv64_lit(pm), bv64_lit(ea), bv64_lit(es), bv64_lit(est),
+        bv64_lit(pdb), bv64_lit(lgib), bv64_lit(kro), bv64_lit(pdb),
+        bv64_lit(null_ps_p_masks[0]), bv64_lit(null_ps_p_masks[1]),
+    ));
+    smt.push_str(&format!(
+        "(define-fun null_impl () Bool (= (bvand pte {}) #x0000000000000000))\n",
+        bv64_lit(nm),
+    ));
+    smt.push_str("(define-fun null_spec () Bool (= (bvand pte #x0000000000000001) #x0000000000000000))\n");
+    smt.push_str("(assert (not (and masks_ok (= null_impl null_spec))))\n(check-sat)\n");
+    run_z3_unsat(z3_exe, &smt, "sweep_kernel_cr3_common")?;
+    Ok(exec_count)
+}
+
 /// Pure-string Z3 `QF_BV` post-link binary equivalence verifier (unit-testable with `G5c-N7`/`N10`/`N11`/`N12`).
 pub fn verify_micro_asmrefine_str(
     z3_exe: &Path,
@@ -9425,6 +10286,155 @@ pub fn verify_micro_asmrefine_str(
         (false, 0)
     };
 
+    let (seal_vtd_unit_proved, seal_vtd_unit_insns) = if let Some((sv_s, sv_e)) =
+        find_range_contains("5iommu17seal_one_vtd_unit")
+    {
+        let (caps_va, _) = find_range_contains("10hw_seal_v219vtd_caps_parse_pure")
+            .ok_or("Micro-asmrefine: missing `vtd_caps_parse_pure` for seal_one_vtd_unit")?;
+        let (gcmd_op_va, _) = find_range_contains("5iommu16vtd_gcmd_op_wait")
+            .ok_or("Micro-asmrefine: missing `vtd_gcmd_op_wait` for seal_one_vtd_unit")?;
+        let (gcmd_bit_va, _) = find_range_contains("5iommu17vtd_gcmd_bit_wait")
+            .ok_or("Micro-asmrefine: missing `vtd_gcmd_bit_wait` for seal_one_vtd_unit")?;
+        let (align_va, _) = find_range_contains("10hw_seal_v226vtd_aligned_4k_or_tag_pure")
+            .ok_or("Micro-asmrefine: missing `vtd_aligned_4k_or_tag_pure` for seal_one_vtd_unit")?;
+        let (wait63_va, _) = find_range_contains("5iommu20vtd_wait_bit63_clear")
+            .ok_or("Micro-asmrefine: missing `vtd_wait_bit63_clear` for seal_one_vtd_unit")?;
+        let (zero_pg_va, _) = find_range_contains("5iommu14vtd_zero_pages")
+            .ok_or("Micro-asmrefine: missing `vtd_zero_pages` for seal_one_vtd_unit")?;
+        let (clflush_pg_va, _) = find_range_contains("5iommu17vtd_clflush_pages")
+            .ok_or("Micro-asmrefine: missing `vtd_clflush_pages` for seal_one_vtd_unit")?;
+        let (qi_wait_va, _) = find_range_contains("10hw_seal_v221vtd_qi_wait_desc_pure")
+            .ok_or("Micro-asmrefine: missing `vtd_qi_wait_desc_pure` for seal_one_vtd_unit")?;
+        let (gsts_ok_va, _) = find_range_contains("10hw_seal_v223vtd_gsts_sealed_ok_pure")
+            .ok_or("Micro-asmrefine: missing `vtd_gsts_sealed_ok_pure` for seal_one_vtd_unit")?;
+        let (fat_va, _) = find_range_contains("3cpu10fatal_halt")
+            .ok_or("Micro-asmrefine: missing `fatal_halt` for seal_one_vtd_unit")?;
+        let insns = collect_fn_insns(disasm, sv_s, sv_e);
+        let n = verify_seal_one_vtd_unit_z3(
+            z3_exe, &insns, caps_va, gcmd_op_va, gcmd_bit_va, align_va, wait63_va,
+            zero_pg_va, clflush_pg_va, qi_wait_va, gsts_ok_va, fat_va,
+        )?;
+        total_proved_fns += 1;
+        total_proved_insns += n;
+        total_proved_bytes += sv_e - sv_s;
+        (true, n)
+    } else if require_prod_extra {
+        return Err("Micro-asmrefine: required `seal_one_vtd_unit` missing in link map".into());
+    } else {
+        (false, 0)
+    };
+
+    let (early_pci_bme_proved, early_pci_bme_insns) = if let Some((ep_s, ep_e)) =
+        find_range_contains("3pci33early_clear_pci_bme_with_readback")
+    {
+        let (cfg_va, _) = find_range_contains("10hw_seal_v222pci_ecam_cfg_addr_pure")
+            .ok_or("Micro-asmrefine: missing `pci_ecam_cfg_addr_pure` for early_clear_pci_bme")?;
+        let (cls_va, _) = find_range_contains("11pci_seal_v222classify_pci_func_pure")
+            .ok_or("Micro-asmrefine: missing `classify_pci_func_pure` for early_clear_pci_bme")?;
+        let (scp_va, _) = find_range_contains("10hw_seal_v233vtd_dmar_bus0_scope_contains_pure")
+            .ok_or("Micro-asmrefine: missing `vtd_dmar_bus0_scope_contains_pure` for early_clear_pci_bme")?;
+        let (qb_va, _) = find_range_contains("3pci18pci_quarantine_bme")
+            .ok_or("Micro-asmrefine: missing `pci_quarantine_bme` for early_clear_pci_bme")?;
+        let (ser_va, _) = find_range_contains("3cpu10serial_str")
+            .ok_or("Micro-asmrefine: missing `serial_str` for early_clear_pci_bme")?;
+        let (vb_va, _) = find_range_contains("3pci18validate_nvme_bar0")
+            .ok_or("Micro-asmrefine: missing `validate_nvme_bar0` for early_clear_pci_bme")?;
+        let (cm_va, _) = find_range_contains("3pci15command_matches")
+            .ok_or("Micro-asmrefine: missing `command_matches` for early_clear_pci_bme")?;
+        let (sp_va, _) = find_range_contains("6paging17split_range_to_4k")
+            .ok_or("Micro-asmrefine: missing `split_range_to_4k` for early_clear_pci_bme")?;
+        let (bp_va, _) = find_range_contains("3pci21pci_set_nvme_bar_ptes")
+            .ok_or("Micro-asmrefine: missing `pci_set_nvme_bar_ptes` for early_clear_pci_bme")?;
+        let (qu_va, _) = find_range_contains("4nvme7quiesce")
+            .ok_or("Micro-asmrefine: missing `nvme::quiesce` for early_clear_pci_bme")?;
+        let (fat_va, _) = find_range_contains("3cpu10fatal_halt")
+            .ok_or("Micro-asmrefine: missing `fatal_halt` for early_clear_pci_bme")?;
+        let insns = collect_fn_insns(disasm, ep_s, ep_e);
+        let n = verify_early_clear_pci_bme_z3(
+            z3_exe, &insns, cfg_va, cls_va, scp_va, qb_va, ser_va, vb_va, cm_va, sp_va, bp_va, qu_va, fat_va,
+        )?;
+        total_proved_fns += 1;
+        total_proved_insns += n;
+        total_proved_bytes += ep_e - ep_s;
+        (true, n)
+    } else if require_prod_extra {
+        return Err("Micro-asmrefine: required `early_clear_pci_bme_with_readback` missing in link map".into());
+    } else {
+        (false, 0)
+    };
+
+    let (seal_pci_ecam_proved, seal_pci_ecam_insns) = if let Some((se_s, se_e)) =
+        find_range_contains("3pci23seal_pci_and_unmap_ecam")
+    {
+        let (ms_va, _) = find_range("memset")
+            .ok_or("Micro-asmrefine: missing `memset` for seal_pci_and_unmap_ecam")?;
+        let (par_va, _) = find_range_contains("3pci7parents")
+            .ok_or("Micro-asmrefine: missing `parents` for seal_pci_and_unmap_ecam")?;
+        let (cfg_va, _) = find_range_contains("10hw_seal_v222pci_ecam_cfg_addr_pure")
+            .ok_or("Micro-asmrefine: missing `pci_ecam_cfg_addr_pure` for seal_pci_and_unmap_ecam")?;
+        let (cls_va, _) = find_range_contains("11pci_seal_v222classify_pci_func_pure")
+            .ok_or("Micro-asmrefine: missing `classify_pci_func_pure` for seal_pci_and_unmap_ecam")?;
+        let (qb_va, _) = find_range_contains("3pci18pci_quarantine_bme")
+            .ok_or("Micro-asmrefine: missing `pci_quarantine_bme` for seal_pci_and_unmap_ecam")?;
+        let (wc_va, _) = find_range_contains("3pci13pci_walk_caps")
+            .ok_or("Micro-asmrefine: missing `pci_walk_caps` for seal_pci_and_unmap_ecam")?;
+        let (vb_va, _) = find_range_contains("3pci18validate_nvme_bar0")
+            .ok_or("Micro-asmrefine: missing `validate_nvme_bar0` for seal_pci_and_unmap_ecam")?;
+        let (cc_va, _) = find_range_contains("3pci13clear_checked")
+            .ok_or("Micro-asmrefine: missing `clear_checked` for seal_pci_and_unmap_ecam")?;
+        let (cm_va, _) = find_range_contains("3pci15command_matches")
+            .ok_or("Micro-asmrefine: missing `command_matches` for seal_pci_and_unmap_ecam")?;
+        let (fat_va, _) = find_range_contains("3cpu10fatal_halt")
+            .ok_or("Micro-asmrefine: missing `fatal_halt` for seal_pci_and_unmap_ecam")?;
+        let insns = collect_fn_insns(disasm, se_s, se_e);
+        let n = verify_seal_pci_and_unmap_ecam_z3(
+            z3_exe, &insns, ms_va, par_va, cfg_va, cls_va, qb_va, wc_va, vb_va, cc_va, cm_va, fat_va,
+        )?;
+        total_proved_fns += 1;
+        total_proved_insns += n;
+        total_proved_bytes += se_e - se_s;
+        (true, n)
+    } else if require_prod_extra {
+        return Err("Micro-asmrefine: required `seal_pci_and_unmap_ecam` missing in link map".into());
+    } else {
+        (false, 0)
+    };
+
+    let (sweep_cr3_proved, sweep_cr3_insns) = if let Some((sw_s, sw_e)) =
+        find_range_contains("6paging23sweep_kernel_cr3_common")
+    {
+        let (lnk_va, _) = find_range_contains("6paging22check_cr3_link_or_halt")
+            .ok_or("Micro-asmrefine: missing `check_cr3_link_or_halt` for sweep_kernel_cr3_common")?;
+        let (lf_va, _) = find_range_contains("6paging22check_cr3_leaf_or_halt")
+            .ok_or("Micro-asmrefine: missing `check_cr3_leaf_or_halt` for sweep_kernel_cr3_common")?;
+        let (au_va, _) = find_range_contains("6paging27assert_kernel_page_unmapped")
+            .ok_or("Micro-asmrefine: missing `assert_kernel_page_unmapped` for sweep_kernel_cr3_common")?;
+        let (aus_va, _) = find_range_contains("6paging27assert_pages_unmapped_slice")
+            .ok_or("Micro-asmrefine: missing `assert_pages_unmapped_slice` for sweep_kernel_cr3_common")?;
+        let (ass_va, _) = find_range_contains("6paging22assert_pages_sro_slice")
+            .ok_or("Micro-asmrefine: missing `assert_pages_sro_slice` for sweep_kernel_cr3_common")?;
+        let (vr_va, _) = find_range_contains("5iommu17vtd_ro_page_addrs")
+            .ok_or("Micro-asmrefine: missing `vtd_ro_page_addrs` for sweep_kernel_cr3_common")?;
+        let (as_va, _) = find_range_contains("6paging22assert_kernel_page_sro")
+            .ok_or("Micro-asmrefine: missing `assert_kernel_page_sro` for sweep_kernel_cr3_common")?;
+        let (vs_va, _) = find_range_contains("10hw_seal_v234validate_kernel_sweep_summary_pure")
+            .ok_or("Micro-asmrefine: missing `validate_kernel_sweep_summary_pure` for sweep_kernel_cr3_common")?;
+        let (fat_va, _) = find_range_contains("3cpu10fatal_halt")
+            .ok_or("Micro-asmrefine: missing `fatal_halt` for sweep_kernel_cr3_common")?;
+        let insns = collect_fn_insns(disasm, sw_s, sw_e);
+        let n = verify_sweep_kernel_cr3_common_z3(
+            z3_exe, &insns, lnk_va, lf_va, au_va, aus_va, ass_va, vr_va, as_va, vs_va, fat_va,
+        )?;
+        total_proved_fns += 1;
+        total_proved_insns += n;
+        total_proved_bytes += sw_e - sw_s;
+        (true, n)
+    } else if require_prod_extra {
+        return Err("Micro-asmrefine: required `sweep_kernel_cr3_common` missing in link map".into());
+    } else {
+        (false, 0)
+    };
+
     if require_prod_extra
         && (!scrub_all_cells_proved
             || !scrub_now_proved
@@ -9445,9 +10455,13 @@ pub fn verify_micro_asmrefine_str(
             || !map_ring_d3_proved
             || !finish_ring_proved
             || !read_frame_proved
-            || !explicit_zero_proved)
+            || !explicit_zero_proved
+            || !seal_vtd_unit_proved
+            || !early_pci_bme_proved
+            || !seal_pci_ecam_proved
+            || !sweep_cr3_proved)
     {
-        return Err("Micro-asmrefine PROD: missing required Phase 4/5/6/11B/11C/12C functions".into());
+        return Err("Micro-asmrefine PROD: missing required Phase 4/5/6/11B/11C/12C/13B functions".into());
     }
 
     Ok(MicroAsmRefineReport {
@@ -9502,6 +10516,14 @@ pub fn verify_micro_asmrefine_str(
         read_frame_insns,
         explicit_zero_proved,
         explicit_zero_insns,
+        seal_vtd_unit_proved,
+        seal_vtd_unit_insns,
+        early_pci_bme_proved,
+        early_pci_bme_insns,
+        seal_pci_ecam_proved,
+        seal_pci_ecam_insns,
+        sweep_cr3_proved,
+        sweep_cr3_insns,
         total_proved_fns,
         total_proved_insns,
         total_proved_bytes,

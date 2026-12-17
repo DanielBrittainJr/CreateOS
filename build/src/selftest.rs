@@ -147,7 +147,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 110] = [
+const CANARIES: [Canary; 112] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -951,6 +951,16 @@ const CANARIES: [Canary; 110] = [
         name: "P13A-N2", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20"], scope: None,
         target: "encode_vault_nonce_pure", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("encode_vault_nonce_pure", "(counter & 0xFFu64) as u8,", "0u8,")],
+    },
+    Canary {
+        name: "P14A-N1", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20"], scope: None,
+        target: "validate_vault_page_header_pure", diagnostic: "postcondition not satisfied", auxiliary: 1,
+        edits: &[("validate_vault_page_header_pure", "got == ver", "true")],
+    },
+    Canary {
+        name: "P14A-N2", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20"], scope: None,
+        target: "find_dir_slot_by_name_pure", diagnostic: "invariant not satisfied", auxiliary: 1,
+        edits: &[("find_dir_slot_by_name_pure", "dir_page[base] == 1u8 &&", "")],
     },
 ];
 

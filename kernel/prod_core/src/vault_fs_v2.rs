@@ -22,8 +22,8 @@ use kernel_hal::ProdNvmeSession;
 use lba_wall::LbaWall;
 use nvme_rw_walled::{
     allocate_two_nonces, build_flush_sqe, build_walled_write_sqe, compute_dir_slot_lba,
-    compute_file_slot_lba, encode_superblock, encode_vault_nonce_pure, next_cow_plan,
-    VaultSuperblock, VAULT_MAX_FILE_SLOTS,
+    compute_file_slot_lba, encode_superblock, encode_vault_nonce_pure, find_dir_slot_by_name_pure,
+    next_cow_plan, validate_vault_page_header_pure, VaultSuperblock, VAULT_MAX_FILE_SLOTS,
 };
 use sha256::sha256_bytes;
 
@@ -184,14 +184,7 @@ fn encode_vfs_nonce(counter: u64) -> [u8; 12] {
 }
 
 fn has_magic_ver(page: &[u8; 4096], magic: &[u8; 8], ver: u32) -> bool {
-    let mut i = 0usize;
-    while i < 8 {
-        if page[i] != magic[i] {
-            return false;
-        }
-        i += 1;
-    }
-    get_u32_le(page, 8) == ver
+    validate_vault_page_header_pure(page, magic, ver)
 }
 
 fn init_empty_dir_page(page: &mut [u8; 4096]) {
@@ -304,35 +297,8 @@ fn read_and_decrypt_dir_page(
     true
 }
 
-fn dir_entry_matches(dir_page: &[u8; 4096], slot_idx: usize, name: &[u8]) -> bool {
-    let base = VFS_DIR_HEADER_BYTES + slot_idx * VFS_DIR_ENTRY_STRIDE;
-    if dir_page[base + ENT_OFF_USED] != 1 {
-        return false;
-    }
-    let nlen = (dir_page[base + ENT_OFF_NAME_LEN] as usize).min(VAULT_MAX_NAME);
-    if nlen != name.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < nlen {
-        if dir_page[base + ENT_OFF_NAME + i] != name[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-#[inline(never)]
 fn find_dir_entry(dir_page: &[u8; 4096], name: &[u8]) -> Option<usize> {
-    let mut s = 0usize;
-    while s < VAULT_MAX_FILES {
-        if dir_entry_matches(dir_page, s, name) {
-            return Some(s);
-        }
-        s += 1;
-    }
-    None
+    find_dir_slot_by_name_pure(dir_page, name)
 }
 
 #[inline(never)]

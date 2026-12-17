@@ -987,6 +987,110 @@ pub proof fn theorem_vault_nonce_injective(e1: u32, c1: u64, e2: u32, c2: u64)
             ((c1 >> 56u64) & 0xFFu64) as u8 == ((c2 >> 56u64) & 0xFFu64) as u8;
 }
 
+pub const VFS_DIR_HEADER_LEN: usize = 64usize;
+pub const VFS_DIR_ENTRY_BYTES: usize = 128usize;
+
+pub open spec fn spec_u32_le_at(buf: Seq<u8>, off: int) -> u32 {
+    ((buf[off] as u32)
+        | ((buf[off + 1] as u32) << 8u32)
+        | ((buf[off + 2] as u32) << 16u32)
+        | ((buf[off + 3] as u32) << 24u32))
+}
+
+pub open spec fn spec_valid_vault_page_header(page: Seq<u8>, magic: Seq<u8>, ver: u32) -> bool {
+    &&& page.len() >= 12
+    &&& magic.len() == 8
+    &&& (forall|i: int| 0 <= i < 8 ==> page[i] == magic[i])
+    &&& spec_u32_le_at(page, 8) == ver
+}
+
+/// Phase 14A Verus-proved Vault page magic + version header check (replaces unproved `SafeCore::has_magic_ver`).
+#[inline(never)]
+pub fn validate_vault_page_header_pure(page: &[u8; 4096], magic: &[u8; 8], ver: u32) -> (ok: bool)
+    ensures
+        ok == spec_valid_vault_page_header(page@, magic@, ver),
+{
+    let mut i: usize = 0usize;
+    while i < 8usize
+        invariant
+            0 <= i <= 8,
+            forall|k: int| 0 <= k < i as int ==> page@[k] == magic@[k],
+        decreases 8usize - i,
+    {
+        if page[i] != magic[i] {
+            return false;
+        }
+        i = i + 1usize;
+    }
+    let got: u32 = (page[8] as u32)
+        | ((page[9] as u32) << 8u32)
+        | ((page[10] as u32) << 16u32)
+        | ((page[11] as u32) << 24u32);
+    got == ver
+}
+
+pub open spec fn spec_dir_slot_matches(dir_page: Seq<u8>, slot: int, name: Seq<u8>) -> bool {
+    let base = VFS_DIR_HEADER_LEN as int + slot * (VFS_DIR_ENTRY_BYTES as int);
+    &&& 0 <= slot < VAULT_MAX_FILE_SLOTS as int
+    &&& dir_page.len() == 4096
+    &&& 1 <= name.len() <= VAULT_MAX_NAME_LEN as int
+    &&& dir_page[base] == 1u8
+    &&& dir_page[base + 1] as int == name.len()
+    &&& (forall|i: int| 0 <= i < name.len() ==> dir_page[base + 2 + i] == name[i])
+}
+
+/// Phase 14A Verus-proved Vault 8-slot directory lookup (replaces unproved `SafeCore::find_dir_entry`):
+/// proves returned slot is strictly `< 8`, marked `used == 1`, has exact matching `name_len` (`1..=20`),
+/// and byte-identical filename with zero out-of-bounds reads!
+#[inline(never)]
+pub fn find_dir_slot_by_name_pure(dir_page: &[u8; 4096], name: &[u8]) -> (res: Option<usize>)
+    ensures
+        res.is_some() ==> spec_dir_slot_matches(dir_page@, res.unwrap() as int, name@),
+        res.is_none() ==> (forall|s: int| 0 <= s < VAULT_MAX_FILE_SLOTS as int ==> !spec_dir_slot_matches(dir_page@, s, name@)),
+{
+    let n = name.len();
+    if n == 0usize || n > VAULT_MAX_NAME_LEN {
+        return None;
+    }
+    let mut s: usize = 0usize;
+    while s < VAULT_MAX_FILE_SLOTS
+        invariant
+            0 <= s <= VAULT_MAX_FILE_SLOTS,
+            n == name@.len(),
+            1 <= n <= VAULT_MAX_NAME_LEN,
+            forall|k: int| 0 <= k < s as int ==> !spec_dir_slot_matches(dir_page@, k, name@),
+        decreases VAULT_MAX_FILE_SLOTS - s,
+    {
+        let base: usize = VFS_DIR_HEADER_LEN + s * VFS_DIR_ENTRY_BYTES;
+        if dir_page[base] == 1u8 && (dir_page[base + 1usize] as usize) == n {
+            let mut i: usize = 0usize;
+            let mut eq: bool = true;
+            while i < n
+                invariant
+                    0 <= i <= n,
+                    n == name@.len(),
+                    1 <= n <= VAULT_MAX_NAME_LEN,
+                    s < VAULT_MAX_FILE_SLOTS,
+                    base == VFS_DIR_HEADER_LEN + s * VFS_DIR_ENTRY_BYTES,
+                    dir_page@[base as int] == 1u8,
+                    dir_page@[(base + 1usize) as int] as int == n as int,
+                    eq <==> (forall|j: int| 0 <= j < i as int ==> dir_page@[(base + 2usize) as int + j] == name@[j]),
+                decreases n - i,
+            {
+                if dir_page[base + 2usize + i] != name[i] {
+                    eq = false;
+                }
+                i = i + 1usize;
+            }
+            if eq {
+                return Some(s);
+            }
+        }
+        s = s + 1usize;
+    }
+    None
+}
+
 pub proof fn lemma_nvme_rw_walled_non_vacuous()
     ensures
         !allowed_nvm_opcode(0x80u16) && !allowed_nvm_opcode(0x84u16) && !allowed_nvm_opcode(0x09u16),

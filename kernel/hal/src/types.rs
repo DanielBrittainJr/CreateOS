@@ -1285,6 +1285,21 @@ impl ProdRuntime {
     }
 
     #[inline(always)]
+    pub fn map_prod_surface_ring_d3(&self) -> bool {
+        unsafe { crate::prod_kpti::map_prod_surface_ring_d3() }
+    }
+
+    #[inline(always)]
+    pub fn flip_prod_surface_ring_ro(&self, src_dom: usize, dst_dom: usize) -> bool {
+        unsafe { crate::prod_kpti::flip_prod_surface_ring_ro(src_dom, dst_dom) }
+    }
+
+    #[inline(always)]
+    pub fn finish_and_unmap_prod_surface_ring(&self, dst_words: &mut [u64], copy_out: bool) -> bool {
+        unsafe { crate::prod_kpti::finish_and_unmap_prod_surface_ring(dst_words, copy_out) }
+    }
+
+    #[inline(always)]
     pub fn verify_prod_dom_zero_pixel_mappings(&self, dom: usize) -> bool {
         unsafe { crate::prod_kpti::verify_prod_dom_zero_pixel_mappings(dom) }
     }

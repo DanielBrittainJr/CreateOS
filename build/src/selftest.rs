@@ -3187,6 +3187,92 @@ fn run_temp_tests(
         }
         println!("  PASS [Micro-asmrefine G5c-N21/N22/N23/N24] Z3 QF_BV proved Phase 11B controls unsat and rejected wrong IBPB MSR, frame OOB 0x1001, 2B/px fb check, & RPL=3 CS.");
 
+        // Phase 11C Z3 `QF_BV` `Micro-asmrefine` positive + negative controls (`G5c-N25a`, `G5c-N25b`)!
+        let mref_p11c_map = concat!(
+            "Preferred load address is 0000000140000000\n",
+            " 0001:00001000       hal_explicit_zero          0000000140001000 f\n",
+            " 0001:00001100       hal_scrub_stack_below      0000000140001100 f\n",
+            " 0001:00001200       ct_eq_32                   0000000140001200 f\n",
+            " 0001:00001300       ct_eq_16                   0000000140001300 f\n",
+            " 0001:00001400       stub_1400                  0000000140001400 f\n",
+            " 0001:00002c00       _RNvNtCs0_10kernel_hal9prod_kpti25flip_prod_surface_ring_ro 0000000140002c00 f\n",
+            " 0001:00002d00       end_sentinel               0000000140002d00 f\n",
+        );
+        let mref_p11c_full = format!(
+            "{mref_p11b_full}\
+              140002c00: 56\tpush\trsi\n\
+              140002c01: 57\tpush\trdi\n\
+              140002c02: 48 83 ec 28\tsub\trsp, 0x28\n\
+              140002c06: 48 83 f1 03\txor\trcx, 0x3\n\
+              140002c0a: 48 83 f2 05\txor\trdx, 0x5\n\
+              140002c0e: 31 c0\txor\teax, eax\n\
+              140002c10: 48 09 ca\tor\trdx, rcx\n\
+              140002c13: 0f 85 c9 00 00 00\tjne\t0x140002ce2\n\
+              140002c19: 48 83 3d 00 00 00 00 00\tcmp\tqword ptr [rip + 0x100], 0x0 # 0x14010b010\n\
+              140002c21: 0f 84 bb 00 00 00\tje\t0x140002ce2\n\
+              140002c27: 48 83 3d 00 00 00 00 00\tcmp\tqword ptr [rip + 0x100], 0x0 # 0x140113010\n\
+              140002c2f: 0f 84 ad 00 00 00\tje\t0x140002ce2\n\
+              140002c35: 48 bf 00 00 00 00 80 00 00 00\tmovabs\trdi, 0x8000000000\n\
+              140002c3f: 48 8d 35 ba 03 0f 00\tlea\trsi, [rip + 0xf03ba] # 0x1400f3000\n\
+              140002c46: ba 00 c0 00 00\tmov\tedx, 0xc000\n\
+              140002c4b: 48 89 f1\tmov\trcx, rsi\n\
+              140002c4e: e8 00 00 00 00\tcall\t0x140001000\n\
+              140002c53: 48 8d 0d a6 43 0e 00\tlea\trcx, [rip + 0xe43a6] # 0x1400e7000\n\
+              140002c5a: 48 ba 25 00 00 00 00 00 00 80\tmovabs\trdx, -0x7fffffffffffffdb\n\
+              140002c64: 48 01 ca\tadd\trdx, rcx\n\
+              140002c67: 45 31 c0\txor\tr8d, r8d\n\
+              140002c6a: 49 b9 67 00 00 00 00 00 00 80\tmovabs\tr9, -0x7fffffffffffff99\n\
+              140002c74: 4c 8d 15 85 c3 0f 00\tlea\tr10, [rip + 0xfc385] # 0x1400ff000\n\
+              140002c7b: 49 89 f3\tmov\tr11, rsi\n\
+              140002c80: 31 c0\txor\teax, eax\n\
+              140002c82: 48 39 f9\tcmp\trcx, rdi\n\
+              140002c85: 73 5b\tjae\t0x140002ce2\n\
+              140002c87: 49 39 fb\tcmp\tr11, rdi\n\
+              140002c8a: 73 56\tjae\t0x140002ce2\n\
+              140002c8c: 48 89 f0\tmov\trax, rsi\n\
+              140002c8f: 4c 09 c8\tor\trax, r9\n\
+              140002c92: 4b 89 94 c2 80 f0 00 00\tmov\tqword ptr [r10 + 8*r8 + 0xf080], rdx\n\
+              140002c9a: 4b 89 94 c2 80 70 01 00\tmov\tqword ptr [r10 + 8*r8 + 0x17080], rdx\n\
+              140002ca2: 4b 89 84 c2 00 71 01 00\tmov\tqword ptr [r10 + 8*r8 + 0x17100], rax\n\
+              140002caa: 49 ff c0\tinc\tr8\n\
+              140002cad: 48 81 c6 00 10 00 00\tadd\trsi, 0x1000\n\
+              140002cb4: 49 81 c3 00 10 00 00\tadd\tr11, 0x1000\n\
+              140002cbb: 48 81 c2 00 10 00 00\tadd\trdx, 0x1000\n\
+              140002cc2: 48 81 c1 00 10 00 00\tadd\trcx, 0x1000\n\
+              140002cc9: 49 83 f8 0c\tcmp\tr8, 0xc\n\
+              140002ccd: 75 b1\tjne\t0x140002c80\n\
+              140002ccf: 0f 20 d8\tmov\trax, cr3\n\
+              140002cd2: 0f 22 d8\tmov\tcr3, rax\n\
+              140002cd5: 48 c7 05 00 00 00 00 00 00 00 00\tmov\tqword ptr [rip + 0x100], 0x0 # 0x14018f000\n\
+              140002ce0: b0 01\tmov\tal, 0x1\n\
+              140002ce2: 48 83 c4 28\tadd\trsp, 0x28\n\
+              140002ce6: 5f\tpop\trdi\n\
+              140002ce7: 5e\tpop\trsi\n\
+              140002ce8: c3\tret\n"
+        );
+        let p11c_rep = verify_micro_asmrefine_str(z3_path, &mref_p11c_full, mref_p11c_map, false)
+            .map_err(|e| format!("FAIL [Phase 11C Micro-asmrefine clean control]: {e}"))?;
+        if !p11c_rep.flip_ring_ro_proved {
+            return Err(format!("FAIL [Phase 11C Micro-asmrefine clean flag]: {p11c_rep:?}"));
+        }
+        // G5c-N25a: Admitting Dom 6 (WM!) instead of Dom 5 (`xor rdx, 0x5` -> `0x6`) MUST be caught by Z3 (`sat`)!
+        let mref_n25a = mref_p11c_full.replace(
+            "140002c0a: 48 83 f2 05\txor\trdx, 0x5\n",
+            "140002c0a: 48 83 f2 06\txor\trdx, 0x6\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n25a, mref_p11c_map, false).is_ok() {
+            return Err("FAIL [G5c-N25a Micro-asmrefine]: Dom 6 WM pixel leak in flip_prod_surface_ring_ro was NOT caught by Z3!".into());
+        }
+        // G5c-N25b: Making the 12-page shared surface writable (`0x25` -> `0x27`, U_RW instead of U_RO) MUST be caught by Z3 (`sat`)!
+        let mref_n25b = mref_p11c_full.replace(
+            "140002c5a: 48 ba 25 00 00 00 00 00 00 80\tmovabs\trdx, -0x7fffffffffffffdb\n",
+            "140002c5a: 48 ba 27 00 00 00 00 00 00 80\tmovabs\trdx, -0x7fffffffffffffd9\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n25b, mref_p11c_map, false).is_ok() {
+            return Err("FAIL [G5c-N25b Micro-asmrefine]: writable U_RW shared ring PTE in flip_prod_surface_ring_ro was NOT caught by Z3!".into());
+        }
+        println!("  PASS [Micro-asmrefine G5c-N25a/N25b] Z3 QF_BV proved 12-page flip_prod_surface_ring_ro unsat and rejected Dom6 WM leak & writable U_RW shared ring PTE.");
+
         // Real .efi compilation for Gate 5 SSE plant & Gate 6 .pdata ceiling plant
         let efi_src = tdir.join("efi_test.rs");
         fs::write(

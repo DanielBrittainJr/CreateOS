@@ -1140,6 +1140,34 @@ pub proof fn theorem_dom5_crash_cannot_corrupt_bar_or_block_lock(
     use_type_invariant(c);
 }
 
+pub const PROD_SURF_RING_MAX_PAGES: usize = 12usize;
+
+pub open spec fn spec_multipage_ring_admitted(src_dom: u8, dst_dom: u8, pages: usize) -> bool {
+    src_dom == 3u8 && dst_dom == 5u8 && pages >= 1usize && pages <= PROD_SURF_RING_MAX_PAGES
+}
+
+#[inline(never)]
+pub fn validate_multipage_ring_transfer(src_dom: u8, dst_dom: u8, pages: usize) -> (ok: bool)
+    ensures
+        ok == spec_multipage_ring_admitted(src_dom, dst_dom, pages),
+        (dst_dom == 4u8 || dst_dom == 6u8) ==> !ok,
+        (pages == 0usize || pages > PROD_SURF_RING_MAX_PAGES) ==> !ok,
+{
+    src_dom == 3u8 && dst_dom == 5u8 && pages >= 1usize && pages <= PROD_SURF_RING_MAX_PAGES
+}
+
+pub proof fn theorem_multipage_ring_confines_pixels_to_dom3_dom5(src_dom: u8, dst_dom: u8, pages: usize)
+    requires
+        spec_multipage_ring_admitted(src_dom, dst_dom, pages),
+    ensures
+        src_dom == 3u8,
+        dst_dom == 5u8,
+        dst_dom != 4u8,
+        dst_dom != 6u8,
+        pages * 4096usize <= 49152usize,
+{
+}
+
 pub proof fn theorem_session_v2_non_vacuous()
     ensures
         spec_is_printable_ascii(b'c'),

@@ -18,7 +18,7 @@ use session_v2::{compute_wm_layout, LayoutPreset};
 
 use crate::edit_buf_v2::EditBuf;
 use crate::glyphs_v2::{blend4, glyph_alpha4, GLYPH_H, GLYPH_W};
-use crate::r3_disp_v2::{R3TileSurface, R3_TILE_H, R3_TILE_W};
+use crate::r3_disp_v2::{R3TileSurface, R3_TILE_H, R3_TILE_W, R3_TILE_WORDS};
 use crate::r3_services_v2::preset_pill_bytes;
 use crate::spring_v2::{crit_damp_progress_q16, MotionMode};
 
@@ -324,14 +324,14 @@ impl ShellLog {
     pub fn seed_boot_receipts(&mut self, info: WorkViewInfo) {
         self.clear();
         self.push(COL_IVORY, b"createos$ status --proofs");
-        self.push(COL_SAGE, b"PASS  Verus 72/72 (4893) | Z3 QF_BV 20/20");
+        self.push(COL_SAGE, b"PASS  Verus 72/72 (4896) | Z3 QF_BV 21/21");
         let mut vbuf = [0u8; 48];
         let vlen = build_pill_u64(b"PASS  VT-d units=", info.vtd_units as u64, b" | 6 Ring-3 KPTI domains", &mut vbuf);
         self.push(COL_SAGE, &vbuf[..vlen]);
         let mut kbuf = [0u8; 48];
         let klen = build_pill_u64(b"PASS  KSTACK ", info.kstack_hwm, b" B <= 8600 B | SUPER+L ARMED", &mut kbuf);
         self.push(COL_SAGE, &kbuf[..klen]);
-        self.push(COL_MUTED, b"READY Dom3->Dom5 (64x14) + Dom4 AI + Dom6 0px WM");
+        self.push(COL_MUTED, b"READY Dom3->Dom5 (256x48 12pg) + Dom4 AI + Dom6 0px WM");
         self.push(COL_DIM, b"cmds: run | ask | layout | disp crash|recover | save");
         self.push(COL_DIM, b"mouse: click line/RUN/WM pill/VP/shell | bar y<36 walled");
     }
@@ -1520,6 +1520,7 @@ fn overlay_r3_tile_in_strip(
     vp: RectU,
     pal: ThemePalette,
     r3_tile: Option<&R3TileSurface>,
+    r3_pixels: Option<&[u64; R3_TILE_WORDS]>,
 ) {
     let Some(tile) = r3_tile else {
         return;
@@ -1528,11 +1529,11 @@ fn overlay_r3_tile_in_strip(
         return;
     }
     let (sx_shift, scale_y, tw, th, show_lbl) = if vp.w >= 840 {
-        (3usize, 4usize, R3_TILE_W * 8, R3_TILE_H * 4, true)
+        (1usize, 2usize, R3_TILE_W * 2, R3_TILE_H * 2, true)
     } else if vp.w >= 580 {
-        (2usize, 3usize, R3_TILE_W * 4, R3_TILE_H * 3, true)
+        (0usize, 1usize, R3_TILE_W, R3_TILE_H, true)
     } else {
-        (1usize, 2usize, R3_TILE_W * 2, R3_TILE_H * 2, false)
+        (0usize, 1usize, R3_TILE_W, R3_TILE_H, false)
     };
     let tx0 = vp.x1().saturating_sub(tw + 18);
     let ty0 = vp.y1().saturating_sub(th + 18);
@@ -1548,9 +1549,9 @@ fn overlay_r3_tile_in_strip(
                 draw_text_into_strip(strip, x0, y, tx0 + 2, ly, lbl, COL_REJECT_BG);
             } else {
                 let lbl: &[u8] = if tw >= 400 {
-                    b"DOM3->DOM5 CPL3 | 64x14 0-COPY"
+                    b"DOM3->DOM5 CPL3 | 256x48 12-PG 0-COPY"
                 } else {
-                    b"DOM3->DOM5 64x14 0-COPY"
+                    b"DOM3->DOM5 256x48 12-PG"
                 };
                 draw_text_into_strip(strip, x0, y, tx0 + 2, ly, lbl, pal.accent);
             }
@@ -1580,7 +1581,7 @@ fn overlay_r3_tile_in_strip(
                 x0,
                 y,
                 tx0 + 18,
-                ty0 + 9,
+                ty0 + 24,
                 b"DISPLAYGATE FALLBACK | DOM5 #PF QUARANTINED",
                 COL_WHITE,
             );
@@ -1589,16 +1590,19 @@ fn overlay_r3_tile_in_strip(
                 x0,
                 y,
                 tx0 + 18,
-                ty0 + 30,
+                ty0 + 50,
                 b"TRUSTEDBAR + EDITOR + SHELL + SUPER+L LIVE",
                 COL_AMBER,
             );
         } else if tw >= 240 {
-            draw_text_into_strip(strip, x0, y, tx0 + 12, ty0 + 4, b"DISPLAYGATE FALLBACK", COL_WHITE);
-            draw_text_into_strip(strip, x0, y, tx0 + 12, ty0 + 22, b"DOM5 #PF QUARANTINED", COL_AMBER);
+            draw_text_into_strip(strip, x0, y, tx0 + 12, ty0 + 6, b"DISPLAYGATE FALLBACK", COL_WHITE);
+            draw_text_into_strip(strip, x0, y, tx0 + 12, ty0 + 24, b"DOM5 #PF QUARANTINED", COL_AMBER);
         }
         return;
     }
+    let Some(pix_words) = r3_pixels else {
+        return;
+    };
     let ty = (y - ty0) / scale_y;
     if ty >= R3_TILE_H {
         return;
@@ -1608,7 +1612,9 @@ fn overlay_r3_tile_in_strip(
     while px < xe {
         let tx = (px - tx0) >> sx_shift;
         if tx < R3_TILE_W {
-            strip[px - x0] = tile.pixels[row_off + tx];
+            let idx = row_off + tx;
+            let shift = (idx & 1) << 5;
+            strip[px - x0] = (pix_words[idx >> 1] >> shift) as u32;
         }
         px += 1;
     }
@@ -1625,6 +1631,7 @@ fn fill_viewport_span(
     pal: ThemePalette,
     vp_drops: &[GlassDrop; VP_DROPS],
     r3_tile: Option<&R3TileSurface>,
+    r3_pixels: Option<&[u64; R3_TILE_WORDS]>,
 ) {
     let hdr_h = 34usize;
     let vp_badge: &[u8] = match theme {
@@ -1689,7 +1696,7 @@ fn fill_viewport_span(
         if y >= vp.y1().saturating_sub(40) && y < vp.y1().saturating_sub(14) {
             draw_text_into_strip(strip, x0, y, vp.x + 30, vp.y1().saturating_sub(37), vp_badge, COL_IVORY);
         }
-        overlay_r3_tile_in_strip(strip, x0, y, vp, pal, r3_tile);
+        overlay_r3_tile_in_strip(strip, x0, y, vp, pal, r3_tile, r3_pixels);
     }
 }
 
@@ -1705,6 +1712,7 @@ fn paint_workstation_rows(
     y_end: usize,
     vp_drops: &[GlassDrop; VP_DROPS],
     r3_tile: Option<&R3TileSurface>,
+    r3_pixels: Option<&[u64; R3_TILE_WORDS]>,
     cursor: Option<(u16, u16)>,
 ) {
     let pal = theme_palette(info.theme);
@@ -1727,7 +1735,7 @@ fn paint_workstation_rows(
                 fill_editor_span(&mut strip[..n], x0, y, lay.left, pal, info.focus, edit, &ed_stat[..ed_stat_len]);
             }
             if y >= lay.vp.y && y < lay.vp.y1() && x1 > lay.vp.x && x0 < lay.vp.x1() {
-                fill_viewport_span(&mut strip[..n], x0, y, lay.vp, info.theme, info.layout, pal, vp_drops, r3_tile);
+                fill_viewport_span(&mut strip[..n], x0, y, lay.vp, info.theme, info.layout, pal, vp_drops, r3_tile, r3_pixels);
             }
             if y >= lay.shell.y && y < lay.shell.y1() && x1 > lay.shell.x && x0 < lay.shell.x1() {
                 fill_shell_span(&mut strip[..n], x0, y, lay.shell, pal, info.focus, info.last_run_err, shell_log, typed_cmd);
@@ -1751,6 +1759,7 @@ pub fn paint_unlocked_workstation(
     shell_log: &ShellLog,
     typed_cmd: &[u8],
     r3_tile: Option<&R3TileSurface>,
+    r3_pixels: Option<&[u64; R3_TILE_WORDS]>,
     cursor: Option<(u16, u16)>,
 ) {
     let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, info.layout);
@@ -1767,7 +1776,7 @@ pub fn paint_unlocked_workstation(
     );
 
     if info.motion == MotionMode::Off {
-        paint_workstation_rows(rt, lay, info, edit, shell_log, typed_cmd, top, lay.sh, &vp_drops, r3_tile, cursor);
+        paint_workstation_rows(rt, lay, info, edit, shell_log, typed_cmd, top, lay.sh, &vp_drops, r3_tile, r3_pixels, cursor);
         rt.flush_prod_fb();
         return;
     }
@@ -1784,7 +1793,7 @@ pub fn paint_unlocked_workstation(
             top + (((span as u64) * (q as u64)) >> 16) as usize
         };
         if next_y > prev_y {
-            paint_workstation_rows(rt, lay, info, edit, shell_log, typed_cmd, prev_y, next_y, &vp_drops, r3_tile, cursor);
+            paint_workstation_rows(rt, lay, info, edit, shell_log, typed_cmd, prev_y, next_y, &vp_drops, r3_tile, r3_pixels, cursor);
             rt.flush_prod_fb();
             prev_y = next_y;
         }
@@ -1801,6 +1810,7 @@ pub fn paint_cursor_move(
     shell_log: &ShellLog,
     typed_cmd: &[u8],
     r3_tile: Option<&R3TileSurface>,
+    r3_pixels: Option<&[u64; R3_TILE_WORDS]>,
     old_cursor: Option<(u16, u16)>,
     new_cursor: Option<(u16, u16)>,
 ) {
@@ -1843,6 +1853,7 @@ pub fn paint_cursor_move(
             bands[b].1,
             &vp_drops,
             r3_tile,
+            r3_pixels,
             new_cursor,
         );
         b += 1;
@@ -1857,6 +1868,7 @@ pub fn paint_viewport_pane(
     theme: ThemeId,
     layout: LayoutPreset,
     r3_tile: Option<&R3TileSurface>,
+    r3_pixels: Option<&[u64; R3_TILE_WORDS]>,
     cursor: Option<(u16, u16)>,
 ) {
     let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, layout);
@@ -1868,7 +1880,7 @@ pub fn paint_viewport_pane(
         let mut x0 = lay.vp.x;
         while x0 < lay.vp.x1() {
             let n = (lay.vp.x1() - x0).min(STRIP_W);
-            fill_viewport_span(&mut strip[..n], x0, y, lay.vp, theme, layout, pal, &vp_drops, r3_tile);
+            fill_viewport_span(&mut strip[..n], x0, y, lay.vp, theme, layout, pal, &vp_drops, r3_tile, r3_pixels);
             overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
             let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
             x0 += n;

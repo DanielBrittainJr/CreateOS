@@ -56,6 +56,9 @@ pub const PROD_STACK_TOP: u64    = 0x0000_0100_0000_2FF8;
 pub const PROD_DATA_VA: u64      = 0x0000_0100_0000_4000; // slot 4 (U_RW)
 pub const PROD_PRIV_VA: u64      = 0x0000_0100_0000_6000; // slot 6 (U_RW, private/secret)
 pub const PROD_SHARED_RO_VA: u64 = 0x0000_0100_0000_8000; // slot 8 (U_RO, zero-copy surface)
+pub const PROD_SURF_RING_PAGES: usize = 12;                // 12 x 4 KiB = 48 KiB (256x48 u32 pixels!)
+pub const PROD_SURF_RING_VA: u64 = 0x0000_0100_0001_0000;  // slots 16..28 (Dom3 U_RW -> Dom3+Dom5 U_RO)
+pub const PROD_SURF_OUT_VA: u64  = 0x0000_0100_0002_0000;  // slots 32..44 (Dom5 composited output U_RW)
 
 pub const PROD_CODE_PAGE: u32      = (PROD_CODE_VA >> 12) as u32;
 pub const PROD_STACK_PAGE: u32     = (PROD_STACK_VA >> 12) as u32;
@@ -107,6 +110,8 @@ static mut PROD_SUP_PT: ProdSupPtSet = ProdSupPtSet {
 static mut PROD_DOMAIN_PTS: [ProdDomainPt; MAX_DOMAINS] = [EMPTY_DOM_PT; MAX_DOMAINS];
 static mut PROD_XSAVE_AREAS: [Page4K; MAX_DOMAINS] = [EMPTY_PAGE; MAX_DOMAINS];
 static mut PROD_DOM_FRAMES: [[Page4K; 4]; MAX_DOMAINS] = [EMPTY_DOM_FRAMES; MAX_DOMAINS];
+static mut PROD_SURF_D3: [Page4K; PROD_SURF_RING_PAGES] = [EMPTY_PAGE; PROD_SURF_RING_PAGES];
+static mut PROD_SURF_D5: [Page4K; PROD_SURF_RING_PAGES] = [EMPTY_PAGE; PROD_SURF_RING_PAGES];
 static mut PROD_TLB_EPOCH: u64 = 1;
 static mut PROD_LAST_USER_CR3: u64 = 0;
 
@@ -920,4 +925,117 @@ pub(crate) unsafe fn execute_prod_super_l_lock_barrier(
     }
 
     DisplayLockReceipt::from_verified_display_barrier(session_gen, true, true, true, true)
+}
+
+/// Phase 11C Multi-Page Zero-Copy Ring-3 Surface Producer Map (`48 KiB` = `12 x 4 KiB` pages):
+/// Zeroes `PROD_SURF_D3` and maps all `12` pages strictly `U_RW + NX` at `PROD_SURF_RING_VA`
+/// (`usr_pt[16..28]`) inside `Dom 3` (`Studio`) ONLY.
+#[inline(never)]
+pub(crate) unsafe fn map_prod_surface_ring_d3() -> bool {
+    let pt3 = ptr::addr_of_mut!(PROD_DOMAIN_PTS[3]);
+    if (*pt3).pml4.0[2] == 0 {
+        return false;
+    }
+    let base_ptr = (*ptr::addr_of_mut!(PROD_SURF_D3[0])).0.as_mut_ptr();
+    hal_explicit_zero(base_ptr, PROD_SURF_RING_PAGES * 4096);
+    let rw_rights = allowed_rights(
+        View::Domain { dom: 3 },
+        FrameType::Column { owner: 3, readers_mask: 0 },
+    );
+    let mut p = 0usize;
+    while p < PROD_SURF_RING_PAGES {
+        let pa = (*ptr::addr_of!(PROD_SURF_D3[p])).0.as_ptr() as u64;
+        let pte = encode_canonical_pte(pa >> 12, rw_rights);
+        if pte == 0 || (pte & PTE_XD_BIT) == 0 {
+            return false;
+        }
+        ptr::write_volatile(ptr::addr_of_mut!((*pt3).usr_pt.0[16 + p]), pte);
+        p += 1;
+    }
+    let cur_cr3 = read_cr3();
+    write_cr3(cur_cr3);
+    ptr::write_volatile(ptr::addr_of_mut!(PROD_LAST_USER_CR3), 0);
+    true
+}
+
+/// Phase 11C Multi-Page Zero-Copy `SYS_SURFACE_COMMIT` PTE Flip (Z3 `QF_BV` Binary Proof #21!):
+///   - Strictly admits ONLY `src_dom == 3` (`Studio`) -> `dst_dom == 5` (`DisplayServer`);
+///     hardware-refuses `Dom 4` (AI Clerk) and `Dom 6` (Zero-Pixel WM)!
+///   - Zeroes `PROD_SURF_D5` (`48 KiB`), flips ALL `12` pages of `PROD_SURF_D3` in `Dom 3` from
+///     `U_RW -> U_RO + NX`, maps the EXACT same `12` physical frames strictly `U_RO + NX` at
+///     `PROD_SURF_RING_VA` (`usr_pt[16..28]`) in `Dom 5`, maps `PROD_SURF_D5` strictly `U_RW + NX`
+///     at `PROD_SURF_OUT_VA` (`usr_pt[32..44]`) in `Dom 5`, and flushes `CR3` TLB!
+#[inline(never)]
+pub(crate) unsafe fn flip_prod_surface_ring_ro(src_dom: usize, dst_dom: usize) -> bool {
+    if src_dom != 3 || dst_dom != 5 {
+        return false;
+    }
+    let src_pt = ptr::addr_of_mut!(PROD_DOMAIN_PTS[3]);
+    let dst_pt = ptr::addr_of_mut!(PROD_DOMAIN_PTS[5]);
+    if (*src_pt).pml4.0[2] == 0 || (*dst_pt).pml4.0[2] == 0 {
+        return false;
+    }
+    let d5_base = (*ptr::addr_of_mut!(PROD_SURF_D5[0])).0.as_mut_ptr();
+    hal_explicit_zero(d5_base, PROD_SURF_RING_PAGES * 4096);
+
+    let ro_rights = allowed_rights(
+        View::Domain { dom: 5 },
+        FrameType::Column { owner: 3, readers_mask: 1u64 << 5 },
+    );
+    let rw_rights = allowed_rights(
+        View::Domain { dom: 5 },
+        FrameType::Column { owner: 5, readers_mask: 0 },
+    );
+    let mut p = 0usize;
+    while p < PROD_SURF_RING_PAGES {
+        let d3_pa = (*ptr::addr_of!(PROD_SURF_D3[p])).0.as_ptr() as u64;
+        let d5_pa = (*ptr::addr_of!(PROD_SURF_D5[p])).0.as_ptr() as u64;
+        let ro_pte = encode_canonical_pte(d3_pa >> 12, ro_rights);
+        let rw_pte = encode_canonical_pte(d5_pa >> 12, rw_rights);
+        if ro_pte == 0
+            || (ro_pte & PTE_RW_BIT) != 0
+            || (ro_pte & PTE_XD_BIT) == 0
+            || rw_pte == 0
+            || (rw_pte & PTE_XD_BIT) == 0
+        {
+            return false;
+        }
+        ptr::write_volatile(ptr::addr_of_mut!((*src_pt).usr_pt.0[16 + p]), ro_pte);
+        ptr::write_volatile(ptr::addr_of_mut!((*dst_pt).usr_pt.0[16 + p]), ro_pte);
+        ptr::write_volatile(ptr::addr_of_mut!((*dst_pt).usr_pt.0[32 + p]), rw_pte);
+        p += 1;
+    }
+    let cur_cr3 = read_cr3();
+    write_cr3(cur_cr3);
+    ptr::write_volatile(ptr::addr_of_mut!(PROD_LAST_USER_CR3), 0);
+    true
+}
+
+/// Phase 11C Multi-Page Surface Readout, Immediate Unmap, `96 KiB` Scrub & Canonical PML4 Re-Audit!
+#[inline(never)]
+pub(crate) unsafe fn finish_and_unmap_prod_surface_ring(dst_words: &mut [u64], copy_out: bool) -> bool {
+    if copy_out {
+        let max_words = PROD_SURF_RING_PAGES * 512;
+        let n = if dst_words.len() < max_words { dst_words.len() } else { max_words };
+        let src = (*ptr::addr_of!(PROD_SURF_D5[0])).0.as_ptr() as *const u64;
+        let mut i = 0usize;
+        while i < n {
+            dst_words[i] = ptr::read_volatile(src.add(i));
+            i += 1;
+        }
+    }
+    let pt3 = ptr::addr_of_mut!(PROD_DOMAIN_PTS[3]);
+    let pt5 = ptr::addr_of_mut!(PROD_DOMAIN_PTS[5]);
+    let mut slot = 16usize;
+    while slot < 44 {
+        ptr::write_volatile(ptr::addr_of_mut!((*pt3).usr_pt.0[slot]), 0);
+        ptr::write_volatile(ptr::addr_of_mut!((*pt5).usr_pt.0[slot]), 0);
+        slot += 1;
+    }
+    hal_explicit_zero((*ptr::addr_of_mut!(PROD_SURF_D3[0])).0.as_mut_ptr(), PROD_SURF_RING_PAGES * 4096);
+    hal_explicit_zero((*ptr::addr_of_mut!(PROD_SURF_D5[0])).0.as_mut_ptr(), PROD_SURF_RING_PAGES * 4096);
+    let cur_cr3 = read_cr3();
+    write_cr3(cur_cr3);
+    ptr::write_volatile(ptr::addr_of_mut!(PROD_LAST_USER_CR3), 0);
+    audit_prod_domain_pml4(3, false) && audit_prod_domain_pml4(5, false)
 }

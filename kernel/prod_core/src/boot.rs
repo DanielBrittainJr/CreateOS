@@ -33,7 +33,7 @@ use kernel_hal::prod_kpti::{
 };
 use kernel_hal::secret::{explicit_zero_slice, hal_scrub_all_secret_cells, SecretLease};
 use kernel_hal::types::{BootMode, KStackReport, KStackSealed, ProdRuntime, UefiBoot};
-use kernel_hal::KCell;
+use kernel_hal::{KCell, StaticU64Buf};
 use session_v2::{
     hit_test_workspace_with_preset, CompositorHealthState, LayoutPreset, ProdSessionState,
     SessionUiAction, WorkspaceHitTarget, UNLOCKED_KEY_CTRL_R, UNLOCKED_KEY_DELETE,
@@ -91,6 +91,7 @@ static PROD_DOM_REGS: KCell<[Option<ProdDomainRegs>; 7]> = KCell::new();
 static PROD_EDIT_BUF: KCell<crate::edit_buf_v2::EditBuf> = KCell::new();
 static PROD_JIT_SCRATCH: KCell<crate::r3_jit_v2::JitScratch> = KCell::new();
 static PROD_R3_TILE: KCell<crate::r3_disp_v2::R3TileSurface> = KCell::new();
+static PROD_R3_PIXELS: StaticU64Buf<{ crate::r3_disp_v2::R3_TILE_WORDS }> = StaticU64Buf::new();
 static PROD_R3_SAMPLES: KCell<[i64; 32]> = KCell::new();
 static PROD_SHELL_LOG: KCell<crate::surface_v2::ShellLog> = KCell::new();
 
@@ -1290,8 +1291,11 @@ fn init_prod_editor_and_jit() {
             *slot = Some(crate::r3_disp_v2::R3TileSurface::empty());
         }
         if let Some(t) = slot.as_mut() {
-            t.scrub_zero();
+            t.scrub_meta();
         }
+    });
+    PROD_R3_PIXELS.with(|pix| {
+        crate::r3_disp_v2::scrub_r3_pixel_words(pix);
     });
     PROD_R3_SAMPLES.with(|slot| {
         let mut init = [0i64; 32];
@@ -1329,8 +1333,11 @@ fn scrub_prod_editor_and_jit(rt: &ProdRuntime) {
     });
     PROD_R3_TILE.with(|slot| {
         if let Some(t) = slot.as_mut() {
-            t.scrub_zero();
+            t.scrub_meta();
         }
+    });
+    PROD_R3_PIXELS.with(|pix| {
+        crate::r3_disp_v2::scrub_r3_pixel_words(pix);
     });
     PROD_R3_SAMPLES.with(|slot| {
         if let Some(arr) = slot.as_mut() {
@@ -1346,7 +1353,8 @@ fn scrub_prod_editor_and_jit(rt: &ProdRuntime) {
             sl.clear();
         }
     });
-    // Re-stage Dom 3, 4, 5, 6 with 2-byte `ud2` so all backing frames + shared RO map + XSAVE are zeroed!
+    // Unmap + scrub 96 KiB multi-page surface ring and re-stage Dom 3, 4, 5, 6 with 2-byte `ud2`!
+    let _ = rt.finish_and_unmap_prod_surface_ring(&mut [], false);
     let _ = rt.stage_prod_domain(3, &[0x0F, 0x0B], false);
     let _ = rt.stage_prod_domain(4, &[0x0F, 0x0B], false);
     let _ = rt.stage_prod_domain(5, &[0x0F, 0x0B], false);
@@ -1379,11 +1387,17 @@ fn refresh_r3_viewport_tile(
             let Some(tile) = t_slot.as_mut() else {
                 return None;
             };
-            crate::r3_disp_v2::run_r3_viewport_compositor(rt, theme, samples, health, tile)
+            PROD_R3_PIXELS.with(|pix| {
+                crate::r3_disp_v2::run_r3_viewport_compositor(rt, theme, samples, health, tile, pix)
+            })
         })
     });
     if let Some(r) = rec {
-        log_str("PROD_R3_DISP: OK dom3_to_dom5=1 wm_0px=");
+        log_str("PROD_R3_DISP: OK dom3_to_dom5=1 pages=");
+        log_dec(r.pages as u64);
+        log_str(" ring_deny=");
+        log_dec(r.ring_deny_ok as u64);
+        log_str(" wm_0px=");
         log_dec(r.wm_zero_px as u64);
         log_str(" ai_0px=");
         log_dec(r.ai_zero_px as u64);
@@ -1419,7 +1433,9 @@ fn execute_disp_crash_cmd(
 
     let res = PROD_R3_TILE.with(|t_slot| {
         let tile = t_slot.as_mut()?;
-        crate::r3_disp_v2::run_r3_dom5_crash_probe(rt, health, tile)
+        PROD_R3_PIXELS.with(|pix| {
+            crate::r3_disp_v2::run_r3_dom5_crash_probe(rt, health, tile, pix)
+        })
     });
     match res {
         Some(rec) => {
@@ -1471,7 +1487,7 @@ fn execute_disp_recover_cmd(
         let mut p1 = 0usize;
         append_bytes(&mut l1, &mut p1, b"PASS  Dom5 recovered (gen=");
         append_u64(&mut l1, &mut p1, gen);
-        append_bytes(&mut l1, &mut p1, b") | 64x14 0-copy restored");
+        append_bytes(&mut l1, &mut p1, b") | 256x48 12pg restored");
         shell_log.push(COL_SAGE, &l1[..p1]);
         Some(gen)
     } else {
@@ -1997,18 +2013,21 @@ fn paint_workstation_from_cell(
     PROD_EDIT_BUF.with(|slot| {
         if let Some(edit) = slot.as_ref() {
             PROD_R3_TILE.with(|tslot| {
-                PROD_SHELL_LOG.with(|lslot| {
-                    if let Some(shell_log) = lslot.as_ref() {
-                        crate::surface_v2::paint_unlocked_workstation(
-                            rt,
-                            winfo,
-                            edit,
-                            shell_log,
-                            typed_cmd,
-                            tslot.as_ref(),
-                            cursor,
-                        );
-                    }
+                PROD_R3_PIXELS.with(|pix| {
+                    PROD_SHELL_LOG.with(|lslot| {
+                        if let Some(shell_log) = lslot.as_ref() {
+                            crate::surface_v2::paint_unlocked_workstation(
+                                rt,
+                                winfo,
+                                edit,
+                                shell_log,
+                                typed_cmd,
+                                tslot.as_ref(),
+                                Some(pix),
+                                cursor,
+                            );
+                        }
+                    });
                 });
             });
         }
@@ -2026,19 +2045,22 @@ fn paint_cursor_move_from_cell(
     PROD_EDIT_BUF.with(|slot| {
         if let Some(edit) = slot.as_ref() {
             PROD_R3_TILE.with(|tslot| {
-                PROD_SHELL_LOG.with(|lslot| {
-                    if let Some(shell_log) = lslot.as_ref() {
-                        crate::surface_v2::paint_cursor_move(
-                            rt,
-                            winfo,
-                            edit,
-                            shell_log,
-                            typed_cmd,
-                            tslot.as_ref(),
-                            old_cursor,
-                            new_cursor,
-                        );
-                    }
+                PROD_R3_PIXELS.with(|pix| {
+                    PROD_SHELL_LOG.with(|lslot| {
+                        if let Some(shell_log) = lslot.as_ref() {
+                            crate::surface_v2::paint_cursor_move(
+                                rt,
+                                winfo,
+                                edit,
+                                shell_log,
+                                typed_cmd,
+                                tslot.as_ref(),
+                                Some(pix),
+                                old_cursor,
+                                new_cursor,
+                            );
+                        }
+                    });
                 });
             });
         }
@@ -2079,7 +2101,9 @@ fn paint_viewport_from_cell(
     cursor: Option<(u16, u16)>,
 ) {
     PROD_R3_TILE.with(|tslot| {
-        crate::surface_v2::paint_viewport_pane(rt, theme, layout, tslot.as_ref(), cursor);
+        PROD_R3_PIXELS.with(|pix| {
+            crate::surface_v2::paint_viewport_pane(rt, theme, layout, tslot.as_ref(), Some(pix), cursor);
+        });
     });
 }
 
@@ -2620,7 +2644,7 @@ fn handle_workshell_enter(
                 let pfx: &[u8] = if ctx.comp_health.is_faulted() {
                     b"FAULT Dom5 quarantined | gen="
                 } else {
-                    b"PASS  Dom5 healthy (64x14) | gen="
+                    b"PASS  Dom5 healthy (256x48 12pg) | gen="
                 };
                 let dlen = build_pill_u64(pfx, ctx.comp_health.compositor_gen(), b" | 0-copy", &mut dbuf);
                 shell_log.push(if ctx.comp_health.is_faulted() { COL_REJECT_BG } else { COL_SAGE }, &dbuf[..dlen]);
@@ -2697,7 +2721,7 @@ fn handle_workshell_enter(
                 repaint_vp = true;
             } else if cmd == b"status" {
                 let hwm = kernel_hal::paging::kstack_high_water();
-                shell_log.push(COL_SAGE, b"PASS  Verus 72/72 (4893) | Z3 QF_BV 20/20");
+                shell_log.push(COL_SAGE, b"PASS  Verus 72/72 (4896) | Z3 QF_BV 21/21");
                 let mut kbuf = [0u8; 48];
                 let klen = build_pill_u64(b"PASS  KSTACK ", hwm, b" B | 6 Ring-3 KPTI domains", &mut kbuf);
                 shell_log.push(COL_SAGE, &kbuf[..klen]);

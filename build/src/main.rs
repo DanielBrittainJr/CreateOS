@@ -2548,13 +2548,14 @@ fn run_pipeline_inner(
         && prod_asmref.write_frame_proved
         && prod_asmref.blit_span_proved
         && prod_asmref.gdt_reload_proved
-        && prod_asmref.total_proved_fns == 20;
+        && prod_asmref.flip_ring_ro_proved
+        && prod_asmref.total_proved_fns == 21;
     run_gated(&mut prod_gate, prod_asmref_ok)?;
     if !prod_asmref_ok {
         return Err(format!("FAIL Prod Micro-asmrefine: {prod_asmref:?}"));
     }
     println!(
-        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/20 fns, {} insns, {}B): ct32={}, ct16={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={}, run_dom={}, wr_frame={}, blit_span={}, gdt_reload={} ({}ms).",
+        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/21 fns, {} insns, {}B): ct32={}, ct16={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={}, run_dom={}, wr_frame={}, blit_span={}, gdt_reload={}, flip_ring={} ({}ms).",
         prod_asmref.total_proved_fns,
         prod_asmref.total_proved_insns,
         prod_asmref.total_proved_bytes,
@@ -2579,6 +2580,7 @@ fn run_pipeline_inner(
         prod_asmref.write_frame_insns,
         prod_asmref.blit_span_insns,
         prod_asmref.gdt_reload_insns,
+        prod_asmref.flip_ring_ro_insns,
         prod_asmref.elapsed_ms
     );
 

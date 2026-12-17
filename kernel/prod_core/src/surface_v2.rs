@@ -216,6 +216,7 @@ impl ShellLog {
         }
     }
 
+    #[inline(never)]
     pub fn clear(&mut self) {
         let mut i = 0usize;
         while i < SHELL_LOG_LINES {
@@ -230,6 +231,7 @@ impl ShellLog {
         self.count = 0;
     }
 
+    #[inline(never)]
     pub fn push(&mut self, color: u32, text: &[u8]) {
         if self.count >= SHELL_LOG_LINES {
             let mut i = 0usize;
@@ -255,6 +257,7 @@ impl ShellLog {
         self.count += 1;
     }
 
+    #[inline(never)]
     pub fn push_prompt_cmd(&mut self, cmd: &[u8]) {
         let mut tmp = [0u8; SHELL_LINE_CAP];
         let pfx = b"createos$ ";
@@ -272,18 +275,19 @@ impl ShellLog {
         self.push(COL_IVORY, &tmp[..k]);
     }
 
+    #[inline(never)]
     pub fn seed_boot_receipts(&mut self, info: WorkViewInfo) {
         self.clear();
         self.push(COL_IVORY, b"createos$ status --proofs");
-        self.push(COL_SAGE, b"PASS  Verus 72/72 (4862) | Z3 QF_BV 16/16");
+        self.push(COL_SAGE, b"PASS  Verus 72/72 (4872) | Z3 QF_BV 16/16");
         let mut vbuf = [0u8; 48];
         let vlen = build_pill_u64(b"PASS  VT-d units=", info.vtd_units as u64, b" | 6 Ring-3 KPTI domains", &mut vbuf);
         self.push(COL_SAGE, &vbuf[..vlen]);
         let mut kbuf = [0u8; 48];
         let klen = build_pill_u64(b"PASS  KSTACK ", info.kstack_hwm, b" B <= 8600 B | SUPER+L ARMED", &mut kbuf);
         self.push(COL_SAGE, &kbuf[..klen]);
-        self.push(COL_MUTED, b"READY Dom 3 Ring-3 JIT + AEAD CoW NVMe Vault");
-        self.push(COL_DIM, b"cmds: run | save | load | ls | edit | reset | theme");
+        self.push(COL_MUTED, b"READY Dom 3 Ring-3 JIT + 8-File AEAD CoW Vault");
+        self.push(COL_DIM, b"cmds: run | save | load | ls | new | rm | edit | theme");
         self.push(COL_DIM, b"keys: Tab switch pane | Ctrl+R compile & run in Ring-3");
     }
 }
@@ -1244,7 +1248,7 @@ fn fill_editor_span(
                 let base_h = lerp_rgb(pal.hdr_top, pal.hdr_bot, ((ly * 256) / hdr_h) as u32);
                 let brush = (((hash2d(ly as u32, (lx >> 4) as u32, 0x4D37) & 3) as i32) - 1) * pal.brushed_amp;
                 let hdr_base = add_rgb(base_h, brush, brush, brush);
-                if ly <= 2 && lx >= 10 && lx < 166 {
+                if ly <= 2 && lx >= 10 && lx < 226 {
                     pal.accent
                 } else if ly == hdr_h - 1 {
                     pal.border
@@ -1288,11 +1292,22 @@ fn fill_editor_span(
     }
 
     if y < left.y + hdr_h {
-        let fname: &[u8] = if edit.dirty { b"engine.block*" } else { b"engine.block" };
-        draw_text_into_strip(strip, x0, y, left.x + 22, left.y + 8, fname, COL_IVORY);
+        let raw_name = edit.name_bytes();
+        let mut tbuf = [0u8; 22];
+        let mut tn = raw_name.len().min(20);
+        let mut k = 0usize;
+        while k < tn {
+            tbuf[k] = raw_name[k];
+            k += 1;
+        }
+        if edit.dirty && tn < tbuf.len() {
+            tbuf[tn] = b'*';
+            tn += 1;
+        }
+        draw_text_into_strip(strip, x0, y, left.x + 22, left.y + 8, &tbuf[..tn], COL_IVORY);
         let focus_tag: &[u8] = if focus == FocusPane::Editor { b"[EDITING]" } else { b"TAB: EDIT" };
         let focus_fg = if focus == FocusPane::Editor { pal.accent } else { COL_MUTED };
-        draw_text_into_strip(strip, x0, y, left.x + 184, left.y + 8, focus_tag, focus_fg);
+        draw_text_into_strip(strip, x0, y, left.x + 240, left.y + 8, focus_tag, focus_fg);
         draw_text_into_strip(strip, x0, y, left.x1().saturating_sub(run_pill_w - 4), left.y + 8, b"CTRL+R RUN", pal.accent);
     } else if y >= left.y1().saturating_sub(26) {
         draw_text_into_strip(

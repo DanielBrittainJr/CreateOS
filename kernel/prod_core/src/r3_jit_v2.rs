@@ -781,6 +781,7 @@ pub fn format_i64_dec(v: i64, out: &mut [u8; 24]) -> usize {
     idx
 }
 
+#[inline(never)]
 pub fn format_u32_hex8(v: u32, out: &mut [u8; 8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut i = 0usize;
@@ -791,6 +792,7 @@ pub fn format_u32_hex8(v: u32, out: &mut [u8; 8]) {
     }
 }
 
+#[inline(never)]
 pub fn append_bytes(dst: &mut [u8], pos: &mut usize, src: &[u8]) {
     let mut i = 0usize;
     while i < src.len() && *pos < dst.len() {
@@ -800,12 +802,14 @@ pub fn append_bytes(dst: &mut [u8], pos: &mut usize, src: &[u8]) {
     }
 }
 
+#[inline(never)]
 pub fn append_i64(dst: &mut [u8], pos: &mut usize, v: i64) {
     let mut tmp = [0u8; 24];
     let n = format_i64_dec(v, &mut tmp);
     append_bytes(dst, pos, &tmp[..n]);
 }
 
+#[inline(never)]
 pub fn append_u64(dst: &mut [u8], pos: &mut usize, mut v: u64) {
     if v == 0 {
         append_bytes(dst, pos, b"0");

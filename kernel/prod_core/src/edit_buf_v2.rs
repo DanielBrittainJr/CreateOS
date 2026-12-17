@@ -5,8 +5,9 @@
 //! `Ctrl+Alt+Delete`.
 #![forbid(unsafe_code)]
 
-pub const EDIT_MAX_LINES: usize = 24;
-pub const EDIT_MAX_COLS: usize = 56;
+pub const EDIT_MAX_LINES: usize = 32;
+pub const EDIT_MAX_COLS: usize = 64;
+pub const EDIT_MAX_NAME: usize = 20;
 
 #[derive(Copy, Clone)]
 pub struct EditLine {
@@ -35,7 +36,22 @@ pub struct EditBuf {
     pub cur_col: usize,
     pub dirty: bool,
     pub err_line: usize, // 0 = no error, 1..=EDIT_MAX_LINES = 1-based failing line
+    pub name: [u8; EDIT_MAX_NAME],
+    pub name_len: u8,
 }
+
+const NEW_TEMPLATE_SOURCE: [&[u8]; 10] = [
+    b"// New Ring-3 Dom 3 Block Kernel",
+    b"const N = 32;",
+    b"const GAIN = 2;",
+    b"const BIAS = 1;",
+    b"",
+    b"beat CreateEngine {",
+    b"    px = px + vx;",
+    b"    val = px * GAIN;",
+    b"    out = val + BIAS;",
+    b"}",
+];
 
 const DEFAULT_ENGINE_SOURCE: [&[u8]; 16] = [
     b"// Verified Ring-3 Dom 3 Block Kernel (live editable)",
@@ -65,9 +81,37 @@ impl EditBuf {
             cur_col: 0,
             dirty: false,
             err_line: 0,
+            name: [0u8; EDIT_MAX_NAME],
+            name_len: 0,
         }
     }
 
+    pub fn name_bytes(&self) -> &[u8] {
+        let n = (self.name_len as usize).min(EDIT_MAX_NAME);
+        if n == 0 {
+            b"engine.block"
+        } else {
+            &self.name[..n]
+        }
+    }
+
+    #[inline(never)]
+    pub fn set_name(&mut self, name: &[u8]) {
+        let mut i = 0usize;
+        while i < EDIT_MAX_NAME {
+            self.name[i] = 0;
+            i += 1;
+        }
+        let n = name.len().min(EDIT_MAX_NAME);
+        i = 0;
+        while i < n {
+            self.name[i] = name[i];
+            i += 1;
+        }
+        self.name_len = n as u8;
+    }
+
+    #[inline(never)]
     pub fn scrub_zero(&mut self) {
         let mut r = 0usize;
         while r < EDIT_MAX_LINES {
@@ -79,6 +123,12 @@ impl EditBuf {
             }
             r += 1;
         }
+        let mut i = 0usize;
+        while i < EDIT_MAX_NAME {
+            self.name[i] = 0;
+            i += 1;
+        }
+        self.name_len = 0;
         self.line_count = 1;
         self.cur_line = 0;
         self.cur_col = 0;
@@ -86,11 +136,13 @@ impl EditBuf {
         self.err_line = 0;
     }
 
-    pub fn reset_default(&mut self) {
+    #[inline(never)]
+    fn load_static_lines(&mut self, src_lines: &[&[u8]], name: &[u8], cur_line: usize) {
         self.scrub_zero();
+        self.set_name(name);
         let mut r = 0usize;
-        while r < DEFAULT_ENGINE_SOURCE.len() && r < EDIT_MAX_LINES {
-            let src = DEFAULT_ENGINE_SOURCE[r];
+        while r < src_lines.len() && r < EDIT_MAX_LINES {
+            let src = src_lines[r];
             let n = src.len().min(EDIT_MAX_COLS);
             let mut c = 0usize;
             while c < n {
@@ -100,11 +152,20 @@ impl EditBuf {
             self.lines[r].len = n as u8;
             r += 1;
         }
-        self.line_count = DEFAULT_ENGINE_SOURCE.len();
-        self.cur_line = 3; // Land cursor on `const GAIN = 3;` for fast ergonomic editing!
-        self.cur_col = self.lines[3].len as usize;
+        self.line_count = src_lines.len().min(EDIT_MAX_LINES);
+        self.cur_line = cur_line.min(self.line_count.saturating_sub(1));
+        self.cur_col = self.lines[self.cur_line].len as usize;
         self.dirty = false;
         self.err_line = 0;
+    }
+
+    pub fn reset_default(&mut self) {
+        self.load_static_lines(&DEFAULT_ENGINE_SOURCE, b"engine.block", 3);
+    }
+
+    pub fn new_template(&mut self, name: &[u8]) {
+        self.load_static_lines(&NEW_TEMPLATE_SOURCE, name, 2);
+        self.dirty = true;
     }
 
     fn clamp_cursor(&mut self) {
@@ -161,6 +222,7 @@ impl EditBuf {
         self.cur_col = (self.lines[self.cur_line].len as usize).min(EDIT_MAX_COLS);
     }
 
+    #[inline(never)]
     pub fn insert_char(&mut self, ch: u8) {
         if ch < 0x20 || ch > 0x7E {
             return;
@@ -183,6 +245,7 @@ impl EditBuf {
         self.err_line = 0;
     }
 
+    #[inline(never)]
     pub fn backspace(&mut self) {
         self.clamp_cursor();
         if self.cur_col > 0 {
@@ -230,6 +293,7 @@ impl EditBuf {
         }
     }
 
+    #[inline(never)]
     pub fn delete_char(&mut self) {
         self.clamp_cursor();
         let len = (self.lines[self.cur_line].len as usize).min(EDIT_MAX_COLS);
@@ -268,6 +332,7 @@ impl EditBuf {
         }
     }
 
+    #[inline(never)]
     pub fn newline(&mut self) {
         self.clamp_cursor();
         if self.line_count >= EDIT_MAX_LINES {

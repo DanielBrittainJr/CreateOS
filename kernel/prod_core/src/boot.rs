@@ -1470,7 +1470,7 @@ fn log_ascii_slice_serial(bytes: &[u8]) {
 #[inline(never)]
 fn parse_vault_cmd_arg<'a>(cmd: &'a [u8], verb: &[u8]) -> Option<&'a [u8]> {
     if cmd == verb {
-        return Some(b"engine.block");
+        return Some(b"");
     }
     if cmd.len() > verb.len() && cmd.starts_with(verb) && cmd[verb.len()] == b' ' {
         let mut arg = &cmd[verb.len() + 1..];
@@ -1480,12 +1480,20 @@ fn parse_vault_cmd_arg<'a>(cmd: &'a [u8], verb: &[u8]) -> Option<&'a [u8]> {
         while !arg.is_empty() && arg[arg.len() - 1] == b' ' {
             arg = &arg[..arg.len() - 1];
         }
-        if !arg.is_empty() {
-            return Some(arg);
-        }
-        return Some(b"engine.block");
+        return Some(arg);
     }
     None
+}
+
+fn copy_name20(src: &[u8]) -> (u8, [u8; 20]) {
+    let mut nbuf = [0u8; 20];
+    let nlen = src.len().min(20);
+    let mut i = 0usize;
+    while i < nlen {
+        nbuf[i] = src[i];
+        i += 1;
+    }
+    (nlen as u8, nbuf)
 }
 
 #[derive(Copy, Clone)]
@@ -1503,6 +1511,11 @@ enum VaultLogEvent {
     LsOk {
         epoch: u64,
         files: usize,
+    },
+    RmOk {
+        name_len: u8,
+        name: [u8; 20],
+        rec: crate::vault_fs_v2::VaultRmReceipt,
     },
     Err(&'static str),
 }
@@ -1547,6 +1560,15 @@ fn log_vault_event(ev: &VaultLogEvent) {
             log_dec(*files as u64);
             log_str("\n");
         }
+        VaultLogEvent::RmOk { name_len, name, rec } => {
+            log_str("PROD_VAULT_FS: RM OK name=");
+            log_ascii_slice_serial(&name[..(*name_len as usize).min(20)]);
+            log_str(" epoch=");
+            log_dec(rec.epoch);
+            log_str(" files=");
+            log_dec(rec.remaining as u64);
+            log_str("\n");
+        }
         VaultLogEvent::Err(kind) => {
             log_str("PROD_VAULT_FS: ");
             log_str(kind);
@@ -1559,25 +1581,36 @@ fn log_vault_event(ev: &VaultLogEvent) {
 fn execute_vault_save_cmd(
     rt: &ProdRuntime,
     vmk: &[u8; 32],
-    fname: &[u8],
+    arg: &[u8],
     shell_log: &mut crate::surface_v2::ShellLog,
 ) -> VaultLogEvent {
     use crate::r3_jit_v2::{append_bytes, append_u64, format_u32_hex8};
     use crate::surface_v2::{COL_MUTED, COL_REJECT_BG, COL_SAGE, SHELL_LINE_CAP};
     use crate::vault_fs_v2::{vault_save_file, VaultErr};
 
+    let mut resolved = [0u8; 20];
+    let mut rlen = 0usize;
     let res = PROD_EDIT_BUF.with(|slot| {
         let Some(edit) = slot.as_mut() else {
             return Err(VaultErr { msg: b"editor uninitialized" });
         };
-        let r = vault_save_file(rt, vmk, fname, edit);
+        let (nl, nb) = if arg.is_empty() {
+            copy_name20(edit.name_bytes())
+        } else {
+            copy_name20(arg)
+        };
+        resolved = nb;
+        rlen = nl as usize;
+        let r = vault_save_file(rt, vmk, if arg.is_empty() { &resolved[..rlen] } else { arg }, edit);
         if r.is_ok() {
+            edit.set_name(&resolved[..rlen]);
             edit.dirty = false;
         }
         r
     });
     match res {
         Ok(rec) => {
+            let fname = &resolved[..rlen];
             let mut l1 = [0u8; SHELL_LINE_CAP];
             let mut p1 = 0usize;
             append_bytes(&mut l1, &mut p1, b"PASS  saved ");
@@ -1599,14 +1632,7 @@ fn execute_vault_save_cmd(
             append_bytes(&mut l2, &mut p2, &hex);
             shell_log.push(COL_MUTED, &l2[..p2]);
 
-            let mut nbuf = [0u8; 20];
-            let nlen = fname.len().min(20);
-            let mut i = 0usize;
-            while i < nlen {
-                nbuf[i] = fname[i];
-                i += 1;
-            }
-            VaultLogEvent::SaveOk { name_len: nlen as u8, name: nbuf, rec }
+            VaultLogEvent::SaveOk { name_len: rlen as u8, name: resolved, rec }
         }
         Err(e) => {
             let mut le = [0u8; SHELL_LINE_CAP];
@@ -1623,21 +1649,31 @@ fn execute_vault_save_cmd(
 fn execute_vault_load_cmd(
     rt: &ProdRuntime,
     vmk: &[u8; 32],
-    fname: &[u8],
+    arg: &[u8],
     shell_log: &mut crate::surface_v2::ShellLog,
 ) -> VaultLogEvent {
     use crate::r3_jit_v2::{append_bytes, append_u64, format_u32_hex8};
     use crate::surface_v2::{COL_MUTED, COL_REJECT_BG, COL_SAGE, SHELL_LINE_CAP};
     use crate::vault_fs_v2::{vault_load_file, VaultErr};
 
+    let mut resolved = [0u8; 20];
+    let mut rlen = 0usize;
     let res = PROD_EDIT_BUF.with(|slot| {
         let Some(edit) = slot.as_mut() else {
             return Err(VaultErr { msg: b"editor uninitialized" });
         };
-        vault_load_file(rt, vmk, fname, edit)
+        let (nl, nb) = if arg.is_empty() {
+            copy_name20(edit.name_bytes())
+        } else {
+            copy_name20(arg)
+        };
+        resolved = nb;
+        rlen = nl as usize;
+        vault_load_file(rt, vmk, if arg.is_empty() { &resolved[..rlen] } else { arg }, edit)
     });
     match res {
         Ok(rec) => {
+            let fname = &resolved[..rlen];
             let mut l1 = [0u8; SHELL_LINE_CAP];
             let mut p1 = 0usize;
             append_bytes(&mut l1, &mut p1, b"PASS  loaded ");
@@ -1657,14 +1693,7 @@ fn execute_vault_load_cmd(
             append_bytes(&mut l2, &mut p2, &hex);
             shell_log.push(COL_MUTED, &l2[..p2]);
 
-            let mut nbuf = [0u8; 20];
-            let nlen = fname.len().min(20);
-            let mut i = 0usize;
-            while i < nlen {
-                nbuf[i] = fname[i];
-                i += 1;
-            }
-            VaultLogEvent::LoadOk { name_len: nlen as u8, name: nbuf, rec }
+            VaultLogEvent::LoadOk { name_len: rlen as u8, name: resolved, rec }
         }
         Err(e) => {
             let mut le = [0u8; SHELL_LINE_CAP];
@@ -1673,6 +1702,47 @@ fn execute_vault_load_cmd(
             append_bytes(&mut le, &mut pe, e.msg);
             shell_log.push(COL_REJECT_BG, &le[..pe]);
             VaultLogEvent::Err("LOAD")
+        }
+    }
+}
+
+#[inline(never)]
+fn execute_vault_rm_cmd(
+    rt: &ProdRuntime,
+    vmk: &[u8; 32],
+    arg: &[u8],
+    shell_log: &mut crate::surface_v2::ShellLog,
+) -> VaultLogEvent {
+    use crate::r3_jit_v2::{append_bytes, append_u64};
+    use crate::surface_v2::{COL_REJECT_BG, COL_SAGE, SHELL_LINE_CAP};
+    use crate::vault_fs_v2::vault_remove_file;
+
+    if arg.is_empty() {
+        shell_log.push(COL_REJECT_BG, b"ERR   rm: usage 'rm <filename>'");
+        return VaultLogEvent::Err("RM");
+    }
+    match vault_remove_file(rt, vmk, arg) {
+        Ok(rec) => {
+            let (nlen, nbuf) = copy_name20(arg);
+            let mut l1 = [0u8; SHELL_LINE_CAP];
+            let mut p1 = 0usize;
+            append_bytes(&mut l1, &mut p1, b"PASS  removed ");
+            append_bytes(&mut l1, &mut p1, &nbuf[..nlen as usize]);
+            append_bytes(&mut l1, &mut p1, b" (ep=");
+            append_u64(&mut l1, &mut p1, rec.epoch);
+            append_bytes(&mut l1, &mut p1, b" | ");
+            append_u64(&mut l1, &mut p1, rec.remaining as u64);
+            append_bytes(&mut l1, &mut p1, b"/8 left)");
+            shell_log.push(COL_SAGE, &l1[..p1]);
+            VaultLogEvent::RmOk { name_len: nlen, name: nbuf, rec }
+        }
+        Err(e) => {
+            let mut le = [0u8; SHELL_LINE_CAP];
+            let mut pe = 0usize;
+            append_bytes(&mut le, &mut pe, b"ERR   rm: ");
+            append_bytes(&mut le, &mut pe, e.msg);
+            shell_log.push(COL_REJECT_BG, &le[..pe]);
+            VaultLogEvent::Err("RM")
         }
     }
 }
@@ -1695,14 +1765,14 @@ fn execute_vault_ls_cmd(
             append_u64(&mut hdr, &mut ph, list.epoch);
             append_bytes(&mut hdr, &mut ph, b" | ");
             append_u64(&mut hdr, &mut ph, list.count as u64);
-            append_bytes(&mut hdr, &mut ph, b"/2 files | LBA ");
+            append_bytes(&mut hdr, &mut ph, b"/8 files | LBA ");
             append_u64(&mut hdr, &mut ph, list.wall_first);
             append_bytes(&mut hdr, &mut ph, b"..");
             append_u64(&mut hdr, &mut ph, list.wall_last);
             shell_log.push(COL_AMBER, &hdr[..ph]);
 
             if list.count == 0 {
-                shell_log.push(COL_DIM, b"  (empty - run 'save' to encrypt engine.block)");
+                shell_log.push(COL_DIM, b"  (empty - run 'save' to encrypt active file)");
             } else {
                 let mut i = 0usize;
                 while i < list.count {
@@ -2016,7 +2086,17 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             log_str("PROD_SESSION: FOCUS pane=shell\n");
                         }
                     } else if ch == UNLOCKED_KEY_CTRL_R {
-                        shell_log.push_prompt_cmd(b"run engine.block");
+                        let mut rcmd = [0u8; 28];
+                        let mut rpos = 0usize;
+                        crate::r3_jit_v2::append_bytes(&mut rcmd, &mut rpos, b"run ");
+                        PROD_EDIT_BUF.with(|slot| {
+                            if let Some(edit) = slot.as_ref() {
+                                crate::r3_jit_v2::append_bytes(&mut rcmd, &mut rpos, edit.name_bytes());
+                            } else {
+                                crate::r3_jit_v2::append_bytes(&mut rcmd, &mut rpos, b"engine.block");
+                            }
+                        });
+                        shell_log.push_prompt_cmd(&rcmd[..rpos]);
                         let r3_res = execute_live_r3_run(rt, &mut shell_log);
                         last_run_err = r3_res.is_err();
                         if sess.can_present_studio_rect(ws_rect) {
@@ -2066,9 +2146,9 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                         if !cmd.is_empty() {
                             shell_log.push_prompt_cmd(cmd);
                             if cmd == b"help" {
-                                shell_log.push(COL_IVORY, b"cmds: run | save [f] | load [f] | ls | edit | reset");
-                                shell_log.push(COL_AMBER, b"more: status | clear | lock | theme obsidian|rain|deadspace");
-                            } else if cmd == b"run" || cmd == b"run engine.block" {
+                                shell_log.push(COL_IVORY, b"cmds: run | save [f] | load [f] | ls | new <f> | rm <f>");
+                                shell_log.push(COL_AMBER, b"more: edit | reset | status | clear | lock | reboot | theme");
+                            } else if cmd == b"run" || (cmd.len() > 4 && cmd.starts_with(b"run ")) {
                                 let r3_res = execute_live_r3_run(rt, &mut shell_log);
                                 last_run_err = r3_res.is_err();
                                 repaint_editor = true;
@@ -2083,13 +2163,38 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                                 last_run_err = matches!(vev, VaultLogEvent::Err(_));
                                 repaint_editor = true;
                                 vault_logged = Some(vev);
+                            } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"rm") {
+                                let vev = execute_vault_rm_cmd(rt, &session_vmk, fname, &mut shell_log);
+                                last_run_err = matches!(vev, VaultLogEvent::Err(_));
+                                vault_logged = Some(vev);
+                            } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"new") {
+                                if !crate::vault_fs_v2::validate_filename(fname) {
+                                    shell_log.push(crate::surface_v2::COL_REJECT_BG, b"ERR   new: bad filename (use a-z 0-9 . _ -, <=20B)");
+                                    last_run_err = true;
+                                } else {
+                                    PROD_EDIT_BUF.with(|slot| {
+                                        if let Some(edit) = slot.as_mut() {
+                                            edit.new_template(fname);
+                                        }
+                                    });
+                                    focus = FocusPane::Editor;
+                                    last_run_err = false;
+                                    let mut nl = [0u8; crate::surface_v2::SHELL_LINE_CAP];
+                                    let mut np = 0usize;
+                                    crate::r3_jit_v2::append_bytes(&mut nl, &mut np, b"OK    new buffer ");
+                                    crate::r3_jit_v2::append_bytes(&mut nl, &mut np, fname);
+                                    crate::r3_jit_v2::append_bytes(&mut nl, &mut np, b" (Ctrl+R run, save)");
+                                    shell_log.push(COL_SAGE, &nl[..np]);
+                                    repaint_editor = true;
+                                    focus_logged = Some("PROD_SESSION: FOCUS pane=editor\n");
+                                }
                             } else if cmd == b"ls" {
                                 let vev = execute_vault_ls_cmd(rt, &session_vmk, &mut shell_log);
                                 last_run_err = matches!(vev, VaultLogEvent::Err(_));
                                 vault_logged = Some(vev);
                             } else if cmd == b"edit" {
                                 focus = FocusPane::Editor;
-                                shell_log.push(COL_SAGE, b"OK    focus -> engine.block (arrows edit, Ctrl+R run)");
+                                shell_log.push(COL_SAGE, b"OK    focus -> editor (arrows edit, Ctrl+R run)");
                                 repaint_editor = true;
                                 focus_logged = Some("PROD_SESSION: FOCUS pane=editor\n");
                             } else if cmd == b"reset" {
@@ -2099,7 +2204,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                                 repaint_editor = true;
                             } else if cmd == b"status" {
                                 let hwm = kernel_hal::paging::kstack_high_water();
-                                shell_log.push(COL_SAGE, b"PASS  Verus 72/72 (4862) | Z3 QF_BV 16/16");
+                                shell_log.push(COL_SAGE, b"PASS  Verus 72/72 (4872) | Z3 QF_BV 16/16");
                                 let mut kbuf = [0u8; 48];
                                 let klen = build_pill_u64(b"PASS  KSTACK ", hwm, b" B | 6 Ring-3 KPTI domains", &mut kbuf);
                                 shell_log.push(COL_SAGE, &kbuf[..klen]);

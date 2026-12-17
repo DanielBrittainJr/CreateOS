@@ -670,6 +670,160 @@ pub proof fn theorem_powercut_recovery_monotonic(
 {
 }
 
+// ===========================================================================
+// 3. Phase 8E Multi-Block CoW File Vault (`8` Slots x `2` CoW Banks = `16` 4 KiB Pages)
+// ===========================================================================
+
+/// Canonical 20-page LBA layout inside `[wall.first_lba ..= wall.last_lba]`:
+///   - Page `0`: `SB_A` (`VaultSuperblock`)
+///   - Page `1`: `SB_B` (`VaultSuperblock`)
+///   - Page `2`: `DIR_0` (Encrypted 8-slot Directory Index bank 0, authenticated by `sb.root_tag`)
+///   - Page `3`: `DIR_1` (Encrypted 8-slot Directory Index bank 1, authenticated by `sb.root_tag`)
+///   - Pages `4 + 2*slot + bank` (`slot in 0..8`, `bank in 0..2`): 16 dedicated `4 KiB` encrypted
+///     file data pages, each authenticated by its directory entry's `file_tag` + canonical `VaultAad`!
+pub const VAULT_MAX_FILE_SLOTS: usize = 8;
+pub const VAULT_META_PAGES: u64 = 4u64;
+pub const VAULT_TOTAL_PAGES: u64 = 20u64;
+
+pub open spec fn file_slot_page_index(slot: usize, bank: u8) -> u64 {
+    (VAULT_META_PAGES + (slot as u64) * 2u64 + (bank as u64)) as u64
+}
+
+pub open spec fn file_slot_lba_spec(first_lba: u64, nlb4k: u64, slot: usize, bank: u8) -> u64 {
+    (first_lba + file_slot_page_index(slot, bank) * nlb4k) as u64
+}
+
+/// Gate-8-total multi-block file slot LBA resolver: proves the target `4 KiB` page lies strictly
+/// inside `LbaWall` AND strictly past `SB_A`, `SB_B`, `DIR_0`, and `DIR_1`!
+pub fn compute_file_slot_lba(wall: &LbaWall, slot: usize, bank: u8) -> (res: Option<u64>)
+    ensures
+        res.is_some() ==> ({
+            let lba = res.unwrap();
+            let nlb: u64 = if wall.sector_bytes_spec() == 512u32 { 8u64 } else { 1u64 };
+            &&& slot < VAULT_MAX_FILE_SLOTS
+            &&& bank <= 1u8
+            &&& lba == file_slot_lba_spec(wall.first_lba_spec(), nlb, slot, bank)
+            &&& lba >= wall.first_lba_spec() + VAULT_META_PAGES * nlb
+            &&& (lba as int) + (nlb as int) - 1 <= (wall.last_lba_spec() as int)
+            &&& lba != sb_lba_spec(wall.first_lba_spec(), nlb, true)
+            &&& lba != sb_lba_spec(wall.first_lba_spec(), nlb, false)
+            &&& lba != data_lba_spec(wall.first_lba_spec(), nlb, 0u8)
+            &&& lba != data_lba_spec(wall.first_lba_spec(), nlb, 1u8)
+        }),
+{
+    if slot >= VAULT_MAX_FILE_SLOTS || bank > 1u8 {
+        return None;
+    }
+    let sb_bytes = wall.sector_bytes();
+    let nlb_4k: u16 = if sb_bytes == 512u32 { 8u16 } else { 1u16 };
+    let step: u64 = nlb_4k as u64;
+    let base = wall.first_lba();
+    if base > u64::MAX - VAULT_TOTAL_PAGES * step {
+        return None;
+    }
+    let page_idx: u64 = VAULT_META_PAGES + (slot as u64) * 2u64 + (bank as u64);
+    proof {
+        assert(page_idx >= VAULT_META_PAGES && page_idx < VAULT_TOTAL_PAGES);
+        assert(step == 1u64 || step == 8u64);
+        assert(page_idx * step <= VAULT_TOTAL_PAGES * step && page_idx * step >= VAULT_META_PAGES * step) by (nonlinear_arith)
+            requires page_idx >= VAULT_META_PAGES, page_idx < VAULT_TOTAL_PAGES, step >= 1u64, step <= 8u64;
+    }
+    let lba = base + page_idx * step;
+    if !wall.check_write_range(lba, nlb_4k) {
+        return None;
+    }
+    Some(lba)
+}
+
+/// Gate-8-total strictly monotonic pair of AEAD nonce counters (`file_nonce < dir_nonce`),
+/// guaranteeing a single CoW `save` transaction NEVER reuses a ChaCha20-Poly1305 nonce!
+pub fn allocate_two_nonces(prev_ctr: u64) -> (res: Option<(u64, u64)>)
+    ensures
+        res.is_some() ==> ({
+            let (n1, n2) = res.unwrap();
+            &&& prev_ctr < n1
+            &&& n1 < n2
+            &&& n1 == prev_ctr + 1u64
+            &&& n2 == prev_ctr + 2u64
+        }),
+{
+    if prev_ctr >= u64::MAX - 1u64 {
+        return None;
+    }
+    Some((prev_ctr + 1u64, prev_ctr + 2u64))
+}
+
+/// Top-Level Theorem 3 (Pairwise Multi-Block Disjointness):
+/// Any two distinct `(slot, bank)` encrypted file pages occupy strictly non-overlapping `4 KiB`
+/// LBA intervals AND are strictly disjoint from `SB_A`, `SB_B`, `DIR_0`, and `DIR_1`!
+pub proof fn theorem_file_slots_pairwise_disjoint(
+    first_lba: u64,
+    nlb4k: u64,
+    s1: usize,
+    b1: u8,
+    s2: usize,
+    b2: u8,
+)
+    requires
+        nlb4k == 1u64 || nlb4k == 8u64,
+        first_lba <= u64::MAX - VAULT_TOTAL_PAGES * nlb4k,
+        s1 < VAULT_MAX_FILE_SLOTS,
+        s2 < VAULT_MAX_FILE_SLOTS,
+        b1 <= 1u8,
+        b2 <= 1u8,
+        s1 != s2 || b1 != b2,
+    ensures
+        ({
+            let l1 = file_slot_lba_spec(first_lba, nlb4k, s1, b1);
+            let l2 = file_slot_lba_spec(first_lba, nlb4k, s2, b2);
+            &&& (l1 + nlb4k <= l2 || l2 + nlb4k <= l1)
+            &&& l1 >= first_lba + 4u64 * nlb4k
+            &&& l2 >= first_lba + 4u64 * nlb4k
+        }),
+{
+    let p1 = file_slot_page_index(s1, b1);
+    let p2 = file_slot_page_index(s2, b2);
+    assert(p1 != p2);
+    assert(p1 >= 4u64 && p1 < VAULT_TOTAL_PAGES);
+    assert(p2 >= 4u64 && p2 < VAULT_TOTAL_PAGES);
+    if p1 < p2 {
+        assert(p1 + 1u64 <= p2);
+        assert(p1 * nlb4k + nlb4k <= p2 * nlb4k) by (nonlinear_arith)
+            requires p1 + 1u64 <= p2, nlb4k >= 1u64;
+    } else {
+        assert(p2 + 1u64 <= p1);
+        assert(p2 * nlb4k + nlb4k <= p1 * nlb4k) by (nonlinear_arith)
+            requires p2 + 1u64 <= p1, nlb4k >= 1u64;
+    }
+}
+
+/// Top-Level Theorem 4 (Per-File CoW Non-Overwrite):
+/// Updating file `slot` into its inactive bank (`1 - old_bank`) NEVER overlaps its active bank
+/// `(slot, old_bank)` and NEVER touches any metadata page!
+pub proof fn theorem_file_cow_preserves_active_bank(
+    first_lba: u64,
+    nlb4k: u64,
+    slot: usize,
+    old_bank: u8,
+)
+    requires
+        nlb4k == 1u64 || nlb4k == 8u64,
+        first_lba <= u64::MAX - VAULT_TOTAL_PAGES * nlb4k,
+        slot < VAULT_MAX_FILE_SLOTS,
+        old_bank <= 1u8,
+    ensures
+        ({
+            let new_bank: u8 = if old_bank == 0u8 { 1u8 } else { 0u8 };
+            let old_lba = file_slot_lba_spec(first_lba, nlb4k, slot, old_bank);
+            let new_lba = file_slot_lba_spec(first_lba, nlb4k, slot, new_bank);
+            &&& (old_lba + nlb4k <= new_lba || new_lba + nlb4k <= old_lba)
+            &&& new_lba >= first_lba + 4u64 * nlb4k
+        }),
+{
+    let new_bank: u8 = if old_bank == 0u8 { 1u8 } else { 0u8 };
+    theorem_file_slots_pairwise_disjoint(first_lba, nlb4k, slot, old_bank, slot, new_bank);
+}
+
 pub proof fn lemma_nvme_rw_walled_non_vacuous()
     ensures !allowed_nvm_opcode(0x80u16) && !allowed_nvm_opcode(0x84u16) && !allowed_nvm_opcode(0x09u16),
 {

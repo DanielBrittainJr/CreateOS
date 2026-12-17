@@ -959,7 +959,7 @@ const CANARIES: [Canary; 112] = [
     },
     Canary {
         name: "P14A-N2", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20"], scope: None,
-        target: "find_dir_slot_by_name_pure", diagnostic: "invariant not satisfied", auxiliary: 1,
+        target: "find_dir_slot_by_name_pure", diagnostic: "invariant not satisfied", auxiliary: 2,
         edits: &[("find_dir_slot_by_name_pure", "dir_page[base] == 1u8 &&", "")],
     },
 ];
@@ -3894,6 +3894,274 @@ fn run_temp_tests(
             return Err("FAIL [G5c-N33 Micro-asmrefine]: weakened NULL page Present check in sweep_kernel_cr3_common was NOT caught by Z3!".into());
         }
         println!("  PASS [Micro-asmrefine G5c-N30/N31/N32/N33] Z3 QF_BV proved Phase 13B silicon-seal controls unsat and rejected CFIS=1 bypass, pre-VT-d BME=1, half-unmapped ECAM, & weakened NULL-guard check.");
+
+        // Phase 14B Z3 `QF_BV` `Micro-asmrefine` positive + negative controls (`G5c-N34`, `G5c-N35`, `G5c-N36`, `G5c-N37`, `G5c-N38`)!
+        let mref_p14b_map = concat!(
+            "Preferred load address is 0000000140000000\n",
+            " 0001:00001000       hal_explicit_zero          0000000140001000 f\n",
+            " 0001:00001100       hal_scrub_stack_below      0000000140001100 f\n",
+            " 0001:00001200       ct_eq_32                   0000000140001200 f\n",
+            " 0001:00001300       ct_eq_16                   0000000140001300 f\n",
+            " 0001:00004000       _RNvCs0_10hw_seal_v227compute_gop_split_plan_pure 0000000140004000 f\n",
+            " 0001:00004010       _RNvNtCs0_10kernel_hal6paging19encode_link_or_halt 0000000140004010 f\n",
+            " 0001:00004020       _RNvNtCs0_10kernel_hal6paging10fill_pd_2m 0000000140004020 f\n",
+            " 0001:00004030       _RNvNtCs0_10kernel_hal6paging20split_ranges_or_halt 0000000140004030 f\n",
+            " 0001:00004040       _RNvNtCs0_10kernel_hal6paging21write_4k_leaf_or_halt 0000000140004040 f\n",
+            " 0001:00004050       _RNvNtCs0_10kernel_hal6paging14unmap_4k_range 0000000140004050 f\n",
+            " 0001:00004060       _RNvNtCs0_10kernel_hal6paging15ensure_split_pt 0000000140004060 f\n",
+            " 0001:00004070       _RNvNtCs0_10kernel_hal6paging21write_4k_leaves_slice 0000000140004070 f\n",
+            " 0001:00004080       _RNvNtCs0_10kernel_hal6paging27audit_cap_pt_critical_pages 0000000140004080 f\n",
+            " 0001:00004090       _RNvNtCs0_10kernel_hal6paging18audit_leaf_or_halt 0000000140004090 f\n",
+            " 0001:000040a0       _RNvCs0_10hw_seal_v233validate_stack_below_low_gib_pure 00000001400040a0 f\n",
+            " 0001:000040b0       _RNvNtCs0_10kernel_hal3cpu10fatal_halt 00000001400040b0 f\n",
+            " 0001:000040c0       _RNvNtCs0_10kernel_hal3pci33early_clear_pci_bme_with_readback 00000001400040c0 f\n",
+            " 0001:000040d0       _RNvCs0_10hw_seal_v224admit_dmar_topology_pure 00000001400040d0 f\n",
+            " 0001:000040e0       _RNvNtCs0_10kernel_hal5iommu14vtd_zero_pages 00000001400040e0 f\n",
+            " 0001:000040f0       _RNvNtCs0_10kernel_hal5iommu17vtd_clflush_pages 00000001400040f0 f\n",
+            " 0001:00004100       _RNvCs0_10hw_seal_v226select_igpu_drhd_base_pure 0000000140004100 f\n",
+            " 0001:00004110       _RNvCs0_10hw_seal_v219vtd_caps_parse_pure 0000000140004110 f\n",
+            " 0001:00004120       _RNvCs0_10hw_seal_v228decide_nvme_drhd_target_pure 0000000140004120 f\n",
+            " 0001:00004130       _RNvNtCs0_10kernel_hal5iommu14seal_vtd_drhds 0000000140004130 f\n",
+            " 0001:00004140       _RNvCs0_11pci_seal_v230validate_vtd_seal_summary_pure 0000000140004140 f\n",
+            " 0001:00004150       _RNvNtCs0_10kernel_hal5iommu26vtd_seal_ro_and_unmap_dmar 0000000140004150 f\n",
+            " 0001:00004160       _RNvNtCs0_10kernel_hal5iommu17vtd_ro_page_addrs 0000000140004160 f\n",
+            " 0001:00004170       _RNvCs0_10hw_seal_v227compute_nvme_slpt_plan_pure 0000000140004170 f\n",
+            " 0001:00004180       _RNvCs0_10hw_seal_v226vtd_aligned_4k_or_tag_pure 0000000140004180 f\n",
+            " 0001:00004190       _RNvCs0_10hw_seal_v222vtd_context_entry_pure 0000000140004190 f\n",
+            " 0001:000041a0       _RNvCs0_10hw_seal_v223vtd_nvme_slpt_link_pure 00000001400041a0 f\n",
+            " 0001:000041b0       _RNvCs0_10hw_seal_v223is_nvme_l1_wo_slot_pure 00000001400041b0 f\n",
+            " 0001:000041c0       _RNvCs0_10hw_seal_v221vtd_nvme_l1_leaf_pure 00000001400041c0 f\n",
+            " 0001:000041d0       _RNvCs0_10hw_seal_v226vtd_nvme_slpt_leaf_2m_pure 00000001400041d0 f\n",
+            " 0001:000041e0       _RNvCs0_10hw_seal_v229vtd_requester_pair_audit_pure 00000001400041e0 f\n",
+            " 0001:000041f0       _RNvCs0_10hw_seal_v224vtd_nvme_audit_link_pure 00000001400041f0 f\n",
+            " 0001:00004200       _RNvCs0_10hw_seal_v224vtd_nvme_audit_leaf_pure 0000000140004200 f\n",
+            " 0001:00004210       _RNvNtCs0_4core6option13unwrap_failed 0000000140004210 f\n",
+            " 0001:00004220       _RNvNtCs0_10kernel_hal5iommu28vtd_encode_slpt_link_or_halt 0000000140004220 f\n",
+            " 0001:00004230       _RNvCs0_10hw_seal_v227align_2m_range_checked_pure 0000000140004230 f\n",
+            " 0001:00004240       _RNvNtCs0_10kernel_hal5iommu27check_igpu_range_exclusions 0000000140004240 f\n",
+            " 0001:00004250       _RNvNtCs0_10kernel_hal5iommu19map_igpu_slpt_range 0000000140004250 f\n",
+            " 0001:00004260       _RNvCs0_10hw_seal_v226validate_igpu_rmrr_2m_pure 0000000140004260 f\n",
+            " 0001:00004270       _RNvNtCs0_10kernel_hal4uefi22is_uefi_reserved_range 0000000140004270 f\n",
+            " 0001:00004280       _RNvCs0_10hw_seal_v224pci_legacy_cap_step_pure 0000000140004280 f\n",
+            " 0001:00004290       _RNvNtCs0_10kernel_hal3pci13clear_checked 0000000140004290 f\n",
+            " 0001:000042a0       _RNvCs0_10hw_seal_v221pci_ext_cap_step_pure 00000001400042a0 f\n",
+            " 0001:00006000       _RNvNtCs0_10kernel_hal6paging24setup_m2b_paging_and_pat 0000000140006000 f\n",
+            " 0001:00006200       _RNvNtCs0_10kernel_hal5iommu34seal_intel_vtd_and_unmap_dmar_into 0000000140006200 f\n",
+            " 0001:00006400       _RNvNtCs0_10kernel_hal5iommu11nvme_tables 0000000140006400 f\n",
+            " 0001:00006600       _RNvNtCs0_10kernel_hal5iommu25build_and_audit_igpu_slpt 0000000140006600 f\n",
+            " 0001:00006800       _RNvNtCs0_10kernel_hal3pci13pci_walk_caps 0000000140006800 f\n",
+            " 0001:00006a00       end_sentinel               0000000140006a00 f\n",
+        );
+        let mref_p14b_full = format!(
+            "{mref_clean_disasm}\
+              140006000: 0f 20 e0\tmov\trax, cr4\n\
+              140006003: 48 25 7f ff ff ff\tand\trax, -0x81\n\
+              140006009: 0f 22 e0\tmov\tcr4, rax\n\
+              14000600c: 0f 09\twbinvd\n\
+              14000600e: 0f 09\twbinvd\n\
+              140006010: b9 77 02 00 00\tmov\tecx, 0x277\n\
+              140006015: b8 06 01 07 00\tmov\teax, 0x70106\n\
+              14000601a: ba 06 04 07 00\tmov\tedx, 0x70406\n\
+              14000601f: 0f 30\twrmsr\n\
+              140006021: 0f 09\twbinvd\n\
+              140006023: 0f 09\twbinvd\n\
+              140006025: 0f 32\trdmsr\n\
+              140006027: 48 b9 06 01 07 00 06 04 07 00\tmovabs\trcx, 0x7040600070106\n\
+              140006031: 41 b9 24 00 00 00\tmov\tr9d, 0x24\n\
+              140006037: e8 00 00 00 00\tcall\t0x140004000\n\
+              14000603c: 48 83 fe 24\tcmp\trsi, 0x24\n\
+              140006040: 41 bc 00 00 d4 fe\tmov\tr12d, 0xfed40000\n\
+              140006046: 48 c7 84 24 50 01 00 00 00 50 00 00\tmov\tqword ptr [rsp + 0x150], 0x5000\n\
+              140006052: b2 02\tmov\tdl, 0x2\n\
+              140006054: 41 b0 02\tmov\tr8b, 0x2\n\
+              140006057: e8 00 00 00 00\tcall\t0x140004040\n\
+              14000605c: e8 00 00 00 00\tcall\t0x140004060\n\
+              140006061: 48 c7 02 00 00 00 00\tmov\tqword ptr [rdx], 0x0\n\
+              140006068: e8 00 00 00 00\tcall\t0x140004070\n\
+              14000606d: e8 00 00 00 00\tcall\t0x140004080\n\
+              140006072: 81 e1 81 00 00 00\tand\tecx, 0x81\n\
+              140006078: 41 81 e0 81 00 00 00\tand\tr8d, 0x81\n\
+              14000607f: 81 e2 81 00 00 00\tand\tedx, 0x81\n\
+              140006085: 81 e1 81 00 00 00\tand\tecx, 0x81\n\
+              14000608b: 81 e1 81 00 00 00\tand\tecx, 0x81\n\
+              140006091: 49 81 fd 00 02 00 00\tcmp\tr13, 0x200\n\
+              140006098: 48 81 fb 00 02 00 00\tcmp\trbx, 0x200\n\
+              14000609f: 49 81 ff 00 02 00 00\tcmp\tr15, 0x200\n\
+              1400060a6: e8 00 00 00 00\tcall\t0x140004090\n\
+              1400060ab: e8 00 00 00 00\tcall\t0x140004090\n\
+              1400060b0: ba 24 00 00 00\tmov\tedx, 0x24\n\
+              1400060b5: e8 00 00 00 00\tcall\t0x1400040a0\n\
+              1400060ba: 0f 20 e0\tmov\trax, cr4\n\
+              1400060bd: 48 25 7f ff ff ff\tand\trax, -0x81\n\
+              1400060c3: 0f 22 e0\tmov\tcr4, rax\n\
+              1400060c6: 0f 22 d8\tmov\tcr3, rax\n\
+              1400060c9: 0f 20 c0\tmov\trax, cr0\n\
+              1400060cc: 48 0d 00 00 01 00\tor\trax, 0x10000\n\
+              1400060d2: 0f 22 c0\tmov\tcr0, rax\n\
+              1400060d5: a9 00 00 01 00\ttest\teax, 0x10000\n\
+              1400060da: b9 80 00 00 c0\tmov\tecx, 0xc0000080\n\
+              1400060df: 0f 32\trdmsr\n\
+              1400060e1: a9 00 08 00 00\ttest\teax, 0x800\n\
+              1400060e6: c3\tret\n\
+              1400060e7: e8 00 00 00 00\tcall\t0x1400040b0\n\
+              1400060ec: 0f 0b\tud2\n\
+              140006200: e8 00 00 00 00\tcall\t0x1400040c0\n\
+              140006205: e8 00 00 00 00\tcall\t0x1400040d0\n\
+              14000620a: ba 02 00 00 00\tmov\tedx, 0x2\n\
+              14000620f: e8 00 00 00 00\tcall\t0x1400040e0\n\
+              140006214: 48 83 3c c6 00\tcmp\tqword ptr [rsi + 8*rax], 0x0\n\
+              140006219: 49 83 3c c7 00\tcmp\tqword ptr [r15 + 8*rax], 0x0\n\
+              14000621e: 48 83 7c c6 08 00\tcmp\tqword ptr [rsi + 8*rax + 0x8], 0x0\n\
+              140006224: 49 83 7c c7 08 00\tcmp\tqword ptr [r15 + 8*rax + 0x8], 0x0\n\
+              14000622a: 48 3d 00 02 00 00\tcmp\trax, 0x200\n\
+              140006230: ba 02 00 00 00\tmov\tedx, 0x2\n\
+              140006235: e8 00 00 00 00\tcall\t0x1400040f0\n\
+              14000623a: e8 00 00 00 00\tcall\t0x140006600\n\
+              14000623f: e8 00 00 00 00\tcall\t0x140006400\n\
+              140006244: e8 00 00 00 00\tcall\t0x140004130\n\
+              140006249: e8 00 00 00 00\tcall\t0x140004140\n\
+              14000624e: c7 46 34 7f 00 00 00\tmov\tdword ptr [rsi + 0x34], 0x7f\n\
+              140006255: 48 3d 80 c3 c9 01\tcmp\trax, 0x1c9c380\n\
+              14000625b: 40 f6 c7 7f\ttest\tdil, 0x7f\n\
+              14000625f: e8 00 00 00 00\tcall\t0x140004150\n\
+              140006264: c3\tret\n\
+              140006265: e8 00 00 00 00\tcall\t0x1400040b0\n\
+              14000626a: 0f 0b\tud2\n\
+              140006400: e8 00 00 00 00\tcall\t0x140004160\n\
+              140006405: ba 07 00 00 00\tmov\tedx, 0x7\n\
+              14000640a: e8 00 00 00 00\tcall\t0x1400040e0\n\
+              14000640f: e8 00 00 00 00\tcall\t0x140004170\n\
+              140006414: ba 01 00 00 00\tmov\tedx, 0x1\n\
+              140006419: e8 00 00 00 00\tcall\t0x140004180\n\
+              14000641e: 66 41 b8 02 00\tmov\tr8w, 0x2\n\
+              140006423: e8 00 00 00 00\tcall\t0x140004190\n\
+              140006428: e8 00 00 00 00\tcall\t0x1400041a0\n\
+              14000642d: e8 00 00 00 00\tcall\t0x1400041a0\n\
+              140006432: e8 00 00 00 00\tcall\t0x1400041b0\n\
+              140006437: e8 00 00 00 00\tcall\t0x1400041c0\n\
+              14000643c: 48 83 fe 15\tcmp\trsi, 0x15\n\
+              140006440: e8 00 00 00 00\tcall\t0x1400041d0\n\
+              140006445: 66 c7 44 24 48 02 00\tmov\tword ptr [rsp + 0x48], 0x2\n\
+              14000644c: e8 00 00 00 00\tcall\t0x1400041e0\n\
+              140006451: 49 81 ff 00 01 00 00\tcmp\tr15, 0x100\n\
+              140006458: e8 00 00 00 00\tcall\t0x1400041f0\n\
+              14000645d: e8 00 00 00 00\tcall\t0x1400041f0\n\
+              140006462: e8 00 00 00 00\tcall\t0x140004200\n\
+              140006467: e8 00 00 00 00\tcall\t0x140004200\n\
+              14000646c: 48 81 fd 00 02 00 00\tcmp\trbp, 0x200\n\
+              140006473: ba 07 00 00 00\tmov\tedx, 0x7\n\
+              140006478: e8 00 00 00 00\tcall\t0x1400040f0\n\
+              14000647d: 0f ae f0\tmfence\n\
+              140006480: b8 01 00 00 00\tmov\teax, 0x1\n\
+              140006485: c3\tret\n\
+              140006486: e8 00 00 00 00\tcall\t0x140004210\n\
+              14000648b: 0f 0b\tud2\n\
+              140006600: 48 81 e9 00 00 01 00\tsub\trcx, 0x10000\n\
+              140006607: 48 05 00 00 01 00\tadd\trax, 0x10000\n\
+              14000660d: e8 00 00 00 00\tcall\t0x140004160\n\
+              140006612: ba 08 00 00 00\tmov\tedx, 0x8\n\
+              140006617: e8 00 00 00 00\tcall\t0x1400040e0\n\
+              14000661c: 49 81 e4 00 f0 ff ff\tand\tr12, -0x1000\n\
+              140006623: e8 00 00 00 00\tcall\t0x140004230\n\
+              140006628: e8 00 00 00 00\tcall\t0x140004240\n\
+              14000662d: 45 31 c0\txor\tr8d, r8d\n\
+              140006630: e8 00 00 00 00\tcall\t0x140004250\n\
+              140006635: e8 00 00 00 00\tcall\t0x140004260\n\
+              14000663a: e8 00 00 00 00\tcall\t0x140004270\n\
+              14000663f: e8 00 00 00 00\tcall\t0x140004240\n\
+              140006644: 41 b0 01\tmov\tr8b, 0x1\n\
+              140006647: e8 00 00 00 00\tcall\t0x140004250\n\
+              14000664c: ba 01 00 00 00\tmov\tedx, 0x1\n\
+              140006651: e8 00 00 00 00\tcall\t0x140004180\n\
+              140006656: 66 41 b8 01 00\tmov\tr8w, 0x1\n\
+              14000665b: e8 00 00 00 00\tcall\t0x140004190\n\
+              140006660: 66 c7 44 24 48 01 00\tmov\tword ptr [rsp + 0x48], 0x1\n\
+              140006667: 31 d2\txor\tedx, edx\n\
+              140006669: 41 b0 10\tmov\tr8b, 0x10\n\
+              14000666c: e8 00 00 00 00\tcall\t0x1400041e0\n\
+              140006671: 49 81 ff 00 01 00 00\tcmp\tr15, 0x100\n\
+              140006678: ba 08 00 00 00\tmov\tedx, 0x8\n\
+              14000667d: e8 00 00 00 00\tcall\t0x1400040f0\n\
+              140006682: c3\tret\n\
+              140006683: e8 00 00 00 00\tcall\t0x1400040b0\n\
+              140006688: 0f 0b\tud2\n\
+              140006800: a8 10\ttest\tal, 0x10\n\
+              140006802: 41 83 e4 fc\tand\tr12d, -0x4\n\
+              140006806: 41 83 f8 11\tcmp\tr8d, 0x11\n\
+              14000680a: b9 20 00 03 00\tmov\tecx, 0x30020\n\
+              14000680f: 44 0f a3 c1\tbt\tecx, r8d\n\
+              140006813: e8 00 00 00 00\tcall\t0x140004280\n\
+              140006818: 66 41 85 44 1c 02\ttest\tword ptr [r12 + rbx + 0x2], ax\n\
+              14000681e: e8 00 00 00 00\tcall\t0x140004290\n\
+              140006823: 66 ba 07 00\tmov\tdx, 0x7\n\
+              140006827: e8 00 00 00 00\tcall\t0x140004290\n\
+              14000682c: 83 ff 2f\tcmp\tedi, 0x2f\n\
+              14000682f: 41 be 00 01 00 00\tmov\tr14d, 0x100\n\
+              140006835: 41 f6 c6 03\ttest\tr14b, 0x3\n\
+              140006839: 83 fd 2f\tcmp\tebp, 0x2f\n\
+              14000683c: e8 00 00 00 00\tcall\t0x1400042a0\n\
+              140006841: 41 f7 d1\tnot\tr9d\n\
+              140006844: 45 21 c8\tand\tr8d, r9d\n\
+              140006847: 66 44 89 04 0a\tmov\tword ptr [rdx + rcx], r8w\n\
+              14000684c: 41 83 f8 0f\tcmp\tr8d, 0xf\n\
+              140006850: 41 83 f8 13\tcmp\tr8d, 0x13\n\
+              140006854: 41 83 f8 1b\tcmp\tr8d, 0x1b\n\
+              140006858: 66 85 04 0a\ttest\tword ptr [rdx + rcx], ax\n\
+              14000685c: 48 81 f9 f9 0e 00 00\tcmp\trcx, 0xef9\n\
+              140006863: 83 fd 30\tcmp\tebp, 0x30\n\
+              140006866: c3\tret\n"
+        );
+        let p14b_rep = verify_micro_asmrefine_str(z3_path, &mref_p14b_full, mref_p14b_map, false)
+            .map_err(|e| format!("FAIL [Phase 14B Micro-asmrefine clean control]: {e}"))?;
+        if !p14b_rep.setup_paging_proved
+            || !p14b_rep.seal_vtd_dmar_proved
+            || !p14b_rep.nvme_tables_proved
+            || !p14b_rep.igpu_slpt_proved
+            || !p14b_rep.pci_walk_caps_proved
+        {
+            return Err(format!("FAIL [Phase 14B Micro-asmrefine clean flags]: {p14b_rep:?}"));
+        }
+        // G5c-N34: Dropping CR0.WP (`0x10000` -> `0x0`) in `setup_m2b_paging_and_pat` MUST be caught by Z3 (`sat`)!
+        let mref_n34 = mref_p14b_full.replace(
+            "1400060cc: 48 0d 00 00 01 00\tor\trax, 0x10000\n",
+            "1400060cc: 48 0d 00 00 00 00\tor\trax, 0x0\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n34, mref_p14b_map, false).is_ok() {
+            return Err("FAIL [G5c-N34 Micro-asmrefine]: dropped CR0.WP in setup_m2b_paging_and_pat was NOT caught by Z3!".into());
+        }
+        // G5c-N35: Ignoring post-seal VT-d FSTS fault check (`0x7f` -> `0x0`) in `seal_intel_vtd_and_unmap_dmar_into` MUST be caught by Z3 (`sat`)!
+        let mref_n35 = mref_p14b_full.replace(
+            "14000625b: 40 f6 c7 7f\ttest\tdil, 0x7f\n",
+            "14000625b: 40 f6 c7 00\ttest\tdil, 0x0\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n35, mref_p14b_map, false).is_ok() {
+            return Err("FAIL [G5c-N35 Micro-asmrefine]: dropped post-seal FSTS fault check in seal_intel_vtd_and_unmap_dmar_into was NOT caught by Z3!".into());
+        }
+        // G5c-N36: Truncating 256-slot requester audit (`0x100` -> `0x80`) in `nvme_tables` MUST be caught by Z3 (`sat`)!
+        let mref_n36 = mref_p14b_full.replace(
+            "140006451: 49 81 ff 00 01 00 00\tcmp\tr15, 0x100\n",
+            "140006451: 49 81 ff 80 00 00 00\tcmp\tr15, 0x80\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n36, mref_p14b_map, false).is_ok() {
+            return Err("FAIL [G5c-N36 Micro-asmrefine]: half-audited 128-slot context table in nvme_tables was NOT caught by Z3!".into());
+        }
+        // G5c-N37: Making iGPU framebuffer DMA-writable (`xor r8d, r8d` -> `mov r8b, 0x1`) in `build_and_audit_igpu_slpt` MUST be caught by Z3 (`sat`)!
+        let mref_n37 = mref_p14b_full.replace(
+            "14000662d: 45 31 c0\txor\tr8d, r8d\n",
+            "14000662d: 41 b0 01\tmov\tr8b, 0x1\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n37, mref_p14b_map, false).is_ok() {
+            return Err("FAIL [G5c-N37 Micro-asmrefine]: writable iGPU framebuffer in build_and_audit_igpu_slpt was NOT caught by Z3!".into());
+        }
+        // G5c-N38: Dropping MSI-X bit 17 (`0x30020` -> `0x10020`) in `pci_walk_caps` MUST be caught by Z3 (`sat`)!
+        let mref_n38 = mref_p14b_full.replace(
+            "14000680a: b9 20 00 03 00\tmov\tecx, 0x30020\n",
+            "14000680a: b9 20 00 01 00\tmov\tecx, 0x10020\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n38, mref_p14b_map, false).is_ok() {
+            return Err("FAIL [G5c-N38 Micro-asmrefine]: dropped MSI-X capability check in pci_walk_caps was NOT caught by Z3!".into());
+        }
+        println!("  PASS [Micro-asmrefine G5c-N34/N35/N36/N37/N38] Z3 QF_BV proved Phase 14B paging/VT-d/PCI controls unsat and rejected dropped CR0.WP, ignored FSTS fault, half-audited NVMe context, writable iGPU FB, & dropped MSI-X cap.");
 
         // Real .efi compilation for Gate 5 SSE plant & Gate 6 .pdata ceiling plant
         let efi_src = tdir.join("efi_test.rs");

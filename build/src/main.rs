@@ -2417,13 +2417,18 @@ fn run_pipeline_inner(
         && verify_asmref.early_pci_bme_proved
         && verify_asmref.seal_pci_ecam_proved
         && verify_asmref.sweep_cr3_proved
-        && verify_asmref.total_proved_fns == 12;
+        && verify_asmref.setup_paging_proved
+        && verify_asmref.seal_vtd_dmar_proved
+        && verify_asmref.nvme_tables_proved
+        && verify_asmref.igpu_slpt_proved
+        && verify_asmref.pci_walk_caps_proved
+        && verify_asmref.total_proved_fns == 17;
     run_gated(&mut supplemental, verify_asmref_ok)?;
     if !verify_asmref_ok {
         return Err(format!("FAIL Verify Micro-asmrefine: {verify_asmref:?}"));
     }
     println!(
-        "PASS [Micro-asmrefine verify] Z3 QF_BV unsat ({}/12 fns, {} insns, {}B): ct_eq_32={}, explicit_zero={}, scrub_stack={} ({}B), scrub_all={}, scrub_now={}, verify_pass={}, apply_t8={}, gdt_reload={}, vtd_unit={}, early_bme={}, pci_ecam={}, sweep_cr3={} ({}ms).",
+        "PASS [Micro-asmrefine verify] Z3 QF_BV unsat ({}/17 fns, {} insns, {}B): ct_eq_32={}, explicit_zero={}, scrub_stack={} ({}B), scrub_all={}, scrub_now={}, verify_pass={}, apply_t8={}, gdt_reload={}, vtd_unit={}, early_bme={}, pci_ecam={}, sweep_cr3={}, setup_pg={}, vtd_dmar={}, nvme_tbl={}, igpu_slpt={}, pci_caps={} ({}ms).",
         verify_asmref.total_proved_fns,
         verify_asmref.total_proved_insns,
         verify_asmref.total_proved_bytes,
@@ -2440,6 +2445,11 @@ fn run_pipeline_inner(
         verify_asmref.early_pci_bme_insns,
         verify_asmref.seal_pci_ecam_insns,
         verify_asmref.sweep_cr3_insns,
+        verify_asmref.setup_paging_insns,
+        verify_asmref.seal_vtd_dmar_insns,
+        verify_asmref.nvme_tables_insns,
+        verify_asmref.igpu_slpt_insns,
+        verify_asmref.pci_walk_caps_insns,
         verify_asmref.elapsed_ms
     );
 
@@ -2567,13 +2577,18 @@ fn run_pipeline_inner(
         && prod_asmref.early_pci_bme_proved
         && prod_asmref.seal_pci_ecam_proved
         && prod_asmref.sweep_cr3_proved
-        && prod_asmref.total_proved_fns == 29;
+        && prod_asmref.setup_paging_proved
+        && prod_asmref.seal_vtd_dmar_proved
+        && prod_asmref.nvme_tables_proved
+        && prod_asmref.igpu_slpt_proved
+        && prod_asmref.pci_walk_caps_proved
+        && prod_asmref.total_proved_fns == 34;
     run_gated(&mut prod_gate, prod_asmref_ok)?;
     if !prod_asmref_ok {
         return Err(format!("FAIL Prod Micro-asmrefine: {prod_asmref:?}"));
     }
     println!(
-        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/29 fns, {} insns, {}B): ct32={}, ct16={}, explicit_zero={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={}, run_dom={}, wr_frame={}, rd_frame={}, blit_span={}, gdt_reload={}, map_ring={}, flip_ring={}, finish_ring={}, vtd_unit={}, early_bme={}, pci_ecam={}, sweep_cr3={} ({}ms).",
+        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/34 fns, {} insns, {}B): ct32={}, ct16={}, explicit_zero={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={}, run_dom={}, wr_frame={}, rd_frame={}, blit_span={}, gdt_reload={}, map_ring={}, flip_ring={}, finish_ring={}, vtd_unit={}, early_bme={}, pci_ecam={}, sweep_cr3={}, setup_pg={}, vtd_dmar={}, nvme_tbl={}, igpu_slpt={}, pci_caps={} ({}ms).",
         prod_asmref.total_proved_fns,
         prod_asmref.total_proved_insns,
         prod_asmref.total_proved_bytes,
@@ -2607,6 +2622,11 @@ fn run_pipeline_inner(
         prod_asmref.early_pci_bme_insns,
         prod_asmref.seal_pci_ecam_insns,
         prod_asmref.sweep_cr3_insns,
+        prod_asmref.setup_paging_insns,
+        prod_asmref.seal_vtd_dmar_insns,
+        prod_asmref.nvme_tables_insns,
+        prod_asmref.igpu_slpt_insns,
+        prod_asmref.pci_walk_caps_insns,
         prod_asmref.elapsed_ms
     );
 

@@ -21,8 +21,9 @@ use kernel_hal::types::ProdRuntime;
 use kernel_hal::ProdNvmeSession;
 use lba_wall::LbaWall;
 use nvme_rw_walled::{
-    allocate_two_nonces, build_flush_sqe, build_walled_write_sqe, compute_file_slot_lba,
-    encode_superblock, next_cow_plan, VaultSuperblock, VAULT_MAX_FILE_SLOTS,
+    allocate_two_nonces, build_flush_sqe, build_walled_write_sqe, compute_dir_slot_lba,
+    compute_file_slot_lba, encode_superblock, encode_vault_nonce_pure, next_cow_plan,
+    VaultSuperblock, VAULT_MAX_FILE_SLOTS,
 };
 use sha256::sha256_bytes;
 
@@ -179,18 +180,7 @@ fn put_u64_le(buf: &mut [u8], off: usize, v: u64) {
 }
 
 fn encode_vfs_nonce(counter: u64) -> [u8; 12] {
-    let e = VFS_NONCE_EPOCH_ID.to_le_bytes();
-    let c = counter.to_le_bytes();
-    [e[0], e[1], e[2], e[3], c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]
-}
-
-fn dir_lba_for_slot(wall: &LbaWall, slot: u8) -> u64 {
-    let step: u64 = if wall.sector_bytes() == 512 { 8 } else { 1 };
-    if slot == 0 {
-        wall.first_lba() + 2 * step
-    } else {
-        wall.first_lba() + 3 * step
-    }
+    encode_vault_nonce_pure(VFS_NONCE_EPOCH_ID, counter)
 }
 
 fn has_magic_ver(page: &[u8; 4096], magic: &[u8; 8], ver: u32) -> bool {
@@ -286,7 +276,10 @@ fn read_and_decrypt_dir_page(
     vmk: &[u8; 32],
     page: &mut [u8; 4096],
 ) -> bool {
-    let dir_lba = dir_lba_for_slot(wall, sb.active_data_slot);
+    let Some(dir_lba) = compute_dir_slot_lba(wall, sb.active_data_slot) else {
+        explicit_zero_slice(page);
+        return false;
+    };
     if !read_4k_lba(sess, wall, 32, dir_lba, page) {
         explicit_zero_slice(page);
         return false;

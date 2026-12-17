@@ -881,6 +881,112 @@ pub fn validate_vault_filename_pure(name: &[u8]) -> (ok: bool)
     true
 }
 
+/// Phase 13A Verus-proved Vault directory page LBA resolver (replaces unproved `SafeCore` arithmetic):
+/// proves the resolved directory LBA (`DIR_0` or `DIR_1`) lies strictly inside the GPT `LbaWall`,
+/// is disjoint from BOTH superblocks (`SB_A`, `SB_B`), and lies strictly below all `16` file pages!
+#[inline(never)]
+pub fn compute_dir_slot_lba(wall: &LbaWall, slot: u8) -> (res: Option<u64>)
+    ensures
+        res.is_some() ==> ({
+            let lba = res.unwrap();
+            let nlb: u64 = if wall.sector_bytes_spec() == 512u32 { 8u64 } else { 1u64 };
+            &&& slot <= 1u8
+            &&& lba == data_lba_spec(wall.first_lba_spec(), nlb, slot)
+            &&& lba >= wall.first_lba_spec() + 2u64 * nlb
+            &&& lba + nlb <= wall.first_lba_spec() + VAULT_META_PAGES * nlb
+            &&& (lba as int) + (nlb as int) - 1 <= (wall.last_lba_spec() as int)
+            &&& lba != sb_lba_spec(wall.first_lba_spec(), nlb, true)
+            &&& lba != sb_lba_spec(wall.first_lba_spec(), nlb, false)
+        }),
+{
+    if slot > 1u8 {
+        return None;
+    }
+    let sb_bytes = wall.sector_bytes();
+    let nlb_4k: u16 = if sb_bytes == 512u32 { 8u16 } else { 1u16 };
+    let step: u64 = nlb_4k as u64;
+    let base = wall.first_lba();
+    if base > u64::MAX - VAULT_TOTAL_PAGES * step {
+        return None;
+    }
+    let page_idx: u64 = if slot == 0u8 { 2u64 } else { 3u64 };
+    let lba = base + page_idx * step;
+    if !wall.check_write_range(lba, nlb_4k) {
+        return None;
+    }
+    Some(lba)
+}
+
+pub open spec fn spec_encode_vault_nonce(epoch_id: u32, counter: u64) -> Seq<u8> {
+    seq![
+        (epoch_id & 0xFFu32) as u8,
+        ((epoch_id >> 8u32) & 0xFFu32) as u8,
+        ((epoch_id >> 16u32) & 0xFFu32) as u8,
+        ((epoch_id >> 24u32) & 0xFFu32) as u8,
+        (counter & 0xFFu64) as u8,
+        ((counter >> 8u64) & 0xFFu64) as u8,
+        ((counter >> 16u64) & 0xFFu64) as u8,
+        ((counter >> 24u64) & 0xFFu64) as u8,
+        ((counter >> 32u64) & 0xFFu64) as u8,
+        ((counter >> 40u64) & 0xFFu64) as u8,
+        ((counter >> 48u64) & 0xFFu64) as u8,
+        ((counter >> 56u64) & 0xFFu64) as u8,
+    ]
+}
+
+/// Phase 13A Verus-proved ChaCha20-Poly1305 96-bit nonce encoder (replaces unproved `SafeCore` encoder).
+#[inline(never)]
+pub fn encode_vault_nonce_pure(epoch_id: u32, counter: u64) -> (nonce: [u8; 12])
+    ensures
+        nonce@ == spec_encode_vault_nonce(epoch_id, counter),
+{
+    [
+        (epoch_id & 0xFFu32) as u8,
+        ((epoch_id >> 8u32) & 0xFFu32) as u8,
+        ((epoch_id >> 16u32) & 0xFFu32) as u8,
+        ((epoch_id >> 24u32) & 0xFFu32) as u8,
+        (counter & 0xFFu64) as u8,
+        ((counter >> 8u64) & 0xFFu64) as u8,
+        ((counter >> 16u64) & 0xFFu64) as u8,
+        ((counter >> 24u64) & 0xFFu64) as u8,
+        ((counter >> 32u64) & 0xFFu64) as u8,
+        ((counter >> 40u64) & 0xFFu64) as u8,
+        ((counter >> 48u64) & 0xFFu64) as u8,
+        ((counter >> 56u64) & 0xFFu64) as u8,
+    ]
+}
+
+/// Top-Level Theorem 5 (ChaCha20-Poly1305 Nonce Injectivity):
+/// Distinct `(epoch_id, counter)` pairs NEVER produce colliding 12-byte AEAD nonces!
+pub proof fn theorem_vault_nonce_injective(e1: u32, c1: u64, e2: u32, c2: u64)
+    requires
+        spec_encode_vault_nonce(e1, c1) =~= spec_encode_vault_nonce(e2, c2),
+    ensures
+        e1 == e2 && c1 == c2,
+{
+    let s1 = spec_encode_vault_nonce(e1, c1);
+    let s2 = spec_encode_vault_nonce(e2, c2);
+    assert(s1[0] == s2[0] && s1[1] == s2[1] && s1[2] == s2[2] && s1[3] == s2[3]);
+    assert(s1[4] == s2[4] && s1[5] == s2[5] && s1[6] == s2[6] && s1[7] == s2[7]);
+    assert(s1[8] == s2[8] && s1[9] == s2[9] && s1[10] == s2[10] && s1[11] == s2[11]);
+    assert(e1 == e2) by (bit_vector)
+        requires
+            (e1 & 0xFFu32) as u8 == (e2 & 0xFFu32) as u8,
+            ((e1 >> 8u32) & 0xFFu32) as u8 == ((e2 >> 8u32) & 0xFFu32) as u8,
+            ((e1 >> 16u32) & 0xFFu32) as u8 == ((e2 >> 16u32) & 0xFFu32) as u8,
+            ((e1 >> 24u32) & 0xFFu32) as u8 == ((e2 >> 24u32) & 0xFFu32) as u8;
+    assert(c1 == c2) by (bit_vector)
+        requires
+            (c1 & 0xFFu64) as u8 == (c2 & 0xFFu64) as u8,
+            ((c1 >> 8u64) & 0xFFu64) as u8 == ((c2 >> 8u64) & 0xFFu64) as u8,
+            ((c1 >> 16u64) & 0xFFu64) as u8 == ((c2 >> 16u64) & 0xFFu64) as u8,
+            ((c1 >> 24u64) & 0xFFu64) as u8 == ((c2 >> 24u64) & 0xFFu64) as u8,
+            ((c1 >> 32u64) & 0xFFu64) as u8 == ((c2 >> 32u64) & 0xFFu64) as u8,
+            ((c1 >> 40u64) & 0xFFu64) as u8 == ((c2 >> 40u64) & 0xFFu64) as u8,
+            ((c1 >> 48u64) & 0xFFu64) as u8 == ((c2 >> 48u64) & 0xFFu64) as u8,
+            ((c1 >> 56u64) & 0xFFu64) as u8 == ((c2 >> 56u64) & 0xFFu64) as u8;
+}
+
 pub proof fn lemma_nvme_rw_walled_non_vacuous()
     ensures
         !allowed_nvm_opcode(0x80u16) && !allowed_nvm_opcode(0x84u16) && !allowed_nvm_opcode(0x09u16),

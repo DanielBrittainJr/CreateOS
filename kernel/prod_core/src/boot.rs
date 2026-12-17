@@ -1070,8 +1070,8 @@ fn seal_prod_hardware_to_runtime(kstack_sealed: KStackSealed, ks_rep: KStackRepo
     log_dec(pt_sweep.kpt_upper_ro);
     log_str("\n");
 
-    // Step 6: Legacy 8259/IOAPIC mask + LAPIC timer calibration
-    let (timer_ready, timer_rep, _beat_rate) = pci_sealed.init_apic_and_timer();
+    // Step 6: Legacy 8259/IOAPIC mask + LAPIC timer calibration (production path skips unused HugePool log)
+    let (timer_ready, timer_rep, _beat_rate) = pci_sealed.init_apic_and_timer_prod();
     log_str("APIC_INIT: OK base=");
     log_hex(timer_rep.apic_phys_base);
     log_str(" ioapic_masked=");

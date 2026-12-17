@@ -391,6 +391,13 @@ unsafe fn vtd_gcmd_bit_wait(base: u64, bit: u32, expect_set: bool) {
 }
 
 #[inline(never)]
+unsafe fn vtd_gcmd_op_wait(base: u64, op: u8, mask: u32, expect_set: bool) {
+    let g = vtd_r32(base, VTD_REG_GSTS);
+    vtd_w32(base, VTD_REG_GCMD, hw_seal_v2::vtd_gcmd_op_pure(g, op));
+    vtd_wait_gsts(base, mask, expect_set);
+}
+
+#[inline(never)]
 unsafe fn vtd_wait_gsts(base: u64, mask: u32, expect_set: bool) {
     let mut spin = 0u32;
     while spin < 5_000_000 {
@@ -446,8 +453,7 @@ unsafe fn seal_one_vtd_unit(
 
     // H3: Cleanly tear down any firmware-left IRE and QIE BEFORE register-based CCMD/IOTLB!
     if (init_gsts & VTD_GCMD_IRE) != 0 {
-        vtd_w32(base, VTD_REG_GCMD, hw_seal_v2::vtd_gcmd_op_pure(init_gsts, hw_seal_v2::VTD_GCMD_OP_DISABLE_IRE));
-        vtd_wait_gsts(base, VTD_GCMD_IRE, false);
+        vtd_gcmd_op_wait(base, hw_seal_v2::VTD_GCMD_OP_DISABLE_IRE, VTD_GCMD_IRE, false);
     }
     if (vtd_r32(base, VTD_REG_GSTS) & VTD_GCMD_QIE) != 0 {
         let mut dq = 0u32;
@@ -458,8 +464,7 @@ unsafe fn seal_one_vtd_unit(
                 fatal_halt("FATAL: Intel VT-d firmware QI drain timeout before QIE disable\n");
             }
         }
-        vtd_w32(base, VTD_REG_GCMD, hw_seal_v2::vtd_gcmd_op_pure(vtd_r32(base, VTD_REG_GSTS), hw_seal_v2::VTD_GCMD_OP_DISABLE_QIE));
-        vtd_wait_gsts(base, VTD_GCMD_QIE, false);
+        vtd_gcmd_op_wait(base, hw_seal_v2::VTD_GCMD_OP_DISABLE_QIE, VTD_GCMD_QIE, false);
     }
 
     // 1) DMA Translation Seal
@@ -483,10 +488,8 @@ unsafe fn seal_one_vtd_unit(
         vtd_w64(base, iotlb_reg, encode_iotlb_global_inv());
         vtd_wait_bit63_clear(base, iotlb_reg, "FATAL: Intel VT-d IOTLB global invalidate timeout\n");
 
-        let g1 = vtd_r32(base, VTD_REG_GSTS);
-        if (g1 & VTD_GCMD_TE) == 0 {
-            vtd_w32(base, VTD_REG_GCMD, hw_seal_v2::vtd_gcmd_op_pure(g1, hw_seal_v2::VTD_GCMD_OP_ENABLE_TE));
-            vtd_wait_gsts(base, VTD_GCMD_TE, true);
+        if (vtd_r32(base, VTD_REG_GSTS) & VTD_GCMD_TE) == 0 {
+            vtd_gcmd_op_wait(base, hw_seal_v2::VTD_GCMD_OP_ENABLE_TE, VTD_GCMD_TE, true);
         }
     }
 
@@ -502,8 +505,7 @@ unsafe fn seal_one_vtd_unit(
     };
     vtd_w64(base, VTD_REG_IQT, 0);
     vtd_w64(base, VTD_REG_IQA, iqa);
-    vtd_w32(base, VTD_REG_GCMD, hw_seal_v2::vtd_gcmd_op_pure(vtd_r32(base, VTD_REG_GSTS), hw_seal_v2::VTD_GCMD_OP_ENABLE_QIE));
-    vtd_wait_gsts(base, VTD_GCMD_QIE, true);
+    vtd_gcmd_op_wait(base, hw_seal_v2::VTD_GCMD_OP_ENABLE_QIE, VTD_GCMD_QIE, true);
 
     let irta = match vtd_aligned_4k_or_tag_pure(irt_pa, 7) {
         Some(v) => v,
@@ -558,9 +560,7 @@ unsafe fn seal_one_vtd_unit(
     }
 
     // Enable Interrupt Remapping with CFI=0 (blocks ALL compatibility-format unremapped MSIs!)
-    let g4 = vtd_r32(base, VTD_REG_GSTS);
-    vtd_w32(base, VTD_REG_GCMD, hw_seal_v2::vtd_gcmd_op_pure(g4, hw_seal_v2::VTD_GCMD_OP_ENABLE_IR_DENY_COMPAT));
-    vtd_wait_gsts(base, VTD_GCMD_IRE, true);
+    vtd_gcmd_op_wait(base, hw_seal_v2::VTD_GCMD_OP_ENABLE_IR_DENY_COMPAT, VTD_GCMD_IRE, true);
 
     let final_gsts = vtd_r32(base, VTD_REG_GSTS);
     if !vtd_gsts_sealed_ok_pure(final_gsts) {

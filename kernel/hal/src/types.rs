@@ -565,6 +565,7 @@ static HUGE_POOL: crate::KCell<HugePool> = crate::KCell::populated(HugePool::EMP
 static HUGE_ZERO: crate::KCell<(u64, u64, usize, usize)> = crate::KCell::new();
 
 #[inline(never)]
+#[inline(never)]
 fn exclude(table: &mut ExclusionTable, base: u64, len: u64) {
     if !table.add_exclusion(PhysRange { base, len }) {
         crate::cpu::halt_with_fatal("FATAL: pool exclusion range or capacity\n");
@@ -584,7 +585,11 @@ fn exclude_slice(table: &mut ExclusionTable, ranges: &[(u64, u64)]) {
 }
 
 #[inline(never)]
-unsafe fn carve_huge_pool(info: &BootInfo, acpi: &AcpiInfo, lapic: u64) {
+unsafe fn carve_huge_pool_range(
+    info: &BootInfo,
+    acpi: &AcpiInfo,
+    lapic: u64,
+) -> (u64, usize, usize, u64, ExclusionTable) {
     let (slabs, staging) = hw_seal_v2::select_huge_pool_profile_pure(
         info.features.is_hypervisor,
         info.boot_mode == BootMode::Session,
@@ -642,6 +647,18 @@ unsafe fn carve_huge_pool(info: &BootInfo, acpi: &AcpiInfo, lapic: u64) {
         slab = slab.wrapping_add(1);
     }
     let elapsed = crate::cpu::rdtsc_serialized().raw().wrapping_sub(before);
+    HUGE_ZERO.with(|cell| *cell = Some((base, elapsed, slabs, staging)));
+    (base, slabs, staging, end, ex)
+}
+
+#[inline(never)]
+unsafe fn register_huge_pool(
+    base: u64,
+    slabs: usize,
+    staging: usize,
+    end: u64,
+    ex: ExclusionTable,
+) {
     HUGE_POOL.with(|cell| {
         let Some(p) = cell.as_mut() else {
             fatal_halt("FATAL: huge pool cell empty\n");
@@ -662,7 +679,6 @@ unsafe fn carve_huge_pool(info: &BootInfo, acpi: &AcpiInfo, lapic: u64) {
             s = s.wrapping_add(1);
         }
     });
-    HUGE_ZERO.with(|cell| *cell = Some((base, elapsed, slabs, staging)));
 }
 
 pub(crate) fn nvme_layout() -> (u64,usize) {
@@ -825,7 +841,6 @@ impl KStackSealed {
     fn seal_vtd_common(mut self, prod_rw: bool) -> (VtdLocked, VtdSealReport) {
         unsafe {
             let info = boot_info();
-            carve_huge_pool(info, boot_acpi(), self.apic_phys_base);
             let allow_nvme = if prod_rw {
                 info.features.is_hypervisor
             } else {
@@ -869,13 +884,21 @@ impl KStackSealed {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub fn seal_vtd_and_unmap_dmar(self) -> (VtdLocked, VtdSealReport) {
+        unsafe {
+            let (base, slabs, staging, end, ex) =
+                carve_huge_pool_range(boot_info(), boot_acpi(), self.apic_phys_base);
+            register_huge_pool(base, slabs, staging, end, ex);
+        }
         self.seal_vtd_common(false)
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub fn seal_vtd_and_unmap_dmar_prod_rw(self) -> (VtdLocked, VtdSealReport) {
+        unsafe {
+            let _ = carve_huge_pool_range(boot_info(), boot_acpi(), self.apic_phys_base);
+        }
         self.seal_vtd_common(true)
     }
 }
@@ -926,7 +949,8 @@ pub struct PciSealed {
 }
 
 impl PciSealed {
-    pub fn init_apic_and_timer(self) -> (TimerReady, TimerInitReport, Rate) {
+    #[inline(never)]
+    pub fn init_apic_and_timer_prod(self) -> (TimerReady, TimerInitReport, Rate) {
         unsafe {
             let info = boot_info();
             let (rep, rate) = init_lapic_and_timers(
@@ -938,7 +962,6 @@ impl PciSealed {
             );
             *ptr::addr_of_mut!(BOOT_TIMER_STORAGE) = Some(rep);
             crate::cpu::arm_fatal_display(info.gop, rep.tsc_hz, info.features.is_hypervisor);
-            log_huge_pool(rep.tsc_hz);
             (
                 TimerReady {
                     timer_mode: self.timer_mode,
@@ -950,6 +973,12 @@ impl PciSealed {
                 rate,
             )
         }
+    }
+
+    pub fn init_apic_and_timer(self) -> (TimerReady, TimerInitReport, Rate) {
+        let (ready, rep, rate) = self.init_apic_and_timer_prod();
+        log_huge_pool(rep.tsc_hz);
+        (ready, rep, rate)
     }
 }
 
@@ -1108,9 +1137,11 @@ impl ProdRuntime {
         }
         let w = g.h_res as usize;
         let h = g.v_res as usize;
-        let bg: u32 = if g.pixel_format == 1 { 0x0009_0D14 } else { 0x0014_0D09 };
-        let bar: u32 = if g.pixel_format == 1 { 0x0012_1C2B } else { 0x002B_1C12 };
-        let accent: u32 = if g.pixel_format == 1 { 0x003B_D6A0 } else { 0x00A0_D63B };
+        let (bg, bar, accent) = if g.pixel_format == 1 {
+            (0x0009_0D14u32, 0x0012_1C2Bu32, 0x003B_D6A0u32)
+        } else {
+            (0x0014_0D09u32, 0x002B_1C12u32, 0x00A0_D63Bu32)
+        };
         unsafe {
             crate::prod_kpti::fill_gop_rect(&g, 0, 0, w, 35, bar);
             crate::prod_kpti::fill_gop_rect(&g, 0, 35, w, 36, accent);

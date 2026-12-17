@@ -354,6 +354,23 @@ enum BootModeOverride {
 }
 
 #[inline(never)]
+unsafe fn open_esp_ascii(root: *mut File, ascii: &[u8]) -> *mut File {
+    let mut path = [0u16; 32];
+    let n = ascii.len().min(31);
+    let mut i = 0usize;
+    while i < n {
+        path[i] = ascii[i] as u16;
+        i += 1;
+    }
+    let mut file = ptr::null_mut();
+    if ((*root).open)(root, &mut file, path.as_ptr(), 1, 0) == 0 {
+        file
+    } else {
+        ptr::null_mut()
+    }
+}
+
+#[inline(never)]
 unsafe fn boot_cfg(bs: &BootServices, li: &LoadedImage) -> (Option<[u8; 64]>, BootModeOverride) {
     let mut raw = ptr::null_mut();
     if li.device_handle.is_null()
@@ -370,10 +387,9 @@ unsafe fn boot_cfg(bs: &BootServices, li: &LoadedImage) -> (Option<[u8; 64]>, Bo
     if ((*fs).open_volume)(fs, &mut root) != 0 || root.is_null() {
         return (None, BootModeOverride::Auto);
     }
-    let path = b"\\EFI\\BOOT\\step12.cfg\0".map(|c| c as u16);
-    let mut file = ptr::null_mut();
+    let file = open_esp_ascii(root, b"\\EFI\\BOOT\\step12.cfg");
     let mut result = None;
-    if ((*root).open)(root, &mut file, path.as_ptr(), 1, 0) == 0 && !file.is_null() {
+    if !file.is_null() {
         let mut bytes = [0u8; 64];
         let mut n = 64;
         let mut extra = 1;
@@ -383,22 +399,18 @@ unsafe fn boot_cfg(bs: &BootServices, li: &LoadedImage) -> (Option<[u8; 64]>, Bo
         let exact = ok && n == 64 && read(file, &mut extra, &mut tail) == 0 && extra == 0;
         let closed = ((*file).close)(file) == 0;
         if closed && ok {
-            // A present but truncated/oversize hint must fail validation even on QEMU.
             result = Some(if exact { bytes } else { [0; 64] });
         }
     }
     // Optional Step 18 boot mode marker (`\EFI\BOOT\session.cfg` or `\EFI\BOOT\verify.cfg`).
-    // Presence-only check; zero secret bytes ever read from ESP.
     let mut mode_ov = BootModeOverride::Auto;
-    let sess_path = b"\\EFI\\BOOT\\session.cfg\0".map(|c| c as u16);
-    let mut mf = ptr::null_mut();
-    if ((*root).open)(root, &mut mf, sess_path.as_ptr(), 1, 0) == 0 && !mf.is_null() {
+    let mf = open_esp_ascii(root, b"\\EFI\\BOOT\\session.cfg");
+    if !mf.is_null() {
         let _ = ((*mf).close)(mf);
         mode_ov = BootModeOverride::Session;
     } else {
-        let ver_path = b"\\EFI\\BOOT\\verify.cfg\0".map(|c| c as u16);
-        let mut vf = ptr::null_mut();
-        if ((*root).open)(root, &mut vf, ver_path.as_ptr(), 1, 0) == 0 && !vf.is_null() {
+        let vf = open_esp_ascii(root, b"\\EFI\\BOOT\\verify.cfg");
+        if !vf.is_null() {
             let _ = ((*vf).close)(vf);
             mode_ov = BootModeOverride::Verify;
         }

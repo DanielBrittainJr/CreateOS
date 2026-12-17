@@ -89,11 +89,13 @@ unsafe fn poll(bar: u64, mask: u32, value: u32, ms: u64) -> bool {
     }
     false
 }
+#[inline(never)]
 fn arm(bar: u64, hz: u64) {
     BAR.store(bar, SeqCst);
     HZ.store(if hz == 0 { 5_000_000_000 } else { hz }, SeqCst);
     STOP_MS.store(hw_seal_v2::nvme_shutdown_timeout_ms_pure(0), SeqCst);
 }
+#[inline(never)]
 unsafe fn shutdown_nvme_clean() -> bool {
     if !live() {
         return true;
@@ -383,13 +385,12 @@ impl Controller {
         }
     }
 
+    #[inline(never)]
     unsafe fn snapshot(&self, len: usize) -> *const u8 {
         // DMA storage is never borrowed as a Rust slice.
         let p = core::ptr::addr_of_mut!(IDENTIFY) as *mut u8;
-        let src = (self.queue.base + 81920) as *const u8;
-        for j in 0..len {
-            write_volatile(p.add(j), read_volatile(src.add(j)));
-        }
+        let dst = core::slice::from_raw_parts_mut(p, len.min(4096));
+        copy_volatile_from_dma(self.queue.base + 81920, dst);
         p
     }
 

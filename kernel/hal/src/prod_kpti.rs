@@ -667,18 +667,7 @@ pub(crate) unsafe fn present_prod_surface_below_bar(src_dom: usize, gop: GopInfo
     }
     let surf_ptr = (*ptr::addr_of!(PROD_DOM_FRAMES[src_dom][2])).0.as_ptr() as *const u32;
     let accent = ptr::read_volatile(surf_ptr.add(16)); // Read committed pixel color from surface!
-    let fb = gop.fb_base.raw() as *mut u32;
-    let pitch = gop.ppsl as usize;
-    let mut dy = 0usize;
-    while dy < 64 {
-        let row = fb.add((48 + dy) * pitch);
-        let mut dx = 0usize;
-        while dx < 64 {
-            ptr::write_volatile(row.add(24 + dx), accent);
-            dx += 1;
-        }
-        dy += 1;
-    }
+    fill_gop_rect(&gop, 24, 48, 88, 112, accent);
     sfence();
     true
 }

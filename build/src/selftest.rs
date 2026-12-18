@@ -2759,12 +2759,8 @@ fn run_temp_tests(
               14000164a: 48 81 c1 00 40 00 00\tadd\trcx, 0x4000\n\
               140001651: 48 8d 35 a8 b9 13 00\tlea\trsi, [rip + 0x13b9a8] # 0x14013d000\n\
               140001658: eb 24\tjmp\t0x1400016a0\n\
-              14000167c: 48 39 cb\tcmp\trbx, rcx\n\
-              14000167f: 0f 92 c0\tsetb\tal\n\
-              140001682: 48 39 f3\tcmp\trbx, rsi\n\
-              140001685: 0f 92 c3\tsetb\tbl\n\
-              140001688: 08 c3\tor\tbl, al\n\
-              14000168a: 0f 84 9c ff ff ff\tje\t0x14000162c\n\
+              14000167c: 84 db\ttest\tbl, bl\n\
+              14000167e: 0f 84 a8 ff ff ff\tje\t0x14000162c\n\
               140001690: 49 ff c3\tinc\tr11\n\
               140001693: 49 81 fb 00 02 00 00\tcmp\tr11, 0x200\n\
               14000169a: 0f 84 8e 00 00 00\tje\t0x14000172e\n\
@@ -2776,37 +2772,38 @@ fn run_temp_tests(
               1400016b1: 83 f8 04\tcmp\teax, 0x4\n\
               1400016b4: 0f 85 72 ff ff ff\tjne\t0x14000162c\n\
               1400016ba: 40 f6 c7 02\ttest\tdil, 0x2\n\
-              1400016be: 75 29\tjne\t0x1400016e9\n\
-              1400016c0: 48 89 fb\tmov\trbx, rdi\n\
-              1400016c3: 48 21 d3\tand\trbx, rdx\n\
-              1400016c6: 4c 39 d3\tcmp\trbx, r10\n\
-              1400016c9: 73 3f\tjae\t0x14000170a\n\
-              1400016cb: 31 c0\txor\teax, eax\n\
-              1400016cd: 48 85 ff\ttest\trdi, rdi\n\
-              1400016d0: 0f 89 58 ff ff ff\tjns\t0x14000162e\n\
-              1400016d6: 4c 39 cb\tcmp\trbx, r9\n\
-              1400016d9: 0f 82 4f ff ff ff\tjb\t0x14000162e\n\
-              1400016df: 48 39 f3\tcmp\trbx, rsi\n\
-              1400016e2: 72 ac\tjb\t0x140001690\n\
-              1400016e4: e9 45 ff ff ff\tjmp\t0x14000162e\n\
-              1400016e9: 48 85 ff\ttest\trdi, rdi\n\
-              1400016ec: 0f 89 3a ff ff ff\tjns\t0x14000162c\n\
-              1400016f2: 48 21 d7\tand\trdi, rdx\n\
-              1400016f5: 31 c0\txor\teax, eax\n\
-              1400016f7: 4c 39 d7\tcmp\trdi, r10\n\
-              1400016fa: 0f 82 2e ff ff ff\tjb\t0x14000162e\n\
-              140001700: 48 39 cf\tcmp\trdi, rcx\n\
-              140001703: 72 8b\tjb\t0x140001690\n\
-              140001705: e9 24 ff ff ff\tjmp\t0x14000162e\n\
-              14000170a: 48 85 ff\ttest\trdi, rdi\n\
-              14000170d: 0f 98 c0\tsets\tal\n\
-              140001710: 4c 39 cb\tcmp\trbx, r9\n\
-              140001713: 40 0f 93 c7\tsetae\tdil\n\
-              140001717: 40 84 f8\ttest\tal, dil\n\
-              14000171a: 0f 85 5c ff ff ff\tjne\t0x14000167c\n\
-              140001720: 48 39 cb\tcmp\trbx, rcx\n\
-              140001723: 0f 82 67 ff ff ff\tjb\t0x140001690\n\
-              140001729: e9 fe fe ff ff\tjmp\t0x14000162c\n\
+              1400016be: 75 45\tjne\t0x140001705\n\
+              1400016c0: 48 89 f8\tmov\trax, rdi\n\
+              1400016c3: 48 21 d0\tand\trax, rdx\n\
+              1400016c6: 4c 39 d0\tcmp\trax, r10\n\
+              1400016c9: 40 0f 93 c5\tsetae\tbpl\n\
+              1400016cd: 48 39 c8\tcmp\trax, rcx\n\
+              1400016d0: 0f 92 c3\tsetb\tbl\n\
+              1400016d3: 40 20 eb\tand\tbl, bpl\n\
+              1400016d6: 48 85 ff\ttest\trdi, rdi\n\
+              1400016d9: 79 a1\tjns\t0x14000167c\n\
+              1400016db: 4c 39 c8\tcmp\trax, r9\n\
+              1400016de: 72 9c\tjb\t0x14000167c\n\
+              1400016e0: 48 39 f0\tcmp\trax, rsi\n\
+              1400016e3: 73 97\tjae\t0x14000167c\n\
+              1400016e5: 4c 29 c8\tsub\trax, r9\n\
+              1400016e8: 48 3d ff 7f 00 00\tcmp\trax, 0x7fff\n\
+              1400016ee: 76 8c\tjbe\t0x14000167c\n\
+              1400016f0: 25 00 30 00 00\tand\teax, 0x3000\n\
+              1400016f5: 3d 00 20 00 00\tcmp\teax, 0x2000\n\
+              1400016fa: 0f 94 c0\tsete\tal\n\
+              1400016fd: 08 c3\tor\tbl, al\n\
+              1400016ff: 75 8f\tjne\t0x140001690\n\
+              140001701: e9 26 ff ff ff\tjmp\t0x14000162c\n\
+              140001705: 48 85 ff\ttest\trdi, rdi\n\
+              140001708: 0f 89 1e ff ff ff\tjns\t0x14000162c\n\
+              14000170e: 48 21 d7\tand\trdi, rdx\n\
+              140001711: 31 c0\txor\teax, eax\n\
+              140001713: 4c 39 d7\tcmp\trdi, r10\n\
+              140001716: 0f 82 12 ff ff ff\tjb\t0x14000162e\n\
+              14000171c: 48 39 cf\tcmp\trdi, rcx\n\
+              14000171f: 0f 82 6b ff ff ff\tjb\t0x140001690\n\
+              140001725: e9 04 ff ff ff\tjmp\t0x14000162e\n\
               14000172e: b0 01\tmov\tal, 0x1\n\
               140001730: e9 f9 fe ff ff\tjmp\t0x14000162e\n\
               140001900: 56\tpush\trsi\n\
@@ -2943,11 +2940,19 @@ fn run_temp_tests(
         }
         // G5c-N14: Dropping `W^X` `jns` check in `audit_prod_domain_pml4` MUST be caught by Z3 (`sat`)!
         let mref_n14 = mref_p5_full.replace(
-            "1400016ec: 0f 89 3a ff ff ff\tjns\t0x14000162c\n",
-            "1400016ec: 90\tnop\n",
+            "140001708: 0f 89 1e ff ff ff\tjns\t0x14000162c\n",
+            "140001708: 90\tnop\n",
         );
         if verify_micro_asmrefine_str(z3_path, &mref_n14, mref_p5_map, false).is_ok() {
             return Err("FAIL [G5c-N14 Micro-asmrefine]: dropped W^X jns check in audit_prod_domain_pml4 was NOT caught by Z3!".into());
+        }
+        // G5c-N14b: Weakening `pool_off > 0x7fff` -> `0x3fff` (exposing Dom 1 Factotum to U_RO!) MUST be caught by Z3 (`sat`)!
+        let mref_n14b = mref_p5_full.replace(
+            "1400016e8: 48 3d ff 7f 00 00\tcmp\trax, 0x7fff\n",
+            "1400016e8: 48 3d ff 3f 00 00\tcmp\trax, 0x3fff\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n14b, mref_p5_map, false).is_ok() {
+            return Err("FAIL [G5c-N14b Micro-asmrefine]: Dom 1 Factotum U_RO alias relaxation was NOT caught by Z3!".into());
         }
         // G5c-N15: Weakening TrustedBar `y >= 36` (`0x24`) to `y >= 35` (`0x23`) in `present_prod_rect_clipped` MUST be caught by Z3 (`sat`)!
         let mref_n15 = mref_p5_full.replace(
@@ -2978,6 +2983,8 @@ fn run_temp_tests(
             " 0001:00001420       _RNvCs0_6sha25612sha256_bytes 0000000140001420 f\n",
             " 0001:00001440       _RNvNtCs0_10kernel_hal3cpu10fatal_halt 0000000140001440 f\n",
             " 0001:00001460       memset                     0000000140001460 f\n",
+            " 0001:00001480       _RNvNtCs0_10kernel_hal6secret24hal_zero_and_clflush_raw 0000000140001480 f\n",
+            " 0001:000014a0       _RNvNtCs0_10kernel_hal3cpu13clflush_slice 00000001400014a0 f\n",
             " 0001:00001500       _RNvNtCs0_10kernel_hal9prod_kpti21reset_prod_xsave_area 0000000140001500 f\n",
             " 0001:00001600       _RNvNtCs0_10kernel_hal9prod_kpti22audit_prod_domain_pml4 0000000140001600 f\n",
             " 0001:00001900       _RNvNtCs0_10kernel_hal9prod_kpti25present_prod_rect_clipped 0000000140001900 f\n",
@@ -2993,71 +3000,18 @@ fn run_temp_tests(
               140001420: c3\tret\n\
               140001440: 0f 0b\tud2\n\
               140001460: c3\tret\n\
-              140001c00: b3 02\tmov\tbl, 0x2\n\
-              140001c02: 48 c7 05 00 00 00 00 00 00 00 00\tmov\tqword ptr [rip + 0x100], 0x0 # 0x1400c6010\n\
-              140001c0d: 48 3d 00 02 00 00\tcmp\trax, 0x200\n\
-              140001c13: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140106000\n\
-              140001c1a: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001c1f: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001c24: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140107000\n\
-              140001c2b: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001c30: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001c35: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140108000\n\
-              140001c3c: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001c41: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001c46: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140109000\n\
-              140001c4d: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001c52: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001c57: b9 03 00 00 00\tmov\tecx, 0x3\n\
-              140001c5c: e8 00 00 00 00\tcall\t0x140001500\n\
-              140001c61: 48 c7 05 00 00 00 00 00 00 00 00\tmov\tqword ptr [rip + 0x100], 0x0 # 0x1400ca010\n\
-              140001c6c: 48 3d 00 02 00 00\tcmp\trax, 0x200\n\
-              140001c72: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x14010a000\n\
-              140001c79: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001c7e: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001c83: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x14010b000\n\
-              140001c8a: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001c8f: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001c94: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x14010c000\n\
-              140001c9b: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001ca0: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001ca5: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x14010d000\n\
-              140001cac: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001cb1: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001cb6: b9 04 00 00 00\tmov\tecx, 0x4\n\
-              140001cbb: e8 00 00 00 00\tcall\t0x140001500\n\
-              140001cc0: 48 c7 05 00 00 00 00 00 00 00 00\tmov\tqword ptr [rip + 0x100], 0x0 # 0x1400ce010\n\
-              140001ccb: 48 3d 00 02 00 00\tcmp\trax, 0x200\n\
-              140001cd1: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x14010e000\n\
-              140001cd8: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001cdd: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001ce2: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x14010f000\n\
-              140001ce9: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001cee: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001cf3: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140110000\n\
-              140001cfa: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001cff: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001d04: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140111000\n\
-              140001d0b: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001d10: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001d15: b9 05 00 00 00\tmov\tecx, 0x5\n\
-              140001d1a: e8 00 00 00 00\tcall\t0x140001500\n\
-              140001d1f: 48 c7 05 00 00 00 00 00 00 00 00\tmov\tqword ptr [rip + 0x100], 0x0 # 0x1400d2010\n\
-              140001d2a: 48 3d 00 02 00 00\tcmp\trax, 0x200\n\
-              140001d30: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140112000\n\
-              140001d37: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001d3c: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001d41: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140113000\n\
-              140001d48: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001d4d: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001d52: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140114000\n\
-              140001d59: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001d5e: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001d63: 48 8d 0d 00 00 00 00\tlea\trcx, [rip + 0x100] # 0x140115000\n\
-              140001d6a: ba 00 10 00 00\tmov\tedx, 0x1000\n\
-              140001d6f: e8 00 00 00 00\tcall\t0x140001000\n\
-              140001d74: b9 06 00 00 00\tmov\tecx, 0x6\n\
-              140001d79: e8 00 00 00 00\tcall\t0x140001500\n\
+              140001480: c3\tret\n\
+              1400014a0: c3\tret\n\
+              140001c00: c6 41 0b 02\tmov\tbyte ptr [rcx + 0xb], 0x2\n\
+              140001c04: 48 c7 44 18 10 00 00 00 00\tmov\tqword ptr [rax + rbx + 0x10], 0x0\n\
+              140001c10: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001c15: e8 00 00 00 00\tcall\t0x140001000\n\
+              140001c20: ba 00 40 00 00\tmov\tedx, 0x4000\n\
+              140001c25: e8 00 00 00 00\tcall\t0x140001480\n\
+              140001c30: e8 00 00 00 00\tcall\t0x140001500\n\
+              140001c38: ba 00 10 00 00\tmov\tedx, 0x1000\n\
+              140001c3d: e8 00 00 00 00\tcall\t0x1400014a0\n\
+              140001c45: 48 83 f8 10\tcmp\trax, 0x10\n\
               140001d7e: 0f 20 d8\tmov\trax, cr3\n\
               140001d81: 0f 22 d8\tmov\tcr3, rax\n\
               140001d84: b9 49 00 00 00\tmov\tecx, 0x49\n\
@@ -3071,21 +3025,12 @@ fn run_temp_tests(
               140001da2: 49 c1 e1 02\tshl\tr9, 0x2\n\
               140001da6: 41 ba 24 00 00 00\tmov\tr10d, 0x24\n\
               140001dac: 0f ae f8\tsfence\n\
-              140001daf: b9 03 00 00 00\tmov\tecx, 0x3\n\
-              140001db4: b2 01\tmov\tdl, 0x1\n\
+              140001daf: b2 01\tmov\tdl, 0x1\n\
               140001db6: e8 00 00 00 00\tcall\t0x140001600\n\
-              140001dbb: b9 04 00 00 00\tmov\tecx, 0x4\n\
-              140001dc0: b2 01\tmov\tdl, 0x1\n\
-              140001dc2: e8 00 00 00 00\tcall\t0x140001600\n\
-              140001dc7: b9 05 00 00 00\tmov\tecx, 0x5\n\
-              140001dcc: b2 01\tmov\tdl, 0x1\n\
-              140001dce: e8 00 00 00 00\tcall\t0x140001600\n\
-              140001dd3: b9 06 00 00 00\tmov\tecx, 0x6\n\
-              140001dd8: b2 01\tmov\tdl, 0x1\n\
-              140001dda: e8 00 00 00 00\tcall\t0x140001600\n\
-              140001ddf: 48 85 c9\ttest\trcx, rcx\n\
-              140001de2: b3 01\tmov\tbl, 0x1\n\
-              140001de4: c3\tret\n\
+              140001dc0: 48 83 fe 10\tcmp\trsi, 0x10\n\
+              140001ddf: 48 85 c0\ttest\trax, rax\n\
+              140001de2: c7 41 08 01 01 01 01\tmov\tdword ptr [rcx + 0x8], 0x1010101\n\
+              140001de9: c3\tret\n\
               140001e00: 48 83 f9 04\tcmp\trcx, 0x4\n\
               140001e04: 48 83 fa 41\tcmp\trdx, 0x41\n\
               140001e08: e8 00 00 00 00\tcall\t0x140001100\n\
@@ -3199,6 +3144,14 @@ fn run_temp_tests(
         );
         if verify_micro_asmrefine_str(z3_path, &mref_n17, mref_p6_map, false).is_ok() {
             return Err("FAIL [G5c-N17 Micro-asmrefine]: Super+L TrustedBar wipe y0=0 was NOT caught by Z3!".into());
+        }
+        // G5c-N17b: Shrinking Super+L domain teardown loop `0x10` (16) -> `0x4` (leaving Dom 4..15 live!) MUST be caught by Z3 (`sat`)!
+        let mref_n17b = mref_p6_full.replace(
+            "140001c45: 48 83 f8 10\tcmp\trax, 0x10\n",
+            "140001c45: 48 83 f8 04\tcmp\trax, 0x4\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n17b, mref_p6_map, false).is_ok() {
+            return Err("FAIL [G5c-N17b Micro-asmrefine]: Super+L 4-domain partial teardown was NOT caught by Z3!".into());
         }
         // G5c-N18: Shrinking `padded` secret buffer scrub `0x80` -> `0x40` in `hal_verify_passphrase_ct` MUST be caught by Z3 (`sat`)!
         let mref_n18 = mref_p6_full.replace(

@@ -461,7 +461,7 @@ unsafe fn try_fatal_display(msg: &str, allow_hypervisor: bool) {
     if kernel == 0 || read_cr3() != kernel {
         return;
     }
-    if let Some((g, hz, hv)) = ptr::read(ptr::addr_of!(FATAL_DISPLAY)) {
+    if let Some((g, hz, hv)) = ptr::read_volatile(ptr::addr_of!(FATAL_DISPLAY)) {
         if (!hv || allow_hypervisor) && hz > 0 && hz <= u64::MAX / 9
             && crate::ring3::paint_fatal_bar(g, msg)
         {

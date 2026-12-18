@@ -194,17 +194,22 @@ unsafe fn crb_submit_cmd(cmd: &[u8], resp_out: &mut [u8]) -> Result<usize, u8> {
     crb_write32(CRB_CTRL_CANCEL, 0u32);
     crb_write32(CRB_CTRL_START, 1u32);
     if !crb_wait_mask(CRB_CTRL_START, 1u32, 0u32) || (crb_read32(CRB_CTRL_STS) & CRB_CTRL_STS_ERROR) != 0 {
+        hal_explicit_zero(cmd_ptr, clen);
+        mfence();
         crb_release_idle();
         return Err(4);
     }
     // 5. Read 10-byte response header from verified CRB response buffer, validate bounds, copy payload
-    let rsp_ptr = rsp_pa as *const u8;
+    let rsp_ptr = rsp_pa as *mut u8;
     let b2 = ptr::read_volatile(rsp_ptr.add(2));
     let b3 = ptr::read_volatile(rsp_ptr.add(3));
     let b4 = ptr::read_volatile(rsp_ptr.add(4));
     let b5 = ptr::read_volatile(rsp_ptr.add(5));
     let resp_sz = u32::from_be_bytes([b2, b3, b4, b5]) as usize;
     if resp_sz < 10 || resp_sz > rcap || resp_sz > 256 {
+        hal_explicit_zero(cmd_ptr, clen);
+        hal_explicit_zero(rsp_ptr, 256);
+        mfence();
         crb_release_idle();
         return Err(5);
     }
@@ -214,6 +219,10 @@ unsafe fn crb_submit_cmd(cmd: &[u8], resp_out: &mut [u8]) -> Result<usize, u8> {
         *dst_ptr.add(k) = ptr::read_volatile(rsp_ptr.add(k));
         k = k.wrapping_add(1);
     }
+    // Wipe hardware CRB command + response MMIO RAM (prevents TPM2_Unseal plaintext residue!)
+    hal_explicit_zero(cmd_ptr, clen);
+    hal_explicit_zero(rsp_ptr, resp_sz);
+    mfence();
     crb_release_idle();
     Ok(resp_sz)
 }
@@ -310,7 +319,14 @@ pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64)
                     if rep.policy_rc == TPM2_RC_SUCCESS {
                         let l5 = encode_unseal(&mut w.cmd, TPM2_AEM_SEAL_HANDLE, sh);
                         if let Ok((urlen, urc)) = crb_run_step(w, l5) {
-                            rep.unseal_rc = if parse_unseal_response(&w.resp[..urlen], &mut w.unsealed) {
+                            let parsed = parse_unseal_response(&w.resp[..urlen], &mut w.unsealed);
+                            let mut nz = 0u8;
+                            let mut ui = 0usize;
+                            while ui < w.unsealed.len() {
+                                nz |= w.unsealed[ui];
+                                ui = core::hint::black_box(ui.wrapping_add(1));
+                            }
+                            rep.unseal_rc = if parsed && nz != 0 {
                                 urc
                             } else if urc == TPM2_RC_SUCCESS {
                                 0xFFFF_FFFE
@@ -325,6 +341,7 @@ pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64)
             }
         }
         hal_explicit_zero(w as *mut Tpm2WorkArea as *mut u8, core::mem::size_of::<Tpm2WorkArea>());
+        crate::secret::hal_scrub_stack_below();
     }
 
     let st = AemSealState::from_verified_aem(
@@ -358,5 +375,7 @@ pub(crate) unsafe fn tpm2_crb_transact_checked(
     {
         return Err(1);
     }
-    crb_submit_cmd(cmd, resp_out)
+    let r = crb_submit_cmd(cmd, resp_out);
+    crate::secret::hal_scrub_stack_below();
+    r
 }

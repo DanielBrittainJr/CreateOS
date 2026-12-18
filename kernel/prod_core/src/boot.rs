@@ -1854,52 +1854,69 @@ enum VaultLogEvent {
 }
 
 #[inline(never)]
-fn log_vault_event(ev: &VaultLogEvent) {
+fn log_vault_event(ev: &VaultLogEvent, is_hyp: bool) {
     match ev {
         VaultLogEvent::SaveOk { name_len, name, rec } => {
-            log_str("PROD_VAULT_FS: SAVE OK name=");
-            log_ascii_slice_serial(&name[..(*name_len as usize).min(20)]);
+            log_str("PROD_VAULT_FS: SAVE OK");
+            if is_hyp {
+                log_str(" name=");
+                log_ascii_slice_serial(&name[..(*name_len as usize).min(20)]);
+            }
             log_str(" epoch=");
             log_dec(rec.epoch);
-            log_str(" slot=");
-            log_dec(rec.slot as u64);
-            log_str(" lines=");
-            log_dec(rec.lines as u64);
-            log_str(" bytes=");
-            log_dec(rec.bytes as u64);
-            log_str(" sha8=");
-            log_hex8_serial(rec.sha_word0);
+            if is_hyp {
+                log_str(" slot=");
+                log_dec(rec.slot as u64);
+                log_str(" lines=");
+                log_dec(rec.lines as u64);
+                log_str(" bytes=");
+                log_dec(rec.bytes as u64);
+                log_str(" sha8=");
+                log_hex8_serial(rec.sha_word0);
+            }
             log_str("\n");
         }
         VaultLogEvent::LoadOk { name_len, name, rec } => {
-            log_str("PROD_VAULT_FS: LOAD OK name=");
-            log_ascii_slice_serial(&name[..(*name_len as usize).min(20)]);
+            log_str("PROD_VAULT_FS: LOAD OK");
+            if is_hyp {
+                log_str(" name=");
+                log_ascii_slice_serial(&name[..(*name_len as usize).min(20)]);
+            }
             log_str(" epoch=");
             log_dec(rec.epoch);
-            log_str(" slot=");
-            log_dec(rec.slot as u64);
-            log_str(" lines=");
-            log_dec(rec.lines as u64);
-            log_str(" bytes=");
-            log_dec(rec.bytes as u64);
-            log_str(" sha8=");
-            log_hex8_serial(rec.sha_word0);
+            if is_hyp {
+                log_str(" slot=");
+                log_dec(rec.slot as u64);
+                log_str(" lines=");
+                log_dec(rec.lines as u64);
+                log_str(" bytes=");
+                log_dec(rec.bytes as u64);
+                log_str(" sha8=");
+                log_hex8_serial(rec.sha_word0);
+            }
             log_str("\n");
         }
         VaultLogEvent::LsOk { epoch, files } => {
             log_str("PROD_VAULT_FS: LS OK epoch=");
             log_dec(*epoch);
-            log_str(" files=");
-            log_dec(*files as u64);
+            if is_hyp {
+                log_str(" files=");
+                log_dec(*files as u64);
+            }
             log_str("\n");
         }
         VaultLogEvent::RmOk { name_len, name, rec } => {
-            log_str("PROD_VAULT_FS: RM OK name=");
-            log_ascii_slice_serial(&name[..(*name_len as usize).min(20)]);
+            log_str("PROD_VAULT_FS: RM OK");
+            if is_hyp {
+                log_str(" name=");
+                log_ascii_slice_serial(&name[..(*name_len as usize).min(20)]);
+            }
             log_str(" epoch=");
             log_dec(rec.epoch);
-            log_str(" files=");
-            log_dec(rec.remaining as u64);
+            if is_hyp {
+                log_str(" files=");
+                log_dec(rec.remaining as u64);
+            }
             log_str("\n");
         }
         VaultLogEvent::Err(kind) => {
@@ -2911,7 +2928,7 @@ fn handle_workshell_enter(
                 log_r3_run_result(r3_res);
             }
             if let Some(ref vev) = vault_logged {
-                log_vault_event(vev);
+                log_vault_event(vev, rt.info().features.is_hypervisor);
             }
             if let Some(ref arec) = ai_logged {
                 log_ai_receipt(arec);
@@ -3071,11 +3088,27 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                         }
                         SessionUiAction::ShowAuthReject => {
                             crate::vault_fs_v2::scrub_vault_session_secrets();
-                            ctx.lock_banner = LockBanner::WrongPass(sess.failed_attempts());
+                            let fails = sess.failed_attempts();
+                            ctx.lock_banner = LockBanner::WrongPass(fails);
                             let linfo = ctx.make_lock_info(trep);
                             paint_storm_prompt(rt, linfo);
+                            // Exponential auth backoff on bare metal (500 -> 1000 -> 2000 -> 4000 -> 8000 ms),
+                            // draining any keys typed during cooldown so buffered attempts cannot queue.
+                            if !is_hyp {
+                                let shift = (fails.saturating_sub(1)).min(4) as u32;
+                                let delay_ms = (500u64 << shift).min(8_000u64);
+                                let hz = rt.timer_report().tsc_hz;
+                                if hz >= 1_000_000 {
+                                    let ticks = (hz / 1_000).saturating_mul(delay_ms);
+                                    let t0 = kernel_hal::cpu::rdtsc_serialized().raw();
+                                    while kernel_hal::cpu::rdtsc_serialized().raw().wrapping_sub(t0) < ticks {
+                                        core::hint::spin_loop();
+                                    }
+                                }
+                                rt.scrub_prod_session_kbd();
+                            }
                             log_str("PROD_SESSION: AUTH_REJECT fails=");
-                            log_dec(sess.failed_attempts() as u64);
+                            log_dec(fails as u64);
                             log_str("\n");
                         }
                         SessionUiAction::EnterSealedHalt => {

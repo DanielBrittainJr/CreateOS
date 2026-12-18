@@ -224,8 +224,12 @@ fn hal_scrub_argon2_64m_slab_force() {
     unsafe {
         while i < ARGON2_64MIB_WORDS {
             ptr::write_volatile(ptr.add(i), 0u64);
+            if (i & 7) == 7 {
+                crate::cpu::clflush_line(ptr.add(i & !7) as u64);
+            }
             i = i.wrapping_add(1);
         }
+        crate::cpu::mfence();
     }
     compiler_fence(Ordering::SeqCst);
     ARGON2_SLAB_DIRTY.store(false, Ordering::Release);
@@ -281,6 +285,9 @@ pub(crate) fn hal_run_fatal_scrub_hook() {
     BOOT_RNG_VALID.store(false, Ordering::Release);
     hal_zero_and_clflush_raw(src, 32);
     crate::types::PROD_SESSION_KBD.fatal_zero_raw();
+    unsafe {
+        crate::prod_kpti::fatal_scrub_prod_kpti_memory();
+    }
     if ARGON2_SLAB_DIRTY.load(Ordering::Acquire) {
         hal_scrub_argon2_64m_slab_force();
     }
@@ -433,12 +440,23 @@ pub extern "C" fn hal_derive_vault_key_argon2id(
         pwd_buf[k] = raw & mask;
         k += 1;
     }
+    // Constant-length 96-byte SHA-256 pre-hash eliminates both the variable `pwd.len()` loop and
+    // the discrete `|P| >= 45` BLAKE2b block-compression jump inside Argon2id H_0 (`I(|P|; T) = 0`)!
+    let mut pre = [0u8; 96];
+    let pre_tag = b"CreateOS-Argon2id-PreHash-v1:\x00\x00";
+    unsafe {
+        ptr::copy_nonoverlapping(pre_tag.as_ptr(), pre.as_mut_ptr(), 31);
+        *pre.as_mut_ptr().add(31) = len as u8;
+        ptr::copy_nonoverlapping(pwd_buf.as_ptr(), pre.as_mut_ptr().add(32), MAX_PASSWORD_BYTES);
+    }
+    let mut fixed_pwd = sha256::digest_to_be_bytes(&sha256::sha256_bytes(&pre));
+    hal_explicit_zero(pre.as_mut_ptr(), pre.len());
     ARGON2_SLAB_DIRTY.store(true, Ordering::Release);
     let slab_mem = unsafe { core::slice::from_raw_parts_mut(pa as *mut u64, ARGON2_64MIB_WORDS) };
     let params = argon2id_mem::Argon2Params::production_64mib();
     let ok = argon2id_mem::argon2id_compute_full(
         &params,
-        &pwd_buf[..len],
+        &fixed_pwd,
         salt,
         &[],
         b"CreateOS-VMK-Argon2id-v3-64M",
@@ -454,6 +472,7 @@ pub extern "C" fn hal_derive_vault_key_argon2id(
     hal_scrub_argon2_64m_slab_force();
     hal_explicit_zero(pa as *mut u8, 4096);
     ARGON2_SLAB_BUSY.store(false, Ordering::Release);
+    hal_explicit_zero(fixed_pwd.as_mut_ptr(), fixed_pwd.len());
     hal_explicit_zero(pwd_buf.as_mut_ptr(), pwd_buf.len());
     hal_explicit_zero(scratch_r.as_mut_ptr().cast::<u8>(), scratch_r.len() * 8);
     hal_explicit_zero(scratch_z.as_mut_ptr().cast::<u8>(), scratch_z.len() * 8);

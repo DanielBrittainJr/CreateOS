@@ -17,8 +17,9 @@ use prod_display_v2::{DisplayRect, TRUSTED_BAR_H};
 
 use crate::glyphs_v2::{blend4, glyph_alpha4, GLYPH_H, GLYPH_W};
 use crate::surface_v2::{
-    build_pill_u64, draw_text_into_strip, fill_ws_rect, paint_trusted_bar, LockBanner,
-    LockViewInfo, COL_DIM, COL_IVORY, COL_LOCK_BG, COL_MUTED, COL_REJECT_BG,
+    build_pill_u64, draw_text_into_strip, fill_ws_rect, paint_trusted_bar, present_ws_strip_fmt,
+    with_paint_strip, LockBanner, LockViewInfo, COL_DIM, COL_IVORY, COL_LOCK_BG, COL_MUTED,
+    COL_REJECT_BG, STRIP_W,
 };
 
 pub const MAX_COLS: usize = 128;
@@ -26,7 +27,6 @@ pub const MAX_ROWS: usize = 48;
 pub const MAX_CELLS: usize = MAX_COLS * MAX_ROWS; // 6,144 u64 words = 48 KiB in `.bss`
 
 const MAX_CLOUDS: usize = 9;
-const STRIP_W: usize = 256;
 
 // Cell render flags packed in bits 56..63 of the dirty-cell cache word.
 const FL_TOP_RIM: u8 = 1 << 0;
@@ -812,7 +812,7 @@ fn blit_single_cell(rt: &ProdRuntime, g: &StormGeom, c: usize, r: usize, packed:
                 gx += 1;
             }
         }
-        let _ = rt.present_prod_workspace_span(x0 as u32, (y0 + dy) as u32, &row_buf[..cw]);
+        let _ = present_ws_strip_fmt(rt, x0 as u32, (y0 + dy) as u32, &mut row_buf[..cw]);
         dy += 1;
     }
 }
@@ -842,31 +842,32 @@ fn paint_welcome_prefix(rt: &ProdRuntime, g: &StormGeom, chars_shown: usize, cur
     }
     let n = (rx1 - rx0).min(STRIP_W);
     let caret_x = g.lock_tx + chars_shown * GLYPH_W + 2;
-    let mut strip = [COL_LOCK_BG; STRIP_W];
-    let mut y = g.welcome_y;
-    while y < g.welcome_y + GLYPH_H {
-        let mut i = 0usize;
-        while i < n {
-            strip[i] = COL_LOCK_BG;
-            i += 1;
-        }
-        if chars_shown > 0 {
-            let show = chars_shown.min(WELCOME_LINE.len());
-            draw_text_into_strip(&mut strip[..n], rx0, y, g.lock_tx, g.welcome_y, &WELCOME_LINE[..show], COL_IVORY);
-        }
-        if cursor_on && y >= g.welcome_y + 1 && y < g.welcome_y + GLYPH_H - 1 {
-            let mut p = 0usize;
-            while p < n {
-                let px = rx0 + p;
-                if px >= caret_x && px < caret_x + 9 {
-                    strip[p] = COL_IVORY;
-                }
-                p += 1;
+    with_paint_strip(|strip| {
+        let mut y = g.welcome_y;
+        while y < g.welcome_y + GLYPH_H {
+            let mut i = 0usize;
+            while i < n {
+                strip[i] = COL_LOCK_BG;
+                i += 1;
             }
+            if chars_shown > 0 {
+                let show = chars_shown.min(WELCOME_LINE.len());
+                draw_text_into_strip(&mut strip[..n], rx0, y, g.lock_tx, g.welcome_y, &WELCOME_LINE[..show], COL_IVORY);
+            }
+            if cursor_on && y >= g.welcome_y + 1 && y < g.welcome_y + GLYPH_H - 1 {
+                let mut p = 0usize;
+                while p < n {
+                    let px = rx0 + p;
+                    if px >= caret_x && px < caret_x + 9 {
+                        strip[p] = COL_IVORY;
+                    }
+                    p += 1;
+                }
+            }
+            let _ = present_ws_strip_fmt(rt, rx0 as u32, y as u32, &mut strip[..n]);
+            y += 1;
         }
-        let _ = rt.present_prod_workspace_span(rx0 as u32, y as u32, &strip[..n]);
-        y += 1;
-    }
+    });
     rt.flush_prod_fb();
 }
 
@@ -899,48 +900,49 @@ pub fn paint_storm_prompt(rt: &ProdRuntime, info: LockViewInfo) {
 
     let rx0 = 52usize;
     let rx1 = (g.lock_tx + 380).min(g.sw);
-    let mut strip = [COL_LOCK_BG; STRIP_W];
-    let mut y = y0;
-    while y < y1 {
-        let mut x0 = rx0;
-        while x0 < rx1 {
-            let n = (rx1 - x0).min(STRIP_W);
-            let mut i = 0usize;
-            while i < n {
-                strip[i] = COL_LOCK_BG;
-                i += 1;
-            }
-            if y >= g.prompt_y && y < g.prompt_y + GLYPH_H {
-                draw_text_into_strip(&mut strip[..n], x0, y, g.lock_tx, g.prompt_y, prompt_lbl, COL_MUTED);
-                if show_caret && y >= g.prompt_y + 1 && y < g.prompt_y + GLYPH_H - 1 {
-                    let mut p = 0usize;
-                    while p < n {
-                        let px = x0 + p;
-                        if px >= caret_x && px < caret_x + 9 {
-                            strip[p] = COL_IVORY;
+    with_paint_strip(|strip| {
+        let mut y = y0;
+        while y < y1 {
+            let mut x0 = rx0;
+            while x0 < rx1 {
+                let n = (rx1 - x0).min(STRIP_W);
+                let mut i = 0usize;
+                while i < n {
+                    strip[i] = COL_LOCK_BG;
+                    i += 1;
+                }
+                if y >= g.prompt_y && y < g.prompt_y + GLYPH_H {
+                    draw_text_into_strip(&mut strip[..n], x0, y, g.lock_tx, g.prompt_y, prompt_lbl, COL_MUTED);
+                    if show_caret && y >= g.prompt_y + 1 && y < g.prompt_y + GLYPH_H - 1 {
+                        let mut p = 0usize;
+                        while p < n {
+                            let px = x0 + p;
+                            if px >= caret_x && px < caret_x + 9 {
+                                strip[p] = COL_IVORY;
+                            }
+                            p += 1;
                         }
-                        p += 1;
                     }
                 }
-            }
-            if !status_txt.is_empty() && y >= g.status_y && y < g.status_y + GLYPH_H {
-                if show_err_bar && y >= g.status_y + 2 && y < g.status_y + GLYPH_H - 2 {
-                    let mut p = 0usize;
-                    while p < n {
-                        let px = x0 + p;
-                        if px >= 60 && px < 64 {
-                            strip[p] = COL_REJECT_BG;
+                if !status_txt.is_empty() && y >= g.status_y && y < g.status_y + GLYPH_H {
+                    if show_err_bar && y >= g.status_y + 2 && y < g.status_y + GLYPH_H - 2 {
+                        let mut p = 0usize;
+                        while p < n {
+                            let px = x0 + p;
+                            if px >= 60 && px < 64 {
+                                strip[p] = COL_REJECT_BG;
+                            }
+                            p += 1;
                         }
-                        p += 1;
                     }
+                    draw_text_into_strip(&mut strip[..n], x0, y, g.lock_tx, g.status_y, status_txt, status_fg);
                 }
-                draw_text_into_strip(&mut strip[..n], x0, y, g.lock_tx, g.status_y, status_txt, status_fg);
+                let _ = present_ws_strip_fmt(rt, x0 as u32, y as u32, &mut strip[..n]);
+                x0 += n;
             }
-            let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
-            x0 += n;
+            y += 1;
         }
-        y += 1;
-    }
+    });
     rt.flush_prod_fb();
 }
 

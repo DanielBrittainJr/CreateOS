@@ -647,9 +647,11 @@ unsafe fn carve_huge_pool_range(
     let elapsed = crate::cpu::rdtsc_serialized().raw().wrapping_sub(before);
     HUGE_ZERO.with(|cell| *cell = Some((base, elapsed, slabs, staging)));
     if slabs > staging + 32 {
+        // Reserve the top 32 slabs (`64 MiB`) exclusively for Argon2id (zero overlap with `HUGE_POOL`!).
+        let argon_start = slabs - 32;
         crate::secret::register_argon2_64m_slab(
-            base.wrapping_add(((staging + 1) as u64) << 21),
-            (slabs - staging - 1) << 21,
+            base.wrapping_add((argon_start as u64) << 21),
+            32 << 21,
         );
     }
     (base, slabs, staging, end, ex)
@@ -670,9 +672,10 @@ unsafe fn register_huge_pool(
         if !p.init_in_place(end, ex) {
             fatal_halt("FATAL: huge pool init\n");
         }
+        let pool_slabs = if slabs > staging + 32 { slabs - 32 } else { slabs };
         let mut s = 1usize;
-        while s < slabs {
-            let zone = match hw_seal_v2::classify_slab_zone_pure(s, staging, slabs) {
+        while s < pool_slabs {
+            let zone = match hw_seal_v2::classify_slab_zone_pure(s, staging, pool_slabs) {
                 hw_seal_v2::SLAB_ZONE_DMA_STAGING => PoolZone::DmaStaging,
                 hw_seal_v2::SLAB_ZONE_PROTECTED => PoolZone::ProtectedPool,
                 _ => fatal_halt("FATAL: huge slab zone invalid\n"),

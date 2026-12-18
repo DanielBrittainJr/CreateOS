@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 use kernel_hal::types::ProdRuntime;
+use kernel_hal::KCell;
 use prod_display_v2::{DisplayRect, TRUSTED_BAR_H};
 use session_v2::{compute_wm_layout, LayoutPreset};
 
@@ -21,7 +22,52 @@ use crate::edit_buf_v2::EditBuf;
 use crate::glyphs_v2::{blend4, glyph_alpha4, GLYPH_H, GLYPH_W};
 use crate::r3_disp_v2::{R3TileSurface, R3_TILE_H, R3_TILE_W, R3_TILE_WORDS};
 
-const STRIP_W: usize = 256;
+pub(crate) const STRIP_W: usize = 256;
+static PAINT_STRIP: KCell<[u32; STRIP_W]> = KCell::new();
+
+#[inline(never)]
+fn init_paint_strip_once(slot: &mut Option<[u32; STRIP_W]>) {
+    if slot.is_none() {
+        *slot = Some([0u32; STRIP_W]);
+    }
+}
+
+/// Shared off-stack `256`-pixel (`1 KiB`) scanline scratch buffer in `.bss` (eliminates 9x 1 KiB stack frames).
+#[inline(always)]
+pub(crate) fn with_paint_strip<R>(f: impl FnOnce(&mut [u32; STRIP_W]) -> R) -> R {
+    PAINT_STRIP.with(|slot| {
+        if slot.is_none() {
+            init_paint_strip_once(slot);
+        }
+        f(slot.as_mut().unwrap())
+    })
+}
+
+/// Converts internal `0x00RR_GGBB` (`BGRX` native when `pixel_format == 1`) into `RGBX` (`0x00BB_GGRR`)
+/// when running on a `pixel_format == 0` GOP framebuffer (zero work on `BGRX`!).
+#[inline(always)]
+fn convert_strip_for_gop(buf: &mut [u32], pixel_format: u32) {
+    if pixel_format == 0 {
+        let mut i = 0usize;
+        while i < buf.len() {
+            let c = buf[i];
+            buf[i] = ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+            i += 1;
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn present_ws_strip_fmt(rt: &ProdRuntime, x: u32, y: u32, buf: &mut [u32]) -> bool {
+    convert_strip_for_gop(buf, rt.info().gop.pixel_format);
+    rt.present_prod_workspace_span(x, y, buf)
+}
+
+#[inline(always)]
+fn present_bar_strip_fmt(rt: &ProdRuntime, x: u32, y: u32, buf: &mut [u32]) -> bool {
+    convert_strip_for_gop(buf, rt.info().gop.pixel_format);
+    rt.present_prod_bar_span(x, y, buf)
+}
 pub const CURSOR_W: usize = 12;
 pub const CURSOR_H: usize = 16;
 
@@ -413,27 +459,28 @@ fn fill_bar_with_badge(
     div_col: u32,
     badge_col: u32,
 ) -> bool {
-    let mut strip = [0u32; STRIP_W];
-    let mut y = 0usize;
-    while y < TRUSTED_BAR_H as usize {
-        let base_col = if y == (TRUSTED_BAR_H as usize - 1) { div_col } else { bar_col };
-        let mut x0 = 0usize;
-        while x0 < w {
-            let n = (w - x0).min(STRIP_W);
-            let mut i = 0usize;
-            while i < n {
-                let x = x0 + i;
-                strip[i] = if y >= 12 && y < 24 && x >= 12 && x < 24 { badge_col } else { base_col };
-                i += 1;
+    with_paint_strip(|strip| {
+        let mut y = 0usize;
+        while y < TRUSTED_BAR_H as usize {
+            let base_col = if y == (TRUSTED_BAR_H as usize - 1) { div_col } else { bar_col };
+            let mut x0 = 0usize;
+            while x0 < w {
+                let n = (w - x0).min(STRIP_W);
+                let mut i = 0usize;
+                while i < n {
+                    let x = x0 + i;
+                    strip[i] = if y >= 12 && y < 24 && x >= 12 && x < 24 { badge_col } else { base_col };
+                    i += 1;
+                }
+                if !present_bar_strip_fmt(rt, x0 as u32, y as u32, &mut strip[..n]) {
+                    return false;
+                }
+                x0 += n;
             }
-            if !rt.present_prod_bar_span(x0 as u32, y as u32, &strip[..n]) {
-                return false;
-            }
-            x0 += n;
+            y += 1;
         }
-        y += 1;
-    }
-    true
+        true
+    })
 }
 
 /// Shared safe Layer-2 workspace solid-rectangle fill via `present_prod_workspace_span`.
@@ -442,21 +489,32 @@ pub(crate) fn fill_ws_rect(rt: &ProdRuntime, rect: DisplayRect, color: u32) -> b
     if rect.y < TRUSTED_BAR_H || rect.w == 0 || rect.h == 0 {
         return false;
     }
-    let mut strip = [color; STRIP_W];
-    let mut dy = 0u32;
-    while dy < rect.h {
-        let mut dx = 0u32;
-        while dx < rect.w {
-            let n = ((rect.w - dx) as usize).min(STRIP_W);
-            if !rt.present_prod_workspace_span(rect.x + dx, rect.y + dy, &strip[..n]) {
-                return false;
-            }
-            dx += n as u32;
+    let fmt = rt.info().gop.pixel_format;
+    let packed = if fmt == 0 {
+        ((color & 0xFF) << 16) | (color & 0xFF00) | ((color >> 16) & 0xFF)
+    } else {
+        color
+    };
+    with_paint_strip(|strip| {
+        let mut i = 0usize;
+        while i < STRIP_W {
+            strip[i] = packed;
+            i += 1;
         }
-        dy += 1;
-    }
-    let _ = &mut strip[0];
-    true
+        let mut dy = 0u32;
+        while dy < rect.h {
+            let mut dx = 0u32;
+            while dx < rect.w {
+                let n = ((rect.w - dx) as usize).min(STRIP_W);
+                if !rt.present_prod_workspace_span(rect.x + dx, rect.y + dy, &strip[..n]) {
+                    return false;
+                }
+                dx += n as u32;
+            }
+            dy += 1;
+        }
+        true
+    })
 }
 
 /// Boot-time heartbeat mark (Oracles #22-#25).
@@ -466,11 +524,7 @@ pub fn draw_prod_heartbeat(rt: &ProdRuntime) -> bool {
     if g.h_res < 640 || g.v_res < 480 || g.ppsl < g.h_res {
         return false;
     }
-    let (bg, bar, accent) = if g.pixel_format == 1 {
-        (0x0009_0D14u32, 0x0012_1C2Bu32, 0x003B_D6A0u32)
-    } else {
-        (0x0014_0D09u32, 0x002B_1C12u32, 0x00A0_D63Bu32)
-    };
+    let (bg, bar, accent) = (0x0009_0D14u32, 0x0012_1C2Bu32, 0x003B_D6A0u32);
     if !fill_bar_with_badge(rt, g.h_res as usize, bar, accent, accent)
         || !fill_ws_rect(
             rt,
@@ -1051,33 +1105,34 @@ fn paint_workstation_rect(
     let ed_stat_len = build_editor_status(edit, info.focus, &mut ed_stat);
 
     let x_end = rx1.min(lay.sw);
-    let mut strip = [0u32; STRIP_W];
-    let mut y = y_start;
-    while y < y_end {
-        let mut x0 = rx0;
-        while x0 < x_end {
-            let n = (x_end - x0).min(STRIP_W);
-            let x1 = x0 + n;
-            let mut i = 0usize;
-            while i < n {
-                strip[i] = STUDIO_PAL.work_bg;
-                i += 1;
+    with_paint_strip(|strip| {
+        let mut y = y_start;
+        while y < y_end {
+            let mut x0 = rx0;
+            while x0 < x_end {
+                let n = (x_end - x0).min(STRIP_W);
+                let x1 = x0 + n;
+                let mut i = 0usize;
+                while i < n {
+                    strip[i] = STUDIO_PAL.work_bg;
+                    i += 1;
+                }
+                if y >= lay.left.y && y < lay.left.y1() && x1 > lay.left.x && x0 < lay.left.x1() {
+                    fill_editor_span(&mut strip[..n], x0, y, lay.left, info.focus, edit, &ed_stat[..ed_stat_len]);
+                }
+                if y >= lay.vp.y && y < lay.vp.y1() && x1 > lay.vp.x && x0 < lay.vp.x1() {
+                    fill_viewport_span(&mut strip[..n], x0, y, lay.vp, info.layout, r3_tile, r3_pixels);
+                }
+                if y >= lay.shell.y && y < lay.shell.y1() && x1 > lay.shell.x && x0 < lay.shell.x1() {
+                    fill_shell_span(&mut strip[..n], x0, y, lay.shell, info.focus, info.last_run_err, shell_log, typed_cmd);
+                }
+                overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
+                let _ = present_ws_strip_fmt(rt, x0 as u32, y as u32, &mut strip[..n]);
+                x0 += n;
             }
-            if y >= lay.left.y && y < lay.left.y1() && x1 > lay.left.x && x0 < lay.left.x1() {
-                fill_editor_span(&mut strip[..n], x0, y, lay.left, info.focus, edit, &ed_stat[..ed_stat_len]);
-            }
-            if y >= lay.vp.y && y < lay.vp.y1() && x1 > lay.vp.x && x0 < lay.vp.x1() {
-                fill_viewport_span(&mut strip[..n], x0, y, lay.vp, info.layout, r3_tile, r3_pixels);
-            }
-            if y >= lay.shell.y && y < lay.shell.y1() && x1 > lay.shell.x && x0 < lay.shell.x1() {
-                fill_shell_span(&mut strip[..n], x0, y, lay.shell, info.focus, info.last_run_err, shell_log, typed_cmd);
-            }
-            overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
-            let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
-            x0 += n;
+            y += 1;
         }
-        y += 1;
-    }
+    });
 }
 
 /// Paints the unlocked barebones 3-pane workspace in 1 instant frame.
@@ -1187,19 +1242,20 @@ pub fn paint_viewport_pane(
     cursor: Option<(u16, u16)>,
 ) {
     let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, layout);
-    let mut strip = [0u32; STRIP_W];
-    let mut y = lay.vp.y;
-    while y < lay.vp.y1() {
-        let mut x0 = lay.vp.x;
-        while x0 < lay.vp.x1() {
-            let n = (lay.vp.x1() - x0).min(STRIP_W);
-            fill_viewport_span(&mut strip[..n], x0, y, lay.vp, layout, r3_tile, r3_pixels);
-            overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
-            let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
-            x0 += n;
+    with_paint_strip(|strip| {
+        let mut y = lay.vp.y;
+        while y < lay.vp.y1() {
+            let mut x0 = lay.vp.x;
+            while x0 < lay.vp.x1() {
+                let n = (lay.vp.x1() - x0).min(STRIP_W);
+                fill_viewport_span(&mut strip[..n], x0, y, lay.vp, layout, r3_tile, r3_pixels);
+                overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
+                let _ = present_ws_strip_fmt(rt, x0 as u32, y as u32, &mut strip[..n]);
+                x0 += n;
+            }
+            y += 1;
         }
-        y += 1;
-    }
+    });
     rt.flush_prod_fb();
 }
 
@@ -1216,19 +1272,20 @@ pub fn paint_editor_pane(
     let mut ed_stat = [0u8; 56];
     let ed_stat_len = build_editor_status(edit, focus, &mut ed_stat);
 
-    let mut strip = [0u32; STRIP_W];
-    let mut y = lay.left.y;
-    while y < lay.left.y1() {
-        let mut x0 = lay.left.x;
-        while x0 < lay.left.x1() {
-            let n = (lay.left.x1() - x0).min(STRIP_W);
-            fill_editor_span(&mut strip[..n], x0, y, lay.left, focus, edit, &ed_stat[..ed_stat_len]);
-            overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
-            let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
-            x0 += n;
+    with_paint_strip(|strip| {
+        let mut y = lay.left.y;
+        while y < lay.left.y1() {
+            let mut x0 = lay.left.x;
+            while x0 < lay.left.x1() {
+                let n = (lay.left.x1() - x0).min(STRIP_W);
+                fill_editor_span(&mut strip[..n], x0, y, lay.left, focus, edit, &ed_stat[..ed_stat_len]);
+                overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
+                let _ = present_ws_strip_fmt(rt, x0 as u32, y as u32, &mut strip[..n]);
+                x0 += n;
+            }
+            y += 1;
         }
-        y += 1;
-    }
+    });
     rt.flush_prod_fb();
 }
 
@@ -1245,19 +1302,20 @@ pub fn paint_shell_body(
 ) {
     let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, layout);
 
-    let mut strip = [0u32; STRIP_W];
-    let mut y = lay.shell.y;
-    while y < lay.shell.y1() {
-        let mut x0 = lay.shell.x;
-        while x0 < lay.shell.x1() {
-            let n = (lay.shell.x1() - x0).min(STRIP_W);
-            fill_shell_span(&mut strip[..n], x0, y, lay.shell, focus, last_run_err, shell_log, typed_cmd);
-            overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
-            let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
-            x0 += n;
+    with_paint_strip(|strip| {
+        let mut y = lay.shell.y;
+        while y < lay.shell.y1() {
+            let mut x0 = lay.shell.x;
+            while x0 < lay.shell.x1() {
+                let n = (lay.shell.x1() - x0).min(STRIP_W);
+                fill_shell_span(&mut strip[..n], x0, y, lay.shell, focus, last_run_err, shell_log, typed_cmd);
+                overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
+                let _ = present_ws_strip_fmt(rt, x0 as u32, y as u32, &mut strip[..n]);
+                x0 += n;
+            }
+            y += 1;
         }
-        y += 1;
-    }
+    });
     rt.flush_prod_fb();
 }
 
@@ -1283,34 +1341,35 @@ pub fn paint_shell_prompt_line(
     let rx1 = lay.shell.x1() - 2;
     let caret_x = sx + 100 + typed_cmd.len() * GLYPH_W + 2;
 
-    let mut strip = [0u32; STRIP_W];
-    let mut y = py;
-    while y < py + GLYPH_H + 2 {
-        let mut x0 = rx0;
-        while x0 < rx1 {
-            let n = (rx1 - x0).min(STRIP_W);
-            let mut i = 0usize;
-            while i < n {
-                strip[i] = pal.shell_bg;
-                i += 1;
-            }
-            draw_text_into_strip(&mut strip[..n], x0, y, sx, py, b"createos> ", pal.accent);
-            draw_text_into_strip(&mut strip[..n], x0, y, sx + 100, py, typed_cmd, COL_IVORY);
-            if y >= py + 2 && y < py + GLYPH_H - 2 {
-                let mut p = 0usize;
-                while p < n {
-                    let px = x0 + p;
-                    if px >= caret_x && px < caret_x + 9 {
-                        strip[p] = pal.accent;
-                    }
-                    p += 1;
+    with_paint_strip(|strip| {
+        let mut y = py;
+        while y < py + GLYPH_H + 2 {
+            let mut x0 = rx0;
+            while x0 < rx1 {
+                let n = (rx1 - x0).min(STRIP_W);
+                let mut i = 0usize;
+                while i < n {
+                    strip[i] = pal.shell_bg;
+                    i += 1;
                 }
+                draw_text_into_strip(&mut strip[..n], x0, y, sx, py, b"createos> ", pal.accent);
+                draw_text_into_strip(&mut strip[..n], x0, y, sx + 100, py, typed_cmd, COL_IVORY);
+                if y >= py + 2 && y < py + GLYPH_H - 2 {
+                    let mut p = 0usize;
+                    while p < n {
+                        let px = x0 + p;
+                        if px >= caret_x && px < caret_x + 9 {
+                            strip[p] = pal.accent;
+                        }
+                        p += 1;
+                    }
+                }
+                overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
+                let _ = present_ws_strip_fmt(rt, x0 as u32, y as u32, &mut strip[..n]);
+                x0 += n;
             }
-            overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
-            let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
-            x0 += n;
+            y += 1;
         }
-        y += 1;
-    }
+    });
     rt.flush_prod_fb();
 }

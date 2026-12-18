@@ -264,7 +264,32 @@ pub fn argon2_index_alpha(
     } else {
         0u32
     };
-    let abs_pos: u32 = (((start_pos as u64) + (rel_pos as u64)) % (lane_length as u64)) as u32;
+    proof {
+        assert((ref_area_size as int) <= (lane_length as int)) by (nonlinear_arith)
+            requires
+                lane_length == segment_length * 4u32,
+                segment_length >= 2u32,
+                slice < 4u32,
+                index < segment_length,
+                ref_area_size <= lane_length || (
+                    (pass == 0u32 && slice == 0u32 && ref_area_size == index - 1u32)
+                    || (pass == 0u32 && slice != 0u32 && same_lane && ref_area_size == slice * segment_length + index - 1u32)
+                    || (pass == 0u32 && slice != 0u32 && !same_lane && ref_area_size <= slice * segment_length)
+                    || (pass != 0u32 && same_lane && ref_area_size == lane_length - segment_length + index - 1u32)
+                    || (pass != 0u32 && !same_lane && ref_area_size <= lane_length - segment_length)
+                );
+        assert((start_pos as int) < (lane_length as int)) by (nonlinear_arith)
+            requires
+                lane_length == segment_length * 4u32,
+                segment_length >= 2u32,
+                slice < 4u32,
+                start_pos == 0u32 || (slice < 3u32 && start_pos == (slice + 1u32) * segment_length);
+    }
+    // Since `start_pos < lane_length` and `rel_pos < lane_length`, `sum < 2 * lane_length`, so
+    // a single branchless conditional subtract replaces variable-latency hardware `DIV` (`0` DIVs!).
+    let sum: u64 = (start_pos as u64) + (rel_pos as u64);
+    let ll: u64 = lane_length as u64;
+    let abs_pos: u32 = if sum >= ll { (sum - ll) as u32 } else { sum as u32 };
     Some(abs_pos)
 }
 
@@ -1062,6 +1087,14 @@ pub fn argon2id_compute_full(
 
                     let ref_lane: u32 = if pass == 0u32 && slice == 0u32 {
                         cur_lane
+                    } else if p == 4u32 {
+                        proof { assert((j2 & 3u32) < 4u32) by (bit_vector); }
+                        j2 & 3u32
+                    } else if p == 2u32 {
+                        proof { assert((j2 & 1u32) < 2u32) by (bit_vector); }
+                        j2 & 1u32
+                    } else if p == 1u32 {
+                        0u32
                     } else {
                         j2 % p
                     };

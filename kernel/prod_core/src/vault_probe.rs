@@ -192,7 +192,7 @@ fn build_realistic_4part_gpt(
 }
 
 #[inline(never)]
-fn run_prod_vault_probe_inner() -> ProdVaultProbeReport {
+fn probe_vault_kats_and_argon() -> (bool, bool, bool, bool, bool, bool) {
     let rfc8439_kat_ok = verify_rfc8439_kat() && verify_rfc4231_hmac_kat();
     let t_a = [0x3Au8; 16];
     let t_b = [0x3Au8; 16];
@@ -232,8 +232,18 @@ fn run_prod_vault_probe_inner() -> ProdVaultProbeReport {
         && block_coords(65_536, 65_536, 32).is_none();
 
     let crc32_kat_ok = verify_crc32_check_value();
-    let nsze = 65_536u64;
+    (
+        rfc8439_kat_ok,
+        ct_eq_16_ok,
+        nonce_monotonic_ok,
+        rfc7693_rfc9106_kat_ok,
+        slab_coords_ok,
+        crc32_kat_ok,
+    )
+}
 
+#[inline(never)]
+fn probe_vault_gpt_and_lba_wall(nsze: u64) -> (Option<LbaWall>, bool, u32, u32) {
     let wall_opt = VAULT_MBR.with(|mbr| {
         VAULT_PRI_GPT.with(|pri| {
             VAULT_BAK_GPT.with(|bak| {
@@ -250,13 +260,210 @@ fn run_prod_vault_probe_inner() -> ProdVaultProbeReport {
             })
         })
     });
+    let Some(wall) = wall_opt else {
+        return (None, false, 0, 0);
+    };
+    let wall_first_lba = wall.first_lba();
+    let wall_last_lba = wall.last_lba();
+
+    let pool_base = 0x1000_0000u64;
+    let count = 4usize;
+    let rx0 = pool_base + SLAB_2M;
+    let rx2 = pool_base + 3 * SLAB_2M;
+    let tx_base = pool_base + 4 * SLAB_2M;
+    let prot0 = pool_base + 5 * SLAB_2M;
+    let mut vtd_asym_ok = false;
+    if let (Some(w_rx0), Some(w_rx2), Some(w_tx), Some(w_prot)) = (
+        encode_leaf_rw(pool_base, count, rx0, true),
+        encode_leaf_rw(pool_base, count, rx2, true),
+        encode_leaf_rw(pool_base, count, tx_base, true),
+        encode_leaf_rw(pool_base, count, prot0, true),
+    ) {
+        vtd_asym_ok = (w_rx0 & 3) == 2
+            && (w_rx2 & 3) == 2
+            && (w_tx & 3) == 1
+            && w_prot == 0
+            && audit_leaf_rw(pool_base, count, rx0, true, w_rx0)
+            && audit_leaf_rw(pool_base, count, tx_base, true, w_tx)
+            && audit_leaf_rw(pool_base, count, prot0, true, 0)
+            && !audit_leaf_rw(pool_base, count, tx_base, true, tx_base | 131);
+    }
+
+    let bad_lbas: [u64; 9] = [
+        0, 1, 2048, 6144, 8192,
+        wall_first_lba - 1,
+        wall_last_lba + 1,
+        u64::MAX,
+        nsze - 1,
+    ];
+    let mut out_of_wall_rejected = 0u32;
+    let mut bi = 0usize;
+    while bi < 9 {
+        let slba = bad_lbas[bi];
+        let range_ok = wall.check_write_range(slba, 1);
+        let sqe_built = build_walled_write_sqe(1, 1, &wall, slba, 1, tx_base, tx_base).is_some();
+        let forged_sqe: [u32; 16] = [
+            (1u32 << 16) | 0x01u32, 1, 0, 0, 0, 0,
+            tx_base as u32, (tx_base >> 32) as u32, 0, 0,
+            slba as u32, (slba >> 32) as u32, 0, 0, 0, 0,
+        ];
+        let audited = audit_walled_io_sqe(&forged_sqe, &wall, rx0, tx_base, tx_base, tx_base + SLAB_2M);
+        if !range_ok && !sqe_built && !audited {
+            out_of_wall_rejected += 1;
+        }
+        bi += 1;
+    }
+
+    let bad_opcs: [u32; 4] = [0x80, 0x84, 0x09, 0x08];
+    let mut destructive_opcs_rejected = 0u32;
+    let mut oi = 0usize;
+    while oi < 4 {
+        let sqe: [u32; 16] = [
+            (2u32 << 16) | bad_opcs[oi], 1, 0, 0, 0, 0,
+            tx_base as u32, (tx_base >> 32) as u32, 0, 0,
+            wall_first_lba as u32, (wall_first_lba >> 32) as u32, 7, 0, 0, 0,
+        ];
+        if !audit_walled_io_sqe(&sqe, &wall, rx0, tx_base, tx_base, tx_base + SLAB_2M) {
+            destructive_opcs_rejected += 1;
+        }
+        oi += 1;
+    }
+    (Some(wall), vtd_asym_ok, out_of_wall_rejected, destructive_opcs_rejected)
+}
+
+#[inline(never)]
+fn probe_vault_cow_siv_powercut(wall: &LbaWall) -> (bool, bool) {
+    let pool_base = 0x1000_0000u64;
+    let rx0 = pool_base + SLAB_2M;
+    let tx_base = pool_base + 4 * SLAB_2M;
+    let mut cow_powercut_ok = false;
+    let mut ciphertext_zero_cleartext = false;
+
+    VAULT_DATA_SLOT.with(|data_slot1| {
+        explicit_zero_slice(data_slot1);
+        let mut mk = [0x7Eu8; 32];
+        let vid = [0x19u8; 16];
+        let (mut k_syn, mut k_enc, mut k_sb) = derive_vault_subkeys_v3(&mk, &vid);
+        explicit_zero_slice(&mut mk);
+        let secret_marker = b"FACTOTUM_VMK_VAULT_SECRET_PAYLOAD_V3";
+        let mut mi = 0usize;
+        while mi < secret_marker.len() {
+            data_slot1[mi] = secret_marker[mi];
+            mi += 1;
+        }
+        let sb_a = VaultSuperblockV3 {
+            epoch: 1,
+            active_data_slot: 0,
+            tpm_nv_counter: 1,
+            vault_id: vid,
+            kdf_salt: [0x22u8; 16],
+            wrap_siv: [0x33u8; 32],
+            wrapped_mk: [0x44u8; 32],
+            wrap_tag: [0x55u8; 16],
+            dir_siv: [0x66u8; 32],
+            dir_tag: [0x11u8; 16],
+        };
+        if let Some(plan) = next_cow_plan_v3(Some((true, sb_a)), wall) {
+            if let (Some(w_data_sqe), Some(flush_sqe), Some(w_sb_sqe)) = (
+                build_walled_write_sqe(10, 1, wall, plan.target_data_lba, plan.nlb_per_4k, tx_base, tx_base),
+                build_flush_sqe(11, 1),
+                build_walled_write_sqe(12, 1, wall, plan.target_sb_lba, plan.nlb_per_4k, tx_base, tx_base),
+            ) {
+                let sqes_ok = audit_walled_io_sqe(&w_data_sqe, wall, rx0, tx_base, tx_base, tx_base + SLAB_2M)
+                    && audit_walled_io_sqe(&flush_sqe, wall, rx0, tx_base, tx_base, tx_base + SLAB_2M)
+                    && audit_walled_io_sqe(&w_sb_sqe, wall, rx0, tx_base, tx_base, tx_base + SLAB_2M);
+
+                let aad = encode_vault_aad_v3(&VaultAadV3 {
+                    version: 3,
+                    vault_id: vid,
+                    role: VAULT_ROLE_DIR,
+                    bank: plan.target_data_slot,
+                    epoch: plan.new_epoch,
+                    lba: plan.target_data_lba,
+                    slot_id: plan.target_data_slot as u32,
+                    payload_len: 4096,
+                });
+                let pt_hash = digest_to_be_bytes(&sha256_bytes(data_slot1));
+                let (dir_siv, mut k_page) =
+                    derive_siv_and_page_key_v3(&k_syn, &k_enc, &[0xA5u8; 16], &aad, &pt_hash);
+                let zero_nonce = [0u8; 12];
+                if let Some(tag) = aead_encrypt_in_place(&k_page, &zero_nonce, &aad, data_slot1) {
+                    let mut found_clear = false;
+                    let mut scan = 0usize;
+                    while scan + 8 <= 4096 {
+                        if &data_slot1[scan..scan + 8] == b"FACTOTUM" {
+                            found_clear = true;
+                        }
+                        scan += 1;
+                    }
+                    ciphertext_zero_cleartext = !found_clear;
+
+                    let sb_b = VaultSuperblockV3 {
+                        epoch: plan.new_epoch,
+                        active_data_slot: plan.target_data_slot,
+                        tpm_nv_counter: 2,
+                        dir_siv,
+                        dir_tag: tag,
+                        ..sb_a
+                    };
+                    let mut sb_a_buf = encode_superblock_v3(&sb_a, 0u8, &k_sb);
+                    let mut sb_b_buf = encode_superblock_v3(&sb_b, 1u8, &k_sb);
+                    let mut sb_bad_buf = sb_b_buf;
+                    sb_bad_buf[20] ^= 0xFF;
+
+                    let dec_a = decode_superblock_v3_authenticated(&sb_a_buf, 0u8, &k_sb);
+                    let dec_b_bad = decode_superblock_v3_authenticated(&sb_bad_buf, 1u8, &k_sb);
+                    let dec_b_ok = decode_superblock_v3_authenticated(&sb_b_buf, 1u8, &k_sb);
+
+                    let cut_before = pick_active_superblock_v3(dec_a, dec_b_bad, 1);
+                    let cut_after = pick_active_superblock_v3(dec_a, dec_b_ok, 2);
+                    let tie_denied = pick_active_superblock_v3(dec_a, dec_a, 1).is_none();
+                    let rollback_denied = pick_active_superblock_v3(dec_a, None, 2).is_none();
+
+                    let dec_payload_ok = aead_decrypt_in_place(&k_page, &zero_nonce, &aad, data_slot1, &tag)
+                        && data_slot1[0] == b'F'
+                        && data_slot1[7] == b'M';
+
+                    cow_powercut_ok = sqes_ok
+                        && matches!(cut_before, Some((true, sb)) if sb.epoch == 1)
+                        && matches!(cut_after, Some((false, sb)) if sb.epoch == 2)
+                        && tie_denied
+                        && rollback_denied
+                        && dec_payload_ok;
+
+                    explicit_zero_slice(&mut sb_a_buf);
+                    explicit_zero_slice(&mut sb_b_buf);
+                    explicit_zero_slice(&mut sb_bad_buf);
+                }
+                explicit_zero_slice(&mut k_page);
+            }
+        }
+        explicit_zero_slice(&mut k_syn);
+        explicit_zero_slice(&mut k_enc);
+        explicit_zero_slice(&mut k_sb);
+        explicit_zero_slice(data_slot1);
+        clflush_slice(data_slot1);
+    });
+    (cow_powercut_ok, ciphertext_zero_cleartext)
+}
+
+#[inline(never)]
+fn run_prod_vault_probe_inner() -> ProdVaultProbeReport {
+    let (
+        rfc8439_kat_ok,
+        ct_eq_16_ok,
+        nonce_monotonic_ok,
+        rfc7693_rfc9106_kat_ok,
+        slab_coords_ok,
+        crc32_kat_ok,
+    ) = probe_vault_kats_and_argon();
+
+    let (wall_opt, vtd_asym_ok, out_of_wall_rejected, destructive_opcs_rejected) =
+        probe_vault_gpt_and_lba_wall(65_536u64);
 
     let mut gpt_wall_minted = false;
     let mut wall_first_lba = 0u64;
     let mut wall_last_lba = 0u64;
-    let mut out_of_wall_rejected = 0u32;
-    let mut destructive_opcs_rejected = 0u32;
-    let mut vtd_asym_ok = false;
     let mut cow_powercut_ok = false;
     let mut ciphertext_zero_cleartext = false;
 
@@ -264,172 +471,9 @@ fn run_prod_vault_probe_inner() -> ProdVaultProbeReport {
         gpt_wall_minted = true;
         wall_first_lba = wall.first_lba();
         wall_last_lba = wall.last_lba();
-
-        let pool_base = 0x1000_0000u64;
-        let count = 4usize;
-        let rx0 = pool_base + SLAB_2M;
-        let rx2 = pool_base + 3 * SLAB_2M;
-        let tx_base = pool_base + 4 * SLAB_2M;
-        let prot0 = pool_base + 5 * SLAB_2M;
-        if let (Some(w_rx0), Some(w_rx2), Some(w_tx), Some(w_prot)) = (
-            encode_leaf_rw(pool_base, count, rx0, true),
-            encode_leaf_rw(pool_base, count, rx2, true),
-            encode_leaf_rw(pool_base, count, tx_base, true),
-            encode_leaf_rw(pool_base, count, prot0, true),
-        ) {
-            vtd_asym_ok = (w_rx0 & 3) == 2
-                && (w_rx2 & 3) == 2
-                && (w_tx & 3) == 1
-                && w_prot == 0
-                && audit_leaf_rw(pool_base, count, rx0, true, w_rx0)
-                && audit_leaf_rw(pool_base, count, tx_base, true, w_tx)
-                && audit_leaf_rw(pool_base, count, prot0, true, 0)
-                && !audit_leaf_rw(pool_base, count, tx_base, true, tx_base | 131);
-        }
-
-        let bad_lbas: [u64; 9] = [
-            0, 1, 2048, 6144, 8192,
-            wall_first_lba - 1,
-            wall_last_lba + 1,
-            u64::MAX,
-            nsze - 1,
-        ];
-        let mut bi = 0usize;
-        while bi < 9 {
-            let slba = bad_lbas[bi];
-            let range_ok = wall.check_write_range(slba, 1);
-            let sqe_built = build_walled_write_sqe(1, 1, &wall, slba, 1, tx_base, tx_base).is_some();
-            let forged_sqe: [u32; 16] = [
-                (1u32 << 16) | 0x01u32, 1, 0, 0, 0, 0,
-                tx_base as u32, (tx_base >> 32) as u32, 0, 0,
-                slba as u32, (slba >> 32) as u32, 0, 0, 0, 0,
-            ];
-            let audited = audit_walled_io_sqe(&forged_sqe, &wall, rx0, tx_base, tx_base, tx_base + SLAB_2M);
-            if !range_ok && !sqe_built && !audited {
-                out_of_wall_rejected += 1;
-            }
-            bi += 1;
-        }
-
-        let bad_opcs: [u32; 4] = [0x80, 0x84, 0x09, 0x08];
-        let mut oi = 0usize;
-        while oi < 4 {
-            let sqe: [u32; 16] = [
-                (2u32 << 16) | bad_opcs[oi], 1, 0, 0, 0, 0,
-                tx_base as u32, (tx_base >> 32) as u32, 0, 0,
-                wall_first_lba as u32, (wall_first_lba >> 32) as u32, 7, 0, 0, 0,
-            ];
-            if !audit_walled_io_sqe(&sqe, &wall, rx0, tx_base, tx_base, tx_base + SLAB_2M) {
-                destructive_opcs_rejected += 1;
-            }
-            oi += 1;
-        }
-
-        VAULT_DATA_SLOT.with(|data_slot1| {
-            explicit_zero_slice(data_slot1);
-            let mut mk = [0x7Eu8; 32];
-            let vid = [0x19u8; 16];
-            let (mut k_syn, mut k_enc, mut k_sb) = derive_vault_subkeys_v3(&mk, &vid);
-            explicit_zero_slice(&mut mk);
-            let secret_marker = b"FACTOTUM_VMK_VAULT_SECRET_PAYLOAD_V3";
-            let mut mi = 0usize;
-            while mi < secret_marker.len() {
-                data_slot1[mi] = secret_marker[mi];
-                mi += 1;
-            }
-            let sb_a = VaultSuperblockV3 {
-                epoch: 1,
-                active_data_slot: 0,
-                tpm_nv_counter: 1,
-                vault_id: vid,
-                kdf_salt: [0x22u8; 16],
-                wrap_siv: [0x33u8; 32],
-                wrapped_mk: [0x44u8; 32],
-                wrap_tag: [0x55u8; 16],
-                dir_siv: [0x66u8; 32],
-                dir_tag: [0x11u8; 16],
-            };
-            if let Some(plan) = next_cow_plan_v3(Some((true, sb_a)), &wall) {
-                if let (Some(w_data_sqe), Some(flush_sqe), Some(w_sb_sqe)) = (
-                    build_walled_write_sqe(10, 1, &wall, plan.target_data_lba, plan.nlb_per_4k, tx_base, tx_base),
-                    build_flush_sqe(11, 1),
-                    build_walled_write_sqe(12, 1, &wall, plan.target_sb_lba, plan.nlb_per_4k, tx_base, tx_base),
-                ) {
-                    let sqes_ok = audit_walled_io_sqe(&w_data_sqe, &wall, rx0, tx_base, tx_base, tx_base + SLAB_2M)
-                        && audit_walled_io_sqe(&flush_sqe, &wall, rx0, tx_base, tx_base, tx_base + SLAB_2M)
-                        && audit_walled_io_sqe(&w_sb_sqe, &wall, rx0, tx_base, tx_base, tx_base + SLAB_2M);
-
-                    let aad = encode_vault_aad_v3(&VaultAadV3 {
-                        version: 3,
-                        vault_id: vid,
-                        role: VAULT_ROLE_DIR,
-                        bank: plan.target_data_slot,
-                        epoch: plan.new_epoch,
-                        lba: plan.target_data_lba,
-                        slot_id: plan.target_data_slot as u32,
-                        payload_len: 4096,
-                    });
-                    let pt_hash = digest_to_be_bytes(&sha256_bytes(data_slot1));
-                    let (dir_siv, mut k_page) =
-                        derive_siv_and_page_key_v3(&k_syn, &k_enc, &[0xA5u8; 16], &aad, &pt_hash);
-                    let zero_nonce = [0u8; 12];
-                    if let Some(tag) = aead_encrypt_in_place(&k_page, &zero_nonce, &aad, data_slot1) {
-                        let mut found_clear = false;
-                        let mut scan = 0usize;
-                        while scan + 8 <= 4096 {
-                            if &data_slot1[scan..scan + 8] == b"FACTOTUM" {
-                                found_clear = true;
-                            }
-                            scan += 1;
-                        }
-                        ciphertext_zero_cleartext = !found_clear;
-
-                        let sb_b = VaultSuperblockV3 {
-                            epoch: plan.new_epoch,
-                            active_data_slot: plan.target_data_slot,
-                            tpm_nv_counter: 2,
-                            dir_siv,
-                            dir_tag: tag,
-                            ..sb_a
-                        };
-                        let mut sb_a_buf = encode_superblock_v3(&sb_a, 0u8, &k_sb);
-                        let mut sb_b_buf = encode_superblock_v3(&sb_b, 1u8, &k_sb);
-                        let mut sb_bad_buf = sb_b_buf;
-                        sb_bad_buf[20] ^= 0xFF;
-
-                        let dec_a = decode_superblock_v3_authenticated(&sb_a_buf, 0u8, &k_sb);
-                        let dec_b_bad = decode_superblock_v3_authenticated(&sb_bad_buf, 1u8, &k_sb);
-                        let dec_b_ok = decode_superblock_v3_authenticated(&sb_b_buf, 1u8, &k_sb);
-
-                        let cut_before = pick_active_superblock_v3(dec_a, dec_b_bad, 1);
-                        let cut_after = pick_active_superblock_v3(dec_a, dec_b_ok, 2);
-                        let tie_denied = pick_active_superblock_v3(dec_a, dec_a, 1).is_none();
-                        let rollback_denied = pick_active_superblock_v3(dec_a, None, 2).is_none();
-
-                        let dec_payload_ok = aead_decrypt_in_place(&k_page, &zero_nonce, &aad, data_slot1, &tag)
-                            && data_slot1[0] == b'F'
-                            && data_slot1[7] == b'M';
-
-                        cow_powercut_ok = sqes_ok
-                            && matches!(cut_before, Some((true, sb)) if sb.epoch == 1)
-                            && matches!(cut_after, Some((false, sb)) if sb.epoch == 2)
-                            && tie_denied
-                            && rollback_denied
-                            && dec_payload_ok;
-
-                        explicit_zero_slice(&mut sb_a_buf);
-                        explicit_zero_slice(&mut sb_b_buf);
-                        explicit_zero_slice(&mut sb_bad_buf);
-                    }
-                    explicit_zero_slice(&mut k_page);
-                }
-            }
-            explicit_zero_slice(&mut k_syn);
-            explicit_zero_slice(&mut k_enc);
-            explicit_zero_slice(&mut k_sb);
-            explicit_zero_slice(data_slot1);
-            clflush_slice(data_slot1);
-        });
+        let (cow_ok, clear_ok) = probe_vault_cow_siv_powercut(&wall);
+        cow_powercut_ok = cow_ok;
+        ciphertext_zero_cleartext = clear_ok;
     }
 
     ProdVaultProbeReport {

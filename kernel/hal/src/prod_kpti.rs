@@ -354,7 +354,15 @@ pub(crate) unsafe fn audit_prod_domain_pml4(dom: usize, expect_revoked: bool) ->
             }
             let pa = pte & PHYS_ADDR_MASK_4K;
             let in_own = pa >= dom_frames_lo && pa < dom_frames_hi;
-            let in_shared_ro = !is_w && !is_x && pa >= all_frames_lo && pa < all_frames_hi;
+            let pool_off = pa.wrapping_sub(all_frames_lo);
+            // Only slot `[2]` (Column surface) of non-Factotum domains (`d >= 2`) may be mapped `U_RO`
+            // into another domain; NEVER `Dom 0`/`Dom 1` (Factotum) and NEVER `[0]`/`[1]`/`[3]` private frames!
+            let in_shared_ro = !is_w
+                && !is_x
+                && pa >= all_frames_lo
+                && pa < all_frames_hi
+                && pool_off >= 0x8000
+                && (pool_off & 0x3FFF) == 0x2000;
             if !in_own && !in_shared_ro {
                 return false;
             }
@@ -844,26 +852,24 @@ pub(crate) unsafe fn execute_prod_super_l_lock_barrier(
     if crate::fb::bytes(&gop).is_none() || gop.v_res <= TRUSTED_BAR_H {
         return None;
     }
-    // Tear down all Membrane 0 domains (3=Studio, 4=AI Clerk, 5=DisplayServer, 6=WM)
-    let mem0_doms: [usize; 4] = [3, 4, 5, 6];
-    let mut di = 0usize;
-    while di < 4 {
-        let d = mem0_doms[di];
-        let pt = ptr::addr_of_mut!(PROD_DOMAIN_PTS[d]);
+    // Tear down ALL 16 Ring-3 domains (`Dom 0..15`, incl. Factotum `Dom 1`, LockArt `Dom 2`,
+    // Membrane 0 `Dom 3..6`, and Phase 18+ `Dom 7..15`) in a single non-unrolled loop + clflush!
+    let pts_base = ptr::addr_of_mut!(PROD_DOMAIN_PTS) as *mut ProdDomainPt;
+    let frames_base = ptr::addr_of_mut!(PROD_DOM_FRAMES) as *mut [Page4K; 4];
+    let xsave_base = ptr::addr_of!(PROD_XSAVE_AREAS) as *const Page4K;
+    let mut d = 0usize;
+    let mut all_xsave_ok = true;
+    while d < MAX_DOMAINS {
+        let pt = pts_base.add(d);
         ptr::write_volatile(ptr::addr_of_mut!((*pt).pml4.0[2]), 0);
-        let mut t = 0usize;
-        while t < 512 {
-            ptr::write_volatile(ptr::addr_of_mut!((*pt).usr_pt.0[t]), 0);
-            t += 1;
+        hal_explicit_zero((*pt).usr_pt.0.as_mut_ptr() as *mut u8, 4096);
+        let fbase = frames_base.add(d) as *mut u8;
+        crate::secret::hal_zero_and_clflush_raw(fbase, 4 * 4096);
+        if !reset_prod_xsave_area(d) {
+            all_xsave_ok = false;
         }
-        let mut f = 0usize;
-        while f < 4 {
-            let p = (*ptr::addr_of_mut!(PROD_DOM_FRAMES[d][f])).0.as_mut_ptr();
-            crate::secret::hal_explicit_zero(p, 4096);
-            f += 1;
-        }
-        let _ = reset_prod_xsave_area(d);
-        di += 1;
+        crate::cpu::clflush_slice(&(*xsave_base.add(d)).0);
+        d = core::hint::black_box(d.wrapping_add(1));
     }
     let cur_cr3 = read_cr3();
     write_cr3(cur_cr3);
@@ -882,27 +888,56 @@ pub(crate) unsafe fn execute_prod_super_l_lock_barrier(
     let pitch = gop.ppsl as usize;
     let h = gop.v_res as usize;
     let mut y = TRUSTED_BAR_H as usize;
+    let mut rows_wiped = 0usize;
     while y < h {
         let row = fb.add(y * pitch);
         let mut x = 0usize;
         while x < pitch {
             ptr::write_volatile(row.add(x), fill_pixel);
-            x += 1;
+            x = x.wrapping_add(1);
         }
-        y += 1;
+        rows_wiped = rows_wiped.wrapping_add(1);
+        y = y.wrapping_add(1);
     }
     sfence();
 
-    // Re-audit all 4 Membrane 0 domain PML4s are completely revoked
-    let all_revoked = audit_prod_domain_pml4(3, true)
-        && audit_prod_domain_pml4(4, true)
-        && audit_prod_domain_pml4(5, true)
-        && audit_prod_domain_pml4(6, true);
-    if !all_revoked {
+    // Re-audit ALL 16 domain PML4s are completely revoked
+    let mut all_revoked = true;
+    let mut ad = 0usize;
+    while ad < MAX_DOMAINS {
+        if !audit_prod_domain_pml4(ad, true) {
+            all_revoked = false;
+        }
+        ad = core::hint::black_box(ad.wrapping_add(1));
+    }
+    let fb_wiped = rows_wiped == h - (TRUSTED_BAR_H as usize);
+    if !all_revoked || !all_xsave_ok || !fb_wiped {
         return None;
     }
 
-    DisplayLockReceipt::from_verified_display_barrier(session_gen, true, true, true, true)
+    DisplayLockReceipt::from_verified_display_barrier(session_gen, fb_wiped, all_revoked, all_xsave_ok, true)
+}
+
+/// Lock-free fatal-exit scrub of ALL Ring-3 domain frames (`256 KiB`), XSAVE areas (`64 KiB`),
+/// and multi-page compositor surface rings (`96 KiB`), plus cache-line flush!
+#[inline(never)]
+pub(crate) unsafe fn fatal_scrub_prod_kpti_memory() {
+    crate::secret::hal_zero_and_clflush_raw(
+        ptr::addr_of_mut!(PROD_DOM_FRAMES) as *mut u8,
+        core::mem::size_of::<[[Page4K; 4]; MAX_DOMAINS]>(),
+    );
+    crate::secret::hal_zero_and_clflush_raw(
+        ptr::addr_of_mut!(PROD_XSAVE_AREAS) as *mut u8,
+        core::mem::size_of::<[Page4K; MAX_DOMAINS]>(),
+    );
+    crate::secret::hal_zero_and_clflush_raw(
+        ptr::addr_of_mut!(PROD_SURF_D3) as *mut u8,
+        core::mem::size_of::<[Page4K; PROD_SURF_RING_PAGES]>(),
+    );
+    crate::secret::hal_zero_and_clflush_raw(
+        ptr::addr_of_mut!(PROD_SURF_D5) as *mut u8,
+        core::mem::size_of::<[Page4K; PROD_SURF_RING_PAGES]>(),
+    );
 }
 
 /// Phase 11C Multi-Page Zero-Copy Ring-3 Surface Producer Map (`48 KiB` = `12 x 4 KiB` pages):

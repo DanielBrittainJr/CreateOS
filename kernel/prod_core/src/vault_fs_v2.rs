@@ -301,7 +301,8 @@ fn open_active_sb_and_dir(
     }
 }
 
-/// Absorbs the one-shot UEFI `EFI_RNG_PROTOCOL` boot seed + TPM2 PCR0 + TSC into the entropy pool.
+/// Absorbs the one-shot UEFI `EFI_RNG_PROTOCOL` boot seed + 256-bit hardware `TPM2_GetRandom(32)`
+/// entropy + TPM2 PCR0 + TSC into the forward-secure entropy pool (`+0` HAL asm).
 /// Returns `true` iff firmware provided a non-zero `EFI_RNG_PROTOCOL` seed.
 #[inline(never)]
 pub fn init_vault_entropy(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2AemReport) -> bool {
@@ -310,7 +311,7 @@ pub fn init_vault_entropy(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2AemRepo
     let t0 = rdtsc_serialized().raw();
     let hz = rt.timer_report().tsc_hz;
     let t1 = rdtsc_serialized().raw();
-    let mut inp = [0u8; 64];
+    let mut inp = [0u8; 96];
     let mut i = 0usize;
     while i < 32 {
         inp[i] = uefi_seed[i];
@@ -320,6 +321,33 @@ pub fn init_vault_entropy(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2AemRepo
     put_u64_le(&mut inp, 40, hz ^ t1);
     put_u64_le(&mut inp, 48, trep.pcr0_prefix as u64);
     put_u64_le(&mut inp, 56, if uefi_ok { 0x5545_4649_524E_4731 } else { 0x4641_4C4C_4241_434B });
+    // Mix up to 256 bits of independent hardware TRNG entropy via `TPM2_GetRandom(32)` (0x017B)
+    // whenever a CRB TPM 2.0 is ready (eliminates low-entropy fallback when UEFI RNG is absent!).
+    if trep.crb_ready {
+        let cmd: [u8; 12] = [
+            0x80, 0x01,             // TPM_ST_NO_SESSIONS
+            0x00, 0x00, 0x00, 0x0C, // commandSize = 12
+            0x00, 0x00, 0x01, 0x7B, // TPM_CC_GetRandom
+            0x00, 0x20,             // bytesRequested = 32
+        ];
+        let mut rsp = [0u8; 64];
+        if let Ok(n) = rt.tpm2_crb_transact(&cmd, &mut rsp) {
+            if n >= 12
+                && tpm2_aem::parse_crb_response_header(&rsp[..n])
+                    .is_some_and(|h| h.rc == tpm2_aem::TPM2_RC_SUCCESS)
+            {
+                let got = (u16::from_be_bytes([rsp[10], rsp[11]]) as usize).min(32);
+                if 12 + got <= n {
+                    let mut ri = 0usize;
+                    while ri < got {
+                        inp[64 + ri] = rsp[12 + ri];
+                        ri += 1;
+                    }
+                }
+            }
+        }
+        explicit_zero_slice(&mut rsp);
+    }
     let d = sha256_bytes(&inp);
     let mut mixed = digest_to_be_bytes(&d);
     VAULT_ENTROPY_POOL.with(|pool| {
@@ -600,11 +628,13 @@ fn commit_dir_and_sb_v3(
     if tpm_active {
         let mut cmd = [0u8; 64];
         let mut rsp = [0u8; 64];
+        let mut nv_inc_ok = false;
         if let Some(len) = tpm2_aem::encode_nv_increment(&mut cmd, tpm2_aem::TPM2_NV_COUNTER_INDEX) {
             if let Ok(n) = rt.tpm2_crb_transact(&cmd[..len], &mut rsp) {
                 if tpm2_aem::parse_crb_response_header(&rsp[..n])
                     .is_some_and(|h| h.rc == tpm2_aem::TPM2_RC_SUCCESS)
                 {
+                    nv_inc_ok = true;
                     if let Some(rlen) =
                         tpm2_aem::encode_nv_read(&mut cmd, tpm2_aem::TPM2_NV_COUNTER_INDEX, 8)
                     {
@@ -621,6 +651,10 @@ fn commit_dir_and_sb_v3(
         }
         explicit_zero_slice(&mut cmd);
         explicit_zero_slice(&mut rsp);
+        hal_scrub_stack_below();
+        if !nv_inc_ok {
+            return Err(VaultErr { msg: b"TPM2 NV anti-rollback increment failed" });
+        }
     }
     vault_floor_raise(plan.new_epoch);
     sec.from_disk_keyslot = true;
@@ -836,7 +870,11 @@ fn unlock_or_enroll_vault_inner(
                 return VaultUnlockResult::AuthRejected;
             }
             let keyslot_aad = encode_keyslot_aad(ks.vault_id);
-            let mut kek_wrap_key = derive_page_key_from_siv_v3(&kek, &ks.wrap_siv);
+            let (mut ks_syn, mut ks_enc, mut ks_unused) = derive_vault_subkeys_v3(&kek, &ks.vault_id);
+            let mut kek_wrap_key = derive_page_key_from_siv_v3(&ks_enc, &ks.wrap_siv);
+            explicit_zero_slice(&mut ks_syn);
+            explicit_zero_slice(&mut ks_enc);
+            explicit_zero_slice(&mut ks_unused);
             let mut mk = ks.wrapped_mk;
             let unwrapped = vault_aead_open_ct(&kek_wrap_key, &ZERO_NONCE, &keyslot_aad, &mut mk, &ks.wrap_tag);
             explicit_zero_slice(&mut kek);
@@ -914,8 +952,12 @@ fn unlock_or_enroll_vault_inner(
             let keyslot_aad = encode_keyslot_aad(vault_id);
             let mut mk_hash = digest_to_be_bytes(&sha256_bytes(&mk));
             let mut rand16 = vault_next_rand16(VAULT_ROLE_KEYSLOT, 5);
+            let (mut ks_syn, mut ks_enc, mut ks_unused) = derive_vault_subkeys_v3(&kek, &vault_id);
             let (wrap_siv, mut kek_wrap_key) =
-                derive_siv_and_page_key_v3(&kek, &kek, &rand16, &keyslot_aad, &mk_hash);
+                derive_siv_and_page_key_v3(&ks_syn, &ks_enc, &rand16, &keyslot_aad, &mk_hash);
+            explicit_zero_slice(&mut ks_syn);
+            explicit_zero_slice(&mut ks_enc);
+            explicit_zero_slice(&mut ks_unused);
             let mut wrapped_mk = mk;
             let wrap_tag_opt = aead_encrypt_in_place(&kek_wrap_key, &ZERO_NONCE, &keyslot_aad, &mut wrapped_mk);
             explicit_zero_slice(&mut kek);

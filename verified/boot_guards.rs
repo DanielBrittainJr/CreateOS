@@ -102,6 +102,7 @@ pub enum TimerMode {
 /// Validates UEFI handoff CPU registers & timer capabilities.
 /// On bare metal (`!is_hypervisor`), strictly requires Invariant TSC + TSC-Deadline.
 /// On VMs (`is_hypervisor`), permits LAPIC One-Shot fallback when QEMU TCG lacks TSC-Deadline.
+#[inline(never)]
 pub fn check_boot_cpu_guards(
     cr0: u64,
     cr4: u64,
@@ -552,6 +553,7 @@ pub fn encode_gdt_user_code64() -> (d: u64)
 /// Slots 0..=6 are reserved for the sealed GDT:
 /// Null(0), KCode(1), KData(2), TSS(3..4), UData(5), UCode(6).
 /// After `retfq`, kernel zeroes the alias slot and reloads `lgdt` with `GDT_SEALED_LIMIT` (55).
+#[inline(never)]
 pub fn gdt_uefi_cs_alias_slot(uefi_cs: u16) -> (slot: Option<usize>)
     ensures
         match slot {
@@ -585,6 +587,7 @@ pub open spec fn decode_tss_limit(lo: u64) -> u64 {
 
 /// Encodes a 16-byte 64-bit Available TSS system segment descriptor (Type=0x9, P=1, DPL=0, S=0).
 /// Total (0 `requires`): returns `None` iff `limit > 0xF_FFFF`.
+#[inline(never)]
 pub fn encode_tss_desc(base: u64, limit: u32) -> (desc: Option<(u64, u64)>)
     ensures
         match desc {
@@ -643,6 +646,7 @@ pub open spec fn decode_idt_handler(lo: u64, hi: u64) -> u64 {
 
 /// Encodes a 16-byte 64-bit IDT interrupt gate (`Type=0xE`, P=1, DPL=0, clears IF on entry).
 /// Total (0 `requires`): returns `None` iff `ist > 7`.
+#[inline(never)]
 pub fn encode_idt_interrupt_gate(handler: u64, selector: u16, ist: u8) -> (gate: Option<(u64, u64)>)
     ensures
         match gate {
@@ -698,6 +702,7 @@ pub struct ApicBaseInfo {
     pub is_enabled: bool,
 }
 
+#[inline(never)]
 pub fn parse_apic_base(msr_val: u64) -> (info: ApicBaseInfo)
     ensures
         (info.phys_base & 0xFFFu64) == 0,

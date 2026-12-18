@@ -31,7 +31,7 @@ unsafe fn validate_nvme_bar0(cfg: u64, lapic_base: u64) -> Option<u64> {
     } else {
         0u32
     };
-    let (pool, n) = crate::types::nvme_layout();
+    let (pool, n) = crate::types::nvme_layout_outlined();
     let pool_end = pool.wrapping_add(if n == 4 { 32 << 20 } else { 128 << 20 });
     let ex = BootExclusionSet {
         pe_start: pe.image_base,

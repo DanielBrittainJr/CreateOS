@@ -30,7 +30,7 @@ static BOOT_ACQUIRED: AtomicBool = AtomicBool::new(false);
 static STEP12_CFG: crate::KCell<[u8; 64]> = crate::KCell::new();
 
 pub(crate) fn step12_cfg() -> Option<[u8; 64]> {
-    STEP12_CFG.with(|cfg| *cfg)
+    STEP12_CFG.with_outlined(|cfg| *cfg)
 }
 
 #[repr(C)]
@@ -193,7 +193,7 @@ pub(crate) unsafe fn collect_and_exit_boot(
         has_step12 = ok;
         boot_override = ov;
     }
-    STEP12_CFG.with(|cfg| *cfg = if has_step12 { Some(STEP12_CFG_STAGE) } else { None });
+    STEP12_CFG.with_outlined(|cfg| *cfg = if has_step12 { Some(STEP12_CFG_STAGE) } else { None });
 
     let mut gop_raw: *mut c_void = ptr::null_mut();
     let mut fb_base = 0u64;
@@ -215,7 +215,9 @@ pub(crate) unsafe fn collect_and_exit_boot(
     }
 
     let mut rng_raw: *mut c_void = ptr::null_mut();
-    let mut rng_seed = [0u8; 32];
+    let mut rng_slot = core::mem::MaybeUninit::<[u8; 32]>::uninit();
+    let rng_seed = &mut *rng_slot.as_mut_ptr();
+    crate::memset(rng_seed.as_mut_ptr(), 0, 32);
     let mut rng_ok = false;
     if (bs.locate_protocol)(&EFI_RNG_PROTOCOL_GUID, ptr::null_mut(), &mut rng_raw) == 0
         && !rng_raw.is_null()
@@ -285,30 +287,27 @@ pub(crate) unsafe fn collect_and_exit_boot(
         }
     };
 
-    let boot_info = BootInfo {
-        image_base: PhysAddr::new(image_base),
-        image_size,
-        gop: GopInfo {
-            fb_base: PhysAddr::new(fb_base),
-            fb_size,
-            h_res,
-            v_res,
-            ppsl,
-            pixel_format,
-        },
-        ecam_base: PhysAddr::new(acpi.ecam_base),
-        dmar0_base: PhysAddr::new(acpi.dmar0_base),
-        dmar1_base: PhysAddr::new(acpi.dmar1_base),
-        pe_sections: pe_layout.count as u64,
-        features,
-        boot_mode,
-        exit_boot_tsc,
-        tpm2_present: acpi.has_tpm2,
-        tpm2_start_method: acpi.tpm2_start_method,
-        tpm2_ctrl_area: acpi.tpm2_ctrl_area,
-    };
+    let bi = crate::types::init_boot_info_slot();
+    ptr::write(ptr::addr_of_mut!((*bi).image_base), PhysAddr::new(image_base));
+    ptr::write(ptr::addr_of_mut!((*bi).image_size), image_size);
+    ptr::write(ptr::addr_of_mut!((*bi).gop.fb_base), PhysAddr::new(fb_base));
+    ptr::write(ptr::addr_of_mut!((*bi).gop.fb_size), fb_size);
+    ptr::write(ptr::addr_of_mut!((*bi).gop.h_res), h_res);
+    ptr::write(ptr::addr_of_mut!((*bi).gop.v_res), v_res);
+    ptr::write(ptr::addr_of_mut!((*bi).gop.ppsl), ppsl);
+    ptr::write(ptr::addr_of_mut!((*bi).gop.pixel_format), pixel_format);
+    ptr::write(ptr::addr_of_mut!((*bi).ecam_base), PhysAddr::new(acpi.ecam_base));
+    ptr::write(ptr::addr_of_mut!((*bi).dmar0_base), PhysAddr::new(acpi.dmar0_base));
+    ptr::write(ptr::addr_of_mut!((*bi).dmar1_base), PhysAddr::new(acpi.dmar1_base));
+    ptr::write(ptr::addr_of_mut!((*bi).pe_sections), pe_layout.count as u64);
+    ptr::write(ptr::addr_of_mut!((*bi).features), features);
+    ptr::write(ptr::addr_of_mut!((*bi).boot_mode), boot_mode);
+    ptr::write(ptr::addr_of_mut!((*bi).exit_boot_tsc), exit_boot_tsc);
+    ptr::write(ptr::addr_of_mut!((*bi).tpm2_present), acpi.has_tpm2);
+    ptr::write(ptr::addr_of_mut!((*bi).tpm2_start_method), acpi.tpm2_start_method);
+    ptr::write(ptr::addr_of_mut!((*bi).tpm2_ctrl_area), acpi.tpm2_ctrl_area);
 
-    ExitedBoot::new_static(boot_info)
+    ExitedBoot::from_initialized_slot()
 }
 
 #[repr(C)]
@@ -356,15 +355,17 @@ enum BootModeOverride {
 
 #[inline(never)]
 unsafe fn open_esp_ascii(root: *mut File, ascii: &[u8]) -> *mut File {
-    let mut path = [0u16; 32];
+    let mut path_slot = core::mem::MaybeUninit::<[u16; 32]>::uninit();
+    let path = path_slot.as_mut_ptr() as *mut u16;
+    crate::memset(path as *mut u8, 0, 64);
     let n = ascii.len().min(31);
     let mut i = 0usize;
     while i < n {
-        *path.as_mut_ptr().add(i) = *ascii.as_ptr().add(i) as u16;
-        i = i.wrapping_add(1);
+        *path.add(i) = *ascii.as_ptr().add(i) as u16;
+        i = core::hint::black_box(i.wrapping_add(1));
     }
     let mut file = ptr::null_mut();
-    if ((*root).open)(root, &mut file, path.as_ptr(), 1, 0) == 0 {
+    if ((*root).open)(root, &mut file, path, 1, 0) == 0 {
         file
     } else {
         ptr::null_mut()
@@ -687,16 +688,16 @@ pub(crate) unsafe fn find_acpi_info_into(st: &SystemTable, info: &mut AcpiInfo) 
     if !acpi_checksum_valid(xsdt_slice, len) {
         fatal_halt("FATAL: ACPI XSDT checksum/length invalid\n");
     }
-    let cnt = (len - 36) >> 3;
+    let cnt = len.wrapping_sub(36) >> 3;
     let mut dmar_tables_seen = 0u32;
     let mut mcfg_tables_seen = 0u32;
     let mut madt_tables_seen = 0u32;
     let mut idx = 0usize;
     while idx < cnt {
-        let Some(taddr) = boot_parse_v2::read_u64_le_checked(xsdt_slice, 36 + (idx << 3)) else {
+        let Some(taddr) = boot_parse_v2::read_u64_le_checked(xsdt_slice, 36usize.wrapping_add(idx << 3)) else {
             break;
         };
-        idx += 1;
+        idx = idx.wrapping_add(1);
         if taddr == 0 {
             continue;
         }
@@ -738,8 +739,8 @@ pub(crate) unsafe fn find_acpi_info_into(st: &SystemTable, info: &mut AcpiInfo) 
                 ri = core::hint::black_box(ri.wrapping_add(1));
             }
             info.igpu_rmrr_count = dmar.igpu_rmrr_count;
-            info.igpu_rmrr_base = dmar.igpu_rmrr_base;
-            info.igpu_rmrr_limit = dmar.igpu_rmrr_limit;
+            crate::memcpy(info.igpu_rmrr_base.as_mut_ptr() as *mut u8, dmar.igpu_rmrr_base.as_ptr() as *const u8, 32);
+            crate::memcpy(info.igpu_rmrr_limit.as_mut_ptr() as *mut u8, dmar.igpu_rmrr_limit.as_ptr() as *const u8, 32);
             crate::memset(dmar as *mut DmarParsed as *mut u8, 0, core::mem::size_of::<DmarParsed>());
         } else if sig == u32::from_le_bytes(*b"MCFG") {
             mcfg_tables_seen = mcfg_tables_seen.wrapping_add(1);

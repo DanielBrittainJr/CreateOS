@@ -39,7 +39,7 @@ pub(crate) unsafe fn huge_leaves_ok(base: u64, end: u64) -> bool {
         if Some(ptr::read_volatile(ptr)) != encode_leaf_2m(pa, PageRights::ReadWrite, MemType::Wb) {
             return false;
         }
-        pa += PAGE_SIZE_2M;
+        pa = pa.wrapping_add(PAGE_SIZE_2M);
     }
     true
 }
@@ -1697,11 +1697,11 @@ unsafe fn populate_v1l_region_list(rl: &mut RegionList, active: Option<&AttemptC
     add(g.stack_pfn as u64, 1, FrameType::UserStack { dom: DOM_V1L });
     add(g.ctx_pfn as u64, 1, column(false));
     add(g.scalar_out_pfn as u64, 1, column(true));
-    let mut expected = if write { 0 } else { 3 };
+    let mut expected: usize = if write { 0 } else { 3 };
     let list = if write { g.rw_out.get(..g.rw_out_count).unwrap() } else { g.ro_in.get(..g.ro_in_count).unwrap() };
     for a in list {
         add(a.base_pfn as u64, a.page_count as u64, column(write));
-        expected += a.page_count as usize;
+        expected = expected.wrapping_add(a.page_count as usize);
     }
     expected
 }
@@ -1767,7 +1767,7 @@ unsafe fn audit_domain_pml4_exhaustive_v1l(
                         fatal_halt("FATAL: V1L leaf rights or table alias\n");
                     }
                     if i4 == 2 {
-                        judged += mine as usize;
+                        judged = judged.wrapping_add(mine as usize);
                         let index = p.wrapping_sub(b) as usize;
                         if index < V1L_CODE_SLOTS || index >= V1L_PAGE_COUNT || seen[index / 64] & (1 << (index % 64)) != 0 {
                             fatal_halt("FATAL: V1L foreign or repeated user PFN\n");
@@ -1781,9 +1781,9 @@ unsafe fn audit_domain_pml4_exhaustive_v1l(
                             fatal_halt("FATAL: V1L KPTI alias or foreign leaf\n");
                         }
                         kpti[nk] = p;
-                        nk += 1;
+                        nk = nk.wrapping_add(1);
                     }
-                    leaves += 1;
+                    leaves = leaves.wrapping_add(1);
                 }
                 if leaves == before2 { fatal_halt("FATAL: V1L empty PT\n"); }
             }
@@ -1926,7 +1926,7 @@ unsafe fn audit_v1l_fast(active: Option<&AttemptCapV2>) -> usize {
                     || !audit_pte_ft(V1L_VIEW, ft, p, actual) {
                     fatal_halt("FATAL: V1L cap, frame or canonical PTE mismatch\n");
                 }
-                leaves += 1;
+                leaves = leaves.wrapping_add(1);
             }
         }
     }
@@ -1945,11 +1945,11 @@ unsafe fn audit_v1l(active: Option<&AttemptCapV2>, lapic: u64, fb: u64, differen
     let leaves = audit_v1l_fast(active);
     if differential {
         V1L_SLOW_LIST.with(|slot| {
-            let mut judged = 0;
+            let mut judged: usize = 0;
             let mut passes = 0;
             for write in [false, true] {
                 let rl = reset_v1l_list(slot);
-                judged += audit_v1l_slow(rl, active, lapic, fb, write);
+                judged = judged.wrapping_add(audit_v1l_slow(rl, active, lapic, fb, write));
                 passes |= if write { 2 } else { 1 };
             }
             if passes != 3 || judged != leaves { fatal_halt("FATAL: V1L differential leaf count\n"); }
@@ -2005,17 +2005,17 @@ unsafe fn clear_tail(a: PageRange, rows: usize) {
     let mut offset = used_bytes;
     let end = a.page_count as usize * 4096;
     if offset > end { fatal_halt("FATAL: V1L prefix bounds\n"); }
-    while offset % 8 != 0 { ptr::write_volatile(base.add(offset), 0); offset += 1; }
-    while offset < end { ptr::write_volatile(base.add(offset).cast::<u64>(), 0); offset += 8; }
+    while offset % 8 != 0 { ptr::write_volatile(base.add(offset), 0); offset = offset.wrapping_add(1); }
+    while offset < end { ptr::write_volatile(base.add(offset).cast::<u64>(), 0); offset = offset.wrapping_add(8); }
     // Separate volatile pass, including the partial word at the boundary.
     let mut check = used_bytes;
     while check % 8 != 0 {
         if ptr::read_volatile(base.add(check)) != 0 { fatal_halt("FATAL: V1L C1 readback\n"); }
-        check += 1;
+        check = check.wrapping_add(1);
     }
     while check < end {
         if ptr::read_volatile(base.add(check).cast::<u64>()) != 0 { fatal_halt("FATAL: V1L C1 readback\n"); }
-        check += 8;
+        check = check.wrapping_add(8);
     }
 }
 
@@ -2311,15 +2311,17 @@ pub(crate) unsafe fn v1_map(cap: &AttemptCap, map: &[u8; 16], ro: u16, rw: u16, 
     }
     clear_attempt();
     let mut ctx = AttemptCtxV1 { region_ptrs: [0; 16], scalar_out_ptr: USER_CODE_VA + 0x6000 };
-    let mut ri = 0;
-    let mut wi = 0;
+    let mut ri = 0u8;
+    let mut wi = 0u8;
     for r in 0..16 {
         let (page, idx) = if ro & (1<<r) != 0 {
-            ri += 1;
-            (8, ri-1)
+            let cur = ri;
+            ri = ri.wrapping_add(1);
+            (8, cur)
         } else if rw & (1<<r) != 0 {
-            wi += 1;
-            (17, wi-1)
+            let cur = wi;
+            wi = wi.wrapping_add(1);
+            (17, cur)
         } else { continue };
         if map[r] != idx { fatal_halt("FATAL: V1 region order\n"); }
         ctx.region_ptrs[r] = USER_CODE_VA + (page + idx as u64)*4096;
@@ -2389,12 +2391,16 @@ pub fn kstack_paint() {
     let probe = 0u8;
     unsafe {
         let start = ptr::addr_of_mut!(KSTACK_GUARDED.stack).cast::<u8>();
+        let start_u = start as u64;
         let limit = (ptr::addr_of!(probe) as u64).min(read_rsp()).saturating_sub(256);
-        if limit <= start as u64 || limit >= start as u64 + 16384 {
+        if limit <= start_u || limit >= start_u.wrapping_add(16384) {
             fatal_halt("FATAL: watermark outside guarded stack\n");
         }
-        for i in 0..(limit - start as u64) as usize {
+        let n = limit.wrapping_sub(start_u) as usize;
+        let mut i = 0usize;
+        while i < n {
             ptr::write_volatile(start.add(i), 0xa5 ^ (i as u8));
+            i = core::hint::black_box(i.wrapping_add(1));
         }
     }
 }

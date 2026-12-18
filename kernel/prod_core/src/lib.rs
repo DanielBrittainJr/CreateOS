@@ -37,6 +37,7 @@ extern crate nuc_vspace_v2;
 extern crate nvme_rw_walled;
 extern crate pci_seal_v2;
 extern crate prod_display_v2;
+extern crate r3_lockart_blob;
 extern crate session_v2;
 extern crate sha256;
 extern crate sys_theorem_v2;

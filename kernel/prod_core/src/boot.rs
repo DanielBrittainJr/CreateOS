@@ -102,8 +102,9 @@ static PROD_R3_TILE: KCell<crate::r3_disp_v2::R3TileSurface> = KCell::new();
 static PROD_R3_PIXELS: StaticU64Buf<{ crate::r3_disp_v2::R3_TILE_WORDS }> = StaticU64Buf::new();
 static PROD_R3_SAMPLES: KCell<[i64; 32]> = KCell::new();
 static PROD_SHELL_LOG: KCell<crate::surface_v2::ShellLog> = KCell::new();
-static PROD_LOCK_STORM: KCell<crate::lock_storm_v2::LockStormState> = KCell::new();
+static PROD_LOCK_STORM: KCell<crate::lock_storm_v2::LockArtR3Driver> = KCell::new();
 static PROD_STORM_PREV: StaticU64Buf<{ crate::lock_storm_v2::MAX_CELLS }> = StaticU64Buf::new();
+static PROD_STORM_CUR: StaticU64Buf<{ crate::lock_storm_v2::MAX_CELLS }> = StaticU64Buf::new();
 
 /// Ring-3 machine code for `Dom 2` (`PART_LOCK_ART`, `Membrane 1`, `r8 = PROD_DATA_VA`):
 ///   mov dword ptr [r8 + 64], 0x00243C58   // LockArt ambient tile pixel
@@ -1148,6 +1149,11 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     // Step 8: Phase 3/4 Live 6-Domain Ring-3 Factotum + LockArt/DisplayServer/WM/Studio + Super+L Suite!
     let obs = run_phase2_ring3_services_suite(&rt);
     let trep = obs.trep;
+
+    // Step 8a: Phase 18D Live Multi-Page Ring-3 Loader & Hardware W^X / U_RO Proof on `Dom 2 (LockArt)`!
+    PROD_STORM_CUR.with(|cur| {
+        crate::lock_storm_v2::run_prod_r3_mp_boot_check(&rt, cur);
+    });
 
     let einfo = crate::vault_fs_v2::init_vault_entropy(&rt, &trep);
     log_kv("PROD_ENTROPY: uefi_rng=", einfo.uefi_ok as u64);
@@ -2242,21 +2248,34 @@ impl SessionCtx {
 }
 
 #[inline(never)]
+fn scrub_lock_storm_r3(rt: &ProdRuntime) {
+    PROD_LOCK_STORM.with(|slot| {
+        if let Some(drv) = slot.as_mut() {
+            drv.scrub(rt);
+        } else {
+            let _ = rt.scrub_prod_mp_domain(DOM_LOCKART);
+        }
+    });
+}
+
+#[inline(never)]
 fn paint_lock_storm_screen(
     rt: &ProdRuntime,
     linfo: crate::surface_v2::LockViewInfo,
     seed: u32,
     is_boot: bool,
 ) {
-    PROD_LOCK_STORM.init_if_none_from_static(&crate::lock_storm_v2::EMPTY_LOCK_STORM_OPT);
+    PROD_LOCK_STORM.init_if_none_from_static(&crate::lock_storm_v2::EMPTY_LOCKART_R3_OPT);
     PROD_LOCK_STORM.with(|slot| {
-        if let Some(storm) = slot.as_mut() {
+        if let Some(drv) = slot.as_mut() {
             PROD_STORM_PREV.with(|prev| {
-                if is_boot {
-                    crate::lock_storm_v2::start_storm_boot_screen(rt, storm, prev, linfo, seed);
-                } else {
-                    crate::lock_storm_v2::paint_storm_relock_screen(rt, storm, prev, linfo, seed);
-                }
+                PROD_STORM_CUR.with(|cur| {
+                    if is_boot {
+                        crate::lock_storm_v2::start_storm_boot_screen(rt, drv, prev, cur, linfo, seed);
+                    } else {
+                        crate::lock_storm_v2::paint_storm_relock_screen(rt, drv, prev, cur, linfo, seed);
+                    }
+                });
             });
         }
     });
@@ -2264,15 +2283,13 @@ fn paint_lock_storm_screen(
 
 #[inline(never)]
 fn tick_lock_storm_frame(rt: &ProdRuntime, banner: crate::surface_v2::LockBanner) {
-    let sw = rt.info().gop.h_res;
-    let sh = rt.info().gop.v_res;
     PROD_LOCK_STORM.with(|slot| {
-        if let Some(storm) = slot.as_mut() {
-            storm.step_frame(sw, sh);
+        if let Some(drv) = slot.as_mut() {
             PROD_STORM_PREV.with(|prev| {
-                storm.render_dirty_cells(rt, prev, false);
+                PROD_STORM_CUR.with(|cur| {
+                    crate::lock_storm_v2::tick_storm_r3_frame(rt, drv, prev, cur, banner);
+                });
             });
-            crate::lock_storm_v2::update_storm_caret_blink(rt, storm, banner);
         }
     });
 }
@@ -2308,6 +2325,7 @@ fn perform_session_lock_barrier(
     ctx.clear_cmd_buf();
     crate::vault_fs_v2::scrub_vault_session_secrets();
     scrub_prod_editor_and_jit(rt);
+    scrub_lock_storm_r3(rt);
     ctx.focus = crate::surface_v2::FocusPane::WorkShell;
     ctx.last_run_err = false;
     let gen_now = sess.session_gen();
@@ -2957,6 +2975,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             let _ = rt.scrub_prod_session_kbd();
                             match sess.on_auth_result(ok) {
                                 SessionUiAction::EnterUnlockedStudio => {
+                                    scrub_lock_storm_r3(rt);
                                     ctx.enroll_stage = EnrollStage::Off;
                                     ctx.lock_banner = LockBanner::Ready;
                                     ctx.cooldown_until_tsc = 0;

@@ -315,6 +315,7 @@ impl Ring {
 pub struct AdminRing { inner:Ring }
 pub struct IoRing { inner:Ring }
 impl AdminRing {
+    #[inline(never)]
     pub fn new() -> Self { Self {inner:Ring::new(1)} }
     pub fn submit_admin(&mut self,cmd:&AdminSqe) -> Option<u16> {
         self.inner.reserve((cmd.words()[0]>>16) as u16)
@@ -324,6 +325,7 @@ impl AdminRing {
     pub fn tail(&self) -> u16 { self.inner.tail }
 }
 impl IoRing {
+    #[inline(never)]
     pub fn new(chunks:u16) -> Option<Self> {
         if chunks!=4 && chunks!=8 { None } else { Some(Self { inner:Ring::new(chunks) }) }
     }
@@ -343,6 +345,7 @@ pub fn parse_nvme_cap(cap:u64) -> Option<NvmeCap> {
     Some(NvmeCap {dstrd, timeout_ms:if to==0 {500} else {to*500}})
 }
 
+#[inline(never)]
 pub fn doorbell_offset(qid:u16, cq:bool, dstrd:u8) -> (r:Option<u64>)
     ensures r.is_some() ==> qid <= 1 && dstrd <= 9 && 4096 <= r.unwrap() < 16384 &&
         r.unwrap() == 4096 + (if qid==0 {if cq {1int} else {0int}} else {if cq {3int} else {2int}})*(4u64 << dstrd),
@@ -357,6 +360,7 @@ pub fn doorbell_offset(qid:u16, cq:bool, dstrd:u8) -> (r:Option<u64>)
     }
 }
 
+#[inline(never)]
 pub fn is_allowed_mmio_write_offset(off:u64,dstrd:u8) -> (ok:bool)
     ensures ok ==> (off==0x14 || off==0x24 || off==0x28 || off==0x30 ||
         (dstrd<=9 && (off==4096 || off==4096+(4u64<<dstrd) ||

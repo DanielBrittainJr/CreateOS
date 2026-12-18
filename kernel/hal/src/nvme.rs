@@ -57,17 +57,17 @@ unsafe fn mmio(bar: u64, stride: u8, off: u64, value: u64) -> Option<()> {
         return None;
     }
     if off == 0x28 || off == 0x30 {
-        write_volatile((bar + off) as *mut u64, value);
+        write_volatile(bar.wrapping_add(off) as *mut u64, value);
     } else {
         if value > u32::MAX as u64 {
             return None;
         }
-        write_volatile((bar + off) as *mut u32, value as u32);
+        write_volatile(bar.wrapping_add(off) as *mut u32, value as u32);
     }
     Some(())
 }
 unsafe fn reg(bar: u64, off: u64) -> u32 {
-    read_volatile((bar + off) as *const u32)
+    read_volatile(bar.wrapping_add(off) as *const u32)
 }
 fn ticks(ms: u64) -> u64 {
     (HZ.load(SeqCst) / 1000).saturating_mul(ms)
@@ -146,7 +146,7 @@ pub(crate) unsafe fn quiesce(d: Device, crystal_hz: u64, is_hypervisor: bool) ->
         }
         return true;
     }
-    let to = ((reg(d.bar, 0) >> 24) as u64).max(1) * 500;
+    let to = ((reg(d.bar, 0) >> 24) as u64).max(1).wrapping_mul(500);
     poll(d.bar, 1, 0, to) && reg(d.bar, CC) & 1 == 0
 }
 
@@ -352,9 +352,11 @@ impl Controller {
         let sq_db = hw_seal_v2::nvme_doorbell_off_pure(0, false, self.stride)?;
         let cq_db = hw_seal_v2::nvme_doorbell_off_pure(0, true, self.stride)?;
         let sq_slot = (self.queue.base.wrapping_add((slot as u64) << 6)) as *mut u32;
-        let mut w = [0u32; 16];
-        if !write_and_verify_sqe(sq_slot, cmd.words(), &mut w)
-            || !audit_admin_sqe(&w, self.queue, self.queue.base + 81920)
+        let mut w_slot = core::mem::MaybeUninit::<[u32; 16]>::uninit();
+        let w = &mut *w_slot.as_mut_ptr();
+        crate::memset(w.as_mut_ptr() as *mut u8, 0, 64);
+        if !write_and_verify_sqe(sq_slot, cmd.words(), w)
+            || !audit_admin_sqe(w, self.queue, self.queue.base.wrapping_add(81920))
         {
             return None;
         }
@@ -390,7 +392,7 @@ impl Controller {
         // DMA storage is never borrowed as a Rust slice.
         let p = core::ptr::addr_of_mut!(IDENTIFY) as *mut u8;
         let dst = core::slice::from_raw_parts_mut(p, len.min(4096));
-        copy_volatile_from_dma(self.queue.base + 81920, dst);
+        copy_volatile_from_dma(self.queue.base.wrapping_add(81920), dst);
         p
     }
 
@@ -428,65 +430,93 @@ impl Controller {
 
 static mut IDENTIFY: [u8; 4096] = [0; 4096];
 #[inline(never)]
-unsafe fn nvme_init_ro(dev: Device, hz: u64, m: &mut MediaReport) -> Option<Controller> {
+unsafe fn nvme_init_ro_into(
+    dev: Device,
+    base: u64,
+    n: usize,
+    hz: u64,
+    m: &mut MediaReport,
+    out: *mut Controller,
+) -> bool {
     let bar = dev.bar;
-    let (stride, timeout_ms) = hw_seal_v2::nvme_cap_parse_pure(read_volatile(bar as *const u64))?;
-    let (base, n) = crate::types::nvme_layout();
-    let mut c = Controller {
-        bar,
-        stride,
-        queue: PhysRange { base, len: CHUNK },
-        chunks: n as u16,
-        admin: AdminRing::new(),
-        io: IoRing::new(n as u16)?,
-        bytes: 0,
-        nsze: 0,
-        pages: 0,
+    let Some((stride, timeout_ms)) = hw_seal_v2::nvme_cap_parse_pure(read_volatile(bar as *const u64)) else {
+        return false;
     };
+    let Some(io) = IoRing::new(n as u16) else {
+        return false;
+    };
+    core::ptr::write(
+        out,
+        Controller {
+            bar,
+            stride,
+            queue: PhysRange { base, len: CHUNK },
+            chunks: n as u16,
+            admin: AdminRing::new(),
+            io,
+            bytes: 0,
+            nsze: 0,
+            pages: 0,
+        },
+    );
+    let c = &mut *out;
     arm(bar, hz);
     let cc = reg(bar, CC);
     if cc & 1 != 0 {
         if cc == u32::MAX || reg(bar, CSTS) & 12 != 8 {
-            return None;
+            return false;
         }
-        mmio(bar, stride, CC, (cc & !0xc001) as u64)?;
+        if mmio(bar, stride, CC, (cc & !0xc001) as u64).is_none() {
+            return false;
+        }
     }
     if !poll(bar, 1, 0, timeout_ms) || reg(bar, CC) & 1 != 0 {
-        return None;
+        return false;
     }
     mfence();
-    mmio(bar, stride, 0x24, 0x003f003f)?;
-    mmio(bar, stride, 0x28, base)?;
-    mmio(bar, stride, 0x30, base + 4096)?;
+    if mmio(bar, stride, 0x24, 0x003f003f).is_none()
+        || mmio(bar, stride, 0x28, base).is_none()
+        || mmio(bar, stride, 0x30, base.wrapping_add(4096)).is_none()
+    {
+        return false;
+    }
     NVME_LIVE.store(true, SeqCst);
-    mmio(bar, stride, CC, 0x00460001)?;
-    if !poll(bar, 3, 1, timeout_ms) {
-        return None;
+    if mmio(bar, stride, CC, 0x00460001).is_none() || !poll(bar, 3, 1, timeout_ms) {
+        return false;
     }
     #[cfg(plant_nvme_fatal)]
     if read_volatile(core::ptr::addr_of!(crate::cpu::IS_HYPERVISOR_GLOBAL)) {
         crate::cpu::fatal_halt("FATAL: planted live NVMe\n");
     }
-    c.admin_cmd(AdminCommand::IdentifyController)?;
+    if c.admin_cmd(AdminCommand::IdentifyController).is_none() {
+        return false;
+    }
     let ctrl = c.snapshot(4096);
     let mdts = *ctrl.add(77);
     let rtd3e = core::ptr::read_unaligned(ctrl.add(88) as *const u32);
     STOP_MS.store(hw_seal_v2::nvme_shutdown_timeout_ms_pure(rtd3e), SeqCst);
     c.pages = hw_seal_v2::nvme_max_pages_pure(mdts);
-    c.admin_cmd(AdminCommand::IdentifyNamespace)?;
+    if c.admin_cmd(AdminCommand::IdentifyNamespace).is_none() {
+        return false;
+    }
     let ns = c.snapshot(4096);
     let flbas = *ns.add(26);
-    let fmt = ns.add(128 + 4 * ((flbas & 15) as usize));
-    c.bytes = hw_seal_v2::nvme_lba_bytes_pure(
+    let fmt = ns.add(128usize.wrapping_add(((flbas & 15) as usize) << 2));
+    let Some(lba_bytes) = hw_seal_v2::nvme_lba_bytes_pure(
         flbas, *ns.add(25), *ns.add(29),
         core::ptr::read_unaligned(fmt as *const u16),
         *fmt.add(2),
-    )?;
+    ) else {
+        return false;
+    };
+    c.bytes = lba_bytes;
     c.nsze = core::ptr::read_unaligned(ns as *const u64);
     if c.bytes == 0 || c.nsze.saturating_mul(c.bytes as u64) < 4096 {
-        return None;
+        return false;
     }
-    c.admin_cmd(AdminCommand::SmartHealth)?;
+    if c.admin_cmd(AdminCommand::SmartHealth).is_none() {
+        return false;
+    }
     let smart = c.snapshot(512);
     m.bdf = ((dev.id.bus() as u16) << 8) | dev.id.devfn() as u16;
     m.lba = c.bytes;
@@ -501,9 +531,8 @@ unsafe fn nvme_init_ro(dev: Device, hz: u64, m: &mut MediaReport) -> Option<Cont
     crate::types::log_kv(" unsafe_shdn=", m.unsafe_shdn);
     crate::types::log_kv(" pwr_cyc=", m.pwr_cyc);
     log_str("\n");
-    c.admin_cmd(AdminCommand::CreateIoCq)?;
-    c.admin_cmd(AdminCommand::CreateIoSq)?;
-    Some(c)
+    c.admin_cmd(AdminCommand::CreateIoCq).is_some()
+        && c.admin_cmd(AdminCommand::CreateIoSq).is_some()
 }
 
 unsafe fn digest(d: &Sha256Digest) {
@@ -1012,7 +1041,12 @@ unsafe fn transaction(
     pool: &mut HugePool,
     m: &mut MediaReport,
 ) -> Option<()> {
-    let mut c = nvme_init_ro(d, hz, m)?;
+    let (base, n_st) = crate::types::nvme_layout();
+    let mut c_slot = core::mem::MaybeUninit::<Controller>::uninit();
+    if !nvme_init_ro_into(d, base, n_st, hz, m, c_slot.as_mut_ptr()) {
+        return None;
+    }
+    let mut c = c_slot.assume_init();
     let n = c.chunks as usize;
     for i in 0..n {
         let (base, PoolZone::DmaStaging, _) = pool.inspect(i)? else {
@@ -1196,13 +1230,14 @@ impl ProdNvmeSession {
         } else {
             let list = self.c.list(0);
             unsafe {
+                let lim = pages.wrapping_sub(1);
                 let mut j = 0u16;
-                while j < pages - 1 {
+                while j < lim {
                     write_volatile(
                         (list.wrapping_add((j as u64) << 3)) as *mut u64,
-                        self.rx_lo.wrapping_add(((j as u64) + 1) << 12),
+                        self.rx_lo.wrapping_add(((j as u64).wrapping_add(1)) << 12),
                     );
-                    j += 1;
+                    j = j.wrapping_add(1);
                 }
             }
             list
@@ -1212,7 +1247,7 @@ impl ProdNvmeSession {
             self.rx_lo as u32, (self.rx_lo >> 32) as u32,
             prp2 as u32, (prp2 >> 32) as u32,
             lba as u32, (lba >> 32) as u32,
-            blocks - 1, 0, 0, 0,
+            blocks.wrapping_sub(1), 0, 0, 0,
         ];
         let ok = unsafe {
             submit_io_sqe_and_wait_raw(
@@ -1315,7 +1350,7 @@ unsafe fn submit_io_sqe_and_wait_raw(
     cmd: &[u32; 16],
 ) -> bool {
     let old_tail = *io_tail;
-    let new_tail = (old_tail + 1) & 63;
+    let new_tail = old_tail.wrapping_add(1) & 63;
     let Some(sq_db) = hw_seal_v2::nvme_doorbell_off_pure(1, false, c.stride) else {
         return false;
     };
@@ -1323,8 +1358,10 @@ unsafe fn submit_io_sqe_and_wait_raw(
         return false;
     };
     let sq_slot = (c.queue.base.wrapping_add(8192).wrapping_add((old_tail as u64) << 6)) as *mut u32;
-    let mut readback = [0u32; 16];
-    if !write_and_verify_sqe(sq_slot, cmd, &mut readback) {
+    let mut rb_slot = core::mem::MaybeUninit::<[u32; 16]>::uninit();
+    let readback = &mut *rb_slot.as_mut_ptr();
+    crate::memset(readback.as_mut_ptr() as *mut u8, 0, 64);
+    if !write_and_verify_sqe(sq_slot, cmd, readback) {
         return false;
     }
     mfence();
@@ -1344,7 +1381,7 @@ unsafe fn submit_io_sqe_and_wait_raw(
         if ((dw3 >> 16) & 1) == want_phase {
             let got_cid = dw3 & 0xFFFF;
             let status = (dw3 >> 17) & 0x7FFF;
-            let next_head = (head + 1) & 63;
+            let next_head = head.wrapping_add(1) & 63;
             *io_head = next_head;
             if next_head == 0 {
                 *io_phase = !*io_phase;
@@ -1386,56 +1423,63 @@ unsafe fn copy_volatile_to_dma(src: &[u8], dst_pa: u64) {
     mfence();
 }
 
-/// Non-generic session prologue for `with_prod_nvme_session` (prevents LLVM monomorphization
-/// bloat AND eliminates `dyn FnMut` indirect calls so Gate 6b has a 100% direct static call graph).
-/// Returns `None` if no NVMe controller is attached/ready; `Some(Some(sess))` on healthy init;
-/// `Some(None)` if `nvme_init_ro` failed (caller still runs `end_prod_nvme_session()`).
-#[inline(never)]
-unsafe fn begin_prod_nvme_session(hz: u64, allow_write: bool) -> Option<Option<ProdNvmeSession>> {
-    let dev = device()?;
-    if !is_ready() {
-        return None;
-    }
-    let (base, n) = crate::types::nvme_layout();
-    if n < 2 {
-        return None;
-    }
-    let rx_lo = base + CHUNK;
-    let rx_hi = base + (n as u64) * CHUNK;
-    let tx_lo = rx_hi;
-    let tx_hi = tx_lo + CHUNK;
+static mut PROD_NVME_SESS: core::mem::MaybeUninit<ProdNvmeSession> =
+    core::mem::MaybeUninit::uninit();
+static mut PROD_NVME_ACTIVE: bool = false;
 
-    // Zero ASQ/ACQ/IOSQ/IOCQ (16 KiB) before each scoped NVMe init so AdminRing/IoRing start
-    // with clean phase-0 completion entries on repeat session calls (e.g., Phase 8D save/load/ls).
+/// Non-generic session prologue for `with_prod_nvme_session` (in-place init, zero stack copies!).
+/// Returns `0` if absent, `1` if `nvme_init_ro_into` failed (caller still runs `end_prod_nvme_session()`),
+/// or `2` when `PROD_NVME_SESS` is populated and ready.
+#[inline(never)]
+unsafe fn begin_prod_nvme_session(hz: u64, allow_write: bool) -> u8 {
+    let Some(dev) = DEVICE.with_outlined(|d| *d) else {
+        return 0;
+    };
+    if !is_ready() {
+        return 0;
+    }
+    let (base, n) = crate::types::nvme_layout_outlined();
+    if n < 2 {
+        return 0;
+    }
+    let rx_lo = base.wrapping_add(CHUNK);
+    let rx_hi = base.wrapping_add((n as u64) << 21);
+    let tx_lo = rx_hi;
+    let tx_hi = tx_lo.wrapping_add(CHUNK);
+
     crate::secret::hal_explicit_zero(base as *mut u8, 16_384);
     mfence();
 
-    let mut m = MediaReport::default();
-    if let Some(c) = nvme_init_ro(dev, hz, &mut m) {
-        let io_tail = c.io.tail();
-        let io_head = c.io.head();
-        Some(Some(ProdNvmeSession {
-            c,
-            io_tail,
-            io_head,
-            io_phase: true,
-            bound_nsid: 1,
-            bound_wall: None,
-            rx_lo,
-            rx_hi,
-            tx_lo,
-            tx_hi,
-            unsafe_shdn: m.unsafe_shdn,
-            allow_write,
-        }))
+    let mut m_slot = core::mem::MaybeUninit::<MediaReport>::uninit();
+    crate::memset(m_slot.as_mut_ptr() as *mut u8, 0, core::mem::size_of::<MediaReport>());
+    let m = &mut *m_slot.as_mut_ptr();
+    let sess_ptr = (*core::ptr::addr_of_mut!(PROD_NVME_SESS)).as_mut_ptr();
+    let c_ptr = core::ptr::addr_of_mut!((*sess_ptr).c);
+    if nvme_init_ro_into(dev, base, n, hz, m, c_ptr) {
+        let io_tail = (*c_ptr).io.tail();
+        let io_head = (*c_ptr).io.head();
+        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).io_tail), io_tail);
+        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).io_head), io_head);
+        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).io_phase), true);
+        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).bound_nsid), 1);
+        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).bound_wall), None);
+        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).rx_lo), rx_lo);
+        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).rx_hi), rx_hi);
+        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).tx_lo), tx_lo);
+        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).tx_hi), tx_hi);
+        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).unsafe_shdn), m.unsafe_shdn);
+        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).allow_write), allow_write);
+        *core::ptr::addr_of_mut!(PROD_NVME_ACTIVE) = true;
+        2
     } else {
-        Some(None)
+        1
     }
 }
 
 /// Non-generic session epilogue: unconditionally executes clean `SHST=2` shutdown + stack scrub.
 #[inline(never)]
 unsafe fn end_prod_nvme_session() -> bool {
+    *core::ptr::addr_of_mut!(PROD_NVME_ACTIVE) = false;
     let shdn_ok = shutdown_nvme_clean();
     if !shdn_ok {
         set_ready(false);
@@ -1446,18 +1490,21 @@ unsafe fn end_prod_nvme_session() -> bool {
 
 /// Runs a scoped hardware PCIe NVMe session (Identify + SMART + caller closure) and
 /// **unconditionally** executes clean `SHST=2` shutdown + `set_ready(false)` + stack scrub on exit!
-/// Returns `None` if no NVMe controller is attached/ready; otherwise `Some((Some(result), shdn_ok))`
-/// or `Some((None, shdn_ok))` if `nvme_init_ro` failed.
 #[inline(always)]
 pub(crate) unsafe fn with_prod_nvme_session<R>(
     hz: u64,
     allow_write: bool,
     f: impl FnOnce(&mut ProdNvmeSession) -> R,
 ) -> Option<(Option<R>, bool)> {
-    let sess_opt = begin_prod_nvme_session(hz, allow_write)?;
-    let out = match sess_opt {
-        Some(mut sess) => Some(f(&mut sess)),
-        None => None,
+    let st = begin_prod_nvme_session(hz, allow_write);
+    if st == 0 {
+        return None;
+    }
+    let out = if st == 2 && *core::ptr::addr_of!(PROD_NVME_ACTIVE) {
+        let sess = (*core::ptr::addr_of_mut!(PROD_NVME_SESS)).assume_init_mut();
+        Some(f(sess))
+    } else {
+        None
     };
     let shdn_ok = end_prod_nvme_session();
     Some((out, shdn_ok))

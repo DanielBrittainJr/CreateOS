@@ -4414,6 +4414,131 @@ fn run_temp_tests(
         }
         println!("  PASS [Micro-asmrefine G5c-N41] Z3 QF_BV proved Poly1305State::finalize branchless CT unsat and rejected `je` branch & `ud2` overflow trap.");
 
+        // Phase 18D Proof #38 (`stage_prod_domain_mp`) positive control + 3 Z3 negative mutants (`G5c-N42a/b/c`)
+        // plus Ring-3 bundle disassembler negative controls (`P18D-N1..N4`)!
+        let mref_mp_map = concat!(
+            " Preferred load address is 0000000140000000\n",
+            " 0001:00001000       hal_explicit_zero          0000000140001000 f\n",
+            " 0001:00001100       hal_scrub_stack_below      0000000140001100 f\n",
+            " 0001:00001200       ct_eq_32                   0000000140001200 f\n",
+            " 0001:00001300       ct_eq_16                   0000000140001300 f\n",
+            " 0001:00001400       memset                     0000000140001400 f\n",
+            " 0001:00001420       _RNvCs1_10hw_seal_v228parse_and_validate_r3b1_pure 0000000140001420 f\n",
+            " 0001:00001440       _RNvNtCs1_10kernel_hal9prod_kpti20scrub_prod_mp_domain 0000000140001440 f\n",
+            " 0001:00001460       _RNvNtCs1_10kernel_hal9prod_kpti20map_mp_segment_pages 0000000140001460 f\n",
+            " 0001:000014a0       _RNvNtCs1_10kernel_hal9prod_kpti25audit_prod_mp_domain_pml4 00000001400014a0 f\n",
+            " 0001:00001500       _RNvNtCs1_10kernel_hal9prod_kpti21reset_prod_xsave_area 0000000140001500 f\n",
+            " 0001:00001600       _RNvNtCs1_10kernel_hal9prod_kpti20stage_prod_domain_mp 0000000140001600 f\n",
+            " 0001:00001800       after_stage_mp             0000000140001800 f\n",
+        );
+        let mref_mp_good = format!(
+            "{mref_clean_disasm}\n{}",
+            concat!(
+                "140001500: 56\tpush\trsi\n",
+                "140001501: 57\tpush\trdi\n",
+                "140001502: 53\tpush\trbx\n",
+                "140001503: 48 83 ec 20\tsub\trsp, 0x20\n",
+                "140001507: 48 89 cf\tmov\trdi, rcx\n",
+                "14000150a: 48 c1 e7 0c\tshl\trdi, 0xc\n",
+                "14000150e: 48 8d 1d eb ea 13 00\tlea\trbx, [rip + 0x13eaeb] # 0x140140000\n",
+                "140001515: 48 8d 34 3b\tlea\trsi, [rbx + rdi]\n",
+                "140001519: ba 00 10 00 00\tmov\tedx, 0x1000\n",
+                "14000151e: 48 89 f1\tmov\trcx, rsi\n",
+                "140001521: e8 da fa ff ff\tcall\t0x140001000\n",
+                "140001526: 66 c7 04 1f 7f 03\tmov\tword ptr [rdi + rbx], 0x37f\n",
+                "14000152c: c7 44 1f 18 c0 9f 00 00\tmov\tdword ptr [rdi + rbx + 0x18], 0x9fc0\n",
+                "140001534: 48 c7 84 1f 00 02 00 00 07 00 00 00\tmov\tqword ptr [rdi + rbx + 0x200], 0x7\n",
+                "140001540: 48 c7 84 1f 08 02 00 00 00 00 00 00\tmov\tqword ptr [rdi + rbx + 0x208], 0x0\n",
+                "14000154c: 31 c0\txor\teax, eax\n",
+                "14000154e: 48 8d 0d 00 10 00 00\tlea\trcx, [rip + 0x1000] # 0x140002555\n",
+                "140001555: 48 83 f8 19\tcmp\trax, 0x19\n",
+                "140001559: 77 09\tja\t0x140001564\n",
+                "14000155b: 48 63 14 81\tmovsxd\trdx, dword ptr [rcx + 4*rax]\n",
+                "14000155f: 48 01 ca\tadd\trdx, rcx\n",
+                "140001562: ff e2\tjmp\trdx\n",
+                "140001564: 48 3d 00 02 00 00\tcmp\trax, 0x200\n",
+                "14000156a: 75 04\tjne\t0x140001570\n",
+                "14000156c: b2 07\tmov\tdl, 0x7\n",
+                "14000156e: eb 12\tjmp\t0x140001582\n",
+                "140001570: 31 d2\txor\tedx, edx\n",
+                "140001572: b2 7f\tmov\tdl, 0x7f\n",
+                "140001574: b2 03\tmov\tdl, 0x3\n",
+                "140001576: b2 c0\tmov\tdl, -0x40\n",
+                "140001578: b2 9f\tmov\tdl, -0x61\n",
+                "140001582: 44 0f b6 04 06\tmovzx\tr8d, byte ptr [rsi + rax]\n",
+                "140001587: 41 38 d0\tcmp\tr8b, dl\n",
+                "14000158a: 75 0c\tjne\t0x140001598\n",
+                "14000158c: 48 3d 3f 03 00 00\tcmp\trax, 0x33f\n",
+                "140001592: 48 8d 40 01\tlea\trax, [rax + 0x1]\n",
+                "140001596: 75 bd\tjne\t0x140001555\n",
+                "140001598: 41 38 d0\tcmp\tr8b, dl\n",
+                "14000159b: 0f 94 c0\tsete\tal\n",
+                "14000159e: 48 83 c4 20\tadd\trsp, 0x20\n",
+                "1400015a2: 5b\tpop\trbx\n",
+                "1400015a3: 5f\tpop\trdi\n",
+                "1400015a4: 5e\tpop\trsi\n",
+                "1400015a5: c3\tret\n",
+                "140001600: 48 8d 47 f0\tlea\trax, [rdi - 0x10]\n",
+                "140001604: 48 83 f8 f2\tcmp\trax, -0xe\n",
+                "140001608: 0f 82 80 00 00 00\tjb\t0x14000168e\n",
+                "14000160e: e8 0d fe ff ff\tcall\t0x140001420\n",
+                "140001613: e8 28 fe ff ff\tcall\t0x140001440\n",
+                "140001618: e8 e3 fd ff ff\tcall\t0x140001400\n",
+                "14000161d: e8 3e fe ff ff\tcall\t0x140001460\n",
+                "140001622: 41 80 f9 06\tcmp\tr9b, 0x6\n",
+                "140001626: 72 f5\tjb\t0x14000161d\n",
+                "140001628: 49 8d 86 27 30 00 00\tlea\trax, [r14 + 0x3027]\n",
+                "14000162f: 49 89 86 00 20 00 00\tmov\tqword ptr [r14 + 0x2000], rax\n",
+                "140001636: 48 83 c8 27\tor\trax, 0x27\n",
+                "14000163a: 49 89 86 00 10 00 00\tmov\tqword ptr [r14 + 0x1000], rax\n",
+                "140001641: 48 83 c8 27\tor\trax, 0x27\n",
+                "140001645: 49 89 46 10\tmov\tqword ptr [r14 + 0x10], rax\n",
+                "140001649: 0f 20 d8\tmov\trax, cr3\n",
+                "14000164c: 0f 22 d8\tmov\tcr3, rax\n",
+                "14000164f: e8 ac fe ff ff\tcall\t0x140001500\n",
+                "140001654: e8 47 fe ff ff\tcall\t0x1400014a0\n",
+                "140001659: 48 c7 41 18 02 02 00 00\tmov\tqword ptr [rcx + 0x18], 0x202\n",
+                "140001661: 40 b5 01\tmov\tbpl, 0x1\n",
+                "140001664: eb 05\tjmp\t0x14000166b\n",
+                "140001666: e8 d5 fd ff ff\tcall\t0x140001440\n",
+                "14000166b: c3\tret\n",
+            )
+        );
+        let mp_pos = verify_micro_asmrefine_str(z3_path, &mref_mp_good, mref_mp_map, false)?;
+        if !mp_pos.stage_domain_mp_proved {
+            return Err(format!("FAIL [G5c-P38 Micro-asmrefine]: stage_prod_domain_mp positive control failed: {mp_pos:?}"));
+        }
+        let mref_n42_no_audit = mref_mp_good.replacen("140001654: e8 47 fe ff ff\tcall\t0x1400014a0\n", "", 1);
+        if verify_micro_asmrefine_str(z3_path, &mref_n42_no_audit, mref_mp_map, false).is_ok() {
+            return Err("FAIL [G5c-N42a Micro-asmrefine]: omitted audit_prod_mp_domain_pml4 was NOT caught!".into());
+        }
+        let mref_n42_dom1 = mref_mp_good.replacen("140001604: 48 83 f8 f2\tcmp\trax, -0xe", "140001604: 48 83 f8 f1\tcmp\trax, -0xf", 1);
+        if verify_micro_asmrefine_str(z3_path, &mref_n42_dom1, mref_mp_map, false).is_ok() {
+            return Err("FAIL [G5c-N42b Micro-asmrefine]: weakened dom<2 guard allowing Dom 1 Factotum was NOT caught by Z3!".into());
+        }
+        let mref_n42_nocr3 = mref_mp_good.replacen("14000164c: 0f 22 d8\tmov\tcr3, rax\n", "", 1);
+        if verify_micro_asmrefine_str(z3_path, &mref_n42_nocr3, mref_mp_map, false).is_ok() {
+            return Err("FAIL [G5c-N42c Micro-asmrefine]: missing CR3 TLB flush in stage_prod_domain_mp was NOT caught!".into());
+        }
+        println!("  PASS [Micro-asmrefine G5c-N42] Z3 QF_BV proved stage_prod_domain_mp unsat and rejected omitted audit, weakened Dom 1 guard, & omitted CR3 flush.");
+
+        let r3_good = "100001000: 31 c0\txor\teax, eax\n100001002: cd 80\tint\t0x80\n";
+        let r3_cnt = crate::gates::audit_r3_bundle_disasm_str(r3_good)?;
+        if r3_cnt != 2 {
+            return Err(format!("FAIL [P18D-P0]: expected 2 audited R3 insns, got {r3_cnt}"));
+        }
+        for (tag, bad) in [
+            ("P18D-N1(SIMD)", "100001000: 66 0f 6f c1\tmovdqa\txmm0, xmm1\n100001004: cd 80\tint\t0x80\n"),
+            ("P18D-N2(priv)", "100001000: 0f 30\twrmsr\t\n100001002: cd 80\tint\t0x80\n"),
+            ("P18D-N3(chkstk)", "0000000100001000 <__chkstk>:\n100001000: cd 80\tint\t0x80\n"),
+            ("P18D-N4(no_int80)", "100001000: 31 c0\txor\teax, eax\n100001002: c3\tret\n"),
+        ] {
+            if crate::gates::audit_r3_bundle_disasm_str(bad).is_ok() {
+                return Err(format!("FAIL [{tag}]: Ring-3 bundle disasm audit failed to reject bad payload!"));
+            }
+        }
+        println!("  PASS [P18D-N1..N4] Ring-3 bundle auditor accepted clean int 0x80 payload and rejected SIMD, wrmsr, __chkstk, and missing int 0x80.");
+
         // Real .efi compilation for Gate 5 SSE plant & Gate 6 .pdata ceiling plant
         let efi_src = tdir.join("efi_test.rs");
         fs::write(

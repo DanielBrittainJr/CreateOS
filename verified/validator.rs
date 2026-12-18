@@ -113,6 +113,7 @@ pub open spec fn spec_clean_xsave_image(area: Seq<u8>) -> bool {
         && forall|j: int| 0 <= j < XSAVE_MIN_AREA_BYTES ==> area[j] == spec_clean_xsave_expected_byte(j)
 }
 
+#[inline(never)]
 pub fn compute_xcr0_avx2(supported_mask: u64) -> (res: Option<u64>)
     ensures
         res is Some <==> spec_xcr0_avx2_supported(supported_mask),

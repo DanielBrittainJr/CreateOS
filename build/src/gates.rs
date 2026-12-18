@@ -2564,6 +2564,8 @@ pub struct MicroAsmRefineReport {
     pub kpti_isr_common_insns: usize,
     pub poly1305_finalize_proved: bool,
     pub poly1305_finalize_insns: usize,
+    pub stage_domain_mp_proved: bool,
+    pub stage_domain_mp_insns: usize,
     pub total_proved_fns: usize,
     pub total_proved_insns: usize,
     pub total_proved_bytes: u64,
@@ -12576,6 +12578,246 @@ fn verify_poly1305_finalize_branchless_z3(
     Ok(active_insns)
 }
 
+/// Phase 18D Micro-asmrefine Proof #38 (`stage_prod_domain_mp` Multi-Page Ring-3 Bundle Loader + Z3 `QF_BV`):
+/// Proves `unsat` under a closed-world x86-64 opcode & call-graph decoder that:
+///   1. Closed-world callees ONLY: `memset`, `parse_and_validate_r3b1_pure`, `scrub_prod_mp_domain`,
+///      `map_mp_segment_pages`, `reset_prod_xsave_area`, `audit_prod_mp_domain_pml4`.
+///   2. Rejects `dom < 2 || dom >= 16` (`Dom 0` Nucleus & `Dom 1` Factotum mathematically un-stageable!)
+///      via LLVM wrap-around subtraction `lea rax, [rdi - sub]; cmp rax, cmp_imm; jb` proved bit-vector
+///      equivalent across all 2^64 `dom` values in Z3 `QF_BV`.
+///   3. Invokes Verus `parse_and_validate_r3b1_pure` -> pre-scrub `scrub_prod_mp_domain` -> 6-segment
+///      staging loop (`map_mp_segment_pages`, `seg_bound == 6`) -> 4-level user PT link (`0x27`) &
+///      `pml4[2]` write -> hardware CR3 TLB flush (`mov reg, cr3; mov cr3, reg`) -> `reset_prod_xsave_area`
+///      -> exhaustive 512-slot `audit_prod_mp_domain_pml4` strictly BEFORE minting `true` (`bpl = 1`)
+///      with unprivileged `rflags == 0x202` (`IOPL=0, IF=1`)! (Catches `G5c-N42`.)
+fn verify_stage_prod_domain_mp_z3(
+    z3_exe: &Path,
+    insns: &[(u64, String, String)],
+    memset_va: u64,
+    parse_va: u64,
+    scrub_va: u64,
+    map_seg_va: u64,
+    xsave_va: u64,
+    audit_mp_va: u64,
+) -> Result<usize, String> {
+    if insns.is_empty() {
+        return Err("Micro-asmrefine (stage_prod_domain_mp): empty disasm".into());
+    }
+    let exec_count = insns.iter().filter(|t| t.1 != "int3" && t.1 != "nop").count();
+
+    let mut dom_sub_imm: Option<u64> = None;
+    let mut dom_cmp_imm: Option<u64> = None;
+    let mut seg_bound_imm: Option<u64> = None;
+    let mut link_flags: Vec<u64> = Vec::new();
+    let mut rflags_imm: Option<u64> = None;
+
+    let mut saw_parse_call = false;
+    let mut saw_prescrub_call = false;
+    let mut saw_map_seg_call = false;
+    let mut saw_usr_pd_store = false;
+    let mut saw_usr_pdpt_store = false;
+    let mut saw_pml4_2_store = false;
+    let mut saw_cr3_read = false;
+    let mut saw_cr3_flush = false;
+    let mut saw_xsave_call = false;
+    let mut saw_audit_mp_call = false;
+    let mut saw_true_tag = false;
+    let mut saw_fail_scrub = false;
+    let mut saw_ret = false;
+
+    for &(addr, ref mnem, ref ops_raw) in insns {
+        let ops = strip_asm_comment(ops_raw);
+        let compact = ops.replace(' ', "");
+        if mnem == "int3" || mnem == "nop" {
+            continue;
+        }
+        if !matches!(
+            mnem.as_str(),
+            "push" | "pop" | "sub" | "add" | "mov" | "movzx" | "lea" | "xor" | "or" | "and"
+            | "shl" | "shr" | "cmp" | "test" | "inc" | "setb" | "setne" | "je" | "jz" | "jne"
+            | "jnz" | "jb" | "jae" | "ja" | "jbe" | "jmp" | "call" | "callq" | "ret" | "retq"
+        ) {
+            return Err(format!(
+                "Micro-asmrefine (stage_prod_domain_mp): rejected `{mnem} {ops}` at 0x{addr:x}"
+            ));
+        }
+
+        if mnem == "lea" && dom_sub_imm.is_none() && !saw_parse_call {
+            if let Ok((d, s)) = split_two_ops(ops) {
+                if d.trim() == "rax" {
+                    if let Some(("rdi", disp)) = parse_mem_expr(s) {
+                        if disp < 0 {
+                            dom_sub_imm = Some((-disp) as u64);
+                        }
+                    }
+                }
+            }
+        }
+        if mnem == "cmp" && dom_sub_imm.is_some() && dom_cmp_imm.is_none() && !saw_parse_call {
+            if let Ok((d, s)) = split_two_ops(ops) {
+                if d.trim() == "rax" {
+                    if let Some(v) = parse_intel_imm(s) {
+                        dom_cmp_imm = Some(v as u64);
+                    }
+                }
+            }
+        }
+        if mnem == "cmp" && saw_map_seg_call && seg_bound_imm.is_none() && !saw_pml4_2_store {
+            if let Ok((d, s)) = split_two_ops(ops) {
+                if d.trim() == "r9b" || d.trim() == "r9d" || d.trim() == "al" {
+                    if let Some(v) = parse_intel_imm(s) {
+                        seg_bound_imm = Some(v as u64);
+                    }
+                }
+            }
+        }
+        if mnem == "lea" && saw_map_seg_call && !saw_cr3_flush {
+            if let Ok((_, s)) = split_two_ops(ops) {
+                if let Some((base_r, disp)) = parse_mem_expr(s) {
+                    if base_r == "r14" && disp >= 0x3000 && disp < 0x3100 {
+                        link_flags.push((disp as u64) & 0xFFF);
+                    }
+                }
+            }
+        }
+        if mnem == "or" && saw_map_seg_call && !saw_cr3_flush {
+            if let Ok((_, s)) = split_two_ops(ops) {
+                if let Some(v) = parse_intel_imm(s) {
+                    link_flags.push(v as u64);
+                }
+            }
+        }
+        if mnem == "mov" {
+            if let Ok((d, s)) = split_two_ops(ops) {
+                let dt = d.trim();
+                let st = s.trim();
+                if st.eq_ignore_ascii_case("cr3") {
+                    if saw_pml4_2_store {
+                        saw_cr3_read = true;
+                    }
+                } else if dt.eq_ignore_ascii_case("cr3") {
+                    if saw_cr3_read && saw_pml4_2_store {
+                        saw_cr3_flush = true;
+                    }
+                } else if compact == "qwordptr[r14+0x2000],rax" {
+                    saw_usr_pd_store = true;
+                } else if compact == "qwordptr[r14+0x1000],rax" {
+                    saw_usr_pdpt_store = true;
+                } else if compact == "qwordptr[r14+0x10],rax" {
+                    if !saw_map_seg_call || !saw_usr_pd_store || !saw_usr_pdpt_store {
+                        return Err("stage_prod_domain_mp: pml4[2] written before segment map + pd/pdpt links".into());
+                    }
+                    saw_pml4_2_store = true;
+                } else if compact.starts_with("qwordptr[rcx+0x18],") && saw_audit_mp_call {
+                    if let Some(v) = parse_intel_imm(st) {
+                        rflags_imm = Some(v as u64);
+                    }
+                } else if (compact == "bpl,0x1" || compact == "ebp,0x1" || compact == "al,0x1")
+                    && !saw_true_tag
+                {
+                    if saw_parse_call && saw_prescrub_call && saw_map_seg_call && saw_pml4_2_store
+                        && saw_cr3_flush && saw_xsave_call && saw_audit_mp_call
+                    {
+                        saw_true_tag = true;
+                    } else {
+                        return Err("stage_prod_domain_mp: success tag minted before full parse/map/cr3/xsave/audit chain".into());
+                    }
+                }
+            }
+        }
+        if mnem == "call" || mnem == "callq" {
+            let tgt = parse_branch_target_va(ops).ok_or("stage_prod_domain_mp: bad call target")?;
+            if tgt == memset_va {
+                // allowed zeroing of out / usr_pd / usr_pdpt
+            } else if tgt == parse_va {
+                saw_parse_call = true;
+            } else if tgt == scrub_va {
+                if !saw_parse_call {
+                    return Err("stage_prod_domain_mp: scrub before R3B1 parse".into());
+                }
+                if !saw_map_seg_call {
+                    saw_prescrub_call = true;
+                } else if saw_true_tag {
+                    saw_fail_scrub = true;
+                }
+            } else if tgt == map_seg_va {
+                if !saw_parse_call || !saw_prescrub_call {
+                    return Err("stage_prod_domain_mp: map_mp_segment_pages before parse + pre-scrub".into());
+                }
+                saw_map_seg_call = true;
+            } else if tgt == xsave_va {
+                if !saw_cr3_flush {
+                    return Err("stage_prod_domain_mp: reset_prod_xsave_area before CR3 flush".into());
+                }
+                saw_xsave_call = true;
+            } else if tgt == audit_mp_va {
+                if !saw_xsave_call {
+                    return Err("stage_prod_domain_mp: audit_prod_mp_domain_pml4 before XSAVE reset".into());
+                }
+                saw_audit_mp_call = true;
+            } else {
+                return Err(format!(
+                    "stage_prod_domain_mp: unauthorized call 0x{tgt:x} at 0x{addr:x}"
+                ));
+            }
+        }
+        if mnem == "ret" || mnem == "retq" {
+            saw_ret = true;
+        }
+    }
+
+    if !saw_parse_call
+        || !saw_prescrub_call
+        || !saw_map_seg_call
+        || !saw_usr_pd_store
+        || !saw_usr_pdpt_store
+        || !saw_pml4_2_store
+        || !saw_cr3_flush
+        || !saw_xsave_call
+        || !saw_audit_mp_call
+        || !saw_true_tag
+        || !saw_fail_scrub
+        || !saw_ret
+        || link_flags.len() < 3
+    {
+        return Err(format!(
+            "stage_prod_domain_mp: missing required step (parse={saw_parse_call} prescrub={saw_prescrub_call} map={saw_map_seg_call} pml4={saw_pml4_2_store} cr3={saw_cr3_flush} xsave={saw_xsave_call} audit={saw_audit_mp_call} ok_tag={saw_true_tag} fail_scrub={saw_fail_scrub} links={link_flags:?})"
+        ));
+    }
+    let dsub = dom_sub_imm.ok_or("stage_prod_domain_mp: missing dom lower/upper sub imm")?;
+    let dcmp = dom_cmp_imm.ok_or("stage_prod_domain_mp: missing dom range cmp imm")?;
+    let sb = seg_bound_imm.ok_or("stage_prod_domain_mp: missing 6-segment loop bound")?;
+    let rf = rflags_imm.ok_or("stage_prod_domain_mp: missing Ring-3 RFLAGS imm")?;
+
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n");
+    smt.push_str("(declare-const dom (_ BitVec 64))\n");
+    smt.push_str(&format!(
+        "(define-fun impl_bad_dom () Bool (bvult (bvsub dom {}) {}))\n",
+        bv64_lit(dsub),
+        bv64_lit(dcmp),
+    ));
+    smt.push_str("(define-fun spec_bad_dom () Bool (or (bvult dom #x0000000000000002) (bvuge dom #x0000000000000010)))\n");
+    smt.push_str(&format!(
+        "(define-fun links_ok () Bool (and (= {} #x0000000000000027) (= {} #x0000000000000027) (= {} #x0000000000000027)))\n",
+        bv64_lit(link_flags[0]),
+        bv64_lit(link_flags[1]),
+        bv64_lit(link_flags[2]),
+    ));
+    smt.push_str(&format!(
+        "(define-fun seg_ok () Bool (= {} #x0000000000000006))\n",
+        bv64_lit(sb),
+    ));
+    smt.push_str(&format!(
+        "(define-fun rflags_ok () Bool (and (= {} #x0000000000000202) (= (bvand {} #x0000000000003000) #x0000000000000000)))\n",
+        bv64_lit(rf),
+        bv64_lit(rf),
+    ));
+    smt.push_str("(assert (or (not (= impl_bad_dom spec_bad_dom)) (not links_ok) (not seg_ok) (not rflags_ok)))\n(check-sat)\n");
+    run_z3_unsat(z3_exe, &smt, "stage_prod_domain_mp")?;
+    Ok(exec_count)
+}
+
 /// Pure-string Z3 `QF_BV` post-link binary equivalence verifier (unit-testable with `G5c-N7`/`N10`/`N11`/`N12`).
 pub fn verify_micro_asmrefine_str(
     z3_exe: &Path,
@@ -13455,6 +13697,34 @@ pub fn verify_micro_asmrefine_str(
             (false, 0)
         };
 
+    let (stage_domain_mp_proved, stage_domain_mp_insns) =
+        if let Some((mp_s, mp_e)) = find_range_contains("9prod_kpti20stage_prod_domain_mp") {
+            let (ms_va, _) = find_range("memset")
+                .ok_or("Micro-asmrefine: missing `memset` for stage_prod_domain_mp")?;
+            let (pr_va, _) = find_range_contains("10hw_seal_v228parse_and_validate_r3b1_pure")
+                .ok_or("Micro-asmrefine: missing `parse_and_validate_r3b1_pure` for stage_prod_domain_mp")?;
+            let (sc_va, _) = find_range_contains("9prod_kpti20scrub_prod_mp_domain")
+                .ok_or("Micro-asmrefine: missing `scrub_prod_mp_domain` for stage_prod_domain_mp")?;
+            let (mg_va, _) = find_range_contains("9prod_kpti20map_mp_segment_pages")
+                .ok_or("Micro-asmrefine: missing `map_mp_segment_pages` for stage_prod_domain_mp")?;
+            let (xs_va, _) = find_range_contains("9prod_kpti21reset_prod_xsave_area")
+                .ok_or("Micro-asmrefine: missing `reset_prod_xsave_area` for stage_prod_domain_mp")?;
+            let (au_va, _) = find_range_contains("9prod_kpti25audit_prod_mp_domain_pml4")
+                .ok_or("Micro-asmrefine: missing `audit_prod_mp_domain_pml4` for stage_prod_domain_mp")?;
+            let insns = collect_fn_insns(disasm, mp_s, mp_e);
+            let n = verify_stage_prod_domain_mp_z3(
+                z3_exe, &insns, ms_va, pr_va, sc_va, mg_va, xs_va, au_va,
+            )?;
+            total_proved_fns += 1;
+            total_proved_insns += n;
+            total_proved_bytes += mp_e - mp_s;
+            (true, n)
+        } else if require_prod_extra {
+            return Err("Micro-asmrefine: required `stage_prod_domain_mp` missing in link map".into());
+        } else {
+            (false, 0)
+        };
+
     if require_prod_extra
         && (!scrub_all_cells_proved
             || !scrub_now_proved
@@ -13487,9 +13757,10 @@ pub fn verify_micro_asmrefine_str(
             || !pci_walk_caps_proved
             || !kpti_prod_run_user_proved
             || !kpti_isr_common_proved
-            || !poly1305_finalize_proved)
+            || !poly1305_finalize_proved
+            || !stage_domain_mp_proved)
     {
-        return Err("Micro-asmrefine PROD: missing required Phase 4/5/6/11B/11C/12C/13B/14B/Wave3/18C functions".into());
+        return Err("Micro-asmrefine PROD: missing required Phase 4/5/6/11B/11C/12C/13B/14B/Wave3/18C/18D functions".into());
     }
 
     Ok(MicroAsmRefineReport {
@@ -13568,6 +13839,8 @@ pub fn verify_micro_asmrefine_str(
         kpti_isr_common_insns,
         poly1305_finalize_proved,
         poly1305_finalize_insns,
+        stage_domain_mp_proved,
+        stage_domain_mp_insns,
         total_proved_fns,
         total_proved_insns,
         total_proved_bytes,
@@ -13599,4 +13872,279 @@ pub fn verify_micro_asmrefine(
     let disasm = String::from_utf8_lossy(&out.stdout);
     let z3 = &lock.z3_exe()?.path;
     verify_micro_asmrefine_str(z3, &disasm, &map_text, require_ct16)
+}
+
+// ===========================================================================
+// Phase 18D: Multi-Page Ring-3 Bundle (`R3B1`) Packer & Opcode Auditor
+// ===========================================================================
+
+#[derive(Debug, Clone)]
+pub struct R3PackReport {
+    pub rx_slot: u32,
+    pub rx_pages: u32,
+    pub rx_bytes: u32,
+    pub entry_off: u32,
+    pub ro_slot: u32,
+    pub ro_pages: u32,
+    pub ro_bytes: u32,
+    pub rw_slot: u32,
+    pub rw_pages: u32,
+    pub stk_pages: u32,
+    pub out_pages: u32,
+    pub total_pool_pages: u32,
+    pub insn_count: usize,
+    pub bundle_bytes: usize,
+}
+
+/// Pure-string Ring-3 userland `.text` disassembly auditor (unit-testable with negative controls).
+/// Rejects ALL SIMD/FP/x87 ops AND ALL privileged / Ring-0 / I/O / MSR / control-register /
+/// `syscall` / `sysret` / `swapgs` / `__chkstk` ops; requires at least one `int 0x80` trap.
+pub fn audit_r3_bundle_disasm_str(disasm: &str) -> Result<usize, String> {
+    let simd = audit_efi_disasm_str(disasm, 0, false, None);
+    if !simd.simd_hits.is_empty() {
+        return Err(format!(
+            "R3B1 audit: disallowed SIMD/FP/x87 in Ring-3 bundle: {}",
+            simd.simd_hits[0]
+        ));
+    }
+    if !simd.banned_priv_hits.is_empty() {
+        return Err(format!(
+            "R3B1 audit: banned priv/VMX op in Ring-3 bundle: {}",
+            simd.banned_priv_hits[0]
+        ));
+    }
+    const R3_FORBIDDEN_MNEMS: &[&str] = &[
+        "syscall", "sysret", "sysretq", "swapgs", "cli", "sti", "hlt",
+        "in", "ins", "insb", "insw", "insd", "out", "outs", "outsb", "outsw", "outsd",
+        "rdmsr", "wrmsr", "rdpmc", "rdtscp", "lgdt", "lidt", "lldt", "ltr",
+        "sgdt", "sidt", "sldt", "str", "invlpg", "invpcid", "wbinvd", "clts",
+        "lmsw", "smsw", "vmcall", "vmxon", "vmxoff", "xsave", "xsave64",
+        "xrstor", "xrstor64", "xsetbv", "xgetbv", "verw", "iret", "iretq",
+        "int1", "into",
+    ];
+    let mut insns = 0usize;
+    let mut saw_int80 = false;
+    for line in disasm.lines() {
+        if line.contains("__chkstk") {
+            return Err(format!("R3B1 audit: forbidden __chkstk reference: {}", line.trim()));
+        }
+        let Some((mnem, ops)) = parse_objdump_insn(line) else {
+            continue;
+        };
+        insns += 1;
+        let ml = mnem.to_ascii_lowercase();
+        let ol = ops.to_ascii_lowercase();
+        if R3_FORBIDDEN_MNEMS.iter().any(|&b| b == ml) {
+            return Err(format!("R3B1 audit: forbidden Ring-3 opcode `{mnem} {ops}`"));
+        }
+        if ml == "int" {
+            let arg = ol.trim();
+            if arg == "0x80" || arg == "128" {
+                saw_int80 = true;
+            } else {
+                return Err(format!("R3B1 audit: disallowed interrupt vector `{mnem} {ops}`"));
+            }
+        }
+        if ol.contains("cr0")
+            || ol.contains("cr2")
+            || ol.contains("cr3")
+            || ol.contains("cr4")
+            || ol.contains("cr8")
+            || ol.contains("dr0")
+            || ol.contains("dr1")
+            || ol.contains("dr2")
+            || ol.contains("dr3")
+            || ol.contains("dr6")
+            || ol.contains("dr7")
+        {
+            return Err(format!("R3B1 audit: control/debug register access `{mnem} {ops}`"));
+        }
+    }
+    if insns == 0 || !saw_int80 {
+        return Err(format!(
+            "R3B1 audit: missing instructions or `int 0x80` trap (insns={insns}, int80={saw_int80})"
+        ));
+    }
+    Ok(insns)
+}
+
+/// Packs a linked PE32+ Ring-3 userland image into a flat Verus-validated `R3B1` bundle.
+/// Fails closed on ANY PE import, ANY `.reloc` entry, ANY W+X section, ANY non-zero `.data`,
+/// ANY out-of-bounds segment, or ANY forbidden opcode in `.text`.
+pub fn pack_pe_to_r3b1(
+    lock: &ToolLock,
+    efi_path: &Path,
+    stk_pages: u32,
+    out_pages: u32,
+) -> Result<(Vec<u8>, R3PackReport), String> {
+    let data = fs::read(efi_path)
+        .map_err(|e| format!("R3B1 pack: reading {}: {e}", efi_path.display()))?;
+    let pe_off = rd_u32(&data, 0x3C)? as usize;
+    let opt_off = pe_off + 24;
+    let entry_rva = rd_u32(&data, opt_off + 16)?;
+    let dd_off = opt_off + 112;
+    let imp_rva = rd_u32(&data, dd_off + 1 * 8)?;
+    let imp_sz = rd_u32(&data, dd_off + 1 * 8 + 4)?;
+    if imp_rva != 0 || imp_sz != 0 {
+        return Err(format!("R3B1 pack: non-zero PE import table (rva=0x{imp_rva:x}, sz={imp_sz})"));
+    }
+    let reloc_sz = rd_u32(&data, dd_off + 5 * 8 + 4)?;
+    if reloc_sz != 0 {
+        return Err(format!("R3B1 pack: non-zero PE .reloc directory ({reloc_sz} B); Ring-3 image must be 0-reloc PIC"));
+    }
+
+    let (_, _, secs) = parse_pe_sections(&data)?;
+    let mut text_sec: Option<&PeSection> = None;
+    let mut rdata_sec: Option<&PeSection> = None;
+    let mut rw_sec: Option<&PeSection> = None;
+    for s in &secs {
+        if (s.chars & 0xA000_0000) == 0xA000_0000 {
+            return Err(format!("R3B1 pack: forbidden W+X section `{}`", s.name));
+        }
+        match s.name.as_str() {
+            ".text" => text_sec = Some(s),
+            ".rdata" => rdata_sec = Some(s),
+            ".data" | ".bss" => {
+                if rw_sec.is_some() {
+                    return Err("R3B1 pack: multiple writable data/bss sections not supported".into());
+                }
+                rw_sec = Some(s);
+            }
+            ".pdata" => {} // Windows unwind table not mapped into Ring-3 domain
+            ".reloc" => {
+                if s.vsize > 0 {
+                    return Err(format!("R3B1 pack: non-empty .reloc section ({} B)", s.vsize));
+                }
+            }
+            other => {
+                return Err(format!("R3B1 pack: unexpected PE section `{other}`"));
+            }
+        }
+    }
+
+    let ts = text_sec.ok_or("R3B1 pack: missing .text section")?;
+    if ts.vrva == 0 || (ts.vrva & 0xFFF) != 0 || ts.vsize == 0 {
+        return Err(format!("R3B1 pack: invalid .text vrva=0x{:x} vsize={}", ts.vrva, ts.vsize));
+    }
+    if entry_rva < ts.vrva || entry_rva >= ts.vrva + ts.vsize {
+        return Err(format!("R3B1 pack: entry RVA 0x{entry_rva:x} outside .text [0x{:x}..0x{:x})", ts.vrva, ts.vrva + ts.vsize));
+    }
+    let rx_slot = ts.vrva >> 12;
+    let rx_bytes = ts.vsize;
+    let rx_pages = (rx_bytes + 4095) >> 12;
+    let entry_off = entry_rva - ts.vrva;
+    let rx_raw_len = (ts.rsize as usize).min(rx_bytes as usize);
+    let rx_raw = data
+        .get(ts.rptr as usize..ts.rptr as usize + rx_raw_len)
+        .ok_or("R3B1 pack: truncated .text raw bytes")?;
+    let mut rx_payload = vec![0xCCu8; rx_bytes as usize];
+    rx_payload[..rx_raw_len].copy_from_slice(rx_raw);
+
+    let (ro_slot, ro_pages, ro_bytes, ro_payload) = if let Some(rs) = rdata_sec {
+        if (rs.vrva & 0xFFF) != 0 {
+            return Err(format!("R3B1 pack: unaligned .rdata vrva=0x{:x}", rs.vrva));
+        }
+        let slot = rs.vrva >> 12;
+        let bytes = rs.vsize;
+        let pages = (bytes + 4095) >> 12;
+        let rlen = (rs.rsize as usize).min(bytes as usize);
+        let raw = data
+            .get(rs.rptr as usize..rs.rptr as usize + rlen)
+            .ok_or("R3B1 pack: truncated .rdata raw bytes")?;
+        let mut pl = vec![0u8; bytes as usize];
+        pl[..rlen].copy_from_slice(raw);
+        (slot, pages, bytes, pl)
+    } else {
+        (rx_slot + rx_pages, 0u32, 0u32, Vec::new())
+    };
+
+    let (rw_slot, rw_pages) = if let Some(ds) = rw_sec {
+        if (ds.vrva & 0xFFF) != 0 {
+            return Err(format!("R3B1 pack: unaligned .data/.bss vrva=0x{:x}", ds.vrva));
+        }
+        // Fail closed if any initialized non-zero byte exists in `.data` (must be pure zero `.bss`).
+        if ds.rsize > 0 {
+            let check_len = (ds.rsize as usize).min(ds.vsize as usize);
+            let raw = data
+                .get(ds.rptr as usize..ds.rptr as usize + check_len)
+                .ok_or("R3B1 pack: truncated .data raw bytes")?;
+            if raw.iter().any(|&b| b != 0) {
+                return Err("R3B1 pack: non-zero initialized .data bytes forbidden (use zeroed .bss)".into());
+            }
+        }
+        let pages = ((ds.vsize + 4095) >> 12).max(1);
+        (ds.vrva >> 12, pages)
+    } else {
+        (ro_slot + ro_pages, 1u32)
+    };
+
+    if rx_slot < 1 || rx_pages == 0 || rx_pages > 8 || ro_pages > 4 || rw_pages == 0 || rw_pages > 4
+        || stk_pages == 0 || stk_pages > 4 || out_pages > 12
+        || rx_slot + rx_pages > ro_slot || ro_slot + ro_pages > rw_slot || rw_slot + rw_pages > 60
+    {
+        return Err(format!(
+            "R3B1 pack: segment layout violates Verus R3MpPlan bounds (rx={rx_slot}+{rx_pages}, ro={ro_slot}+{ro_pages}, rw={rw_slot}+{rw_pages}, stk={stk_pages}, out={out_pages})"
+        ));
+    }
+    let total_pool_pages = rx_pages + ro_pages + rw_pages + stk_pages + 1 + out_pages;
+    if total_pool_pages > 32 {
+        return Err(format!("R3B1 pack: total_pool_pages={total_pool_pages} > 32"));
+    }
+
+    let objdump = &lock.objdump_exe()?.path;
+    let out = Command::new(objdump)
+        .args(["-d", "--x86-asm-syntax=intel"])
+        .arg(efi_path)
+        .output()
+        .map_err(|e| format!("R3B1 pack: llvm-objdump failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "R3B1 pack: llvm-objdump error: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let disasm = String::from_utf8_lossy(&out.stdout);
+    let insn_count = audit_r3_bundle_disasm_str(&disasm)?;
+
+    let mut bundle = Vec::with_capacity(64 + rx_payload.len() + ro_payload.len());
+    for word in [
+        0x3142_3352u32, // "R3B1"
+        1u32,           // version
+        rx_slot,
+        rx_pages,
+        rx_bytes,
+        entry_off,
+        ro_slot,
+        ro_pages,
+        ro_bytes,
+        rw_slot,
+        rw_pages,
+        stk_pages,
+        out_pages,
+        0u32,           // flags
+        0u32,           // reserved0
+        0u32,           // reserved1
+    ] {
+        bundle.extend_from_slice(&word.to_le_bytes());
+    }
+    bundle.extend_from_slice(&rx_payload);
+    bundle.extend_from_slice(&ro_payload);
+
+    let rep = R3PackReport {
+        rx_slot,
+        rx_pages,
+        rx_bytes,
+        entry_off,
+        ro_slot,
+        ro_pages,
+        ro_bytes,
+        rw_slot,
+        rw_pages,
+        stk_pages,
+        out_pages,
+        total_pool_pages,
+        insn_count,
+        bundle_bytes: bundle.len(),
+    };
+    Ok((bundle, rep))
 }

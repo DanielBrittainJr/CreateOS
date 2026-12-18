@@ -223,9 +223,9 @@ impl Keyboard {
                 count = 0;
                 spins = 0;
             } else if cmd == IoCmd::ReadData {
-                count += 1;
+                count = count.wrapping_add(1);
             } else {
-                spins += 1;
+                spins = spins.wrapping_add(1);
             }
         }
         self.stage = init.stage();
@@ -484,27 +484,17 @@ impl Keyboard {
                 }
                 if !is_locked {
                     if self.aux_capture {
-                        // Linux `psmouse-base.c:375-383`: stamp inter-byte gap in unused status bit `0x02`.
-                        let gap = self.aux_last_tsc != 0
-                            && self.aux_gap_ticks != 0
-                            && t.wrapping_sub(self.aux_last_tsc) >= self.aux_gap_ticks;
-                        self.aux_last_tsc = t;
-                        let st_tagged = if gap { s | 0x02 } else { s & !0x02 };
-                        if self.aux_len < AUX_RING_CAP {
-                            let idx = self.aux_tail;
-                            if let Some(slot) = self.aux_ring.get_mut(idx) {
-                                *slot = (st_tagged, d);
-                            }
-                            let next = idx.wrapping_add(1);
-                            self.aux_tail = if next >= AUX_RING_CAP { 0 } else { next };
-                            self.aux_len = self.aux_len.wrapping_add(1);
-                        } else {
-                            // Overflow resync sentinel: flush ring and enqueue `(0xC0, 0x00)` -> zero phantom clicks!
-                            self.aux_head = 0;
-                            self.aux_tail = 1;
-                            self.aux_len = 1;
-                            self.aux_ring[0] = (0xC0, 0x00);
-                        }
+                        hw_seal_v2::kbd_aux_ring_push_pure(
+                            &mut self.aux_ring,
+                            &mut self.aux_head,
+                            &mut self.aux_tail,
+                            &mut self.aux_len,
+                            &mut self.aux_last_tsc,
+                            self.aux_gap_ticks,
+                            t,
+                            s,
+                            d,
+                        );
                     } else {
                         self.aux_discarded = self.aux_discarded.wrapping_add(1);
                     }
@@ -518,31 +508,25 @@ impl Keyboard {
                 self.reset_decoder_state();
                 continue;
             }
-            if self.prefix >= 2 {
-                let _ = self.state.feed_byte(s, d);
-                self.prefix = if self.prefix == 6 { 0 } else { self.prefix.wrapping_add(1) };
-                continue;
-            }
-            let ext = self.prefix == 1;
-            if !ext && (d == 0xe0 || d == 0xe1) {
-                let _ = self.state.feed_byte(s, d);
-                self.prefix = if d == 0xe0 { 1 } else { 2 };
-                continue;
-            }
-            self.prefix = 0;
             let lshift_held = (self.held[0] & (1u64 << 0x2Au64)) != 0;
-            if hw_seal_v2::ps2_is_unsolicited_reset_pure(d, ext, lshift_held) {
+            let pre = hw_seal_v2::kbd_prefix_and_swallow_step_pure(
+                &mut self.prefix,
+                &mut self.swallow_sc,
+                d,
+                lshift_held,
+            );
+            if pre == hw_seal_v2::KBD_PRE_FEED_AND_CONT {
+                let _ = self.state.feed_byte(s, d);
+                continue;
+            }
+            if pre == hw_seal_v2::KBD_PRE_SWALLOW_CONT {
+                continue;
+            }
+            if pre == hw_seal_v2::KBD_PRE_RESET_CONT {
                 self.reset_decoder_state();
                 continue;
             }
-            if !ext && self.swallow_sc != 0 {
-                if d == self.swallow_sc {
-                    continue;
-                }
-                if d == (self.swallow_sc | 0x80) || d < 128 {
-                    self.swallow_sc = 0;
-                }
-            }
+            let ext = pre == hw_seal_v2::KBD_PRE_DECODE_EXT;
             let action = self.state.feed_byte(s, d);
             let flags = hw_seal_v2::kbd_held_chord_step_pure(&mut self.held, ext, d);
             if (flags & hw_seal_v2::KBD_STEP_LOCK_CHORD) != 0 {

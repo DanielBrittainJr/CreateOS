@@ -914,6 +914,137 @@ fn build_kernel_variant(
     Ok((efi_out, map_out))
 }
 
+/// Phase 18D: Compiles standalone unprivileged Ring-3 `Dom 2 (LockArt)` (`userspace/r3_lockart`)
+/// with the exact locked `rustc` + `lld-link`, audits `0` imports / `0` `.reloc` / `0` W+X /
+/// `0` SIMD / `0` Ring-0 privileged ops, and emits flat Verus-validated `out/r3/lockart.r3b`.
+fn build_r3_lockart_bundle(
+    lock: &ToolLock,
+    root: &Path,
+    out_dir: &Path,
+    cache_dir: &Path,
+    metrics: &mut BuildMetrics,
+) -> Result<(PathBuf, gates::R3PackReport), String> {
+    let r3_dir = root.join("userspace").join("r3_lockart").join("src");
+    let r3_entry = r3_dir.join("main.rs");
+    let mut r3_files = Vec::new();
+    collect_rs_recursive(&r3_dir, &mut r3_files)?;
+    let r3_inputs: Vec<PathBuf> = r3_files.into_iter().filter(|p| p != &r3_entry).collect();
+
+    let out_r3 = out_dir.join("r3");
+    fs::create_dir_all(&out_r3).map_err(|e| e.to_string())?;
+    let r3_efi = out_r3.join("r3_lockart.efi");
+    let r3_dep = out_r3.join("r3_lockart.d");
+    let r3_bundle = out_r3.join("lockart.r3b");
+
+    let mut args = common_kernel_rustc_args();
+    args.extend([
+        "-C".into(), "opt-level=s".into(),
+        "-C".into(), "codegen-units=1".into(),
+        "-C".into(), format!("linker={}", lock.lld_exe()?.path.display()),
+        "-C".into(), "linker-flavor=lld-link".into(),
+        "-C".into(), "link-arg=/subsystem:efi_application".into(),
+        "-C".into(), "link-arg=/entry:lockart_entry".into(),
+        "-C".into(), "link-arg=/nodefaultlib".into(),
+        "-C".into(), "link-arg=/Brepro".into(),
+        "-C".into(), "link-arg=/DEBUG:NONE".into(),
+        "-C".into(), "link-arg=/FILEALIGN:4096".into(),
+        "-C".into(), "link-arg=/FIXED".into(),
+        "-C".into(), "link-arg=/DYNAMICBASE:NO".into(),
+        "-C".into(), "link-arg=/OPT:REF".into(),
+        "-C".into(), "link-arg=/OPT:ICF".into(),
+        "-C".into(), "link-arg=/BASE:0x10000000000".into(),
+    ]);
+
+    let outputs = vec![("r3_lockart.efi".into(), r3_efi.clone())];
+    let res = compile_rustc_with_depfile(
+        lock,
+        root,
+        "r3_lockart:dom2",
+        &r3_entry,
+        &r3_inputs,
+        &args,
+        &outputs,
+        &r3_dep,
+        cache_dir,
+        Duration::from_secs(60),
+    )?;
+    if !res.undeclared_reads.is_empty() {
+        return Err(format!(
+            "R3 UNDECLARED READS in r3_lockart:dom2: {:?}",
+            res.undeclared_reads
+        ));
+    }
+    if !res.ok {
+        return Err(format!("FAIL compiling r3_lockart:dom2:\n{}", res.log));
+    }
+    if res.cache_hit {
+        metrics.rustc_cached += 1;
+    } else {
+        metrics.rustc_executed += 1;
+    }
+    let (bytes, rep) = gates::pack_pe_to_r3b1(lock, &r3_efi, 2, 12)?;
+    fs::write(&r3_bundle, &bytes)
+        .map_err(|e| format!("failed writing {}: {e}", r3_bundle.display()))?;
+
+    // Emit pure `#![no_std] #![forbid(unsafe_code)]` static data rlib (`r3_lockart_blob`) so
+    // `kernel_prod_core` embeds the bundle in `.rdata` with zero `include_bytes!` macro (Rule E8!).
+    let blob_rs = out_r3.join("r3_lockart_blob.rs");
+    let blob_rlib = out_r3.join("libr3_lockart_blob.rlib");
+    let blob_dep = out_r3.join("r3_lockart_blob.d");
+    let mut rs_src = String::with_capacity(bytes.len() * 5 + 128);
+    rs_src.push_str("#![no_std]\n#![forbid(unsafe_code)]\npub static LOCKART_R3_BUNDLE: [u8; ");
+    rs_src.push_str(&bytes.len().to_string());
+    rs_src.push_str("] = [\n");
+    for chunk in bytes.chunks(16) {
+        rs_src.push_str("    ");
+        for b in chunk {
+            rs_src.push_str(&format!("0x{b:02x},"));
+        }
+        rs_src.push('\n');
+    }
+    rs_src.push_str("];\n");
+    fs::write(&blob_rs, &rs_src)
+        .map_err(|e| format!("failed writing {}: {e}", blob_rs.display()))?;
+
+    let mut b_args = common_kernel_rustc_args();
+    b_args.extend([
+        "--crate-type=rlib".into(),
+        "--crate-name=r3_lockart_blob".into(),
+        "-F".into(), "unsafe-code".into(),
+    ]);
+    let b_outputs = vec![("libr3_lockart_blob.rlib".into(), blob_rlib.clone())];
+    let b_res = compile_rustc_with_depfile(
+        lock,
+        root,
+        "r3_lockart_blob:dom2",
+        &blob_rs,
+        &[],
+        &b_args,
+        &b_outputs,
+        &blob_dep,
+        cache_dir,
+        Duration::from_secs(30),
+    )?;
+    if !b_res.undeclared_reads.is_empty() || !b_res.ok {
+        return Err(format!("FAIL compiling r3_lockart_blob: {:?}\n{}", b_res.undeclared_reads, b_res.log));
+    }
+    if b_res.cache_hit {
+        metrics.rustc_cached += 1;
+    } else {
+        metrics.rustc_executed += 1;
+    }
+
+    println!(
+        "OK: Ring-3 Dom 2 LockArt R3B1 packed (rx={}+{}p/{}B entry=+0x{:x}, ro={}+{}p/{}B, rw={}+{}p, stk={}p, out={}p, pool={}/32p, {} insns, {} B total, 0 relocs, 0 imports, 0 SIMD/priv).",
+        rep.rx_slot, rep.rx_pages, rep.rx_bytes, rep.entry_off,
+        rep.ro_slot, rep.ro_pages, rep.ro_bytes,
+        rep.rw_slot, rep.rw_pages,
+        rep.stk_pages, rep.out_pages, rep.total_pool_pages,
+        rep.insn_count, rep.bundle_bytes
+    );
+    Ok((blob_rlib, rep))
+}
+
 /// Phase 0 Microkernel v2 Production Binary (`out/esp-prod/EFI/BOOT/BOOTX64.EFI`).
 /// Links the EXACT already-compiled `libkernel_hal.rlib` from `esp` (zero verify/prod HAL drift!)
 /// together with `#![forbid(unsafe_code)]` `kernel_prod_core` (`-F unsafe-code`) and thin `kernel/prod/src/main.rs`.
@@ -932,6 +1063,9 @@ fn build_prod_kernel(
             shared_hal_rlib.display()
         ));
     }
+
+    let (r3_lockart_blob_rlib, _r3_rep) =
+        build_r3_lockart_bundle(lock, root, out_dir, cache_dir, metrics)?;
 
     let prod_core_dir = root.join("kernel").join("prod_core").join("src");
     let prod_core_root = prod_core_dir.join("lib.rs");
@@ -959,6 +1093,9 @@ fn build_prod_kernel(
         .filter(|p| *p != &prod_core_root)
         .cloned()
         .collect();
+    core_args.push("--extern".into());
+    core_args.push(format!("r3_lockart_blob={}", r3_lockart_blob_rlib.display()));
+    core_inputs.push(r3_lockart_blob_rlib.clone());
     for cname in [
         "boot_guards", "boot_parse_v2", "pci_seal_v2", "hw_seal_v2", "sha256",
         "nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2",
@@ -1052,6 +1189,9 @@ fn build_prod_kernel(
     args.push(format!("dependency={}", out_dir.join("kernel-libs").join("esp").display()));
     args.push("-L".into());
     args.push(format!("dependency={}", klib_dir.display()));
+    args.push("-L".into());
+    args.push(format!("dependency={}", out_dir.join("r3").display()));
+    extra_inputs.push(r3_lockart_blob_rlib);
 
     let outputs = vec![
         ("BOOTX64.EFI".into(), efi_out.clone()),
@@ -2630,19 +2770,21 @@ fn run_pipeline_inner(
         && prod_asmref.kpti_prod_run_user_proved
         && prod_asmref.kpti_isr_common_proved
         && prod_asmref.poly1305_finalize_proved
-        && prod_asmref.total_proved_fns == 37;
+        && prod_asmref.stage_domain_mp_proved
+        && prod_asmref.total_proved_fns == 38;
     run_gated(&mut prod_gate, prod_asmref_ok)?;
     if !prod_asmref_ok {
         return Err(format!("FAIL Prod Micro-asmrefine: {prod_asmref:?}"));
     }
     println!(
-        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/37 fns, {} insns, {}B): ct32={}, ct16={}, poly1305_fin={}, explicit_zero={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={}, run_dom={}, wr_frame={}, rd_frame={}, blit_span={}, gdt_reload={}, map_ring={}, flip_ring={}, finish_ring={}, vtd_unit={}, early_bme={}, pci_ecam={}, sweep_cr3={}, setup_pg={}, vtd_dmar={}, nvme_tbl={}, igpu_slpt={}, pci_caps={}, kpti_run={}, kpti_isr={} ({}ms).",
+        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/38 fns, {} insns, {}B): ct32={}, ct16={}, poly1305_fin={}, stage_mp={}, explicit_zero={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={}, run_dom={}, wr_frame={}, rd_frame={}, blit_span={}, gdt_reload={}, map_ring={}, flip_ring={}, finish_ring={}, vtd_unit={}, early_bme={}, pci_ecam={}, sweep_cr3={}, setup_pg={}, vtd_dmar={}, nvme_tbl={}, igpu_slpt={}, pci_caps={}, kpti_run={}, kpti_isr={} ({}ms).",
         prod_asmref.total_proved_fns,
         prod_asmref.total_proved_insns,
         prod_asmref.total_proved_bytes,
         prod_asmref.ct_eq_32_insns,
         prod_asmref.ct_eq_16_insns,
         prod_asmref.poly1305_finalize_insns,
+        prod_asmref.stage_domain_mp_insns,
         prod_asmref.explicit_zero_insns,
         prod_asmref.scrub_stack_insns,
         prod_asmref.scrub_stack_bytes,

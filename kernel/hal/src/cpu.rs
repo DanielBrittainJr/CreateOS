@@ -474,12 +474,17 @@ unsafe fn try_fatal_display(msg: &str, allow_hypervisor: bool) {
 // hold under a hypervisor. Ordinary planted faults keep their QMP shutdown.
 const QEMU_CRIMSON_TEST: bool = cfg!(all(plant_wp_fault, qemu_crimson_test));
 
-#[no_mangle]
-pub unsafe extern "efiapi" fn kernel_exception_halt(vec: u64, err: u64, rip: u64, cr2: u64) -> ! {
+#[inline(never)]
+unsafe fn emergency_teardown_all() {
     crate::secret::hal_scrub_all_secret_cells();
     crate::secret::hal_run_fatal_scrub_hook();
     crate::nvme::emergency_shutdown_nvme_if_live();
     crate::kbd::emergency_restore_if_active();
+}
+
+#[no_mangle]
+pub unsafe extern "efiapi" fn kernel_exception_halt(vec: u64, err: u64, rip: u64, cr2: u64) -> ! {
+    emergency_teardown_all();
     enter_fatal();
     asm!("cli", options(nomem, nostack));
     serial_str("\nFATAL EXCEPTION vec=");
@@ -550,10 +555,7 @@ pub(crate) fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
 
 #[inline(never)]
 pub(crate) unsafe fn fatal_halt(msg: &str) -> ! {
-    crate::secret::hal_scrub_all_secret_cells();
-    crate::secret::hal_run_fatal_scrub_hook();
-    crate::nvme::emergency_shutdown_nvme_if_live();
-    crate::kbd::emergency_restore_if_active();
+    emergency_teardown_all();
     enter_fatal();
     serial_str(msg);
     maybe_qemu_shutdown();
@@ -565,10 +567,7 @@ pub(crate) unsafe fn fatal_halt(msg: &str) -> ! {
 }
 
 pub(crate) unsafe fn bare_metal_reboot_cf9() -> ! {
-    crate::secret::hal_scrub_all_secret_cells();
-    crate::secret::hal_run_fatal_scrub_hook();
-    crate::nvme::emergency_shutdown_nvme_if_live();
-    crate::kbd::emergency_restore_if_active();
+    emergency_teardown_all();
     // Latch FULL_RST (bit 3) + SYS_RST (bit 1) before rising RST_CPU (bit 2) so PCIe
     // endpoints (e.g., Intel AX211 after BME/MSI-X teardown) receive a full cold reset.
     let v = inb(0xCF9) & !0x0Eu8;

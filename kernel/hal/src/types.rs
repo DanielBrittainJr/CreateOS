@@ -65,7 +65,7 @@ use crate::uefi::{collect_and_exit_boot, AcpiInfo, PeLayout};
 
 static mut BOOT_ACPI_STORAGE: AcpiInfo = AcpiInfo::empty();
 static mut BOOT_PE_STORAGE: PeLayout = PeLayout::empty();
-static mut BOOT_INFO_STORAGE: Option<BootInfo> = None;
+static mut BOOT_INFO_STORAGE: core::mem::MaybeUninit<BootInfo> = core::mem::MaybeUninit::uninit();
 static mut BOOT_SPEC_STORAGE: Option<SpecCtrlReport> = None;
 static mut BOOT_VTD_STORAGE: Option<VtdSealReport> = None;
 static mut BOOT_PCI_STORAGE: Option<PciSealStats> = None;
@@ -114,9 +114,15 @@ pub(crate) unsafe fn boot_pe() -> &'static PeLayout {
     &*core::ptr::addr_of!(BOOT_PE_STORAGE)
 }
 
+pub(crate) unsafe fn init_boot_info_slot() -> *mut BootInfo {
+    let p = (*ptr::addr_of_mut!(BOOT_INFO_STORAGE)).as_mut_ptr();
+    crate::memset(p as *mut u8, 0, core::mem::size_of::<BootInfo>());
+    p
+}
+
 #[inline(always)]
 pub(crate) unsafe fn boot_info() -> &'static BootInfo {
-    (*core::ptr::addr_of!(BOOT_INFO_STORAGE)).as_ref().unwrap_unchecked()
+    (*core::ptr::addr_of!(BOOT_INFO_STORAGE)).assume_init_ref()
 }
 
 #[inline(always)]
@@ -403,10 +409,7 @@ pub struct ExitedBoot {
 
 impl ExitedBoot {
     #[inline(always)]
-    pub(crate) fn new_static(info: BootInfo) -> Self {
-        unsafe {
-            *core::ptr::addr_of_mut!(BOOT_INFO_STORAGE) = Some(info);
-        }
+    pub(crate) fn from_initialized_slot() -> Self {
         Self { _sealed: () }
     }
 
@@ -645,10 +648,10 @@ unsafe fn carve_huge_pool_range(
         slab = slab.wrapping_add(1);
     }
     let elapsed = crate::cpu::rdtsc_serialized().raw().wrapping_sub(before);
-    HUGE_ZERO.with(|cell| *cell = Some((base, elapsed, slabs, staging)));
-    if slabs > staging + 32 {
+    HUGE_ZERO.with_outlined(|cell| *cell = Some((base, elapsed, slabs, staging)));
+    if slabs.saturating_sub(staging) > 32 {
         // Reserve the top 32 slabs (`64 MiB`) exclusively for Argon2id (zero overlap with `HUGE_POOL`!).
-        let argon_start = slabs - 32;
+        let argon_start = slabs.wrapping_sub(32);
         crate::secret::register_argon2_64m_slab(
             base.wrapping_add((argon_start as u64) << 21),
             32 << 21,
@@ -665,7 +668,7 @@ unsafe fn register_huge_pool(
     end: u64,
     ex: ExclusionTable,
 ) {
-    HUGE_POOL.with(|cell| {
+    HUGE_POOL.with_outlined(|cell| {
         let Some(p) = cell.as_mut() else {
             fatal_halt("FATAL: huge pool cell empty\n");
         };
@@ -690,6 +693,14 @@ unsafe fn register_huge_pool(
 
 pub(crate) fn nvme_layout() -> (u64,usize) {
     HUGE_ZERO.with(|cell| {
+        let (base,_,_,staging) = (*cell).unwrap();
+        (base,staging)
+    })
+}
+
+#[inline(never)]
+pub(crate) fn nvme_layout_outlined() -> (u64,usize) {
+    HUGE_ZERO.with_outlined(|cell| {
         let (base,_,_,staging) = (*cell).unwrap();
         (base,staging)
     })
@@ -725,7 +736,7 @@ pub(crate) fn log_kv(label: &str, val: u64) {
 #[inline(never)]
 fn log_huge_pool(hz: u64) {
     use crate::cpu::{log_hex, log_str};
-    HUGE_ZERO.with(|cell| {
+    HUGE_ZERO.with_outlined(|cell| {
         if let Some((base, ticks, slabs, staging)) = *cell {
             log_str("HUGE_POOL: OK base=");
             log_hex(base);
@@ -1389,6 +1400,31 @@ impl ProdRuntime {
     #[inline(always)]
     pub fn verify_prod_dom_zero_pixel_mappings(&self, dom: usize) -> bool {
         unsafe { crate::prod_kpti::verify_prod_dom_zero_pixel_mappings(dom) }
+    }
+
+    #[inline(always)]
+    pub fn stage_prod_domain_mp(
+        &self,
+        dom: usize,
+        bundle: &[u8],
+        out: &mut crate::prod_kpti::ProdDomainRegs,
+    ) -> bool {
+        unsafe { crate::prod_kpti::stage_prod_domain_mp(dom, bundle, out) }
+    }
+
+    #[inline(always)]
+    pub fn write_prod_mp_cmd(&self, words: &[u32; 8]) -> bool {
+        unsafe { crate::prod_kpti::write_prod_mp_cmd(words) }
+    }
+
+    #[inline(always)]
+    pub fn copy_prod_mp_out_words(&self, dst: &mut [u64]) -> usize {
+        unsafe { crate::prod_kpti::copy_prod_mp_out_words(dst) }
+    }
+
+    #[inline(always)]
+    pub fn scrub_prod_mp_domain(&self, dom: usize) -> bool {
+        unsafe { crate::prod_kpti::scrub_prod_mp_domain(dom) }
     }
 
     #[inline(always)]

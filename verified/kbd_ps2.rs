@@ -193,10 +193,12 @@ impl KeyRing {
     }
     pub closed spec fn losses(self) -> u32 { self.dropped }
     pub fn dropped(&self) -> (n:u32) ensures n == self.losses() { self.dropped }
+    #[inline(never)]
     pub fn new() -> (r: Self) ensures r.view().len() == 0, r.losses() == 0 {
         let empty = KeyEvent { code:0, ascii:0, mods:0, extended:false };
         Self { buf:[empty;64], head:0, len:0, dropped:0 }
     }
+    #[inline(never)]
     pub fn push(&mut self, ev: KeyEvent) -> (ok: bool)
         ensures ok == (old(self).view().len() < CAP),
             ok ==> final(self).view() =~= old(self).view().push(ev) && final(self).losses() == old(self).losses(),
@@ -218,6 +220,7 @@ impl KeyRing {
         assert(self.view() =~= old(self).view().push(ev));
         true
     }
+    #[inline(never)]
     pub fn pop(&mut self) -> (res: Option<KeyEvent>)
         ensures final(self).losses() == old(self).losses(),
             old(self).view().len() == 0 ==> res == None && *final(self) == *old(self),
@@ -532,6 +535,7 @@ impl I8042Restore {
     }
     pub closed spec fn at_limit(self) -> bool { self.spins >= MAX_IBF_SPINS }
 
+    #[inline(never)]
     pub fn step(&mut self, status: u8, _data: u8, deadline_hit: bool) -> (cmd: IoCmd)
         ensures old(self).transition(*final(self),status,deadline_hit,cmd),
     {

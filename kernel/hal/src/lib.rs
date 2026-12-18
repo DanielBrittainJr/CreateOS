@@ -171,6 +171,20 @@ impl<T> KCell<T> {
         result
     }
 
+    /// Non-Z3 helper using outlined `lock_cell` to avoid duplicating spinlocks across boot helpers.
+    #[inline(always)]
+    pub fn with_outlined<R>(&'static self, f: impl FnOnce(&mut Option<T>) -> R) -> R {
+        lock_cell(&self.held);
+        let value = unsafe { &mut *self.value.get() };
+        if !self.initialized.load(Ordering::Relaxed) {
+            value.write(None);
+            self.initialized.store(true, Ordering::Relaxed);
+        }
+        let result = f(unsafe { value.assume_init_mut() });
+        self.held.store(false, Ordering::Release);
+        result
+    }
+
     /// Lock-free fatal-exit wipe of the raw `UnsafeCell` storage (safe on non-returning
     /// single-core `IF=0` panic/exception/reboot paths even if the cell was borrowed at fault time).
     #[inline]

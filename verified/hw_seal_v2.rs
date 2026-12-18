@@ -2891,4 +2891,572 @@ pub proof fn theorem_hw_seal_non_vacuous()
     assert((0x0020_1000u64 >> 12) == (0x0020_17FFu64 >> 12)) by (bit_vector);
 }
 
+// ===========================================================================
+// 7. Phase 18D Multi-Page Ring-3 Bundle (`R3B1`) Layout, Guard & W^X Validator
+// ===========================================================================
+
+pub const R3B1_MAGIC: u32 = 0x3142_3352u32; // "R3B1" little-endian
+pub const R3B1_VERSION: u32 = 1u32;
+pub const R3B1_HDR_BYTES: usize = 64usize;
+
+pub const R3_MP_BASE_VA: u64 = 0x0000_0100_0000_0000u64;
+pub const R3_MP_CMD_SLOT: u16 = 62u16; // U_RO+NX (guard at 61 and 63)
+pub const R3_MP_STK_SLOT: u16 = 64u16; // U_RW+NX (guard at 63 and 64+stk_pages)
+pub const R3_MP_OUT_SLOT: u16 = 128u16; // U_RW+NX (guard at 127 and 128+out_pages)
+pub const R3_MP_MAX_POOL_PAGES: u16 = 32u16; // 32 x 4 KiB = 128 KiB isolated pool
+pub const R3_MP_MAX_RX_PAGES: u16 = 8u16;
+pub const R3_MP_MAX_RO_PAGES: u16 = 4u16;
+pub const R3_MP_MAX_RW_PAGES: u16 = 4u16;
+pub const R3_MP_MAX_STK_PAGES: u16 = 4u16;
+pub const R3_MP_MAX_OUT_PAGES: u16 = 12u16;
+
+pub const R3_MP_SLOT_GUARD: u8 = 0u8;
+pub const R3_MP_SLOT_RX: u8 = 1u8;
+pub const R3_MP_SLOT_RO: u8 = 2u8;
+pub const R3_MP_SLOT_RW: u8 = 3u8;
+
+#[repr(C)]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct R3MpPlan {
+    pub rx_slot: u16,
+    pub rx_pages: u16,
+    pub rx_bytes: u32,
+    pub entry_off: u32,
+    pub ro_slot: u16,
+    pub ro_pages: u16,
+    pub ro_bytes: u32,
+    pub rw_slot: u16,
+    pub rw_pages: u16,
+    pub stk_pages: u16,
+    pub out_pages: u16,
+    pub total_pool_pages: u16,
+    pub entry_rip: u64,
+    pub entry_rsp: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct R3MpSegDesc {
+    pub start_slot: u16,
+    pub n_pages: u16,
+    pub slot_kind: u8,
+    pub fill_byte: u8,
+    pub src_off: u32,
+    pub src_len: u32,
+}
+
+pub open spec fn spec_r3_mp_plan_valid(p: R3MpPlan, bundle_len: int) -> bool {
+    p.rx_slot >= 1u16
+    && p.rx_pages >= 1u16
+    && p.rx_pages <= R3_MP_MAX_RX_PAGES
+    && p.rx_bytes >= 1u32
+    && (p.rx_bytes as int) <= (p.rx_pages as int) * 4096
+    && p.entry_off < p.rx_bytes
+    && (p.rx_slot as int) + (p.rx_pages as int) <= (p.ro_slot as int)
+    && p.ro_pages <= R3_MP_MAX_RO_PAGES
+    && (p.ro_bytes as int) <= (p.ro_pages as int) * 4096
+    && (p.ro_slot as int) + (p.ro_pages as int) <= (p.rw_slot as int)
+    && p.rw_pages >= 1u16
+    && p.rw_pages <= R3_MP_MAX_RW_PAGES
+    && (p.rw_slot as int) + (p.rw_pages as int) <= 60
+    && p.stk_pages >= 1u16
+    && p.stk_pages <= R3_MP_MAX_STK_PAGES
+    && p.out_pages <= R3_MP_MAX_OUT_PAGES
+    && (p.total_pool_pages as int)
+        == (p.rx_pages as int) + (p.ro_pages as int) + (p.rw_pages as int)
+            + (p.stk_pages as int) + 1 + (p.out_pages as int)
+    && p.total_pool_pages <= R3_MP_MAX_POOL_PAGES
+    && (R3B1_HDR_BYTES as int) + (p.rx_bytes as int) + (p.ro_bytes as int) == bundle_len
+    && p.entry_rip >= R3_MP_BASE_VA + 4096u64
+    && (p.entry_rsp & 0xFu64) == 8u64
+}
+
+pub open spec fn spec_r3_mp_slot_kind(p: R3MpPlan, slot: u16) -> u8 {
+    if slot >= p.rx_slot && (slot as int) < (p.rx_slot as int) + (p.rx_pages as int) {
+        R3_MP_SLOT_RX
+    } else if slot >= p.ro_slot && (slot as int) < (p.ro_slot as int) + (p.ro_pages as int) {
+        R3_MP_SLOT_RO
+    } else if slot >= p.rw_slot && (slot as int) < (p.rw_slot as int) + (p.rw_pages as int) {
+        R3_MP_SLOT_RW
+    } else if slot == R3_MP_CMD_SLOT {
+        R3_MP_SLOT_RO
+    } else if slot >= R3_MP_STK_SLOT && (slot as int) < (R3_MP_STK_SLOT as int) + (p.stk_pages as int) {
+        R3_MP_SLOT_RW
+    } else if slot >= R3_MP_OUT_SLOT && (slot as int) < (R3_MP_OUT_SLOT as int) + (p.out_pages as int) {
+        R3_MP_SLOT_RW
+    } else {
+        R3_MP_SLOT_GUARD
+    }
+}
+
+#[inline(never)]
+fn read_u32_le_hdr(buf: &[u8], off: usize) -> (v: u32)
+    requires off + 4 <= buf@.len(),
+{
+    (buf[off] as u32)
+        | ((buf[off + 1] as u32) << 8u32)
+        | ((buf[off + 2] as u32) << 16u32)
+        | ((buf[off + 3] as u32) << 24u32)
+}
+
+/// Gate-8 total Verus parser & invariant verifier for flat multi-page `R3B1` bundles.
+/// Enforces exact header/payload length, non-overlapping segment slots, `P=0` guard pages
+/// at slots `0`, `61`, `63`, `64 + stk_pages`, `127`, `128 + out_pages`, and `<= 32` pool pages.
+#[inline(never)]
+pub fn parse_and_validate_r3b1_pure(bundle: &[u8]) -> (res: Option<R3MpPlan>)
+    ensures
+        res.is_some() ==> spec_r3_mp_plan_valid(res.unwrap(), bundle@.len() as int),
+{
+    if bundle.len() < R3B1_HDR_BYTES {
+        return None;
+    }
+    let mut h: [u32; 16] = [0u32; 16];
+    let mut i: usize = 0usize;
+    while i < 16usize
+        invariant
+            0 <= i <= 16,
+            bundle@.len() >= R3B1_HDR_BYTES,
+        decreases 16 - i,
+    {
+        h[i] = read_u32_le_hdr(bundle, i * 4usize);
+        i = i + 1usize;
+    }
+    let magic = h[0];
+    let version = h[1];
+    let rx_slot_u32 = h[2];
+    let rx_pages_u32 = h[3];
+    let rx_bytes = h[4];
+    let entry_off = h[5];
+    let ro_slot_u32 = h[6];
+    let ro_pages_u32 = h[7];
+    let ro_bytes = h[8];
+    let rw_slot_u32 = h[9];
+    let rw_pages_u32 = h[10];
+    let stk_pages_u32 = h[11];
+    let out_pages_u32 = h[12];
+    let flags = h[13];
+    let res0 = h[14];
+    let res1 = h[15];
+
+    if magic != R3B1_MAGIC || version != R3B1_VERSION || flags != 0u32 || res0 != 0u32 || res1 != 0u32 {
+        return None;
+    }
+    if rx_slot_u32 < 1u32 || rx_slot_u32 > 60u32
+        || rx_pages_u32 < 1u32 || rx_pages_u32 > (R3_MP_MAX_RX_PAGES as u32)
+        || ro_slot_u32 > 60u32 || ro_pages_u32 > (R3_MP_MAX_RO_PAGES as u32)
+        || rw_slot_u32 > 60u32 || rw_pages_u32 < 1u32 || rw_pages_u32 > (R3_MP_MAX_RW_PAGES as u32)
+        || stk_pages_u32 < 1u32 || stk_pages_u32 > (R3_MP_MAX_STK_PAGES as u32)
+        || out_pages_u32 > (R3_MP_MAX_OUT_PAGES as u32)
+    {
+        return None;
+    }
+    let rx_slot = rx_slot_u32 as u16;
+    let rx_pages = rx_pages_u32 as u16;
+    let ro_slot = ro_slot_u32 as u16;
+    let ro_pages = ro_pages_u32 as u16;
+    let rw_slot = rw_slot_u32 as u16;
+    let rw_pages = rw_pages_u32 as u16;
+    let stk_pages = stk_pages_u32 as u16;
+    let out_pages = out_pages_u32 as u16;
+
+    if rx_bytes == 0u32
+        || rx_bytes > (rx_pages as u32) * 4096u32
+        || entry_off >= rx_bytes
+        || ro_bytes > (ro_pages as u32) * 4096u32
+    {
+        return None;
+    }
+    if rx_slot + rx_pages > ro_slot
+        || ro_slot + ro_pages > rw_slot
+        || rw_slot + rw_pages > 60u16
+    {
+        return None;
+    }
+    let total_pool_pages = rx_pages + ro_pages + rw_pages + stk_pages + 1u16 + out_pages;
+    if total_pool_pages > R3_MP_MAX_POOL_PAGES {
+        return None;
+    }
+    let expect_len_u64 = (R3B1_HDR_BYTES as u64) + (rx_bytes as u64) + (ro_bytes as u64);
+    if expect_len_u64 != (bundle.len() as u64) {
+        return None;
+    }
+    let rx_slot_u64 = rx_slot as u64;
+    let rx_off = rx_slot_u64 << 12u64;
+    let stk_top_slot = (R3_MP_STK_SLOT + stk_pages) as u64;
+    let stk_top_off = stk_top_slot << 12u64;
+    proof {
+        assert(rx_off >= 4096u64 && rx_off <= 60u64 * 4096u64) by (bit_vector)
+            requires rx_slot_u64 >= 1u64, rx_slot_u64 <= 60u64, rx_off == (rx_slot_u64 << 12u64);
+        assert(stk_top_off >= 65u64 * 4096u64 && stk_top_off <= 68u64 * 4096u64 && (stk_top_off & 0xFFFu64) == 0u64)
+            by (bit_vector)
+            requires stk_top_slot >= 65u64, stk_top_slot <= 68u64, stk_top_off == (stk_top_slot << 12u64);
+    }
+    let entry_rip = R3_MP_BASE_VA + rx_off + (entry_off as u64);
+    let entry_rsp = R3_MP_BASE_VA + stk_top_off - 8u64;
+    proof {
+        assert((entry_rsp & 0xFu64) == 8u64) by (bit_vector)
+            requires (stk_top_off & 0xFFFu64) == 0u64, stk_top_off >= 4096u64,
+                entry_rsp == (R3_MP_BASE_VA + stk_top_off - 8u64);
+    }
+    Some(R3MpPlan {
+        rx_slot,
+        rx_pages,
+        rx_bytes,
+        entry_off,
+        ro_slot,
+        ro_pages,
+        ro_bytes,
+        rw_slot,
+        rw_pages,
+        stk_pages,
+        out_pages,
+        total_pool_pages,
+        entry_rip,
+        entry_rsp,
+    })
+}
+
+/// Gate-8 total classifier returning the exact hardware PTE permission class (`GUARD`/`RX`/`RO`/`RW`)
+/// for any `usr_pt[0..512]` slot in a validated multi-page Ring-3 domain.
+#[inline(never)]
+pub fn classify_r3_mp_slot_pure(p: &R3MpPlan, slot: u16) -> (kind: u8)
+    ensures
+        kind == spec_r3_mp_slot_kind(*p, slot),
+        kind <= R3_MP_SLOT_RW,
+{
+    let rx_end = (p.rx_slot as u32) + (p.rx_pages as u32);
+    let ro_end = (p.ro_slot as u32) + (p.ro_pages as u32);
+    let rw_end = (p.rw_slot as u32) + (p.rw_pages as u32);
+    let stk_end = (R3_MP_STK_SLOT as u32) + (p.stk_pages as u32);
+    let out_end = (R3_MP_OUT_SLOT as u32) + (p.out_pages as u32);
+    let s32 = slot as u32;
+    if slot >= p.rx_slot && s32 < rx_end {
+        R3_MP_SLOT_RX
+    } else if slot >= p.ro_slot && s32 < ro_end {
+        R3_MP_SLOT_RO
+    } else if slot >= p.rw_slot && s32 < rw_end {
+        R3_MP_SLOT_RW
+    } else if slot == R3_MP_CMD_SLOT {
+        R3_MP_SLOT_RO
+    } else if slot >= R3_MP_STK_SLOT && s32 < stk_end {
+        R3_MP_SLOT_RW
+    } else if slot >= R3_MP_OUT_SLOT && s32 < out_end {
+        R3_MP_SLOT_RW
+    } else {
+        R3_MP_SLOT_GUARD
+    }
+}
+
+/// Gate-8 total Verus encoder for Ring-3 4 KiB leaf PTEs (`U_RX`, `U_RO+NX`, `U_RW+NX`).
+/// Proves `P=1`, `US=1`, `PS=0`, universal hardware `W^X`, exact rights, and canonical PA.
+#[inline(never)]
+pub fn r3_mp_encode_user_pte_pure(pa: u64, slot_kind: u8) -> (res: Option<u64>)
+    ensures
+        res.is_some() == (pa < MAX_PHYS_ADDR_48
+            && (pa & PAGE_MASK_4K) == 0u64
+            && slot_kind >= R3_MP_SLOT_RX
+            && slot_kind <= R3_MP_SLOT_RW),
+        res.is_some() ==> {
+            let pte = res.unwrap();
+            (pte & PT_FLAG_P) != 0u64
+                && (pte & PT_FLAG_US) != 0u64
+                && (pte & PT_FLAG_PS) == 0u64
+                && (pte & PT_ADDR_MASK_4K) == pa
+                && !((pte & PT_FLAG_RW) != 0u64 && (pte & PT_FLAG_XD) == 0u64)
+                && (slot_kind == R3_MP_SLOT_RX ==> ((pte & PT_FLAG_RW) == 0u64 && (pte & PT_FLAG_XD) == 0u64))
+                && (slot_kind == R3_MP_SLOT_RO ==> ((pte & PT_FLAG_RW) == 0u64 && (pte & PT_FLAG_XD) != 0u64))
+                && (slot_kind == R3_MP_SLOT_RW ==> ((pte & PT_FLAG_RW) != 0u64 && (pte & PT_FLAG_XD) != 0u64))
+        },
+{
+    if pa >= MAX_PHYS_ADDR_48
+        || (pa & PAGE_MASK_4K) != 0u64
+        || slot_kind < R3_MP_SLOT_RX
+        || slot_kind > R3_MP_SLOT_RW
+    {
+        return None;
+    }
+    let r_bits: u64 = if slot_kind == R3_MP_SLOT_RW {
+        PT_FLAG_RW | PT_FLAG_D | PT_FLAG_XD
+    } else if slot_kind == R3_MP_SLOT_RO {
+        PT_FLAG_XD
+    } else {
+        0u64
+    };
+    let pte = pa | PT_FLAG_P | PT_FLAG_US | PT_FLAG_A | r_bits;
+    proof {
+        assert(
+            (pte & PT_FLAG_P) != 0u64
+                && (pte & PT_FLAG_US) != 0u64
+                && (pte & PT_FLAG_PS) == 0u64
+                && (pte & PT_ADDR_MASK_4K) == pa
+                && !((pte & PT_FLAG_RW) != 0u64 && (pte & PT_FLAG_XD) == 0u64)
+                && (slot_kind == R3_MP_SLOT_RX ==> ((pte & PT_FLAG_RW) == 0u64 && (pte & PT_FLAG_XD) == 0u64))
+                && (slot_kind == R3_MP_SLOT_RO ==> ((pte & PT_FLAG_RW) == 0u64 && (pte & PT_FLAG_XD) != 0u64))
+                && (slot_kind == R3_MP_SLOT_RW ==> ((pte & PT_FLAG_RW) != 0u64 && (pte & PT_FLAG_XD) != 0u64))
+        ) by (bit_vector)
+            requires
+                pa < MAX_PHYS_ADDR_48,
+                (pa & PAGE_MASK_4K) == 0u64,
+                slot_kind >= R3_MP_SLOT_RX && slot_kind <= R3_MP_SLOT_RW,
+                slot_kind == R3_MP_SLOT_RX ==> r_bits == 0u64,
+                slot_kind == R3_MP_SLOT_RO ==> r_bits == PT_FLAG_XD,
+                slot_kind == R3_MP_SLOT_RW ==> r_bits == (PT_FLAG_RW | PT_FLAG_D | PT_FLAG_XD),
+                pte == (pa | PT_FLAG_P | PT_FLAG_US | PT_FLAG_A | r_bits);
+    }
+    Some(pte)
+}
+
+/// Gate-8 total segment descriptor generator for `seg_idx in 0..6`:
+/// `0 = .text (RX, 0xCC pad)`, `1 = .rdata (RO+NX)`, `2 = .bss (RW+NX)`,
+/// `3 = cmd (RO+NX)`, `4 = stack (RW+NX)`, `5 = out (RW+NX)`.
+#[inline(never)]
+pub fn r3b1_seg_desc_pure(p: &R3MpPlan, seg_idx: u8) -> (d: R3MpSegDesc)
+    ensures
+        seg_idx == 3u8 ==> (d.start_slot == R3_MP_CMD_SLOT && d.n_pages == 1u16 && d.slot_kind == R3_MP_SLOT_RO),
+        seg_idx >= 6u8 ==> (d.n_pages == 0u16 && d.slot_kind == R3_MP_SLOT_GUARD),
+{
+    let hdr = R3B1_HDR_BYTES as u32;
+    if seg_idx == 0u8 {
+        R3MpSegDesc {
+            start_slot: p.rx_slot,
+            n_pages: p.rx_pages,
+            slot_kind: R3_MP_SLOT_RX,
+            fill_byte: 0xCCu8,
+            src_off: hdr,
+            src_len: p.rx_bytes,
+        }
+    } else if seg_idx == 1u8 {
+        let off1 = if p.rx_bytes <= u32::MAX - hdr { hdr + p.rx_bytes } else { 0u32 };
+        R3MpSegDesc {
+            start_slot: p.ro_slot,
+            n_pages: p.ro_pages,
+            slot_kind: R3_MP_SLOT_RO,
+            fill_byte: 0u8,
+            src_off: off1,
+            src_len: p.ro_bytes,
+        }
+    } else if seg_idx == 2u8 {
+        R3MpSegDesc {
+            start_slot: p.rw_slot,
+            n_pages: p.rw_pages,
+            slot_kind: R3_MP_SLOT_RW,
+            fill_byte: 0u8,
+            src_off: 0u32,
+            src_len: 0u32,
+        }
+    } else if seg_idx == 3u8 {
+        R3MpSegDesc {
+            start_slot: R3_MP_CMD_SLOT,
+            n_pages: 1u16,
+            slot_kind: R3_MP_SLOT_RO,
+            fill_byte: 0u8,
+            src_off: 0u32,
+            src_len: 0u32,
+        }
+    } else if seg_idx == 4u8 {
+        R3MpSegDesc {
+            start_slot: R3_MP_STK_SLOT,
+            n_pages: p.stk_pages,
+            slot_kind: R3_MP_SLOT_RW,
+            fill_byte: 0u8,
+            src_off: 0u32,
+            src_len: 0u32,
+        }
+    } else if seg_idx == 5u8 {
+        R3MpSegDesc {
+            start_slot: R3_MP_OUT_SLOT,
+            n_pages: p.out_pages,
+            slot_kind: R3_MP_SLOT_RW,
+            fill_byte: 0u8,
+            src_off: 0u32,
+            src_len: 0u32,
+        }
+    } else {
+        R3MpSegDesc {
+            start_slot: 0u16,
+            n_pages: 0u16,
+            slot_kind: R3_MP_SLOT_GUARD,
+            fill_byte: 0u8,
+            src_off: 0u32,
+            src_len: 0u32,
+        }
+    }
+}
+
+/// Gate-8 total per-slot hardware PTE auditor for multi-page Ring-3 domains:
+/// proves every guard slot is `P=0` (`0`), and every mapped slot is `P=1`, `PS=0`, `US=1`,
+/// strict `W^X` with exact `RX`/`RO`/`RW` rights, and PA strictly inside `[pool_lo, pool_hi)`.
+#[inline(never)]
+pub fn r3_mp_audit_slot_pte_pure(
+    p: &R3MpPlan,
+    slot: u16,
+    pte: u64,
+    pool_lo: u64,
+    pool_hi: u64,
+) -> (ok: bool)
+    ensures
+        (ok && spec_r3_mp_slot_kind(*p, slot) == R3_MP_SLOT_GUARD) ==> pte == 0u64,
+        (ok && spec_r3_mp_slot_kind(*p, slot) != R3_MP_SLOT_GUARD) ==> (
+            (pte & PT_FLAG_P) != 0u64
+                && (pte & PT_FLAG_PS) == 0u64
+                && (pte & PT_FLAG_US) != 0u64
+                && !((pte & PT_FLAG_RW) != 0u64 && (pte & PT_FLAG_XD) == 0u64)
+                && (pte & PT_ADDR_MASK_4K) >= pool_lo
+                && (pte & PT_ADDR_MASK_4K) < pool_hi
+        ),
+{
+    let want = classify_r3_mp_slot_pure(p, slot);
+    if want == R3_MP_SLOT_GUARD {
+        return pte == 0u64;
+    }
+    if (pte & PT_FLAG_P) == 0u64 || (pte & PT_FLAG_PS) != 0u64 || (pte & PT_FLAG_US) == 0u64 {
+        return false;
+    }
+    let is_w = (pte & PT_FLAG_RW) != 0u64;
+    let is_x = (pte & PT_FLAG_XD) == 0u64;
+    if is_w && is_x {
+        return false;
+    }
+    let rights_ok = if want == R3_MP_SLOT_RX {
+        !is_w && is_x
+    } else if want == R3_MP_SLOT_RO {
+        !is_w && !is_x
+    } else if want == R3_MP_SLOT_RW {
+        is_w && !is_x
+    } else {
+        false
+    };
+    let pa = pte & PT_ADDR_MASK_4K;
+    rights_ok && pa >= pool_lo && pa < pool_hi
+}
+
+/// Gate-8 total PS/2 AUX ring enqueue with Linux `psmouse-base.c` inter-byte gap tagging
+/// and fail-closed overflow resync sentinel `(0xC0, 0x00)`.
+pub const KBD_AUX_RING_CAP: usize = 63usize;
+
+#[inline(never)]
+pub fn kbd_aux_ring_push_pure(
+    ring: &mut [(u8, u8); KBD_AUX_RING_CAP],
+    head: &mut usize,
+    tail: &mut usize,
+    len: &mut usize,
+    last_tsc: &mut u64,
+    gap_ticks: u64,
+    now_tsc: u64,
+    status: u8,
+    data: u8,
+)
+    ensures
+        *final(head) < KBD_AUX_RING_CAP,
+        *final(tail) < KBD_AUX_RING_CAP,
+        *final(len) <= KBD_AUX_RING_CAP,
+        *final(last_tsc) == now_tsc,
+{
+    let prev = *last_tsc;
+    let gap = prev != 0u64 && gap_ticks != 0u64 && now_tsc.wrapping_sub(prev) >= gap_ticks;
+    *last_tsc = now_tsc;
+    let st_tagged = if gap { status | 0x02u8 } else { status & !0x02u8 };
+    let cur_len = *len;
+    let cur_tail = *tail;
+    let cur_head = *head;
+    if cur_len < KBD_AUX_RING_CAP && cur_tail < KBD_AUX_RING_CAP && cur_head < KBD_AUX_RING_CAP {
+        ring[cur_tail] = (st_tagged, data);
+        let next = cur_tail + 1usize;
+        *tail = if next >= KBD_AUX_RING_CAP { 0usize } else { next };
+        *len = cur_len + 1usize;
+    } else {
+        *head = 0usize;
+        *tail = 1usize;
+        *len = 1usize;
+        ring[0] = (0xC0u8, 0x00u8);
+    }
+}
+
+pub const KBD_PRE_FEED_AND_CONT: u8 = 0u8;
+pub const KBD_PRE_SWALLOW_CONT: u8 = 1u8;
+pub const KBD_PRE_RESET_CONT: u8 = 2u8;
+pub const KBD_PRE_DECODE_NORM: u8 = 3u8;
+pub const KBD_PRE_DECODE_EXT: u8 = 4u8;
+
+/// Gate-8 total PS/2 prefix (`0xE0`/`0xE1` 6-byte Pause), unsolicited `0xAA` reset filter,
+/// and chord-swallow state transition.
+#[inline(never)]
+pub fn kbd_prefix_and_swallow_step_pure(
+    prefix: &mut u8,
+    swallow_sc: &mut u8,
+    d: u8,
+    lshift_held: bool,
+) -> (act: u8)
+    ensures
+        act <= KBD_PRE_DECODE_EXT,
+        *final(prefix) <= 6u8,
+{
+    let p = *prefix;
+    if p >= 2u8 {
+        *prefix = if p >= 6u8 { 0u8 } else { p + 1u8 };
+        return KBD_PRE_FEED_AND_CONT;
+    }
+    let ext = p == 1u8;
+    if !ext && (d == 0xE0u8 || d == 0xE1u8) {
+        *prefix = if d == 0xE0u8 { 1u8 } else { 2u8 };
+        return KBD_PRE_FEED_AND_CONT;
+    }
+    *prefix = 0u8;
+    if ps2_is_unsolicited_reset_pure(d, ext, lshift_held) {
+        return KBD_PRE_RESET_CONT;
+    }
+    let sw = *swallow_sc;
+    if !ext && sw != 0u8 {
+        if d == sw {
+            return KBD_PRE_SWALLOW_CONT;
+        }
+        if d == (sw | 0x80u8) || d < 128u8 {
+            *swallow_sc = 0u8;
+        }
+    }
+    if ext { KBD_PRE_DECODE_EXT } else { KBD_PRE_DECODE_NORM }
+}
+
+/// Proves that EVERY validated `R3MpPlan` enforces mandatory `P=0` guard pages at
+/// slot `0` (NULL), `61` (pre-cmd), `63` (cmd/stack barrier), `64 + stk_pages` (post-stack),
+/// `127` (pre-out), and `128 + out_pages` (post-out), and that `R3_MP_CMD_SLOT` is strictly `U_RO+NX`.
+pub proof fn theorem_r3b1_guards_and_ro_cmd(p: R3MpPlan, blen: int)
+    requires
+        spec_r3_mp_plan_valid(p, blen),
+    ensures
+        spec_r3_mp_slot_kind(p, 0u16) == R3_MP_SLOT_GUARD,
+        spec_r3_mp_slot_kind(p, 61u16) == R3_MP_SLOT_GUARD,
+        spec_r3_mp_slot_kind(p, R3_MP_CMD_SLOT) == R3_MP_SLOT_RO,
+        spec_r3_mp_slot_kind(p, 63u16) == R3_MP_SLOT_GUARD,
+        spec_r3_mp_slot_kind(p, (R3_MP_STK_SLOT + p.stk_pages) as u16) == R3_MP_SLOT_GUARD,
+        spec_r3_mp_slot_kind(p, 127u16) == R3_MP_SLOT_GUARD,
+        spec_r3_mp_slot_kind(p, (R3_MP_OUT_SLOT + p.out_pages) as u16) == R3_MP_SLOT_GUARD,
+{
+}
+
+pub proof fn theorem_r3b1_non_vacuous()
+    ensures
+        spec_r3_mp_plan_valid(
+            R3MpPlan {
+                rx_slot: 1u16,
+                rx_pages: 3u16,
+                rx_bytes: 9000u32,
+                entry_off: 0u32,
+                ro_slot: 4u16,
+                ro_pages: 1u16,
+                ro_bytes: 1024u32,
+                rw_slot: 5u16,
+                rw_pages: 2u16,
+                stk_pages: 2u16,
+                out_pages: 12u16,
+                total_pool_pages: 21u16,
+                entry_rip: 0x0000_0100_0000_1000u64,
+                entry_rsp: 0x0000_0100_0004_1FF8u64,
+            },
+            10088int,
+        ),
+{
+    assert((0x0000_0100_0004_1FF8u64 & 0xFu64) == 8u64) by (bit_vector);
+}
+
 } // verus!

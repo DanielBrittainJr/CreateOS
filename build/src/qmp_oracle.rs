@@ -276,9 +276,9 @@ impl HostQemuObservation {
         let r3_syscalls = self.exceptions.iter()
             .filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80)
             .count();
-        if r3_syscalls < 16 {
+        if r3_syscalls < 18 {
             return Err(format!(
-                "PROD HOST ORACLE: expected >= 16 genuine CPL=3 int 0x80 syscalls in TCG log, observed {r3_syscalls}"
+                "PROD HOST ORACLE: expected >= 18 genuine CPL=3 int 0x80 syscalls in TCG log, observed {r3_syscalls}"
             ));
         }
         let cross_dom_pf = self.exceptions.iter().any(|e| {
@@ -292,6 +292,27 @@ impl HostQemuObservation {
         });
         if !wx_pf {
             return Err("PROD HOST ORACLE: TCG did not observe genuine CPL=3 W^X #PF (vec=14 err=7 cr2=0x10000000000)".into());
+        }
+        // Phase 18D: genuine TCG CPL=3 multi-page Ring-3 Dom 2 (LockArt) syscalls + W^X & U_RO #PF err=7!
+        let mp_r3_syscalls = self.exceptions.iter()
+            .filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80 && e.ip >= 0x100_0000_1000 && e.ip < 0x100_0001_0000)
+            .count();
+        if mp_r3_syscalls < 2 {
+            return Err(format!(
+                "PROD HOST ORACLE: expected >= 2 genuine CPL=3 multi-page Dom 2 int 0x80 syscalls, observed {mp_r3_syscalls}"
+            ));
+        }
+        let mp_wx_pf = self.exceptions.iter().any(|e| {
+            e.cpl == 3 && e.cs == 0x33 && e.vec == 14 && e.err == 7 && e.cr2 == Some(0x100_0000_1000)
+        });
+        if !mp_wx_pf {
+            return Err("PROD HOST ORACLE: TCG did not observe genuine CPL=3 Dom 2 multi-page W^X #PF (vec=14 err=7 cr2=0x10000001000)".into());
+        }
+        let mp_ro_pf = self.exceptions.iter().any(|e| {
+            e.cpl == 3 && e.cs == 0x33 && e.vec == 14 && e.err == 7 && e.cr2 == Some(0x100_0003_E000)
+        });
+        if !mp_ro_pf {
+            return Err("PROD HOST ORACLE: TCG did not observe genuine CPL=3 Dom 2 multi-page U_RO #PF (vec=14 err=7 cr2=0x1000003e000)".into());
         }
         let r3_pfs = self.exceptions.iter().filter(|e| e.cpl == 3 && e.vec == 14).count();
         if self.serial_diag.contains("FATAL") || self.serial_diag.contains("PANIC") {
@@ -313,6 +334,8 @@ impl HostQemuObservation {
             "PROD_RING3_WX_PF: OK vec=14 err=7 cr2=0x10000000000 dom5_withheld=1 displaygate_alive=1",
             "PROD_REVOKE_NONLEAKAGE: OK dom4_revoked=1 dom4_gen=2 hw_pml4_zero=1 factotum_if=1",
             "PROD_SUPER_L_DISPLAYGATE: OK lockart_dom2=1 kdf_pause=1 wm_ai_0px=1 dispsrv_crash_survived=1 super_l_gen=2 bar_preserved=1 ws_wiped=1",
+            "PROD_R3_MP: OK dom=2 ",
+            " wx_pf=14/7 ro_pf=14/7",
             "=== CREATEOS MICROKERNEL V2 PHASE3 PROD COMPLETE ===",
         ] {
             if !self.serial_diag.contains(marker) {
@@ -3781,7 +3804,7 @@ pub fn run_prod_phase3_nvme_oracle(
     let r0_faults = exceptions.iter().filter(|e| e.cpl == 0 && e.vec < 32).count();
     let r3_syscalls = exceptions.iter().filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80).count();
     let r3_pfs = exceptions.iter().filter(|e| e.cpl == 3 && e.vec == 14).count();
-    if r0_faults != 0 || r3_syscalls < 16 || r3_pfs != 2 {
+    if r0_faults != 0 || r3_syscalls < 18 || r3_pfs != 4 {
         return Err(format!("Oracle #23 TCG counts bad: r0_faults={r0_faults} r3_syscalls={r3_syscalls} r3_pfs={r3_pfs}\n{serial}"));
     }
     if serial.contains("FATAL") || serial.contains("PANIC") {
@@ -3792,6 +3815,8 @@ pub fn run_prod_phase3_nvme_oracle(
         "PROD_NVME_LIVE: READ_ONLY_PROBE nsze=65536 first=40960 last=65495 bad_writes_rej=9 bad_opcs_rej=4 writes=0 wrap_reads=66 tx_scrub=1 shdn_ok=1 unsafe_shdn=0",
         "PROD_ENTROPY: uefi_rng=",
         "PROD_SUPER_L_DISPLAYGATE: OK lockart_dom2=1 kdf_pause=1 wm_ai_0px=1 dispsrv_crash_survived=1 super_l_gen=2 bar_preserved=1 ws_wiped=1",
+        "PROD_R3_MP: OK dom=2 ",
+        " wx_pf=14/7 ro_pf=14/7",
         "vtd_ro=20 xsave_ro=1 kpt_upper_ro=39",
         "=== CREATEOS MICROKERNEL V2 PHASE3 PROD COMPLETE ===",
     ] {
@@ -4078,7 +4103,7 @@ pub fn run_prod_phase4_nvme_novault_oracle(
     let r0_faults = exceptions.iter().filter(|e| e.cpl == 0 && e.vec < 32).count();
     let r3_syscalls = exceptions.iter().filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80).count();
     let r3_pfs = exceptions.iter().filter(|e| e.cpl == 3 && e.vec == 14).count();
-    if r0_faults != 0 || r3_syscalls < 16 || r3_pfs != 2 {
+    if r0_faults != 0 || r3_syscalls < 18 || r3_pfs != 4 {
         return Err(format!("Oracle #24 TCG counts bad: r0_faults={r0_faults} r3_syscalls={r3_syscalls} r3_pfs={r3_pfs}\n{serial}"));
     }
     if serial.contains("FATAL") || serial.contains("PANIC") {
@@ -4089,6 +4114,8 @@ pub fn run_prod_phase4_nvme_novault_oracle(
         "PROD_NVME_LIVE: READ_ONLY_NO_VAULT nsze=65536 writes=0 shdn_ok=1 unsafe_shdn=0",
         "PROD_TPM2_AEM: OK acpi=0 degraded_no_tpm=1 aem_verified=0 wire=1 policy_zero=1 rollback_blk=1 crb_valid=0 crb_ready=0 pcr_ok=0",
         "PROD_SUPER_L_DISPLAYGATE: OK lockart_dom2=1 kdf_pause=1 wm_ai_0px=1 dispsrv_crash_survived=1 super_l_gen=2 bar_preserved=1 ws_wiped=1",
+        "PROD_R3_MP: OK dom=2 ",
+        " wx_pf=14/7 ro_pf=14/7",
         "=== CREATEOS MICROKERNEL V2 PHASE3 PROD COMPLETE ===",
     ] {
         if !serial.contains(marker) {
@@ -4408,7 +4435,7 @@ pub fn run_prod_phase5_adv_oracle(
     let r0_faults = exceptions.iter().filter(|e| e.cpl == 0 && e.vec < 32).count();
     let r3_syscalls = exceptions.iter().filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80).count();
     let r3_pfs = exceptions.iter().filter(|e| e.cpl == 3 && e.vec == 14).count();
-    if r0_faults != 0 || r3_syscalls < 16 || r3_pfs != 2 {
+    if r0_faults != 0 || r3_syscalls < 18 || r3_pfs != 4 {
         return Err(format!("Oracle #25 TCG counts bad: r0_faults={r0_faults} r3_syscalls={r3_syscalls} r3_pfs={r3_pfs}\n{serial}"));
     }
     if serial.contains("FATAL") || serial.contains("PANIC") {
@@ -4419,6 +4446,8 @@ pub fn run_prod_phase5_adv_oracle(
         "PCI_SEAL_V2: OK vtd_valid=1 gdt_sro=1 units=1",
         "PROD_SYS_THEOREM_V2: OK live_inv=1 trace_inv=1 session_gen=3 neg_rej=2",
         "PROD_SUPER_L_DISPLAYGATE: OK lockart_dom2=1 kdf_pause=1 wm_ai_0px=1 dispsrv_crash_survived=1 super_l_gen=2 bar_preserved=1 ws_wiped=1",
+        "PROD_R3_MP: OK dom=2 ",
+        " wx_pf=14/7 ro_pf=14/7",
         "=== CREATEOS MICROKERNEL V2 PHASE3 PROD COMPLETE ===",
     ] {
         if !serial.contains(marker) {
@@ -5070,9 +5099,13 @@ pub fn run_prod_phase6_interactive_oracle(
     let r0_faults = exceptions.iter().filter(|e| e.cpl == 0 && e.vec < 32).count();
     let r3_syscalls = exceptions.iter().filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80).count();
     let r3_pfs = exceptions.iter().filter(|e| e.cpl == 3 && e.vec == 14).count();
-    if r0_faults != 0 || r3_syscalls < 19 || r3_pfs != 2 {
+    let mp_r3_syscalls = exceptions
+        .iter()
+        .filter(|e| e.cpl == 3 && e.cs == 0x33 && e.vec == 0x80 && e.ip >= 0x100_0000_1000 && e.ip < 0x100_0001_0000)
+        .count();
+    if r0_faults != 0 || r3_syscalls < 21 || mp_r3_syscalls < 3 || r3_pfs != 4 {
         return Err(format!(
-            "Oracle #26 TCG counts bad: r0_faults={r0_faults} r3_syscalls={r3_syscalls} r3_pfs={r3_pfs}\n{serial}"
+            "Oracle #26 TCG counts bad: r0_faults={r0_faults} r3_syscalls={r3_syscalls} mp_r3_syscalls={mp_r3_syscalls} r3_pfs={r3_pfs}\n{serial}"
         ));
     }
 

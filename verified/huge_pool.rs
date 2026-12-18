@@ -48,11 +48,13 @@ impl ExclusionTable {
     }
     pub closed spec fn size(self) -> usize { self.count }
 
+    #[inline(never)]
     pub fn new() -> (ex: Self)
         ensures ex.size() == 0,
     {
         Self { count: 0, ranges: [PhysRange { base: 0, len: 0 }; MAX_EXCLUSIONS] }
     }
+    #[inline(never)]
     pub fn add_exclusion(&mut self, r: PhysRange) -> (ok: bool)
         ensures ok == (r.valid() && old(self).size() < MAX_EXCLUSIONS),
             ok ==> final(self).size() == old(self).size() + 1,
@@ -77,6 +79,7 @@ impl ExclusionTable {
         }
         true
     }
+    #[inline(never)]
     pub fn allows(&self, base: u64, len: u64) -> (ok: bool)
         ensures ok == ((PhysRange {base,len}).valid() && self.clear(base,len)),
     {
@@ -196,6 +199,7 @@ impl HugePool {
         chunks: [Chunk { base:0, zone:DmaStaging, state:Empty }; MAX_POOL_CHUNKS],
     };
 
+    #[inline(never)]
     pub fn init_in_place(&mut self, top: u64, excl: ExclusionTable) -> (ok: bool)
         ensures ok ==> !old(self).initialized() && final(self).configured(top,excl)
                     && final(self).size() == 0,
@@ -214,6 +218,7 @@ impl HugePool {
         true
     }
 
+    #[inline(never)]
     pub fn register(&mut self, base: u64, zone: PoolZone) -> (ok: bool)
         ensures !ok ==> *final(self) == *old(self),
             ok ==> {

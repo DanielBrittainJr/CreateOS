@@ -78,31 +78,30 @@ static mut VTD_RO_ADDRS_CACHE: [u64; WITH_NVME] = [0; WITH_NVME];
 #[inline(never)]
 pub(crate) unsafe fn vtd_ro_page_addrs() -> &'static [u64; WITH_NVME] {
     let dst = ptr::addr_of_mut!(VTD_RO_ADDRS_CACHE);
-    if (*dst)[0] == 0 {
+    let p = (*dst).as_mut_ptr();
+    if *p == 0 {
         let l2_base = ptr::addr_of!(VTD_IGPU_SLPT_L2) as u64;
         let sl2_base = ptr::addr_of!(SLPT_L2) as u64;
-        *dst = [
-            ptr::addr_of!(VTD_ROOT_TABLE) as u64,
-            ptr::addr_of!(VTD_IRT_TABLE) as u64,
-            ptr::addr_of!(VTD_IGPU_ROOT) as u64,
-            ptr::addr_of!(VTD_IGPU_CTX) as u64,
-            ptr::addr_of!(VTD_IGPU_SLPT_L4) as u64,
-            ptr::addr_of!(VTD_IGPU_SLPT_L3) as u64,
-            l2_base,
-            l2_base + 4096,
-            l2_base + 8192,
-            l2_base + 12288,
-            ptr::addr_of!(VTD_IQ0_PAGE) as u64,
-            ptr::addr_of!(VTD_IQ1_PAGE) as u64,
-            ptr::addr_of!(VTD_QI_STATUS) as u64,
-            ptr::addr_of!(VTD_NVME_ROOT) as u64,
-            ptr::addr_of!(VTD_NVME_CTX) as u64,
-            ptr::addr_of!(SLPT_L4) as u64,
-            ptr::addr_of!(SLPT_L3) as u64,
-            sl2_base,
-            sl2_base + 4096,
-            ptr::addr_of!(SLPT_L1) as u64,
-        ];
+        *p.add(0) = ptr::addr_of!(VTD_ROOT_TABLE) as u64;
+        *p.add(1) = ptr::addr_of!(VTD_IRT_TABLE) as u64;
+        *p.add(2) = ptr::addr_of!(VTD_IGPU_ROOT) as u64;
+        *p.add(3) = ptr::addr_of!(VTD_IGPU_CTX) as u64;
+        *p.add(4) = ptr::addr_of!(VTD_IGPU_SLPT_L4) as u64;
+        *p.add(5) = ptr::addr_of!(VTD_IGPU_SLPT_L3) as u64;
+        *p.add(6) = l2_base;
+        *p.add(7) = l2_base.wrapping_add(4096);
+        *p.add(8) = l2_base.wrapping_add(8192);
+        *p.add(9) = l2_base.wrapping_add(12288);
+        *p.add(10) = ptr::addr_of!(VTD_IQ0_PAGE) as u64;
+        *p.add(11) = ptr::addr_of!(VTD_IQ1_PAGE) as u64;
+        *p.add(12) = ptr::addr_of!(VTD_QI_STATUS) as u64;
+        *p.add(13) = ptr::addr_of!(VTD_NVME_ROOT) as u64;
+        *p.add(14) = ptr::addr_of!(VTD_NVME_CTX) as u64;
+        *p.add(15) = ptr::addr_of!(SLPT_L4) as u64;
+        *p.add(16) = ptr::addr_of!(SLPT_L3) as u64;
+        *p.add(17) = sl2_base;
+        *p.add(18) = sl2_base.wrapping_add(4096);
+        *p.add(19) = ptr::addr_of!(SLPT_L1) as u64;
     }
     &*dst
 }

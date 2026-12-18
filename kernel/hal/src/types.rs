@@ -1298,13 +1298,14 @@ impl ProdRuntime {
         fill_pixel: u32,
     ) -> Option<nuc_policy_v2::VerifiedBarrierBundle> {
         let info = self.info();
+        let hw_px = prod_display_v2::rgb_to_hw_pixel(fill_pixel, info.gop.pixel_format);
         unsafe {
             crate::prod_kpti::execute_prod_revoke_barrier(
                 target_dom,
                 info.gop,
                 info.features.has_md_clear,
                 info.features.has_ibrs_ibpb,
-                fill_pixel,
+                hw_px,
             )
         }
     }
@@ -1389,13 +1390,14 @@ impl ProdRuntime {
         fill_pixel: u32,
     ) -> Option<prod_display_v2::DisplayLockReceipt> {
         let info = self.info();
+        let hw_px = prod_display_v2::rgb_to_hw_pixel(fill_pixel, info.gop.pixel_format);
         unsafe {
             crate::prod_kpti::execute_prod_super_l_lock_barrier(
                 session_gen,
                 info.gop,
                 info.features.has_md_clear,
                 info.features.has_ibrs_ibpb,
-                fill_pixel,
+                hw_px,
             )
         }
     }
@@ -2539,14 +2541,7 @@ impl KernelRuntime {
     pub fn paint_optical_bar(&mut self, payload: &[u8; 7]) {
         crate::nvme::require_inactive();
         unsafe {
-            paint_optical_telemetry_bar(
-                self.info.gop.fb_base.raw(),
-                self.info.gop.fb_size,
-                self.info.gop.ppsl,
-                self.info.gop.h_res,
-                self.info.gop.v_res,
-                payload,
-            );
+            paint_optical_telemetry_bar(&self.info.gop, payload);
         }
     }
 }

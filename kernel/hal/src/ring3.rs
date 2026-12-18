@@ -513,37 +513,25 @@ pub(crate) unsafe fn paint_fatal_bar(g: crate::types::GopInfo, msg: &str) -> boo
         return false;
     }
     let payload = hw_seal_v2::fatal_fnv1a_payload_pure(msg.as_bytes());
-    paint_optical_telemetry_bar(g.fb_base.raw(), g.fb_size, g.ppsl, g.h_res, g.v_res, &payload);
+    paint_optical_telemetry_bar(&g, &payload);
     true
 }
 
 #[inline(never)]
 pub(crate) unsafe fn paint_optical_telemetry_bar(
-    fb_base: u64,
-    fb_size: u64,
-    ppsl: u32,
-    h_res: u32,
-    v_res: u32,
+    g: &crate::types::GopInfo,
     payload: &[u8; 7],
 ) {
-    let Some(lay) = hw_seal_v2::telemetry_bar_layout_pure(fb_base, fb_size, ppsl, h_res, v_res) else {
+    let Some(lay) = hw_seal_v2::telemetry_bar_layout_pure(g.fb_base.raw(), g.fb_size, g.ppsl, g.h_res, g.v_res) else {
         return;
     };
-    let g = crate::types::GopInfo {
-        fb_base: crate::types::PhysAddr::new(fb_base),
-        fb_size,
-        h_res,
-        v_res,
-        ppsl,
-        pixel_format: 1,
-    };
     let bg_color: u32 = if payload[0] == 0xFF { 0x000A_4A24 } else { 0x006A_1010 };
-    crate::prod_kpti::fill_gop_rect(&g, 0, 0, h_res as usize, v_res as usize, bg_color);
+    crate::prod_kpti::fill_gop_rect(g, 0, 0, g.h_res as usize, g.v_res as usize, bg_color);
     let mut cell = 0u32;
     while cell < 62 {
         let col: u32 = if hw_seal_v2::telemetry_cell_bit_pure(payload, cell) { 0x00FF_FFFF } else { 0 };
         let x0 = lay.margin_x.wrapping_add((cell as usize).wrapping_mul(lay.cell_w));
-        crate::prod_kpti::fill_gop_rect(&g, x0, lay.y0, x0.wrapping_add(lay.cell_w), lay.y1, col);
+        crate::prod_kpti::fill_gop_rect(g, x0, lay.y0, x0.wrapping_add(lay.cell_w), lay.y1, col);
         cell = cell.wrapping_add(1);
     }
     sfence();

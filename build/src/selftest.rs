@@ -2822,12 +2822,12 @@ fn run_temp_tests(
               140001926: 31 c0\txor\teax, eax\n\
               140001928: 41 39 f9\tcmp\tr9d, edi\n\
               14000192b: 72 e7\tjb\t0x140001914\n\
-              14000192d: 44 8d 97 ff f0 ff ff\tlea\tr10d, [rdi - 0xf01]\n\
-              140001934: 41 81 fa 3f f2 ff ff\tcmp\tr10d, 0xfffff23f\n\
+              14000192d: 44 8d 97 ff bf ff ff\tlea\tr10d, [rdi - 0x4001]\n\
+              140001934: 41 81 fa ff c0 ff ff\tcmp\tr10d, 0xffffc0ff\n\
               14000193b: 72 d7\tjb\t0x140001914\n\
               14000193d: 41 8b 58 14\tmov\tebx, dword ptr [r8 + 0x14]\n\
-              140001941: 44 8d 93 8f f7 ff ff\tlea\tr10d, [rbx - 0x871]\n\
-              140001948: 41 81 fa c0 f7 ff ff\tcmp\tr10d, 0xfffff7c0\n\
+              140001941: 44 8d 93 ff bf ff ff\tlea\tr10d, [rbx - 0x4001]\n\
+              140001948: 41 81 fa 9f c0 ff ff\tcmp\tr10d, 0xffffc09f\n\
               14000194f: 72 c3\tjb\t0x140001914\n\
               140001951: 4d 8b 10\tmov\tr10, qword ptr [r8]\n\
               140001954: 4d 85 d2\ttest\tr10, r10\n\
@@ -2844,7 +2844,9 @@ fn run_temp_tests(
               140001976: 4d 0f af c1\timul\tr8, r9\n\
               14000197a: 49 c1 e0 02\tshl\tr8, 0x2\n\
               14000197e: 49 39 c0\tcmp\tr8, rax\n\
-              140001981: 77 8f\tja\t0x140001912\n\
+              140001980: 77 8f\tja\t0x140001912\n\
+              140001981: 49 81 f8 00 00 00 10\tcmp\tr8, 0x10000000\n\
+              140001982: 77 8f\tja\t0x140001912\n\
               140001983: 44 8b 42 04\tmov\tr8d, dword ptr [rdx + 0x4]\n\
               140001987: 49 83 f8 24\tcmp\tr8, 0x24\n\
               14000198b: 72 85\tjb\t0x140001912\n\
@@ -3232,17 +3234,18 @@ fn run_temp_tests(
               140002800: 48 85 f6\ttest\trsi, rsi\n\
               140002803: 83 79 1c 01\tcmp\tdword ptr [rcx + 0x1c], 0x1\n\
               140002807: 41 39 fa\tcmp\tr10d, edi\n\
-              14000280a: 44 8d 9f ff f0 ff ff\tlea\tr11d, [rdi - 0xf01]\n\
-              140002811: 41 81 fb 3f f2 ff ff\tcmp\tr11d, 0xfffff23f\n\
-              140002818: 44 8d 9b 8f f7 ff ff\tlea\tr11d, [rbx - 0x871]\n\
-              14000281f: 41 81 fb c0 f7 ff ff\tcmp\tr11d, 0xfffff7c0\n\
+              14000280a: 44 8d 9f ff bf ff ff\tlea\tr11d, [rdi - 0x4001]\n\
+              140002811: 41 81 fb ff c0 ff ff\tcmp\tr11d, 0xffffc0ff\n\
+              140002818: 44 8d 9b ff bf ff ff\tlea\tr11d, [rbx - 0x4001]\n\
+              14000281f: 41 81 fb 9f c0 ff ff\tcmp\tr11d, 0xffffc09f\n\
               140002826: 4d 85 db\ttest\tr11, r11\n\
               140002829: 41 f6 c3 07\ttest\tr11b, 0x7\n\
               14000282d: 48 01 c8\tadd\trax, rcx\n\
               140002830: 41 39 d8\tcmp\tr8d, ebx\n\
               140002833: 49 0f af da\timul\trbx, r10\n\
-              140002837: 48 c1 e3 02\tshl\trbx, 0x2\n\
-              14000283b: 48 39 cb\tcmp\trbx, rcx\n\
+              140002837: 4c 8d 34 9d 00 00 00 00\tlea\tr14, [4*rbx]\n\
+              14000283b: 49 39 ce\tcmp\tr14, rcx\n\
+              14000283e: 48 81 fb 00 00 00 04\tcmp\trbx, 0x4000000\n\
               14000283e: 48 39 f9\tcmp\trcx, rdi\n\
               140002841: 41 89 04 93\tmov\tdword ptr [r11 + 4*rdx], eax\n\
               140002845: c3\tret\n\
@@ -3287,13 +3290,21 @@ fn run_temp_tests(
         if verify_micro_asmrefine_str(z3_path, &mref_n22, mref_p11b_map, false).is_ok() {
             return Err("FAIL [G5c-N22 Micro-asmrefine]: out-of-frame offset 0x1001 in write_prod_frame_u64 was NOT caught by Z3!".into());
         }
-        // G5c-N23: Weakening fb_size shift `shl rbx, 0x2` (4 B/px) -> `shl rbx, 0x1` (2 B/px) in `blit_gop_span_checked` MUST be caught by Z3 (`sat`)!
+        // G5c-N23: Weakening fb_size scale `[4*rbx]` (4 B/px) -> `[2*rbx]` (2 B/px) in `blit_gop_span_checked` MUST be caught by Z3 (`sat`)!
         let mref_n23 = mref_p11b_full.replace(
-            "140002837: 48 c1 e3 02\tshl\trbx, 0x2\n",
-            "140002837: 48 c1 e3 01\tshl\trbx, 0x1\n",
+            "140002837: 4c 8d 34 9d 00 00 00 00\tlea\tr14, [4*rbx]\n",
+            "140002837: 4c 8d 34 5d 00 00 00 00\tlea\tr14, [2*rbx]\n",
         );
         if verify_micro_asmrefine_str(z3_path, &mref_n23, mref_p11b_map, false).is_ok() {
             return Err("FAIL [G5c-N23 Micro-asmrefine]: half-size fb check (2 B/px) in blit_gop_span_checked was NOT caught by Z3!".into());
+        }
+        // G5c-N23b: Relaxing 256 MiB active vsize cap `0x4000000` (64M px) -> `0x8000000` (128M px = 512 MiB) MUST be caught by Z3 (`sat`)!
+        let mref_n23b = mref_p11b_full.replace(
+            "14000283e: 48 81 fb 00 00 00 04\tcmp\trbx, 0x4000000\n",
+            "14000283e: 48 81 fb 00 00 00 08\tcmp\trbx, 0x8000000\n",
+        );
+        if verify_micro_asmrefine_str(z3_path, &mref_n23b, mref_p11b_map, false).is_ok() {
+            return Err("FAIL [G5c-N23b Micro-asmrefine]: relaxed 512 MiB vsize cap in blit_gop_span_checked was NOT caught by Z3!".into());
         }
         // G5c-N24: Tampering GDT CS selector `push 0x8` (RPL=0) -> `push 0xb` (RPL=3!) in `l0_reload_gdt_and_tss` MUST be caught by Z3 (`sat`)!
         let mref_n24 = mref_p11b_full.replace(

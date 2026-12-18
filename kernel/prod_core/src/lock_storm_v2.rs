@@ -121,17 +121,17 @@ pub fn compute_storm_geom(sw_u32: u32, sh_u32: u32) -> StormGeom {
     let top_min = TRUSTED_BAR_H as usize;
     let avail_h = sh.saturating_sub(top_min);
     // Scale cell size dynamically to fill ~96..128 cols and <= 48 rows on ANY monitor
-    // (800x600, 1024x768, 1366x768, 1440x900, 1920x1080, 1920x1200, 2560x1600, 3440x1440, 3840x2160).
-    let cell_h = (avail_h / MAX_ROWS).max(16).min(48);
+    // (256x160 handheld, portrait 480x800/1080x1920, 1920x1200, 3440x1440, 5120x1440, 5K, 6K, 8K, 16K).
+    let cell_h = (avail_h / MAX_ROWS).max(16).min(STRIP_W);
     let min_cw = (sw + MAX_COLS - 1) / MAX_COLS;
-    let cell_w = (sw / 96).min(cell_h).max(min_cw).max(10).min(48);
+    let cell_w = (sw / 96).min(cell_h).max(min_cw).max(cell_h / 2).max(10).min(STRIP_W);
     let cols = udiv_usize(sw, cell_w).min(MAX_COLS).max(1);
     let rows = udiv_usize(avail_h, cell_h).min(MAX_ROWS).max(1);
     let grid_x0 = sw.saturating_sub(cols * cell_w) / 2;
     let grid_y0 = sh.saturating_sub(rows * cell_h).max(top_min);
 
-    let lock_tx = 72usize;
-    let welcome_y = (sh * 65) / 100;
+    let lock_tx = if sw >= 380 { 72usize + sw.saturating_sub(2560) / 2 } else { 12usize };
+    let welcome_y = ((sh * 65) / 100).min(sh.saturating_sub(88)).max(top_min + 8);
     let prompt_y = welcome_y + 34;
     let status_y = prompt_y + 30;
     let logo_ox = cols.saturating_sub(LOGO_TOTAL_W) / 2;
@@ -598,7 +598,7 @@ impl LockStormState {
 
         // 3. Elevated wide subtle 3D-extruded `CreateOS` title revealed on lightning (~3.6 s dissolve!)
         let mut logo_glow = 0u32;
-        if self.logo_flash > 4 {
+        if self.logo_flash > 4 && g.cols >= LOGO_TOTAL_W {
             let lx = (c as i32) - (g.logo_ox as i32);
             let ly = (r as i32) - (g.logo_oy as i32);
             let on_face = logo_hit(lx, ly);
@@ -760,64 +760,65 @@ fn blit_single_cell(rt: &ProdRuntime, g: &StormGeom, c: usize, r: usize, packed:
         return;
     }
 
-    let cw = g.cell_w.min(48);
+    let cw = g.cell_w.min(STRIP_W);
     let gx_off = g.cell_w.saturating_sub(GLYPH_W) / 2;
     let gy_off = g.cell_h.saturating_sub(GLYPH_H) / 2;
-    let mut row_buf = [bg; 48];
 
-    let mut dy = 0usize;
-    while dy < g.cell_h {
-        let mut dx = 0usize;
-        while dx < cw {
-            row_buf[dx] = bg;
-            dx += 1;
-        }
-        if (flags & FL_TOP_RIM) != 0 && dy < 2 {
-            let rim = lerp_rgb(bg, COL_M_BRIGHT, 140);
-            dx = 0;
+    with_paint_strip(|row_buf| {
+        let mut dy = 0usize;
+        while dy < g.cell_h {
+            let mut dx = 0usize;
             while dx < cw {
-                row_buf[dx] = rim;
+                row_buf[dx] = bg;
                 dx += 1;
             }
-        }
-        if (flags & FL_LEFT_RIM) != 0 && cw >= 2 {
-            let rim = lerp_rgb(bg, COL_M_MID, 160);
-            row_buf[0] = rim;
-            row_buf[1] = rim;
-        }
-        if (flags & FL_SHADOW_EDGE) != 0 {
-            let edge = lerp_rgb(bg, COL_M_MID, 60);
-            if dy + 1 == g.cell_h {
+            if (flags & FL_TOP_RIM) != 0 && dy < 2 {
+                let rim = lerp_rgb(bg, COL_M_BRIGHT, 140);
                 dx = 0;
                 while dx < cw {
-                    row_buf[dx] = edge;
+                    row_buf[dx] = rim;
                     dx += 1;
                 }
-            } else if cw >= 1 {
-                row_buf[cw - 1] = edge;
             }
-        }
-        if (flags & FL_SPLASH) != 0 && dy + 3 >= g.cell_h {
-            dx = 1;
-            while dx + 1 < cw {
-                row_buf[dx] = COL_WATER_FOAM;
-                dx += 1;
+            if (flags & FL_LEFT_RIM) != 0 && cw >= 2 {
+                let rim = lerp_rgb(bg, COL_M_MID, 160);
+                row_buf[0] = rim;
+                row_buf[1] = rim;
             }
-        }
-        if ch > b' ' && dy >= gy_off && dy < gy_off + GLYPH_H {
-            let gy = dy - gy_off;
-            let mut gx = 0usize;
-            while gx < GLYPH_W && gx_off + gx < cw {
-                let a = glyph_alpha4(ch, gx, gy);
-                if a > 0 {
-                    row_buf[gx_off + gx] = blend4(row_buf[gx_off + gx], fg, a);
+            if (flags & FL_SHADOW_EDGE) != 0 {
+                let edge = lerp_rgb(bg, COL_M_MID, 60);
+                if dy + 1 == g.cell_h {
+                    dx = 0;
+                    while dx < cw {
+                        row_buf[dx] = edge;
+                        dx += 1;
+                    }
+                } else if cw >= 1 {
+                    row_buf[cw - 1] = edge;
                 }
-                gx += 1;
             }
+            if (flags & FL_SPLASH) != 0 && dy + 3 >= g.cell_h {
+                dx = 1;
+                while dx + 1 < cw {
+                    row_buf[dx] = COL_WATER_FOAM;
+                    dx += 1;
+                }
+            }
+            if ch > b' ' && dy >= gy_off && dy < gy_off + GLYPH_H {
+                let gy = dy - gy_off;
+                let mut gx = 0usize;
+                while gx < GLYPH_W && gx_off + gx < cw {
+                    let a = glyph_alpha4(ch, gx, gy);
+                    if a > 0 {
+                        row_buf[gx_off + gx] = blend4(row_buf[gx_off + gx], fg, a);
+                    }
+                    gx += 1;
+                }
+            }
+            let _ = present_ws_strip_fmt(rt, x0 as u32, (y0 + dy) as u32, &mut row_buf[..cw]);
+            dy += 1;
         }
-        let _ = present_ws_strip_fmt(rt, x0 as u32, (y0 + dy) as u32, &mut row_buf[..cw]);
-        dy += 1;
-    }
+    });
 }
 
 #[inline(never)]
@@ -1031,15 +1032,14 @@ fn step_welcome_frame(
     wait_ms_bare_metal(rt, wait_ms);
 }
 
-/// First-boot Matrix storm + fast `Welcome to CreateOS` typewriter + `password: _` prompt.
 #[inline(never)]
-pub fn start_storm_boot_screen(
+fn init_storm_canvas(
     rt: &ProdRuntime,
     storm: &mut LockStormState,
     prev_cells: &mut [u64; MAX_CELLS],
     info: LockViewInfo,
     seed: u32,
-) {
+) -> (StormGeom, bool) {
     let sw = rt.info().gop.h_res;
     let sh = rt.info().gop.v_res;
     let is_hyp = rt.info().features.is_hypervisor;
@@ -1054,6 +1054,19 @@ pub fn start_storm_boot_screen(
     }
     storm.reset(sw, sh, seed, is_hyp);
     storm.render_dirty_cells(rt, prev_cells, true);
+    (g, is_hyp)
+}
+
+/// First-boot Matrix storm + fast `Welcome to CreateOS` typewriter + `password: _` prompt.
+#[inline(never)]
+pub fn start_storm_boot_screen(
+    rt: &ProdRuntime,
+    storm: &mut LockStormState,
+    prev_cells: &mut [u64; MAX_CELLS],
+    info: LockViewInfo,
+    seed: u32,
+) {
+    let (g, is_hyp) = init_storm_canvas(rt, storm, prev_cells, info, seed);
 
     if is_hyp {
         paint_welcome_prefix(rt, &g, WELCOME_LINE.len(), false);
@@ -1095,20 +1108,7 @@ pub fn paint_storm_relock_screen(
     info: LockViewInfo,
     seed: u32,
 ) {
-    let sw = rt.info().gop.h_res;
-    let sh = rt.info().gop.v_res;
-    let is_hyp = rt.info().features.is_hypervisor;
-    let g = compute_storm_geom(sw, sh);
-
-    paint_trusted_bar(rt, info.tpm_aem_verified);
-    fill_black_below_bar(rt);
-    let mut i = 0usize;
-    while i < MAX_CELLS {
-        prev_cells[i] = 0;
-        i += 1;
-    }
-    storm.reset(sw, sh, seed, is_hyp);
-    storm.render_dirty_cells(rt, prev_cells, true);
+    let (g, _) = init_storm_canvas(rt, storm, prev_cells, info, seed);
     paint_welcome_prefix(rt, &g, WELCOME_LINE.len(), false);
     paint_storm_prompt(rt, info);
 }

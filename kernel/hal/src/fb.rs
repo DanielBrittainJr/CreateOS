@@ -132,15 +132,16 @@ pub(crate) fn bytes(g: &GopInfo) -> Option<u64> {
     let h = g.v_res as u64;
     let pitch = g.ppsl as u64;
     if g.pixel_format > 1
-        || w < 320
-        || h <= 48
-        || w > 3840
-        || h > 2160
+        || w < 256
+        || h < 160
+        || w > 16_384
+        || h > 16_384
         || pitch < w
         || g.fb_base.raw() == 0
         || g.fb_base.raw() % 8 != 0
         || g.fb_base.raw().checked_add(g.fb_size).is_none()
         || pitch * h * 4 > g.fb_size
+        || pitch * h * 4 > 0x1000_0000
     {
         return None;
     }

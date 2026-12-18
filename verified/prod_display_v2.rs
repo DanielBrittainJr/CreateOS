@@ -22,10 +22,11 @@ verus! {
 pub const TRUSTED_BAR_H: u32 = 36u32;
 pub const LOCK_CARD_W: u32 = 420u32;
 pub const LOCK_CARD_H: u32 = 220u32;
-pub const MIN_SCREEN_W: u32 = 640u32;
-pub const MAX_SCREEN_W: u32 = 8192u32;
-pub const MIN_SCREEN_H: u32 = 480u32;
-pub const MAX_SCREEN_H: u32 = 4320u32;
+pub const MIN_SCREEN_W: u32 = 256u32;
+pub const MAX_SCREEN_W: u32 = 16_384u32;
+pub const MIN_SCREEN_H: u32 = 160u32;
+pub const MAX_SCREEN_H: u32 = 16_384u32;
+pub const MAX_ACTIVE_FB_BYTES: u64 = 268_435_456u64; // 256 MiB active vsize ceiling (<= 1 GiB PD_FB)
 
 pub const DOM_DISPLAY_GATE: usize = PART_DISPLAY_GATE as usize; // 0
 pub const DOM_FACTOTUM: usize = PART_FACTOTUM as usize;         // 1
@@ -80,12 +81,121 @@ pub fn rect_valid(r: DisplayRect, sw: u32, sh: u32) -> (ok: bool)
     ensures
         ok == rect_valid_spec(r, sw, sh),
 {
-    if r.w == 0u32 || r.h == 0u32 {
+    if r.w == 0u32 || r.h == 0u32 || r.w > sw || r.h > sh {
         return false;
     }
-    let rx = (r.x as u64) + (r.w as u64);
-    let ry = (r.y as u64) + (r.h as u64);
-    rx <= (sw as u64) && ry <= (sh as u64)
+    r.x <= sw - r.w && r.y <= sh - r.h
+}
+
+pub open spec fn rect_contained_in_spec(inner: DisplayRect, outer: DisplayRect) -> bool {
+    inner.w > 0u32
+    && inner.h > 0u32
+    && inner.x >= outer.x
+    && inner.y >= outer.y
+    && (inner.x as int) + (inner.w as int) <= (outer.x as int) + (outer.w as int)
+    && (inner.y as int) + (inner.h as int) <= (outer.y as int) + (outer.h as int)
+}
+
+/// Linux-DRM-style overflow-free subtraction containment (`SubViewport` embedding check).
+pub fn rect_contained_in(inner: DisplayRect, outer: DisplayRect) -> (ok: bool)
+    ensures
+        ok == rect_contained_in_spec(inner, outer),
+{
+    if inner.w == 0u32 || inner.h == 0u32 || inner.w > outer.w || inner.h > outer.h {
+        return false;
+    }
+    if inner.x < outer.x || inner.y < outer.y {
+        return false;
+    }
+    (inner.x - outer.x) <= (outer.w - inner.w) && (inner.y - outer.y) <= (outer.h - inner.h)
+}
+
+/// Genode `Nitpicker` monotonic `Clip_guard` intersection (can only shrink bounds, never expand).
+pub fn rect_intersect(a: DisplayRect, b: DisplayRect) -> (out: Option<DisplayRect>)
+    ensures
+        out.is_some() ==> (
+            rect_contained_in_spec(out.unwrap(), a)
+            && rect_contained_in_spec(out.unwrap(), b)
+            && ((a.y >= TRUSTED_BAR_H || b.y >= TRUSTED_BAR_H) ==> out.unwrap().y >= TRUSTED_BAR_H)
+        ),
+        (a.w > 0u32 && a.h > 0u32 && b.w > 0u32 && b.h > 0u32) ==> (out.is_some() <==> !rects_disjoint_spec(a, b)),
+{
+    if a.w == 0u32 || a.h == 0u32 || b.w == 0u32 || b.h == 0u32 {
+        return None;
+    }
+    let ax2: u64 = (a.x as u64) + (a.w as u64);
+    let bx2: u64 = (b.x as u64) + (b.w as u64);
+    let ay2: u64 = (a.y as u64) + (a.h as u64);
+    let by2: u64 = (b.y as u64) + (b.h as u64);
+    let x0: u32 = if a.x >= b.x { a.x } else { b.x };
+    let y0: u32 = if a.y >= b.y { a.y } else { b.y };
+    let x1: u64 = if ax2 <= bx2 { ax2 } else { bx2 };
+    let y1: u64 = if ay2 <= by2 { ay2 } else { by2 };
+    if (x0 as u64) >= x1 || (y0 as u64) >= y1 {
+        return None;
+    }
+    let rw: u32 = (x1 - (x0 as u64)) as u32;
+    let rh: u32 = (y1 - (y0 as u64)) as u32;
+    Some(DisplayRect { x: x0, y: y0, w: rw, h: rh })
+}
+
+/// Canonical `XRGB8888` (`0x00RR_GGBB`) -> hardware GOP pixel (`pixel_format == 1` BGRX, `0` RGBX).
+pub fn rgb_to_hw_pixel(rgb: u32, pixel_format: u32) -> (hw: u32)
+    ensures
+        pixel_format != 0u32 ==> hw == rgb,
+{
+    if pixel_format == 0u32 {
+        ((rgb & 0xFFu32) << 16u32) | (rgb & 0xFF00u32) | ((rgb >> 16u32) & 0xFFu32)
+    } else {
+        rgb
+    }
+}
+
+pub open spec fn screen_vsize_valid_spec(
+    w: u32,
+    h: u32,
+    ppsl: u32,
+    fb_size: u64,
+    pixel_format: u32,
+) -> bool {
+    pixel_format <= 1u32
+    && w >= MIN_SCREEN_W
+    && w <= MAX_SCREEN_W
+    && h >= MIN_SCREEN_H
+    && h <= MAX_SCREEN_H
+    && ppsl >= w
+    && (ppsl as int) * (h as int) * 4 <= (fb_size as int)
+    && (ppsl as int) * (h as int) * 4 <= (MAX_ACTIVE_FB_BYTES as int)
+}
+
+/// Phase 18A Algebraic Screen Envelope Validator (Linux `efidrm` active `vsize` + `PD_FB` 256 MiB cap).
+pub fn screen_vsize_valid(
+    w: u32,
+    h: u32,
+    ppsl: u32,
+    fb_size: u64,
+    pixel_format: u32,
+) -> (ok: bool)
+    ensures
+        ok == screen_vsize_valid_spec(w, h, ppsl, fb_size, pixel_format),
+{
+    if pixel_format > 1u32
+        || w < MIN_SCREEN_W
+        || w > MAX_SCREEN_W
+        || h < MIN_SCREEN_H
+        || h > MAX_SCREEN_H
+        || ppsl < w
+    {
+        return false;
+    }
+    let p64: u64 = ppsl as u64;
+    let h64: u64 = h as u64;
+    proof {
+        assert((p64 as int) * (h64 as int) * 4 <= (u64::MAX as int)) by (nonlinear_arith)
+            requires p64 <= u32::MAX, h64 <= MAX_SCREEN_H;
+    }
+    let vsize: u64 = p64 * h64 * 4u64;
+    vsize <= fb_size && vsize <= MAX_ACTIVE_FB_BYTES
 }
 
 pub fn rects_disjoint(a: DisplayRect, b: DisplayRect) -> (ok: bool)
@@ -257,10 +367,12 @@ impl DisplayGateState {
         if sw < MIN_SCREEN_W || sw > MAX_SCREEN_W || sh < MIN_SCREEN_H || sh > MAX_SCREEN_H {
             return None;
         }
-        let cx = (sw - LOCK_CARD_W) / 2u32;
+        let card_w = if sw >= LOCK_CARD_W + 2u32 { LOCK_CARD_W } else { sw - 2u32 };
+        let cx = (sw - card_w) / 2u32;
         let avail_h = sh - TRUSTED_BAR_H;
-        let cy = TRUSTED_BAR_H + (avail_h - LOCK_CARD_H) / 2u32;
-        let card = DisplayRect { x: cx, y: cy, w: LOCK_CARD_W, h: LOCK_CARD_H };
+        let card_h = if avail_h >= LOCK_CARD_H + 2u32 { LOCK_CARD_H } else { avail_h - 2u32 };
+        let cy = TRUSTED_BAR_H + (avail_h - card_h) / 2u32;
+        let card = DisplayRect { x: cx, y: cy, w: card_w, h: card_h };
         Some(DisplayGateState {
             screen_w: sw,
             screen_h: sh,

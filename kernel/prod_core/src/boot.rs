@@ -38,10 +38,11 @@ use kernel_hal::secret::{
 use kernel_hal::types::{BootMode, KStackReport, KStackSealed, ProdRuntime, UefiBoot};
 use kernel_hal::{KCell, StaticU64Buf};
 use session_v2::{
-    hit_test_workspace_with_preset, CompositorHealthState, LayoutPreset, ProdSessionState,
-    SessionUiAction, WorkspaceHitTarget, UNLOCKED_KEY_CTRL_R, UNLOCKED_KEY_CTRL_Z,
-    UNLOCKED_KEY_DELETE, UNLOCKED_KEY_DOWN, UNLOCKED_KEY_END, UNLOCKED_KEY_ESC, UNLOCKED_KEY_HOME,
-    UNLOCKED_KEY_LEFT, UNLOCKED_KEY_RIGHT, UNLOCKED_KEY_TAB, UNLOCKED_KEY_UP,
+    compute_workspace_geom, hit_test_workspace_with_preset, CompositorHealthState, LayoutPreset,
+    ProdSessionState, SessionUiAction, WorkspaceHitTarget, UNLOCKED_KEY_CTRL_R,
+    UNLOCKED_KEY_CTRL_Z, UNLOCKED_KEY_DELETE, UNLOCKED_KEY_DOWN, UNLOCKED_KEY_END,
+    UNLOCKED_KEY_ESC, UNLOCKED_KEY_HOME, UNLOCKED_KEY_LEFT, UNLOCKED_KEY_RIGHT, UNLOCKED_KEY_TAB,
+    UNLOCKED_KEY_UP,
 };
 
 use nuc_cspace_v2::{CapKind, CapSlot};
@@ -2154,27 +2155,36 @@ fn execute_vault_ls_cmd(
 }
 
 #[inline(never)]
-fn paint_workstation_from_cell(
+fn paint_ws_region_gated(
     rt: &ProdRuntime,
-    winfo: crate::surface_v2::WorkViewInfo,
-    typed_cmd: &[u8],
-    cursor: Option<(u16, u16)>,
+    sess: &ProdSessionState,
+    trep: &kernel_hal::tpm2::Tpm2AemReport,
+    ctx: &SessionCtx,
+    region: crate::surface_v2::WorkPaintRegion,
 ) {
+    let Some(rect) = crate::surface_v2::region_display_rect(ctx.sw, ctx.sh, ctx.layout, region) else {
+        return;
+    };
+    if !sess.can_present_studio_rect(rect) {
+        return;
+    }
+    let winfo = ctx.make_winfo(trep);
     PROD_EDIT_BUF.with(|slot| {
         if let Some(edit) = slot.as_ref() {
             PROD_R3_TILE.with(|tslot| {
                 PROD_R3_PIXELS.with(|pix| {
                     PROD_SHELL_LOG.with(|lslot| {
                         if let Some(shell_log) = lslot.as_ref() {
-                            crate::surface_v2::paint_unlocked_workstation(
+                            crate::surface_v2::paint_workstation_region(
                                 rt,
+                                region,
                                 winfo,
                                 edit,
                                 shell_log,
-                                typed_cmd,
+                                &ctx.shell_cmd[..ctx.shell_len],
                                 tslot.as_ref(),
                                 Some(pix),
-                                cursor,
+                                ctx.cursor_pos,
                             );
                         }
                     });
@@ -2187,11 +2197,23 @@ fn paint_workstation_from_cell(
 #[inline(never)]
 fn paint_cursor_move_from_cell(
     rt: &ProdRuntime,
-    winfo: crate::surface_v2::WorkViewInfo,
-    typed_cmd: &[u8],
+    sess: &ProdSessionState,
+    trep: &kernel_hal::tpm2::Tpm2AemReport,
+    ctx: &SessionCtx,
     old_cursor: Option<(u16, u16)>,
-    new_cursor: Option<(u16, u16)>,
 ) {
+    let Some(rect) = crate::surface_v2::region_display_rect(
+        ctx.sw,
+        ctx.sh,
+        ctx.layout,
+        crate::surface_v2::WorkPaintRegion::Full,
+    ) else {
+        return;
+    };
+    if !sess.can_present_studio_rect(rect) {
+        return;
+    }
+    let winfo = ctx.make_winfo(trep);
     PROD_EDIT_BUF.with(|slot| {
         if let Some(edit) = slot.as_ref() {
             PROD_R3_TILE.with(|tslot| {
@@ -2203,67 +2225,16 @@ fn paint_cursor_move_from_cell(
                                 winfo,
                                 edit,
                                 shell_log,
-                                typed_cmd,
+                                &ctx.shell_cmd[..ctx.shell_len],
                                 tslot.as_ref(),
                                 Some(pix),
                                 old_cursor,
-                                new_cursor,
+                                ctx.cursor_pos,
                             );
                         }
                     });
                 });
             });
-        }
-    });
-}
-
-#[inline(never)]
-fn paint_shell_from_cell(
-    rt: &ProdRuntime,
-    layout: LayoutPreset,
-    focus: crate::surface_v2::FocusPane,
-    last_run_err: bool,
-    typed_cmd: &[u8],
-    cursor: Option<(u16, u16)>,
-) {
-    PROD_SHELL_LOG.with(|lslot| {
-        if let Some(shell_log) = lslot.as_ref() {
-            crate::surface_v2::paint_shell_body(
-                rt,
-                layout,
-                focus,
-                last_run_err,
-                shell_log,
-                typed_cmd,
-                cursor,
-            );
-        }
-    });
-}
-
-#[inline(never)]
-fn paint_viewport_from_cell(
-    rt: &ProdRuntime,
-    layout: LayoutPreset,
-    cursor: Option<(u16, u16)>,
-) {
-    PROD_R3_TILE.with(|tslot| {
-        PROD_R3_PIXELS.with(|pix| {
-            crate::surface_v2::paint_viewport_pane(rt, layout, tslot.as_ref(), Some(pix), cursor);
-        });
-    });
-}
-
-#[inline(never)]
-fn paint_editor_from_cell(
-    rt: &ProdRuntime,
-    layout: LayoutPreset,
-    focus: crate::surface_v2::FocusPane,
-    cursor: Option<(u16, u16)>,
-) {
-    PROD_EDIT_BUF.with(|slot| {
-        if let Some(edit) = slot.as_ref() {
-            crate::surface_v2::paint_editor_pane(rt, layout, focus, edit, cursor);
         }
     });
 }
@@ -2397,13 +2368,12 @@ fn log_mouse_event(tag: &str, x: u16, y: u16, extra_line: Option<usize>) {
 #[inline(never)]
 fn trigger_r3_run_and_disp(
     rt: &ProdRuntime,
-    layout: LayoutPreset,
-    focus: crate::surface_v2::FocusPane,
-    comp_health: &mut CompositorHealthState,
-    shell_cmd: &[u8],
-    cursor: Option<(u16, u16)>,
-    can_present: bool,
-) -> bool {
+    trep: &kernel_hal::tpm2::Tpm2AemReport,
+    sess: &ProdSessionState,
+    ctx: &mut SessionCtx,
+) {
+    use crate::surface_v2::WorkPaintRegion;
+
     let mut rcmd = [0u8; 28];
     let mut rpos = 0usize;
     crate::r3_jit_v2::append_bytes(&mut rcmd, &mut rpos, b"run ");
@@ -2422,18 +2392,16 @@ fn trigger_r3_run_and_disp(
         execute_live_r3_run(rt, shell_log)
     });
     let is_err = r3_res.is_err();
+    ctx.last_run_err = is_err;
     if !is_err {
-        let _ = refresh_r3_viewport_tile(rt, true, comp_health);
+        let _ = refresh_r3_viewport_tile(rt, true, &mut ctx.comp_health);
     }
-    if can_present {
-        paint_editor_from_cell(rt, layout, focus, cursor);
-        if !is_err {
-            paint_viewport_from_cell(rt, layout, cursor);
-        }
-        paint_shell_from_cell(rt, layout, focus, is_err, shell_cmd, cursor);
+    paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Editor);
+    if !is_err {
+        paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Viewport);
     }
+    paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Shell);
     log_r3_run_result(&r3_res);
-    is_err
 }
 
 struct SessionCtx {
@@ -2623,11 +2591,10 @@ fn handle_session_mouse_byte(
     trep: &kernel_hal::tpm2::Tpm2AemReport,
     sess: &ProdSessionState,
     ctx: &mut SessionCtx,
-    ws_rect: DisplayRect,
     aux_st: u8,
     aux_data: u8,
 ) {
-    use crate::surface_v2::FocusPane;
+    use crate::surface_v2::{FocusPane, WorkPaintRegion};
 
     if !sess.workspace_visible() {
         return;
@@ -2637,10 +2604,8 @@ fn handle_session_mouse_byte(
     };
     let old_cur = ctx.cursor_pos;
     ctx.cursor_pos = Some((ev.x, ev.y));
-    let can_pres = sess.can_present_studio_rect(ws_rect);
-    let winfo = ctx.make_winfo(trep);
-    if old_cur != ctx.cursor_pos && can_pres {
-        paint_cursor_move_from_cell(rt, winfo, &ctx.shell_cmd[..ctx.shell_len], old_cur, ctx.cursor_pos);
+    if old_cur != ctx.cursor_pos {
+        paint_cursor_move_from_cell(rt, sess, trep, ctx, old_cur);
     }
     if !ev.left_clicked {
         return;
@@ -2656,15 +2621,7 @@ fn handle_session_mouse_byte(
         }
         WorkspaceHitTarget::EditorRunPill => {
             log_mouse_event("CLICK target=run_pill", ev.x, ev.y, None);
-            ctx.last_run_err = trigger_r3_run_and_disp(
-                rt,
-                ctx.layout,
-                ctx.focus,
-                &mut ctx.comp_health,
-                &ctx.shell_cmd[..ctx.shell_len],
-                ctx.cursor_pos,
-                can_pres,
-            );
+            trigger_r3_run_and_disp(rt, trep, sess, ctx);
         }
         WorkspaceHitTarget::WmLayoutPill => {
             log_mouse_event("CLICK target=wm_layout", ev.x, ev.y, None);
@@ -2673,48 +2630,40 @@ fn handle_session_mouse_byte(
             });
             if let Some(rec) = rec {
                 ctx.last_run_err = false;
-                if can_pres {
-                    let w2 = ctx.make_winfo(trep);
-                    paint_workstation_from_cell(rt, w2, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
-                }
+                paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Full);
                 log_wm_receipt(&rec);
             }
         }
         WorkspaceHitTarget::EditorLine(lidx) => {
-            let col = ((ev.x as usize).saturating_sub(16 + 58)) / crate::glyphs_v2::GLYPH_W;
+            let left_x = compute_workspace_geom(ctx.layout, ctx.sw, ctx.sh)
+                .map(|g| g.panes.left.x as usize)
+                .unwrap_or(16);
+            let col = ((ev.x as usize).saturating_sub(left_x + 58)) / crate::glyphs_v2::GLYPH_W;
             PROD_EDIT_BUF.with(|slot| {
                 if let Some(edit) = slot.as_mut() {
                     let _ = edit.set_cursor_checked(lidx, col);
                 }
             });
             ctx.focus = FocusPane::Editor;
-            if can_pres {
-                paint_editor_from_cell(rt, ctx.layout, ctx.focus, ctx.cursor_pos);
-                paint_shell_from_cell(rt, ctx.layout, ctx.focus, ctx.last_run_err, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
-            }
+            paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Editor);
+            paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Shell);
             log_mouse_event("CLICK target=editor_line", ev.x, ev.y, Some(lidx));
         }
         WorkspaceHitTarget::EditorPane => {
             ctx.focus = FocusPane::Editor;
-            if can_pres {
-                paint_editor_from_cell(rt, ctx.layout, ctx.focus, ctx.cursor_pos);
-                paint_shell_from_cell(rt, ctx.layout, ctx.focus, ctx.last_run_err, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
-            }
+            paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Editor);
+            paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Shell);
             log_mouse_event("CLICK target=editor", ev.x, ev.y, None);
         }
         WorkspaceHitTarget::WorkShellPane => {
             ctx.focus = FocusPane::WorkShell;
-            if can_pres {
-                paint_editor_from_cell(rt, ctx.layout, ctx.focus, ctx.cursor_pos);
-                paint_shell_from_cell(rt, ctx.layout, ctx.focus, ctx.last_run_err, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
-            }
+            paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Editor);
+            paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Shell);
             log_mouse_event("CLICK target=shell", ev.x, ev.y, None);
         }
         WorkspaceHitTarget::ViewportPane => {
             let _ = refresh_r3_viewport_tile(rt, false, &mut ctx.comp_health);
-            if can_pres {
-                paint_viewport_from_cell(rt, ctx.layout, ctx.cursor_pos);
-            }
+            paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Viewport);
             log_mouse_event("CLICK target=viewport", ev.x, ev.y, None);
         }
         WorkspaceHitTarget::None => {}
@@ -2734,11 +2683,10 @@ fn handle_workshell_enter(
     trep: &kernel_hal::tpm2::Tpm2AemReport,
     sess: &ProdSessionState,
     ctx: &mut SessionCtx,
-    ws_rect: DisplayRect,
 ) -> ShellPostAction {
     use crate::surface_v2::{
-        build_pill_u64, FocusPane, COL_AMBER, COL_DIM, COL_IVORY, COL_REJECT_BG, COL_SAGE,
-        SHELL_LINE_CAP,
+        build_pill_u64, FocusPane, WorkPaintRegion, COL_AMBER, COL_DIM, COL_IVORY, COL_REJECT_BG,
+        COL_SAGE, SHELL_LINE_CAP,
     };
 
     let mut cmd_copy = [0u8; 48];
@@ -2907,41 +2855,38 @@ fn handle_workshell_enter(
     if post != ShellPostAction::None {
         return post;
     }
-    if sess.can_present_studio_rect(ws_rect) {
-        if full_repaint {
-            let winfo = ctx.make_winfo(trep);
-            paint_workstation_from_cell(rt, winfo, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
-            if let Some(ref wrec) = wm_logged {
-                log_wm_receipt(wrec);
-            }
-        } else {
-            if repaint_editor {
-                paint_editor_from_cell(rt, ctx.layout, ctx.focus, ctx.cursor_pos);
-            }
-            if repaint_vp {
-                paint_viewport_from_cell(rt, ctx.layout, ctx.cursor_pos);
-            }
-            paint_shell_from_cell(rt, ctx.layout, ctx.focus, ctx.last_run_err, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
-            if let Some(msg) = focus_logged {
-                log_str(msg);
-            }
-            if let Some(ref r3_res) = r3_logged {
-                log_r3_run_result(r3_res);
-            }
-            if let Some(ref vev) = vault_logged {
-                log_vault_event(vev, rt.info().features.is_hypervisor);
-            }
-            if let Some(ref arec) = ai_logged {
-                log_ai_receipt(arec);
-            }
-            if let Some(ref frec) = disp_fault_logged {
-                log_disp_fault_receipt(frec);
-            }
-            if let Some(rgen) = disp_recov_logged {
-                log_str("PROD_R3_DISP: RECOVERED dom=5 gen=");
-                log_dec(rgen);
-                log_str("\n");
-            }
+    if full_repaint {
+        paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Full);
+        if let Some(ref wrec) = wm_logged {
+            log_wm_receipt(wrec);
+        }
+    } else {
+        if repaint_editor {
+            paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Editor);
+        }
+        if repaint_vp {
+            paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Viewport);
+        }
+        paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Shell);
+        if let Some(msg) = focus_logged {
+            log_str(msg);
+        }
+        if let Some(ref r3_res) = r3_logged {
+            log_r3_run_result(r3_res);
+        }
+        if let Some(ref vev) = vault_logged {
+            log_vault_event(vev, rt.info().features.is_hypervisor);
+        }
+        if let Some(ref arec) = ai_logged {
+            log_ai_receipt(arec);
+        }
+        if let Some(ref frec) = disp_fault_logged {
+            log_disp_fault_receipt(frec);
+        }
+        if let Some(rgen) = disp_recov_logged {
+            log_str("PROD_R3_DISP: RECOVERED dom=5 gen=");
+            log_dec(rgen);
+            log_str("\n");
         }
     }
     ShellPostAction::None
@@ -2955,7 +2900,7 @@ fn handle_workshell_enter(
 #[inline(never)]
 fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2AemReport) -> ! {
     use crate::lock_storm_v2::paint_storm_prompt;
-    use crate::surface_v2::{paint_shell_prompt_line, FocusPane, LockBanner};
+    use crate::surface_v2::{FocusPane, LockBanner, WorkPaintRegion};
 
     let sw = rt.info().gop.h_res;
     let sh = rt.info().gop.v_res;
@@ -2993,7 +2938,6 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
     log_dec(sess.session_gen());
     log_str("\n");
 
-    let ws_rect = DisplayRect { x: 24, y: 48, w: 200, h: 120 };
     let mut last_storm_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
 
     loop {
@@ -3008,7 +2952,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
             }
         }
         if let Some((aux_st, aux_data)) = poll.aux_byte {
-            handle_session_mouse_byte(rt, trep, &sess, &mut ctx, ws_rect, aux_st, aux_data);
+            handle_session_mouse_byte(rt, trep, &sess, &mut ctx, aux_st, aux_data);
         }
         if let Some((origin, kev)) = poll.key {
             match sess.on_key_event(origin, kev) {
@@ -3062,15 +3006,12 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             ctx.cursor_pos = None;
                             rt.set_prod_session_aux(true);
                             let _ = refresh_r3_viewport_tile(rt, false, &mut ctx.comp_health);
-                            let winfo = ctx.make_winfo(trep);
                             PROD_SHELL_LOG.with(|lslot| {
                                 if let Some(sl) = lslot.as_mut() {
                                     sl.seed_welcome();
                                 }
                             });
-                            if sess.can_present_studio_rect(ws_rect) {
-                                paint_workstation_from_cell(rt, winfo, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
-                            }
+                            paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::Full);
                             log_str("PROD_SESSION: UNLOCKED gen=");
                             log_dec(sess.session_gen());
                             match unlock_res {
@@ -3132,10 +3073,8 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                         } else {
                             FocusPane::Editor
                         };
-                        if sess.can_present_studio_rect(ws_rect) {
-                            paint_editor_from_cell(rt, ctx.layout, ctx.focus, ctx.cursor_pos);
-                            paint_shell_from_cell(rt, ctx.layout, ctx.focus, ctx.last_run_err, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
-                        }
+                        paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::Editor);
+                        paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::Shell);
                         match ctx.focus {
                             FocusPane::Editor => log_str("PROD_SESSION: FOCUS pane=editor\n"),
                             FocusPane::WorkShell => log_str("PROD_SESSION: FOCUS pane=shell\n"),
@@ -3143,30 +3082,18 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                     } else if ch == UNLOCKED_KEY_ESC {
                         // Already on WorkShell
                     } else if ch == UNLOCKED_KEY_CTRL_R {
-                        ctx.last_run_err = trigger_r3_run_and_disp(
-                            rt,
-                            ctx.layout,
-                            ctx.focus,
-                            &mut ctx.comp_health,
-                            &ctx.shell_cmd[..ctx.shell_len],
-                            ctx.cursor_pos,
-                            sess.can_present_studio_rect(ws_rect),
-                        );
+                        trigger_r3_run_and_disp(rt, trep, &sess, &mut ctx);
                     } else if ctx.focus == FocusPane::Editor {
                         handle_editor_key_edit(ch, sess.session_gen());
-                        if sess.can_present_studio_rect(ws_rect) {
-                            paint_editor_from_cell(rt, ctx.layout, ctx.focus, ctx.cursor_pos);
-                        }
+                        paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::Editor);
                     } else if ch == 8u8 {
                         if ctx.shell_len > 0 {
                             ctx.shell_len -= 1;
                             ctx.shell_cmd[ctx.shell_len] = 0;
                         }
-                        if sess.can_present_studio_rect(ws_rect) {
-                            paint_shell_prompt_line(rt, ctx.layout, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
-                        }
+                        paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::ShellPrompt);
                     } else if ch == 13u8 {
-                        match handle_workshell_enter(rt, trep, &sess, &mut ctx, ws_rect) {
+                        match handle_workshell_enter(rt, trep, &sess, &mut ctx) {
                             ShellPostAction::None => {}
                             ShellPostAction::Lock => {
                                 perform_session_lock_barrier(rt, trep, &mut sess, &mut lease, &mut ctx, origin);
@@ -3180,9 +3107,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             ctx.shell_cmd[ctx.shell_len] = ch;
                             ctx.shell_len += 1;
                         }
-                        if sess.can_present_studio_rect(ws_rect) {
-                            paint_shell_prompt_line(rt, ctx.layout, &ctx.shell_cmd[..ctx.shell_len], ctx.cursor_pos);
-                        }
+                        paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::ShellPrompt);
                     }
                     log_str("PROD_SESSION: WORKSPACE_KEY draws=");
                     log_dec(sess.studio_draws());

@@ -119,6 +119,8 @@ pub struct GopSplitPlan {
     pub tail_end: u64,
 }
 
+pub const MAX_PHYS_ADDR_39: u64 = 1u64 << 39;
+
 #[inline(never)]
 pub fn compute_gop_split_plan_pure(
     fb_base: u64,
@@ -139,9 +141,12 @@ pub fn compute_gop_split_plan_pure(
             fb_base != 0u64
             && fb_size != 0u64
             && fb_base < MAX_PHYS_ADDR_48
+            && fb_base < MAX_PHYS_ADDR_39
+            && (fb_base as int) + (fb_size as int) <= (MAX_PHYS_ADDR_39 as int)
             && (fb_base as int) + (fb_size as int) <= (u64::MAX as int)
             && plan.fb_gi < 512usize
             && plan.is_high_fb == (plan.fb_gi >= low_gib_count)
+            && (!plan.is_high_fb || ((((fb_base + fb_size - 1) as u64) >> 30) == (fb_base >> 30)))
             && plan.pre_start <= plan.pre_end
             && plan.tail_start <= plan.tail_end
             && (plan.pre_start & PAGE_MASK_4K) == 0u64
@@ -163,24 +168,33 @@ pub fn compute_gop_split_plan_pure(
         tail_start: 0u64,
         tail_end: 0u64,
     };
-    if fb_base == 0u64 || fb_size == 0u64 || fb_base >= MAX_PHYS_ADDR_48 {
+    if fb_base == 0u64 || fb_size == 0u64 || fb_base >= MAX_PHYS_ADDR_39 {
         return empty;
     }
     let fb_end = match fb_base.checked_add(fb_size) {
         Some(v) => v,
         None => return empty,
     };
+    if fb_end > MAX_PHYS_ADDR_39 {
+        return empty;
+    }
     let tail_end_raw = match fb_end.checked_add(PAGE_MASK_2M) {
         Some(v) => v & !PAGE_MASK_2M,
         None => return empty,
     };
-    let gi_u64 = (fb_base >> 30) & 0x1FFu64;
+    let start_gi_u64 = fb_base >> 30;
+    let end_gi_u64 = (fb_end - 1u64) >> 30;
+    let gi_u64 = start_gi_u64 & 0x1FFu64;
     proof {
         assert(gi_u64 < 512u64) by (bit_vector)
-            requires gi_u64 == (fb_base >> 30) & 0x1FFu64;
+            requires gi_u64 == start_gi_u64 & 0x1FFu64;
+        assert(MAX_PHYS_ADDR_39 < MAX_PHYS_ADDR_48) by (bit_vector);
     }
     let fb_gi = gi_u64 as usize;
     let is_high_fb = fb_gi >= low_gib_count;
+    if is_high_fb && end_gi_u64 != start_gi_u64 {
+        return empty;
+    }
     let start_unaligned = (fb_base & PAGE_MASK_2M) != 0u64 || fb_size < PAGE_SIZE_2M;
     let end_unaligned = (fb_end & PAGE_MASK_2M) != 0u64;
 

@@ -15,8 +15,8 @@
 
 use kernel_hal::types::ProdRuntime;
 use kernel_hal::KCell;
-use prod_display_v2::{DisplayRect, TRUSTED_BAR_H};
-use session_v2::{compute_wm_layout, LayoutPreset};
+use prod_display_v2::{rgb_to_hw_pixel, screen_vsize_valid, DisplayRect, TRUSTED_BAR_H};
+use session_v2::{compute_workspace_geom, LayoutPreset, WorkspaceGeom};
 
 use crate::edit_buf_v2::EditBuf;
 use crate::glyphs_v2::{blend4, glyph_alpha4, GLYPH_H, GLYPH_W};
@@ -45,37 +45,30 @@ pub(crate) fn with_paint_strip<R>(f: impl FnOnce(&mut [u32; STRIP_W]) -> R) -> R
 
 /// Converts internal `0x00RR_GGBB` (`BGRX` native when `pixel_format == 1`) into `RGBX` (`0x00BB_GGRR`)
 /// when running on a `pixel_format == 0` GOP framebuffer (zero work on `BGRX`!).
-#[inline(always)]
+#[inline(never)]
 fn convert_strip_for_gop(buf: &mut [u32], pixel_format: u32) {
     if pixel_format == 0 {
         let mut i = 0usize;
         while i < buf.len() {
-            let c = buf[i];
-            buf[i] = ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+            buf[i] = buf[i].swap_bytes() >> 8;
             i += 1;
         }
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(crate) fn present_ws_strip_fmt(rt: &ProdRuntime, x: u32, y: u32, buf: &mut [u32]) -> bool {
     convert_strip_for_gop(buf, rt.info().gop.pixel_format);
     rt.present_prod_workspace_span(x, y, buf)
 }
 
-#[inline(always)]
+#[inline(never)]
 fn present_bar_strip_fmt(rt: &ProdRuntime, x: u32, y: u32, buf: &mut [u32]) -> bool {
     convert_strip_for_gop(buf, rt.info().gop.pixel_format);
     rt.present_prod_bar_span(x, y, buf)
 }
 pub const CURSOR_W: usize = 12;
 pub const CURSOR_H: usize = 16;
-
-// Clean barebones boot terminal anchors (`y >= 36`, generous editorial margin).
-pub const LOCK_TX: usize = 72;
-pub const LOCK_WELCOME_Y: usize = 96;
-pub const LOCK_PROMPT_Y: usize = 136;
-pub const LOCK_STATUS_Y: usize = 172;
 
 // Crisp 12x16 angled PS/2 pointer arrow (bit 11 = left edge; dark 1-px outline + warm white fill).
 const CURSOR_EDGE: [u16; CURSOR_H] = [
@@ -309,6 +302,20 @@ impl RectU {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum WorkPaintRegion {
+    Full,
+    Editor,
+    Viewport,
+    Shell,
+    ShellPrompt,
+}
+
+#[inline(always)]
+fn rect_u(r: DisplayRect) -> RectU {
+    RectU { x: r.x as usize, y: r.y as usize, w: r.w as usize, h: r.h as usize }
+}
+
 #[derive(Copy, Clone)]
 pub struct PaneLayout {
     pub sw: usize,
@@ -316,35 +323,30 @@ pub struct PaneLayout {
     pub left: RectU,
     pub vp: RectU,
     pub shell: RectU,
+    pub run_pill: Option<DisplayRect>,
+    pub wm_pill: Option<DisplayRect>,
 }
 
-pub fn compute_pane_layout_preset(sw: u32, sh: u32, preset: LayoutPreset) -> PaneLayout {
-    let w = sw as usize;
-    let h = sh as usize;
-    if let Some(r) = compute_wm_layout(preset, sw, sh) {
-        return PaneLayout {
-            sw: w,
-            sh: h,
-            left: RectU { x: r.left.x as usize, y: r.left.y as usize, w: r.left.w as usize, h: r.left.h as usize },
-            vp: RectU { x: r.vp.x as usize, y: r.vp.y as usize, w: r.vp.w as usize, h: r.vp.h as usize },
-            shell: RectU { x: r.shell.x as usize, y: r.shell.y as usize, w: r.shell.w as usize, h: r.shell.h as usize },
-        };
-    }
-    let top = TRUSTED_BAR_H as usize;
-    let pad = 16usize;
-    let gap = 12usize;
-    let avail_w = w.saturating_sub(pad * 2 + gap);
-    let avail_h = h.saturating_sub(top + pad * 2);
-    let lw = (avail_w * 52) / 100;
-    let rw = avail_w.saturating_sub(lw);
-    let vp_h = (avail_h.saturating_sub(gap) * 54) / 100;
-    let sh_h = avail_h.saturating_sub(gap + vp_h);
+fn pane_layout_from_geom(sw: u32, sh: u32, g: WorkspaceGeom) -> PaneLayout {
     PaneLayout {
-        sw: w,
-        sh: h,
-        left: RectU { x: pad, y: top + pad, w: lw, h: avail_h },
-        vp: RectU { x: pad + lw + gap, y: top + pad, w: rw, h: vp_h },
-        shell: RectU { x: pad + lw + gap, y: top + pad + vp_h + gap, w: rw, h: sh_h },
+        sw: sw as usize,
+        sh: sh as usize,
+        left: rect_u(g.panes.left),
+        vp: rect_u(g.panes.vp),
+        shell: rect_u(g.panes.shell),
+        run_pill: g.run_pill,
+        wm_pill: g.wm_pill,
+    }
+}
+
+/// Returns the proved `DisplayRect` for a given `WorkPaintRegion` (for per-pane `can_present_studio_rect`).
+pub fn region_display_rect(sw: u32, sh: u32, preset: LayoutPreset, region: WorkPaintRegion) -> Option<DisplayRect> {
+    let g = compute_workspace_geom(preset, sw, sh)?;
+    match region {
+        WorkPaintRegion::Full => Some(DisplayRect { x: 0, y: TRUSTED_BAR_H, w: sw, h: sh.saturating_sub(TRUSTED_BAR_H) }),
+        WorkPaintRegion::Editor => Some(g.panes.left),
+        WorkPaintRegion::Viewport => Some(g.panes.vp),
+        WorkPaintRegion::Shell | WorkPaintRegion::ShellPrompt => Some(g.panes.shell),
     }
 }
 
@@ -489,12 +491,7 @@ pub(crate) fn fill_ws_rect(rt: &ProdRuntime, rect: DisplayRect, color: u32) -> b
     if rect.y < TRUSTED_BAR_H || rect.w == 0 || rect.h == 0 {
         return false;
     }
-    let fmt = rt.info().gop.pixel_format;
-    let packed = if fmt == 0 {
-        ((color & 0xFF) << 16) | (color & 0xFF00) | ((color >> 16) & 0xFF)
-    } else {
-        color
-    };
+    let packed = rgb_to_hw_pixel(color, rt.info().gop.pixel_format);
     with_paint_strip(|strip| {
         let mut i = 0usize;
         while i < STRIP_W {
@@ -521,7 +518,7 @@ pub(crate) fn fill_ws_rect(rt: &ProdRuntime, rect: DisplayRect, color: u32) -> b
 #[inline(never)]
 pub fn draw_prod_heartbeat(rt: &ProdRuntime) -> bool {
     let g = rt.info().gop;
-    if g.h_res < 640 || g.v_res < 480 || g.ppsl < g.h_res {
+    if !screen_vsize_valid(g.h_res, g.v_res, g.ppsl, g.fb_size, g.pixel_format) {
         return false;
     }
     let (bg, bar, accent) = (0x0009_0D14u32, 0x0012_1C2Bu32, 0x003B_D6A0u32);
@@ -546,7 +543,7 @@ pub fn draw_prod_lock_surface_and_bar(
     tpm_aem_verified: bool,
 ) -> bool {
     let g = rt.info().gop;
-    if g.h_res < 640 || g.v_res < 480 || g.ppsl < g.h_res {
+    if !screen_vsize_valid(g.h_res, g.v_res, g.ppsl, g.fb_size, g.pixel_format) {
         return false;
     }
     let badge: u32 = if tpm_aem_verified { 0x0022_C58B } else { 0x00D8_962E };
@@ -729,6 +726,7 @@ fn fill_editor_span(
     x0: usize,
     y: usize,
     left: RectU,
+    run_pill: Option<DisplayRect>,
     focus: FocusPane,
     edit: &EditBuf,
     ed_stat: &[u8],
@@ -736,7 +734,6 @@ fn fill_editor_span(
     let pal = STUDIO_PAL;
     let hdr_h = 34usize;
     let row_h = if left.h >= 960 { 28usize } else { 20usize };
-    let run_pill_w = 132usize;
     let ly = y - left.y;
     let ed_bd = if focus == FocusPane::Editor { pal.accent } else { pal.border };
     let n = strip.len();
@@ -787,13 +784,13 @@ fn fill_editor_span(
             tn += 1;
         }
         draw_text_into_strip(strip, x0, y, left.x + 18, left.y + 8, &tbuf[..tn], COL_IVORY);
-        if left.w > run_pill_w + 20 {
+        if let Some(rp) = run_pill {
             draw_text_into_strip(
                 strip,
                 x0,
                 y,
-                left.x1().saturating_sub(run_pill_w - 4),
-                left.y + 8,
+                (rp.x as usize) + 16,
+                (rp.y as usize) + 8,
                 b"Ctrl+R run",
                 if focus == FocusPane::Editor { pal.accent } else { COL_MUTED },
             );
@@ -1047,14 +1044,13 @@ fn fill_viewport_span(
     x0: usize,
     y: usize,
     vp: RectU,
+    wm_pill: Option<DisplayRect>,
     layout: LayoutPreset,
     r3_tile: Option<&R3TileSurface>,
     r3_pixels: Option<&[u64; R3_TILE_WORDS]>,
 ) {
     let pal = STUDIO_PAL;
     let hdr_h = 34usize;
-    let show_wm_lbl = vp.w > 390;
-    let wm_px0 = vp.w.saturating_sub(384);
     let ly = y - vp.y;
     let n = strip.len();
 
@@ -1077,8 +1073,8 @@ fn fill_viewport_span(
 
     if y < vp.y + hdr_h {
         draw_text_into_strip(strip, x0, y, vp.x + 16, vp.y + 8, b"output", COL_IVORY);
-        if show_wm_lbl {
-            draw_text_into_strip(strip, x0, y, vp.x + wm_px0 + 10, vp.y + 8, layout_label_bytes(layout), COL_MUTED);
+        if let Some(wp) = wm_pill {
+            draw_text_into_strip(strip, x0, y, (wp.x as usize) + 10, (wp.y as usize) + 8, layout_label_bytes(layout), COL_MUTED);
         }
     } else {
         overlay_r3_tile_in_strip(strip, x0, y, vp, r3_tile, r3_pixels);
@@ -1105,9 +1101,13 @@ fn paint_workstation_rect(
     let ed_stat_len = build_editor_status(edit, info.focus, &mut ed_stat);
 
     let x_end = rx1.min(lay.sw);
+    let y_lim = y_end.min(lay.sh);
+    if rx0 >= x_end || y_start >= y_lim || y_start < TRUSTED_BAR_H as usize {
+        return;
+    }
     with_paint_strip(|strip| {
         let mut y = y_start;
-        while y < y_end {
+        while y < y_lim {
             let mut x0 = rx0;
             while x0 < x_end {
                 let n = (x_end - x0).min(STRIP_W);
@@ -1118,10 +1118,10 @@ fn paint_workstation_rect(
                     i += 1;
                 }
                 if y >= lay.left.y && y < lay.left.y1() && x1 > lay.left.x && x0 < lay.left.x1() {
-                    fill_editor_span(&mut strip[..n], x0, y, lay.left, info.focus, edit, &ed_stat[..ed_stat_len]);
+                    fill_editor_span(&mut strip[..n], x0, y, lay.left, lay.run_pill, info.focus, edit, &ed_stat[..ed_stat_len]);
                 }
                 if y >= lay.vp.y && y < lay.vp.y1() && x1 > lay.vp.x && x0 < lay.vp.x1() {
-                    fill_viewport_span(&mut strip[..n], x0, y, lay.vp, info.layout, r3_tile, r3_pixels);
+                    fill_viewport_span(&mut strip[..n], x0, y, lay.vp, lay.wm_pill, info.layout, r3_tile, r3_pixels);
                 }
                 if y >= lay.shell.y && y < lay.shell.y1() && x1 > lay.shell.x && x0 < lay.shell.x1() {
                     fill_shell_span(&mut strip[..n], x0, y, lay.shell, info.focus, info.last_run_err, shell_log, typed_cmd);
@@ -1135,10 +1135,11 @@ fn paint_workstation_rect(
     });
 }
 
-/// Paints the unlocked barebones 3-pane workspace in 1 instant frame.
+/// Unified workspace presenter (replaces 4 duplicate pane painters -> ~3 KB .text reclaimed!).
 #[inline(never)]
-pub fn paint_unlocked_workstation(
+pub fn paint_workstation_region(
     rt: &ProdRuntime,
+    region: WorkPaintRegion,
     info: WorkViewInfo,
     edit: &EditBuf,
     shell_log: &ShellLog,
@@ -1147,25 +1148,31 @@ pub fn paint_unlocked_workstation(
     r3_pixels: Option<&[u64; R3_TILE_WORDS]>,
     cursor: Option<(u16, u16)>,
 ) {
-    let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, info.layout);
-    let top = TRUSTED_BAR_H as usize;
-
-    paint_trusted_bar(rt, info.tpm_aem_verified);
-    paint_workstation_rect(
-        rt,
-        lay,
-        info,
-        edit,
-        shell_log,
-        typed_cmd,
-        0,
-        lay.sw,
-        top,
-        lay.sh,
-        r3_tile,
-        r3_pixels,
-        cursor,
-    );
+    let sw = rt.info().gop.h_res;
+    let sh = rt.info().gop.v_res;
+    let Some(geom) = compute_workspace_geom(info.layout, sw, sh) else {
+        return;
+    };
+    let lay = pane_layout_from_geom(sw, sh, geom);
+    let (rx0, rx1, y0, y1) = match region {
+        WorkPaintRegion::Full => {
+            paint_trusted_bar(rt, info.tpm_aem_verified);
+            (0usize, lay.sw, TRUSTED_BAR_H as usize, lay.sh)
+        }
+        WorkPaintRegion::Editor => (lay.left.x, lay.left.x1(), lay.left.y, lay.left.y1()),
+        WorkPaintRegion::Viewport => (lay.vp.x, lay.vp.x1(), lay.vp.y, lay.vp.y1()),
+        WorkPaintRegion::Shell => (lay.shell.x, lay.shell.x1(), lay.shell.y, lay.shell.y1()),
+        WorkPaintRegion::ShellPrompt => {
+            let sy0 = lay.shell.y + 34 + 14;
+            let rh = if lay.shell.h >= 420 { 28usize } else { 22usize };
+            let py = sy0 + rh * 10;
+            if py + GLYPH_H + 4 >= lay.shell.y1() {
+                return;
+            }
+            (lay.shell.x + 2, lay.shell.x1().saturating_sub(2), py, py + GLYPH_H + 2)
+        }
+    };
+    paint_workstation_rect(rt, lay, info, edit, shell_log, typed_cmd, rx0, rx1, y0, y1, r3_tile, r3_pixels, cursor);
     rt.flush_prod_fb();
 }
 
@@ -1184,7 +1191,12 @@ pub fn paint_cursor_move(
 ) {
     use app_foundation_v1::DirtyRectU16;
 
-    let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, info.layout);
+    let sw = rt.info().gop.h_res;
+    let sh = rt.info().gop.v_res;
+    let Some(geom) = compute_workspace_geom(info.layout, sw, sh) else {
+        return;
+    };
+    let lay = pane_layout_from_geom(sw, sh, geom);
     let top_u16 = TRUSTED_BAR_H as u16;
     let sw_u16 = (lay.sw.min(u16::MAX as usize)) as u16;
     let sh_u16 = (lay.sh.min(u16::MAX as usize)) as u16;
@@ -1229,147 +1241,5 @@ pub fn paint_cursor_move(
         );
         b += 1;
     }
-    rt.flush_prod_fb();
-}
-
-/// Fast partial repaint of ONLY the output pane.
-#[inline(never)]
-pub fn paint_viewport_pane(
-    rt: &ProdRuntime,
-    layout: LayoutPreset,
-    r3_tile: Option<&R3TileSurface>,
-    r3_pixels: Option<&[u64; R3_TILE_WORDS]>,
-    cursor: Option<(u16, u16)>,
-) {
-    let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, layout);
-    with_paint_strip(|strip| {
-        let mut y = lay.vp.y;
-        while y < lay.vp.y1() {
-            let mut x0 = lay.vp.x;
-            while x0 < lay.vp.x1() {
-                let n = (lay.vp.x1() - x0).min(STRIP_W);
-                fill_viewport_span(&mut strip[..n], x0, y, lay.vp, layout, r3_tile, r3_pixels);
-                overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
-                let _ = present_ws_strip_fmt(rt, x0 as u32, y as u32, &mut strip[..n]);
-                x0 += n;
-            }
-            y += 1;
-        }
-    });
-    rt.flush_prod_fb();
-}
-
-/// Fast partial repaint of ONLY the left editor pane.
-#[inline(never)]
-pub fn paint_editor_pane(
-    rt: &ProdRuntime,
-    layout: LayoutPreset,
-    focus: FocusPane,
-    edit: &EditBuf,
-    cursor: Option<(u16, u16)>,
-) {
-    let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, layout);
-    let mut ed_stat = [0u8; 56];
-    let ed_stat_len = build_editor_status(edit, focus, &mut ed_stat);
-
-    with_paint_strip(|strip| {
-        let mut y = lay.left.y;
-        while y < lay.left.y1() {
-            let mut x0 = lay.left.x;
-            while x0 < lay.left.x1() {
-                let n = (lay.left.x1() - x0).min(STRIP_W);
-                fill_editor_span(&mut strip[..n], x0, y, lay.left, focus, edit, &ed_stat[..ed_stat_len]);
-                overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
-                let _ = present_ws_strip_fmt(rt, x0 as u32, y as u32, &mut strip[..n]);
-                x0 += n;
-            }
-            y += 1;
-        }
-    });
-    rt.flush_prod_fb();
-}
-
-/// Fast partial repaint of ONLY the terminal pane.
-#[inline(never)]
-pub fn paint_shell_body(
-    rt: &ProdRuntime,
-    layout: LayoutPreset,
-    focus: FocusPane,
-    last_run_err: bool,
-    shell_log: &ShellLog,
-    typed_cmd: &[u8],
-    cursor: Option<(u16, u16)>,
-) {
-    let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, layout);
-
-    with_paint_strip(|strip| {
-        let mut y = lay.shell.y;
-        while y < lay.shell.y1() {
-            let mut x0 = lay.shell.x;
-            while x0 < lay.shell.x1() {
-                let n = (lay.shell.x1() - x0).min(STRIP_W);
-                fill_shell_span(&mut strip[..n], x0, y, lay.shell, focus, last_run_err, shell_log, typed_cmd);
-                overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
-                let _ = present_ws_strip_fmt(rt, x0 as u32, y as u32, &mut strip[..n]);
-                x0 += n;
-            }
-            y += 1;
-        }
-    });
-    rt.flush_prod_fb();
-}
-
-/// Fast partial repaint of ONLY the terminal live prompt row.
-#[inline(never)]
-pub fn paint_shell_prompt_line(
-    rt: &ProdRuntime,
-    layout: LayoutPreset,
-    typed_cmd: &[u8],
-    cursor: Option<(u16, u16)>,
-) {
-    let lay = compute_pane_layout_preset(rt.info().gop.h_res, rt.info().gop.v_res, layout);
-    let pal = STUDIO_PAL;
-    let hdr_h = 34usize;
-    let sy0 = lay.shell.y + hdr_h + 14;
-    let sx = lay.shell.x + 18;
-    let rh = if lay.shell.h >= 420 { 28usize } else { 22usize };
-    let py = sy0 + rh * 10;
-    if py + GLYPH_H + 4 >= lay.shell.y1() {
-        return;
-    }
-    let rx0 = lay.shell.x + 2;
-    let rx1 = lay.shell.x1() - 2;
-    let caret_x = sx + 100 + typed_cmd.len() * GLYPH_W + 2;
-
-    with_paint_strip(|strip| {
-        let mut y = py;
-        while y < py + GLYPH_H + 2 {
-            let mut x0 = rx0;
-            while x0 < rx1 {
-                let n = (rx1 - x0).min(STRIP_W);
-                let mut i = 0usize;
-                while i < n {
-                    strip[i] = pal.shell_bg;
-                    i += 1;
-                }
-                draw_text_into_strip(&mut strip[..n], x0, y, sx, py, b"createos> ", pal.accent);
-                draw_text_into_strip(&mut strip[..n], x0, y, sx + 100, py, typed_cmd, COL_IVORY);
-                if y >= py + 2 && y < py + GLYPH_H - 2 {
-                    let mut p = 0usize;
-                    while p < n {
-                        let px = x0 + p;
-                        if px >= caret_x && px < caret_x + 9 {
-                            strip[p] = pal.accent;
-                        }
-                        p += 1;
-                    }
-                }
-                overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
-                let _ = present_ws_strip_fmt(rt, x0 as u32, y as u32, &mut strip[..n]);
-                x0 += n;
-            }
-            y += 1;
-        }
-    });
     rt.flush_prod_fb();
 }

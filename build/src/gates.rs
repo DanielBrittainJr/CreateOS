@@ -5466,6 +5466,26 @@ fn verify_present_prod_rect_clipped_z3(
                         fresh(expr)
                     };
                     st.regs.insert(dr, Val::Bv(nv));
+                } else if let Some(inner) = src.trim().strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    let c = inner.replace(' ', "");
+                    if let Some((sc, reg)) = c.split_once('*') {
+                        let sh = match sc {
+                            "2" => 1u64,
+                            "4" => 2u64,
+                            "8" => 3u64,
+                            _ => return Err(format!("present_clip: bad lea scale `{ops}`")),
+                        };
+                        let (v1, _) = read_bv(&st.regs, reg)?;
+                        let expr = format!("(bvshl {v1} {})", bv64_lit(sh));
+                        let nv = if dw == 32 {
+                            fresh(format!("((_ zero_extend 32) ((_ extract 31 0) {expr}))"))
+                        } else {
+                            fresh(expr)
+                        };
+                        st.regs.insert(dr, Val::Bv(nv));
+                    } else {
+                        return Err(format!("present_clip: bad lea `{ops}`"));
+                    }
                 } else {
                     return Err(format!("present_clip: bad lea `{ops}`"));
                 }
@@ -5562,6 +5582,24 @@ fn verify_present_prod_rect_clipped_z3(
                 st.idx += 1;
                 work.push(st);
             }
+            "seta" | "setae" | "setb" | "setbe" => {
+                let (dr, dw) = canonical_reg64(ops).ok_or("present_clip: bad setcc")?;
+                if dw != 8 {
+                    return Err("present_clip: non-8 setcc".into());
+                }
+                let cl = st.cmp_l.clone().ok_or("present_clip: setcc no cmp_l")?;
+                let cr = st.cmp_r.clone().ok_or("present_clip: setcc no cmp_r")?;
+                let cond = match mnem.as_str() {
+                    "seta" => format!("(bvugt {cl} {cr})"),
+                    "setae" => format!("(bvuge {cl} {cr})"),
+                    "setb" => format!("(bvult {cl} {cr})"),
+                    _ => format!("(bvule {cl} {cr})"),
+                };
+                let nv = fresh(format!("(ite {cond} #x0000000000000001 #x0000000000000000)"));
+                st.regs.insert(dr, Val::Bv(nv));
+                st.idx += 1;
+                work.push(st);
+            }
             "or" => {
                 let (dst, src) = split_two_ops(ops)?;
                 let (dr, dw) = canonical_reg64(dst).ok_or("present_clip: bad or")?;
@@ -5578,7 +5616,29 @@ fn verify_present_prod_rect_clipped_z3(
                 st.idx += 1;
                 work.push(st);
             }
-            "ja" | "jbe" | "jb" | "je" | "jz" | "jne" | "jnz" => {
+            "cmova" | "cmovae" | "cmovb" | "cmovbe" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let (dr, dw) = canonical_reg64(dst).ok_or("present_clip: bad cmov dst")?;
+                let (lv, _) = read_bv(&st.regs, dst)?;
+                let (rv, _) = read_bv(&st.regs, src)?;
+                let cl = st.cmp_l.clone().ok_or("present_clip: cmov no cmp_l")?;
+                let cr = st.cmp_r.clone().ok_or("present_clip: cmov no cmp_r")?;
+                let cond = match mnem.as_str() {
+                    "cmova" => format!("(bvugt {cl} {cr})"),
+                    "cmovae" => format!("(bvuge {cl} {cr})"),
+                    "cmovb" => format!("(bvult {cl} {cr})"),
+                    _ => format!("(bvule {cl} {cr})"),
+                };
+                let nv = if dw == 32 {
+                    fresh(format!("((_ zero_extend 32) ((_ extract 31 0) (ite {cond} {rv} {lv})))"))
+                } else {
+                    fresh(format!("(ite {cond} {rv} {lv})"))
+                };
+                st.regs.insert(dr, Val::Bv(nv));
+                st.idx += 1;
+                work.push(st);
+            }
+            "ja" | "jbe" | "jb" | "jae" | "je" | "jz" | "jne" | "jnz" => {
                 let tgt = parse_branch_target_va(ops).ok_or("present_clip: bad jcc")?;
                 let &tidx = va_to_idx.get(&tgt).ok_or("present_clip: jcc outside fn")?;
                 let taken_cond = match mnem.as_str() {
@@ -5593,6 +5653,7 @@ fn verify_present_prod_rect_clipped_z3(
                         st.cmp_r.clone().ok_or("present_clip: jbe no cmp")?
                     ),
                     "jb" => st.cf.clone().ok_or("present_clip: jb without cf")?,
+                    "jae" => format!("(not {})", st.cf.clone().ok_or("present_clip: jae without cf")?),
                     "je" | "jz" => st.zf.clone().ok_or("present_clip: je without zf")?,
                     _ => format!("(not {})", st.zf.clone().ok_or("present_clip: jne without zf")?),
                 };
@@ -5690,12 +5751,13 @@ fn verify_present_prod_rect_clipped_z3(
       (bvule src_dom #x000000000000000f) \
       (bvule pix_fmt #x00000001) \
       (bvuge ppsl h_res) \
-      (bvuge h_res #x00000140) (bvule h_res #x00000f00) \
-      (bvuge v_res #x00000031) (bvule v_res #x00000870) \
+      (bvuge h_res #x00000100) (bvule h_res #x00004000) \
+      (bvuge v_res #x000000a0) (bvule v_res #x00004000) \
       (not (= fb_base #x0000000000000000)) \
       (= (bvand fb_base #x0000000000000007) #x0000000000000000) \
       (not (bvult (bvadd fb_base fb_size) fb_base)) \
       (bvule (bvshl (bvmul v64 p64) #x0000000000000002) fb_size) \
+      (bvule (bvshl (bvmul v64 p64) #x0000000000000002) #x0000000010000000) \
       (bvuge rect_y #x00000024) \
       (bvugt rect_w #x00000000) \
       (bvugt rect_h #x00000000) \
@@ -5722,8 +5784,9 @@ fn verify_present_prod_rect_clipped_z3(
 (declare-const rx Int) (declare-const ry Int) (declare-const rw Int) (declare-const rh Int)
 (declare-const dx Int) (declare-const dy Int)
 (assert (and
-  (<= 320 h) (<= h 3840) (<= 49 v) (<= v 2160) (<= h p) (< p 4294967296)
+  (<= 256 h) (<= h 16384) (<= 160 v) (<= v 16384) (<= h p) (< p 4294967296)
   (<= (* 4 (* v p)) fb_size)
+  (<= (* 4 (* v p)) 268435456)
   (<= 0 rx) (<= 36 ry) (< 0 rw) (< 0 rh)
   (<= (+ rx rw) h) (<= (+ ry rh) v)
   (<= 0 dx) (< dx rw) (<= 0 dy) (< dy rh)))
@@ -6261,7 +6324,7 @@ fn verify_execute_prod_revoke_barrier_z3(
             "push" | "pop" | "sub" | "add" | "mov" | "cmp" | "ja" | "shl" | "lea" | "xor"
             | "jmp" | "jmpq" | "je" | "jz" | "jne" | "jnz" | "jb" | "jbe" | "call" | "callq"
             | "inc" | "cmovne" | "cmovb" | "movzx" | "test" | "wrmsr" | "mfence" | "imul"
-            | "setne" | "setb" | "sete" | "and" | "or" | "sfence" | "ret" | "retq"
+            | "setne" | "setb" | "sete" | "seta" | "setae" | "setbe" | "and" | "or" | "sfence" | "ret" | "retq"
         ) {
             return Err(format!("Micro-asmrefine (execute_prod_revoke_barrier): rejected `{mnem} {ops}` at 0x{addr:x}"));
         }
@@ -6450,7 +6513,7 @@ fn verify_execute_prod_revoke_barrier_z3(
                         }
                     }
                 }
-                "inc" | "pop" | "setne" | "setb" | "sete" => {
+                "inc" | "pop" | "setne" | "setb" | "sete" | "seta" | "setae" | "setbe" => {
                     if let Some((dr, _)) = canonical_reg64(ops.trim()) {
                         invalidate_reg(dr, &mut regs, &mut dl_const, &mut rcx_const, &mut rax_const);
                     }
@@ -6799,7 +6862,7 @@ fn verify_execute_prod_super_l_lock_barrier_z3(
             mnem.as_str(),
             "push" | "pop" | "sub" | "add" | "mov" | "cmp" | "ja" | "jb" | "jbe" | "jae" | "je" | "jz"
             | "jne" | "jnz" | "jmp" | "jmpq" | "lea" | "shl" | "and" | "or" | "xor" | "test"
-            | "sete" | "setne" | "imul" | "inc" | "call" | "callq" | "wrmsr" | "mfence" | "sfence"
+            | "sete" | "setne" | "seta" | "setae" | "setb" | "setbe" | "imul" | "inc" | "call" | "callq" | "wrmsr" | "mfence" | "sfence"
             | "ret" | "retq"
         ) {
             return Err(format!(
@@ -6975,7 +7038,7 @@ fn verify_execute_prod_super_l_lock_barrier_z3(
     ));
     smt.push_str("(define-fun bar_bytes () (_ BitVec 64) (bvmul #x0000000000000090 ppsl))\n");
     smt.push_str("(define-fun write_off () (_ BitVec 64) (bvadd start_off (bvadd (bvmul (bvsub y y0) row_stride) (bvshl x #x0000000000000002))))\n");
-    smt.push_str("(define-fun geom_ok () Bool (and (bvugt ppsl #x0000000000000000) (bvule ppsl #x0000000000002000) (bvugt v_res #x0000000000000024) (bvule v_res #x0000000000001000) (bvuge y y0) (bvult y v_res) (bvult x ppsl)))\n");
+    smt.push_str("(define-fun geom_ok () Bool (and (bvugt ppsl #x0000000000000000) (bvule ppsl #x0000000000004000) (bvugt v_res #x0000000000000024) (bvule v_res #x0000000000004000) (bvuge y y0) (bvult y v_res) (bvult x ppsl)))\n");
     smt.push_str("(assert (or (not doms16_ok) (not (= y0 #x0000000000000024)) (and geom_ok (or (bvult write_off bar_bytes) (not (= start_off bar_bytes))))))\n(check-sat)\n");
     run_z3_unsat(z3_exe, &smt, "execute_prod_super_l_lock_barrier")?;
     Ok(exec_count)
@@ -7880,6 +7943,7 @@ fn verify_blit_gop_span_checked_z3(
     let mut saw_y_cmp = false;
     let mut fb_shl: Option<u64> = None;
     let mut saw_fb_size_cmp = false;
+    let mut vsize_cap: Option<u64> = None;
     let mut saw_xn_cmp = false;
     let mut saw_fb_write = false;
     let mut saw_ret = false;
@@ -7893,7 +7957,8 @@ fn verify_blit_gop_span_checked_z3(
         if !matches!(
             mnem.as_str(),
             "push" | "pop" | "mov" | "movabs" | "test" | "cmp" | "lea" | "and" | "or" | "xor"
-            | "add" | "imul" | "shl" | "inc" | "sete" | "setne" | "je" | "jz" | "jne" | "jnz"
+            | "add" | "imul" | "shl" | "inc" | "sete" | "setne" | "seta" | "setae" | "setb"
+            | "setbe" | "cmova" | "cmovae" | "cmovb" | "cmovbe" | "je" | "jz" | "jne" | "jnz"
             | "jb" | "jbe" | "ja" | "jae" | "jmp" | "ret" | "retq"
         ) {
             return Err(format!(
@@ -7939,8 +8004,27 @@ fn verify_blit_gop_span_checked_z3(
             if mnem == "shl" && compact.starts_with("rbx,") && fb_shl.is_none() {
                 fb_shl = parse_intel_imm(compact.trim_start_matches("rbx,")).map(|v| v as u64);
             }
-            if mnem == "cmp" && compact == "rbx,rcx" {
+            if mnem == "lea" && compact.ends_with("*rbx]") && fb_shl.is_none() {
+                if let Some((_, rhs)) = compact.split_once(",[") {
+                    if let Some((sc, _)) = rhs.split_once('*') {
+                        fb_shl = match sc {
+                            "2" => Some(1),
+                            "4" => Some(2),
+                            "8" => Some(3),
+                            _ => None,
+                        };
+                    }
+                }
+            }
+            if mnem == "cmp" && (compact == "rbx,rcx" || compact == "r14,rcx") {
                 saw_fb_size_cmp = true;
+            }
+            if mnem == "cmp" && compact.starts_with("rbx,") && vsize_cap.is_none() {
+                if let Some(v) = parse_intel_imm(compact.trim_start_matches("rbx,")) {
+                    let u = (v as u64) & 0xFFFF_FFFF;
+                    // Pixel cap (`0x4000000` = 64M pixels == 256 MiB) or direct byte cap (`0x10000000`)
+                    vsize_cap = Some(if u <= 0x0800_0000 { u.wrapping_shl(2) } else { u });
+                }
             }
             if mnem == "cmp" && compact == "rcx,rdi" {
                 saw_xn_cmp = true;
@@ -7949,7 +8033,7 @@ fn verify_blit_gop_span_checked_z3(
         if mnem == "mov" && compact.starts_with("dwordptr[") {
             if !(saw_n_zero && fmt_max.is_some() && saw_ppsl_cmp && h_cmp.is_some() && v_cmp.is_some()
                 && saw_fb_null && saw_fb_align && saw_fb_wrap && saw_y_cmp && fb_shl.is_some()
-                && saw_fb_size_cmp && saw_xn_cmp)
+                && saw_fb_size_cmp && vsize_cap.is_some() && saw_xn_cmp)
             {
                 return Err("blit_gop_span_checked: framebuffer write before full bounds checks".into());
             }
@@ -7969,6 +8053,7 @@ fn verify_blit_gop_span_checked_z3(
     let vs = v_sub.ok_or("blit_gop_span_checked: missing v_res sub")?;
     let vc = v_cmp.ok_or("blit_gop_span_checked: missing v_res cmp")?;
     let sh = fb_shl.ok_or("blit_gop_span_checked: missing bpp shift")?;
+    let vcap = vsize_cap.ok_or("blit_gop_span_checked: missing 256 MiB active vsize cap")?;
 
     let mut smt = String::new();
     smt.push_str("(set-logic QF_BV)\n");
@@ -7982,14 +8067,15 @@ fn verify_blit_gop_span_checked_z3(
         "(define-fun h_impl () Bool (bvuge (bvsub h_res #x{:08x}) #x{:08x}))\n",
         hs as u32, hc as u32,
     ));
-    smt.push_str("(define-fun h_spec () Bool (and (bvuge h_res #x00000140) (bvule h_res #x00000f00)))\n");
+    smt.push_str("(define-fun h_spec () Bool (and (bvuge h_res #x00000100) (bvule h_res #x00004000)))\n");
     smt.push_str(&format!(
         "(define-fun v_impl () Bool (bvuge (bvsub v_res #x{:08x}) #x{:08x}))\n",
         vs as u32, vc as u32,
     ));
-    smt.push_str("(define-fun v_spec () Bool (and (bvuge v_res #x00000031) (bvule v_res #x00000870)))\n");
+    smt.push_str("(define-fun v_spec () Bool (and (bvuge v_res #x000000a0) (bvule v_res #x00004000)))\n");
     smt.push_str(&format!("(define-fun fmt_ok () Bool (= {} #x0000000000000001))\n", bv64_lit(fm)));
     smt.push_str(&format!("(define-fun sh_ok () Bool (= {} #x0000000000000002))\n", bv64_lit(sh)));
+    smt.push_str(&format!("(define-fun vcap_ok () Bool (= {} #x0000000010000000))\n", bv64_lit(vcap)));
     smt.push_str("(define-fun h64 () (_ BitVec 64) ((_ zero_extend 32) h_res))\n");
     smt.push_str("(define-fun v64 () (_ BitVec 64) ((_ zero_extend 32) v_res))\n");
     smt.push_str("(define-fun p64 () (_ BitVec 64) ((_ zero_extend 32) ppsl))\n");
@@ -8005,21 +8091,22 @@ fn verify_blit_gop_span_checked_z3(
       (bvuge (bvadd fb_base fb_size) fb_base) \
       (bvult y v_res) \
       (bvule req_fb fb_size) \
+      (bvule req_fb #x0000000010000000) \
       (bvule pix_end req_fb) \
       (bvuge (bvadd x64 n) x64) \
       (bvule (bvadd x64 n) h64) \
       (bvult i n)))\n");
-    // Monotonic row/column + 46-bit overflow-free bound + fb_base non-wraparound:
-    //   y + 1 <= v_res <= 2160, x + i + 1 <= h_res <= ppsl,
-    //   (2160 * 0xFFFFFFFF) << 2 < 2^46 << 2^64,
-    //   and for every pix_end <= req_fb <= fb_size, fb_base + pix_end <= fb_base + fb_size!
+    // Monotonic row/column + 48-bit overflow-free bound + fb_base non-wraparound:
+    //   y + 1 <= v_res <= 16384, x + i + 1 <= h_res <= ppsl,
+    //   (16384 * 0xFFFFFFFF) << 2 < 2^48 << 2^64,
+    //   and for every pix_end <= req_fb <= min(fb_size, 256 MiB), fb_base + pix_end <= fb_base + fb_size!
     smt.push_str("(define-fun write_safe () Bool (and \
       (bvule (bvadd y64 #x0000000000000001) v64) \
       (bvule (bvadd (bvadd x64 i) #x0000000000000001) p64) \
-      (bvule (bvshl (bvmul #x0000000000000870 #x00000000ffffffff) #x0000000000000002) #x0000400000000000) \
+      (bvule (bvshl (bvmul #x0000000000004000 #x00000000ffffffff) #x0000000000000002) #x0001000000000000) \
       (bvuge (bvadd fb_base pix_end) fb_base) \
       (bvule (bvadd fb_base pix_end) (bvadd fb_base fb_size))))\n");
-    smt.push_str("(assert (or (not fmt_ok) (not sh_ok) (not (= h_impl h_spec)) (not (= v_impl v_spec)) (and admitted (not write_safe))))\n(check-sat)\n");
+    smt.push_str("(assert (or (not fmt_ok) (not sh_ok) (not vcap_ok) (not (= h_impl h_spec)) (not (= v_impl v_spec)) (and admitted (not write_safe))))\n(check-sat)\n");
     run_z3_unsat(z3_exe, &smt, "blit_gop_span_checked")?;
     Ok(exec_count)
 }

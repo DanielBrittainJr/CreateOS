@@ -735,6 +735,10 @@ pub(crate) unsafe fn fill_gop_rect(
     y1: usize,
     color: u32,
 ) {
+    if gop.pixel_format > 1 || x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let hw_col = if gop.pixel_format == 0 { color.swap_bytes() >> 8 } else { color };
     let w = gop.h_res as usize;
     let h = gop.v_res as usize;
     let pitch = gop.ppsl as usize;
@@ -746,7 +750,7 @@ pub(crate) unsafe fn fill_gop_rect(
         let row = fb.add(y * pitch);
         let mut x = x0;
         while x < xe {
-            ptr::write_volatile(row.add(x), color);
+            ptr::write_volatile(row.add(x), hw_col);
             x += 1;
         }
         y += 1;

@@ -451,6 +451,11 @@ pub(crate) unsafe fn stage_prod_domain(
 
 /// Executes one Ring-3 quantum of `regs` via `.kpti` `kpti_prod_run_user` (`iretq` -> `int 0x80` / trap).
 /// Issues `IBPB` (`wrmsr(0x49, 1)`) whenever switching to a different domain CR3 on IBPB-capable CPUs.
+#[inline(always)]
+pub(crate) unsafe fn invalidate_prod_last_user_cr3() {
+    ptr::write_volatile(ptr::addr_of_mut!(PROD_LAST_USER_CR3), 0);
+}
+
 #[inline(never)]
 pub(crate) unsafe fn run_prod_domain_once(
     regs: &mut ProdDomainRegs,
@@ -461,7 +466,7 @@ pub(crate) unsafe fn run_prod_domain_once(
         fatal_halt("FATAL: run_prod_domain_once invalid domain\n");
     }
     let last_cr3 = ptr::read_volatile(ptr::addr_of!(PROD_LAST_USER_CR3));
-    if last_cr3 != 0 && last_cr3 != regs.ctx.user_cr3 && has_ibrs_ibpb {
+    if last_cr3 != regs.ctx.user_cr3 && has_ibrs_ibpb {
         wrmsr(0x49, 1);
     }
     ptr::write_volatile(ptr::addr_of_mut!(PROD_LAST_USER_CR3), regs.ctx.user_cr3);
@@ -517,7 +522,7 @@ pub(crate) unsafe fn run_prod_domain_with_deadline(
     } else {
         lapic_write(0x380, 0);
     }
-    if regs.ctx.trap_vec >= 32 && regs.ctx.trap_vec != 255 {
+    if regs.ctx.trap_vec >= 32 && regs.ctx.trap_vec != 0x80 && regs.ctx.trap_vec != 255 {
         lapic_eoi_now();
     }
 }

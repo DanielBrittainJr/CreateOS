@@ -21,10 +21,12 @@
 //!     and are wiped by `scrub_vault_session_secrets()` on logout, `Super+L`, reboot, panic, or fatal halt.
 #![forbid(unsafe_code)]
 
-use aead_chacha20::{aead_decrypt_in_place, aead_encrypt_in_place};
+use aead_chacha20::{
+    aead_encrypt_in_place, chacha20_xor_in_place, compute_aead_tag, MAX_AEAD_LEN,
+};
 use kernel_hal::cpu::{clflush_slice, rdtsc_serialized};
 use kernel_hal::secret::{
-    explicit_zero_option, explicit_zero_slice, hal_scrub_stack_below, take_boot_rng_seed,
+    ct_eq_16, explicit_zero_option, explicit_zero_slice, hal_scrub_stack_below, take_boot_rng_seed,
     SecretLease,
 };
 use kernel_hal::types::ProdRuntime;
@@ -385,18 +387,55 @@ fn vault_next_rand16(domain: u8, extra: u64) -> [u8; 16] {
         explicit_zero_slice(&mut out32);
         explicit_zero_slice(&mut next_pool);
     });
+    hal_scrub_stack_below();
     out16
 }
 
-/// Volatile-zeroes + CLFLUSHes active session vault subkeys and the entropy pool.
-/// Called on logout, `Super+L`, and clean reboot.
+/// Branchless Z3-proved AEAD open (`kernel_hal::secret::ct_eq_16` — 18 insns, 0 branches)
+/// with immediate volatile zeroing + stack scrub so LLVM cannot re-introduce short-circuit
+/// Poly1305 tag branches or dead-store-eliminate `otk`/`block0`/`ks[64]`.
+#[inline(never)]
+fn vault_aead_open_ct(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    buf: &mut [u8],
+    tag: &[u8; 16],
+) -> bool {
+    if aad.len() > MAX_AEAD_LEN || buf.len() > MAX_AEAD_LEN {
+        explicit_zero_slice(buf);
+        return false;
+    }
+    let mut expected = compute_aead_tag(key, nonce, aad, buf);
+    let tag_ok = ct_eq_16(&expected, tag);
+    explicit_zero_slice(&mut expected);
+    if !tag_ok {
+        explicit_zero_slice(buf);
+        hal_scrub_stack_below();
+        return false;
+    }
+    let ok = chacha20_xor_in_place(key, 1, nonce, buf);
+    if !ok {
+        explicit_zero_slice(buf);
+    }
+    hal_scrub_stack_below();
+    ok
+}
+
+/// Volatile-zeroes active session vault subkeys + directory list and irreversibly forward-ratchets
+/// `VAULT_ENTROPY_POOL` (destroying pre-lock entropy while keeping post-relock SIV entropy strong).
+/// Called on logout, failed auth, and `Super+L`. Full zero-flush runs in `fatal_scrub_vault_secrets`.
 #[inline(never)]
 pub fn scrub_vault_session_secrets() {
     PROD_VAULT_SECRETS.with(|slot| {
         explicit_zero_option(slot);
     });
+    PROD_VAULT_LIST.with(|slot| {
+        explicit_zero_option(slot);
+    });
+    let mut discard = vault_next_rand16(0xEE, 0x5055_5247_454C_4F43);
+    explicit_zero_slice(&mut discard);
     VAULT_ENTROPY_POOL.with(|pool| {
-        explicit_zero_slice(pool);
         clflush_slice(pool);
     });
     hal_scrub_stack_below();
@@ -503,7 +542,7 @@ fn decrypt_page_siv(
         payload_len: 4096,
     });
     let mut k_page = derive_page_key_from_siv_v3(&sec.k_enc, siv);
-    let ok = aead_decrypt_in_place(&k_page, &ZERO_NONCE, &aad, page, tag);
+    let ok = vault_aead_open_ct(&k_page, &ZERO_NONCE, &aad, page, tag);
     explicit_zero_slice(&mut k_page);
     hal_scrub_stack_below();
     ok
@@ -799,7 +838,7 @@ fn unlock_or_enroll_vault_inner(
             let keyslot_aad = encode_keyslot_aad(ks.vault_id);
             let mut kek_wrap_key = derive_page_key_from_siv_v3(&kek, &ks.wrap_siv);
             let mut mk = ks.wrapped_mk;
-            let unwrapped = aead_decrypt_in_place(&kek_wrap_key, &ZERO_NONCE, &keyslot_aad, &mut mk, &ks.wrap_tag);
+            let unwrapped = vault_aead_open_ct(&kek_wrap_key, &ZERO_NONCE, &keyslot_aad, &mut mk, &ks.wrap_tag);
             explicit_zero_slice(&mut kek);
             explicit_zero_slice(&mut kek_wrap_key);
             if !unwrapped {
@@ -883,6 +922,7 @@ fn unlock_or_enroll_vault_inner(
             explicit_zero_slice(&mut kek_wrap_key);
             explicit_zero_slice(&mut mk_hash);
             explicit_zero_slice(&mut rand16);
+            hal_scrub_stack_below();
 
             let Some(wrap_tag) = wrap_tag_opt else {
                 explicit_zero_slice(&mut mk);
@@ -1098,6 +1138,7 @@ pub fn with_vault_list_files<R>(
             map_sess_res(sess_res)
         })
     });
+    hal_scrub_stack_below();
     fill_res?;
     PROD_VAULT_LIST.with(|slot| match slot.as_ref() {
         Some(out) => Ok(f(out)),

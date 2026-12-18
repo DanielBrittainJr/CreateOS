@@ -280,6 +280,7 @@ pub(crate) fn hal_run_fatal_scrub_hook() {
     let src = BOOT_RNG_SEED.bytes.get().cast::<u8>();
     BOOT_RNG_VALID.store(false, Ordering::Release);
     hal_zero_and_clflush_raw(src, 32);
+    crate::types::PROD_SESSION_KBD.fatal_zero_raw();
     if ARGON2_SLAB_DIRTY.load(Ordering::Acquire) {
         hal_scrub_argon2_64m_slab_force();
     }

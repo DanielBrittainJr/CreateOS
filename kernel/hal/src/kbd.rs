@@ -389,6 +389,16 @@ impl Keyboard {
         self.studio_f5 = false;
         self.lock_req = false;
         self.sas_xray_req = false;
+        self.key_makes = 0;
+        self.released = 0;
+        self.mod_makes = 0;
+        self.ring_dropped = 0;
+        unsafe {
+            crate::cpu::clflush_slice(core::slice::from_raw_parts(
+                self as *const Self as *const u8,
+                core::mem::size_of::<Self>(),
+            ));
+        }
     }
 
     /// (Theorem R4) Scrub & drain ALL software key/AUX rings, `RDTSC` timing history,
@@ -400,7 +410,7 @@ impl Keyboard {
         if self.stage != Stage::Absent {
             Self::drain_aux_bounded((hz / 100).max(1), false);
         }
-        self.ring.pop().is_none() && (self.stage == Stage::Absent || (status() & 1) == 0 || status() == 0xff)
+        self.stage == Stage::Absent || (status() & 1) == 0 || status() == 0xff
     }
 
     // Return true only for a fresh make, including a modifier. This shadow
@@ -514,9 +524,14 @@ impl Keyboard {
 
     pub fn pop(&mut self) -> Option<(KeyEvent, u64, u64)> {
         let event = self.ring.pop()?;
-        let stamp = self.timestamps[self.head];
-        let smi = self.smi[self.head];
-        self.head = (self.head + 1) % CAP;
+        let idx = self.head;
+        let stamp = self.timestamps[idx];
+        let smi = self.smi[idx];
+        unsafe {
+            core::ptr::write_volatile(&mut self.timestamps[idx], 0);
+            core::ptr::write_volatile(&mut self.smi[idx], 0);
+        }
+        self.head = (idx.wrapping_add(1)) & (CAP - 1);
         Some((event, stamp, smi))
     }
 }

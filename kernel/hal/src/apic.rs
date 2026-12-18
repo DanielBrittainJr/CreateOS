@@ -232,7 +232,7 @@ pub(crate) unsafe fn wait_until_beat_target(
             lapic_write(0x380, apic_cnt);
         }
         while ptr::read_volatile(ptr::addr_of!(BEAT_FIRED)) == 0 {
-            asm!("sti", "hlt", "cli", options(nomem, nostack));
+            asm!("sti", "hlt", "cli", options(nostack));
         }
         while clock.observe(rdtsc()) < target {
             cpu_pause();

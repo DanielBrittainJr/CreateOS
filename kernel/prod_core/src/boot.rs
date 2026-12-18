@@ -97,6 +97,8 @@ static PROD_R3_TILE: KCell<crate::r3_disp_v2::R3TileSurface> = KCell::new();
 static PROD_R3_PIXELS: StaticU64Buf<{ crate::r3_disp_v2::R3_TILE_WORDS }> = StaticU64Buf::new();
 static PROD_R3_SAMPLES: KCell<[i64; 32]> = KCell::new();
 static PROD_SHELL_LOG: KCell<crate::surface_v2::ShellLog> = KCell::new();
+static PROD_LOCK_STORM: KCell<crate::lock_storm_v2::LockStormState> = KCell::new();
+static PROD_STORM_PREV: StaticU64Buf<{ crate::lock_storm_v2::MAX_CELLS }> = StaticU64Buf::new();
 
 /// Ring-3 machine code for `Dom 2` (`PART_LOCK_ART`, `Membrane 1`, `r8 = PROD_DATA_VA`):
 ///   mov dword ptr [r8 + 64], 0x00243C58   // LockArt ambient tile pixel
@@ -1491,6 +1493,8 @@ fn prod_fatal_scrub_all() {
     PROD_EDIT_BUF.fatal_zero_raw();
     PROD_JIT_SCRATCH.fatal_zero_raw();
     PROD_SHELL_LOG.fatal_zero_raw();
+    PROD_R3_PIXELS.fatal_zero_raw();
+    PROD_R3_SAMPLES.fatal_zero_raw();
 }
 
 #[inline(never)]
@@ -2453,14 +2457,58 @@ impl SessionCtx {
     fn make_lock_info(
         &self,
         trep: &kernel_hal::tpm2::Tpm2AemReport,
-        pass_len: u8,
     ) -> crate::surface_v2::LockViewInfo {
         crate::surface_v2::LockViewInfo {
             tpm_aem_verified: trep.aem_verified,
-            pass_len,
             banner: self.lock_banner,
         }
     }
+}
+
+#[inline(never)]
+fn start_lock_storm_boot(
+    rt: &ProdRuntime,
+    linfo: crate::surface_v2::LockViewInfo,
+    seed: u32,
+) {
+    PROD_LOCK_STORM.init_if_none_from_static(&crate::lock_storm_v2::EMPTY_LOCK_STORM_OPT);
+    PROD_LOCK_STORM.with(|slot| {
+        if let Some(storm) = slot.as_mut() {
+            PROD_STORM_PREV.with(|prev| {
+                crate::lock_storm_v2::start_storm_boot_screen(rt, storm, prev, linfo, seed);
+            });
+        }
+    });
+}
+
+#[inline(never)]
+fn paint_lock_storm_relock(
+    rt: &ProdRuntime,
+    linfo: crate::surface_v2::LockViewInfo,
+    seed: u32,
+) {
+    PROD_LOCK_STORM.init_if_none_from_static(&crate::lock_storm_v2::EMPTY_LOCK_STORM_OPT);
+    PROD_LOCK_STORM.with(|slot| {
+        if let Some(storm) = slot.as_mut() {
+            PROD_STORM_PREV.with(|prev| {
+                crate::lock_storm_v2::paint_storm_relock_screen(rt, storm, prev, linfo, seed);
+            });
+        }
+    });
+}
+
+#[inline(never)]
+fn tick_lock_storm_frame(rt: &ProdRuntime) {
+    let sw = rt.info().gop.h_res;
+    let sh = rt.info().gop.v_res;
+    PROD_LOCK_STORM.with(|slot| {
+        if let Some(storm) = slot.as_mut() {
+            storm.step_frame(sw, sh);
+            PROD_STORM_PREV.with(|prev| {
+                storm.render_dirty_cells(rt, prev, false);
+            });
+        }
+    });
 }
 
 #[inline(never)]
@@ -2478,28 +2526,29 @@ fn perform_session_lock_barrier(
     ctx.layout = LayoutPreset::Balanced;
     ctx.comp_health = CompositorHealthState::new_healthy();
     lease.scrub_now();
+    rt.scrub_prod_session_kbd();
     ctx.clear_cmd_buf();
     crate::vault_fs_v2::scrub_vault_session_secrets();
     scrub_prod_editor_and_jit(rt);
     ctx.focus = crate::surface_v2::FocusPane::WorkShell;
     ctx.last_run_err = false;
     let gen_now = sess.session_gen();
-    let receipt = match rt.execute_prod_super_l_lock_barrier(gen_now, WORKSPACE_WIPE_COLOR) {
+    let receipt = match rt.execute_prod_super_l_lock_barrier(gen_now, crate::surface_v2::COL_LOCK_BG) {
         Some(r) => r,
         None => halt_with_fatal("FATAL: live Super+L hardware lock barrier failed\n"),
     };
     if sess.on_physical_super_l(origin, receipt) {
         ctx.lock_banner = crate::surface_v2::LockBanner::RelockedSuperL;
-        let linfo = ctx.make_lock_info(trep, 0);
-        crate::surface_v2::paint_lock_screen(rt, linfo);
+        let linfo = ctx.make_lock_info(trep);
+        paint_lock_storm_relock(rt, linfo, sess.session_gen() as u32);
         log_str("PROD_SESSION: SUPER_L_RELOCKED gen=");
         log_dec(sess.session_gen());
         log_str("\n");
+    } else if !sess.workspace_visible() {
+        let linfo = ctx.make_lock_info(trep);
+        paint_lock_storm_relock(rt, linfo, sess.session_gen() as u32);
     } else {
-        // In SealedHalt, the workspace was already wiped by the barrier; repaint the
-        // sealed lock screen so Super+L never leaves a blank unrepainted display.
-        let linfo = ctx.make_lock_info(trep, 0);
-        crate::surface_v2::paint_lock_screen(rt, linfo);
+        halt_with_fatal("FATAL: Super+L lock transition refused while unlocked\n");
     }
 }
 
@@ -2515,7 +2564,7 @@ fn perform_session_clean_reboot(
     lease.scrub_now();
     drop(lease);
     ctx.clear_cmd_buf();
-    crate::vault_fs_v2::scrub_vault_session_secrets();
+    crate::vault_fs_v2::fatal_scrub_vault_secrets();
     scrub_prod_editor_and_jit(rt);
     hal_scrub_all_secret_cells();
     rt.drain_and_restore_prod_keyboard();
@@ -2887,13 +2936,13 @@ fn handle_workshell_enter(
 /// hardware `Super+L` barrier relock, and clean `Ctrl+Alt+Del` shutdown.
 #[inline(never)]
 fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2AemReport) -> ! {
-    use crate::surface_v2::{
-        paint_lock_prompt, paint_lock_welcome_typewriter, paint_shell_prompt_line, FocusPane,
-        LockBanner,
-    };
+    use crate::lock_storm_v2::paint_storm_prompt;
+    use crate::surface_v2::{paint_shell_prompt_line, FocusPane, LockBanner};
 
     let sw = rt.info().gop.h_res;
     let sh = rt.info().gop.v_res;
+    let is_hyp = rt.info().features.is_hypervisor;
+    let frame_ticks = (rt.timer_report().tsc_hz / 30).max(1);
     let mut sess = match ProdSessionState::new_locked(sw, sh, 2) {
         Some(s) => s,
         None => halt_with_fatal("FATAL: ProdSessionState::new_locked failed\n"),
@@ -2919,19 +2968,21 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
         comp_health: CompositorHealthState::new_healthy(),
     };
 
-    let init_linfo = ctx.make_lock_info(trep, 0);
-    paint_lock_welcome_typewriter(rt, init_linfo);
+    let init_linfo = ctx.make_lock_info(trep);
+    start_lock_storm_boot(rt, init_linfo, 0x8B01_C4E5);
     rt.start_prod_session_keyboard();
     log_str("PROD_SESSION: LOGIN_READY gen=");
     log_dec(sess.session_gen());
     log_str("\n");
 
     let ws_rect = DisplayRect { x: 24, y: 48, w: 200, h: 120 };
+    let mut last_storm_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
 
     loop {
         let poll = rt.poll_prod_session_keyboard();
         if let Some(origin) = poll.lock_origin {
             perform_session_lock_barrier(rt, trep, &mut sess, &mut lease, &mut ctx, origin);
+            last_storm_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
         }
         if let Some(origin) = poll.reboot_origin {
             if sess.on_reboot_chord(origin) {
@@ -2944,20 +2995,17 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
         if let Some((origin, kev)) = poll.key {
             match sess.on_key_event(origin, kev) {
                 SessionUiAction::AppendPassByte(ch) => {
+                    // Blind zero-feedback password entry: zero screen writes, zero dots, zero keystroke visuals!
                     let _ = lease.push_byte(ch);
-                    ctx.lock_banner = LockBanner::Ready;
-                    let linfo = ctx.make_lock_info(trep, sess.pass_len());
-                    paint_lock_prompt(rt, linfo);
                 }
                 SessionUiAction::PopPassByte => {
+                    // Blind zero-feedback backspace: zero screen writes, zero keystroke visuals!
                     let _ = lease.pop_byte();
-                    let linfo = ctx.make_lock_info(trep, sess.pass_len());
-                    paint_lock_prompt(rt, linfo);
                 }
                 SessionUiAction::VerifyPassphrase => {
                     ctx.lock_banner = LockBanner::Unlocking;
-                    let ulinfo = ctx.make_lock_info(trep, sess.pass_len());
-                    paint_lock_prompt(rt, ulinfo);
+                    let ulinfo = ctx.make_lock_info(trep);
+                    paint_storm_prompt(rt, ulinfo);
 
                     let t_kdf0 = kernel_hal::cpu::rdtsc_serialized().raw();
                     let unlock_res = crate::vault_fs_v2::unlock_or_enroll_vault(
@@ -2971,13 +3019,18 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                         let khz = hz / 1_000;
                         if khz > 0 { t_kdf1.wrapping_sub(t_kdf0) / khz } else { 0 }
                     };
-                    let ok = !matches!(unlock_res, crate::vault_fs_v2::VaultUnlockResult::AuthRejected);
+                    let ok = matches!(
+                        unlock_res,
+                        crate::vault_fs_v2::VaultUnlockResult::UnlockedFromKeyslot { .. }
+                            | crate::vault_fs_v2::VaultUnlockResult::UnlockedFreshEnroll
+                    );
                     if ok {
                         log_str("PROD_KDF_64M: OK m_kib=65536 t=3 p=4 ms=");
-                        log_dec(kdf_ms);
+                        log_dec(if is_hyp { kdf_ms } else { 0 });
                         log_str("\n");
                     }
                     lease.scrub_now();
+                    rt.scrub_prod_session_kbd();
                     match sess.on_auth_result(ok) {
                         SessionUiAction::EnterUnlockedStudio => {
                             ctx.lock_banner = LockBanner::Ready;
@@ -3019,8 +3072,8 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                         SessionUiAction::ShowAuthReject => {
                             crate::vault_fs_v2::scrub_vault_session_secrets();
                             ctx.lock_banner = LockBanner::WrongPass(sess.failed_attempts());
-                            let linfo = ctx.make_lock_info(trep, 0);
-                            paint_lock_prompt(rt, linfo);
+                            let linfo = ctx.make_lock_info(trep);
+                            paint_storm_prompt(rt, linfo);
                             log_str("PROD_SESSION: AUTH_REJECT fails=");
                             log_dec(sess.failed_attempts() as u64);
                             log_str("\n");
@@ -3031,8 +3084,8 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             crate::vault_fs_v2::scrub_vault_session_secrets();
                             hal_scrub_all_secret_cells();
                             ctx.lock_banner = LockBanner::SealedHalt;
-                            let linfo = ctx.make_lock_info(trep, 0);
-                            paint_lock_prompt(rt, linfo);
+                            let linfo = ctx.make_lock_info(trep);
+                            paint_storm_prompt(rt, linfo);
                             log_str("PROD_SESSION: SEALED_HALT\n");
                         }
                         _ => {}
@@ -3102,6 +3155,13 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                     log_str("\n");
                 }
                 _ => {}
+            }
+        }
+        if !is_hyp && !sess.workspace_visible() {
+            let now_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
+            if now_tsc.wrapping_sub(last_storm_tsc) >= frame_ticks {
+                last_storm_tsc = now_tsc;
+                tick_lock_storm_frame(rt);
             }
         }
         pause_spin();

@@ -412,8 +412,8 @@ pub fn admit_ring3_rect(
             && client_rect.h > 0u16
             && match mode {
                 LockVisMode::Unlocked =>
-                    direct_fullscreen
-                    || rects_disjoint(client_rect, ScreenRect { x: 0, y: 0, w: sw, h: TRUSTED_BAR_H }),
+                    !direct_fullscreen
+                    && rects_disjoint(client_rect, ScreenRect { x: 0, y: 0, w: sw, h: TRUSTED_BAR_H }),
                 LockVisMode::Locked | LockVisMode::XRay =>
                     !direct_fullscreen
                     && rects_disjoint(client_rect, ScreenRect { x: 0, y: 0, w: sw, h: TRUSTED_BAR_H })
@@ -434,15 +434,15 @@ pub fn admit_ring3_rect(
     let by1 = bar.h as u32;
     let disj_bar = cx1 <= 0 || bx1 <= cx0 || cy1 <= 0 || by1 <= cy0;
 
+    if direct_fullscreen {
+        return false;
+    }
     let is_unlocked = match mode {
         LockVisMode::Unlocked => true,
         _ => false,
     };
     if is_unlocked {
-        return direct_fullscreen || disj_bar;
-    }
-    if direct_fullscreen {
-        return false;
+        return disj_bar;
     }
 
     let ax0 = auth_overlay.x as u32;

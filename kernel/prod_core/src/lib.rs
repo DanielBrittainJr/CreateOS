@@ -47,6 +47,7 @@ extern crate vtd_nvme_rw;
 pub mod boot;
 pub mod edit_buf_v2;
 pub mod glyphs_v2;
+pub mod lock_storm_v2;
 pub mod nvme_probe;
 pub mod r3_disp_v2;
 pub mod r3_jit_v2;

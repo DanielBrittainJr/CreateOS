@@ -227,12 +227,15 @@ impl KeyRing {
         proof { use_type_invariant(&*self); }
         if self.len == 0 { return None; }
         let ev = self.buf[self.head];
-        assert(self.head%64 == self.head);
+        let old_head = self.head;
+        self.buf[old_head] = KeyEvent { code: 0, ascii: 0, mods: 0, extended: false };
+        assert(old_head % 64 == old_head);
         self.head = (self.head + 1) % CAP;
         self.len -= 1;
         assert forall|i:int| 0 <= i < self.len implies
             #[trigger] self.view()[i] == old(self).view()[i+1] by {
             assert((self.head+i)%64 == (old(self).head+i+1)%64);
+            assert((self.head+i)%64 != old_head);
         }
         assert(self.view() =~= old(self).view().skip(1));
         Some(ev)

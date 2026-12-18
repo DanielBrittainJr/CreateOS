@@ -605,7 +605,7 @@ pub(crate) unsafe fn read_cr0() -> u64 {
 
 #[inline(always)]
 pub(crate) unsafe fn write_cr0(v: u64) {
-    asm!("mov cr0, {}", in(reg) v, options(nomem, nostack));
+    asm!("mov cr0, {}", in(reg) v, options(nostack));
 }
 
 #[inline(always)]
@@ -636,14 +636,14 @@ pub(crate) unsafe fn read_cr4() -> u64 {
 
 #[inline(always)]
 pub(crate) unsafe fn write_cr4(v: u64) {
-    asm!("mov cr4, {}", in(reg) v, options(nomem, nostack));
+    asm!("mov cr4, {}", in(reg) v, options(nostack));
 }
 
 #[inline(never)]
 pub(crate) unsafe fn write_xcr0(xcr: u32, val: u64) {
     let lo = val as u32;
     let hi = (val >> 32) as u32;
-    asm!("xsetbv", in("ecx") xcr, in("eax") lo, in("edx") hi, options(nomem, nostack));
+    asm!("xsetbv", in("ecx") xcr, in("eax") lo, in("edx") hi, options(nostack));
 }
 
 #[inline(always)]
@@ -670,7 +670,7 @@ pub(crate) unsafe fn wrmsr(msr: u32, val: u64) {
         in("ecx") msr,
         in("eax") val as u32,
         in("edx") (val >> 32) as u32,
-        options(nomem, nostack, preserves_flags)
+        options(nostack, preserves_flags)
     );
 }
 
@@ -704,18 +704,22 @@ pub(crate) unsafe fn cpu_pause() {
 }
 #[inline(always)]
 pub(crate) unsafe fn drain_irr_pulse() {
-    asm!("sti", "nop", "cli", options(nomem, nostack));
+    asm!("sti", "nop", "cli", options(nostack));
 }
 #[inline(always)]
 pub(crate) unsafe fn clflush_line(addr: u64) {
     asm!("clflush [{}]", in(reg) addr, options(nostack, preserves_flags));
 }
 pub(crate) unsafe fn clflush_range(start: u64, len: usize) {
+    if len == 0 {
+        return;
+    }
     let mut off = 0usize;
     while off < len {
         clflush_line(start.wrapping_add(off as u64));
         off = off.wrapping_add(64);
     }
+    clflush_line(start.wrapping_add((len - 1) as u64));
     mfence();
 }
 

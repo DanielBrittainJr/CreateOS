@@ -7212,7 +7212,6 @@ fn verify_run_prod_domain_once_z3(
     let mut saw_kpti_jmp = false;
     let mut saw_fatal_call = false;
     let mut saw_ud2 = false;
-    let mut saw_nonzero_test = false;
     let mut saw_diff_cmp = false;
 
     for &(addr, ref mnem, ref ops_raw) in insns {
@@ -7237,13 +7236,15 @@ fn verify_run_prod_domain_once_z3(
         if mnem == "ja" && dom_max_imm.is_some() {
             saw_ja = true;
         }
-        if mnem == "mov" && compact.starts_with("rax,qwordptr[rip+") {
+        if mnem == "mov" && compact.contains(",qwordptr[rip+") {
             saw_last_cr3_load = true;
         }
-        if mnem == "test" && compact == "rax,rax" {
-            saw_nonzero_test = true;
-        }
-        if mnem == "cmp" && (compact == "rax,r10" || compact == "r10,rax") {
+        if mnem == "cmp"
+            && (compact == "rax,r10"
+                || compact == "r10,rax"
+                || compact == "rdx,rax"
+                || compact == "rax,rdx")
+        {
             saw_diff_cmp = true;
         }
         if mnem == "mov" && compact.starts_with("ecx,") && !saw_wrmsr {
@@ -7261,7 +7262,10 @@ fn verify_run_prod_domain_once_z3(
             }
             saw_wrmsr = true;
         }
-        if mnem == "mov" && compact.starts_with("qwordptr[rip+") && compact.ends_with(",r10") {
+        if mnem == "mov"
+            && compact.starts_with("qwordptr[rip+")
+            && (compact.ends_with(",r10") || compact.ends_with(",rax"))
+        {
             saw_last_cr3_store = true;
         }
         if mnem == "mov" && compact == "qwordptr[rcx+0x28],rax" {
@@ -7289,11 +7293,11 @@ fn verify_run_prod_domain_once_z3(
         }
     }
 
-    if !saw_ja || !saw_last_cr3_load || !saw_nonzero_test || !saw_diff_cmp || !saw_wrmsr
+    if !saw_ja || !saw_last_cr3_load || !saw_diff_cmp || !saw_wrmsr
         || !saw_last_cr3_store || !saw_do_verw_store || !saw_kpti_jmp || !saw_fatal_call || !saw_ud2
     {
         return Err(format!(
-            "run_prod_domain_once: incomplete guard sequence (ja={saw_ja} load={saw_last_cr3_load} nz={saw_nonzero_test} diff={saw_diff_cmp} wrmsr={saw_wrmsr} st={saw_last_cr3_store} verw={saw_do_verw_store} jmp={saw_kpti_jmp} fatal={saw_fatal_call} ud2={saw_ud2})"
+            "run_prod_domain_once: incomplete guard sequence (ja={saw_ja} load={saw_last_cr3_load} diff={saw_diff_cmp} wrmsr={saw_wrmsr} st={saw_last_cr3_store} verw={saw_do_verw_store} jmp={saw_kpti_jmp} fatal={saw_fatal_call} ud2={saw_ud2})"
         ));
     }
 

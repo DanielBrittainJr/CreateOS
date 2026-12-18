@@ -1204,16 +1204,33 @@ impl ProdRuntime {
         });
     }
 
-    pub fn drain_and_restore_prod_keyboard(&self) {
+    #[inline(never)]
+    fn prod_kbd_drain_impl(&self, restore: bool) {
         let hz = self.timer_report().tsc_hz;
         PROD_SESSION_KBD.with(|cell| {
             if let Some(kbd) = cell.as_mut() {
-                kbd.disable_aux_studio(hz);
+                if restore {
+                    kbd.disable_aux_studio(hz);
+                }
                 let _ = kbd.drain_queues(hz);
-                kbd.scrub_secrets();
-                kbd.restore();
+                if restore {
+                    kbd.restore();
+                }
             }
         });
+        unsafe {
+            crate::prod_kpti::invalidate_prod_last_user_cr3();
+        }
+    }
+
+    #[inline(always)]
+    pub fn scrub_prod_session_kbd(&self) {
+        self.prod_kbd_drain_impl(false);
+    }
+
+    #[inline(always)]
+    pub fn drain_and_restore_prod_keyboard(&self) {
+        self.prod_kbd_drain_impl(true);
     }
 
     #[inline(always)]
@@ -2918,7 +2935,7 @@ struct ShadowBackbuf {
 }
 
 static SHADOW_FB: crate::KCell<ShadowBackbuf> = crate::KCell::new();
-static PROD_SESSION_KBD: crate::KCell<crate::kbd::Keyboard> = crate::KCell::new();
+pub(crate) static PROD_SESSION_KBD: crate::KCell<crate::kbd::Keyboard> = crate::KCell::new();
 
 #[derive(Copy, Clone)]
 pub struct ProdSessionKbdPoll {

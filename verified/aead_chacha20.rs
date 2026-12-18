@@ -916,7 +916,7 @@ impl Poly1305State {
     }
 }
 
-fn compute_aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> (tag: [u8; 16]) {
+pub fn compute_aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> (tag: [u8; 16]) {
     let mut block0 = chacha20_block(key, 0u32, nonce);
     let mut otk: [u8; 32] = [0u8; 32];
     let mut i: usize = 0;

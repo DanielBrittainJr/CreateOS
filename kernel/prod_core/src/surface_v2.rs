@@ -70,8 +70,8 @@ const CURSOR_FILL: [u16; CURSOR_H] = [
     0b0000_0000_0000,
 ];
 
-// Core matte dark palette (single consistent surface across top strip, boot terminal, and workspace).
-pub const COL_LOCK_BG: u32 = 0x000A_0D12;
+// Core pure-black lock canvas + matte dark unlocked workspace palette.
+pub const COL_LOCK_BG: u32 = 0x0000_0000;
 pub const COL_BADGE_AMBER: u32 = 0x00D8_962E;
 pub const COL_BADGE_EMERALD: u32 = 0x0022_C58B;
 pub const COL_REJECT_BG: u32 = 0x00D8_4A4A;
@@ -100,7 +100,7 @@ pub struct StudioPalette {
 }
 
 pub const STUDIO_PAL: StudioPalette = StudioPalette {
-    work_bg: COL_LOCK_BG,
+    work_bg: 0x000A_0D12,
     pane_bg: 0x000F_131A,
     shell_bg: 0x000D_1016,
     hdr_bg: 0x0013_1820,
@@ -125,7 +125,6 @@ pub enum LockBanner {
 #[derive(Copy, Clone)]
 pub struct LockViewInfo {
     pub tpm_aem_verified: bool,
-    pub pass_len: u8,
     pub banner: LockBanner,
 }
 
@@ -304,7 +303,7 @@ pub fn compute_pane_layout_preset(sw: u32, sh: u32, preset: LayoutPreset) -> Pan
 }
 
 #[inline(never)]
-fn draw_text_into_strip(
+pub(crate) fn draw_text_into_strip(
     strip: &mut [u32],
     sx0: usize,
     y: usize,
@@ -439,7 +438,7 @@ fn fill_bar_with_badge(
 
 /// Shared safe Layer-2 workspace solid-rectangle fill via `present_prod_workspace_span`.
 #[inline(never)]
-fn fill_ws_rect(rt: &ProdRuntime, rect: DisplayRect, color: u32) -> bool {
+pub(crate) fn fill_ws_rect(rt: &ProdRuntime, rect: DisplayRect, color: u32) -> bool {
     if rect.y < TRUSTED_BAR_H || rect.w == 0 || rect.h == 0 {
         return false;
     }
@@ -596,219 +595,8 @@ pub fn paint_prod_optical_telemetry(rt: &ProdRuntime, payload: &[u8; 7]) {
 }
 
 // ===========================================================================
-// 2. Barebones Fast Typewriter Boot Terminal (`Welcome to CreateOS`)
-// ===========================================================================
-
-const WELCOME_LINE: &[u8] = b"Welcome to CreateOS";
-
-#[inline(never)]
-fn wait_ms_bare_metal(rt: &ProdRuntime, ms: u64) {
-    if rt.info().features.is_hypervisor || ms == 0 {
-        return;
-    }
-    let hz = rt.timer_report().tsc_hz;
-    if hz < 1_000_000 {
-        return;
-    }
-    let ticks = (hz / 1_000).saturating_mul(ms);
-    let t0 = kernel_hal::cpu::rdtsc_serialized().raw();
-    while kernel_hal::cpu::rdtsc_serialized().raw().wrapping_sub(t0) < ticks {
-        core::hint::spin_loop();
-    }
-}
-
-#[inline(never)]
-fn paint_welcome_line_prefix(rt: &ProdRuntime, chars_shown: usize, cursor_on: bool) {
-    let sw = rt.info().gop.h_res as usize;
-    let rx0 = LOCK_TX;
-    let rx1 = (LOCK_TX + (WELCOME_LINE.len() + 2) * GLYPH_W + 4).min(sw);
-    if rx1 <= rx0 {
-        return;
-    }
-    let n = (rx1 - rx0).min(STRIP_W);
-    let caret_x = LOCK_TX + chars_shown * GLYPH_W + 2;
-    let mut strip = [COL_LOCK_BG; STRIP_W];
-    let mut y = LOCK_WELCOME_Y;
-    while y < LOCK_WELCOME_Y + GLYPH_H {
-        let mut i = 0usize;
-        while i < n {
-            strip[i] = COL_LOCK_BG;
-            i += 1;
-        }
-        if chars_shown > 0 {
-            let show = chars_shown.min(WELCOME_LINE.len());
-            draw_text_into_strip(&mut strip[..n], rx0, y, LOCK_TX, LOCK_WELCOME_Y, &WELCOME_LINE[..show], COL_IVORY);
-        }
-        if cursor_on && y >= LOCK_WELCOME_Y + 1 && y < LOCK_WELCOME_Y + GLYPH_H - 1 {
-            let mut p = 0usize;
-            while p < n {
-                let px = rx0 + p;
-                if px >= caret_x && px < caret_x + 9 {
-                    strip[p] = COL_IVORY;
-                }
-                p += 1;
-            }
-        }
-        let _ = rt.present_prod_workspace_span(rx0 as u32, y as u32, &strip[..n]);
-        y += 1;
-    }
-    rt.flush_prod_fb();
-}
-
-/// First-boot terminal entry: types `Welcome to CreateOS` quickly one character at a time
-/// (~28 ms/char, ~52 ms/space on bare metal; instant on hypervisor), blinks the cursor twice,
-/// and reveals the bare `password: ` prompt underneath.
-#[inline(never)]
-pub fn paint_lock_welcome_typewriter(rt: &ProdRuntime, info: LockViewInfo) {
-    let g = rt.info().gop;
-    paint_trusted_bar(rt, info.tpm_aem_verified);
-    let _ = fill_ws_rect(
-        rt,
-        DisplayRect { x: 0, y: TRUSTED_BAR_H, w: g.h_res, h: g.v_res - TRUSTED_BAR_H },
-        COL_LOCK_BG,
-    );
-    rt.flush_prod_fb();
-
-    if rt.info().features.is_hypervisor {
-        paint_welcome_line_prefix(rt, WELCOME_LINE.len(), false);
-        paint_lock_prompt(rt, info);
-        return;
-    }
-
-    paint_welcome_line_prefix(rt, 0, true);
-    wait_ms_bare_metal(rt, 100);
-
-    let mut i = 0usize;
-    while i < WELCOME_LINE.len() {
-        let ch = WELCOME_LINE[i];
-        i += 1;
-        paint_welcome_line_prefix(rt, i, true);
-        let delay_ms = if ch == b' ' { 52 } else { 28 };
-        wait_ms_bare_metal(rt, delay_ms);
-    }
-
-    // Two crisp cursor blinks at the end of `Welcome to CreateOS` before showing `password: `.
-    wait_ms_bare_metal(rt, 160);
-    paint_welcome_line_prefix(rt, WELCOME_LINE.len(), false);
-    wait_ms_bare_metal(rt, 180);
-    paint_welcome_line_prefix(rt, WELCOME_LINE.len(), true);
-    wait_ms_bare_metal(rt, 200);
-    paint_welcome_line_prefix(rt, WELCOME_LINE.len(), false);
-
-    paint_lock_prompt(rt, info);
-}
-
-/// Instant full-screen lock redraw (used after `Super+L` hardware wipe and `SealedHalt`).
-#[inline(never)]
-pub fn paint_lock_screen(rt: &ProdRuntime, info: LockViewInfo) {
-    let g = rt.info().gop;
-    paint_trusted_bar(rt, info.tpm_aem_verified);
-    let _ = fill_ws_rect(
-        rt,
-        DisplayRect { x: 0, y: TRUSTED_BAR_H, w: g.h_res, h: g.v_res - TRUSTED_BAR_H },
-        COL_LOCK_BG,
-    );
-    paint_welcome_line_prefix(rt, WELCOME_LINE.len(), false);
-    paint_lock_prompt(rt, info);
-}
-
-/// Fast partial repaint of ONLY the `password: ` prompt row and optional single status line (`< 1 ms`).
-#[inline(never)]
-pub fn paint_lock_prompt(rt: &ProdRuntime, info: LockViewInfo) {
-    let sw = rt.info().gop.h_res as usize;
-    let sh = rt.info().gop.v_res as usize;
-    let y0 = LOCK_PROMPT_Y.saturating_sub(2);
-    let y1 = (LOCK_STATUS_Y + GLYPH_H + 8).min(sh);
-    if y0 < TRUSTED_BAR_H as usize || y1 <= y0 {
-        return;
-    }
-
-    let prompt_lbl = b"password: ";
-    let dots_x0 = LOCK_TX + prompt_lbl.len() * GLYPH_W; // 72 + 100 = 172
-    let dots = (info.pass_len as usize).min(32);
-    let caret_x = dots_x0 + dots * 12 + 2;
-    let show_caret = !matches!(info.banner, LockBanner::SealedHalt | LockBanner::Unlocking);
-
-    let mut err_buf = [0u8; 48];
-    let (status_txt, status_fg, show_err_bar): (&[u8], u32, bool) = match info.banner {
-        LockBanner::Ready => (b"", COL_DIM, false),
-        LockBanner::Unlocking => (b"unlocking...", COL_MUTED, false),
-        LockBanner::WrongPass(fails) => {
-            let n = build_pill_u64(b"incorrect (", fails as u64, b"/5)", &mut err_buf);
-            (&err_buf[..n], COL_REJECT_BG, true)
-        }
-        LockBanner::RelockedSuperL => (b"locked", COL_DIM, false),
-        LockBanner::SealedHalt => (b"locked (too many attempts)", COL_REJECT_BG, true),
-    };
-
-    let rx0 = 52usize;
-    let rx1 = (LOCK_TX + 560).min(sw);
-    let mut strip = [COL_LOCK_BG; STRIP_W];
-    let mut y = y0;
-    while y < y1 {
-        let mut x0 = rx0;
-        while x0 < rx1 {
-            let n = (rx1 - x0).min(STRIP_W);
-            let mut i = 0usize;
-            while i < n {
-                strip[i] = COL_LOCK_BG;
-                i += 1;
-            }
-
-            if y >= LOCK_PROMPT_Y && y < LOCK_PROMPT_Y + GLYPH_H {
-                draw_text_into_strip(&mut strip[..n], x0, y, LOCK_TX, LOCK_PROMPT_Y, prompt_lbl, COL_MUTED);
-                if y >= LOCK_PROMPT_Y + 6 && y < LOCK_PROMPT_Y + 12 {
-                    let dy = (y as i32) - (LOCK_PROMPT_Y as i32 + 9);
-                    let mut d = 0usize;
-                    while d < dots {
-                        let bx = dots_x0 + d * 12 + 4;
-                        let mut p = 0usize;
-                        while p < n {
-                            let dx = (x0 + p) as i32 - (bx as i32);
-                            if dx * dx + dy * dy <= 9 {
-                                strip[p] = COL_AMBER;
-                            }
-                            p += 1;
-                        }
-                        d += 1;
-                    }
-                }
-                if show_caret && y >= LOCK_PROMPT_Y + 1 && y < LOCK_PROMPT_Y + GLYPH_H - 1 {
-                    let mut p = 0usize;
-                    while p < n {
-                        let px = x0 + p;
-                        if px >= caret_x && px < caret_x + 9 {
-                            strip[p] = COL_IVORY;
-                        }
-                        p += 1;
-                    }
-                }
-            }
-
-            if !status_txt.is_empty() && y >= LOCK_STATUS_Y && y < LOCK_STATUS_Y + GLYPH_H {
-                if show_err_bar && y >= LOCK_STATUS_Y + 2 && y < LOCK_STATUS_Y + GLYPH_H - 2 {
-                    let mut p = 0usize;
-                    while p < n {
-                        let px = x0 + p;
-                        if px >= 60 && px < 64 {
-                            strip[p] = COL_REJECT_BG;
-                        }
-                        p += 1;
-                    }
-                }
-                draw_text_into_strip(&mut strip[..n], x0, y, LOCK_TX, LOCK_STATUS_Y, status_txt, status_fg);
-            }
-
-            let _ = rt.present_prod_workspace_span(x0 as u32, y as u32, &strip[..n]);
-            x0 += n;
-        }
-        y += 1;
-    }
-    rt.flush_prod_fb();
-}
-
-// ===========================================================================
-// 3. Barebones 3-Pane Workspace (1-Frame Instant Redraw, Single Matte Palette)
+// 2. Barebones 3-Pane Workspace (1-Frame Instant Redraw, Single Matte Palette)
+//    (Live Matrix Cloud Storm lock renderer lives in `crate::lock_storm_v2`.)
 // ===========================================================================
 
 fn line_color_for_code(line: &[u8]) -> u32 {

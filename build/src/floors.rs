@@ -43,7 +43,7 @@ pub const FLOORS: [(&str, usize); 74] = [
     ("cap_pt", 59),
     ("cfnt_cov", 137),
     ("huge_pool", 41),
-    ("hw_seal_v2", 321),
+    ("hw_seal_v2", 337),
     ("kbd_ps2", 52),
     ("lba_wall", 38),
     ("membrane_cap", 29),

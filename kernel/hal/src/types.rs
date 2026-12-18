@@ -273,6 +273,8 @@ pub struct BootInfo {
     pub tpm2_present: bool,
     pub tpm2_start_method: u32,
     pub tpm2_ctrl_area: u64,
+    pub boot_wall_sec: u32,
+    pub boot_wall_valid: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -649,12 +651,17 @@ unsafe fn carve_huge_pool_range(
     }
     let elapsed = crate::cpu::rdtsc_serialized().raw().wrapping_sub(before);
     HUGE_ZERO.with_outlined(|cell| *cell = Some((base, elapsed, slabs, staging)));
-    if slabs.saturating_sub(staging) > 32 {
-        // Reserve the top 32 slabs (`64 MiB`) exclusively for Argon2id (zero overlap with `HUGE_POOL`!).
+    if slabs.saturating_sub(staging) > 36 {
+        // Top 32 slabs (`64 MiB`): Argon2id KDF slab; next 4 slabs (`8 MiB`):
+        // Multi-Domain Ring-3 Physical Arena (`16 x 512 KiB`, zero overlap & `P=0` in VT-d!).
         let argon_start = slabs.wrapping_sub(32);
+        let mp_start = argon_start.wrapping_sub(hw_seal_v2::R3_MP_ARENA_SLABS);
         crate::secret::register_argon2_64m_slab(
             base.wrapping_add((argon_start as u64) << 21),
             32 << 21,
+        );
+        crate::prod_kpti::register_prod_mp_arena(
+            base.wrapping_add((mp_start as u64) << 21),
         );
     }
     (base, slabs, staging, end)
@@ -675,7 +682,7 @@ unsafe fn register_huge_pool(
         if !p.init_in_place(end, ex) {
             fatal_halt("FATAL: huge pool init\n");
         }
-        let pool_slabs = if slabs > staging + 32 { slabs - 32 } else { slabs };
+        let pool_slabs = if slabs > staging + 36 { slabs - 36 } else { slabs };
         let mut s = 1usize;
         while s < pool_slabs {
             let zone = match hw_seal_v2::classify_slab_zone_pure(s, staging, pool_slabs) {
@@ -1170,7 +1177,7 @@ impl ProdRuntime {
         crate::secret::argon2_64m_slab_info()
     }
 
-    #[inline(never)]
+    #[inline(always)]
     pub fn start_prod_session_keyboard(&self) {
         let hz = self.timer_report().tsc_hz;
         let hv = self.info().features.is_hypervisor;
@@ -1413,18 +1420,71 @@ impl ProdRuntime {
     }
 
     #[inline(always)]
-    pub fn write_prod_mp_cmd(&self, words: &[u32; 8]) -> bool {
-        unsafe { crate::prod_kpti::write_prod_mp_cmd(words) }
+    pub fn write_prod_mp_cmd(&self, dom: usize, off: usize, data: &[u8]) -> bool {
+        unsafe { crate::prod_kpti::write_prod_mp_cmd(dom, off, data) }
     }
 
     #[inline(always)]
-    pub fn copy_prod_mp_out_words(&self, dst: &mut [u64]) -> usize {
-        unsafe { crate::prod_kpti::copy_prod_mp_out_words(dst) }
+    pub fn copy_prod_mp_out_words(&self, dom: usize, dst: &mut [u64]) -> usize {
+        unsafe {
+            crate::prod_kpti::copy_prod_mp_out_raw(
+                dom,
+                0,
+                dst.as_mut_ptr() as *mut u8,
+                dst.len().wrapping_mul(8),
+            ) >> 3
+        }
+    }
+
+    #[inline(always)]
+    pub fn copy_prod_mp_out_u32(&self, dom: usize, u32_off: usize, dst: &mut [u32]) -> usize {
+        unsafe {
+            crate::prod_kpti::copy_prod_mp_out_raw(
+                dom,
+                u32_off.wrapping_mul(4),
+                dst.as_mut_ptr() as *mut u8,
+                dst.len().wrapping_mul(4),
+            ) >> 2
+        }
     }
 
     #[inline(always)]
     pub fn scrub_prod_mp_domain(&self, dom: usize) -> bool {
         unsafe { crate::prod_kpti::scrub_prod_mp_domain(dom) }
+    }
+
+    #[inline(always)]
+    pub fn mp_arena_base(&self) -> u64 {
+        unsafe { crate::prod_kpti::prod_mp_arena_base() }
+    }
+
+    #[inline(always)]
+    pub fn flush_prod_surface_ring_cache(&self) {
+        unsafe { crate::prod_kpti::flush_prod_surface_ring_cache() }
+    }
+
+    /// Phase 19A quiet-laptop LAPIC `sti; hlt; cli` idle wait (`+0` asm — reuses `apic::wait_until_beat_target`).
+    #[inline(never)]
+    pub fn sleep_idle_us(&self, idle_us: u64) {
+        let tr = self.timer_report();
+        let now = crate::cpu::rdtsc_serialized().raw();
+        let delta = hw_seal_v2::compute_idle_delta_ticks_pure(tr.tsc_hz, idle_us);
+        let mut clk = boot_guards::MonotonicClock::new(now);
+        unsafe {
+            wait_until_beat_target(
+                &mut clk,
+                now.wrapping_add(delta),
+                self.timer_mode,
+                self.is_x2apic,
+                tr.tsc_hz,
+                tr.lapic_hz,
+            );
+        }
+    }
+
+    #[inline(always)]
+    pub fn beat_irq_count(&self) -> u64 {
+        unsafe { read_beat_irq_count() }
     }
 
     #[inline(always)]
@@ -2633,7 +2693,7 @@ impl KernelRuntime {
     pub fn paint_optical_bar(&mut self, payload: &[u8; 7]) {
         crate::nvme::require_inactive();
         unsafe {
-            paint_optical_telemetry_bar(&self.info.gop, payload);
+            let _ = paint_optical_telemetry_bar(&self.info.gop, payload);
         }
     }
 }

@@ -99,12 +99,12 @@ pub struct Tpm2AemReport {
 
 #[inline(always)]
 unsafe fn crb_read32(off: usize) -> u32 {
-    ptr::read_volatile((TPM2_CRB_BASE + off) as *const u32)
+    ptr::read_volatile(TPM2_CRB_BASE.wrapping_add(off) as *const u32)
 }
 
 #[inline(never)]
 unsafe fn crb_write32(off: usize, val: u32) {
-    ptr::write_volatile((TPM2_CRB_BASE + off) as *mut u32, val);
+    ptr::write_volatile(TPM2_CRB_BASE.wrapping_add(off) as *mut u32, val);
     mfence();
 }
 
@@ -250,16 +250,21 @@ const EMPTY_TPM_REP: Tpm2AemReport = Tpm2AemReport {
 };
 
 #[inline(never)]
-pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64) -> Tpm2AemReport {
-    let mut rep = EMPTY_TPM_REP;
-    rep.acpi_present = info.tpm2_present;
-    let crb_method_valid = info.tpm2_present
+fn crb_acpi_valid(info: &BootInfo) -> bool {
+    info.tpm2_present
         && is_valid_tpm2_crb_config(
             info.tpm2_start_method,
             info.tpm2_ctrl_area,
             CRB_DATA_BUF_DEFAULT,
             CRB_DATA_BUF_DEFAULT,
-        );
+        )
+}
+
+#[inline(never)]
+pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64) -> Tpm2AemReport {
+    let mut rep = EMPTY_TPM_REP;
+    rep.acpi_present = info.tpm2_present;
+    let crb_method_valid = crb_acpi_valid(info);
     if crb_method_valid {
         rep.crb_method_valid = true;
 
@@ -312,8 +317,8 @@ pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64)
                             let parsed = parse_unseal_response(crb_resp_slice(&w.resp, urlen), &mut w.unsealed);
                             let mut nz = 0u8;
                             let mut ui = 0usize;
-                            while ui < w.unsealed.len() {
-                                nz |= w.unsealed[ui];
+                            while ui < 32 {
+                                nz |= *w.unsealed.as_ptr().add(ui);
                                 ui = core::hint::black_box(ui.wrapping_add(1));
                             }
                             rep.unseal_rc = if parsed && nz != 0 {
@@ -355,14 +360,7 @@ pub(crate) unsafe fn tpm2_crb_transact_checked(
     cmd: &[u8],
     resp_out: &mut [u8],
 ) -> Result<usize, u8> {
-    if !info.tpm2_present
-        || !is_valid_tpm2_crb_config(
-            info.tpm2_start_method,
-            info.tpm2_ctrl_area,
-            CRB_DATA_BUF_DEFAULT,
-            CRB_DATA_BUF_DEFAULT,
-        )
-    {
+    if !crb_acpi_valid(info) {
         return Err(1);
     }
     let r = crb_submit_cmd(cmd, resp_out);

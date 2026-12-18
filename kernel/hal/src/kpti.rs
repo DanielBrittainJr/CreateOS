@@ -64,15 +64,13 @@ pub(crate) unsafe fn build_and_seal_clean_xsave_page() -> (u32, u64) {
     let rb_mxcsr = ptr::read_volatile(xsave_ptr.add(24) as *const u32);
     let rb_xstate = ptr::read_volatile(xsave_ptr.add(512) as *const u64);
     ptr::write_volatile(xsave_ptr.add(0xFF8) as *mut u64, 1u64);
-    let xsave_ro_pte = match encode_leaf_4k(xsave_pa, PageRights::ReadOnly, MemType::Wb) {
-        Some(v) => v,
-        None => fatal_halt("FATAL: encode_leaf_4k(KPTI_CLEAN_XSAVE_PAGE S_RO) failed\n"),
-    };
-    if !set_4k_pte_and_invlpg(xsave_pa, xsave_ro_pte) {
+    let Some(xsave_ro_pte) = encode_leaf_4k(xsave_pa, PageRights::ReadOnly, MemType::Wb) else {
         fatal_halt("FATAL: failed to seal KPTI_CLEAN_XSAVE_PAGE S_RO\n");
-    }
-    if ptr::read_volatile(xsave_ptr.add(0xFF8) as *const u64) != 1u64 {
-        fatal_halt("FATAL: S_RO XSAVE scrub latch readback mismatch\n");
+    };
+    if !set_4k_pte_and_invlpg(xsave_pa, xsave_ro_pte)
+        || ptr::read_volatile(xsave_ptr.add(0xFF8) as *const u64) != 1u64
+    {
+        fatal_halt("FATAL: failed to seal KPTI_CLEAN_XSAVE_PAGE S_RO\n");
     }
     (rb_mxcsr, rb_xstate)
 }

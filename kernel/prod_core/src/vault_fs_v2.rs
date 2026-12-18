@@ -26,8 +26,8 @@ use aead_chacha20::{
 };
 use kernel_hal::cpu::{clflush_slice, hw_entropy_256, rdtsc_serialized};
 use kernel_hal::secret::{
-    ct_eq_16, explicit_zero_option, explicit_zero_slice, hal_scrub_stack_below, take_boot_rng_seed,
-    SecretLease,
+    ct_eq_16, explicit_zero_and_clflush_option, explicit_zero_option, explicit_zero_slice,
+    hal_scrub_stack_below, take_boot_rng_seed, SecretLease,
 };
 use kernel_hal::types::ProdRuntime;
 use kernel_hal::{KCell, ProdNvmeSession, StaticBuf};
@@ -50,7 +50,7 @@ use crate::edit_buf_v2::{EditBuf, EDIT_MAX_COLS, EDIT_MAX_LINES, EDIT_MAX_NAME};
 use crate::nvme_probe::{
     mint_session_lba_wall, read_4k_lba, read_active_superblock_v4, read_vault_keyslot,
     KeyslotReadState, SbV4ReadState, NVME_DATA_BUF, NVME_KS_FB, NVME_KS_PRI, NVME_READ_BUF,
-    NVME_SB_CUR, NVME_SB_PAGE,
+    NVME_SB_ALT, NVME_SB_CUR, NVME_SB_PAGE,
 };
 use crate::vault_probe::derive_vmk_from_lease;
 
@@ -306,10 +306,10 @@ fn open_active_sb_and_dir(
 ) -> Result<Option<(bool, u8, u64)>, VaultErr> {
     match read_active_superblock_v4(sess, wall, dir_buf, &sec.k_sb, min_ep) {
         SbV4ReadState::Active { is_a } => {
-            let meta = NVME_SB_CUR.with(|slot| match slot.as_ref() {
+            let mut meta = NVME_SB_CUR.with(|slot| match slot.as_ref() {
                 Some(sb) => {
-                    vault_floor_raise(sb.epoch);
                     if read_and_decrypt_dir_page_v3(sess, wall, sb, sec, dir_buf) {
+                        vault_floor_raise(sb.epoch);
                         Ok((is_a, sb.active_data_slot, sb.epoch))
                     } else {
                         Err(VaultErr { msg: b"DIR AEAD tag mismatch (disk tampered!)" })
@@ -317,7 +317,22 @@ fn open_active_sb_and_dir(
                 }
                 None => Err(VaultErr { msg: b"SB scratch uninitialized" }),
             });
-            NVME_SB_CUR.with(|s| explicit_zero_option(s));
+            // Phase 19A: if newer SB's DIR page failed AEAD (torn power-cut write), try intact older twin SB!
+            if meta.is_err() {
+                meta = NVME_SB_ALT.with(|slot| match slot.as_ref() {
+                    Some(alt_sb) => {
+                        if read_and_decrypt_dir_page_v3(sess, wall, alt_sb, sec, dir_buf) {
+                            vault_floor_raise(alt_sb.epoch);
+                            Ok((!is_a, alt_sb.active_data_slot, alt_sb.epoch))
+                        } else {
+                            Err(VaultErr { msg: b"DIR AEAD tag mismatch (disk tampered!)" })
+                        }
+                    }
+                    None => Err(VaultErr { msg: b"DIR AEAD tag mismatch (disk tampered!)" }),
+                });
+            }
+            NVME_SB_CUR.with(|s| explicit_zero_and_clflush_option(s));
+            NVME_SB_ALT.with(|s| explicit_zero_and_clflush_option(s));
             meta.map(Some)
         }
         SbV4ReadState::Unformatted => {
@@ -625,13 +640,13 @@ fn vault_aead_open_ct(
 #[inline(never)]
 pub fn scrub_vault_session_secrets() {
     PROD_VAULT_SECRETS.with(|slot| {
-        explicit_zero_option(slot);
+        explicit_zero_and_clflush_option(slot);
     });
     PROD_VAULT_LIST.with(|slot| {
-        explicit_zero_option(slot);
+        explicit_zero_and_clflush_option(slot);
     });
     PENDING_RECOVERY_KEY.with(|slot| {
-        explicit_zero_option(slot);
+        explicit_zero_and_clflush_option(slot);
     });
     let mut discard = vault_next_rand16(0xEE, 0x5055_5247_454C_4F43);
     explicit_zero_slice(&mut discard);

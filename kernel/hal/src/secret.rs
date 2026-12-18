@@ -50,13 +50,13 @@ pub extern "C" fn hal_explicit_zero(dst: *mut u8, n: usize) {
 }
 
 /// Safe slice wrapper over `hal_explicit_zero`.
-#[inline(never)]
+#[inline(always)]
 pub fn explicit_zero_slice(buf: &mut [u8]) {
     hal_explicit_zero(buf.as_mut_ptr(), buf.len());
 }
 
 /// Safe `u64` slice wrapper over `hal_explicit_zero` (anti-DSE for Argon2id scratch slabs).
-#[inline(never)]
+#[inline(always)]
 pub fn explicit_zero_u64_slice(buf: &mut [u64]) {
     hal_explicit_zero(buf.as_mut_ptr().cast::<u8>(), buf.len().saturating_mul(8));
 }
@@ -72,6 +72,24 @@ pub fn explicit_zero_option<T>(slot: &mut Option<T>) {
     unsafe {
         ptr::write(slot as *mut Option<T>, None);
     }
+}
+
+/// Phase 19A cold-boot-hardened wipe: volatile-zeroes AND `clflush`es every byte of an
+/// `Option<T>` static `.bss` cell to physical DRAM (`+0` asm, calls Z3-proved `hal_zero_and_clflush_raw`).
+#[inline(always)]
+pub fn explicit_zero_and_clflush_option<T>(slot: &mut Option<T>) {
+    *slot = None;
+    let p = (slot as *mut Option<T>).cast::<u8>();
+    unsafe {
+        hal_zero_and_clflush_raw(p, core::mem::size_of::<Option<T>>());
+        ptr::write(slot as *mut Option<T>, None);
+    }
+}
+
+/// Phase 19A cold-boot-hardened wipe of any `u64` slice (`+0` asm, volatile-zero + `clflush` + `mfence`).
+#[inline(always)]
+pub fn explicit_zero_and_clflush_u64_slice(buf: &mut [u64]) {
+    hal_zero_and_clflush_raw(buf.as_mut_ptr().cast::<u8>(), buf.len().saturating_mul(8));
 }
 
 /// Scrubs >= 3,072 bytes of kernel stack frame below the caller (`sha256::w`, auth scratch).
@@ -153,6 +171,11 @@ static SLOT_IN_USE: [AtomicBool; SECRET_SLOT_COUNT] = [
 ];
 
 /// Pure raw pointer provenance into `SECRET_VAULT` (ZERO `&`/`&mut` aliasing UB!).
+#[inline(always)]
+unsafe fn slot_base_ptr_fast(slot: usize) -> *mut u8 {
+    SECRET_VAULT.slots.get().cast::<u8>().add(slot << 7)
+}
+
 #[inline(always)]
 unsafe fn slot_base_ptr(slot: usize) -> *mut u8 {
     SECRET_VAULT.slots.get().cast::<u8>().add(slot * SECRET_SLOT_BYTES)
@@ -494,15 +517,15 @@ impl SecretLease {
     pub fn acquire() -> Option<Self> {
         let mut i = 0usize;
         while i < SECRET_SLOT_COUNT {
-            if SLOT_IN_USE[i]
+            if unsafe { &*SLOT_IN_USE.as_ptr().add(i) }
                 .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
-                let base = unsafe { slot_base_ptr(i) };
+                let base = unsafe { slot_base_ptr_fast(i) };
                 hal_zero_and_clflush_raw(base, SECRET_SLOT_BYTES);
                 return Some(Self { slot: i, len: 0 });
             }
-            i += 1;
+            i = i.wrapping_add(1);
         }
         None
     }
@@ -523,10 +546,10 @@ impl SecretLease {
             return false;
         }
         unsafe {
-            let p = slot_base_ptr(self.slot).add(self.len);
+            let p = slot_base_ptr_fast(self.slot).add(self.len);
             ptr::write_volatile(p, b);
         }
-        self.len += 1;
+        self.len = self.len.wrapping_add(1);
         true
     }
 
@@ -535,9 +558,9 @@ impl SecretLease {
         if self.len == 0 {
             return false;
         }
-        self.len -= 1;
+        self.len = self.len.wrapping_sub(1);
         unsafe {
-            let p = slot_base_ptr(self.slot).add(self.len);
+            let p = slot_base_ptr_fast(self.slot).add(self.len);
             ptr::write_volatile(p, 0u8);
             crate::cpu::clflush_line(p as u64);
         }
@@ -598,8 +621,8 @@ impl SecretLease {
     #[inline(never)]
     pub fn eq_lease_ct(&self, other: &SecretLease) -> bool {
         unsafe {
-            let ap = slot_base_ptr(self.slot) as *const u8;
-            let bp = slot_base_ptr(other.slot) as *const u8;
+            let ap = slot_base_ptr_fast(self.slot) as *const u8;
+            let bp = slot_base_ptr_fast(other.slot) as *const u8;
             let lo = ct_eq_32(&*(ap as *const [u8; 32]), &*(bp as *const [u8; 32]));
             let hi = ct_eq_32(&*(ap.add(32) as *const [u8; 32]), &*(bp.add(32) as *const [u8; 32]));
             lo & hi & (self.len == other.len)
@@ -616,7 +639,7 @@ impl SecretLease {
         vault_id: &[u8; 16],
         out_kek: &mut [u8; 32],
     ) -> bool {
-        let slice = unsafe { core::slice::from_raw_parts(slot_base_ptr(self.slot), self.len) };
+        let slice = unsafe { core::slice::from_raw_parts(slot_base_ptr_fast(self.slot), self.len) };
         let ok = if let Some(mut rk) = nvme_rw_walled::decode_recovery_key_v4(slice) {
             *out_kek = nvme_rw_walled::derive_recovery_kek_v4(&rk, salt, vault_id);
             hal_explicit_zero(rk.as_mut_ptr(), rk.len());
@@ -632,6 +655,6 @@ impl SecretLease {
 impl Drop for SecretLease {
     fn drop(&mut self) {
         self.scrub_now();
-        SLOT_IN_USE[self.slot].store(false, Ordering::Release);
+        unsafe { (&*SLOT_IN_USE.as_ptr().add(self.slot)).store(false, Ordering::Release); }
     }
 }

@@ -1001,7 +1001,7 @@ const CANARIES: [Canary; 132] = [
     Canary {
         name: "P16B-N1", krate: "hw_seal_v2", deps: &["boot_guards", "cap_pt", "ptable", "vtd", "vtd_nvme", "vtd_nvme_rw", "pci_seal_v2"], scope: None,
         target: "select_prod_huge_pool_profile_pure", diagnostic: "postcondition not satisfied", auxiliary: 0,
-        edits: &[("select_prod_huge_pool_profile_pure", "(37usize, 4usize)", "(16usize, 4usize)")],
+        edits: &[("select_prod_huge_pool_profile_pure", "(41usize, 4usize)", "(16usize, 4usize)")],
     },
     Canary {
         name: "P16B-N2", krate: "tpm2_aem", deps: &[], scope: None,
@@ -2434,7 +2434,7 @@ fn run_temp_tests(
         if audit_efi_secret_hygiene_str(&g5c_dse, g5c_map, &[(0x1100, 3104)], vec![])?.violations.is_empty() {
             return Err("FAIL [Gate 5c plant DSE deleted digest zero in hal_verify_passphrase_ct]: NOT CAUGHT!".into());
         }
-        // Negative 5b (Phase 15A `G5c-P15A-1..3`): prod editor/shell/JIT scrubbers MUST retain `hal_explicit_zero` / `explicit_zero_slice`!
+        // Negative 5b (Phase 15A/19A `G5c-P15A-1..3`, `G5c-P19A-1`): prod editor/shell/JIT scrubbers MUST retain `hal_zero_and_clflush_raw` (`clflush`+`mfence`) / `explicit_zero_slice`!
         let g5c_p15a_map = concat!(
             " Preferred load address is 0000000140000000\n",
             " 0001:00001000 hal_explicit_zero 0000000140001000 f\n",
@@ -2444,6 +2444,7 @@ fn run_temp_tests(
             " 0001:00001400 hal_verify_passphrase_ct 0000000140001400 f\n",
             " 0001:00001500 scrub_now 0000000140001500 f\n",
             " 0001:00001600 _RNvNtCs0_10kernel_hal6secret19explicit_zero_slice 0000000140001600 f\n",
+            " 0001:00001680 _RNvNtCs0_10kernel_hal6secret24hal_zero_and_clflush_raw 0000000140001680 f\n",
             " 0001:00001700 _RNvNtCs0_16kernel_prod_core4boot25scrub_prod_editor_and_jit 0000000140001700 f\n",
             " 0001:00001800 _RNvMNtCs0_16kernel_prod_core4bootNtB2_10SessionCtx13clear_cmd_buf 0000000140001800 f\n",
             " 0001:00001900 _RNvMNtCs0_16kernel_prod_core9r3_jit_v2NtB2_10JitScratch10scrub_zero 0000000140001900 f\n",
@@ -2454,9 +2455,17 @@ fn run_temp_tests(
             g5c_good_disasm,
             concat!(
                 "  140001600: e9 fb f9 ff ff\tjmp\t0x140001000\n",
-                "  140001700: e8 fb f8 ff ff\tcall\t0x140001000\n",
-                "  140001705: e8 f6 f8 ff ff\tcall\t0x140001000\n",
-                "  14000170a: c3\tret\n",
+                "  140001680: e8 7b f9 ff ff\tcall\t0x140001000\n",
+                "  140001685: 0f ae 39\tclflush\tbyte ptr [rcx]\n",
+                "  140001688: 0f ae f0\tmfence\t\n",
+                "  14000168b: c3\tret\n",
+                "  140001700: e8 7b ff ff ff\tcall\t0x140001680\n",
+                "  140001705: e8 76 ff ff ff\tcall\t0x140001680\n",
+                "  14000170a: e8 71 ff ff ff\tcall\t0x140001680\n",
+                "  14000170f: e8 6c ff ff ff\tcall\t0x140001680\n",
+                "  140001714: e8 67 ff ff ff\tcall\t0x140001680\n",
+                "  140001719: e8 62 ff ff ff\tcall\t0x140001680\n",
+                "  14000171e: c3\tret\n",
                 "  140001800: e8 fb fd ff ff\tcall\t0x140001600\n",
                 "  140001805: c3\tret\n",
                 "  140001900: e8 fb fc ff ff\tcall\t0x140001600\n",
@@ -2476,10 +2485,15 @@ fn run_temp_tests(
         if !g5c_p15a_ok.violations.is_empty() {
             return Err(format!("FAIL [Gate 5c P15A clean control]: {:?}", g5c_p15a_ok.violations));
         }
-        // G5c-P15A-1: drop one `hal_explicit_zero` from `scrub_prod_editor_and_jit`
-        let g5c_p15a_n1 = g5c_p15a_good.replace("  140001705: e8 f6 f8 ff ff\tcall\t0x140001000\n", "  140001705: 90\tnop\n");
+        // G5c-P15A-1: drop one `hal_zero_and_clflush_raw` from `scrub_prod_editor_and_jit`
+        let g5c_p15a_n1 = g5c_p15a_good.replace("  140001719: e8 62 ff ff ff\tcall\t0x140001680\n", "  140001719: 90\tnop\n");
         if audit_efi_secret_hygiene_str(&g5c_p15a_n1, g5c_p15a_map, &[(0x1100, 3104)], vec![])?.violations.is_empty() {
             return Err("FAIL [Gate 5c G5c-P15A-1 DSE in scrub_prod_editor_and_jit]: NOT CAUGHT!".into());
+        }
+        // G5c-P19A-1: drop `clflush` from `hal_zero_and_clflush_raw` (cold-boot regression!)
+        let g5c_p19a_n1 = g5c_p15a_good.replace("  140001685: 0f ae 39\tclflush\tbyte ptr [rcx]\n", "  140001685: 90\tnop\n");
+        if audit_efi_secret_hygiene_str(&g5c_p19a_n1, g5c_p15a_map, &[(0x1100, 3104)], vec![])?.violations.is_empty() {
+            return Err("FAIL [Gate 5c G5c-P19A-1 missing clflush in hal_zero_and_clflush_raw]: NOT CAUGHT!".into());
         }
         // G5c-P15A-2: drop `explicit_zero_slice` from `SessionCtx::clear_cmd_buf`
         let g5c_p15a_n2 = g5c_p15a_good.replace("  140001800: e8 fb fd ff ff\tcall\t0x140001600\n", "  140001800: 90\tnop\n");
@@ -4424,6 +4438,7 @@ fn run_temp_tests(
             " 0001:00001300       ct_eq_16                   0000000140001300 f\n",
             " 0001:00001400       memset                     0000000140001400 f\n",
             " 0001:00001420       _RNvCs1_10hw_seal_v228parse_and_validate_r3b1_pure 0000000140001420 f\n",
+            " 0001:00001430       _RNvCs1_10hw_seal_v227r3_mp_dom_arena_bounds_pure 0000000140001430 f\n",
             " 0001:00001440       _RNvNtCs1_10kernel_hal9prod_kpti20scrub_prod_mp_domain 0000000140001440 f\n",
             " 0001:00001460       _RNvNtCs1_10kernel_hal9prod_kpti20map_mp_segment_pages 0000000140001460 f\n",
             " 0001:000014a0       _RNvNtCs1_10kernel_hal9prod_kpti25audit_prod_mp_domain_pml4 00000001400014a0 f\n",
@@ -4482,6 +4497,7 @@ fn run_temp_tests(
                 "140001604: 48 83 f8 f2\tcmp\trax, -0xe\n",
                 "140001608: 0f 82 80 00 00 00\tjb\t0x14000168e\n",
                 "14000160e: e8 0d fe ff ff\tcall\t0x140001420\n",
+                "140001610: e8 1b fe ff ff\tcall\t0x140001430\n",
                 "140001613: e8 28 fe ff ff\tcall\t0x140001440\n",
                 "140001618: e8 e3 fd ff ff\tcall\t0x140001400\n",
                 "14000161d: e8 3e fe ff ff\tcall\t0x140001460\n",
@@ -4520,7 +4536,11 @@ fn run_temp_tests(
         if verify_micro_asmrefine_str(z3_path, &mref_n42_nocr3, mref_mp_map, false).is_ok() {
             return Err("FAIL [G5c-N42c Micro-asmrefine]: missing CR3 TLB flush in stage_prod_domain_mp was NOT caught!".into());
         }
-        println!("  PASS [Micro-asmrefine G5c-N42] Z3 QF_BV proved stage_prod_domain_mp unsat and rejected omitted audit, weakened Dom 1 guard, & omitted CR3 flush.");
+        let mref_n42_no_arena = mref_mp_good.replacen("140001610: e8 1b fe ff ff\tcall\t0x140001430\n", "", 1);
+        if verify_micro_asmrefine_str(z3_path, &mref_n42_no_arena, mref_mp_map, false).is_ok() {
+            return Err("FAIL [G5c-N42d Micro-asmrefine]: omitted r3_mp_dom_arena_bounds_pure in stage_prod_domain_mp was NOT caught!".into());
+        }
+        println!("  PASS [Micro-asmrefine G5c-N42] Z3 QF_BV proved stage_prod_domain_mp unsat and rejected omitted audit, weakened Dom 1 guard, omitted CR3 flush, & omitted arena bounds check.");
 
         let r3_good = "100001000: 31 c0\txor\teax, eax\n100001002: cd 80\tint\t0x80\n";
         let r3_cnt = crate::gates::audit_r3_bundle_disasm_str(r3_good)?;

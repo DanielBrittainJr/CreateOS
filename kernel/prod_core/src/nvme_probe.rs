@@ -34,6 +34,7 @@ pub(crate) static NVME_READ_BUF: StaticBuf<4096> = StaticBuf::new();
 pub(crate) static NVME_KS_PRI: KCell<VaultKeyslotsTableV4> = KCell::new();
 pub(crate) static NVME_KS_FB: KCell<VaultKeyslotsTableV4> = KCell::new();
 pub(crate) static NVME_SB_CUR: KCell<VaultSuperblockV4> = KCell::new();
+pub(crate) static NVME_SB_ALT: KCell<VaultSuperblockV4> = KCell::new();
 
 #[inline(never)]
 pub(crate) fn scrub_nvme_buffers() {
@@ -47,6 +48,7 @@ pub(crate) fn scrub_nvme_buffers() {
     NVME_KS_PRI.fatal_zero_raw();
     NVME_KS_FB.fatal_zero_raw();
     NVME_SB_CUR.fatal_zero_raw();
+    NVME_SB_ALT.fatal_zero_raw();
 }
 
 /// Reads MBR + primary/backup GPT headers + partition table strictly read-only into `RxInSlabs`
@@ -299,7 +301,8 @@ pub(crate) fn read_active_superblock_v4(
     k_sb: &[u8; 32],
     min_epoch_floor: u64,
 ) -> SbV4ReadState {
-    NVME_SB_CUR.with(|s| kernel_hal::secret::explicit_zero_option(s));
+    NVME_SB_CUR.with(|s| kernel_hal::secret::explicit_zero_and_clflush_option(s));
+    NVME_SB_ALT.with(|s| kernel_hal::secret::explicit_zero_and_clflush_option(s));
     let step: u64 = if wall.sector_bytes() == 512 { 8 } else { 1 };
     let lba_a = wall.first_lba();
     let lba_b = lba_a + step;
@@ -319,6 +322,13 @@ pub(crate) fn read_active_superblock_v4(
     match pick_active_superblock_v4(dec_a, dec_b, min_epoch_floor) {
         Some((is_a, sb)) => {
             NVME_SB_CUR.with(|s| *s = Some(sb));
+            // Phase 19A: retain intact older twin superblock for DIR AEAD fallback (power-cut torn DIR)!
+            let alt = if is_a { dec_b } else { dec_a };
+            if let Some(alt_sb) = alt {
+                if alt_sb.epoch >= min_epoch_floor {
+                    NVME_SB_ALT.with(|s| *s = Some(alt_sb));
+                }
+            }
             SbV4ReadState::Active { is_a }
         }
         None => {

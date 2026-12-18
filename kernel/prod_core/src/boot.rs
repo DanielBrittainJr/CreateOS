@@ -32,8 +32,8 @@ use kernel_hal::prod_kpti::{
     PROD_SHARED_RO_PAGE, PROD_STACK_PAGE,
 };
 use kernel_hal::secret::{
-    explicit_zero_option, explicit_zero_slice, hal_scrub_all_secret_cells,
-    register_fatal_scrub_hook, SecretLease,
+    explicit_zero_and_clflush_option, explicit_zero_and_clflush_u64_slice,
+    explicit_zero_slice, hal_scrub_all_secret_cells, register_fatal_scrub_hook, SecretLease,
 };
 use kernel_hal::types::{BootMode, KStackReport, KStackSealed, ProdRuntime, UefiBoot};
 use kernel_hal::{KCell, StaticU64Buf};
@@ -1150,10 +1150,21 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     let obs = run_phase2_ring3_services_suite(&rt);
     let trep = obs.trep;
 
-    // Step 8a: Phase 18D Live Multi-Page Ring-3 Loader & Hardware W^X / U_RO Proof on `Dom 2 (LockArt)`!
+    // Step 8a: Phase 18D/19A Live Multi-Domain Physical-RAM Ring-3 Loader & Hardware W^X / U_RO Proof!
     PROD_STORM_CUR.with(|cur| {
         crate::lock_storm_v2::run_prod_r3_mp_boot_check(&rt, cur);
     });
+
+    // Step 8b: Phase 19A Quiet-Laptop LAPIC `sti; hlt; cli` Idle Wakeup & UEFI Wall-Clock Check!
+    let irq0 = rt.beat_irq_count();
+    rt.sleep_idle_us(1_000);
+    let irq1 = rt.beat_irq_count();
+    if irq1 <= irq0 {
+        halt_with_fatal("FATAL: Phase 19A LAPIC hlt idle did not wake via beat IRQ\n");
+    }
+    log_kv("PROD_IDLE_HLT: OK irq_delta=", irq1.wrapping_sub(irq0));
+    log_kv(" arena_pa=", rt.mp_arena_base());
+    log_kv_ln(" wall_valid=", rt.info().boot_wall_valid as u64);
 
     let einfo = crate::vault_fs_v2::init_vault_entropy(&rt, &trep);
     log_kv("PROD_ENTROPY: uefi_rng=", einfo.uefi_ok as u64);
@@ -1292,38 +1303,37 @@ fn scrub_prod_editor_and_jit(rt: &ProdRuntime) {
         if let Some(eb) = slot.as_mut() {
             eb.scrub_zero(0);
         }
-        explicit_zero_option(slot);
+        explicit_zero_and_clflush_option(slot);
     });
     PROD_JIT_SCRATCH.with(|slot| {
         if let Some(sc) = slot.as_mut() {
             sc.scrub_zero();
         }
-        explicit_zero_option(slot);
+        explicit_zero_and_clflush_option(slot);
     });
     PROD_R3_TILE.with(|slot| {
         if let Some(t) = slot.as_mut() {
             t.scrub_meta();
         }
+        explicit_zero_and_clflush_option(slot);
     });
     PROD_R3_PIXELS.with(|pix| {
         crate::r3_disp_v2::scrub_r3_pixel_words(pix);
+        explicit_zero_and_clflush_u64_slice(pix);
     });
     PROD_R3_SAMPLES.with(|slot| {
-        if let Some(arr) = slot.as_mut() {
-            let mut i = 0usize;
-            while i < 32 {
-                arr[i] = 0;
-                i += 1;
-            }
-        }
+        explicit_zero_and_clflush_option(slot);
     });
     PROD_SHELL_LOG.with(|slot| {
         if let Some(sl) = slot.as_mut() {
             sl.clear();
         }
+        explicit_zero_and_clflush_option(slot);
     });
-    // Unmap + scrub 96 KiB multi-page surface ring and re-stage Dom 3, 4, 5, 6 with 2-byte `ud2`!
+    // Unmap + scrub + clflush 96 KiB multi-page surface ring, Ring-3 Dom 7 Workspace, and Dom 3..6!
+    crate::surface_v2::scrub_workspace_r3(rt);
     let _ = rt.finish_and_unmap_prod_surface_ring(&mut [], false);
+    rt.flush_prod_surface_ring_cache();
     let _ = rt.stage_prod_domain(3, &[0x0F, 0x0B], false);
     let _ = rt.stage_prod_domain(4, &[0x0F, 0x0B], false);
     let _ = rt.stage_prod_domain(5, &[0x0F, 0x0B], false);
@@ -2706,9 +2716,9 @@ fn handle_workshell_enter(
                 repaint_vp = true;
             } else if cmd == b"status" {
                 let hwm = kernel_hal::paging::kstack_high_water();
-                shell_log.push(COL_SAGE, b"PASS  Verus 74/74 (5318) | Z3 QF_BV 37/37");
+                shell_log.push(COL_SAGE, b"PASS  Verus 74/74 (5375+) | Z3 QF_BV 38/38");
                 let mut kbuf = [0u8; 48];
-                let klen = build_pill_u64(b"PASS  KSTACK ", hwm, b" B | 6 Ring-3 KPTI domains", &mut kbuf);
+                let klen = build_pill_u64(b"PASS  KSTACK ", hwm, b" B | Multi-Dom Ring-3 Arena", &mut kbuf);
                 shell_log.push(COL_SAGE, &kbuf[..klen]);
             } else if let Some(varg) = parse_vault_cmd_arg(cmd, b"vault") {
                 let mv = execute_vault_mgmt_cmd(rt, varg, shell_log);
@@ -2845,6 +2855,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
     log_kv_ln("PROD_SESSION: LOGIN_READY gen=", sess.session_gen());
 
     let mut last_storm_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
+    let mut last_clock_hms: u32 = u32::MAX;
 
     loop {
         if !sess.workspace_visible() {
@@ -3058,8 +3069,10 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                     last_storm_tsc = tick_tsc;
                     tick_lock_storm_frame(rt, ctx.lock_banner);
                 }
+                rt.sleep_idle_us(4_000);
+            } else {
+                pause_spin();
             }
-            pause_spin();
             continue;
         }
 
@@ -3144,7 +3157,16 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                 continue;
             }
             HidDispatchAction::Idle => {
-                pause_spin();
+                if !is_hyp {
+                    let (clk_ok, hms) = crate::surface_v2::read_wall_clock_packed(rt);
+                    if clk_ok && hms != last_clock_hms {
+                        last_clock_hms = hms;
+                        paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::ShellHeader);
+                    }
+                    rt.sleep_idle_us(4_000);
+                } else {
+                    pause_spin();
+                }
             }
         }
     }

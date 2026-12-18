@@ -1,18 +1,21 @@
-//! CreateOS Barebones Surface Compositor (`#![forbid(unsafe_code)]`).
+//! CreateOS Phase 19A Ring-0 `DisplayGate` + Ring-3 `Dom 7 (Workspace Compositor)` Driver
+//! (`#![forbid(unsafe_code)]`).
 //!
-//! Single restrained matte dark surface (`#0A0D12`), fast typewriter boot terminal
-//! (`Welcome to CreateOS` -> cursor blink -> `password: `), and stripped-down
-//! 3-pane barebones workspace (editor, live Ring-3 output surface, terminal).
-//! Zero decorative rain, zero Black Hole/planet art, zero multi-theme clutter,
-//! zero self-narrating kernel jargon, 1-frame instant redraw.
-//!
-//! Renders strictly through Layer-1 HAL's clipped span presenters:
-//!   - `rt.present_prod_bar_span` (`y < 36`, hardware-walled Layer-0 strip)
-//!   - `rt.present_prod_workspace_span` (`y >= 36`, clipped below `y = 36`)
-//!
-//! Zero `unsafe`, zero floats, zero SIMD, zero heap allocation, stack frames <= 2,048 B.
+//! Security boundary:
+//!   - ALL 3-pane unlocked workspace rendering (editor, syntax highlighting, live Ring-3 output
+//!     pane, terminal log & prompt, live `HH:MM:SS` wall clock, and `12x16` PS/2 arrow cursor)
+//!     executes strictly in **unprivileged Ring-3 (`Dom 7`, `CPL=3, CS=0x33`)** inside its own
+//!     disjoint `512 KiB` slice of the `8 MiB` physical RAM arena (`P=0` in VT-d)!
+//!   - `Dom 7` runs simultaneously resident alongside `Dom 2 (LockArt)` with ZERO eviction,
+//!     ZERO GOP MMIO, ZERO keyboard/HID, ZERO secrets, ZERO NVMe, ZERO TPM!
+//!   - Ring-0 `DisplayGate` (this module) owns ONLY:
+//!       1. The `36 px` Layer-0 `TrustedBar` (`y < 36`) + boot heartbeat / optical telemetry
+//!       2. The thin band-snapshot writer & clipped `y >= 36` blitter for `Dom 7`
+//!       3. Fail-closed fault quarantine (`#PF`/`#GP`/`#UD`/timeout -> scrub `Dom 7` + matte fallback).
 #![forbid(unsafe_code)]
 
+use kernel_hal::cpu::{log_dec, log_hex, log_str};
+use kernel_hal::prod_kpti::ProdDomainRegs;
 use kernel_hal::types::ProdRuntime;
 use kernel_hal::KCell;
 use prod_display_v2::{rgb_to_hw_pixel, screen_vsize_valid, DisplayRect, TRUSTED_BAR_H};
@@ -20,10 +23,46 @@ use session_v2::{compute_workspace_geom, LayoutPreset, WorkspaceGeom};
 
 use crate::edit_buf_v2::EditBuf;
 use crate::glyphs_v2::{blend4, glyph_alpha4, GLYPH_H, GLYPH_W};
-use crate::r3_disp_v2::{R3TileSurface, R3_TILE_H, R3_TILE_W, R3_TILE_WORDS};
+use crate::r3_disp_v2::{R3TileSurface, R3_TILE_WORDS};
+
+pub const DOM_WORKSPACE: usize = 7;
+pub static WORKSPACE_R3_BUNDLE: &[u8] = &r3_workspace_blob::WORKSPACE_R3_BUNDLE;
+
+const VEC_SYSCALL: u64 = 0x80;
+const VEC_PF: u64 = 14;
+const WS_CMD_RENDER_BAND: u32 = 0;
+const WS_CMD_PROBE_GUARD_FAULT: u32 = 3;
+const WS_OUT_MAX_PIXELS: usize = 64 * 1024;
+const WS_R3_TILE_OFF: usize = 4096;
 
 pub(crate) const STRIP_W: usize = 256;
 static PAINT_STRIP: KCell<[u32; STRIP_W]> = KCell::new();
+
+#[derive(Copy, Clone)]
+struct WorkspaceR3Driver {
+    regs: ProdDomainRegs,
+    active: bool,
+    faulted: bool,
+}
+
+impl WorkspaceR3Driver {
+    const fn new() -> Self {
+        Self {
+            regs: ProdDomainRegs::zeroed(),
+            active: false,
+            faulted: false,
+        }
+    }
+}
+
+static PROD_WS_R3: KCell<WorkspaceR3Driver> = KCell::new();
+
+#[inline(never)]
+fn init_ws_r3_once(slot: &mut Option<WorkspaceR3Driver>) {
+    if slot.is_none() {
+        *slot = Some(WorkspaceR3Driver::new());
+    }
+}
 
 #[inline(never)]
 fn init_paint_strip_once(slot: &mut Option<[u32; STRIP_W]>) {
@@ -32,7 +71,7 @@ fn init_paint_strip_once(slot: &mut Option<[u32; STRIP_W]>) {
     }
 }
 
-/// Shared off-stack `256`-pixel (`1 KiB`) scanline scratch buffer in `.bss` (eliminates 9x 1 KiB stack frames).
+/// Shared off-stack `256`-pixel (`1 KiB`) scanline scratch buffer in `.bss`.
 #[inline(always)]
 pub(crate) fn with_paint_strip<R>(f: impl FnOnce(&mut [u32; STRIP_W]) -> R) -> R {
     PAINT_STRIP.with(|slot| {
@@ -43,8 +82,7 @@ pub(crate) fn with_paint_strip<R>(f: impl FnOnce(&mut [u32; STRIP_W]) -> R) -> R
     })
 }
 
-/// Converts internal `0x00RR_GGBB` (`BGRX` native when `pixel_format == 1`) into `RGBX` (`0x00BB_GGRR`)
-/// when running on a `pixel_format == 0` GOP framebuffer (zero work on `BGRX`!).
+/// Converts internal `0x00RR_GGBB` (`BGRX`) into `RGBX` (`0x00BB_GGRR`) when `pixel_format == 0`.
 #[inline(never)]
 fn convert_strip_for_gop(buf: &mut [u32], pixel_format: u32) {
     if pixel_format == 0 {
@@ -67,47 +105,9 @@ fn present_bar_strip_fmt(rt: &ProdRuntime, x: u32, y: u32, buf: &mut [u32]) -> b
     convert_strip_for_gop(buf, rt.info().gop.pixel_format);
     rt.present_prod_bar_span(x, y, buf)
 }
+
 pub const CURSOR_W: usize = 12;
 pub const CURSOR_H: usize = 16;
-
-// Crisp 12x16 angled PS/2 pointer arrow (bit 11 = left edge; dark 1-px outline + warm white fill).
-const CURSOR_EDGE: [u16; CURSOR_H] = [
-    0b1000_0000_0000,
-    0b1100_0000_0000,
-    0b1010_0000_0000,
-    0b1001_0000_0000,
-    0b1000_1000_0000,
-    0b1000_0100_0000,
-    0b1000_0010_0000,
-    0b1000_0001_0000,
-    0b1000_0000_1000,
-    0b1000_0000_0100,
-    0b1000_0011_1100,
-    0b1001_0010_0000,
-    0b1010_1001_0000,
-    0b1100_1001_0000,
-    0b0000_0100_1000,
-    0b0000_0011_0000,
-];
-
-const CURSOR_FILL: [u16; CURSOR_H] = [
-    0b0000_0000_0000,
-    0b0000_0000_0000,
-    0b0100_0000_0000,
-    0b0110_0000_0000,
-    0b0111_0000_0000,
-    0b0111_1000_0000,
-    0b0111_1100_0000,
-    0b0111_1110_0000,
-    0b0111_1111_0000,
-    0b0111_1111_1000,
-    0b0111_1100_0000,
-    0b0110_1100_0000,
-    0b0100_0110_0000,
-    0b0000_0110_0000,
-    0b0000_0011_0000,
-    0b0000_0000_0000,
-];
 
 // Core pure-black lock canvas + matte dark unlocked workspace palette.
 pub const COL_LOCK_BG: u32 = 0x0000_0000;
@@ -246,11 +246,7 @@ impl ShellLog {
         }
         let slot = &mut self.lines[self.count];
         slot.color = color;
-        let n = if text.len() > SHELL_LINE_CAP {
-            SHELL_LINE_CAP
-        } else {
-            text.len()
-        };
+        let n = text.len().min(SHELL_LINE_CAP);
         let mut k = 0usize;
         while k < n {
             slot.buf[k] = text[k];
@@ -313,6 +309,7 @@ pub enum WorkPaintRegion {
     Viewport,
     Shell,
     ShellPrompt,
+    ShellHeader,
 }
 
 #[inline(always)]
@@ -351,9 +348,16 @@ pub fn region_display_rect(sw: u32, sh: u32, preset: LayoutPreset, region: WorkP
         WorkPaintRegion::Editor => Some(g.panes.left),
         WorkPaintRegion::Viewport => Some(g.panes.vp),
         WorkPaintRegion::Shell | WorkPaintRegion::ShellPrompt => Some(g.panes.shell),
+        WorkPaintRegion::ShellHeader => Some(DisplayRect {
+            x: g.panes.shell.x,
+            y: g.panes.shell.y,
+            w: g.panes.shell.w,
+            h: g.panes.shell.h.min(34),
+        }),
     }
 }
 
+/// Shared safe `10x18` text painter (used by Ring-0 trusted lock-screen prompt in `lock_storm_v2`).
 #[inline(never)]
 pub(crate) fn draw_text_into_strip(
     strip: &mut [u32],
@@ -402,12 +406,26 @@ pub fn build_pill_u64(prefix: &[u8], val: u64, suffix: &[u8], out: &mut [u8; 48]
     k
 }
 
+/// Returns current UEFI-seeded monotonic wall-clock `(valid, packed_hms)` via Verus `wall_clock_hms_pure`.
+#[inline(never)]
+pub fn read_wall_clock_packed(rt: &ProdRuntime) -> (bool, u32) {
+    let bi = rt.info();
+    if !bi.boot_wall_valid {
+        return (false, 0);
+    }
+    let now = kernel_hal::cpu::rdtsc_serialized().raw();
+    let hms = hw_seal_v2::wall_clock_hms_pure(
+        bi.boot_wall_sec,
+        now.wrapping_sub(bi.exit_boot_tsc),
+        rt.timer_report().tsc_hz,
+    );
+    (true, hms)
+}
+
 // ===========================================================================
 // 1. Seamless Layer-0 Hardware-Protected Strip (`y = 0..36`) + Boot Oracles
 // ===========================================================================
 
-/// Seamless top 36 px hardware-walled strip: matches matte `#0A0D12` background with ONLY
-/// one quiet `12x12` hardware status dot in the top-left corner (`amber` pre-AEM, `emerald` AEM).
 #[inline(never)]
 pub fn paint_trusted_bar(rt: &ProdRuntime, tpm_aem_verified: bool) {
     let sw = rt.info().gop.h_res as usize;
@@ -420,7 +438,6 @@ pub fn paint_trusted_bar(rt: &ProdRuntime, tpm_aem_verified: bool) {
     rt.flush_prod_fb();
 }
 
-/// Shared safe Layer-2 36 px `TrustedBar` solid + 12x12 badge painter.
 #[inline(never)]
 fn fill_bar_with_badge(
     rt: &ProdRuntime,
@@ -453,7 +470,6 @@ fn fill_bar_with_badge(
     })
 }
 
-/// Shared safe Layer-2 workspace solid-rectangle fill via `present_prod_workspace_span`.
 #[inline(never)]
 pub(crate) fn fill_ws_rect(rt: &ProdRuntime, rect: DisplayRect, color: u32) -> bool {
     if rect.y < TRUSTED_BAR_H || rect.w == 0 || rect.h == 0 {
@@ -482,7 +498,6 @@ pub(crate) fn fill_ws_rect(rt: &ProdRuntime, rect: DisplayRect, color: u32) -> b
     })
 }
 
-/// Boot-time heartbeat mark (Oracles #22-#25).
 #[inline(never)]
 pub fn draw_prod_heartbeat(rt: &ProdRuntime) -> bool {
     let g = rt.info().gop;
@@ -503,7 +518,6 @@ pub fn draw_prod_heartbeat(rt: &ProdRuntime) -> bool {
     true
 }
 
-/// Boot-time `Super+L` self-test lock surface (preserves Oracles #22-#25 pixel anchors unchanged).
 #[inline(never)]
 pub fn draw_prod_lock_surface_and_bar(
     rt: &ProdRuntime,
@@ -541,8 +555,6 @@ pub fn draw_prod_lock_surface_and_bar(
     true
 }
 
-/// Validates TrustedBar exclusion via Verus `noninterference_lock::admit_ring3_rect` and
-/// delegates the clipped `64x64` tile present to Z3-verified `present_prod_rect_clipped`.
 #[inline(never)]
 pub fn present_prod_surface_below_bar(rt: &ProdRuntime, src_dom: usize) -> bool {
     let g = rt.info().gop;
@@ -574,7 +586,6 @@ pub fn present_prod_surface_below_bar(rt: &ProdRuntime, src_dom: usize) -> bool 
     rt.present_prod_rect_clipped(src_dom, DisplayRect { x: 24, y: 48, w: 64, h: 64 })
 }
 
-/// Paints the 62-cell checksummed optical telemetry barcode using Verus `hw_seal_v2`.
 #[inline(never)]
 pub fn paint_prod_optical_telemetry(rt: &ProdRuntime, payload: &[u8; 7]) {
     let g = rt.info().gop;
@@ -614,409 +625,216 @@ pub fn paint_prod_optical_telemetry(rt: &ProdRuntime, payload: &[u8; 7]) {
 }
 
 // ===========================================================================
-// 2. Barebones 3-Pane Workspace (1-Frame Instant Redraw, Single Matte Palette)
-//    (Live Matrix Cloud Storm lock renderer lives in `crate::lock_storm_v2`.)
+// 2. Thin Ring-0 Driver for Unprivileged Ring-3 `Dom 7 (Workspace Compositor)`
 // ===========================================================================
 
-fn line_color_for_code(line: &[u8]) -> u32 {
-    let mut s = line;
-    while !s.is_empty() && (s[0] == b' ' || s[0] == b'\t') {
-        s = &s[1..];
-    }
-    if s.len() >= 2 && s[0] == b'/' && s[1] == b'/' {
-        return COL_DIM;
-    }
-    if s.starts_with(b"const ") || s.starts_with(b"beat ") || s == b"}" {
-        return STUDIO_PAL.accent;
-    }
-    if s.starts_with(b"out ") || s.starts_with(b"out=") {
-        return STUDIO_PAL.accent_alt;
-    }
-    if s.starts_with(b"hp = max") || s.starts_with(b"hp = min") {
-        return COL_SAGE;
-    }
-    COL_IVORY
+#[inline(always)]
+fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+    let b = v.to_le_bytes();
+    buf[off] = b[0];
+    buf[off + 1] = b[1];
+    buf[off + 2] = b[2];
+    buf[off + 3] = b[3];
 }
 
-fn build_editor_status(edit: &EditBuf, focus: FocusPane, out: &mut [u8; 56]) -> usize {
-    let mut k = 0usize;
-    let pfx = b"Ln ";
-    crate::r3_jit_v2::append_bytes(out, &mut k, pfx);
-    let ln = edit.cur_line() + 1;
-    crate::r3_jit_v2::append_bytes(out, &mut k, &[b'0' + (ln / 10) as u8, b'0' + (ln % 10) as u8]);
-    crate::r3_jit_v2::append_bytes(out, &mut k, b"  Col ");
-    let col = edit.cur_col() + 1;
-    crate::r3_jit_v2::append_bytes(out, &mut k, &[b'0' + (col / 10) as u8, b'0' + (col % 10) as u8]);
-    let sfx: &[u8] = if focus == FocusPane::Editor {
-        b"  |  Tab: terminal  |  Ctrl+R: run"
+#[inline(always)]
+fn put_rect(buf: &mut [u8], off: usize, r: RectU) {
+    put_u32(buf, off, r.x as u32);
+    put_u32(buf, off + 4, r.y as u32);
+    put_u32(buf, off + 8, r.w as u32);
+    put_u32(buf, off + 12, r.h as u32);
+}
+
+#[inline(always)]
+fn put_opt_rect(buf: &mut [u8], off: usize, r: Option<DisplayRect>) {
+    if let Some(d) = r {
+        put_u32(buf, off, d.x);
+        put_u32(buf, off + 4, d.y);
+        put_u32(buf, off + 8, d.w);
+        put_u32(buf, off + 12, d.h);
+    }
+}
+
+/// Scrubs and unmaps Ring-3 `Dom 7 (Workspace)` (`Super+L` / clean reboot).
+#[inline(never)]
+pub fn scrub_workspace_r3(rt: &ProdRuntime) {
+    PROD_WS_R3.with(|slot| {
+        if let Some(drv) = slot.as_mut() {
+            drv.active = false;
+            drv.faulted = false;
+        }
+    });
+    let _ = rt.scrub_prod_mp_domain(DOM_WORKSPACE);
+}
+
+/// Phase 19A Boot-A simultaneous multi-domain check for `Dom 7 (Workspace Compositor)`:
+/// Stages `Dom 7` WHILE `Dom 2 (LockArt)` is live, renders a `64x36` band of the editor header,
+/// verifies pixel `(32, 56) == 0x0013_1820` (`STUDIO_PAL.hdr_bg`), proves hardware `P=0` guard
+/// page trap `#PF (vec=14, err=6)`, and scrubs ONLY `Dom 7` (leaving `Dom 2` untouched!).
+#[inline(never)]
+pub fn run_workspace_r3_boot_probe(rt: &ProdRuntime) -> Option<(u32, u64, u64)> {
+    let mut regs = ProdDomainRegs::zeroed();
+    if !rt.stage_prod_domain_mp(DOM_WORKSPACE, WORKSPACE_R3_BUNDLE, &mut regs) {
+        return None;
+    }
+    let mut hdr = [0u8; 256];
+    put_u32(&mut hdr, 0, WS_CMD_RENDER_BAND);
+    put_u32(&mut hdr, 4, 1920);
+    put_u32(&mut hdr, 8, 1200);
+    put_u32(&mut hdr, 12, 16); // bx0
+    put_u32(&mut hdr, 16, 52); // by0
+    put_u32(&mut hdr, 20, 64); // bw
+    put_u32(&mut hdr, 24, 36); // bh
+    put_u32(&mut hdr, 28, 0);  // flags (WorkShell focus, Balanced)
+    put_rect(&mut hdr, 32, RectU { x: 16, y: 52, w: 936, h: 1132 });
+    if !rt.write_prod_mp_cmd(DOM_WORKSPACE, 0, &hdr) {
+        let _ = rt.scrub_prod_mp_domain(DOM_WORKSPACE);
+        return None;
+    }
+    rt.run_prod_domain(&mut regs);
+    if regs.trap_vec() != VEC_SYSCALL || regs.rax() != 0 || regs.rdi() != (64 * 36) as u64 {
+        let _ = rt.scrub_prod_mp_domain(DOM_WORKSPACE);
+        return None;
+    }
+    let mut px = [0u32; 1];
+    // Local pixel (16, 4) inside band (16, 52, w=64) == screen (32, 56) == Oracle #26 `ed_hdr_pt`!
+    let got = rt.copy_prod_mp_out_u32(DOM_WORKSPACE, 4 * 64 + 16, &mut px);
+    let sample = if got == 1 { px[0] } else { 0 };
+
+    // Probe hardware `P=0` guard page fault (`GUARD_VA = 0x100_0000_0000` -> `#PF vec=14 err=6`)!
+    let guard_cmd = WS_CMD_PROBE_GUARD_FAULT.to_le_bytes();
+    let _ = rt.write_prod_mp_cmd(DOM_WORKSPACE, 0, &guard_cmd);
+    rt.run_prod_domain(&mut regs);
+    let pf_vec = regs.trap_vec();
+    let pf_err = regs.trap_err();
+    let pf_cr2 = regs.trap_cr2();
+    let scrubbed = rt.scrub_prod_mp_domain(DOM_WORKSPACE);
+    if scrubbed && sample == STUDIO_PAL.hdr_bg && pf_vec == VEC_PF && pf_err == 6 && pf_cr2 == hw_seal_v2::R3_MP_BASE_VA {
+        Some((sample, pf_vec, pf_err))
     } else {
-        b"  |  Tab: editor  |  Ctrl+R: run"
-    };
-    crate::r3_jit_v2::append_bytes(out, &mut k, sfx);
-    k
-}
-
-#[inline(never)]
-fn fill_caret_span(strip: &mut [u32], x0: usize, cx: usize, col: u32) {
-    let mut p = 0usize;
-    while p < strip.len() {
-        let px = x0 + p;
-        if px >= cx && px < cx + 9 {
-            strip[p] = col;
-        }
-        p += 1;
-    }
-}
-
-fn layout_label_bytes(p: LayoutPreset) -> &'static [u8] {
-    match p {
-        LayoutPreset::Balanced => b"balanced",
-        LayoutPreset::WideEditor => b"wide ed",
-        LayoutPreset::WideViewport => b"wide out",
+        None
     }
 }
 
 #[inline(never)]
-fn fill_editor_span(
-    strip: &mut [u32],
-    x0: usize,
-    y: usize,
-    left: RectU,
-    run_pill: Option<DisplayRect>,
-    focus: FocusPane,
+fn stage_ws_snapshot(
+    rt: &ProdRuntime,
+    lay: PaneLayout,
+    info: WorkViewInfo,
     edit: &EditBuf,
-    ed_stat: &[u8],
-) {
-    let pal = STUDIO_PAL;
-    let hdr_h = 34usize;
-    let row_h = if left.h >= 960 { 28usize } else { 20usize };
-    let ly = y - left.y;
-    let ed_bd = if focus == FocusPane::Editor { pal.accent } else { pal.border };
-    let n = strip.len();
-
-    let mut i = 0usize;
-    while i < n {
-        let x = x0 + i;
-        if x >= left.x && x < left.x1() {
-            let lx = x - left.x;
-            let col = if ly == 0 || (focus == FocusPane::Editor && ly == 1) {
-                ed_bd
-            } else if ly == left.h - 1 || lx == 0 || lx == left.w - 1 {
-                ed_bd
-            } else if ly < hdr_h {
-                if ly == hdr_h - 1 { pal.border } else { pal.hdr_bg }
-            } else if ly >= left.h.saturating_sub(28) {
-                if ly == left.h.saturating_sub(28) { pal.border } else { pal.status_bg }
-            } else if lx == 46 {
-                pal.gutter_line
-            } else if ly >= hdr_h + 12 && ly < left.h.saturating_sub(32) {
-                let lidx = (ly - (hdr_h + 12)) / row_h;
-                if edit.err_line() != 0 && lidx + 1 == edit.err_line() {
-                    0x0030_1416
-                } else if focus == FocusPane::Editor && lidx == edit.cur_line() {
-                    pal.active_row
-                } else {
-                    pal.pane_bg
-                }
-            } else {
-                pal.pane_bg
-            };
-            strip[i] = col;
-        }
-        i += 1;
-    }
-
-    if y < left.y + hdr_h {
-        let raw_name = edit.name_bytes();
-        let mut tbuf = [0u8; 22];
-        let mut tn = raw_name.len().min(20);
-        tbuf[..tn].copy_from_slice(&raw_name[..tn]);
-        if edit.is_unsaved() && tn < tbuf.len() {
-            tbuf[tn] = b'*';
-            tn += 1;
-        }
-        draw_text_into_strip(strip, x0, y, left.x + 18, left.y + 8, &tbuf[..tn], COL_IVORY);
-        if let Some(rp) = run_pill {
-            draw_text_into_strip(
-                strip,
-                x0,
-                y,
-                (rp.x as usize) + 16,
-                (rp.y as usize) + 8,
-                b"Ctrl+R run",
-                if focus == FocusPane::Editor { pal.accent } else { COL_MUTED },
-            );
-        }
-    } else if y >= left.y1().saturating_sub(26) {
-        draw_text_into_strip(
-            strip,
-            x0,
-            y,
-            left.x + 16,
-            left.y1().saturating_sub(22),
-            ed_stat,
-            COL_MUTED,
-        );
-    } else if y >= left.y + hdr_h + 12 && y < left.y1().saturating_sub(32) {
-        let rel = y - (left.y + hdr_h + 12);
-        let lidx = rel / row_h;
-        if lidx < edit.line_count() {
-            let row_y = left.y + hdr_h + 12 + lidx * row_h;
-            let mut ln = [b' ', b' '];
-            let num = lidx + 1;
-            ln[0] = b'0' + (num / 10) as u8;
-            ln[1] = b'0' + (num % 10) as u8;
-            let ln_fg = if focus == FocusPane::Editor && lidx == edit.cur_line() { pal.accent } else { COL_DIM };
-            draw_text_into_strip(strip, x0, y, left.x + 14, row_y, &ln, ln_fg);
-            let code = edit.line_bytes(lidx);
-            let col = if edit.err_line() != 0 && lidx + 1 == edit.err_line() {
-                COL_WHITE
-            } else {
-                line_color_for_code(code)
-            };
-            draw_text_into_strip(strip, x0, y, left.x + 58, row_y, code, col);
-            if focus == FocusPane::Editor && lidx == edit.cur_line() && y >= row_y + 1 && y < row_y + GLYPH_H - 1 {
-                let cx = left.x + 58 + edit.cur_col() * GLYPH_W;
-                fill_caret_span(strip, x0, cx, pal.accent);
-                if edit.cur_col() < code.len() {
-                    draw_text_into_strip(strip, x0, y, cx, row_y, &code[edit.cur_col()..edit.cur_col() + 1], pal.pane_bg);
-                }
-            }
-        }
-    }
-}
-
-#[inline(never)]
-fn fill_shell_span(
-    strip: &mut [u32],
-    x0: usize,
-    y: usize,
-    shell: RectU,
-    focus: FocusPane,
-    last_run_err: bool,
     shell_log: &ShellLog,
     typed_cmd: &[u8],
-) {
-    let pal = STUDIO_PAL;
-    let hdr_h = 34usize;
-    let ly = y - shell.y;
-    let sh_bd = if focus == FocusPane::WorkShell { pal.accent } else { pal.border };
-    let n = strip.len();
+    r3_tile: Option<&R3TileSurface>,
+    r3_pixels: Option<&[u64; R3_TILE_WORDS]>,
+    cursor: Option<(u16, u16)>,
+    need_tile_pixels: bool,
+) -> bool {
+    let (clock_valid, clock_hms) = read_wall_clock_packed(rt);
+    let preset_bits: u32 = match info.layout {
+        LayoutPreset::Balanced => 0,
+        LayoutPreset::WideEditor => 1,
+        LayoutPreset::WideViewport => 2,
+    };
+    let tile_valid = r3_tile.map(|t| t.valid).unwrap_or(false);
+    let tile_faulted = r3_tile.map(|t| t.faulted).unwrap_or(false);
+    let mut flags: u32 = preset_bits << 1;
+    if info.focus == FocusPane::Editor { flags |= 1 << 0; }
+    if info.last_run_err { flags |= 1 << 3; }
+    if lay.run_pill.is_some() { flags |= 1 << 4; }
+    if lay.wm_pill.is_some() { flags |= 1 << 5; }
+    if edit.is_unsaved() { flags |= 1 << 6; }
+    if cursor.is_some() { flags |= 1 << 7; }
+    if tile_valid { flags |= 1 << 8; }
+    if tile_faulted { flags |= 1 << 9; }
+    if clock_valid { flags |= 1 << 10; }
 
-    let mut i = 0usize;
-    while i < n {
-        let x = x0 + i;
-        if x >= shell.x && x < shell.x1() {
-            let lx = x - shell.x;
-            let col = if ly == 0 || (focus == FocusPane::WorkShell && ly == 1) {
-                sh_bd
-            } else if ly == shell.h - 1 || lx == 0 || lx == shell.w - 1 {
-                sh_bd
-            } else if ly < hdr_h {
-                if ly == hdr_h - 1 { pal.border } else { pal.hdr_bg }
-            } else {
-                pal.shell_bg
-            };
-            strip[i] = col;
-        }
-        i += 1;
+    let mut hdr = [0u8; 256];
+    put_u32(&mut hdr, 0, WS_CMD_RENDER_BAND);
+    put_u32(&mut hdr, 4, lay.sw as u32);
+    put_u32(&mut hdr, 8, lay.sh as u32);
+    put_u32(&mut hdr, 28, flags);
+    put_rect(&mut hdr, 32, lay.left);
+    put_rect(&mut hdr, 48, lay.vp);
+    put_rect(&mut hdr, 64, lay.shell);
+    put_opt_rect(&mut hdr, 80, lay.run_pill);
+    put_opt_rect(&mut hdr, 96, lay.wm_pill);
+    if let Some((cx, cy)) = cursor {
+        put_u32(&mut hdr, 112, cx as u32);
+        put_u32(&mut hdr, 116, cy as u32);
+    }
+    put_u32(&mut hdr, 120, clock_hms);
+    let lcnt = edit.line_count().min(32);
+    put_u32(&mut hdr, 124, lcnt as u32);
+    put_u32(&mut hdr, 128, edit.cur_line() as u32);
+    put_u32(&mut hdr, 132, edit.cur_col() as u32);
+    put_u32(&mut hdr, 136, edit.err_line() as u32);
+    let nm = edit.name_bytes();
+    let nlen = nm.len().min(20);
+    put_u32(&mut hdr, 140, nlen as u32);
+    hdr[144..144 + nlen].copy_from_slice(&nm[..nlen]);
+    let scnt = shell_log.count.min(SHELL_LOG_LINES);
+    put_u32(&mut hdr, 168, scnt as u32);
+    let tlen = typed_cmd.len().min(SHELL_LINE_CAP);
+    put_u32(&mut hdr, 172, tlen as u32);
+    hdr[176..176 + tlen].copy_from_slice(&typed_cmd[..tlen]);
+    if !rt.write_prod_mp_cmd(DOM_WORKSPACE, 0, &hdr) {
+        return false;
     }
 
-    if y < shell.y + hdr_h {
-        draw_text_into_strip(strip, x0, y, shell.x + 16, shell.y + 8, b"terminal", COL_IVORY);
-        let st_txt: &[u8] = if last_run_err { b"err" } else { b"ok" };
-        let st_fg = if last_run_err { COL_REJECT_BG } else { COL_SAGE };
-        draw_text_into_strip(strip, x0, y, shell.x1().saturating_sub(48), shell.y + 8, st_txt, st_fg);
-    } else if y >= shell.y + hdr_h + 14 && y < shell.y1().saturating_sub(10) {
-        let sy0 = shell.y + hdr_h + 14;
-        let sx = shell.x + 18;
-        let rh = if shell.h >= 420 { 28usize } else { 22usize };
-        let mut li = 0usize;
-        while li < shell_log.count {
-            let row_y = sy0 + li * rh;
-            if y >= row_y && y < row_y + GLYPH_H {
-                let sl = &shell_log.lines[li];
-                let txt = &sl.buf[..sl.len as usize];
-                if txt.starts_with(b"createos> ") {
-                    draw_text_into_strip(strip, x0, y, sx, row_y, b"createos> ", pal.accent);
-                    draw_text_into_strip(strip, x0, y, sx + 100, row_y, &txt[10..], COL_IVORY);
-                } else {
-                    draw_text_into_strip(strip, x0, y, sx, row_y, txt, sl.color);
+    let mut elens = [0u8; 32];
+    let mut r = 0usize;
+    while r < lcnt {
+        let lb = edit.line_bytes(r);
+        let clen = lb.len().min(64);
+        elens[r] = clen as u8;
+        if clen > 0 && !rt.write_prod_mp_cmd(DOM_WORKSPACE, 288 + r * 64, &lb[..clen]) {
+            return false;
+        }
+        r += 1;
+    }
+    if !rt.write_prod_mp_cmd(DOM_WORKSPACE, 256, &elens) {
+        return false;
+    }
+
+    let mut scols = [0u8; 36];
+    let mut slens = [0u8; 12];
+    let mut li = 0usize;
+    while li < scnt {
+        let sl = &shell_log.lines[li];
+        put_u32(&mut scols, li * 4, sl.color);
+        let n = (sl.len as usize).min(SHELL_LINE_CAP);
+        slens[li] = n as u8;
+        if n > 0 && !rt.write_prod_mp_cmd(DOM_WORKSPACE, 2384 + li * SHELL_LINE_CAP, &sl.buf[..n]) {
+            return false;
+        }
+        li += 1;
+    }
+    if !rt.write_prod_mp_cmd(DOM_WORKSPACE, 2336, &scols)
+        || !rt.write_prod_mp_cmd(DOM_WORKSPACE, 2372, &slens)
+    {
+        return false;
+    }
+
+    if need_tile_pixels && tile_valid && !tile_faulted {
+        if let Some(pix) = r3_pixels {
+            let mut chunk = [0u8; 256];
+            let mut wi = 0usize;
+            while wi < R3_TILE_WORDS {
+                let n_w = (R3_TILE_WORDS - wi).min(32);
+                let mut k = 0usize;
+                while k < n_w {
+                    let b = pix[wi + k].to_le_bytes();
+                    chunk[k * 8..k * 8 + 8].copy_from_slice(&b);
+                    k += 1;
                 }
-            }
-            li += 1;
-        }
-        let py = sy0 + rh * 10;
-        if y >= py && y < py + GLYPH_H {
-            draw_text_into_strip(strip, x0, y, sx, py, b"createos> ", pal.accent);
-            draw_text_into_strip(strip, x0, y, sx + 100, py, typed_cmd, COL_IVORY);
-            let caret_x = sx + 100 + typed_cmd.len() * GLYPH_W + 2;
-            if y >= py + 2 && y < py + GLYPH_H - 2 {
-                let caret_col = if focus == FocusPane::WorkShell { pal.accent } else { pal.border };
-                fill_caret_span(strip, x0, caret_x, caret_col);
+                if !rt.write_prod_mp_cmd(DOM_WORKSPACE, WS_R3_TILE_OFF + wi * 8, &chunk[..n_w * 8]) {
+                    return false;
+                }
+                wi += n_w;
             }
         }
     }
-}
-
-#[inline(never)]
-fn overlay_cursor_in_strip(strip: &mut [u32], x0: usize, y: usize, cursor: Option<(u16, u16)>) {
-    if y < TRUSTED_BAR_H as usize {
-        return;
-    }
-    let Some((cx_u16, cy_u16)) = cursor else {
-        return;
-    };
-    let cx = cx_u16 as usize;
-    let cy = cy_u16 as usize;
-    if y < cy || y >= cy + CURSOR_H {
-        return;
-    }
-    let sx1 = x0 + strip.len();
-    if cx + CURSOR_W <= x0 || cx >= sx1 {
-        return;
-    }
-    let row = y - cy;
-    let edge = CURSOR_EDGE[row];
-    let fill = CURSOR_FILL[row];
-    let xs = if cx > x0 { cx } else { x0 };
-    let xe = (cx + CURSOR_W).min(sx1);
-    let mut px = xs;
-    while px < xe {
-        let bit = 1u16 << ((CURSOR_W - 1) - (px - cx));
-        if (edge & bit) != 0 {
-            strip[px - x0] = 0x0007_090D;
-        } else if (fill & bit) != 0 {
-            strip[px - x0] = COL_WHITE;
-        }
-        px += 1;
-    }
-}
-
-#[inline(never)]
-fn overlay_r3_tile_in_strip(
-    strip: &mut [u32],
-    x0: usize,
-    y: usize,
-    vp: RectU,
-    r3_tile: Option<&R3TileSurface>,
-    r3_pixels: Option<&[u64; R3_TILE_WORDS]>,
-) {
-    let Some(tile) = r3_tile else {
-        return;
-    };
-    if !tile.valid && !tile.faulted {
-        return;
-    }
-    let hdr_h = 34usize;
-    let body_y0 = vp.y + hdr_h;
-    let body_h = vp.h.saturating_sub(hdr_h);
-    let (sx_shift, scale_y, tw, th) = if vp.w >= 580 && body_h >= 160 {
-        (1usize, 2usize, R3_TILE_W * 2, R3_TILE_H * 2)
-    } else {
-        (0usize, 1usize, R3_TILE_W, R3_TILE_H)
-    };
-    let tx0 = vp.x + vp.w.saturating_sub(tw) / 2;
-    let ty0 = body_y0 + body_h.saturating_sub(th) / 2;
-
-    // Quiet caption directly above the centered live output tile.
-    let cap_y = ty0.saturating_sub(26);
-    if cap_y >= body_y0 + 4 && y >= cap_y && y < cap_y + GLYPH_H {
-        if tile.faulted {
-            draw_text_into_strip(strip, x0, y, tx0, cap_y, b"output paused - run: disp recover", COL_REJECT_BG);
-        } else {
-            draw_text_into_strip(strip, x0, y, tx0, cap_y, b"live output", COL_DIM);
-        }
-    }
-
-    if y < ty0 || y >= ty0 + th || y >= vp.y1() {
-        return;
-    }
-    let x1 = x0 + strip.len();
-    let tx1 = (tx0 + tw).min(vp.x1());
-    if tx1 <= x0 || tx0 >= x1 {
-        return;
-    }
-    let xs = tx0.max(x0).max(vp.x);
-    let xe = tx1.min(x1);
-    if xs >= xe {
-        return;
-    }
-    if tile.faulted {
-        let on_top_bot = y == ty0 || y + 1 == ty0 + th;
-        let mut px = xs;
-        while px < xe {
-            let on_edge = on_top_bot || px == tx0 || px + 1 == tx1;
-            strip[px - x0] = if on_edge { COL_REJECT_BG } else { 0x0024_1114 };
-            px += 1;
-        }
-        draw_text_into_strip(strip, x0, y, tx0 + 16, ty0 + 18, b"display process paused", COL_IVORY);
-        if th >= 80 {
-            draw_text_into_strip(strip, x0, y, tx0 + 16, ty0 + 44, b"type: disp recover", COL_AMBER);
-        }
-        return;
-    }
-    let Some(pix_words) = r3_pixels else {
-        return;
-    };
-    let ty = (y - ty0) / scale_y;
-    if ty >= R3_TILE_H {
-        return;
-    }
-    let row_off = ty * R3_TILE_W;
-    let mut px = xs;
-    while px < xe {
-        let tx = (px - tx0) >> sx_shift;
-        if tx < R3_TILE_W {
-            let idx = row_off + tx;
-            let shift = (idx & 1) << 5;
-            strip[px - x0] = (pix_words[idx >> 1] >> shift) as u32;
-        }
-        px += 1;
-    }
-}
-
-#[inline(never)]
-fn fill_viewport_span(
-    strip: &mut [u32],
-    x0: usize,
-    y: usize,
-    vp: RectU,
-    wm_pill: Option<DisplayRect>,
-    layout: LayoutPreset,
-    r3_tile: Option<&R3TileSurface>,
-    r3_pixels: Option<&[u64; R3_TILE_WORDS]>,
-) {
-    let pal = STUDIO_PAL;
-    let hdr_h = 34usize;
-    let ly = y - vp.y;
-    let n = strip.len();
-
-    let mut i = 0usize;
-    while i < n {
-        let x = x0 + i;
-        if x >= vp.x && x < vp.x1() {
-            let lx = x - vp.x;
-            let col = if ly == 0 || ly == vp.h - 1 || lx == 0 || lx == vp.w - 1 {
-                pal.border
-            } else if ly < hdr_h {
-                if ly == hdr_h - 1 { pal.border } else { pal.hdr_bg }
-            } else {
-                pal.shell_bg
-            };
-            strip[i] = col;
-        }
-        i += 1;
-    }
-
-    if y < vp.y + hdr_h {
-        draw_text_into_strip(strip, x0, y, vp.x + 16, vp.y + 8, b"output", COL_IVORY);
-        if let Some(wp) = wm_pill {
-            draw_text_into_strip(strip, x0, y, (wp.x as usize) + 10, (wp.y as usize) + 8, layout_label_bytes(layout), COL_MUTED);
-        }
-    } else {
-        overlay_r3_tile_in_strip(strip, x0, y, vp, r3_tile, r3_pixels);
-    }
+    true
 }
 
 #[inline(never)]
@@ -1035,45 +853,97 @@ fn paint_workstation_rect(
     r3_pixels: Option<&[u64; R3_TILE_WORDS]>,
     cursor: Option<(u16, u16)>,
 ) {
-    let mut ed_stat = [0u8; 56];
-    let ed_stat_len = build_editor_status(edit, info.focus, &mut ed_stat);
-
     let x_end = rx1.min(lay.sw);
     let y_lim = y_end.min(lay.sh);
     if rx0 >= x_end || y_start >= y_lim || y_start < TRUSTED_BAR_H as usize {
         return;
     }
-    with_paint_strip(|strip| {
-        let mut y = y_start;
-        while y < y_lim {
-            let mut x0 = rx0;
-            while x0 < x_end {
-                let n = (x_end - x0).min(STRIP_W);
-                let x1 = x0 + n;
-                let mut i = 0usize;
-                while i < n {
-                    strip[i] = STUDIO_PAL.work_bg;
-                    i += 1;
-                }
-                if y >= lay.left.y && y < lay.left.y1() && x1 > lay.left.x && x0 < lay.left.x1() {
-                    fill_editor_span(&mut strip[..n], x0, y, lay.left, lay.run_pill, info.focus, edit, &ed_stat[..ed_stat_len]);
-                }
-                if y >= lay.vp.y && y < lay.vp.y1() && x1 > lay.vp.x && x0 < lay.vp.x1() {
-                    fill_viewport_span(&mut strip[..n], x0, y, lay.vp, lay.wm_pill, info.layout, r3_tile, r3_pixels);
-                }
-                if y >= lay.shell.y && y < lay.shell.y1() && x1 > lay.shell.x && x0 < lay.shell.x1() {
-                    fill_shell_span(&mut strip[..n], x0, y, lay.shell, info.focus, info.last_run_err, shell_log, typed_cmd);
-                }
-                overlay_cursor_in_strip(&mut strip[..n], x0, y, cursor);
-                let _ = present_ws_strip_fmt(rt, x0 as u32, y as u32, &mut strip[..n]);
-                x0 += n;
-            }
-            y += 1;
+    let bw = x_end - rx0;
+    let max_bh = (WS_OUT_MAX_PIXELS / bw).max(1);
+    let overlaps_vp = y_lim > lay.vp.y + 34 && y_start < lay.vp.y1() && x_end > lay.vp.x && rx0 < lay.vp.x1();
+
+    let ok = PROD_WS_R3.with(|slot| {
+        if slot.is_none() {
+            init_ws_r3_once(slot);
         }
+        let Some(drv) = slot.as_mut() else {
+            return false;
+        };
+        if drv.faulted {
+            return false;
+        }
+        if !drv.active {
+            if !rt.stage_prod_domain_mp(DOM_WORKSPACE, WORKSPACE_R3_BUNDLE, &mut drv.regs) {
+                drv.faulted = true;
+                return false;
+            }
+            drv.active = true;
+        }
+        if !stage_ws_snapshot(rt, lay, info, edit, shell_log, typed_cmd, r3_tile, r3_pixels, cursor, overlaps_vp) {
+            return false;
+        }
+
+        let mut by = y_start;
+        while by < y_lim {
+            let bh = (y_lim - by).min(max_bh);
+            let mut band = [0u8; 16];
+            put_u32(&mut band, 0, rx0 as u32);
+            put_u32(&mut band, 4, by as u32);
+            put_u32(&mut band, 8, bw as u32);
+            put_u32(&mut band, 12, bh as u32);
+            if !rt.write_prod_mp_cmd(DOM_WORKSPACE, 12, &band) {
+                return false;
+            }
+            rt.run_prod_domain(&mut drv.regs);
+            if drv.regs.trap_vec() != VEC_SYSCALL
+                || drv.regs.rax() != 0
+                || drv.regs.rdi() != (bw * bh) as u64
+            {
+                let tv = drv.regs.trap_vec();
+                let te = drv.regs.trap_err();
+                let tc = drv.regs.trap_cr2();
+                drv.active = false;
+                drv.faulted = true;
+                let _ = rt.scrub_prod_mp_domain(DOM_WORKSPACE);
+                log_str("PROD_WS_R3: QUARANTINED vec=");
+                log_dec(tv);
+                log_str(" err=");
+                log_dec(te);
+                log_str(" cr2=");
+                log_hex(tc);
+                log_str("\n");
+                return false;
+            }
+            with_paint_strip(|strip| {
+                let mut row = 0usize;
+                while row < bh {
+                    let y = by + row;
+                    let mut dx = 0usize;
+                    while dx < bw {
+                        let n = (bw - dx).min(STRIP_W);
+                        let got = rt.copy_prod_mp_out_u32(DOM_WORKSPACE, row * bw + dx, &mut strip[..n]);
+                        if got == n {
+                            let _ = present_ws_strip_fmt(rt, (rx0 + dx) as u32, y as u32, &mut strip[..n]);
+                        }
+                        dx += n;
+                    }
+                    row += 1;
+                }
+            });
+            by += bh;
+        }
+        true
     });
+
+    if !ok {
+        let _ = fill_ws_rect(
+            rt,
+            DisplayRect { x: rx0 as u32, y: y_start as u32, w: bw as u32, h: (y_lim - y_start) as u32 },
+            STUDIO_PAL.work_bg,
+        );
+    }
 }
 
-/// Unified workspace presenter (replaces 4 duplicate pane painters -> ~3 KB .text reclaimed!).
 #[inline(never)]
 pub fn paint_workstation_region(
     rt: &ProdRuntime,
@@ -1100,6 +970,7 @@ pub fn paint_workstation_region(
         WorkPaintRegion::Editor => (lay.left.x, lay.left.x1(), lay.left.y, lay.left.y1()),
         WorkPaintRegion::Viewport => (lay.vp.x, lay.vp.x1(), lay.vp.y, lay.vp.y1()),
         WorkPaintRegion::Shell => (lay.shell.x, lay.shell.x1(), lay.shell.y, lay.shell.y1()),
+        WorkPaintRegion::ShellHeader => (lay.shell.x, lay.shell.x1(), lay.shell.y, lay.shell.y + lay.shell.h.min(34)),
         WorkPaintRegion::ShellPrompt => {
             let sy0 = lay.shell.y + 34 + 14;
             let rh = if lay.shell.h >= 420 { 28usize } else { 22usize };
@@ -1114,7 +985,6 @@ pub fn paint_workstation_region(
     rt.flush_prod_fb();
 }
 
-/// Zero-overdraw dirty-rect cursor update (`<= 2` verified `12x16` `DirtyRectU16` rectangles).
 #[inline(never)]
 pub fn paint_cursor_move(
     rt: &ProdRuntime,

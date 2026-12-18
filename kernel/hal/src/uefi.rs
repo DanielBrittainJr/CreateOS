@@ -246,6 +246,25 @@ pub(crate) unsafe fn collect_and_exit_boot(
         fatal_halt("FATAL: PE layout parse failed or W+X section detected\n");
     }
 
+    let mut boot_wall_sec = 0u32;
+    let mut boot_wall_valid = false;
+    if !st._rt.is_null() {
+        let rt_svcs = &*(st._rt as *const RuntimeServices);
+        let mut et = EfiTime {
+            year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0,
+            _pad1: 0, nanosecond: 0, timezone: 0, daylight: 0, _pad2: 0,
+        };
+        if (rt_svcs.get_time)(&mut et, ptr::null_mut()) == 0
+            && et.hour < 24 && et.minute < 60 && et.second < 60
+        {
+            boot_wall_sec = (et.hour as u32)
+                .wrapping_mul(3600)
+                .wrapping_add((et.minute as u32).wrapping_mul(60))
+                .wrapping_add(et.second as u32);
+            boot_wall_valid = true;
+        }
+    }
+
     static EBS_MAX_ATTEMPTS: usize = 4;
     let max_att = ptr::read_volatile(ptr::addr_of!(EBS_MAX_ATTEMPTS));
     let mut exited = false;
@@ -306,6 +325,8 @@ pub(crate) unsafe fn collect_and_exit_boot(
     ptr::write(ptr::addr_of_mut!((*bi).tpm2_present), acpi.has_tpm2);
     ptr::write(ptr::addr_of_mut!((*bi).tpm2_start_method), acpi.tpm2_start_method);
     ptr::write(ptr::addr_of_mut!((*bi).tpm2_ctrl_area), acpi.tpm2_ctrl_area);
+    ptr::write(ptr::addr_of_mut!((*bi).boot_wall_sec), boot_wall_sec);
+    ptr::write(ptr::addr_of_mut!((*bi).boot_wall_valid), boot_wall_valid);
 
     ExitedBoot::from_initialized_slot()
 }
@@ -479,6 +500,30 @@ struct ConfigurationTable {
     vendor_guid: Guid,
     vendor_table: *const c_void,
 }
+
+#[repr(C)]
+struct EfiTime {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    _pad1: u8,
+    nanosecond: u32,
+    timezone: i16,
+    daylight: u8,
+    _pad2: u8,
+}
+
+#[repr(C)]
+struct RuntimeServices {
+    hdr: TableHeader,
+    get_time: extern "efiapi" fn(*mut EfiTime, *mut c_void) -> usize,
+}
+
+const _: () = assert!(offset_of!(RuntimeServices, get_time) == 24);
+const _: () = assert!(core::mem::size_of::<EfiTime>() == 16);
 
 #[repr(C)]
 struct BootServices {

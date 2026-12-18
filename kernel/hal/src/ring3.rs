@@ -509,21 +509,17 @@ pub(crate) unsafe fn paint_optical_rows(
 
 #[inline(never)]
 pub(crate) unsafe fn paint_fatal_bar(g: crate::types::GopInfo, msg: &str) -> bool {
-    if hw_seal_v2::telemetry_bar_layout_pure(g.fb_base.raw(), g.fb_size, g.ppsl, g.h_res, g.v_res).is_none() {
-        return false;
-    }
     let payload = hw_seal_v2::fatal_fnv1a_payload_pure(msg.as_bytes());
-    paint_optical_telemetry_bar(&g, &payload);
-    true
+    paint_optical_telemetry_bar(&g, &payload)
 }
 
 #[inline(never)]
 pub(crate) unsafe fn paint_optical_telemetry_bar(
     g: &crate::types::GopInfo,
     payload: &[u8; 7],
-) {
+) -> bool {
     let Some(lay) = hw_seal_v2::telemetry_bar_layout_pure(g.fb_base.raw(), g.fb_size, g.ppsl, g.h_res, g.v_res) else {
-        return;
+        return false;
     };
     let bg_color: u32 = if payload[0] == 0xFF { 0x000A_4A24 } else { 0x006A_1010 };
     crate::prod_kpti::fill_gop_rect(g, 0, 0, g.h_res as usize, g.v_res as usize, bg_color);
@@ -535,5 +531,6 @@ pub(crate) unsafe fn paint_optical_telemetry_bar(
         cell = cell.wrapping_add(1);
     }
     sfence();
+    true
 }
 

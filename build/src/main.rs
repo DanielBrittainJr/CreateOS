@@ -914,17 +914,26 @@ fn build_kernel_variant(
     Ok((efi_out, map_out))
 }
 
-/// Phase 18D: Compiles standalone unprivileged Ring-3 `Dom 2 (LockArt)` (`userspace/r3_lockart`)
+/// Phase 18D/19A: Compiles one standalone unprivileged Ring-3 domain (`userspace/<dir_name>`)
 /// with the exact locked `rustc` + `lld-link`, audits `0` imports / `0` `.reloc` / `0` W+X /
-/// `0` SIMD / `0` Ring-0 privileged ops, and emits flat Verus-validated `out/r3/lockart.r3b`.
-fn build_r3_lockart_bundle(
+/// `0` SIMD / `0` Ring-0 privileged ops, and emits flat Verus-validated `R3B1` static rlib.
+#[allow(clippy::too_many_arguments)]
+fn build_r3_bundle(
     lock: &ToolLock,
     root: &Path,
     out_dir: &Path,
     cache_dir: &Path,
     metrics: &mut BuildMetrics,
+    dir_name: &str,
+    dom_tag: &str,
+    entry_sym: &str,
+    blob_crate: &str,
+    static_name: &str,
+    cmd_pages: u32,
+    stk_pages: u32,
+    out_pages: u32,
 ) -> Result<(PathBuf, gates::R3PackReport), String> {
-    let r3_dir = root.join("userspace").join("r3_lockart").join("src");
+    let r3_dir = root.join("userspace").join(dir_name).join("src");
     let r3_entry = r3_dir.join("main.rs");
     let mut r3_files = Vec::new();
     collect_rs_recursive(&r3_dir, &mut r3_files)?;
@@ -932,9 +941,9 @@ fn build_r3_lockart_bundle(
 
     let out_r3 = out_dir.join("r3");
     fs::create_dir_all(&out_r3).map_err(|e| e.to_string())?;
-    let r3_efi = out_r3.join("r3_lockart.efi");
-    let r3_dep = out_r3.join("r3_lockart.d");
-    let r3_bundle = out_r3.join("lockart.r3b");
+    let r3_efi = out_r3.join(format!("{dir_name}.efi"));
+    let r3_dep = out_r3.join(format!("{dir_name}.d"));
+    let r3_bundle = out_r3.join(format!("{dir_name}.r3b"));
 
     let mut args = common_kernel_rustc_args();
     args.extend([
@@ -943,7 +952,7 @@ fn build_r3_lockart_bundle(
         "-C".into(), format!("linker={}", lock.lld_exe()?.path.display()),
         "-C".into(), "linker-flavor=lld-link".into(),
         "-C".into(), "link-arg=/subsystem:efi_application".into(),
-        "-C".into(), "link-arg=/entry:lockart_entry".into(),
+        "-C".into(), format!("link-arg=/entry:{entry_sym}"),
         "-C".into(), "link-arg=/nodefaultlib".into(),
         "-C".into(), "link-arg=/Brepro".into(),
         "-C".into(), "link-arg=/DEBUG:NONE".into(),
@@ -955,11 +964,12 @@ fn build_r3_lockart_bundle(
         "-C".into(), "link-arg=/BASE:0x10000000000".into(),
     ]);
 
-    let outputs = vec![("r3_lockart.efi".into(), r3_efi.clone())];
+    let label = format!("{dir_name}:{dom_tag}");
+    let outputs = vec![(format!("{dir_name}.efi"), r3_efi.clone())];
     let res = compile_rustc_with_depfile(
         lock,
         root,
-        "r3_lockart:dom2",
+        &label,
         &r3_entry,
         &r3_inputs,
         &args,
@@ -969,30 +979,27 @@ fn build_r3_lockart_bundle(
         Duration::from_secs(60),
     )?;
     if !res.undeclared_reads.is_empty() {
-        return Err(format!(
-            "R3 UNDECLARED READS in r3_lockart:dom2: {:?}",
-            res.undeclared_reads
-        ));
+        return Err(format!("R3 UNDECLARED READS in {label}: {:?}", res.undeclared_reads));
     }
     if !res.ok {
-        return Err(format!("FAIL compiling r3_lockart:dom2:\n{}", res.log));
+        return Err(format!("FAIL compiling {label}:\n{}", res.log));
     }
     if res.cache_hit {
         metrics.rustc_cached += 1;
     } else {
         metrics.rustc_executed += 1;
     }
-    let (bytes, rep) = gates::pack_pe_to_r3b1(lock, &r3_efi, 2, 12)?;
+    let (bytes, rep) = gates::pack_pe_to_r3b1(lock, &r3_efi, cmd_pages, stk_pages, out_pages)?;
     fs::write(&r3_bundle, &bytes)
         .map_err(|e| format!("failed writing {}: {e}", r3_bundle.display()))?;
 
-    // Emit pure `#![no_std] #![forbid(unsafe_code)]` static data rlib (`r3_lockart_blob`) so
-    // `kernel_prod_core` embeds the bundle in `.rdata` with zero `include_bytes!` macro (Rule E8!).
-    let blob_rs = out_r3.join("r3_lockart_blob.rs");
-    let blob_rlib = out_r3.join("libr3_lockart_blob.rlib");
-    let blob_dep = out_r3.join("r3_lockart_blob.d");
+    let blob_rs = out_r3.join(format!("{blob_crate}.rs"));
+    let blob_rlib = out_r3.join(format!("lib{blob_crate}.rlib"));
+    let blob_dep = out_r3.join(format!("{blob_crate}.d"));
     let mut rs_src = String::with_capacity(bytes.len() * 5 + 128);
-    rs_src.push_str("#![no_std]\n#![forbid(unsafe_code)]\npub static LOCKART_R3_BUNDLE: [u8; ");
+    rs_src.push_str("#![no_std]\n#![forbid(unsafe_code)]\npub static ");
+    rs_src.push_str(static_name);
+    rs_src.push_str(": [u8; ");
     rs_src.push_str(&bytes.len().to_string());
     rs_src.push_str("] = [\n");
     for chunk in bytes.chunks(16) {
@@ -1009,14 +1016,15 @@ fn build_r3_lockart_bundle(
     let mut b_args = common_kernel_rustc_args();
     b_args.extend([
         "--crate-type=rlib".into(),
-        "--crate-name=r3_lockart_blob".into(),
+        format!("--crate-name={blob_crate}"),
         "-F".into(), "unsafe-code".into(),
     ]);
-    let b_outputs = vec![("libr3_lockart_blob.rlib".into(), blob_rlib.clone())];
+    let b_label = format!("{blob_crate}:{dom_tag}");
+    let b_outputs = vec![(format!("lib{blob_crate}.rlib"), blob_rlib.clone())];
     let b_res = compile_rustc_with_depfile(
         lock,
         root,
-        "r3_lockart_blob:dom2",
+        &b_label,
         &blob_rs,
         &[],
         &b_args,
@@ -1026,7 +1034,7 @@ fn build_r3_lockart_bundle(
         Duration::from_secs(30),
     )?;
     if !b_res.undeclared_reads.is_empty() || !b_res.ok {
-        return Err(format!("FAIL compiling r3_lockart_blob: {:?}\n{}", b_res.undeclared_reads, b_res.log));
+        return Err(format!("FAIL compiling {b_label}: {:?}\n{}", b_res.undeclared_reads, b_res.log));
     }
     if b_res.cache_hit {
         metrics.rustc_cached += 1;
@@ -1035,11 +1043,11 @@ fn build_r3_lockart_bundle(
     }
 
     println!(
-        "OK: Ring-3 Dom 2 LockArt R3B1 packed (rx={}+{}p/{}B entry=+0x{:x}, ro={}+{}p/{}B, rw={}+{}p, stk={}p, out={}p, pool={}/32p, {} insns, {} B total, 0 relocs, 0 imports, 0 SIMD/priv).",
+        "OK: Ring-3 {dom_tag} ({dir_name}) R3B1 packed (rx={}+{}p/{}B entry=+0x{:x}, ro={}+{}p/{}B, rw={}+{}p, cmd={}p, stk={}p, out={}p, pool={}/128p, {} insns, {} B total, 0 relocs, 0 imports, 0 SIMD/priv).",
         rep.rx_slot, rep.rx_pages, rep.rx_bytes, rep.entry_off,
         rep.ro_slot, rep.ro_pages, rep.ro_bytes,
         rep.rw_slot, rep.rw_pages,
-        rep.stk_pages, rep.out_pages, rep.total_pool_pages,
+        cmd_pages, rep.stk_pages, rep.out_pages, rep.total_pool_pages,
         rep.insn_count, rep.bundle_bytes
     );
     Ok((blob_rlib, rep))
@@ -1064,8 +1072,16 @@ fn build_prod_kernel(
         ));
     }
 
-    let (r3_lockart_blob_rlib, _r3_rep) =
-        build_r3_lockart_bundle(lock, root, out_dir, cache_dir, metrics)?;
+    let (r3_lockart_blob_rlib, _r3_rep) = build_r3_bundle(
+        lock, root, out_dir, cache_dir, metrics,
+        "r3_lockart", "dom2", "lockart_entry", "r3_lockart_blob", "LOCKART_R3_BUNDLE",
+        1, 2, 12,
+    )?;
+    let (r3_workspace_blob_rlib, _r3_ws_rep) = build_r3_bundle(
+        lock, root, out_dir, cache_dir, metrics,
+        "r3_workspace", "dom7", "workspace_entry", "r3_workspace_blob", "WORKSPACE_R3_BUNDLE",
+        13, 2, 64,
+    )?;
 
     let prod_core_dir = root.join("kernel").join("prod_core").join("src");
     let prod_core_root = prod_core_dir.join("lib.rs");
@@ -1096,6 +1112,9 @@ fn build_prod_kernel(
     core_args.push("--extern".into());
     core_args.push(format!("r3_lockart_blob={}", r3_lockart_blob_rlib.display()));
     core_inputs.push(r3_lockart_blob_rlib.clone());
+    core_args.push("--extern".into());
+    core_args.push(format!("r3_workspace_blob={}", r3_workspace_blob_rlib.display()));
+    core_inputs.push(r3_workspace_blob_rlib.clone());
     for cname in [
         "boot_guards", "boot_parse_v2", "pci_seal_v2", "hw_seal_v2", "sha256",
         "nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2",
@@ -1192,6 +1211,7 @@ fn build_prod_kernel(
     args.push("-L".into());
     args.push(format!("dependency={}", out_dir.join("r3").display()));
     extra_inputs.push(r3_lockart_blob_rlib);
+    extra_inputs.push(r3_workspace_blob_rlib);
 
     let outputs = vec![
         ("BOOTX64.EFI".into(), efi_out.clone()),

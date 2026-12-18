@@ -181,8 +181,10 @@ impl Keyboard {
         self.aux_gap_ticks = (hz / 4).max(1);
         let timeout = hz / 50;
         let before = smi_now(hv);
-        for _ in 0..1_000 {
+        let mut w = 0u32;
+        while w < 1_000 {
             let _ = status();
+            w = w.wrapping_add(1);
         }
         self.smi_delta = smi_now(hv).wrapping_sub(before);
         let mut init = I8042Init::new();
@@ -257,7 +259,7 @@ impl Keyboard {
         result
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn wait_ibf_clear(timeout: u64) -> bool {
         let start = now();
         let mut spins = 0u32;
@@ -270,7 +272,7 @@ impl Keyboard {
                 return true;
             }
             pause_spin();
-            spins += 1;
+            spins = spins.wrapping_add(1);
         }
         false
     }
@@ -285,7 +287,7 @@ impl Keyboard {
                 break;
             }
             let _ = read();
-            iter += 1;
+            iter = iter.wrapping_add(1);
         }
     }
 

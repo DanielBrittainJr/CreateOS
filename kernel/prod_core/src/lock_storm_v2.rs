@@ -221,6 +221,17 @@ pub struct LockArtR3Driver {
 
 pub static EMPTY_LOCKART_R3_OPT: Option<LockArtR3Driver> = Some(LockArtR3Driver::const_new());
 
+#[inline(never)]
+fn write_lockart_cmd(rt: &ProdRuntime, cmd: u32, sw: u32, sh: u32, seed: u32, is_hyp: u32) -> bool {
+    let mut buf = [0u8; 32];
+    buf[0..4].copy_from_slice(&cmd.to_le_bytes());
+    buf[4..8].copy_from_slice(&sw.to_le_bytes());
+    buf[8..12].copy_from_slice(&sh.to_le_bytes());
+    buf[12..16].copy_from_slice(&seed.to_le_bytes());
+    buf[16..20].copy_from_slice(&is_hyp.to_le_bytes());
+    rt.write_prod_mp_cmd(DOM_LOCKART, 0, &buf)
+}
+
 impl LockArtR3Driver {
     pub const fn const_new() -> Self {
         Self {
@@ -275,8 +286,7 @@ impl LockArtR3Driver {
         let sw = rt.info().gop.h_res;
         let sh = rt.info().gop.v_res;
         let is_hyp = if rt.info().features.is_hypervisor { 1u32 } else { 0u32 };
-        let cmd_words = [cmd, sw, sh, seed, is_hyp, 0, 0, 0];
-        if !rt.write_prod_mp_cmd(&cmd_words) {
+        if !write_lockart_cmd(rt, cmd, sw, sh, seed, is_hyp) {
             self.scrub(rt);
             self.faulted = true;
             return;
@@ -300,7 +310,7 @@ impl LockArtR3Driver {
         }
 
         self.tick = self.regs.rdi() as u32;
-        let copied = rt.copy_prod_mp_out_words(cur_cells);
+        let copied = rt.copy_prod_mp_out_words(DOM_LOCKART, cur_cells);
         if copied < MAX_CELLS {
             return;
         }
@@ -332,8 +342,7 @@ impl LockArtR3Driver {
 
 #[inline(never)]
 fn mp_exec_cmd(rt: &ProdRuntime, regs: &mut ProdDomainRegs, cmd: u32, sw: u32, sh: u32, seed: u32, is_hyp: u32) -> bool {
-    let words = [cmd, sw, sh, seed, is_hyp, 0, 0, 0];
-    if !rt.write_prod_mp_cmd(&words) {
+    if !write_lockart_cmd(rt, cmd, sw, sh, seed, is_hyp) {
         return false;
     }
     rt.run_prod_domain(regs);
@@ -360,7 +369,7 @@ pub fn run_prod_r3_mp_boot_check(rt: &ProdRuntime, scratch_cells: &mut [u64; MAX
     let ok0 = mp_exec_cmd(rt, &mut regs, CMD_RESET_RENDER, 1280, 800, 0x8B01_C4E5, 1)
         && regs.trap_vec() == VEC_SYSCALL && regs.rax() == 0 && regs.rsi() > 0;
     let cells0 = regs.rsi();
-    let n_copied = rt.copy_prod_mp_out_words(scratch_cells);
+    let n_copied = rt.copy_prod_mp_out_words(DOM_LOCKART, scratch_cells);
     let mut non_zero = 0usize;
     let mut i = 0usize;
     while i < n_copied && i < MAX_CELLS {
@@ -370,7 +379,15 @@ pub fn run_prod_r3_mp_boot_check(rt: &ProdRuntime, scratch_cells: &mut [u64; MAX
         scratch_cells[i] = 0;
         i += 1;
     }
-    let ok1 = ok0 && n_copied >= MAX_CELLS && non_zero >= 100
+    // Phase 19A Simultaneous Multi-Domain Proof: stage & run `Dom 7 (Workspace)` WHILE `Dom 2`
+    // stays resident (ZERO eviction!), verify exact rendered pixel + `P=0` guard `#PF 14/6`,
+    // then resume `Dom 2` (`CMD_STEP_RENDER`) WITHOUT re-staging `Dom 2` (`tick == 1`)!
+    let ws_probe = if ok0 {
+        crate::surface_v2::run_workspace_r3_boot_probe(rt)
+    } else {
+        None
+    };
+    let ok1 = ok0 && ws_probe.is_some() && n_copied >= MAX_CELLS && non_zero >= 100
         && mp_exec_cmd(rt, &mut regs, CMD_STEP_RENDER, 1280, 800, 0x8B01_C4E5, 1)
         && regs.trap_vec() == VEC_SYSCALL && regs.rax() == 0 && regs.rdi() == 1;
     let wx_cr2 = hw_seal_v2::R3_MP_BASE_VA + ((plan.rx_slot as u64) << 12);
@@ -384,7 +401,7 @@ pub fn run_prod_r3_mp_boot_check(rt: &ProdRuntime, scratch_cells: &mut [u64; MAX
             && regs.trap_vec() == VEC_PF && regs.trap_err() == 7 && regs.trap_cr2() == ro_cr2;
     }
     if !ok3 || !rt.scrub_prod_mp_domain(DOM_LOCKART) {
-        halt_with_fatal("FATAL: Phase 18D Dom 2 R3 MP boot check failed\n");
+        halt_with_fatal("FATAL: Phase 19A Dom 2+7 R3 MP boot check failed\n");
     }
 
     log_str("PROD_R3_MP: OK dom=2 rx=");
@@ -404,6 +421,15 @@ pub fn run_prod_r3_mp_boot_check(rt: &ProdRuntime, scratch_cells: &mut [u64; MAX
     log_str(" nz=");
     log_dec(non_zero as u64);
     log_str(" wx_pf=14/7 ro_pf=14/7\n");
+    if let Some((px, v, e)) = ws_probe {
+        log_str("PROD_R3_MP_MULTI: OK dom2_kept=1 dom7_px=");
+        log_hex(px as u64);
+        log_str(" dom7_pf=");
+        log_dec(v);
+        log_str("/");
+        log_dec(e);
+        log_str(" arena_mib=8\n");
+    }
 }
 
 #[inline(never)]

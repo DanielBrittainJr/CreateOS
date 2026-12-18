@@ -149,9 +149,6 @@ unsafe fn map_igpu_slpt_range(
             fatal_halt("FATAL: iGPU VT-d SLPT range overlaps kernel PE or boot stack\n");
         }
         let gib = cur >> 30;
-        if gib >= 512 {
-            fatal_halt("FATAL: iGPU VT-d SLPT address exceeds 512 GiB (39-bit HAW)\n");
-        }
         let mut slot = 4usize;
         let mut s = 0usize;
         while s < *l2_used {
@@ -161,20 +158,20 @@ unsafe fn map_igpu_slpt_range(
             }
             s = s.wrapping_add(1);
         }
-        if slot == 4 {
-            if *l2_used >= 4 {
-                fatal_halt("FATAL: iGPU VT-d SLPT exceeded 4 GiB directory slots\n");
-            }
+        if gib >= 512 || (slot == 4 && *l2_used >= 4) {
+            fatal_halt("FATAL: iGPU VT-d SLPT exceeded 39-bit HAW or 4 GiB directory slots\n");
+        }
+        let is_new = slot == 4;
+        if is_new {
             slot = *l2_used;
             *l2_gib.as_mut_ptr().add(slot) = gib;
             *l2_used = slot.wrapping_add(1);
-            let l2_pa = (ptr::addr_of_mut!(VTD_IGPU_SLPT_L2) as *mut Page4K).add(slot) as u64;
-            ptr::write_volatile(l3_ptr.add(gib as usize), vtd_encode_slpt_link_or_halt(l2_pa, writable));
-        } else if writable {
-            let l2_pa = (ptr::addr_of_mut!(VTD_IGPU_SLPT_L2) as *mut Page4K).add(slot) as u64;
-            ptr::write_volatile(l3_ptr.add(gib as usize), vtd_encode_slpt_link_or_halt(l2_pa, true));
         }
-        let l2_ptr = (*(ptr::addr_of_mut!(VTD_IGPU_SLPT_L2) as *mut Page4K).add(slot)).0.as_mut_ptr() as *mut u64;
+        let l2_ptr_page = (ptr::addr_of_mut!(VTD_IGPU_SLPT_L2) as *mut Page4K).add(slot);
+        if is_new || writable {
+            ptr::write_volatile(l3_ptr.add(gib as usize), vtd_encode_slpt_link_or_halt(l2_ptr_page as u64, writable));
+        }
+        let l2_ptr = (*l2_ptr_page).0.as_mut_ptr() as *mut u64;
         let pd_idx = ((cur >> 21) & 0x1FF) as usize;
         let prev = ptr::read_volatile(l2_ptr.add(pd_idx));
         if prev == 0 || (writable && (prev & 2) == 0) {
@@ -754,20 +751,22 @@ unsafe fn vtd_seal_ro_and_unmap_dmar(dmar0: u64, dmar1: u64) {
     let cnt = vtd_ro_count();
     while vp < cnt {
         let pa = *ro_vtd_pages.as_ptr().add(vp);
-        let ro_pte = match hw_seal_v2::pt_encode_leaf_pure(pa, false, hw_seal_v2::PTE_RIGHT_RO, hw_seal_v2::MEMTYPE_WB) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: encode_leaf_4k(VT-d table S_RO) failed\n"),
+        let Some(ro_pte) = hw_seal_v2::pt_encode_leaf_pure(pa, false, hw_seal_v2::PTE_RIGHT_RO, hw_seal_v2::MEMTYPE_WB) else {
+            fatal_halt("FATAL: failed to seal VT-d table S_RO\n");
         };
         if !set_4k_pte_and_invlpg(pa, ro_pte) {
             fatal_halt("FATAL: failed to seal VT-d table S_RO\n");
         }
         vp = vp.wrapping_add(1);
     }
-    if dmar0 != 0 && !set_4k_pte_and_invlpg(dmar0 & !0xFFFu64, 0) {
-        fatal_halt("FATAL: failed to unmap DMAR MMIO page\n");
-    }
-    if dmar1 != 0 && !set_4k_pte_and_invlpg(dmar1 & !0xFFFu64, 0) {
-        fatal_halt("FATAL: failed to unmap DMAR MMIO page\n");
+    let dmars = [dmar0, dmar1];
+    let mut di = 0usize;
+    while di < 2 {
+        let d = *dmars.as_ptr().add(di);
+        if d != 0 && !set_4k_pte_and_invlpg(d & !0xFFFu64, 0) {
+            fatal_halt("FATAL: failed to unmap DMAR MMIO page\n");
+        }
+        di = di.wrapping_add(1);
     }
     write_cr3(read_cr3());
 }

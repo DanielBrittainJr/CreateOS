@@ -195,7 +195,7 @@ impl Controller {
         })
     }
     fn list(&self, cid: u16) -> u64 {
-        self.queue.base + PRP_BASE + 4096 * cid as u64
+        self.queue.base.wrapping_add(PRP_BASE).wrapping_add((cid as u64) << 12)
     }
 
     #[inline(never)]
@@ -445,21 +445,14 @@ unsafe fn nvme_init_ro_into(
     let Some(io) = IoRing::new(n as u16) else {
         return false;
     };
-    core::ptr::write(
-        out,
-        Controller {
-            bar,
-            stride,
-            queue: PhysRange { base, len: CHUNK },
-            chunks: n as u16,
-            admin: AdminRing::new(),
-            io,
-            bytes: 0,
-            nsze: 0,
-            pages: 0,
-        },
-    );
+    crate::memset(out as *mut u8, 0, core::mem::size_of::<Controller>());
     let c = &mut *out;
+    c.bar = bar;
+    c.stride = stride;
+    c.queue = PhysRange { base, len: CHUNK };
+    c.chunks = n as u16;
+    c.admin = AdminRing::new();
+    c.io = io;
     arm(bar, hz);
     let cc = reg(bar, CC);
     if cc & 1 != 0 {
@@ -1286,9 +1279,7 @@ impl ProdNvmeSession {
             return true;
         }
         unsafe {
-            crate::secret::hal_explicit_zero(self.tx_lo as *mut u8, 4096);
-            crate::cpu::clflush_range(self.tx_lo, 4096);
-            mfence();
+            crate::secret::hal_zero_and_clflush_raw(self.tx_lo as *mut u8, 4096);
             read_volatile(self.tx_lo as *const u64) == 0
         }
     }
@@ -1454,21 +1445,21 @@ unsafe fn begin_prod_nvme_session(hz: u64, allow_write: bool) -> u8 {
     crate::memset(m_slot.as_mut_ptr() as *mut u8, 0, core::mem::size_of::<MediaReport>());
     let m = &mut *m_slot.as_mut_ptr();
     let sess_ptr = (*core::ptr::addr_of_mut!(PROD_NVME_SESS)).as_mut_ptr();
+    crate::memset(sess_ptr as *mut u8, 0, core::mem::size_of::<ProdNvmeSession>());
     let c_ptr = core::ptr::addr_of_mut!((*sess_ptr).c);
     if nvme_init_ro_into(dev, base, n, hz, m, c_ptr) {
-        let io_tail = (*c_ptr).io.tail();
-        let io_head = (*c_ptr).io.head();
-        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).io_tail), io_tail);
-        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).io_head), io_head);
-        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).io_phase), true);
-        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).bound_nsid), 1);
-        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).bound_wall), None);
-        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).rx_lo), rx_lo);
-        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).rx_hi), rx_hi);
-        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).tx_lo), tx_lo);
-        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).tx_hi), tx_hi);
-        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).unsafe_shdn), m.unsafe_shdn);
-        core::ptr::write(core::ptr::addr_of_mut!((*sess_ptr).allow_write), allow_write);
+        let s = &mut *sess_ptr;
+        s.io_tail = (*c_ptr).io.tail();
+        s.io_head = (*c_ptr).io.head();
+        s.io_phase = true;
+        s.bound_nsid = 1;
+        s.bound_wall = None;
+        s.rx_lo = rx_lo;
+        s.rx_hi = rx_hi;
+        s.tx_lo = tx_lo;
+        s.tx_hi = tx_hi;
+        s.unsafe_shdn = m.unsafe_shdn;
+        s.allow_write = allow_write;
         *core::ptr::addr_of_mut!(PROD_NVME_ACTIVE) = true;
         2
     } else {

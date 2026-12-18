@@ -46,14 +46,17 @@ pub(crate) unsafe fn smrr_range() -> Option<(u64, u64)> {
 }
 
 /// Safe serial logging helpers exposed to `#![forbid(unsafe_code)]` `kernel_core`.
+#[inline(always)]
 pub fn log_str(s: &str) {
     unsafe { serial_str(s); }
 }
 
+#[inline(always)]
 pub fn log_dec(v: u64) {
     unsafe { serial_dec(v); }
 }
 
+#[inline(always)]
 pub fn log_hex(v: u64) {
     unsafe { serial_hex(v); }
 }
@@ -62,22 +65,20 @@ pub fn log_init() {
     unsafe { serial_init(); }
 }
 
+#[inline(always)]
 pub fn halt_with_fatal(msg: &str) -> ! {
     unsafe { fatal_halt(msg) }
 }
 
 pub fn panic_halt() -> ! {
-    crate::secret::hal_scrub_all_secret_cells();
-    crate::secret::hal_run_fatal_scrub_hook();
     unsafe {
         fatal_halt("\nPANIC: kernel panic reached, halting\n");
     }
 }
 
 pub fn shutdown_or_halt() -> ! {
-    crate::secret::hal_scrub_all_secret_cells();
-    crate::secret::hal_run_fatal_scrub_hook();
     unsafe {
+        emergency_teardown_all();
         maybe_qemu_shutdown();
         halt_forever();
     }
@@ -87,12 +88,9 @@ pub fn shutdown_or_halt() -> ! {
 /// `0xCF9` hardware cold reset (`FULL_RST | SYS_RST | RST_CPU`) back to BIOS/Windows on bare metal.
 #[inline(never)]
 pub fn cold_reboot_or_shutdown() -> ! {
-    crate::secret::hal_scrub_all_secret_cells();
-    crate::secret::hal_run_fatal_scrub_hook();
     unsafe {
         if ptr::read_volatile(ptr::addr_of!(IS_HYPERVISOR_GLOBAL)) {
-            maybe_qemu_shutdown();
-            halt_forever();
+            shutdown_or_halt();
         }
         bare_metal_reboot_cf9();
     }
@@ -386,34 +384,29 @@ pub(crate) unsafe fn apply_t8_and_spec_ctrl(features: &CpuFeatures) -> (T8SealRe
 
 pub(crate) unsafe fn enable_avx2_xcr0(features: &CpuFeatures) -> (u64, u32) {
     let max_leaf = cpuid(0, 0).0;
-    if max_leaf < 0xD {
-        fatal_halt("FATAL: CPUID max_leaf < 0xD; cannot probe AVX2/XSAVE\n");
-    }
     let c1 = cpuid(1, 0);
     let c7 = cpuid(7, 0);
-    let has_xsave = (c1.2 & (1u32 << 26)) != 0;
-    let has_avx = (c1.2 & (1u32 << 28)) != 0;
-    let has_avx2 = (c7.1 & (1u32 << 5)) != 0;
-    if !has_xsave || !has_avx || !has_avx2 {
+    if max_leaf < 0xD
+        || (c1.2 & ((1u32 << 26) | (1u32 << 28))) != ((1u32 << 26) | (1u32 << 28))
+        || (c7.1 & (1u32 << 5)) == 0
+    {
         fatal_halt("FATAL: CPU lacks mandatory XSAVE/AVX/AVX2 for Slice 6 Phase 2\n");
     }
     let cd = cpuid(0xD, 0);
     let supported_xcr0 = ((cd.3 as u64) << 32) | (cd.0 as u64);
-    let target_xcr0 = match compute_xcr0_avx2(supported_xcr0) {
-        Some(v) => v,
-        None => fatal_halt("FATAL: compute_xcr0_avx2 rejected CPUID.0xD.0 mask\n"),
-    };
-    let (avx_cr0, avx_cr4, avx_efer) = match compute_t8_control_regs(
-        read_cr0(),
-        read_cr4(),
-        rdmsr(0xC000_0080),
-        features.has_smep,
-        features.has_smap,
-        features.has_umip,
-        true,
-    ) {
-        Ok(regs) => regs,
-        Err(_) => fatal_halt("FATAL: compute_t8_control_regs(allow_avx2=true) rejected\n"),
+    let (Some(target_xcr0), Ok((avx_cr0, avx_cr4, avx_efer))) = (
+        compute_xcr0_avx2(supported_xcr0),
+        compute_t8_control_regs(
+            read_cr0(),
+            read_cr4(),
+            rdmsr(0xC000_0080),
+            features.has_smep,
+            features.has_smap,
+            features.has_umip,
+            true,
+        ),
+    ) else {
+        fatal_halt("FATAL: AVX2 XCR0/T8 control-reg validation rejected\n");
     };
     write_cr0(avx_cr0);
     write_cr4(avx_cr4);
@@ -851,18 +844,20 @@ pub(crate) unsafe fn serial_str(s: &str) {
 }
 
 #[inline(never)]
-pub(crate) unsafe fn serial_dec(mut v: u64) {
+unsafe fn serial_radix(mut v: u64, base: u64) {
+    const DIG: &[u8; 16] = b"0123456789abcdef";
     if v == 0 {
         serial_byte(b'0');
         return;
     }
     let mut buf = [0u8; 20];
     let bp = buf.as_mut_ptr();
+    let dp = DIG.as_ptr();
     let mut i = 20usize;
     while v > 0 && i > 0 {
         i = i.wrapping_sub(1);
-        *bp.add(i) = b'0'.wrapping_add((v % 10) as u8);
-        v /= 10;
+        *bp.add(i) = *dp.add((v % base) as usize);
+        v /= base;
     }
     let mut k = i;
     while k < 20 {
@@ -872,26 +867,13 @@ pub(crate) unsafe fn serial_dec(mut v: u64) {
 }
 
 #[inline(never)]
-pub(crate) unsafe fn serial_hex(mut v: u64) {
-    const DIG: &[u8; 16] = b"0123456789abcdef";
+pub(crate) unsafe fn serial_dec(v: u64) {
+    serial_radix(v, 10);
+}
+
+#[inline(never)]
+pub(crate) unsafe fn serial_hex(v: u64) {
     serial_str("0x");
-    if v == 0 {
-        serial_byte(b'0');
-        return;
-    }
-    let mut buf = [0u8; 16];
-    let bp = buf.as_mut_ptr();
-    let dp = DIG.as_ptr();
-    let mut i = 16usize;
-    while v > 0 && i > 0 {
-        i = i.wrapping_sub(1);
-        *bp.add(i) = *dp.add((v & 0xF) as usize);
-        v >>= 4;
-    }
-    let mut k = i;
-    while k < 16 {
-        serial_byte(*bp.add(k));
-        k = k.wrapping_add(1);
-    }
+    serial_radix(v, 16);
 }
 

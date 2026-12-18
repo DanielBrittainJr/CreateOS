@@ -1915,14 +1915,19 @@ pub fn audit_efi_secret_hygiene_str(
     let verify_sym = find_sym("hal_verify_passphrase_ct");
     let lease_scrub_sym = find_sym("scrub_now");
 
-    // Phase 15A/15B anti-DSE scrubbers in `createos-prod.efi` (`kernel_prod_core` + `kernel_hal`).
+    // Phase 15A/15B/19A anti-DSE + cold-boot `clflush` scrubbers in `createos-prod.efi`.
     let is_prod_binary = syms.values().any(|n| n.contains("kernel_prod_core"));
     let zero_slice_sym = find_sym_substr("explicit_zero_slice");
+    let zero_clflush_sym = find_sym_substr("hal_zero_and_clflush_raw");
+    let clflush_range_sym = find_sym_substr("clflush_range");
     let prod_scrub_sym = find_sym_substr("25scrub_prod_editor_and_jit");
     let clear_cmd_sym = find_sym_substr("13clear_cmd_buf");
     let jit_scrub_sym = find_sym_substr("10JitScratch10scrub_zero");
     let vmk_kdf_sym = find_sym("hal_derive_vault_key_argon2id");
     if is_prod_binary {
+        if zero_clflush_sym.is_none() {
+            violations.push("Gate 5c P19A: missing `hal_zero_and_clflush_raw` symbol in prod link map".into());
+        }
         if prod_scrub_sym.is_none() {
             violations.push("Gate 5c P15A: missing `scrub_prod_editor_and_jit` symbol in prod link map".into());
         }
@@ -1975,11 +1980,15 @@ pub fn audit_efi_secret_hygiene_str(
 
     let zero_va = zero_sym.map(|(r, _)| base.wrapping_add(r as u64));
     let zero_slice_va = zero_slice_sym.map(|(r, _)| base.wrapping_add(r as u64));
+    let zero_clflush_va = zero_clflush_sym.map(|(r, _)| base.wrapping_add(r as u64));
+    let clflush_range_va = clflush_range_sym.map(|(r, _)| base.wrapping_add(r as u64));
     let scrub_va = scrub_sym.map(|(r, _)| base.wrapping_add(r as u64));
     let ct_va = ct_sym.map(|(r, _)| base.wrapping_add(r as u64));
     let to_range = |s: Option<(u32, u32)>| s.map(|(a, b)| (base.wrapping_add(a as u64), base.wrapping_add(b as u64)));
     let zero_range = to_range(zero_sym);
     let zero_slice_range = to_range(zero_slice_sym);
+    let zero_clflush_range = to_range(zero_clflush_sym);
+    let clflush_range_range = to_range(clflush_range_sym);
     let prod_scrub_range = to_range(prod_scrub_sym);
     let clear_cmd_range = to_range(clear_cmd_sym);
     let jit_scrub_range = to_range(jit_scrub_sym);
@@ -1995,7 +2004,14 @@ pub fn audit_efi_secret_hygiene_str(
 
     let mut explicit_zero_calls = 0usize;
     let mut zero_slice_calls_zero = false;
+    let mut zero_clflush_calls_zero = false;
+    let mut zero_clflush_has_clflush = false;
+    let mut zero_clflush_has_mfence = false;
+    let mut zero_clflush_calls_clflush_range = false;
+    let mut clflush_range_has_clflush = false;
+    let mut clflush_range_has_mfence = false;
     let mut prod_scrub_zero_calls = 0usize;
+    let mut prod_scrub_zero_clflush_calls = 0usize;
     let mut clear_cmd_calls_zero = false;
     let mut jit_scrub_zero_calls = 0usize;
     let mut vmk_kdf_zero_calls = 0usize;
@@ -2024,17 +2040,38 @@ pub fn audit_efi_secret_hygiene_str(
         if in_range(addr, zero_range) && ml != "int3" && ml != "nop" {
             zero_insns += 1;
         }
+        if in_range(addr, zero_clflush_range) {
+            if ml == "clflush" {
+                zero_clflush_has_clflush = true;
+            }
+            if ml == "mfence" {
+                zero_clflush_has_mfence = true;
+            }
+        }
+        if in_range(addr, clflush_range_range) {
+            if ml == "clflush" {
+                clflush_range_has_clflush = true;
+            }
+            if ml == "mfence" {
+                clflush_range_has_mfence = true;
+            }
+        }
 
         // Count per-function `call` / `jmp` (tail-call) sites targeting `hal_explicit_zero`,
-        // `ct_eq_32`, and `hal_scrub_stack_below`!
+        // `hal_zero_and_clflush_raw`, `ct_eq_32`, and `hal_scrub_stack_below`!
         if matches!(ml.as_str(), "call" | "callq" | "jmp" | "jmpq") {
             let target = parse_call_target_va(ops);
+            let is_zero_clflush = zero_clflush_va.is_some() && target == zero_clflush_va;
             let is_zero_target = (zero_va.is_some() && target == zero_va)
-                || (zero_slice_va.is_some() && target == zero_slice_va);
+                || (zero_slice_va.is_some() && target == zero_slice_va)
+                || is_zero_clflush;
             if zero_va.is_some() && target == zero_va {
                 explicit_zero_calls += 1;
                 if in_range(addr, zero_slice_range) {
                     zero_slice_calls_zero = true;
+                }
+                if in_range(addr, zero_clflush_range) {
+                    zero_clflush_calls_zero = true;
                 }
                 if in_range(addr, scrub_range) {
                     scrub_stack_calls_zero = true;
@@ -2052,9 +2089,15 @@ pub fn audit_efi_secret_hygiene_str(
                     vmk_kdf_zero_calls += 1;
                 }
             }
+            if clflush_range_va.is_some() && target == clflush_range_va && in_range(addr, zero_clflush_range) {
+                zero_clflush_calls_clflush_range = true;
+            }
             if is_zero_target {
                 if in_range(addr, prod_scrub_range) {
                     prod_scrub_zero_calls += 1;
+                    if is_zero_clflush {
+                        prod_scrub_zero_clflush_calls += 1;
+                    }
                 }
                 if in_range(addr, clear_cmd_range) {
                     clear_cmd_calls_zero = true;
@@ -2170,9 +2213,18 @@ pub fn audit_efi_secret_hygiene_str(
     if zero_slice_sym.is_some() && !zero_slice_calls_zero {
         violations.push("Gate 5c P15A: `explicit_zero_slice` does not call `hal_explicit_zero`".into());
     }
-    if prod_scrub_sym.is_some() && prod_scrub_zero_calls < 2 {
+    if zero_clflush_sym.is_some() {
+        let flushed_ok = (zero_clflush_has_clflush && zero_clflush_has_mfence)
+            || (zero_clflush_calls_clflush_range && clflush_range_has_clflush && clflush_range_has_mfence);
+        if !zero_clflush_calls_zero || !flushed_ok {
+            violations.push(format!(
+                "Gate 5c P19A: `hal_zero_and_clflush_raw` must call `hal_explicit_zero` and execute `clflush`+`mfence` (zero={zero_clflush_calls_zero} clflush={flushed_ok})"
+            ));
+        }
+    }
+    if prod_scrub_sym.is_some() && (prod_scrub_zero_calls < 6 || prod_scrub_zero_clflush_calls < 6) {
         violations.push(format!(
-            "Gate 5c P15A: `scrub_prod_editor_and_jit` must invoke `hal_explicit_zero` for both PROD_EDIT_BUF and PROD_JIT_SCRATCH, found {prod_scrub_zero_calls} calls"
+            "Gate 5c P19A: `scrub_prod_editor_and_jit` must invoke `hal_zero_and_clflush_raw` for all 6 sensitive static slots (EDIT/JIT/TILE/PIXELS/SAMPLES/SHELL), found total={prod_scrub_zero_calls} clflush={prod_scrub_zero_clflush_calls}"
         ));
     }
     if clear_cmd_sym.is_some() && !clear_cmd_calls_zero {
@@ -12595,6 +12647,7 @@ fn verify_stage_prod_domain_mp_z3(
     insns: &[(u64, String, String)],
     memset_va: u64,
     parse_va: u64,
+    arena_va: u64,
     scrub_va: u64,
     map_seg_va: u64,
     xsave_va: u64,
@@ -12612,6 +12665,7 @@ fn verify_stage_prod_domain_mp_z3(
     let mut rflags_imm: Option<u64> = None;
 
     let mut saw_parse_call = false;
+    let mut saw_arena_call = false;
     let mut saw_prescrub_call = false;
     let mut saw_map_seg_call = false;
     let mut saw_usr_pd_store = false;
@@ -12674,7 +12728,10 @@ fn verify_stage_prod_domain_mp_z3(
         if mnem == "lea" && saw_map_seg_call && !saw_cr3_flush {
             if let Ok((_, s)) = split_two_ops(ops) {
                 if let Some((base_r, disp)) = parse_mem_expr(s) {
-                    if base_r == "r14" && disp >= 0x3000 && disp < 0x3100 {
+                    if matches!(base_r, "r14" | "rbx" | "r12" | "r13" | "r15" | "rbp")
+                        && disp >= 0x3000
+                        && disp < 0x3100
+                    {
                         link_flags.push((disp as u64) & 0xFFF);
                     }
                 }
@@ -12691,6 +12748,11 @@ fn verify_stage_prod_domain_mp_z3(
             if let Ok((d, s)) = split_two_ops(ops) {
                 let dt = d.trim();
                 let st = s.trim();
+                let d_mem = parse_mem_expr(dt);
+                let is_pt_store = |want_disp: i64| -> bool {
+                    matches!(d_mem.as_ref(), Some((r, disp)) if *disp == want_disp && matches!(*r, "r14" | "rbx" | "r12" | "r13" | "r15" | "rbp"))
+                        && st == "rax"
+                };
                 if st.eq_ignore_ascii_case("cr3") {
                     if saw_pml4_2_store {
                         saw_cr3_read = true;
@@ -12699,24 +12761,27 @@ fn verify_stage_prod_domain_mp_z3(
                     if saw_cr3_read && saw_pml4_2_store {
                         saw_cr3_flush = true;
                     }
-                } else if compact == "qwordptr[r14+0x2000],rax" {
+                } else if is_pt_store(0x2000) {
                     saw_usr_pd_store = true;
-                } else if compact == "qwordptr[r14+0x1000],rax" {
+                } else if is_pt_store(0x1000) {
                     saw_usr_pdpt_store = true;
-                } else if compact == "qwordptr[r14+0x10],rax" {
+                } else if is_pt_store(0x10) {
                     if !saw_map_seg_call || !saw_usr_pd_store || !saw_usr_pdpt_store {
                         return Err("stage_prod_domain_mp: pml4[2] written before segment map + pd/pdpt links".into());
                     }
                     saw_pml4_2_store = true;
-                } else if compact.starts_with("qwordptr[rcx+0x18],") && saw_audit_mp_call {
+                } else if saw_audit_mp_call
+                    && matches!(d_mem.as_ref(), Some((_, 0x18)))
+                    && parse_intel_imm(st).is_some()
+                {
                     if let Some(v) = parse_intel_imm(st) {
                         rflags_imm = Some(v as u64);
                     }
-                } else if (compact == "bpl,0x1" || compact == "ebp,0x1" || compact == "al,0x1")
+                } else if matches!(compact.as_str(), "bpl,0x1" | "ebp,0x1" | "bl,0x1" | "ebx,0x1" | "al,0x1")
                     && !saw_true_tag
                 {
-                    if saw_parse_call && saw_prescrub_call && saw_map_seg_call && saw_pml4_2_store
-                        && saw_cr3_flush && saw_xsave_call && saw_audit_mp_call
+                    if saw_parse_call && saw_arena_call && saw_prescrub_call && saw_map_seg_call
+                        && saw_pml4_2_store && saw_cr3_flush && saw_xsave_call && saw_audit_mp_call
                     {
                         saw_true_tag = true;
                     } else {
@@ -12731,6 +12796,11 @@ fn verify_stage_prod_domain_mp_z3(
                 // allowed zeroing of out / usr_pd / usr_pdpt
             } else if tgt == parse_va {
                 saw_parse_call = true;
+            } else if tgt == arena_va {
+                if !saw_parse_call {
+                    return Err("stage_prod_domain_mp: arena bounds before R3B1 parse".into());
+                }
+                saw_arena_call = true;
             } else if tgt == scrub_va {
                 if !saw_parse_call {
                     return Err("stage_prod_domain_mp: scrub before R3B1 parse".into());
@@ -12741,8 +12811,8 @@ fn verify_stage_prod_domain_mp_z3(
                     saw_fail_scrub = true;
                 }
             } else if tgt == map_seg_va {
-                if !saw_parse_call || !saw_prescrub_call {
-                    return Err("stage_prod_domain_mp: map_mp_segment_pages before parse + pre-scrub".into());
+                if !saw_parse_call || !saw_arena_call || !saw_prescrub_call {
+                    return Err("stage_prod_domain_mp: map_mp_segment_pages before parse + arena + pre-scrub".into());
                 }
                 saw_map_seg_call = true;
             } else if tgt == xsave_va {
@@ -12767,6 +12837,7 @@ fn verify_stage_prod_domain_mp_z3(
     }
 
     if !saw_parse_call
+        || !saw_arena_call
         || !saw_prescrub_call
         || !saw_map_seg_call
         || !saw_usr_pd_store
@@ -12781,7 +12852,7 @@ fn verify_stage_prod_domain_mp_z3(
         || link_flags.len() < 3
     {
         return Err(format!(
-            "stage_prod_domain_mp: missing required step (parse={saw_parse_call} prescrub={saw_prescrub_call} map={saw_map_seg_call} pml4={saw_pml4_2_store} cr3={saw_cr3_flush} xsave={saw_xsave_call} audit={saw_audit_mp_call} ok_tag={saw_true_tag} fail_scrub={saw_fail_scrub} links={link_flags:?})"
+            "stage_prod_domain_mp: missing required step (parse={saw_parse_call} arena={saw_arena_call} prescrub={saw_prescrub_call} map={saw_map_seg_call} pml4={saw_pml4_2_store} cr3={saw_cr3_flush} xsave={saw_xsave_call} audit={saw_audit_mp_call} ok_tag={saw_true_tag} fail_scrub={saw_fail_scrub} links={link_flags:?})"
         ));
     }
     let dsub = dom_sub_imm.ok_or("stage_prod_domain_mp: missing dom lower/upper sub imm")?;
@@ -13703,6 +13774,8 @@ pub fn verify_micro_asmrefine_str(
                 .ok_or("Micro-asmrefine: missing `memset` for stage_prod_domain_mp")?;
             let (pr_va, _) = find_range_contains("10hw_seal_v228parse_and_validate_r3b1_pure")
                 .ok_or("Micro-asmrefine: missing `parse_and_validate_r3b1_pure` for stage_prod_domain_mp")?;
+            let (ar_va, _) = find_range_contains("10hw_seal_v227r3_mp_dom_arena_bounds_pure")
+                .ok_or("Micro-asmrefine: missing `r3_mp_dom_arena_bounds_pure` for stage_prod_domain_mp")?;
             let (sc_va, _) = find_range_contains("9prod_kpti20scrub_prod_mp_domain")
                 .ok_or("Micro-asmrefine: missing `scrub_prod_mp_domain` for stage_prod_domain_mp")?;
             let (mg_va, _) = find_range_contains("9prod_kpti20map_mp_segment_pages")
@@ -13713,7 +13786,7 @@ pub fn verify_micro_asmrefine_str(
                 .ok_or("Micro-asmrefine: missing `audit_prod_mp_domain_pml4` for stage_prod_domain_mp")?;
             let insns = collect_fn_insns(disasm, mp_s, mp_e);
             let n = verify_stage_prod_domain_mp_z3(
-                z3_exe, &insns, ms_va, pr_va, sc_va, mg_va, xs_va, au_va,
+                z3_exe, &insns, ms_va, pr_va, ar_va, sc_va, mg_va, xs_va, au_va,
             )?;
             total_proved_fns += 1;
             total_proved_insns += n;
@@ -13974,6 +14047,7 @@ pub fn audit_r3_bundle_disasm_str(disasm: &str) -> Result<usize, String> {
 pub fn pack_pe_to_r3b1(
     lock: &ToolLock,
     efi_path: &Path,
+    cmd_pages: u32,
     stk_pages: u32,
     out_pages: u32,
 ) -> Result<(Vec<u8>, R3PackReport), String> {
@@ -14078,17 +14152,17 @@ pub fn pack_pe_to_r3b1(
         (ro_slot + ro_pages, 1u32)
     };
 
-    if rx_slot < 1 || rx_pages == 0 || rx_pages > 8 || ro_pages > 4 || rw_pages == 0 || rw_pages > 4
-        || stk_pages == 0 || stk_pages > 4 || out_pages > 12
+    if rx_slot < 1 || rx_pages == 0 || rx_pages > 16 || ro_pages > 8 || rw_pages == 0 || rw_pages > 8
+        || cmd_pages == 0 || cmd_pages > 16 || stk_pages == 0 || stk_pages > 4 || out_pages > 64
         || rx_slot + rx_pages > ro_slot || ro_slot + ro_pages > rw_slot || rw_slot + rw_pages > 60
     {
         return Err(format!(
-            "R3B1 pack: segment layout violates Verus R3MpPlan bounds (rx={rx_slot}+{rx_pages}, ro={ro_slot}+{ro_pages}, rw={rw_slot}+{rw_pages}, stk={stk_pages}, out={out_pages})"
+            "R3B1 pack: segment layout violates Verus R3MpPlan bounds (rx={rx_slot}+{rx_pages}, ro={ro_slot}+{ro_pages}, rw={rw_slot}+{rw_pages}, cmd={cmd_pages}, stk={stk_pages}, out={out_pages})"
         ));
     }
-    let total_pool_pages = rx_pages + ro_pages + rw_pages + stk_pages + 1 + out_pages;
-    if total_pool_pages > 32 {
-        return Err(format!("R3B1 pack: total_pool_pages={total_pool_pages} > 32"));
+    let total_pool_pages = rx_pages + ro_pages + rw_pages + cmd_pages + stk_pages + out_pages;
+    if total_pool_pages > 128 {
+        return Err(format!("R3B1 pack: total_pool_pages={total_pool_pages} > 128"));
     }
 
     let objdump = &lock.objdump_exe()?.path;
@@ -14121,7 +14195,7 @@ pub fn pack_pe_to_r3b1(
         rw_pages,
         stk_pages,
         out_pages,
-        0u32,           // flags
+        cmd_pages,      // Phase 19A: cmd_pages (1..=16; 0 defaults to 1)
         0u32,           // reserved0
         0u32,           // reserved1
     ] {

@@ -145,9 +145,8 @@ pub(crate) unsafe fn init_lapic_and_timers(
     lapic_write(0x080, 0);
     lapic_write(0x280, 0);
     lapic_write(0x280, 0);
-    let svr = match encode_lapic_svr(VEC_SPURIOUS) {
-        Some(v) => v,
-        None => fatal_halt("FATAL: encode_lapic_svr failed\n"),
+    let Some(svr) = encode_lapic_svr(VEC_SPURIOUS) else {
+        fatal_halt("FATAL: LAPIC SVR/timer init failed\n");
     };
     lapic_write(0x0F0, svr);
 
@@ -157,31 +156,22 @@ pub(crate) unsafe fn init_lapic_and_timers(
         let (pit_tsc, pit_lapic) = calibrate_pit_10ms();
         (select_effective_tsc_hz_pure(false, crystal_tsc_hz, pit_tsc), pit_lapic)
     };
-    let beat_rate = match Rate::new(60, 1, tsc_hz) {
-        Ok(r) => r,
-        Err(_) => fatal_halt("FATAL: Rate::new(60, 1, tsc_hz) failed\n"),
+    let Ok(beat_rate) = Rate::new(60, 1, tsc_hz) else {
+        fatal_halt("FATAL: LAPIC SVR/timer init failed\n");
     };
     let beat_ticks = beat_rate.base_ticks();
 
-    if timer_mode == TimerMode::TscDeadline {
-        let lvt = match encode_lvt_tsc_deadline(VEC_BEAT_TIMER) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: encode_lvt_tsc_deadline failed\n"),
-        };
-        lapic_write(0x320, lvt);
-        if !is_x2apic {
-            mfence();
-        }
-        wrmsr(0x6E0, 0);
+    let lvt = if timer_mode == TimerMode::TscDeadline {
+        encode_lvt_tsc_deadline(VEC_BEAT_TIMER)
     } else {
-        let lvt = match encode_lvt_oneshot(VEC_BEAT_TIMER) {
-            Some(v) => v,
-            None => fatal_halt("FATAL: encode_lvt_oneshot failed\n"),
-        };
         lapic_write(0x3E0, 0x3);
-        lapic_write(0x320, lvt);
-        lapic_write(0x380, 0);
-    }
+        encode_lvt_oneshot(VEC_BEAT_TIMER)
+    };
+    let Some(lvt_v) = lvt else {
+        fatal_halt("FATAL: encode_lvt_timer failed\n");
+    };
+    lapic_write(0x320, lvt_v);
+    lapic_set_deadline(timer_mode, is_x2apic, 0, 0, 0, 0);
 
     ptr::write_volatile(ptr::addr_of_mut!(DRAINING_IRR), 1);
     drain_irr_pulse();
@@ -203,6 +193,31 @@ pub(crate) unsafe fn init_lapic_and_timers(
     )
 }
 
+#[inline(never)]
+pub(crate) unsafe fn lapic_set_deadline(
+    timer_mode: TimerMode,
+    is_x2apic: bool,
+    now_pre: u64,
+    target: u64,
+    tsc_hz: u64,
+    lapic_hz: u64,
+) {
+    if timer_mode == TimerMode::TscDeadline {
+        if target != 0 && !is_x2apic {
+            mfence();
+        }
+        wrmsr(0x6E0, target);
+        if target == 0 && !is_x2apic {
+            mfence();
+        }
+    } else if target == 0 {
+        lapic_write(0x380, 0);
+    } else {
+        let cnt = compute_apic_oneshot_count_pure(now_pre, target, tsc_hz, lapic_hz);
+        lapic_write(0x380, cnt);
+    }
+}
+
 pub(crate) unsafe fn wait_until_beat_target(
     clock: &mut MonotonicClock,
     target: u64,
@@ -211,12 +226,7 @@ pub(crate) unsafe fn wait_until_beat_target(
     tsc_hz: u64,
     lapic_hz: u64,
 ) {
-    if timer_mode == TimerMode::TscDeadline {
-        wrmsr(0x6E0, 0);
-        if !is_x2apic { mfence(); }
-    } else {
-        lapic_write(0x380, 0);
-    }
+    lapic_set_deadline(timer_mode, is_x2apic, 0, 0, tsc_hz, lapic_hz);
     ptr::write_volatile(ptr::addr_of_mut!(DRAINING_IRR), 1);
     drain_irr_pulse();
     ptr::write_volatile(ptr::addr_of_mut!(DRAINING_IRR), 0);
@@ -224,13 +234,7 @@ pub(crate) unsafe fn wait_until_beat_target(
 
     let now_pre = clock.observe(rdtsc());
     if now_pre < target {
-        if timer_mode == TimerMode::TscDeadline {
-            if !is_x2apic { mfence(); }
-            wrmsr(0x6E0, target);
-        } else {
-            let apic_cnt = compute_apic_oneshot_count_pure(now_pre, target, tsc_hz, lapic_hz);
-            lapic_write(0x380, apic_cnt);
-        }
+        lapic_set_deadline(timer_mode, is_x2apic, now_pre, target, tsc_hz, lapic_hz);
         while ptr::read_volatile(ptr::addr_of!(BEAT_FIRED)) == 0 {
             asm!("sti", "hlt", "cli", options(nostack));
         }

@@ -161,7 +161,7 @@ impl ProdDomainRegs {
 }
 
 #[inline(never)]
-unsafe fn alloc_sup_slot(keys: *mut u64, used: *mut usize, max: usize, key: u64, err: &'static str) -> usize {
+unsafe fn alloc_sup_slot(keys: *mut u64, used: *mut usize, max: usize, key: u64) -> usize {
     let n = *used;
     let mut i = 0usize;
     while i < n {
@@ -171,14 +171,14 @@ unsafe fn alloc_sup_slot(keys: *mut u64, used: *mut usize, max: usize, key: u64,
         i = core::hint::black_box(i.wrapping_add(1));
     }
     if n >= max {
-        fatal_halt(err);
+        fatal_halt("FATAL: PROD_SUP_PT slots exhausted\n");
     }
     *used = n.wrapping_add(1);
     *keys.add(n) = key;
     n
 }
 
-#[inline(never)]
+#[inline(always)]
 unsafe fn map_shared_sup_page(pa: u64, leaf_pte: u64) {
     let s = ptr::addr_of_mut!(PROD_SUP_PT);
     if pml4_index(pa) != 0 {
@@ -192,10 +192,9 @@ unsafe fn map_shared_sup_page(pa: u64, leaf_pte: u64) {
         ptr::addr_of_mut!((*s).sup_pd_used),
         2,
         pdpt_i as u64,
-        "FATAL: PROD_SUP_PT sup_pds exhausted\n",
     );
     let pd_ptr = (*s).sup_pds.as_mut_ptr().add(pd_slot);
-    (*s).sup_pdpt.0[pdpt_i] = (pd_ptr as u64) | PTE_SUP_LINK;
+    *(*s).sup_pdpt.0.as_mut_ptr().add(pdpt_i) = (pd_ptr as u64) | PTE_SUP_LINK;
 
     let pt_key = ((pdpt_i as u64) << 9) | (pd_i as u64);
     let pt_slot = alloc_sup_slot(
@@ -203,11 +202,10 @@ unsafe fn map_shared_sup_page(pa: u64, leaf_pte: u64) {
         ptr::addr_of_mut!((*s).sup_pt_used),
         4,
         pt_key,
-        "FATAL: PROD_SUP_PT sup_pts exhausted\n",
     );
     let pt_ptr = (*s).sup_pts.as_mut_ptr().add(pt_slot);
-    (*pd_ptr).0[pd_i] = (pt_ptr as u64) | PTE_SUP_LINK;
-    (*pt_ptr).0[pt_i] = leaf_pte;
+    *(*pd_ptr).0.as_mut_ptr().add(pd_i) = (pt_ptr as u64) | PTE_SUP_LINK;
+    *(*pt_ptr).0.as_mut_ptr().add(pt_i) = leaf_pte;
 }
 
 /// Resets one domain's kernel-only `4 KiB` XSAVE page to an audited clean x87/SSE/AVX2 state.
@@ -258,9 +256,6 @@ pub(crate) unsafe fn init_prod_kpti_domains() {
     let n_dom = ptr::read_volatile(ptr::addr_of!(PROD_DOM_LEN));
     let mut d = 0usize;
     while d < n_dom {
-        if d >= MAX_DOMAINS {
-            break;
-        }
         let pt = (ptr::addr_of_mut!(PROD_DOMAIN_PTS) as *mut ProdDomainPt).add(d);
         memset(pt as *mut u8, 0, core::mem::size_of::<ProdDomainPt>());
         (*pt).pml4.0[0] = sup_pdpt_pa | PTE_SUP_LINK;
@@ -502,36 +497,10 @@ pub(crate) unsafe fn run_prod_domain_with_deadline(
     } else {
         budget_ticks
     };
-    if timer_mode == boot_guards::TimerMode::TscDeadline {
-        if !is_x2apic {
-            mfence();
-        }
-        wrmsr(0x6E0, rdtsc().wrapping_add(ticks));
-    } else {
-        let mut cnt = if tsc_hz > 0 && lapic_hz > 0 {
-            (ticks.wrapping_mul(lapic_hz)) / tsc_hz
-        } else {
-            100_000
-        };
-        if cnt == 0 {
-            cnt = 1;
-        }
-        if cnt > 0xFFFF_FFFF {
-            cnt = 0xFFFF_FFFF;
-        }
-        lapic_write(0x380, cnt as u32);
-    }
-
+    let now = rdtsc();
+    crate::apic::lapic_set_deadline(timer_mode, is_x2apic, now, now.wrapping_add(ticks), tsc_hz, lapic_hz);
     run_prod_domain_once(regs, has_md_clear, has_ibrs_ibpb);
-
-    if timer_mode == boot_guards::TimerMode::TscDeadline {
-        wrmsr(0x6E0, 0);
-        if !is_x2apic {
-            mfence();
-        }
-    } else {
-        lapic_write(0x380, 0);
-    }
+    crate::apic::lapic_set_deadline(timer_mode, is_x2apic, 0, 0, tsc_hz, lapic_hz);
     if regs.ctx.trap_vec >= 32 && regs.ctx.trap_vec != 0x80 && regs.ctx.trap_vec != 255 {
         lapic_eoi_now();
     }
@@ -749,13 +718,13 @@ pub(crate) unsafe fn fill_gop_rect(
     let ye = if y1 <= h { y1 } else { h };
     let mut y = y0;
     while y < ye {
-        let row = fb.add(y * pitch);
+        let row = fb.add(y.wrapping_mul(pitch));
         let mut x = x0;
         while x < xe {
             ptr::write_volatile(row.add(x), hw_col);
-            x += 1;
+            x = x.wrapping_add(1);
         }
-        y += 1;
+        y = y.wrapping_add(1);
     }
 }
 
@@ -944,10 +913,27 @@ pub(crate) unsafe fn fatal_scrub_prod_kpti_memory() {
         ptr::addr_of_mut!(PROD_SURF_D5) as *mut u8,
         core::mem::size_of::<[Page4K; PROD_SURF_RING_PAGES]>(),
     );
-    crate::secret::hal_zero_and_clflush_raw(
-        ptr::addr_of_mut!(PROD_MP_POOL) as *mut u8,
-        core::mem::size_of::<[Page4K; hw_seal_v2::R3_MP_MAX_POOL_PAGES as usize]>(),
-    );
+    let arena = ptr::read_volatile(ptr::addr_of!(PROD_MP_ARENA_BASE));
+    if arena != 0 {
+        crate::secret::hal_zero_and_clflush_raw(
+            arena as *mut u8,
+            hw_seal_v2::R3_MP_ARENA_SLABS << 21,
+        );
+    }
+}
+
+/// Phase 19A cold-boot helper: `clflush`es the zeroed `PROD_SURF_D3`/`PROD_SURF_D5` rings
+/// to physical DRAM on `Super+L` without touching Z3-proved `finish_and_unmap_prod_surface_ring`.
+#[inline(never)]
+pub(crate) unsafe fn flush_prod_surface_ring_cache() {
+    crate::cpu::clflush_slice(core::slice::from_raw_parts(
+        ptr::addr_of!(PROD_SURF_D3) as *const u8,
+        core::mem::size_of::<[Page4K; PROD_SURF_RING_PAGES]>(),
+    ));
+    crate::cpu::clflush_slice(core::slice::from_raw_parts(
+        ptr::addr_of!(PROD_SURF_D5) as *const u8,
+        core::mem::size_of::<[Page4K; PROD_SURF_RING_PAGES]>(),
+    ));
 }
 
 /// Phase 11C Multi-Page Zero-Copy Ring-3 Surface Producer Map (`48 KiB` = `12 x 4 KiB` pages):
@@ -1060,21 +1046,31 @@ pub(crate) unsafe fn finish_and_unmap_prod_surface_ring(dst_words: &mut [u64], c
 }
 
 // ===========================================================================
-// Phase 18D: Multi-Page Ring-3 Bundle (`R3B1`) Loader & Hardware PML4 Audit
-//   - Strictly isolated 128 KiB (`32 x 4 KiB`) static pool (`PROD_MP_POOL`),
-//     never aliasing `PROD_DOM_FRAMES` or `PROD_SURF_D3`/`PROD_SURF_D5`.
-//   - Enforces Verus `hw_seal_v2::parse_and_validate_r3b1_pure` + exact
-//     per-slot `W^X` (`U_RX` / `U_RO+NX` / `U_RW+NX`) + `P=0` guard pages!
+// Phase 18D / 19A: Multi-Domain Physical-RAM Ring-3 Bundle (`R3B1`) Loader
+//   - Disjoint `8 MiB` (`4 x 2 MiB`) physical arena carved from `HUGE_POOL`
+//     (`P=0` in Intel VT-d): `16` domains x `512 KiB` (`128 x 4 KiB` pages)
+//     each! Zero eviction between simultaneous resident Ring-3 domains!
+//   - Enforces Verus `hw_seal_v2::parse_and_validate_r3b1_pure`,
+//     `r3_mp_dom_arena_bounds_pure` (proved cross-domain disjointness),
+//     exact per-slot `W^X` (`U_RX` / `U_RO+NX` / `U_RW+NX`), and `P=0` guards!
 // ===========================================================================
 
-static mut PROD_MP_POOL: [Page4K; hw_seal_v2::R3_MP_MAX_POOL_PAGES as usize] =
-    [EMPTY_PAGE; hw_seal_v2::R3_MP_MAX_POOL_PAGES as usize];
-/// Packed state: `[0] = owner_dom (0xFF=none)`, `[1] = cmd_idx`, `[2] = out_idx`, `[3] = out_pages`.
-static mut PROD_MP_STATE: [u8; 4] = [0xFF, 0, 0, 0];
+static mut PROD_MP_ARENA_BASE: u64 = 0;
+/// Per-domain packed state `[cmd_pages (0=inactive), cmd_idx, out_idx, out_pages]`.
+static mut PROD_MP_STATE: [[u8; 4]; MAX_DOMAINS] = [[0; 4]; MAX_DOMAINS];
+
+pub(crate) unsafe fn register_prod_mp_arena(base_pa: u64) {
+    ptr::write_volatile(ptr::addr_of_mut!(PROD_MP_ARENA_BASE), base_pa);
+}
+
+pub(crate) unsafe fn prod_mp_arena_base() -> u64 {
+    ptr::read_volatile(ptr::addr_of!(PROD_MP_ARENA_BASE))
+}
 
 #[inline(never)]
 unsafe fn map_mp_segment_pages(
     pt: *mut ProdDomainPt,
+    slice_lo: u64,
     cursor: &mut usize,
     plan: &hw_seal_v2::R3MpPlan,
     si: u8,
@@ -1094,7 +1090,8 @@ unsafe fn map_mp_segment_pages(
         if idx >= pool_max || slot >= 512 {
             return false;
         }
-        let dst = (ptr::addr_of_mut!(PROD_MP_POOL) as *mut Page4K).add(idx) as *mut u8;
+        let pa = slice_lo.wrapping_add((idx as u64) << 12);
+        let dst = pa as *mut u8;
         if seg.fill_byte != 0 {
             memset(dst, seg.fill_byte as i32, 4096);
         }
@@ -1104,7 +1101,7 @@ unsafe fn map_mp_segment_pages(
             crate::memcpy(dst, bundle_ptr.add(src_off.wrapping_add(copied)), chunk);
         }
         copied = copied.wrapping_add(chunk);
-        let pte = match hw_seal_v2::r3_mp_encode_user_pte_pure(dst as u64, seg.slot_kind) {
+        let pte = match hw_seal_v2::r3_mp_encode_user_pte_pure(pa, seg.slot_kind) {
             Some(v) => v,
             None => return false,
         };
@@ -1118,12 +1115,13 @@ unsafe fn map_mp_segment_pages(
 /// Exhaustively audits a multi-page Ring-3 domain's 4-level KPTI PML4 against its Verus
 /// `R3MpPlan`: verifies `PML4[0/1/3..512]` links, `P=0` guard pages at all non-segment slots,
 /// universal hardware `W^X` + exact `U_RX` / `U_RO+NX` / `U_RW+NX` rights, `US=1`, `PS=0`,
-/// and proves EVERY present frame PA resides strictly inside `PROD_MP_POOL[0..32]`!
+/// and proves EVERY present frame PA resides strictly inside `dom`'s OWN disjoint `512 KiB` slice!
 #[inline(never)]
 pub(crate) unsafe fn audit_prod_mp_domain_pml4(dom: usize, plan: &hw_seal_v2::R3MpPlan) -> bool {
-    if dom < 2 || dom >= MAX_DOMAINS {
+    let arena = ptr::read_volatile(ptr::addr_of!(PROD_MP_ARENA_BASE));
+    let Some((pool_lo, pool_hi)) = hw_seal_v2::r3_mp_dom_arena_bounds_pure(arena, dom) else {
         return false;
-    }
+    };
     let pt = (ptr::addr_of!(PROD_DOMAIN_PTS) as *const ProdDomainPt).add(dom);
     let sup_pdpt_pa = ptr::addr_of!(PROD_SUP_PT.sup_pdpt) as u64;
     if (*pt).pml4.0[0] != (sup_pdpt_pa | PTE_SUP_LINK)
@@ -1134,8 +1132,6 @@ pub(crate) unsafe fn audit_prod_mp_domain_pml4(dom: usize, plan: &hw_seal_v2::R3
     {
         return false;
     }
-    let pool_lo = ptr::addr_of!(PROD_MP_POOL) as u64;
-    let pool_hi = pool_lo.wrapping_add((hw_seal_v2::R3_MP_MAX_POOL_PAGES as u64) * 4096);
     let mut t = 0usize;
     while t < 512 {
         if (t >= 3 && *(*pt).pml4.0.as_ptr().add(t) != 0)
@@ -1152,8 +1148,9 @@ pub(crate) unsafe fn audit_prod_mp_domain_pml4(dom: usize, plan: &hw_seal_v2::R3
     true
 }
 
-/// Unmaps a multi-page Ring-3 domain, scrubs + `clflush`es all `128 KiB` of `PROD_MP_POOL`,
-/// resets its `XSAVE` area, flushes `CR3` TLB, and re-audits `expect_revoked = true`.
+/// Unmaps a multi-page Ring-3 domain, scrubs + `clflush`es ONLY `dom`'s own `512 KiB` physical
+/// slice (never disturbing other resident domains!), resets its `XSAVE` area, flushes `CR3` TLB,
+/// and re-audits `expect_revoked = true`.
 #[inline(never)]
 pub(crate) unsafe fn scrub_prod_mp_domain(dom: usize) -> bool {
     if dom < 2 || dom >= MAX_DOMAINS {
@@ -1162,11 +1159,14 @@ pub(crate) unsafe fn scrub_prod_mp_domain(dom: usize) -> bool {
     let pt = (ptr::addr_of_mut!(PROD_DOMAIN_PTS) as *mut ProdDomainPt).add(dom);
     ptr::write_volatile(ptr::addr_of_mut!((*pt).pml4.0[2]), 0);
     hal_explicit_zero((*pt).usr_pt.0.as_mut_ptr() as *mut u8, 4096);
-    crate::secret::hal_zero_and_clflush_raw(
-        ptr::addr_of_mut!(PROD_MP_POOL) as *mut u8,
-        core::mem::size_of::<[Page4K; hw_seal_v2::R3_MP_MAX_POOL_PAGES as usize]>(),
-    );
-    ptr::write_volatile(ptr::addr_of_mut!(PROD_MP_STATE), [0xFF, 0, 0, 0]);
+    let arena = ptr::read_volatile(ptr::addr_of!(PROD_MP_ARENA_BASE));
+    if let Some((lo, _)) = hw_seal_v2::r3_mp_dom_arena_bounds_pure(arena, dom) {
+        crate::secret::hal_zero_and_clflush_raw(
+            lo as *mut u8,
+            hw_seal_v2::R3_MP_DOM_SLICE_BYTES as usize,
+        );
+    }
+    ptr::write_volatile(ptr::addr_of_mut!(PROD_MP_STATE[dom]), [0, 0, 0, 0]);
     let xok = reset_prod_xsave_area(dom);
     let cur_cr3 = read_cr3();
     write_cr3(cur_cr3);
@@ -1174,11 +1174,12 @@ pub(crate) unsafe fn scrub_prod_mp_domain(dom: usize) -> bool {
     xok && audit_prod_domain_pml4(dom, true)
 }
 
-/// Phase 18D Multi-Page Ring-3 Bundle (`R3B1`) Loader:
-/// Validates `bundle` via Verus `parse_and_validate_r3b1_pure`, stages `.text` (`U_RX`),
-/// `.rdata` (`U_RO+NX`), `.bss` (`U_RW+NX`), `cmd` (`U_RO+NX`), `stack` (`U_RW+NX`), and
-/// `out` (`U_RW+NX`) with `P=0` guard pages, resets `XSAVE`, flushes `CR3`, and audits all
-/// `512` PTEs via `audit_prod_mp_domain_pml4` BEFORE returning `true`!
+/// Phase 18D/19A Multi-Domain Physical-RAM Ring-3 Bundle (`R3B1`) Loader:
+/// Validates `bundle` via Verus `parse_and_validate_r3b1_pure`, binds `dom` strictly to its
+/// disjoint `512 KiB` slice via `r3_mp_dom_arena_bounds_pure` (zero eviction of sibling domains!),
+/// stages `.text` (`U_RX`), `.rdata` (`U_RO+NX`), `.bss` (`U_RW+NX`), `cmd` (`U_RO+NX`),
+/// `stack` (`U_RW+NX`), and `out` (`U_RW+NX`) with `P=0` guard pages, resets `XSAVE`, flushes
+/// `CR3`, and audits all `512` PTEs via `audit_prod_mp_domain_pml4` BEFORE returning `true`!
 #[inline(never)]
 pub(crate) unsafe fn stage_prod_domain_mp(
     dom: usize,
@@ -1193,10 +1194,10 @@ pub(crate) unsafe fn stage_prod_domain_mp(
     let Some(ref plan) = plan_opt else {
         return false;
     };
-    let prev_dom = ptr::read_volatile(ptr::addr_of!(PROD_MP_STATE))[0] as usize;
-    if prev_dom >= 2 && prev_dom < MAX_DOMAINS && prev_dom != dom {
-        let _ = scrub_prod_mp_domain(prev_dom);
-    }
+    let arena = ptr::read_volatile(ptr::addr_of!(PROD_MP_ARENA_BASE));
+    let Some((slice_lo, _)) = hw_seal_v2::r3_mp_dom_arena_bounds_pure(arena, dom) else {
+        return false;
+    };
     let _ = scrub_prod_mp_domain(dom);
 
     let pt = (ptr::addr_of_mut!(PROD_DOMAIN_PTS) as *mut ProdDomainPt).add(dom);
@@ -1214,7 +1215,7 @@ pub(crate) unsafe fn stage_prod_domain_mp(
         } else if si == 5 {
             out_idx = cur as u8;
         }
-        if !map_mp_segment_pages(pt, &mut cur, plan, si, bundle.as_ptr()) {
+        if !map_mp_segment_pages(pt, slice_lo, &mut cur, plan, si, bundle.as_ptr()) {
             ok = false;
             break;
         }
@@ -1231,8 +1232,8 @@ pub(crate) unsafe fn stage_prod_domain_mp(
 
         if reset_prod_xsave_area(dom) && audit_prod_mp_domain_pml4(dom, plan) {
             ptr::write_volatile(
-                ptr::addr_of_mut!(PROD_MP_STATE),
-                [dom as u8, cmd_idx, out_idx, plan.out_pages as u8],
+                ptr::addr_of_mut!(PROD_MP_STATE[dom]),
+                [plan.cmd_pages as u8, cmd_idx, out_idx, plan.out_pages as u8],
             );
             out.dom = dom;
             out.ctx.user_cr3 = ptr::addr_of!((*pt).pml4) as u64;
@@ -1248,31 +1249,40 @@ pub(crate) unsafe fn stage_prod_domain_mp(
 }
 
 #[inline(never)]
-pub(crate) unsafe fn write_prod_mp_cmd(words: &[u32; 8]) -> bool {
-    let st = ptr::read_volatile(ptr::addr_of!(PROD_MP_STATE));
-    let owner = st[0] as usize;
-    let cidx = st[1] as usize;
-    if owner >= MAX_DOMAINS || cidx >= hw_seal_v2::R3_MP_MAX_POOL_PAGES as usize {
+unsafe fn mp_seg_ptr(dom: usize, is_out: bool, byte_off: usize) -> Option<(*mut u8, usize)> {
+    let arena = ptr::read_volatile(ptr::addr_of!(PROD_MP_ARENA_BASE));
+    let (slice_lo, _) = hw_seal_v2::r3_mp_dom_arena_bounds_pure(arena, dom)?;
+    let st = ptr::read_volatile((ptr::addr_of!(PROD_MP_STATE) as *const [u8; 4]).add(dom));
+    let cpages = st[0] as usize;
+    let (idx, npages) = if is_out { (st[2] as usize, st[3] as usize) } else { (st[1] as usize, cpages) };
+    let cap = npages << 12;
+    if cpages == 0 || npages == 0 || idx.wrapping_add(npages) > (hw_seal_v2::R3_MP_MAX_POOL_PAGES as usize) || byte_off > cap {
+        return None;
+    }
+    let pa = slice_lo.wrapping_add((idx as u64) << 12).wrapping_add(byte_off as u64);
+    Some((pa as *mut u8, cap.wrapping_sub(byte_off)))
+}
+
+#[inline(never)]
+pub(crate) unsafe fn write_prod_mp_cmd(dom: usize, off: usize, data: &[u8]) -> bool {
+    let Some((dst, avail)) = mp_seg_ptr(dom, false, off) else {
+        return false;
+    };
+    if data.len() > avail {
         return false;
     }
-    let dst = (ptr::addr_of_mut!(PROD_MP_POOL) as *mut Page4K).add(cidx) as *mut u8;
-    crate::memcpy(dst, words.as_ptr() as *const u8, 32);
+    crate::memcpy(dst, data.as_ptr(), data.len());
     true
 }
 
 #[inline(never)]
-pub(crate) unsafe fn copy_prod_mp_out_words(dst: &mut [u64]) -> usize {
-    let st = ptr::read_volatile(ptr::addr_of!(PROD_MP_STATE));
-    let owner = st[0] as usize;
-    let oidx = st[2] as usize;
-    let opages = st[3] as usize;
-    let max_p = hw_seal_v2::R3_MP_MAX_POOL_PAGES as usize;
-    if owner >= MAX_DOMAINS || opages == 0 || oidx.wrapping_add(opages) > max_p {
+pub(crate) unsafe fn copy_prod_mp_out_raw(dom: usize, byte_off: usize, dst: *mut u8, dst_bytes: usize) -> usize {
+    let Some((src, avail)) = mp_seg_ptr(dom, true, byte_off) else {
         return 0;
+    };
+    let n = if dst_bytes < avail { dst_bytes } else { avail };
+    if n > 0 {
+        crate::memcpy(dst, src as *const u8, n);
     }
-    let max_words = opages << 9;
-    let n = if dst.len() < max_words { dst.len() } else { max_words };
-    let src = (ptr::addr_of!(PROD_MP_POOL) as *const Page4K).add(oidx) as *const u8;
-    crate::memcpy(dst.as_mut_ptr() as *mut u8, src, n << 3);
     n
 }

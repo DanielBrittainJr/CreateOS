@@ -26,6 +26,7 @@ pub const GIB_BYTES: u64 = 0x4000_0000u64;
 pub const ECAM_SIZE_256M: u64 = 0x1000_0000u64;
 pub const MAX_PHYS_ADDR_48: u64 = 1u64 << 48;
 pub const MAX_LOW_RAM_PHYS: u64 = 0x1_0000_0000u64;
+pub const MAX_NVME_POOL_PHYS: u64 = 0x9_0000_0000u64; // 36 GiB (matches huge_pool & paging::LOW_GIB_COUNT)
 
 pub const MEMTYPE_WB: u8 = 0u8;
 pub const MEMTYPE_WC: u8 = 1u8;
@@ -516,7 +517,7 @@ pub open spec fn spec_nvme_slpt_plan_valid(
         && n_slabs <= 64usize
         && (!asymmetric_rw || n_slabs >= 2usize)
         && (levels == 3u8 || levels == 4u8)
-        && (base as int) + (n_slabs as int) * (PAGE_SIZE_2M as int) <= (MAX_LOW_RAM_PHYS as int)
+        && (base as int) + (n_slabs as int) * (PAGE_SIZE_2M as int) <= (MAX_NVME_POOL_PHYS as int)
         && ((((base + (n_slabs as u64) * PAGE_SIZE_2M) as u64) >> 30) - (base >> 30)) <= 1
 }
 
@@ -537,7 +538,7 @@ pub fn compute_nvme_slpt_plan_pure(
                 && p.stop_g == (p.last >> 30)
                 && p.start_g <= p.stop_g
                 && p.stop_g <= p.start_g + 1u64
-                && p.stop_g <= 4u64
+                && p.stop_g <= 36u64
                 && p.base_pd_idx < 512u64
                 && (p.levels == 3u8 || p.levels == 4u8)
         },
@@ -556,7 +557,7 @@ pub fn compute_nvme_slpt_plan_pure(
         Some(v) => v,
         None => return None,
     };
-    if last > MAX_LOW_RAM_PHYS {
+    if last > MAX_NVME_POOL_PHYS {
         return None;
     }
     let start_g = base >> 30;
@@ -564,8 +565,8 @@ pub fn compute_nvme_slpt_plan_pure(
     proof {
         assert(start_g <= stop_g) by (bit_vector)
             requires base <= last, start_g == base >> 30, stop_g == last >> 30;
-        assert(stop_g <= 4u64) by (bit_vector)
-            requires last <= MAX_LOW_RAM_PHYS, stop_g == last >> 30;
+        assert(stop_g <= 36u64) by (bit_vector)
+            requires last <= MAX_NVME_POOL_PHYS, stop_g == last >> 30;
     }
     if stop_g - start_g > 1u64 {
         return None;
@@ -677,23 +678,23 @@ pub fn select_huge_pool_profile_pure(
     }
 }
 
-/// Phase 16B: Production HugePool profile guaranteeing `>= 32` contiguous `2 MiB`
-/// VT-d-isolated (`ProtectedPool`, `P = 0`) slabs (`>= 64 MiB`) for full RFC 9106
-/// `Argon2Params::production_64mib()` on BOTH QEMU (`37` slabs = `74 MiB`, `32` protected)
-/// and bare metal (`64` slabs = `128 MiB`, `55` protected).
+/// Phase 19A: Production HugePool profile guaranteeing `>= 36` contiguous `2 MiB`
+/// VT-d-isolated (`ProtectedPool`, `P = 0`) slabs (`32` slabs = `64 MiB` Argon2id +
+/// `4` slabs = `8 MiB` Multi-Domain Ring-3 Physical Arena = `16 x 512 KiB`) on BOTH
+/// QEMU (`41` slabs = `82 MiB`, `4` staging) and bare metal (`64` slabs = `128 MiB`, `8` staging).
 #[inline(never)]
 pub fn select_prod_huge_pool_profile_pure(
     is_hypervisor: bool,
 ) -> (profile: (usize, usize))
     ensures
-        profile.0 == (if is_hypervisor { 37usize } else { 64usize }),
+        profile.0 == (if is_hypervisor { 41usize } else { 64usize }),
         profile.1 == (if is_hypervisor { 4usize } else { 8usize }),
         profile.1 >= 2usize,
-        profile.0 >= profile.1 + 33usize,
+        profile.0 >= profile.1 + 37usize,
         profile.0 <= 64usize,
 {
     if is_hypervisor {
-        (37usize, 4usize)
+        (41usize, 4usize)
     } else {
         (64usize, 8usize)
     }
@@ -2900,15 +2901,18 @@ pub const R3B1_VERSION: u32 = 1u32;
 pub const R3B1_HDR_BYTES: usize = 64usize;
 
 pub const R3_MP_BASE_VA: u64 = 0x0000_0100_0000_0000u64;
-pub const R3_MP_CMD_SLOT: u16 = 62u16; // U_RO+NX (guard at 61 and 63)
-pub const R3_MP_STK_SLOT: u16 = 64u16; // U_RW+NX (guard at 63 and 64+stk_pages)
+pub const R3_MP_CMD_SLOT: u16 = 62u16; // U_RO+NX (guard at 61 and 62+cmd_pages..79)
+pub const R3_MP_STK_SLOT: u16 = 80u16; // U_RW+NX (guard at 79 and 80+stk_pages)
 pub const R3_MP_OUT_SLOT: u16 = 128u16; // U_RW+NX (guard at 127 and 128+out_pages)
-pub const R3_MP_MAX_POOL_PAGES: u16 = 32u16; // 32 x 4 KiB = 128 KiB isolated pool
-pub const R3_MP_MAX_RX_PAGES: u16 = 8u16;
-pub const R3_MP_MAX_RO_PAGES: u16 = 4u16;
-pub const R3_MP_MAX_RW_PAGES: u16 = 4u16;
+pub const R3_MP_MAX_POOL_PAGES: u16 = 128u16; // 128 x 4 KiB = 512 KiB per-domain physical slice!
+pub const R3_MP_MAX_RX_PAGES: u16 = 16u16;
+pub const R3_MP_MAX_RO_PAGES: u16 = 8u16;
+pub const R3_MP_MAX_RW_PAGES: u16 = 8u16;
+pub const R3_MP_MAX_CMD_PAGES: u16 = 16u16;
 pub const R3_MP_MAX_STK_PAGES: u16 = 4u16;
-pub const R3_MP_MAX_OUT_PAGES: u16 = 12u16;
+pub const R3_MP_MAX_OUT_PAGES: u16 = 64u16;
+pub const R3_MP_ARENA_SLABS: usize = 4usize; // 4 x 2 MiB = 8 MiB = 16 x 512 KiB disjoint domains!
+pub const R3_MP_DOM_SLICE_BYTES: u64 = (R3_MP_MAX_POOL_PAGES as u64) * PAGE_SIZE_4K;
 
 pub const R3_MP_SLOT_GUARD: u8 = 0u8;
 pub const R3_MP_SLOT_RX: u8 = 1u8;
@@ -2927,6 +2931,7 @@ pub struct R3MpPlan {
     pub ro_bytes: u32,
     pub rw_slot: u16,
     pub rw_pages: u16,
+    pub cmd_pages: u16,
     pub stk_pages: u16,
     pub out_pages: u16,
     pub total_pool_pages: u16,
@@ -2959,12 +2964,14 @@ pub open spec fn spec_r3_mp_plan_valid(p: R3MpPlan, bundle_len: int) -> bool {
     && p.rw_pages >= 1u16
     && p.rw_pages <= R3_MP_MAX_RW_PAGES
     && (p.rw_slot as int) + (p.rw_pages as int) <= 60
+    && p.cmd_pages >= 1u16
+    && p.cmd_pages <= R3_MP_MAX_CMD_PAGES
     && p.stk_pages >= 1u16
     && p.stk_pages <= R3_MP_MAX_STK_PAGES
     && p.out_pages <= R3_MP_MAX_OUT_PAGES
     && (p.total_pool_pages as int)
         == (p.rx_pages as int) + (p.ro_pages as int) + (p.rw_pages as int)
-            + (p.stk_pages as int) + 1 + (p.out_pages as int)
+            + (p.stk_pages as int) + (p.cmd_pages as int) + (p.out_pages as int)
     && p.total_pool_pages <= R3_MP_MAX_POOL_PAGES
     && (R3B1_HDR_BYTES as int) + (p.rx_bytes as int) + (p.ro_bytes as int) == bundle_len
     && p.entry_rip >= R3_MP_BASE_VA + 4096u64
@@ -2978,7 +2985,7 @@ pub open spec fn spec_r3_mp_slot_kind(p: R3MpPlan, slot: u16) -> u8 {
         R3_MP_SLOT_RO
     } else if slot >= p.rw_slot && (slot as int) < (p.rw_slot as int) + (p.rw_pages as int) {
         R3_MP_SLOT_RW
-    } else if slot == R3_MP_CMD_SLOT {
+    } else if slot >= R3_MP_CMD_SLOT && (slot as int) < (R3_MP_CMD_SLOT as int) + (p.cmd_pages as int) {
         R3_MP_SLOT_RO
     } else if slot >= R3_MP_STK_SLOT && (slot as int) < (R3_MP_STK_SLOT as int) + (p.stk_pages as int) {
         R3_MP_SLOT_RW
@@ -3034,17 +3041,19 @@ pub fn parse_and_validate_r3b1_pure(bundle: &[u8]) -> (res: Option<R3MpPlan>)
     let rw_pages_u32 = h[10];
     let stk_pages_u32 = h[11];
     let out_pages_u32 = h[12];
-    let flags = h[13];
+    let cmd_pages_raw = h[13];
     let res0 = h[14];
     let res1 = h[15];
 
-    if magic != R3B1_MAGIC || version != R3B1_VERSION || flags != 0u32 || res0 != 0u32 || res1 != 0u32 {
+    if magic != R3B1_MAGIC || version != R3B1_VERSION || res0 != 0u32 || res1 != 0u32 {
         return None;
     }
+    let cmd_pages_u32 = if cmd_pages_raw == 0u32 { 1u32 } else { cmd_pages_raw };
     if rx_slot_u32 < 1u32 || rx_slot_u32 > 60u32
         || rx_pages_u32 < 1u32 || rx_pages_u32 > (R3_MP_MAX_RX_PAGES as u32)
         || ro_slot_u32 > 60u32 || ro_pages_u32 > (R3_MP_MAX_RO_PAGES as u32)
         || rw_slot_u32 > 60u32 || rw_pages_u32 < 1u32 || rw_pages_u32 > (R3_MP_MAX_RW_PAGES as u32)
+        || cmd_pages_u32 < 1u32 || cmd_pages_u32 > (R3_MP_MAX_CMD_PAGES as u32)
         || stk_pages_u32 < 1u32 || stk_pages_u32 > (R3_MP_MAX_STK_PAGES as u32)
         || out_pages_u32 > (R3_MP_MAX_OUT_PAGES as u32)
     {
@@ -3056,6 +3065,7 @@ pub fn parse_and_validate_r3b1_pure(bundle: &[u8]) -> (res: Option<R3MpPlan>)
     let ro_pages = ro_pages_u32 as u16;
     let rw_slot = rw_slot_u32 as u16;
     let rw_pages = rw_pages_u32 as u16;
+    let cmd_pages = cmd_pages_u32 as u16;
     let stk_pages = stk_pages_u32 as u16;
     let out_pages = out_pages_u32 as u16;
 
@@ -3072,7 +3082,7 @@ pub fn parse_and_validate_r3b1_pure(bundle: &[u8]) -> (res: Option<R3MpPlan>)
     {
         return None;
     }
-    let total_pool_pages = rx_pages + ro_pages + rw_pages + stk_pages + 1u16 + out_pages;
+    let total_pool_pages = rx_pages + ro_pages + rw_pages + stk_pages + cmd_pages + out_pages;
     if total_pool_pages > R3_MP_MAX_POOL_PAGES {
         return None;
     }
@@ -3087,9 +3097,9 @@ pub fn parse_and_validate_r3b1_pure(bundle: &[u8]) -> (res: Option<R3MpPlan>)
     proof {
         assert(rx_off >= 4096u64 && rx_off <= 60u64 * 4096u64) by (bit_vector)
             requires rx_slot_u64 >= 1u64, rx_slot_u64 <= 60u64, rx_off == (rx_slot_u64 << 12u64);
-        assert(stk_top_off >= 65u64 * 4096u64 && stk_top_off <= 68u64 * 4096u64 && (stk_top_off & 0xFFFu64) == 0u64)
+        assert(stk_top_off >= 81u64 * 4096u64 && stk_top_off <= 84u64 * 4096u64 && (stk_top_off & 0xFFFu64) == 0u64)
             by (bit_vector)
-            requires stk_top_slot >= 65u64, stk_top_slot <= 68u64, stk_top_off == (stk_top_slot << 12u64);
+            requires stk_top_slot >= 81u64, stk_top_slot <= 84u64, stk_top_off == (stk_top_slot << 12u64);
     }
     let entry_rip = R3_MP_BASE_VA + rx_off + (entry_off as u64);
     let entry_rsp = R3_MP_BASE_VA + stk_top_off - 8u64;
@@ -3108,6 +3118,7 @@ pub fn parse_and_validate_r3b1_pure(bundle: &[u8]) -> (res: Option<R3MpPlan>)
         ro_bytes,
         rw_slot,
         rw_pages,
+        cmd_pages,
         stk_pages,
         out_pages,
         total_pool_pages,
@@ -3127,6 +3138,7 @@ pub fn classify_r3_mp_slot_pure(p: &R3MpPlan, slot: u16) -> (kind: u8)
     let rx_end = (p.rx_slot as u32) + (p.rx_pages as u32);
     let ro_end = (p.ro_slot as u32) + (p.ro_pages as u32);
     let rw_end = (p.rw_slot as u32) + (p.rw_pages as u32);
+    let cmd_end = (R3_MP_CMD_SLOT as u32) + (p.cmd_pages as u32);
     let stk_end = (R3_MP_STK_SLOT as u32) + (p.stk_pages as u32);
     let out_end = (R3_MP_OUT_SLOT as u32) + (p.out_pages as u32);
     let s32 = slot as u32;
@@ -3136,7 +3148,7 @@ pub fn classify_r3_mp_slot_pure(p: &R3MpPlan, slot: u16) -> (kind: u8)
         R3_MP_SLOT_RO
     } else if slot >= p.rw_slot && s32 < rw_end {
         R3_MP_SLOT_RW
-    } else if slot == R3_MP_CMD_SLOT {
+    } else if slot >= R3_MP_CMD_SLOT && s32 < cmd_end {
         R3_MP_SLOT_RO
     } else if slot >= R3_MP_STK_SLOT && s32 < stk_end {
         R3_MP_SLOT_RW
@@ -3212,7 +3224,7 @@ pub fn r3_mp_encode_user_pte_pure(pa: u64, slot_kind: u8) -> (res: Option<u64>)
 #[inline(never)]
 pub fn r3b1_seg_desc_pure(p: &R3MpPlan, seg_idx: u8) -> (d: R3MpSegDesc)
     ensures
-        seg_idx == 3u8 ==> (d.start_slot == R3_MP_CMD_SLOT && d.n_pages == 1u16 && d.slot_kind == R3_MP_SLOT_RO),
+        seg_idx == 3u8 ==> (d.start_slot == R3_MP_CMD_SLOT && d.n_pages == p.cmd_pages && d.slot_kind == R3_MP_SLOT_RO),
         seg_idx >= 6u8 ==> (d.n_pages == 0u16 && d.slot_kind == R3_MP_SLOT_GUARD),
 {
     let hdr = R3B1_HDR_BYTES as u32;
@@ -3247,7 +3259,7 @@ pub fn r3b1_seg_desc_pure(p: &R3MpPlan, seg_idx: u8) -> (d: R3MpSegDesc)
     } else if seg_idx == 3u8 {
         R3MpSegDesc {
             start_slot: R3_MP_CMD_SLOT,
-            n_pages: 1u16,
+            n_pages: p.cmd_pages,
             slot_kind: R3_MP_SLOT_RO,
             fill_byte: 0u8,
             src_off: 0u32,
@@ -3417,9 +3429,141 @@ pub fn kbd_prefix_and_swallow_step_pure(
     if ext { KBD_PRE_DECODE_EXT } else { KBD_PRE_DECODE_NORM }
 }
 
+/// Phase 19A: Gate-8 total per-domain physical slice allocator over the `8 MiB`
+/// (`4 x 2 MiB`) Multi-Domain Ring-3 Physical Arena (`16 x 512 KiB`, `P=0` in VT-d).
+#[inline(never)]
+pub fn r3_mp_dom_arena_bounds_pure(arena_base: u64, dom: usize) -> (res: Option<(u64, u64)>)
+    ensures
+        res.is_some() == (
+            arena_base >= PAGE_SIZE_2M
+                && (arena_base & PAGE_MASK_2M) == 0u64
+                && arena_base <= MAX_NVME_POOL_PHYS - (R3_MP_ARENA_SLABS as u64) * PAGE_SIZE_2M
+                && dom >= 2usize
+                && dom < 16usize
+        ),
+        res.is_some() ==> {
+            let (lo, hi) = res.unwrap();
+            lo == arena_base + (dom as u64) * R3_MP_DOM_SLICE_BYTES
+                && hi == lo + R3_MP_DOM_SLICE_BYTES
+                && lo >= arena_base
+                && hi <= arena_base + (R3_MP_ARENA_SLABS as u64) * PAGE_SIZE_2M
+                && (lo & PAGE_MASK_4K) == 0u64
+                && (hi & PAGE_MASK_4K) == 0u64
+        },
+{
+    let total_bytes: u64 = (R3_MP_ARENA_SLABS as u64) * PAGE_SIZE_2M;
+    if arena_base < PAGE_SIZE_2M
+        || (arena_base & PAGE_MASK_2M) != 0u64
+        || arena_base > MAX_NVME_POOL_PHYS - total_bytes
+        || dom < 2usize
+        || dom >= 16usize
+    {
+        return None;
+    }
+    let off = (dom as u64) * R3_MP_DOM_SLICE_BYTES;
+    let lo = arena_base + off;
+    let hi = lo + R3_MP_DOM_SLICE_BYTES;
+    proof {
+        assert((arena_base & PAGE_MASK_4K) == 0u64) by (bit_vector)
+            requires (arena_base & PAGE_MASK_2M) == 0u64;
+        assert((off & PAGE_MASK_4K) == 0u64) by (bit_vector)
+            requires off == (dom as u64) * 524288u64, (dom as u64) < 16u64;
+        assert((lo & PAGE_MASK_4K) == 0u64 && (hi & PAGE_MASK_4K) == 0u64) by (bit_vector)
+            requires (arena_base & PAGE_MASK_4K) == 0u64, (off & PAGE_MASK_4K) == 0u64,
+                lo == arena_base + off, hi == lo + 524288u64,
+                arena_base <= MAX_NVME_POOL_PHYS - 8388608u64, off < 8388608u64;
+    }
+    Some((lo, hi))
+}
+
+/// Phase 19A: Gate-8 total wall-clock `HH:MM:SS` advancement from UEFI boot-time snapshot + TSC delta.
+/// Packs `((hour as u32) << 16) | ((min as u32) << 8) | (sec as u32)` with proved `h < 24, m < 60, s < 60`.
+#[inline(never)]
+pub fn wall_clock_hms_pure(base_sec_of_day: u32, delta_ticks: u64, tsc_hz: u64) -> (hms: u32)
+    ensures
+        ((hms >> 16u32) & 0xFFu32) < 24u32,
+        ((hms >> 8u32) & 0xFFu32) < 60u32,
+        (hms & 0xFFu32) < 60u32,
+{
+    let base_mod: u64 = (base_sec_of_day % 86400u32) as u64;
+    let add_sec: u64 = if tsc_hz >= 1_000_000u64 {
+        (delta_ticks / tsc_hz) % 86400u64
+    } else {
+        0u64
+    };
+    let tot: u32 = ((base_mod + add_sec) % 86400u64) as u32;
+    let h: u32 = tot / 3600u32;
+    let rem: u32 = tot % 3600u32;
+    let m: u32 = rem / 60u32;
+    let s: u32 = rem % 60u32;
+    let packed: u32 = (h << 16u32) | (m << 8u32) | s;
+    proof {
+        assert(
+            ((packed >> 16u32) & 0xFFu32) == h
+                && ((packed >> 8u32) & 0xFFu32) == m
+                && (packed & 0xFFu32) == s
+        ) by (bit_vector)
+            requires h < 24u32, m < 60u32, s < 60u32,
+                packed == ((h << 16u32) | (m << 8u32) | s);
+    }
+    packed
+}
+
+/// Phase 19A: Gate-8 total LAPIC idle wakeup tick delta (`idle_us` clamped to `[100 us .. 50 ms]`).
+#[inline(never)]
+pub fn compute_idle_delta_ticks_pure(tsc_hz: u64, idle_us: u64) -> (delta: u64)
+    ensures
+        delta >= 1u64,
+{
+    if tsc_hz < 1_000_000u64 {
+        return 1_000u64;
+    }
+    let us_clamped = if idle_us < 100u64 {
+        100u64
+    } else if idle_us > 50_000u64 {
+        50_000u64
+    } else {
+        idle_us
+    };
+    let ticks_per_us = tsc_hz / 1_000_000u64;
+    if ticks_per_us > u64::MAX / 50_000u64 {
+        return 1_000_000u64;
+    }
+    proof {
+        assert((ticks_per_us as int) * (us_clamped as int) <= (u64::MAX as int)) by (nonlinear_arith)
+            requires
+                ticks_per_us <= u64::MAX / 50_000u64,
+                us_clamped <= 50_000u64;
+    }
+    let d = ticks_per_us * us_clamped;
+    if d == 0u64 { 1u64 } else { d }
+}
+
+/// Proves universal physical disjointness between ANY two distinct multi-page Ring-3 domains
+/// inside the `8 MiB` physical arena (`dom_a != dom_b ==> [lo_a, hi_a) ∩ [lo_b, hi_b) = ∅`)!
+pub proof fn theorem_r3_mp_dom_arenas_disjoint(arena_base: u64, dom_a: usize, dom_b: usize)
+    requires
+        arena_base >= PAGE_SIZE_2M,
+        (arena_base & PAGE_MASK_2M) == 0u64,
+        arena_base <= MAX_NVME_POOL_PHYS - (R3_MP_ARENA_SLABS as u64) * PAGE_SIZE_2M,
+        2usize <= dom_a && dom_a < 16usize,
+        2usize <= dom_b && dom_b < 16usize,
+        dom_a != dom_b,
+    ensures ({
+        let lo_a = (arena_base as int) + (dom_a as int) * (R3_MP_DOM_SLICE_BYTES as int);
+        let hi_a = lo_a + (R3_MP_DOM_SLICE_BYTES as int);
+        let lo_b = (arena_base as int) + (dom_b as int) * (R3_MP_DOM_SLICE_BYTES as int);
+        let hi_b = lo_b + (R3_MP_DOM_SLICE_BYTES as int);
+        hi_a <= lo_b || hi_b <= lo_a
+    }),
+{
+    assert(R3_MP_DOM_SLICE_BYTES == 524288u64);
+}
+
 /// Proves that EVERY validated `R3MpPlan` enforces mandatory `P=0` guard pages at
-/// slot `0` (NULL), `61` (pre-cmd), `63` (cmd/stack barrier), `64 + stk_pages` (post-stack),
-/// `127` (pre-out), and `128 + out_pages` (post-out), and that `R3_MP_CMD_SLOT` is strictly `U_RO+NX`.
+/// slot `0` (NULL), `61` (pre-cmd), `62 + cmd_pages` (post-cmd), `79` (pre-stack),
+/// `80 + stk_pages` (post-stack), `127` (pre-out), and `128 + out_pages` (post-out),
+/// and that `R3_MP_CMD_SLOT` is strictly `U_RO+NX`.
 pub proof fn theorem_r3b1_guards_and_ro_cmd(p: R3MpPlan, blen: int)
     requires
         spec_r3_mp_plan_valid(p, blen),
@@ -3427,7 +3571,8 @@ pub proof fn theorem_r3b1_guards_and_ro_cmd(p: R3MpPlan, blen: int)
         spec_r3_mp_slot_kind(p, 0u16) == R3_MP_SLOT_GUARD,
         spec_r3_mp_slot_kind(p, 61u16) == R3_MP_SLOT_GUARD,
         spec_r3_mp_slot_kind(p, R3_MP_CMD_SLOT) == R3_MP_SLOT_RO,
-        spec_r3_mp_slot_kind(p, 63u16) == R3_MP_SLOT_GUARD,
+        spec_r3_mp_slot_kind(p, (R3_MP_CMD_SLOT + p.cmd_pages) as u16) == R3_MP_SLOT_GUARD,
+        spec_r3_mp_slot_kind(p, 79u16) == R3_MP_SLOT_GUARD,
         spec_r3_mp_slot_kind(p, (R3_MP_STK_SLOT + p.stk_pages) as u16) == R3_MP_SLOT_GUARD,
         spec_r3_mp_slot_kind(p, 127u16) == R3_MP_SLOT_GUARD,
         spec_r3_mp_slot_kind(p, (R3_MP_OUT_SLOT + p.out_pages) as u16) == R3_MP_SLOT_GUARD,
@@ -3439,24 +3584,28 @@ pub proof fn theorem_r3b1_non_vacuous()
         spec_r3_mp_plan_valid(
             R3MpPlan {
                 rx_slot: 1u16,
-                rx_pages: 3u16,
-                rx_bytes: 9000u32,
+                rx_pages: 4u16,
+                rx_bytes: 12000u32,
                 entry_off: 0u32,
-                ro_slot: 4u16,
-                ro_pages: 1u16,
-                ro_bytes: 1024u32,
-                rw_slot: 5u16,
+                ro_slot: 5u16,
+                ro_pages: 2u16,
+                ro_bytes: 4096u32,
+                rw_slot: 7u16,
                 rw_pages: 2u16,
+                cmd_pages: 8u16,
                 stk_pages: 2u16,
-                out_pages: 12u16,
-                total_pool_pages: 21u16,
+                out_pages: 64u16,
+                total_pool_pages: 82u16,
                 entry_rip: 0x0000_0100_0000_1000u64,
-                entry_rsp: 0x0000_0100_0004_1FF8u64,
+                entry_rsp: 0x0000_0100_0005_1FF8u64,
             },
-            10088int,
+            16160int,
         ),
+        spec_nvme_slpt_plan_valid(0x8_8000_0000u64, 8usize, 4u8, true),
 {
-    assert((0x0000_0100_0004_1FF8u64 & 0xFu64) == 8u64) by (bit_vector);
+    assert((0x0000_0100_0005_1FF8u64 & 0xFu64) == 8u64) by (bit_vector);
+    assert((0x8_8000_0000u64 & PAGE_MASK_2M) == 0u64) by (bit_vector);
+    assert((((0x8_8000_0000u64 + 8u64 * PAGE_SIZE_2M) as u64) >> 30) - (0x8_8000_0000u64 >> 30) == 0u64) by (bit_vector);
 }
 
 } // verus!

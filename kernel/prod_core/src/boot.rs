@@ -2515,7 +2515,7 @@ fn paint_lock_storm_relock(
 }
 
 #[inline(never)]
-fn tick_lock_storm_frame(rt: &ProdRuntime) {
+fn tick_lock_storm_frame(rt: &ProdRuntime, banner: crate::surface_v2::LockBanner) {
     let sw = rt.info().gop.h_res;
     let sh = rt.info().gop.v_res;
     PROD_LOCK_STORM.with(|slot| {
@@ -2524,6 +2524,7 @@ fn tick_lock_storm_frame(rt: &ProdRuntime) {
             PROD_STORM_PREV.with(|prev| {
                 storm.render_dirty_cells(rt, prev, false);
             });
+            crate::lock_storm_v2::update_storm_caret_blink(rt, storm, banner);
         }
     });
 }
@@ -3194,7 +3195,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
             let now_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
             if now_tsc.wrapping_sub(last_storm_tsc) >= frame_ticks {
                 last_storm_tsc = now_tsc;
-                tick_lock_storm_frame(rt);
+                tick_lock_storm_frame(rt, ctx.lock_banner);
             }
         }
         pause_spin();

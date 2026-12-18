@@ -18,8 +18,8 @@ use prod_display_v2::{DisplayRect, TRUSTED_BAR_H};
 use crate::glyphs_v2::{blend4, glyph_alpha4, GLYPH_H, GLYPH_W};
 use crate::surface_v2::{
     build_pill_u64, draw_text_into_strip, fill_ws_rect, paint_trusted_bar, present_ws_strip_fmt,
-    with_paint_strip, LockBanner, LockViewInfo, COL_DIM, COL_IVORY, COL_LOCK_BG, COL_MUTED,
-    COL_REJECT_BG, STRIP_W,
+    with_paint_strip, LockBanner, LockViewInfo, COL_DIM, COL_LOCK_BG, COL_MUTED, COL_REJECT_BG,
+    STRIP_W,
 };
 
 pub const MAX_COLS: usize = 128;
@@ -201,6 +201,7 @@ pub struct LockStormState {
     bolt_seed: u32,
     bolt_cooldown: u16,
     logo_flash: u8, // 0..255 (~110 ticks @ 30fps = ~3.6 s slow dissolve!)
+    last_caret_on: bool,
     clouds: [CloudSpec; MAX_CLOUDS],
     streams: [RainStream; MAX_COLS],
 }
@@ -310,6 +311,7 @@ impl LockStormState {
             bolt_seed: 1,
             bolt_cooldown: 75,
             logo_flash: 0,
+            last_caret_on: true,
             clouds: [CloudSpec { half_w: 7, y_row: 3, speed_q8: 16, phase: 0, id: 0 }; MAX_CLOUDS],
             streams: [RainStream::empty(); MAX_COLS],
         }
@@ -319,6 +321,7 @@ impl LockStormState {
     pub fn reset(&mut self, sw: u32, sh: u32, seed: u32, is_hypervisor: bool) {
         let g = compute_storm_geom(sw, sh);
         self.tick = 0;
+        self.last_caret_on = true;
         self.rng = seed ^ 0x517C_C1B7;
         self.water_q8 = if is_hypervisor { 3 * 256 } else { 256 };
         self.bolt_life = 0;
@@ -833,36 +836,61 @@ fn wait_ms_bare_metal(rt: &ProdRuntime, ms: u64) {
     }
 }
 
+// Matrix 1999 CRT phosphor prompt & glowing block cursor colors (matching `:45–:49` opening).
+const COL_MATRIX_TEXT: u32 = 0x00A6_FFC4;
+const COL_MATRIX_PROMPT: u32 = 0x005C_BE82;
+const COL_MATRIX_CARET_CORE: u32 = 0x00E4_FFEE;
+const COL_MATRIX_CARET_RIM: u32 = 0x0034_F082;
+const COL_MATRIX_CARET_HALO: u32 = 0x000E_542B;
+
+#[inline(never)]
+fn draw_caret_into_strip(strip: &mut [u32], x0: usize, y: usize, cx: usize, cy: usize) {
+    if y + 1 < cy || y >= cy + GLYPH_H + 1 {
+        return;
+    }
+    let y_core = y >= cy + 1 && y < cy + GLYPH_H - 1;
+    let y_rim = y >= cy && y < cy + GLYPH_H;
+    let i0 = cx.saturating_sub(2).saturating_sub(x0);
+    let i1 = (cx + 12).saturating_sub(x0).min(strip.len());
+    let mut i = i0;
+    while i < i1 {
+        let px = x0 + i;
+        strip[i] = if y_core && px >= cx && px < cx + 10 {
+            COL_MATRIX_CARET_CORE
+        } else if y_rim && px + 1 >= cx && px < cx + 11 {
+            COL_MATRIX_CARET_RIM
+        } else {
+            COL_MATRIX_CARET_HALO
+        };
+        i += 1;
+    }
+}
+
 #[inline(never)]
 fn paint_welcome_prefix(rt: &ProdRuntime, g: &StormGeom, chars_shown: usize, cursor_on: bool) {
-    let rx0 = g.lock_tx;
-    let rx1 = (g.lock_tx + (WELCOME_LINE.len() + 2) * GLYPH_W + 4).min(g.sw);
-    if rx1 <= rx0 {
+    let rx0 = g.lock_tx.saturating_sub(4);
+    let rx1 = (g.lock_tx + (WELCOME_LINE.len() + 2) * GLYPH_W + 6).min(g.sw);
+    let y0 = g.welcome_y.saturating_sub(2);
+    let y1 = (g.welcome_y + GLYPH_H + 2).min(g.sh);
+    if rx1 <= rx0 || y0 < TRUSTED_BAR_H as usize || y1 <= y0 {
         return;
     }
     let n = (rx1 - rx0).min(STRIP_W);
     let caret_x = g.lock_tx + chars_shown * GLYPH_W + 2;
     with_paint_strip(|strip| {
-        let mut y = g.welcome_y;
-        while y < g.welcome_y + GLYPH_H {
+        let mut y = y0;
+        while y < y1 {
             let mut i = 0usize;
             while i < n {
                 strip[i] = COL_LOCK_BG;
                 i += 1;
             }
-            if chars_shown > 0 {
+            if chars_shown > 0 && y >= g.welcome_y && y < g.welcome_y + GLYPH_H {
                 let show = chars_shown.min(WELCOME_LINE.len());
-                draw_text_into_strip(&mut strip[..n], rx0, y, g.lock_tx, g.welcome_y, &WELCOME_LINE[..show], COL_IVORY);
+                draw_text_into_strip(&mut strip[..n], rx0, y, g.lock_tx, g.welcome_y, &WELCOME_LINE[..show], COL_MATRIX_TEXT);
             }
-            if cursor_on && y >= g.welcome_y + 1 && y < g.welcome_y + GLYPH_H - 1 {
-                let mut p = 0usize;
-                while p < n {
-                    let px = rx0 + p;
-                    if px >= caret_x && px < caret_x + 9 {
-                        strip[p] = COL_IVORY;
-                    }
-                    p += 1;
-                }
+            if cursor_on {
+                draw_caret_into_strip(&mut strip[..n], rx0, y, caret_x, g.welcome_y);
             }
             let _ = present_ws_strip_fmt(rt, rx0 as u32, y as u32, &mut strip[..n]);
             y += 1;
@@ -912,17 +940,10 @@ pub fn paint_storm_prompt(rt: &ProdRuntime, info: LockViewInfo) {
                     i += 1;
                 }
                 if y >= g.prompt_y && y < g.prompt_y + GLYPH_H {
-                    draw_text_into_strip(&mut strip[..n], x0, y, g.lock_tx, g.prompt_y, prompt_lbl, COL_MUTED);
-                    if show_caret && y >= g.prompt_y + 1 && y < g.prompt_y + GLYPH_H - 1 {
-                        let mut p = 0usize;
-                        while p < n {
-                            let px = x0 + p;
-                            if px >= caret_x && px < caret_x + 9 {
-                                strip[p] = COL_IVORY;
-                            }
-                            p += 1;
-                        }
-                    }
+                    draw_text_into_strip(&mut strip[..n], x0, y, g.lock_tx, g.prompt_y, prompt_lbl, COL_MATRIX_PROMPT);
+                }
+                if show_caret {
+                    draw_caret_into_strip(&mut strip[..n], x0, y, caret_x, g.prompt_y);
                 }
                 if !status_txt.is_empty() && y >= g.status_y && y < g.status_y + GLYPH_H {
                     if show_err_bar && y >= g.status_y + 2 && y < g.status_y + GLYPH_H - 2 {
@@ -946,6 +967,44 @@ pub fn paint_storm_prompt(rt: &ProdRuntime, info: LockViewInfo) {
     rt.flush_prod_fb();
 }
 
+/// Pure wall-clock (`storm.tick`) blinking cursor update for the stationary `password: _` box.
+/// Strictly independent of password bytes, length, or keypress timing (zero keystroke leakage!).
+#[inline(never)]
+pub fn update_storm_caret_blink(rt: &ProdRuntime, storm: &mut LockStormState, banner: LockBanner) {
+    let want_on = !matches!(banner, LockBanner::SealedHalt | LockBanner::Unlocking)
+        && ((storm.tick / 15) & 1) == 0;
+    if want_on == storm.last_caret_on {
+        return;
+    }
+    storm.last_caret_on = want_on;
+    let g = compute_storm_geom(rt.info().gop.h_res, rt.info().gop.v_res);
+    let caret_x = g.lock_tx + 10 * GLYPH_W + 2; // stationary right after `password: `
+    let rx0 = caret_x.saturating_sub(2);
+    let rx1 = (caret_x + 12).min(g.sw);
+    let y0 = g.prompt_y.saturating_sub(1);
+    let y1 = (g.prompt_y + GLYPH_H + 1).min(g.sh);
+    if rx1 <= rx0 || y0 < TRUSTED_BAR_H as usize || y1 <= y0 {
+        return;
+    }
+    let n = (rx1 - rx0).min(STRIP_W);
+    with_paint_strip(|strip| {
+        let mut y = y0;
+        while y < y1 {
+            let mut p = 0usize;
+            while p < n {
+                strip[p] = COL_LOCK_BG;
+                p += 1;
+            }
+            if want_on {
+                draw_caret_into_strip(&mut strip[..n], rx0, y, caret_x, g.prompt_y);
+            }
+            let _ = present_ws_strip_fmt(rt, rx0 as u32, y as u32, &mut strip[..n]);
+            y += 1;
+        }
+    });
+    rt.flush_prod_fb();
+}
+
 #[inline(never)]
 fn fill_black_below_bar(rt: &ProdRuntime) {
     let g = rt.info().gop;
@@ -954,6 +1013,22 @@ fn fill_black_below_bar(rt: &ProdRuntime) {
         DisplayRect { x: 0, y: TRUSTED_BAR_H, w: g.h_res, h: g.v_res - TRUSTED_BAR_H },
         COL_LOCK_BG,
     );
+}
+
+#[inline(never)]
+fn step_welcome_frame(
+    rt: &ProdRuntime,
+    storm: &mut LockStormState,
+    prev_cells: &mut [u64; MAX_CELLS],
+    g: &StormGeom,
+    chars_shown: usize,
+    cursor_on: bool,
+    wait_ms: u64,
+) {
+    storm.step_frame(g.sw as u32, g.sh as u32);
+    storm.render_dirty_cells(rt, prev_cells, false);
+    paint_welcome_prefix(rt, g, chars_shown, cursor_on);
+    wait_ms_bare_metal(rt, wait_ms);
 }
 
 /// First-boot Matrix storm + fast `Welcome to CreateOS` typewriter + `password: _` prompt.
@@ -986,27 +1061,28 @@ pub fn start_storm_boot_screen(
         return;
     }
 
-    paint_welcome_prefix(rt, &g, 0, true);
-    wait_ms_bare_metal(rt, 90);
+    // Opening Matrix `:45` solo cursor blinks before typing starts (storm rains live overhead).
+    let mut pre = 0usize;
+    while pre < 20 {
+        let on = pre < 6 || (pre >= 11 && pre < 17);
+        step_welcome_frame(rt, storm, prev_cells, &g, 0, on, 34);
+        pre += 1;
+    }
     let mut ci = 0usize;
     while ci < WELCOME_LINE.len() {
         let ch = WELCOME_LINE[ci];
         ci += 1;
-        storm.step_frame(sw, sh);
-        storm.render_dirty_cells(rt, prev_cells, false);
-        paint_welcome_prefix(rt, &g, ci, true);
-        wait_ms_bare_metal(rt, if ch == b' ' { 46 } else { 24 });
+        step_welcome_frame(rt, storm, prev_cells, &g, ci, true, if ch == b' ' { 48 } else { 26 });
     }
-    // Two crisp cursor blinks while the storm rains live overhead!
+    // Two crisp cursor blinks on `Welcome to CreateOS_` before dropping to `password: _`.
     let mut b = 0usize;
-    while b < 6 {
-        storm.step_frame(sw, sh);
-        storm.render_dirty_cells(rt, prev_cells, false);
-        paint_welcome_prefix(rt, &g, WELCOME_LINE.len(), b != 2 && b != 3);
-        wait_ms_bare_metal(rt, 36);
+    while b < 14 {
+        let on = b < 4 || (b >= 8 && b < 12);
+        step_welcome_frame(rt, storm, prev_cells, &g, WELCOME_LINE.len(), on, 34);
         b += 1;
     }
     paint_welcome_prefix(rt, &g, WELCOME_LINE.len(), false);
+    storm.last_caret_on = true;
     paint_storm_prompt(rt, info);
 }
 

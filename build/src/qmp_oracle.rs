@@ -4677,7 +4677,7 @@ pub fn run_prod_phase6_interactive_oracle(
         let p_ws1 = read_px(&mut writer, &mut reader, 24, 48)?;
         let p_wat1 = read_px(&mut writer, &mut reader, water_pt.0, water_pt.1)?;
         let p_lcur1 = read_px(&mut writer, &mut reader, lock_caret_pt.0, lock_caret_pt.1)?;
-        if p_ws1 != 0x0000_0000 || p_wat1 == 0x0000_0000 || p_lcur1 != 0x00EB_E7DE {
+        if p_ws1 != 0x0000_0000 || p_wat1 == 0x0000_0000 || p_lcur1 != 0x00E4_FFEE {
             return Err(format!(
                 "Oracle #26 [LOGIN_READY] bad ws={p_ws1:#010x} water={p_wat1:#010x} caret={p_lcur1:#010x}"
             ));
@@ -4797,7 +4797,7 @@ pub fn run_prod_phase6_interactive_oracle(
         let p_ed4 = read_px(&mut writer, &mut reader, ed_hdr_pt.0, ed_hdr_pt.1)?;
         let p_sht4 = read_px(&mut writer, &mut reader, shell_top_pt.0, shell_top_pt.1)?;
         let p_lcur4 = read_px(&mut writer, &mut reader, lock_caret_pt.0, lock_caret_pt.1)?;
-        if p_ws4 != 0x0000_0000 || p_ed4 != 0x0000_0000 || p_sht4 == 0x00D8_9E60 || p_lcur4 != 0x00EB_E7DE {
+        if p_ws4 != 0x0000_0000 || p_ed4 != 0x0000_0000 || p_sht4 == 0x00D8_9E60 || p_lcur4 != 0x00E4_FFEE {
             return Err(format!(
                 "Oracle #26 [SUPER_L_WIPED] bad ws={p_ws4:#010x} ed={p_ed4:#010x} sht={p_sht4:#010x} cur={p_lcur4:#010x}"
             ));
@@ -4877,7 +4877,7 @@ pub fn run_prod_phase6_interactive_oracle(
         let p_ed6f = read_px(&mut writer, &mut reader, ed_hdr_pt.0, ed_hdr_pt.1)?;
         let p_sht6f = read_px(&mut writer, &mut reader, wide_ed_shell_top_pt.0, wide_ed_shell_top_pt.1)?;
         let p_lcur6f = read_px(&mut writer, &mut reader, lock_caret_pt.0, lock_caret_pt.1)?;
-        if p_ws6f != 0x0000_0000 || p_ed6f != 0x0000_0000 || p_sht6f == 0x00D8_9E60 || p_lcur6f != 0x00EB_E7DE {
+        if p_ws6f != 0x0000_0000 || p_ed6f != 0x0000_0000 || p_sht6f == 0x00D8_9E60 || p_lcur6f != 0x00E4_FFEE {
             return Err(format!(
                 "Oracle #26 [SUPER_L_FINAL] bad ws={p_ws6f:#010x} ed={p_ed6f:#010x} sht={p_sht6f:#010x} cur={p_lcur6f:#010x}"
             ));

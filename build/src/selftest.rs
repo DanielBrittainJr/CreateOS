@@ -148,7 +148,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 127] = [
+const CANARIES: [Canary; 132] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -1037,6 +1037,31 @@ const CANARIES: [Canary; 127] = [
         name: "P18B-N6", krate: "prod_display_v2", deps: &["nuc_policy_v2"], scope: None,
         target: "admit_ring3_rect_v2", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("admit_ring3_rect_v2", "if !rect_valid(client_rect, sw, sh) {", "if false && !rect_valid(client_rect, sw, sh) {")],
+    },
+    Canary {
+        name: "P18C-N1", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"], scope: None,
+        target: "can_revoke_keyslot_v4", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("can_revoke_keyslot_v4", "active_keyslot_count_v4(slots) >= 2u8", "active_keyslot_count_v4(slots) >= 1u8")],
+    },
+    Canary {
+        name: "P18C-N2", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"], scope: None,
+        target: "entropy_sufficient_for_keygen", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("entropy_sufficient_for_keygen", "hw_entropy_bits_total(q) >= HW_ENTROPY_MIN_KEYGEN_BITS", "hw_entropy_bits_total(q) >= 0u16")],
+    },
+    Canary {
+        name: "P18C-N3", krate: "nvme_rw_walled", deps: &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"], scope: None,
+        target: "decode_superblock_v4_with_ct_mac", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("decode_superblock_v4_with_ct_mac", "if !mac_ok_ct {", "if false && !mac_ok_ct {")],
+    },
+    Canary {
+        name: "P18C-N4", krate: "session_v2", deps: SESSION_V2_DEPS, scope: None,
+        target: "step_owner_enroll_pure", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("step_owner_enroll_pure", "if !hw_entropy_ok {", "if false && !hw_entropy_ok {")],
+    },
+    Canary {
+        name: "P18C-N5", krate: "session_v2", deps: SESSION_V2_DEPS, scope: None,
+        target: "effective_auth_fails", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("effective_auth_fails", "if tpm_clamped > ram_clamped { tpm_clamped } else { ram_clamped }", "ram_clamped")],
     },
 ];
 
@@ -4342,6 +4367,53 @@ fn run_temp_tests(
         }
         println!("  PASS [Micro-asmrefine G5c-N39/N40] Z3 QF_BV proved .kpti Ring-3/Ring-0 transitions unsat and rejected IOPL=3 leak, Ring-0 CS=0x08, dropped ISR `clac`, & partial RSB stuff.");
 
+        // G5c-P37 / N41a / N41b: Phase 18C `Poly1305State::finalize` branchless CT positive + negative controls!
+        let mref_poly_map = concat!(
+            " Preferred load address is 0000000140000000\n",
+            " 0001:00001000       hal_explicit_zero          0000000140001000 f\n",
+            " 0001:00001100       hal_scrub_stack_below      0000000140001100 f\n",
+            " 0001:00001200       ct_eq_32                   0000000140001200 f\n",
+            " 0001:00001300       ct_eq_16                   0000000140001300 f\n",
+            " 0001:00001400       _RNvMNtCs1234_13aead_chacha2013Poly1305State8finalize 0000000140001400 f\n",
+            " 0001:00001500       after_poly                 0000000140001500 f\n",
+        );
+        let mref_poly_good = format!(
+            "{mref_clean_disasm}\n{}",
+            concat!(
+                "140001400: 8b 01\tmov\teax, dword ptr [rcx]\n",
+                "140001402: 8b 51 04\tmov\tedx, dword ptr [rcx + 4]\n",
+                "140001405: 8b 49 08\tmov\tecx, dword ptr [rcx + 8]\n",
+                "140001408: 41 89 c0\tmov\tr8d, eax\n",
+                "14000140b: 41 c1 e8 1a\tshr\tr8d, 0x1a\n",
+                "14000140f: 25 ff ff ff 03\tand\teax, 0x3ffffff\n",
+                "140001414: 44 01 c2\tadd\tedx, r8d\n",
+                "140001417: 89 d1\tmov\tecx, edx\n",
+                "140001419: c1 e9 1a\tshr\tecx, 0x1a\n",
+                "14000141c: 81 e2 ff ff ff 03\tand\tedx, 0x3ffffff\n",
+                "140001422: 8d 44 00 05\tlea\teax, [rax + 5]\n",
+                "140001426: 89 c8\tmov\teax, ecx\n",
+                "140001428: c1 e8 02\tshr\teax, 0x2\n",
+                "14000142b: 83 e8 01\tsub\teax, 0x1\n",
+                "14000142e: f7 d0\tnot\teax\n",
+                "140001430: 21 c2\tand\tedx, eax\n",
+                "140001432: 09 c8\tor\teax, ecx\n",
+                "140001434: c3\tret\n",
+            )
+        );
+        let poly_pos = verify_micro_asmrefine_str(z3_path, &mref_poly_good, mref_poly_map, false)?;
+        if !poly_pos.poly1305_finalize_proved {
+            return Err(format!("FAIL [G5c-P37 Micro-asmrefine]: Poly1305State::finalize positive control failed: {poly_pos:?}"));
+        }
+        let mref_n41_je = mref_poly_good.replacen("140001432: 09 c8\tor\teax, ecx", "140001432: 74 02\tje\t0x140001436", 1);
+        if verify_micro_asmrefine_str(z3_path, &mref_n41_je, mref_poly_map, false).is_ok() {
+            return Err("FAIL [G5c-N41a Micro-asmrefine]: conditional branch `je` in Poly1305State::finalize was NOT caught!".into());
+        }
+        let mref_n41_ud2 = mref_poly_good.replacen("140001432: 09 c8\tor\teax, ecx", "140001432: 0f 0b\tud2\t", 1);
+        if verify_micro_asmrefine_str(z3_path, &mref_n41_ud2, mref_poly_map, false).is_ok() {
+            return Err("FAIL [G5c-N41b Micro-asmrefine]: overflow trap `ud2` in Poly1305State::finalize was NOT caught!".into());
+        }
+        println!("  PASS [Micro-asmrefine G5c-N41] Z3 QF_BV proved Poly1305State::finalize branchless CT unsat and rejected `je` branch & `ud2` overflow trap.");
+
         // Real .efi compilation for Gate 5 SSE plant & Gate 6 .pdata ceiling plant
         let efi_src = tdir.join("efi_test.rs");
         fs::write(
@@ -4946,6 +5018,9 @@ extern crate block_q16_v2;
 extern crate block_rewrite_v2;
 extern crate sys_gov;
 extern crate sha256;
+extern crate aead_chacha20;
+extern crate argon2id_mem;
+extern crate nvme_rw_walled;
 extern crate validator;
 extern crate validator_v2;
 extern crate sched;
@@ -5031,6 +5106,50 @@ fn main() {
     assert!(block_rewrite_v2::witness_q16_negpow2_rejects().is_err());
     // Phase 3 Track 2: FIPS 180-4 SHA-256 NIST vector verification at runtime
     assert!(sha256::verify_nist_sha256_vectors());
+    // Phase 18C Crypto KATs: RFC 8439 A.3 Poly1305 2^130-5 boundary + OpenSSL 3.x Wycheproof ChaCha20-Poly1305
+    // + OpenSSL 3.x Argon2id m=4096 KiB / t=3 / p=4 (segment_length=256) + Crockford Base32 Recovery Key!
+    assert!(aead_chacha20::verify_poly1305_and_wycheproof_kats(), "Poly1305 2^130-5 / Wycheproof KAT failed");
+    {
+        let params = argon2id_mem::Argon2Params::new(4096, 3, 4, true).expect("4M Argon2id params");
+        let mut mem = vec![0u64; 4096 * 128];
+        let mut sr = [0u64; 128];
+        let mut sz = [0u64; 128];
+        let mut ab = [0u64; 128];
+        let mut tag = [0u8; 32];
+        assert!(argon2id_mem::argon2id_compute_full(
+            &params,
+            b"CreateOS-Argon2id-Seg256-Test",
+            &[0x22u8; 16],
+            b"",
+            b"CreateOS-KAT-4M",
+            &mut mem,
+            &mut sr,
+            &mut sz,
+            &mut ab,
+            &mut tag,
+        ));
+        let expected_4m: [u8; 32] = [
+            0x67, 0x53, 0x76, 0xca, 0xe5, 0x2b, 0x7d, 0xfc,
+            0xfc, 0x1a, 0x75, 0x73, 0x7a, 0x26, 0x7d, 0xbf,
+            0xb7, 0xd7, 0xea, 0x87, 0xa1, 0x94, 0xec, 0x27,
+            0x18, 0x14, 0x22, 0xc4, 0x09, 0x81, 0xf9, 0xb0,
+        ];
+        assert_eq!(tag, expected_4m, "OpenSSL 3.x Argon2id m=4096 KiB (seg=256) KAT mismatch");
+        let rk_raw: [u8; 32] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+            0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10,
+            0x55, 0xAA, 0x33, 0xCC, 0xF0, 0x0F, 0x99, 0x66,
+            0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF1,
+        ];
+        let mut rk_txt = nvme_rw_walled::encode_recovery_key_v4(&rk_raw);
+        assert_eq!(nvme_rw_walled::decode_recovery_key_v4(&rk_txt), Some(rk_raw));
+        // Lowercase + 1-char tamper check
+        rk_txt[0] = rk_txt[0].to_ascii_lowercase();
+        assert_eq!(nvme_rw_walled::decode_recovery_key_v4(&rk_txt), Some(rk_raw));
+        rk_txt[10] = if rk_txt[10] == b'0' { b'1' } else { b'0' };
+        assert_eq!(nvme_rw_walled::decode_recovery_key_v4(&rk_txt), None);
+        println!("P18C host crypto KATs (Poly1305 2^130-5 + Wycheproof + OpenSSL 4M Argon2id seg=256 + Crockford Base32 RK) PASS");
+    }
     // Phase 3 Track 1: KernelSystemGovernor live registration, channel enforcement & SHA-256 swap check
     let mut ls0 = validator::LiveSwapSlot::new();
     let mut ls1 = validator::LiveSwapSlot::new();
@@ -5159,6 +5278,12 @@ fn main() {
                 format!("sys_gov={}", os_out.join("libsys_gov.rlib").display()),
                 "--extern".into(),
                 format!("sha256={}", os_out.join("libsha256.rlib").display()),
+                "--extern".into(),
+                format!("aead_chacha20={}", os_out.join("libaead_chacha20.rlib").display()),
+                "--extern".into(),
+                format!("argon2id_mem={}", os_out.join("libargon2id_mem.rlib").display()),
+                "--extern".into(),
+                format!("nvme_rw_walled={}", os_out.join("libnvme_rw_walled.rlib").display()),
                 "--extern".into(),
                 format!("validator={}", os_out.join("libvalidator.rlib").display()),
                 "--extern".into(),

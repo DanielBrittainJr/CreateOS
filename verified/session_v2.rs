@@ -45,6 +45,11 @@ use vstd::prelude::*;
 verus! {
 
 pub const MAX_SESSION_PASS_LEN: u8 = 64u8;
+/// Phase 18C: 10-try progressive slowdown (1s..10m) before `SealedHalt` (NEVER wipes disk!),
+/// backed across reboots by TPM 2.0 NV monotonic counter `0x0140_0021`.
+pub const MAX_SESSION_AUTH_FAILS: u8 = 10u8;
+/// Phase 18C: minimum bare-metal owner passphrase length during first-boot enrollment.
+pub const MIN_OWNER_PASS_LEN: u8 = 12u8;
 
 pub const UNLOCKED_KEY_TAB: u8 = 9u8;
 pub const UNLOCKED_KEY_CTRL_R: u8 = 18u8;
@@ -715,7 +720,7 @@ impl ProdSessionState {
         &&& self.screen_h >= MIN_SCREEN_H
         &&& self.screen_h <= MAX_SCREEN_H
         &&& self.session_gen >= 1u64
-        &&& self.failed_attempts <= MAX_ONLINE_PIN_FAILS
+        &&& self.failed_attempts <= MAX_SESSION_AUTH_FAILS
         &&& self.pass_len <= MAX_SESSION_PASS_LEN
         &&& (self.auth_mode == AuthMode::Unlocked <==> self.display_mode == DisplayMode::Unlocked)
         &&& (self.workspace_visible <==> self.auth_mode == AuthMode::Unlocked)
@@ -723,9 +728,9 @@ impl ProdSessionState {
         &&& (self.auth_mode == AuthMode::Unlocked ==> (
             self.kbd_sink == KbdSink::WorkspaceFocused
             && self.pass_len == 0u8
-            && self.failed_attempts < MAX_ONLINE_PIN_FAILS
+            && self.failed_attempts < MAX_SESSION_AUTH_FAILS
         ))
-        &&& (self.failed_attempts >= MAX_ONLINE_PIN_FAILS ==> self.auth_mode == AuthMode::SealedHalt)
+        &&& (self.failed_attempts >= MAX_SESSION_AUTH_FAILS ==> self.auth_mode == AuthMode::SealedHalt)
         &&& (self.auth_mode == AuthMode::SealedHalt ==> (self.pass_len == 0u8 && !self.workspace_visible))
         &&& (self.reboot_requested ==> (!self.workspace_visible && self.pass_len == 0u8))
     }
@@ -820,7 +825,7 @@ impl ProdSessionState {
     }
 
     pub fn failed_attempts(&self) -> (f: u8)
-        ensures f == self.failed_attempts_spec(), f <= MAX_ONLINE_PIN_FAILS,
+        ensures f == self.failed_attempts_spec(), f <= MAX_SESSION_AUTH_FAILS,
     {
         proof { use_type_invariant(self); }
         self.failed_attempts
@@ -861,12 +866,12 @@ impl ProdSessionState {
     }
 
     pub fn is_locked_out(&self) -> (b: bool)
-        ensures b == (self.auth_mode_spec() == AuthMode::SealedHalt || self.failed_attempts_spec() >= MAX_ONLINE_PIN_FAILS),
+        ensures b == (self.auth_mode_spec() == AuthMode::SealedHalt || self.failed_attempts_spec() >= MAX_SESSION_AUTH_FAILS),
     {
         proof { use_type_invariant(self); }
         match self.auth_mode {
             AuthMode::SealedHalt => true,
-            _ => self.failed_attempts >= MAX_ONLINE_PIN_FAILS,
+            _ => self.failed_attempts >= MAX_SESSION_AUTH_FAILS,
         }
     }
 
@@ -1015,32 +1020,62 @@ impl ProdSessionState {
         }
     }
 
-    /// Verified exponential auth backoff schedule (`500 -> 1000 -> 2000 -> 4000 -> 8000 ms`)
-    /// driving `boot.rs`'s non-blocking monotonic-TSC cooldown.
+    /// Phase 18C progressive auth backoff schedule (`1s, 2s, 5s, 15s, 30s, 60s, 120s, 300s, 600s`)
+    /// driving `boot.rs`'s non-blocking monotonic-TSC cooldown (keeps Matrix Storm & Ctrl+Alt+Del live!).
     #[inline(never)]
     pub fn backoff_ms(&self) -> (ms: u32)
         ensures
+            ms == spec_backoff_ms_v2(self.failed_attempts_spec()),
             self.failed_attempts_spec() == 0u8 ==> ms == 0u32,
-            self.failed_attempts_spec() > 0u8 ==> (ms >= 500u32 && ms <= 8_000u32),
+            self.failed_attempts_spec() > 0u8 ==> (ms >= 1_000u32 && ms <= 600_000u32),
     {
         proof { use_type_invariant(self); }
-        if self.failed_attempts == 0u8 {
-            0u32
-        } else if self.failed_attempts == 1u8 {
-            500u32
-        } else if self.failed_attempts == 2u8 {
-            1_000u32
-        } else if self.failed_attempts == 3u8 {
-            2_000u32
-        } else if self.failed_attempts == 4u8 {
-            4_000u32
+        backoff_ms_v2(self.failed_attempts)
+    }
+
+    /// Synchronizes in-RAM strike count with persistent TPM 2.0 NV monotonic fail delta
+    /// (`tpm_cur.saturating_sub(tpm_ok)`) so cold reboots can NEVER reset failed attempts!
+    #[inline(never)]
+    pub fn sync_persistent_fails(&mut self, tpm_cur: u64, tpm_ok: u64)
+        ensures
+            final(self).screen_w_spec() == old(self).screen_w_spec(),
+            final(self).screen_h_spec() == old(self).screen_h_spec(),
+            final(self).session_gen_spec() == old(self).session_gen_spec(),
+            old(self).auth_mode_spec() != AuthMode::Locked ==> *final(self) == *old(self),
+            old(self).auth_mode_spec() == AuthMode::Locked ==> (
+                final(self).failed_attempts_spec() == spec_effective_auth_fails(old(self).failed_attempts_spec(), tpm_cur, tpm_ok)
+                && (final(self).failed_attempts_spec() >= MAX_SESSION_AUTH_FAILS ==> final(self).auth_mode_spec() == AuthMode::SealedHalt)
+            ),
+    {
+        proof { use_type_invariant(&*self); }
+        let is_locked = match self.auth_mode {
+            AuthMode::Locked => true,
+            _ => false,
+        };
+        if !is_locked {
+            return;
+        }
+        let eff = effective_auth_fails(self.failed_attempts, tpm_cur, tpm_ok);
+        if eff >= MAX_SESSION_AUTH_FAILS {
+            *self = ProdSessionState {
+                auth_mode: AuthMode::SealedHalt,
+                display_mode: DisplayMode::Locked,
+                kbd_sink: KbdSink::KernelTrustedPathOnly,
+                failed_attempts: eff,
+                pass_len: 0u8,
+                workspace_visible: false,
+                ..*self
+            };
         } else {
-            8_000u32
+            *self = ProdSessionState {
+                failed_attempts: eff,
+                ..*self
+            };
         }
     }
 
-    /// Commits the constant-time HAL KDF authentication result (`hal_verify_passphrase_ct`).
-    /// Always clears `pass_len == 0`. Enforces 5-strike fail-closed `SealedHalt` lockout.
+    /// Commits the constant-time HAL KDF authentication result.
+    /// Always clears `pass_len == 0`. Enforces 10-strike fail-closed `SealedHalt` lockout (zero disk wipe!).
     #[inline(never)]
     pub fn on_auth_result(&mut self, auth_ok: bool) -> (act: SessionUiAction)
         ensures
@@ -1048,7 +1083,7 @@ impl ProdSessionState {
             final(self).screen_w_spec() == old(self).screen_w_spec(),
             final(self).screen_h_spec() == old(self).screen_h_spec(),
             final(self).session_gen_spec() >= old(self).session_gen_spec(),
-            (old(self).auth_mode_spec() == AuthMode::SealedHalt || old(self).failed_attempts_spec() >= MAX_ONLINE_PIN_FAILS) ==> (
+            (old(self).auth_mode_spec() == AuthMode::SealedHalt || old(self).failed_attempts_spec() >= MAX_SESSION_AUTH_FAILS) ==> (
                 final(self).auth_mode_spec() == AuthMode::SealedHalt
                 && !final(self).workspace_visible_spec()
                 && act == SessionUiAction::EnterSealedHalt
@@ -1059,7 +1094,7 @@ impl ProdSessionState {
             ),
             (old(self).auth_mode_spec() == AuthMode::Locked
                 && !old(self).reboot_requested_spec()
-                && old(self).failed_attempts_spec() < MAX_ONLINE_PIN_FAILS
+                && old(self).failed_attempts_spec() < MAX_SESSION_AUTH_FAILS
                 && old(self).session_gen_spec() < u64::MAX
                 && auth_ok) ==> (
                 final(self).auth_mode_spec() == AuthMode::Unlocked
@@ -1076,7 +1111,7 @@ impl ProdSessionState {
             AuthMode::SealedHalt => true,
             _ => false,
         };
-        if is_sealed || self.failed_attempts >= MAX_ONLINE_PIN_FAILS {
+        if is_sealed || self.failed_attempts >= MAX_SESSION_AUTH_FAILS {
             *self = ProdSessionState {
                 auth_mode: AuthMode::SealedHalt,
                 display_mode: DisplayMode::Locked,
@@ -1123,7 +1158,7 @@ impl ProdSessionState {
             SessionUiAction::EnterUnlockedStudio
         } else {
             let next_fails = self.failed_attempts + 1u8;
-            if next_fails >= MAX_ONLINE_PIN_FAILS {
+            if next_fails >= MAX_SESSION_AUTH_FAILS {
                 *self = ProdSessionState {
                     auth_mode: AuthMode::SealedHalt,
                     display_mode: DisplayMode::Locked,
@@ -1750,13 +1785,161 @@ pub proof fn theorem_synthetic_cannot_spoof_super_l(
 
 pub proof fn theorem_five_fails_locks_out(tracked s: &ProdSessionState)
     requires
-        s.failed_attempts_spec() >= MAX_ONLINE_PIN_FAILS,
+        s.failed_attempts_spec() >= MAX_SESSION_AUTH_FAILS,
     ensures
         s.auth_mode_spec() == AuthMode::SealedHalt,
         !s.workspace_visible_spec(),
         s.kbd_sink_spec() == KbdSink::KernelTrustedPathOnly,
 {
     use_type_invariant(s);
+}
+
+// --- Phase 18C: 10-Try Progressive Backoff, TPM2 Persistent Fail Sync, & Bare-Metal Owner Enrollment ---
+
+pub open spec fn spec_backoff_ms_v2(fails: u8) -> u32 {
+    if fails == 0u8 { 0u32 }
+    else if fails == 1u8 { 1_000u32 }
+    else if fails == 2u8 { 2_000u32 }
+    else if fails == 3u8 { 5_000u32 }
+    else if fails == 4u8 { 15_000u32 }
+    else if fails == 5u8 { 30_000u32 }
+    else if fails == 6u8 { 60_000u32 }
+    else if fails == 7u8 { 120_000u32 }
+    else if fails == 8u8 { 300_000u32 }
+    else { 600_000u32 }
+}
+
+#[inline(never)]
+pub fn backoff_ms_v2(fails: u8) -> (ms: u32)
+    ensures
+        ms == spec_backoff_ms_v2(fails),
+        fails == 0u8 ==> ms == 0u32,
+        fails > 0u8 ==> (ms >= 1_000u32 && ms <= 600_000u32),
+{
+    if fails == 0u8 { 0u32 }
+    else if fails == 1u8 { 1_000u32 }
+    else if fails == 2u8 { 2_000u32 }
+    else if fails == 3u8 { 5_000u32 }
+    else if fails == 4u8 { 15_000u32 }
+    else if fails == 5u8 { 30_000u32 }
+    else if fails == 6u8 { 60_000u32 }
+    else if fails == 7u8 { 120_000u32 }
+    else if fails == 8u8 { 300_000u32 }
+    else { 600_000u32 }
+}
+
+pub open spec fn spec_effective_auth_fails(ram_fails: u8, tpm_cur: u64, tpm_ok: u64) -> u8 {
+    let delta: int = if tpm_cur > tpm_ok { tpm_cur - tpm_ok } else { 0 };
+    let tpm_clamped: u8 = if delta >= (MAX_SESSION_AUTH_FAILS as int) {
+        MAX_SESSION_AUTH_FAILS
+    } else {
+        delta as u8
+    };
+    let ram_clamped: u8 = if ram_fails >= MAX_SESSION_AUTH_FAILS {
+        MAX_SESSION_AUTH_FAILS
+    } else {
+        ram_fails
+    };
+    if tpm_clamped > ram_clamped { tpm_clamped } else { ram_clamped }
+}
+
+#[inline(never)]
+pub fn effective_auth_fails(ram_fails: u8, tpm_cur: u64, tpm_ok: u64) -> (eff: u8)
+    ensures
+        eff == spec_effective_auth_fails(ram_fails, tpm_cur, tpm_ok),
+        eff <= MAX_SESSION_AUTH_FAILS,
+        (tpm_cur >= tpm_ok && tpm_cur - tpm_ok >= (MAX_SESSION_AUTH_FAILS as u64)) ==> eff == MAX_SESSION_AUTH_FAILS,
+{
+    let delta: u64 = if tpm_cur > tpm_ok { tpm_cur - tpm_ok } else { 0u64 };
+    let tpm_clamped: u8 = if delta >= (MAX_SESSION_AUTH_FAILS as u64) {
+        MAX_SESSION_AUTH_FAILS
+    } else {
+        delta as u8
+    };
+    let ram_clamped: u8 = if ram_fails >= MAX_SESSION_AUTH_FAILS {
+        MAX_SESSION_AUTH_FAILS
+    } else {
+        ram_fails
+    };
+    if tpm_clamped > ram_clamped { tpm_clamped } else { ram_clamped }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum EnrollStage {
+    Off,
+    AwaitingNew,
+    AwaitingConfirm,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum EnrollDecision {
+    AdvanceToConfirm,
+    CommitEnroll,
+    RejectTooShort,
+    RejectDefaultPass,
+    RejectMismatch,
+    RejectEntropy,
+}
+
+/// Phase 18C Pure Bare-Metal First-Boot Enrollment Transition:
+///   - Kills the hardcoded 4,096-round SHA-256 bootstrap-to-Argon2id reuse on bare metal!
+///   - Enforces `pass_len >= 12`, `!is_public_bootstrap`, `confirm_eq_ct`, AND `hw_entropy_ok`!
+#[inline(never)]
+pub fn step_owner_enroll_pure(
+    stage: EnrollStage,
+    pass_len: u8,
+    is_public_bootstrap: bool,
+    confirm_eq_ct: bool,
+    hw_entropy_ok: bool,
+) -> (res: (EnrollStage, EnrollDecision))
+    ensures
+        !hw_entropy_ok ==> (res.1 == EnrollDecision::RejectEntropy && res.0 == EnrollStage::AwaitingNew),
+        (hw_entropy_ok && is_public_bootstrap && stage == EnrollStage::AwaitingNew && pass_len >= MIN_OWNER_PASS_LEN) ==> (
+            res.1 == EnrollDecision::RejectDefaultPass && res.0 == EnrollStage::AwaitingNew
+        ),
+        (hw_entropy_ok && pass_len < MIN_OWNER_PASS_LEN && stage == EnrollStage::AwaitingNew) ==> (
+            res.1 == EnrollDecision::RejectTooShort && res.0 == EnrollStage::AwaitingNew
+        ),
+        (res.1 == EnrollDecision::CommitEnroll) <==> (
+            hw_entropy_ok
+            && stage == EnrollStage::AwaitingConfirm
+            && confirm_eq_ct
+            && !is_public_bootstrap
+            && pass_len >= MIN_OWNER_PASS_LEN
+        ),
+{
+    if !hw_entropy_ok {
+        return (EnrollStage::AwaitingNew, EnrollDecision::RejectEntropy);
+    }
+    match stage {
+        EnrollStage::AwaitingNew => {
+            if pass_len < MIN_OWNER_PASS_LEN {
+                (EnrollStage::AwaitingNew, EnrollDecision::RejectTooShort)
+            } else if is_public_bootstrap {
+                (EnrollStage::AwaitingNew, EnrollDecision::RejectDefaultPass)
+            } else {
+                (EnrollStage::AwaitingConfirm, EnrollDecision::AdvanceToConfirm)
+            }
+        }
+        EnrollStage::AwaitingConfirm => {
+            if pass_len < MIN_OWNER_PASS_LEN {
+                (EnrollStage::AwaitingNew, EnrollDecision::RejectTooShort)
+            } else if is_public_bootstrap {
+                (EnrollStage::AwaitingNew, EnrollDecision::RejectDefaultPass)
+            } else if !confirm_eq_ct {
+                (EnrollStage::AwaitingNew, EnrollDecision::RejectMismatch)
+            } else {
+                (EnrollStage::Off, EnrollDecision::CommitEnroll)
+            }
+        }
+        EnrollStage::Off => (EnrollStage::AwaitingNew, EnrollDecision::RejectMismatch),
+    }
+}
+
+pub proof fn theorem_backoff_v2_strictly_monotonic(f1: u8, f2: u8)
+    requires f1 < f2 && f2 <= 9u8,
+    ensures spec_backoff_ms_v2(f1) < spec_backoff_ms_v2(f2),
+{
 }
 
 pub proof fn theorem_session_couples_sys_theorem(tracked s: &ProdSessionState, p: WorkstationPosture)

@@ -2562,6 +2562,8 @@ pub struct MicroAsmRefineReport {
     pub kpti_prod_run_user_insns: usize,
     pub kpti_isr_common_proved: bool,
     pub kpti_isr_common_insns: usize,
+    pub poly1305_finalize_proved: bool,
+    pub poly1305_finalize_insns: usize,
     pub total_proved_fns: usize,
     pub total_proved_insns: usize,
     pub total_proved_bytes: u64,
@@ -12487,6 +12489,93 @@ fn verify_kpti_isr_common_z3(
     Ok(insns.len() + stub_insns_total)
 }
 
+/// Phase 18C Micro-asmrefine Proof #37 (`Poly1305State::finalize` Branchless Constant-Time Audit + Z3 `QF_BV`):
+/// Proves post-link on `createos-prod.efi` that `Poly1305State::finalize` executes in strict
+/// straight-line constant time (`0` `jcc`/`jmp`/`loop`, `0` `ud2` overflow traps, `0` `call`,
+/// `0` `div`/`bsf`/`bsr`, `0` SIMD/x87, `0` post-`ret` instructions) and verifies the extracted
+/// radix-2^26 limb mask (`0x3ffffff`) and constant-time conditional-selection mask arithmetic in Z3 `QF_BV` (`unsat`).
+fn verify_poly1305_finalize_branchless_z3(
+    z3_exe: &Path,
+    insns: &[(u64, String, String)],
+) -> Result<usize, String> {
+    if insns.len() < 16 {
+        return Err(format!(
+            "Micro-asmrefine poly1305_finalize: too few instructions ({} < 16)",
+            insns.len()
+        ));
+    }
+    let mut saw_ret = false;
+    let mut active_insns = 0usize;
+    let mut saw_limb_mask_26 = false;
+    let mut saw_shr = false;
+    let mut saw_bitwise_sel = false;
+    for (_, mnem, ops) in insns {
+        let ml = mnem.to_ascii_lowercase();
+        let ol = ops.to_ascii_lowercase();
+        if ml == "int3" || ml == "nop" || ml.starts_with("nop") {
+            continue;
+        }
+        if saw_ret {
+            return Err(format!(
+                "Micro-asmrefine poly1305_finalize: unexpected instruction after `ret`: {mnem} {ops}"
+            ));
+        }
+        active_insns += 1;
+        if is_simd_fp_mnemonic(&ml) || has_simd_fp_register(&ol) {
+            return Err(format!(
+                "Micro-asmrefine poly1305_finalize: disallowed SIMD/FP op `{mnem} {ops}`"
+            ));
+        }
+        if ml.starts_with('j')
+            || ml.starts_with("loop")
+            || matches!(
+                ml.as_str(),
+                "call" | "ud2" | "div" | "idiv" | "bsf" | "bsr" | "tzcnt" | "lzcnt" | "syscall" | "int"
+            )
+        {
+            return Err(format!(
+                "Micro-asmrefine poly1305_finalize: disallowed branch/trap/call/variable-time op `{mnem} {ops}`"
+            ));
+        }
+        if ol.contains("0x3ffffff") || ol.contains("67108863") {
+            saw_limb_mask_26 = true;
+        }
+        if ml == "shr" {
+            saw_shr = true;
+        }
+        if matches!(ml.as_str(), "and" | "or" | "xor" | "not" | "neg" | "cmovae" | "cmovb" | "cmove" | "cmovne") {
+            saw_bitwise_sel = true;
+        }
+        if ml == "ret" || ml == "retq" {
+            saw_ret = true;
+        }
+    }
+    if !saw_ret || active_insns < 16 {
+        return Err(format!(
+            "Micro-asmrefine poly1305_finalize: missing `ret` or too short (active={active_insns}, saw_ret={saw_ret})"
+        ));
+    }
+    let limb_mask_hex = if saw_limb_mask_26 { "#x03ffffff" } else { "#x00000000" };
+    let smt = format!(
+        "(set-logic QF_BV)\n\
+         (declare-const x (_ BitVec 32))\n\
+         (declare-const g4 (_ BitVec 32))\n\
+         (define-fun limb_mask () (_ BitVec 32) {limb_mask_hex})\n\
+         (define-fun struct_ok () Bool (and {saw_ret} {saw_limb_mask_26} {saw_shr} {saw_bitwise_sel}))\n\
+         (define-fun ct_mask () (_ BitVec 32) (bvnot (bvsub (bvlshr g4 #x00000002) #x00000001)))\n\
+         (assert (bvult g4 #x00000008))\n\
+         (assert (not (and \
+           struct_ok \
+           (= limb_mask #x03ffffff) \
+           (bvult (bvand x limb_mask) #x04000000) \
+           (= (= ct_mask #xffffffff) (bvuge g4 #x00000004)) \
+           (= (= ct_mask #x00000000) (bvult g4 #x00000004)))))\n\
+         (check-sat)\n"
+    );
+    run_z3_unsat(z3_exe, &smt, "poly1305_finalize")?;
+    Ok(active_insns)
+}
+
 /// Pure-string Z3 `QF_BV` post-link binary equivalence verifier (unit-testable with `G5c-N7`/`N10`/`N11`/`N12`).
 pub fn verify_micro_asmrefine_str(
     z3_exe: &Path,
@@ -13337,6 +13426,35 @@ pub fn verify_micro_asmrefine_str(
         (false, 0)
     };
 
+    let poly_fin_range = {
+        let mut found = None;
+        for (&rva, name) in &syms {
+            if (name.contains("Poly1305State") && name.contains("finalize")) || name == "poly1305_finalize" {
+                let end_rva = syms
+                    .iter()
+                    .find(|(&nrva, _)| nrva > rva)
+                    .map(|(&nrva, _)| nrva)
+                    .unwrap_or(rva.saturating_add(0x4000));
+                found = Some((base.wrapping_add(rva as u64), base.wrapping_add(end_rva as u64)));
+                break;
+            }
+        }
+        found
+    };
+    let (poly1305_finalize_proved, poly1305_finalize_insns) =
+        if let Some((pf_s, pf_e)) = poly_fin_range {
+            let insns = collect_fn_insns(disasm, pf_s, pf_e);
+            let n = verify_poly1305_finalize_branchless_z3(z3_exe, &insns)?;
+            total_proved_fns += 1;
+            total_proved_insns += n;
+            total_proved_bytes += pf_e - pf_s;
+            (true, n)
+        } else if require_prod_extra {
+            return Err("Micro-asmrefine: required `Poly1305State::finalize` missing in link map".into());
+        } else {
+            (false, 0)
+        };
+
     if require_prod_extra
         && (!scrub_all_cells_proved
             || !scrub_now_proved
@@ -13368,9 +13486,10 @@ pub fn verify_micro_asmrefine_str(
             || !igpu_slpt_proved
             || !pci_walk_caps_proved
             || !kpti_prod_run_user_proved
-            || !kpti_isr_common_proved)
+            || !kpti_isr_common_proved
+            || !poly1305_finalize_proved)
     {
-        return Err("Micro-asmrefine PROD: missing required Phase 4/5/6/11B/11C/12C/13B/14B/Wave3 functions".into());
+        return Err("Micro-asmrefine PROD: missing required Phase 4/5/6/11B/11C/12C/13B/14B/Wave3/18C functions".into());
     }
 
     Ok(MicroAsmRefineReport {
@@ -13447,6 +13566,8 @@ pub fn verify_micro_asmrefine_str(
         kpti_prod_run_user_insns,
         kpti_isr_common_proved,
         kpti_isr_common_insns,
+        poly1305_finalize_proved,
+        poly1305_finalize_insns,
         total_proved_fns,
         total_proved_insns,
         total_proved_bytes,

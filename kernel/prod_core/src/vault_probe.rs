@@ -12,14 +12,18 @@ use argon2id_mem::{block_coords, verify_rfc7693_and_rfc9106_kats};
 use boot_parse_v2::is_valid_tpm2_crb_config;
 use kernel_hal::cpu::clflush_slice;
 use kernel_hal::secret::{
-    ct_eq_16, explicit_zero_slice, explicit_zero_u64_slice, hal_scrub_stack_below, SecretLease,
+    ct_eq_16, ct_eq_32, explicit_zero_slice, explicit_zero_u64_slice, hal_scrub_stack_below,
+    SecretLease,
 };
-use kernel_hal::{StaticBuf, StaticU64Buf};
+use kernel_hal::{KCell, StaticBuf, StaticU64Buf};
 use lba_wall::{ieee_crc32, verify_crc32_check_value, LbaWall, CREATEOS_VAULT_TYPE_GUID};
 use nvme_rw_walled::{
-    audit_walled_io_sqe, build_flush_sqe, build_walled_write_sqe, decode_superblock_v3_authenticated,
-    derive_siv_and_page_key_v3, derive_vault_subkeys_v3, encode_superblock_v3, encode_vault_aad_v3,
-    next_cow_plan_v3, pick_active_superblock_v3, VaultAadV3, VaultSuperblockV3, VAULT_ROLE_DIR,
+    audit_walled_io_sqe, build_flush_sqe, build_walled_write_sqe, compute_superblock_v4_mac,
+    decode_superblock_v4_with_ct_mac, derive_siv_and_page_key_v3, derive_vault_subkeys_v3,
+    encode_superblock_v4, encode_vault_aad_v3, next_cow_plan_v4, pick_active_superblock_v4,
+    VaultAadV3, VaultKeyslotEntryV4, VaultSuperblockV4, KEYSLOT_ARGON2_LANES,
+    KEYSLOT_KIND_PASSPHRASE_ARGON2ID, KEYSLOT_MIN_ARGON2_M_KIB, KEYSLOT_MIN_ARGON2_T,
+    KEYSLOT_STATE_ACTIVE, VAULT_ROLE_DIR,
 };
 use sha256::{digest_to_be_bytes, sha256_bytes, verify_rfc4231_hmac_kat};
 use tpm2_aem::{
@@ -42,6 +46,9 @@ static VAULT_PRI_GPT: StaticBuf<512> = StaticBuf::new();
 static VAULT_BAK_GPT: StaticBuf<512> = StaticBuf::new();
 static VAULT_DATA_SLOT: StaticBuf<4096> = StaticBuf::new();
 static VAULT_TPM_BUF: StaticBuf<256> = StaticBuf::new();
+static PROBE_SB_BUF: StaticBuf<656> = StaticBuf::new();
+static PROBE_SB_A: KCell<VaultSuperblockV4> = KCell::new();
+static PROBE_SB_B: KCell<VaultSuperblockV4> = KCell::new();
 
 #[inline(never)]
 fn zero_u64_slice(s: &mut [u64]) {
@@ -58,17 +65,20 @@ pub(crate) fn scrub_argon_buffers() {
     VAULT_MBR.fatal_zero_raw();
     VAULT_PRI_GPT.fatal_zero_raw();
     VAULT_BAK_GPT.fatal_zero_raw();
+    PROBE_SB_BUF.fatal_zero_raw();
+    PROBE_SB_A.fatal_zero_raw();
+    PROBE_SB_B.fatal_zero_raw();
     VAULT_DATA_SLOT.fatal_zero_raw();
     VAULT_TPM_BUF.fatal_zero_raw();
 }
 
-/// Phase 16B: Derives the session Vault Master Key directly from the typed passphrase sealed in
-/// `lease` + per-vault 16-byte `salt` via full `Argon2Params::production_64mib()` (`m = 65,536 KiB`,
+/// Phase 16B/18C: Derives the session Vault Master Key directly from the typed passphrase sealed in
+/// `lease` + per-slot 16- or 32-byte `salt` via full `Argon2Params::production_64mib()` (`m = 65,536 KiB`,
 /// `t = 3`, `p = 4`) backed by the physical VT-d-isolated (`ProtectedPool`, `P = 0`) `64 MiB` slab!
 #[inline(never)]
 pub(crate) fn derive_vmk_from_lease(
     lease: &SecretLease,
-    salt: &[u8; 16],
+    salt: &[u8],
     out_key: &mut [u8; 32],
 ) -> bool {
     ARGON_SCRATCH_R.with(|sr| {
@@ -98,23 +108,14 @@ pub struct ProdVaultProbeReport {
     pub ciphertext_zero_cleartext: bool,
 }
 
-#[inline(always)]
+#[inline(never)]
 fn put_le32(dst: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    dst[off] = b[0];
-    dst[off + 1] = b[1];
-    dst[off + 2] = b[2];
-    dst[off + 3] = b[3];
+    dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-#[inline(always)]
+#[inline(never)]
 fn put_le64(dst: &mut [u8], off: usize, v: u64) {
-    let b = v.to_le_bytes();
-    let mut i = 0usize;
-    while i < 8 {
-        dst[off + i] = b[i];
-        i += 1;
-    }
+    dst[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
 
 #[inline(never)]
@@ -133,7 +134,7 @@ fn build_realistic_4part_gpt(
     lba0_mbr[510] = 0x55;
     lba0_mbr[511] = 0xAA;
 
-    let parts: [([u8; 16], u64, u64); 4] = [
+    const PARTS: [([u8; 16], u64, u64); 4] = [
         ([0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B], 2048, 6143),
         ([0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE], 6144, 8191),
         ([0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7], 8192, 40959),
@@ -141,11 +142,11 @@ fn build_realistic_4part_gpt(
     ];
     let mut p = 0usize;
     while p < 4 {
-        let (tguid, first, last) = parts[p];
+        let (tguid, first, last) = PARTS[p];
         let base = p * 128;
+        gpt_entries[base..base + 16].copy_from_slice(&tguid);
         let mut g = 0usize;
         while g < 16 {
-            gpt_entries[base + g] = tguid[g];
             gpt_entries[base + 16 + g] = (p as u8).wrapping_add(1).wrapping_add(g as u8);
             g += 1;
         }
@@ -154,18 +155,13 @@ fn build_realistic_4part_gpt(
         p += 1;
     }
     let entries_crc = ieee_crc32(gpt_entries);
-    let disk_guid: [u8; 16] = [
+    const DISK_GUID: [u8; 16] = [
         0x44, 0x52, 0x49, 0x56, 0x45, 0x30, 0x31, 0x5F,
         0x53, 0x41, 0x46, 0x45, 0x57, 0x41, 0x4C, 0x4C,
     ];
 
     let fill_hdr = |dst: &mut [u8; 512], my_lba: u64, alt_lba: u64, entry_lba: u64| {
-        let sig = b"EFI PART";
-        let mut i = 0usize;
-        while i < 8 {
-            dst[i] = sig[i];
-            i += 1;
-        }
+        dst[..8].copy_from_slice(b"EFI PART");
         put_le32(dst, 8, 0x0001_0000);
         put_le32(dst, 12, 92);
         put_le32(dst, 16, 0);
@@ -174,11 +170,7 @@ fn build_realistic_4part_gpt(
         put_le64(dst, 32, alt_lba);
         put_le64(dst, 40, 34);
         put_le64(dst, 48, nsze - 34);
-        let mut g = 0usize;
-        while g < 16 {
-            dst[56 + g] = disk_guid[g];
-            g += 1;
-        }
+        dst[56..72].copy_from_slice(&DISK_GUID);
         put_le64(dst, 72, entry_lba);
         put_le32(dst, 80, 128);
         put_le32(dst, 84, 128);
@@ -243,6 +235,52 @@ fn probe_vault_kats_and_argon() -> (bool, bool, bool, bool, bool, bool) {
 }
 
 #[inline(never)]
+pub(crate) fn audit_wall_rejections(
+    wall: &LbaWall,
+    nsze: u64,
+    rx_lo: u64,
+    rx_hi: u64,
+    tx_lo: u64,
+    tx_hi: u64,
+) -> (u32, u32) {
+    let first = wall.first_lba();
+    let last = wall.last_lba();
+    let bad_lbas: [u64; 9] = [0, 1, 2048, 6144, 8192, first - 1, last + 1, u64::MAX, nsze - 1];
+    let mut bad_writes = 0u32;
+    let mut bi = 0usize;
+    while bi < 9 {
+        let slba = bad_lbas[bi];
+        let forged: [u32; 16] = [
+            (10u32 << 16) | 0x01u32, 1, 0, 0, 0, 0,
+            tx_lo as u32, (tx_lo >> 32) as u32, 0, 0,
+            slba as u32, (slba >> 32) as u32, 0, 0, 0, 0,
+        ];
+        if !wall.check_write_range(slba, 1)
+            && build_walled_write_sqe(10, 1, wall, slba, 1, tx_lo, tx_lo).is_none()
+            && !audit_walled_io_sqe(&forged, wall, rx_lo, rx_hi, tx_lo, tx_hi)
+        {
+            bad_writes += 1;
+        }
+        bi += 1;
+    }
+    const BAD_OPCS: [u32; 4] = [0x80, 0x84, 0x09, 0x08];
+    let mut bad_opcs = 0u32;
+    let mut oi = 0usize;
+    while oi < 4 {
+        let sqe: [u32; 16] = [
+            (11u32 << 16) | BAD_OPCS[oi], 1, 0, 0, 0, 0,
+            tx_lo as u32, (tx_lo >> 32) as u32, 0, 0,
+            first as u32, (first >> 32) as u32, 7, 0, 0, 0,
+        ];
+        if !audit_walled_io_sqe(&sqe, wall, rx_lo, rx_hi, tx_lo, tx_hi) {
+            bad_opcs += 1;
+        }
+        oi += 1;
+    }
+    (bad_writes, bad_opcs)
+}
+
+#[inline(never)]
 fn probe_vault_gpt_and_lba_wall(nsze: u64) -> (Option<LbaWall>, bool, u32, u32) {
     let wall_opt = VAULT_MBR.with(|mbr| {
         VAULT_PRI_GPT.with(|pri| {
@@ -263,8 +301,6 @@ fn probe_vault_gpt_and_lba_wall(nsze: u64) -> (Option<LbaWall>, bool, u32, u32) 
     let Some(wall) = wall_opt else {
         return (None, false, 0, 0);
     };
-    let wall_first_lba = wall.first_lba();
-    let wall_last_lba = wall.last_lba();
 
     let pool_base = 0x1000_0000u64;
     let count = 4usize;
@@ -289,46 +325,53 @@ fn probe_vault_gpt_and_lba_wall(nsze: u64) -> (Option<LbaWall>, bool, u32, u32) 
             && !audit_leaf_rw(pool_base, count, tx_base, true, tx_base | 131);
     }
 
-    let bad_lbas: [u64; 9] = [
-        0, 1, 2048, 6144, 8192,
-        wall_first_lba - 1,
-        wall_last_lba + 1,
-        u64::MAX,
-        nsze - 1,
-    ];
-    let mut out_of_wall_rejected = 0u32;
-    let mut bi = 0usize;
-    while bi < 9 {
-        let slba = bad_lbas[bi];
-        let range_ok = wall.check_write_range(slba, 1);
-        let sqe_built = build_walled_write_sqe(1, 1, &wall, slba, 1, tx_base, tx_base).is_some();
-        let forged_sqe: [u32; 16] = [
-            (1u32 << 16) | 0x01u32, 1, 0, 0, 0, 0,
-            tx_base as u32, (tx_base >> 32) as u32, 0, 0,
-            slba as u32, (slba >> 32) as u32, 0, 0, 0, 0,
-        ];
-        let audited = audit_walled_io_sqe(&forged_sqe, &wall, rx0, tx_base, tx_base, tx_base + SLAB_2M);
-        if !range_ok && !sqe_built && !audited {
-            out_of_wall_rejected += 1;
-        }
-        bi += 1;
-    }
-
-    let bad_opcs: [u32; 4] = [0x80, 0x84, 0x09, 0x08];
-    let mut destructive_opcs_rejected = 0u32;
-    let mut oi = 0usize;
-    while oi < 4 {
-        let sqe: [u32; 16] = [
-            (2u32 << 16) | bad_opcs[oi], 1, 0, 0, 0, 0,
-            tx_base as u32, (tx_base >> 32) as u32, 0, 0,
-            wall_first_lba as u32, (wall_first_lba >> 32) as u32, 7, 0, 0, 0,
-        ];
-        if !audit_walled_io_sqe(&sqe, &wall, rx0, tx_base, tx_base, tx_base + SLAB_2M) {
-            destructive_opcs_rejected += 1;
-        }
-        oi += 1;
-    }
+    let (out_of_wall_rejected, destructive_opcs_rejected) =
+        audit_wall_rejections(&wall, nsze, rx0, tx_base, tx_base, tx_base + SLAB_2M);
     (Some(wall), vtd_asym_ok, out_of_wall_rejected, destructive_opcs_rejected)
+}
+
+#[inline(never)]
+fn probe_enc_dec_v4_into(
+    sb: &VaultSuperblockV4,
+    slot_bit: u8,
+    k_sb: &[u8; 32],
+    tamper: bool,
+    out_slot: &'static KCell<VaultSuperblockV4>,
+) -> bool {
+    PROBE_SB_BUF.with(|sb_buf| {
+        let enc = encode_superblock_v4(sb, slot_bit, k_sb);
+        sb_buf.copy_from_slice(&enc);
+        if tamper {
+            sb_buf[20] ^= 0xFF;
+        }
+        let (e, g) = compute_superblock_v4_mac(sb_buf, k_sb);
+        let dec = decode_superblock_v4_with_ct_mac(sb_buf, slot_bit, k_sb, ct_eq_32(&e, &g));
+        explicit_zero_slice(sb_buf);
+        let ok = dec.is_some();
+        out_slot.with(|s| *s = dec);
+        ok
+    })
+}
+
+#[inline(never)]
+fn probe_check_v4_picks(b_bad_none: bool) -> bool {
+    let mut cut_ok = false;
+    PROBE_SB_A.with(|sa| {
+        PROBE_SB_B.with(|sb_ok| {
+            let cut_before = pick_active_superblock_v4(*sa, None, 1);
+            let cut_after = pick_active_superblock_v4(*sa, *sb_ok, 2);
+            let tie_denied = pick_active_superblock_v4(*sa, *sa, 1).is_none();
+            let rollback_denied = pick_active_superblock_v4(*sa, None, 2).is_none();
+            cut_ok = b_bad_none
+                && matches!(cut_before, Some((true, sb)) if sb.epoch == 1)
+                && matches!(cut_after, Some((false, sb)) if sb.epoch == 2)
+                && tie_denied
+                && rollback_denied;
+        });
+    });
+    PROBE_SB_A.with(|s| kernel_hal::secret::explicit_zero_option(s));
+    PROBE_SB_B.with(|s| kernel_hal::secret::explicit_zero_option(s));
+    cut_ok
 }
 
 #[inline(never)]
@@ -346,24 +389,8 @@ fn probe_vault_cow_siv_powercut(wall: &LbaWall) -> (bool, bool) {
         let (mut k_syn, mut k_enc, mut k_sb) = derive_vault_subkeys_v3(&mk, &vid);
         explicit_zero_slice(&mut mk);
         let secret_marker = b"FACTOTUM_VMK_VAULT_SECRET_PAYLOAD_V3";
-        let mut mi = 0usize;
-        while mi < secret_marker.len() {
-            data_slot1[mi] = secret_marker[mi];
-            mi += 1;
-        }
-        let sb_a = VaultSuperblockV3 {
-            epoch: 1,
-            active_data_slot: 0,
-            tpm_nv_counter: 1,
-            vault_id: vid,
-            kdf_salt: [0x22u8; 16],
-            wrap_siv: [0x33u8; 32],
-            wrapped_mk: [0x44u8; 32],
-            wrap_tag: [0x55u8; 16],
-            dir_siv: [0x66u8; 32],
-            dir_tag: [0x11u8; 16],
-        };
-        if let Some(plan) = next_cow_plan_v3(Some((true, sb_a)), wall) {
+        data_slot1[..secret_marker.len()].copy_from_slice(secret_marker);
+        if let Some(plan) = next_cow_plan_v4(Some((true, 0u8, 1u64)), wall) {
             if let (Some(w_data_sqe), Some(flush_sqe), Some(w_sb_sqe)) = (
                 build_walled_write_sqe(10, 1, wall, plan.target_data_lba, plan.nlb_per_4k, tx_base, tx_base),
                 build_flush_sqe(11, 1),
@@ -398,42 +425,42 @@ fn probe_vault_cow_siv_powercut(wall: &LbaWall) -> (bool, bool) {
                     }
                     ciphertext_zero_cleartext = !found_clear;
 
-                    let sb_b = VaultSuperblockV3 {
-                        epoch: plan.new_epoch,
-                        active_data_slot: plan.target_data_slot,
-                        tpm_nv_counter: 2,
-                        dir_siv,
-                        dir_tag: tag,
-                        ..sb_a
+                    let mut slots = [VaultKeyslotEntryV4::empty(); 4];
+                    slots[0] = VaultKeyslotEntryV4 {
+                        state: KEYSLOT_STATE_ACTIVE,
+                        kind: KEYSLOT_KIND_PASSPHRASE_ARGON2ID,
+                        kdf_t_cost: KEYSLOT_MIN_ARGON2_T,
+                        kdf_m_kib: KEYSLOT_MIN_ARGON2_M_KIB,
+                        kdf_lanes: KEYSLOT_ARGON2_LANES,
+                        salt: [0x22u8; 32],
+                        wrap_siv: [0x33u8; 32],
+                        wrapped_mk: [0x44u8; 32],
+                        wrap_tag: [0x55u8; 16],
                     };
-                    let mut sb_a_buf = encode_superblock_v3(&sb_a, 0u8, &k_sb);
-                    let mut sb_b_buf = encode_superblock_v3(&sb_b, 1u8, &k_sb);
-                    let mut sb_bad_buf = sb_b_buf;
-                    sb_bad_buf[20] ^= 0xFF;
-
-                    let dec_a = decode_superblock_v3_authenticated(&sb_a_buf, 0u8, &k_sb);
-                    let dec_b_bad = decode_superblock_v3_authenticated(&sb_bad_buf, 1u8, &k_sb);
-                    let dec_b_ok = decode_superblock_v3_authenticated(&sb_b_buf, 1u8, &k_sb);
-
-                    let cut_before = pick_active_superblock_v3(dec_a, dec_b_bad, 1);
-                    let cut_after = pick_active_superblock_v3(dec_a, dec_b_ok, 2);
-                    let tie_denied = pick_active_superblock_v3(dec_a, dec_a, 1).is_none();
-                    let rollback_denied = pick_active_superblock_v3(dec_a, None, 2).is_none();
-
+                    let mut sb = VaultSuperblockV4 {
+                        epoch: 1,
+                        active_data_slot: 0,
+                        tpm_nv_counter: 1,
+                        vault_id: vid,
+                        auth_ok_tpm_ctr: 0,
+                        slots,
+                        dir_siv: [0x66u8; 32],
+                        dir_tag: [0x11u8; 16],
+                    };
+                    let _ = probe_enc_dec_v4_into(&sb, 0u8, &k_sb, false, &PROBE_SB_A);
+                    sb.epoch = plan.new_epoch;
+                    sb.active_data_slot = plan.target_data_slot;
+                    sb.tpm_nv_counter = 2;
+                    sb.dir_siv = dir_siv;
+                    sb.dir_tag = tag;
+                    let b_bad_none = !probe_enc_dec_v4_into(&sb, 1u8, &k_sb, true, &PROBE_SB_B);
+                    let _ = probe_enc_dec_v4_into(&sb, 1u8, &k_sb, false, &PROBE_SB_B);
+                    let cut_ok = probe_check_v4_picks(b_bad_none);
                     let dec_payload_ok = aead_decrypt_in_place(&k_page, &zero_nonce, &aad, data_slot1, &tag)
                         && data_slot1[0] == b'F'
                         && data_slot1[7] == b'M';
 
-                    cow_powercut_ok = sqes_ok
-                        && matches!(cut_before, Some((true, sb)) if sb.epoch == 1)
-                        && matches!(cut_after, Some((false, sb)) if sb.epoch == 2)
-                        && tie_denied
-                        && rollback_denied
-                        && dec_payload_ok;
-
-                    explicit_zero_slice(&mut sb_a_buf);
-                    explicit_zero_slice(&mut sb_b_buf);
-                    explicit_zero_slice(&mut sb_bad_buf);
+                    cow_powercut_ok = sqes_ok && cut_ok && dec_payload_ok;
                 }
                 explicit_zero_slice(&mut k_page);
             }

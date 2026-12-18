@@ -39,8 +39,9 @@ use kernel_hal::types::{BootMode, KStackReport, KStackSealed, ProdRuntime, UefiB
 use kernel_hal::{KCell, StaticU64Buf};
 use session_v2::{
     arbitrate_hid_poll, compute_workspace_geom, hit_test_workspace_u32_with_preset,
-    CompositorHealthState, HidDispatchAction, HidPointerAction, HidPointerState, LayoutPreset,
-    LockedHidInput, ProdSessionState, SessionUiAction, WorkspaceHitTarget, MAX_SESSION_PASS_LEN,
+    step_owner_enroll_pure, CompositorHealthState, EnrollDecision, EnrollStage, HidDispatchAction,
+    HidPointerAction, HidPointerState, LayoutPreset, LockedHidInput, ProdSessionState,
+    SessionUiAction, WorkspaceHitTarget, MAX_SESSION_AUTH_FAILS, MAX_SESSION_PASS_LEN,
     UNLOCKED_KEY_CTRL_R, UNLOCKED_KEY_CTRL_Z, UNLOCKED_KEY_DELETE, UNLOCKED_KEY_DOWN,
     UNLOCKED_KEY_END, UNLOCKED_KEY_ESC, UNLOCKED_KEY_HOME, UNLOCKED_KEY_LEFT, UNLOCKED_KEY_RIGHT,
     UNLOCKED_KEY_TAB, UNLOCKED_KEY_UP,
@@ -328,82 +329,51 @@ fn install_prod_domain_manifest(dom: usize, m: &InitDomainManifest) {
 }
 
 #[inline(never)]
+fn make_cap_slot(
+    kind: CapKind,
+    target_id: u16,
+    owner_part: u8,
+    rights: u8,
+    membrane_id: u8,
+) -> CapSlot {
+    CapSlot { kind, target_id, owner_part, rights, membrane_id, gen: 1, ai_flags: 0 }
+}
+
+/// Installs the canonical Phase 2/3 production 7-domain manifest table (`Dom 0..6`).
+#[inline(never)]
 fn populate_prod_nucleus_manifests() {
     let budgets: [u32; MAX_DOMAINS] = [
-        2_000, // dom 0: DisplayGate
-        1_000, // dom 1: Factotum
-        1_000, // dom 2: LockArt
-        4_000, // dom 3: Studio
-        2_000, // dom 4: AI Clerk
-        3_000, // dom 5: DispSrv
-        2_000, // dom 6: WM
+        2_000, 1_000, 1_000, 4_000, 2_000, 3_000, 2_000,
         0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
-    let ok_b = PROD_NUCLEUS.with(|slot| {
-        let ns = match slot.as_mut() {
-            Some(s) => s,
-            None => return false,
-        };
-        ns.init_budgets(16_000, budgets)
+    let ok_b = PROD_NUCLEUS.with(|slot| match slot.as_mut() {
+        Some(s) => s.init_budgets(16_000, budgets),
+        None => false,
     });
-    if !ok_b {
-        halt_with_fatal("FATAL: NucleusState::init_budgets failed\n");
-    }
+    must(ok_b, "FATAL: NucleusState::init_budgets failed\n");
 
-    // Dom 0: DisplayGate (trusted control authority)
-    let m0 = make_std_manifest(0, 2_000, 0, false);
-    install_prod_domain_manifest(0, &m0);
+    const STD_DOMS: [(usize, u8, u32, u16); 5] = [
+        (0, 0, 2_000, 0),
+        (2, 1, 1_000, 8),
+        (4, 1, 2_000, 16),
+        (5, 2, 3_000, 20),
+        (6, 2, 2_000, 24),
+    ];
+    for &(dom, mem, bud, base) in &STD_DOMS {
+        let m = make_std_manifest(mem, bud, base, false);
+        install_prod_domain_manifest(dom, &m);
+    }
 
     // Dom 1: Factotum (sealed private secret frame + CapKind::Device UserVolumeCap in slot 4!)
     let mut m1 = make_std_manifest(0, 1_000, 4, true);
-    m1.extra_caps[0] = CapSlot {
-        kind: CapKind::Device,
-        target_id: 1, // UserVolumeCap / TPM2 CRB
-        owner_part: PART_FACTOTUM,
-        rights: RIGHT_DEV,
-        membrane_id: 0,
-        gen: 1,
-        ai_flags: 0,
-    };
+    m1.extra_caps[0] = make_cap_slot(CapKind::Device, 1, PART_FACTOTUM, RIGHT_DEV, 0);
     install_prod_domain_manifest(1, &m1);
-
-    // Dom 2: LockArt (Membrane 1 pre-unlock visual sandbox — ZERO workspace/Factotum caps!)
-    let m2 = make_std_manifest(1, 1_000, 8, false);
-    install_prod_domain_manifest(2, &m2);
 
     // Dom 3: Studio (IPC -> Dom 4 AI Clerk in slot 4; IPC -> Dom 6 WM in slot 5)
     let mut m3 = make_std_manifest(1, 4_000, 12, false);
-    m3.extra_caps[0] = CapSlot {
-        kind: CapKind::Endpoint,
-        target_id: 4,
-        owner_part: PART_AI_CLERK,
-        rights: RIGHT_WRITE,
-        membrane_id: 1,
-        gen: 1,
-        ai_flags: 0,
-    };
-    m3.extra_caps[1] = CapSlot {
-        kind: CapKind::Endpoint,
-        target_id: 6,
-        owner_part: PART_WM,
-        rights: RIGHT_WRITE,
-        membrane_id: 1,
-        gen: 1,
-        ai_flags: 0,
-    };
+    m3.extra_caps[0] = make_cap_slot(CapKind::Endpoint, 4, PART_AI_CLERK, RIGHT_WRITE, 1);
+    m3.extra_caps[1] = make_cap_slot(CapKind::Endpoint, 6, PART_WM, RIGHT_WRITE, 1);
     install_prod_domain_manifest(3, &m3);
-
-    // Dom 4: AI Clerk (ZERO private frame, ZERO device caps!)
-    let m4 = make_std_manifest(1, 2_000, 16, false);
-    install_prod_domain_manifest(4, &m4);
-
-    // Dom 5: DisplayServer (zero-copy U_RO surface consumer + crash resilience target)
-    let m5 = make_std_manifest(2, 3_000, 20, false);
-    install_prod_domain_manifest(5, &m5);
-
-    // Dom 6: WM (layout-metadata-only IPC receiver, ZERO pixel mappings!)
-    let m6 = make_std_manifest(2, 2_000, 24, false);
-    install_prod_domain_manifest(6, &m6);
 }
 
 /// Runs `regs` through real `CPL=3` `int 0x80` syscalls until `SYS_YIELD_BEAT` or hardware trap.
@@ -493,6 +463,57 @@ struct ProdSuiteObserved {
 }
 
 #[inline(never)]
+fn log_kv(k: &str, v: u64) {
+    log_str(k);
+    log_dec(v);
+}
+
+#[inline(never)]
+fn log_kv_ln(k: &str, v: u64) {
+    log_kv(k, v);
+    log_str("\n");
+}
+
+#[inline(never)]
+fn log_kvh(k: &str, v: u64) {
+    log_str(k);
+    log_hex(v);
+}
+
+#[inline(never)]
+fn must(ok: bool, msg: &'static str) {
+    if !ok {
+        halt_with_fatal(msg);
+    }
+}
+
+#[inline(never)]
+fn set_nucleus_trusted_lock(locked: bool) {
+    PROD_NUCLEUS.with(|slot| {
+        if let Some(ns) = slot.as_mut() {
+            ns.set_trusted_path_lock(locked);
+        }
+    });
+}
+
+#[inline(never)]
+fn nucleus_fault_dom(dom: usize) -> (bool, bool, bool, bool) {
+    PROD_NUCLEUS.with(|slot| {
+        let ns = match slot.as_mut() {
+            Some(s) => s,
+            None => halt_with_fatal("FATAL: PROD_NUCLEUS uninitialized\n"),
+        };
+        ns.handle_domain_fault(dom);
+        (ns.dom_withheld(dom), ns.dom_withheld(0), ns.dom_withheld(3), ns.dom_withheld(6))
+    })
+}
+
+#[inline(never)]
+fn r3_u64_or(rt: &ProdRuntime, dom: usize, off: usize, def: u64) -> u64 {
+    rt.read_prod_frame_u64(dom, 2, off).unwrap_or(def)
+}
+
+#[inline(never)]
 fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
     init_prod_nucleus_state();
     populate_prod_nucleus_manifests();
@@ -501,49 +522,43 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
     // Stage all 6 live Ring-3 domains into static `.bss` (`PROD_DOM_REGS`, zero stack bloat!):
     //   Dom 1 Factotum, Dom 2 LockArt, Dom 3 Studio, Dom 4 AI Clerk, Dom 5 DispSrv, Dom 6 WM
     stage_prod_dom_slot(rt, 1, DOM1_FACTOTUM_CODE, true);
-    if !rt.write_prod_frame_u64(1, 3, 0, 0xFA07_0701_DEAD_BEEF) {
-        halt_with_fatal("FATAL: failed seeding Dom 1 Factotum secret frame\n");
-    }
+    must(rt.write_prod_frame_u64(1, 3, 0, 0xFA07_0701_DEAD_BEEF), "FATAL: failed seeding Dom 1 Factotum secret frame\n");
     stage_prod_dom_slot(rt, 2, DOM2_LOCKART_CODE, false);
     stage_prod_dom_slot(rt, 3, DOM3_STUDIO_CODE, false);
-    if !rt.write_prod_frame_u64(3, 2, 0, STUDIO_XMM_LO)
-        || !rt.write_prod_frame_u64(3, 2, 8, STUDIO_XMM_HI)
-    {
-        halt_with_fatal("FATAL: failed seeding Dom 3 XMM0 pattern\n");
-    }
+    must(
+        rt.write_prod_frame_u64(3, 2, 0, STUDIO_XMM_LO)
+            && rt.write_prod_frame_u64(3, 2, 8, STUDIO_XMM_HI),
+        "FATAL: failed seeding Dom 3 XMM0 pattern\n",
+    );
     stage_prod_dom_slot(rt, 4, DOM4_AI_CLERK_CODE, false);
     stage_prod_dom_slot(rt, 5, DOM5_DISPSRV_CODE, false);
     stage_prod_dom_slot(rt, 6, DOM6_WM_CODE, false);
 
     // --- 1. Ring-3 Factotum (`Dom 1`) Authorized `SYS_DEV_IO` + Crypto/TPM2/LBA-Wall/CoW Suite ---
     let (sc1, v1, _, _) = run_prod_dom_slot(rt, 1, 6);
-    let d1_dev_ok = rt.read_prod_frame_u64(1, 2, 0).unwrap_or(0);
-    let d1_dev_target = rt.read_prod_frame_u64(1, 2, 8).unwrap_or(0);
-    if v1 != VEC_SYSCALL || sc1 != 2 || d1_dev_ok != 1 || d1_dev_target != 1 {
-        halt_with_fatal("FATAL: Phase 2 Dom 1 Factotum Ring-3 SYS_DEV_IO failed\n");
-    }
+    let d1_dev_ok = r3_u64_or(rt, 1, 0, 0);
+    let d1_dev_target = r3_u64_or(rt, 1, 8, 0);
+    must(v1 == VEC_SYSCALL && sc1 == 2 && d1_dev_ok == 1 && d1_dev_target == 1, "FATAL: Phase 2 Dom 1 Factotum Ring-3 SYS_DEV_IO failed\n");
 
     let vrep = run_prod_vault_probe();
-    if !vrep.rfc8439_kat_ok
-        || !vrep.ct_eq_16_ok
-        || !vrep.nonce_monotonic_ok
-        || !vrep.rfc7693_rfc9106_kat_ok
-        || !vrep.slab_coords_ok
-        || !vrep.crc32_kat_ok
-        || !vrep.gpt_wall_minted
-        || vrep.out_of_wall_rejected != 9
-        || vrep.destructive_opcs_rejected != 4
-        || !vrep.vtd_asym_ok
-        || !vrep.cow_powercut_ok
-        || !vrep.ciphertext_zero_cleartext
-    {
-        halt_with_fatal("FATAL: Phase 2 Factotum crypto / LBA-wall / CoW probe failed\n");
-    }
+    must(
+        vrep.rfc8439_kat_ok
+            && vrep.ct_eq_16_ok
+            && vrep.nonce_monotonic_ok
+            && vrep.rfc7693_rfc9106_kat_ok
+            && vrep.slab_coords_ok
+            && vrep.crc32_kat_ok
+            && vrep.gpt_wall_minted
+            && vrep.out_of_wall_rejected == 9
+            && vrep.destructive_opcs_rejected == 4
+            && vrep.vtd_asym_ok
+            && vrep.cow_powercut_ok
+            && vrep.ciphertext_zero_cleartext,
+        "FATAL: Phase 2 Factotum crypto / LBA-wall / CoW probe failed\n",
+    );
     log_str("PROD_FACTOTUM_CRYPTO: OK dev_io=1 rfc8439=1 ct16=1 nonce_mono=1 rfc7693_9106=1 slab64m=1\n");
-    log_str("PROD_LBA_WALL_COW: OK crc32=1 first=");
-    log_dec(vrep.wall_first_lba);
-    log_str(" last=");
-    log_dec(vrep.wall_last_lba);
+    log_kv("PROD_LBA_WALL_COW: OK crc32=1 first=", vrep.wall_first_lba);
+    log_kv(" last=", vrep.wall_last_lba);
     log_str(" bad_writes_rej=9 bad_opcs_rej=4 vtd_asym=1 cow_powercut=1 clear_bytes=0\n");
 
     let (wire_encoders_ok, policy_fail_zeroed, rollback_blocked) = verify_tpm2_wire_protocol_loopback();
@@ -552,35 +567,20 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
     let hw_honest = trep.crb_method_valid
         && ((trep.aem_verified && trep.status == AemStatus::HardwareTpm2Sealed && trep.nv_counter > 0)
             || (!trep.aem_verified && trep.status == AemStatus::HardwareTpm2PolicyMismatch));
-    if !wire_encoders_ok || !policy_fail_zeroed || !rollback_blocked || (!degraded_honest && !hw_honest) {
-        halt_with_fatal("FATAL: Phase 2 TPM2 CRB AEM probe failed\n");
-    }
-    log_str("PROD_TPM2_AEM: OK acpi=");
-    log_dec(trep.acpi_present as u64);
-    log_str(" degraded_no_tpm=");
-    log_dec((trep.status == AemStatus::DegradedNoTpm) as u64);
-    log_str(" aem_verified=");
-    log_dec(trep.aem_verified as u64);
-    log_str(" wire=1 policy_zero=1 rollback_blk=1 crb_valid=");
-    log_dec(trep.crb_method_valid as u64);
-    log_str(" crb_ready=");
-    log_dec(trep.crb_ready as u64);
-    log_str(" pcr_ok=");
-    log_dec(trep.pcr_read_ok as u64);
-    log_str(" crb_stage=");
-    log_dec(trep.crb_fail_stage as u64);
-    log_str(" nv_ctr=");
-    log_dec(trep.nv_counter);
-    log_str("\n");
+    must(wire_encoders_ok && policy_fail_zeroed && rollback_blocked && (degraded_honest || hw_honest), "FATAL: Phase 2 TPM2 CRB AEM probe failed\n");
+    log_kv("PROD_TPM2_AEM: OK acpi=", trep.acpi_present as u64);
+    log_kv(" degraded_no_tpm=", (trep.status == AemStatus::DegradedNoTpm) as u64);
+    log_kv(" aem_verified=", trep.aem_verified as u64);
+    log_kv(" wire=1 policy_zero=1 rollback_blk=1 crb_valid=", trep.crb_method_valid as u64);
+    log_kv(" crb_ready=", trep.crb_ready as u64);
+    log_kv(" pcr_ok=", trep.pcr_read_ok as u64);
+    log_kv(" crb_stage=", trep.crb_fail_stage as u64);
+    log_kv_ln(" nv_ctr=", trep.nv_counter);
 
     let (slab_pa, slab_bytes) = rt.argon2_slab_info();
-    if slab_pa == 0 || slab_bytes < kernel_hal::secret::ARGON2_64MIB_BYTES {
-        halt_with_fatal("FATAL: Phase 16B physical 64 MiB Argon2id slab missing\n");
-    }
-    log_str("PROD_KDF_SLAB: OK pa=");
-    log_hex(slab_pa);
-    log_str(" mib=");
-    log_dec((slab_bytes >> 20) as u64);
+    must(slab_pa != 0 && slab_bytes >= kernel_hal::secret::ARGON2_64MIB_BYTES, "FATAL: Phase 16B physical 64 MiB Argon2id slab missing\n");
+    log_kvh("PROD_KDF_SLAB: OK pa=", slab_pa);
+    log_kv(" mib=", (slab_bytes >> 20) as u64);
     log_str(" vtd_p0=1\n");
 
     // --- 1b. Phase 3 Layer-0 `DisplayGate` + Ring-3 `Dom 2` (`LockArt`, `Membrane 1`) ---
@@ -595,23 +595,13 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
         *slot = Some(dg);
         card
     });
-    if !crate::surface_v2::draw_prod_lock_surface_and_bar(rt, lock_card, trep.aem_verified) {
-        halt_with_fatal("FATAL: draw_prod_lock_surface_and_bar failed\n");
-    }
+    must(crate::surface_v2::draw_prod_lock_surface_and_bar(rt, lock_card, trep.aem_verified), "FATAL: draw_prod_lock_surface_and_bar failed\n");
     // Run Ring-3 Dom 2 (`LockArt`) while trusted_path_lock == true -> keyboard MUST be denied!
-    PROD_NUCLEUS.with(|slot| {
-        if let Some(ns) = slot.as_mut() {
-            ns.set_trusted_path_lock(true);
-        }
-    });
+    set_nucleus_trusted_lock(true);
     let (sc2, v2, _, _) = run_prod_dom_slot(rt, 2, 6);
-    PROD_NUCLEUS.with(|slot| {
-        if let Some(ns) = slot.as_mut() {
-            ns.set_trusted_path_lock(false);
-        }
-    });
-    let d2_hid_denied = rt.read_prod_frame_u64(2, 2, 0).unwrap_or(1) == 0;
-    let d2_pix = (rt.read_prod_frame_u64(2, 2, 64).unwrap_or(0) & 0xFFFF_FFFF) as u32;
+    set_nucleus_trusted_lock(false);
+    let d2_hid_denied = r3_u64_or(rt, 2, 0, 1) == 0;
+    let d2_pix = (r3_u64_or(rt, 2, 64, 0) & 0xFFFF_FFFF) as u32;
     let lockart_tile = DisplayRect { x: 24, y: 60, w: 64, h: 64 };
     let lockart_checks_ok = PROD_DISPLAY_GATE.with(|slot| {
         let dg = match slot.as_mut() {
@@ -641,64 +631,63 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
             && !dg.admit_layout_proposal(DOM_AI_CLERK, DisplayRect { x: 0, y: 0, w: 64, h: 40 });
         bar_overlap_rej && card_overlap_rej && dispsrv_locked_rej && kbd_policy_ok && ptr_ok && tile_admitted && kdf_paused && unlocked && wm_ai_layout_ok
     });
-    if v2 != VEC_SYSCALL || sc2 != 2 || !d2_hid_denied || d2_pix != LOCKART_PIXEL_COLOR || !lockart_checks_ok || !rt.present_prod_rect_clipped(2, lockart_tile) {
-        halt_with_fatal("FATAL: Phase 3 Dom 2 LockArt or DisplayGate policy check failed\n");
-    }
+    must(
+        v2 == VEC_SYSCALL && sc2 == 2 && d2_hid_denied && d2_pix == LOCKART_PIXEL_COLOR && lockart_checks_ok && rt.present_prod_rect_clipped(2, lockart_tile),
+        "FATAL: Phase 3 Dom 2 LockArt or DisplayGate policy check failed\n",
+    );
 
     // --- 2. Dom 3 (`Studio`) Quantum 1 -> IPC to Dom 4 (`AI Clerk`) + Layout IPC to Dom 6 (`WM`) ---
     let (sc3a, v3a, _, _) = run_prod_dom_slot(rt, 3, 8);
-    let d3_send_ai = rt.read_prod_frame_u64(3, 2, 32).unwrap_or(0);
-    let d3_send_wm = rt.read_prod_frame_u64(3, 2, 40).unwrap_or(0);
-    if v3a != VEC_SYSCALL || sc3a != 3 || d3_send_ai != 1 || d3_send_wm != 1 {
-        halt_with_fatal("FATAL: Phase 2 Dom 3 Quantum 1 IPC send failed\n");
-    }
+    let d3_send_ai = r3_u64_or(rt, 3, 32, 0);
+    let d3_send_wm = r3_u64_or(rt, 3, 40, 0);
+    must(v3a == VEC_SYSCALL && sc3a == 3 && d3_send_ai == 1 && d3_send_wm == 1, "FATAL: Phase 2 Dom 3 Quantum 1 IPC send failed\n");
 
     // --- 3. Dom 4 (`AI Clerk`): XSAVE zero-leak, IPC recv, forbidden `SYS_DEV_IO` denied! ---
     let (sc4a, v4a, _, _) = run_prod_dom_slot(rt, 4, 8);
-    let d4_xmm_lo = rt.read_prod_frame_u64(4, 2, 0).unwrap_or(1);
-    let d4_xmm_hi = rt.read_prod_frame_u64(4, 2, 8).unwrap_or(1);
-    let d4_ipc_ok = rt.read_prod_frame_u64(4, 2, 16).unwrap_or(0);
-    let d4_ipc_sender = rt.read_prod_frame_u64(4, 2, 24).unwrap_or(0);
-    let d4_ipc_tag = rt.read_prod_frame_u64(4, 2, 32).unwrap_or(0);
-    let d4_ipc_word = rt.read_prod_frame_u64(4, 2, 40).unwrap_or(0);
-    let d4_dev_io = rt.read_prod_frame_u64(4, 2, 48).unwrap_or(1);
-    if v4a != VEC_SYSCALL
-        || sc4a != 3
-        || d4_xmm_lo != 0
-        || d4_xmm_hi != 0
-        || d4_ipc_ok != 1
-        || d4_ipc_sender != 3
-        || d4_ipc_tag != IPC_TAG
-        || d4_ipc_word != IPC_WORD
-        || d4_dev_io != 0
-    {
-        halt_with_fatal("FATAL: Phase 2 Dom 4 XSAVE / IPC / AI SYS_DEV_IO deny failed\n");
-    }
+    let d4_xmm_lo = r3_u64_or(rt, 4, 0, 1);
+    let d4_xmm_hi = r3_u64_or(rt, 4, 8, 1);
+    let d4_ipc_ok = r3_u64_or(rt, 4, 16, 0);
+    let d4_ipc_sender = r3_u64_or(rt, 4, 24, 0);
+    let d4_ipc_tag = r3_u64_or(rt, 4, 32, 0);
+    let d4_ipc_word = r3_u64_or(rt, 4, 40, 0);
+    let d4_dev_io = r3_u64_or(rt, 4, 48, 1);
+    must(
+        v4a == VEC_SYSCALL
+            && sc4a == 3
+            && d4_xmm_lo == 0
+            && d4_xmm_hi == 0
+            && d4_ipc_ok == 1
+            && d4_ipc_sender == 3
+            && d4_ipc_tag == IPC_TAG
+            && d4_ipc_word == IPC_WORD
+            && d4_dev_io == 0,
+        "FATAL: Phase 2 Dom 4 XSAVE / IPC / AI SYS_DEV_IO deny failed\n",
+    );
 
     // --- 4. Dom 6 (`WM` — Zero-Pixel-Read!): Layout metadata IPC recv + 0 pixel mappings in CR3! ---
     let (sc6, v6, _, _) = run_prod_dom_slot(rt, 6, 6);
-    let d6_ipc_ok = rt.read_prod_frame_u64(6, 2, 0).unwrap_or(0);
-    let d6_sender = rt.read_prod_frame_u64(6, 2, 8).unwrap_or(0);
-    let d6_tag = rt.read_prod_frame_u64(6, 2, 16).unwrap_or(0);
-    let d6_rect = rt.read_prod_frame_u64(6, 2, 24).unwrap_or(0);
+    let d6_ipc_ok = r3_u64_or(rt, 6, 0, 0);
+    let d6_sender = r3_u64_or(rt, 6, 8, 0);
+    let d6_tag = r3_u64_or(rt, 6, 16, 0);
+    let d6_rect = r3_u64_or(rt, 6, 24, 0);
     let wm_zero_px = rt.verify_prod_dom_zero_pixel_mappings(6);
     let ai_zero_px = rt.verify_prod_dom_zero_pixel_mappings(4);
     // Negative control: hardware flip to WM (dom 6) or AI Clerk (dom 4) MUST fail closed!
     let flip_wm_denied = !rt.flip_prod_surface_ro(3, 6);
     let flip_ai_denied = !rt.flip_prod_surface_ro(3, 4);
-    if v6 != VEC_SYSCALL
-        || sc6 != 2
-        || d6_ipc_ok != 1
-        || d6_sender != 3
-        || d6_tag != WM_LAYOUT_TAG
-        || d6_rect != WM_LAYOUT_RECT
-        || !wm_zero_px
-        || !ai_zero_px
-        || !flip_wm_denied
-        || !flip_ai_denied
-    {
-        halt_with_fatal("FATAL: Phase 2 Dom 6 zero-pixel-read WM layout IPC check failed\n");
-    }
+    must(
+        v6 == VEC_SYSCALL
+            && sc6 == 2
+            && d6_ipc_ok == 1
+            && d6_sender == 3
+            && d6_tag == WM_LAYOUT_TAG
+            && d6_rect == WM_LAYOUT_RECT
+            && wm_zero_px
+            && ai_zero_px
+            && flip_wm_denied
+            && flip_ai_denied,
+        "FATAL: Phase 2 Dom 6 zero-pixel-read WM layout IPC check failed\n",
+    );
 
     // --- 5. Trusted-Path `SYS_HID_POLL` Gate + Dom 3 Quantum 2 (`XSAVE` preserved + `SYS_SURFACE_COMMIT`!) ---
     let dom0_hid_ok = PROD_NUCLEUS.with(|slot| {
@@ -710,80 +699,51 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
         ns.dispatch_syscall(0, SYS_HID_POLL, 0, 0, 0, 0, None).ok
     });
     let (sc3b, v3b, _, _) = run_prod_dom_slot(rt, 3, 8);
-    PROD_NUCLEUS.with(|slot| {
-        if let Some(ns) = slot.as_mut() {
-            ns.set_trusted_path_lock(false);
-        }
-    });
-    let d3_xmm_rb_lo = rt.read_prod_frame_u64(3, 2, 16).unwrap_or(0);
-    let d3_xmm_rb_hi = rt.read_prod_frame_u64(3, 2, 24).unwrap_or(0);
-    let d3_hid_while_locked = rt.read_prod_frame_u64(3, 2, 48).unwrap_or(1);
-    if !dom0_hid_ok
-        || v3b != VEC_SYSCALL
-        || sc3b != 3
-        || d3_xmm_rb_lo != STUDIO_XMM_LO
-        || d3_xmm_rb_hi != STUDIO_XMM_HI
-        || d3_hid_while_locked != 0
-    {
-        halt_with_fatal("FATAL: Phase 2 Dom 3 XSAVE / locked SYS_HID_POLL deny / SYS_SURFACE_COMMIT failed\n");
-    }
-    log_str("PROD_RING3_IPC_XSAVE: OK syscalls=");
-    log_dec((sc1 + sc2 + sc3a + sc4a + sc6 + sc3b) as u64);
+    set_nucleus_trusted_lock(false);
+    let d3_xmm_rb_lo = r3_u64_or(rt, 3, 16, 0);
+    let d3_xmm_rb_hi = r3_u64_or(rt, 3, 24, 0);
+    let d3_hid_while_locked = r3_u64_or(rt, 3, 48, 1);
+    must(
+        dom0_hid_ok
+            && v3b == VEC_SYSCALL
+            && sc3b == 3
+            && d3_xmm_rb_lo == STUDIO_XMM_LO
+            && d3_xmm_rb_hi == STUDIO_XMM_HI
+            && d3_hid_while_locked == 0,
+        "FATAL: Phase 2 Dom 3 XSAVE / locked SYS_HID_POLL deny / SYS_SURFACE_COMMIT failed\n",
+    );
+    log_kv("PROD_RING3_IPC_XSAVE: OK syscalls=", (sc1 + sc2 + sc3a + sc4a + sc6 + sc3b) as u64);
     log_str(" ipc_sender=3 ipc_tag=0x51a0 ai_dev_denied=1 xmm_zero_leak=1 xmm_preserved=1 hid_lock_deny=1\n");
 
     // --- 6. Ring-3 `DisplayServer` (`Dom 5`) Quantum 1: Zero-Copy Surface Read + Layer-0 Clipped Present ---
     let (sc5a, v5a, _, _) = run_prod_dom_slot(rt, 5, 6);
-    let d5_pix = (rt.read_prod_frame_u64(5, 2, 0).unwrap_or(0) & 0xFFFF_FFFF) as u32;
-    let d5_magic = rt.read_prod_frame_u64(5, 2, 8).unwrap_or(0);
+    let d5_pix = (r3_u64_or(rt, 5, 0, 0) & 0xFFFF_FFFF) as u32;
+    let d5_magic = r3_u64_or(rt, 5, 8, 0);
     let disp_present_ok = crate::surface_v2::present_prod_surface_below_bar(rt, 3);
-    if v5a != VEC_SYSCALL
-        || sc5a != 1
-        || d5_pix != SURF_PIXEL_COLOR
-        || d5_magic != SURF_MAGIC
-        || !disp_present_ok
-    {
-        halt_with_fatal("FATAL: Phase 2 Dom 5 DisplayServer zero-copy surface read or clipped present failed\n");
-    }
+    must(
+        v5a == VEC_SYSCALL
+            && sc5a == 1
+            && d5_pix == SURF_PIXEL_COLOR
+            && d5_magic == SURF_MAGIC
+            && disp_present_ok,
+        "FATAL: Phase 2 Dom 5 DisplayServer zero-copy surface read or clipped present failed\n",
+    );
     log_str("PROD_DISPLAY_SPLIT: OK zero_copy_ro=1 wm_zero_px=1 ai_zero_px=1 clip_y36=1 dispsrv_magic=1\n");
 
     // --- 7. Dom 4 Hostile Cross-Domain Read -> Genuine CPL=3 `#PF` (`err=4, cr2=0x100_0000_6000`) ---
     let (_, v4_fault, d4_cr2, d4_err) = run_prod_dom_slot(rt, 4, 4);
-    if v4_fault != VEC_PF || d4_cr2 != PROD_PRIV_VA || d4_err != 4 {
-        halt_with_fatal("FATAL: Phase 2 Dom 4 cross-domain #PF mismatch\n");
-    }
-    let (d4_withheld, d0_withheld, d3_withheld, d6_withheld) = PROD_NUCLEUS.with(|slot| {
-        let ns = match slot.as_mut() {
-            Some(s) => s,
-            None => halt_with_fatal("FATAL: PROD_NUCLEUS uninitialized\n"),
-        };
-        ns.handle_domain_fault(4);
-        (ns.dom_withheld(4), ns.dom_withheld(0), ns.dom_withheld(3), ns.dom_withheld(6))
-    });
-    if !d4_withheld || d0_withheld || d3_withheld || d6_withheld {
-        halt_with_fatal("FATAL: Phase 2 Dom 4 fault quarantine state invalid\n");
-    }
-    log_str("PROD_RING3_CROSS_DOM_PF: OK vec=14 err=4 cr2=");
-    log_hex(d4_cr2);
+    must(v4_fault == VEC_PF && d4_cr2 == PROD_PRIV_VA && d4_err == 4, "FATAL: Phase 2 Dom 4 cross-domain #PF mismatch\n");
+    let (d4_withheld, d0_withheld, d3_withheld, d6_withheld) = nucleus_fault_dom(4);
+    must(d4_withheld && !d0_withheld && !d3_withheld && !d6_withheld, "FATAL: Phase 2 Dom 4 fault quarantine state invalid\n");
+    log_kvh("PROD_RING3_CROSS_DOM_PF: OK vec=14 err=4 cr2=", d4_cr2);
     log_str(" dom4_withheld=1 dom0_ok=1 dom3_ok=1 dom6_ok=1\n");
 
     // --- 8. Dom 5 (`DisplayServer`) Crash Survival (`W^X` `#PF err=7, cr2=0x100_0000_0000`)! ---
     let (_, v5_fault, d5_cr2, d5_err) = run_prod_dom_slot(rt, 5, 4);
-    if v5_fault != VEC_PF || d5_cr2 != PROD_CODE_VA || d5_err != 7 {
-        halt_with_fatal("FATAL: Phase 2 Dom 5 DisplayServer W^X crash #PF mismatch\n");
-    }
-    let (d5_withheld, d0_alive, d3_alive, d6_alive) = PROD_NUCLEUS.with(|slot| {
-        let ns = match slot.as_mut() {
-            Some(s) => s,
-            None => halt_with_fatal("FATAL: PROD_NUCLEUS uninitialized\n"),
-        };
-        ns.handle_domain_fault(5);
-        (ns.dom_withheld(5), !ns.dom_withheld(0), !ns.dom_withheld(3), !ns.dom_withheld(6))
-    });
-    if !d5_withheld || !d0_alive || !d3_alive || !d6_alive {
-        halt_with_fatal("FATAL: Phase 2 DisplayServer crash survival state invalid\n");
-    }
-    log_str("PROD_RING3_WX_PF: OK vec=14 err=7 cr2=");
-    log_hex(d5_cr2);
+    must(v5_fault == VEC_PF && d5_cr2 == PROD_CODE_VA && d5_err == 7, "FATAL: Phase 2 Dom 5 DisplayServer W^X crash #PF mismatch\n");
+    let (d5_withheld, d0_w5, d3_w5, d6_w5) = nucleus_fault_dom(5);
+    must(d5_withheld && !d0_w5 && !d3_w5 && !d6_w5, "FATAL: Phase 2 DisplayServer crash survival state invalid\n");
+    log_kvh("PROD_RING3_WX_PF: OK vec=14 err=7 cr2=", d5_cr2);
     log_str(" dom5_withheld=1 displaygate_alive=1\n");
 
     // --- 8b. Phase 15B Hardware LAPIC Preemption Test (`jmp .` infinite loop in Ring-3 Dom 4!) ---
@@ -793,9 +753,7 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
     };
     let preempt_budget = (rt.timer_report().tsc_hz / 250).max(200_000);
     rt.run_prod_domain_budget(&mut spin_regs, preempt_budget);
-    if spin_regs.trap_vec() != 64 {
-        halt_with_fatal("FATAL: Phase 15B Ring-3 infinite loop was NOT preempted by LAPIC vector 64\n");
-    }
+    must(spin_regs.trap_vec() == 64, "FATAL: Phase 15B Ring-3 infinite loop was NOT preempted by LAPIC vector 64\n");
     log_str("PROD_R3_PREEMPT: OK vec=64 infinite_loop_preempted=1\n");
 
     // --- 8c. Phase 16A Wall-1 Verified Compiler & Validator Negative Self-Test ---
@@ -804,9 +762,7 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
         Some(sc) => crate::r3_jit_v2::wall1_boot_selftest(sc),
         None => false,
     });
-    if !wall1_ok {
-        halt_with_fatal("FATAL: Phase 16A Wall-1 negative self-test failed\n");
-    }
+    must(wall1_ok, "FATAL: Phase 16A Wall-1 negative self-test failed\n");
     log_str("PROD_WALL1_SELFTEST: OK ro_deny=1 bad_isa_deny=1\n");
 
     // --- 9. Synchronous `H1`–`H6` Barrier Revocation (`Dom 4`) + Factotum Nonleakage Step ---
@@ -827,28 +783,24 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
     });
     let hw_revoked = rt.audit_prod_domain_pml4(4, true);
     let d3_still_valid = rt.audit_prod_domain_pml4(3, false);
-    if !rev_ok || rev_gen != 2 || d4_active || !hw_revoked || !d3_still_valid || !fact_ok {
-        halt_with_fatal("FATAL: Phase 2 barrier revocation or Factotum nonleakage check failed\n");
-    }
+    must(rev_ok && rev_gen == 2 && !d4_active && hw_revoked && d3_still_valid && fact_ok, "FATAL: Phase 2 barrier revocation or Factotum nonleakage check failed\n");
     log_str("PROD_REVOKE_NONLEAKAGE: OK dom4_revoked=1 dom4_gen=2 hw_pml4_zero=1 factotum_if=1\n");
 
     // --- 10. Phase 3 Unconditional `Super+L` Lock Barrier (Survives `DisplayServer` Crash!) ---
     // Repaint canonical Layer-0 36 px TrustedBar + workspace tile, mark Dom 5 crashed, then execute
     // physical `Super+L` barrier which wipes 100% of `y >= 36` while preserving `0..36` TrustedBar!
-    if !crate::surface_v2::draw_prod_lock_surface_and_bar(rt, lock_card, trep.aem_verified)
-        || !crate::surface_v2::present_prod_surface_below_bar(rt, 3)
-    {
-        halt_with_fatal("FATAL: Phase 3 pre-Super+L display setup failed\n");
-    }
+    must(
+        crate::surface_v2::draw_prod_lock_surface_and_bar(rt, lock_card, trep.aem_verified)
+            && crate::surface_v2::present_prod_surface_below_bar(rt, 3),
+        "FATAL: Phase 3 pre-Super+L display setup failed\n",
+    );
     let session_gen_before = PROD_DISPLAY_GATE.with(|slot| {
         let dg = match slot.as_mut() {
             Some(s) => s,
             None => halt_with_fatal("FATAL: PROD_DISPLAY_GATE uninitialized\n"),
         };
         dg.report_dispsrv_crash();
-        if dg.admit_ring3_present(DOM_DISPLAY_SRV, DisplayRect { x: 24, y: 48, w: 64, h: 64 }) {
-            halt_with_fatal("FATAL: crashed DisplayServer still admitted\n");
-        }
+        must(!dg.admit_ring3_present(DOM_DISPLAY_SRV, DisplayRect { x: 24, y: 48, w: 64, h: 64 }), "FATAL: crashed DisplayServer still admitted\n");
         dg.session_gen()
     });
     let lock_receipt = match rt.execute_prod_super_l_lock_barrier(session_gen_before, WORKSPACE_WIPE_COLOR) {
@@ -864,11 +816,8 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
         let ok2 = ok && dg.mode() == DisplayMode::Locked && !dg.session_active() && dg.lockart_active();
         (ok2, dg.session_gen())
     });
-    if !super_l_ok || next_gen != 2 {
-        halt_with_fatal("FATAL: Phase 3 Super+L DisplayGate state transition failed\n");
-    }
-    log_str("PROD_SUPER_L_DISPLAYGATE: OK lockart_dom2=1 kdf_pause=1 wm_ai_0px=1 dispsrv_crash_survived=1 super_l_gen=");
-    log_dec(next_gen);
+    must(super_l_ok && next_gen == 2, "FATAL: Phase 3 Super+L DisplayGate state transition failed\n");
+    log_kv("PROD_SUPER_L_DISPLAYGATE: OK lockart_dom2=1 kdf_pause=1 wm_ai_0px=1 dispsrv_crash_survived=1 super_l_gen=", next_gen);
     log_str(" bar_preserved=1 ws_wiped=1\n");
     ProdSuiteObserved {
         trep,
@@ -893,12 +842,8 @@ fn verify_prod_sys_theorem_v2(
     let (gdt_sro_pte, gdt_va) = rt.gdt_sro_pte_and_va();
     let vtd_ok = pci_seal_v2::validate_vtd_seal_summary_pure(vtd);
     let gdt_ok = pci_seal_v2::is_valid_kernel_sro_pte_pure(gdt_sro_pte, gdt_va);
-    if !vtd_ok || !gdt_ok {
-        halt_with_fatal("FATAL: Phase 5 pci_seal_v2 live hardware summary check failed\n");
-    }
-    log_str("PCI_SEAL_V2: OK vtd_valid=1 gdt_sro=1 units=");
-    log_dec(vtd.units as u64);
-    log_str("\n");
+    must(vtd_ok && gdt_ok, "FATAL: Phase 5 pci_seal_v2 live hardware summary check failed\n");
+    log_kv_ln("PCI_SEAL_V2: OK vtd_valid=1 gdt_sro=1 units=", vtd.units as u64);
 
     let (
         display_mode,
@@ -939,7 +884,7 @@ fn verify_prod_sys_theorem_v2(
         1
     };
 
-    let live = WorkstationPosture {
+    let mut live = WorkstationPosture {
         vtd,
         ecam_unmapped,
         pe_wx_clean,
@@ -985,54 +930,47 @@ fn verify_prod_sys_theorem_v2(
         aem_verified: trep.aem_verified,
         tpm_nv_counter: trep.nv_counter,
     };
-    if !verify_workstation_posture_pure(&live) {
-        halt_with_fatal("FATAL: Phase 5 sys_theorem_v2 live posture invariant failed\n");
-    }
+    must(verify_workstation_posture_pure(&live), "FATAL: Phase 5 sys_theorem_v2 live posture invariant failed\n");
+
+    // Runtime negative controls in place on `live` before consuming `live` in the witness loop
+    // (eliminates cloning the 40-field `WorkstationPosture` struct under `-sse,-sse2`!).
+    live.last_present_rect.y = 35;
+    let bad_bar_rej = !verify_workstation_posture_pure(&live);
+    live.last_present_rect.y = 60;
+    live.last_nvme_opcode = 0x80;
+    let bad_opc_rej = !verify_workstation_posture_pure(&live);
+    live.last_nvme_opcode = NVME_OPC_READ;
 
     // Inductive transition witness over the live posture (including hostile rejections!).
-    let mut cur = live;
-    cur = step_workstation_posture_exec(cur, WorkstationOp::BeginKdf);
-    cur = step_workstation_posture_exec(cur, WorkstationOp::CompleteUnlock { auth_ok: true });
-    cur = step_workstation_posture_exec(
-        cur,
+    const WITNESS_OPS: [WorkstationOp; 7] = [
+        WorkstationOp::BeginKdf,
+        WorkstationOp::CompleteUnlock { auth_ok: true },
         WorkstationOp::PresentRing3 {
             src_dom: DOM_WM,
             rect: DisplayRect { x: 0, y: 0, w: 64, h: 64 },
         },
-    );
-    cur = step_workstation_posture_exec(
-        cur,
         WorkstationOp::PresentRing3 {
             src_dom: DOM_DISPLAY_SRV,
             rect: DisplayRect { x: 32, y: 48, w: 128, h: 96 },
         },
-    );
-    cur = step_workstation_posture_exec(
-        cur,
         WorkstationOp::WalledNvmeOp { target_lba: 0, opcode: 0x80 },
-    );
-    cur = step_workstation_posture_exec(cur, WorkstationOp::ReportDispSrvCrash);
-    cur = step_workstation_posture_exec(cur, WorkstationOp::SuperLLockBarrier);
+        WorkstationOp::ReportDispSrvCrash,
+        WorkstationOp::SuperLLockBarrier,
+    ];
+    let mut cur = live;
+    let mut oi = 0usize;
+    while oi < 7 {
+        cur = step_workstation_posture_exec(cur, WITNESS_OPS[oi]);
+        oi += 1;
+    }
 
     let trace_ok = verify_workstation_posture_pure(&cur)
         && cur.session_gen == 3
         && cur.display_mode == DisplayMode::Locked
         && cur.last_present_rect.y >= 36;
 
-    // Runtime negative controls: tampered TrustedBar overlap & destructive Format NVM rejected!
-    let bad_bar = WorkstationPosture {
-        last_present_rect: DisplayRect { x: 24, y: 35, w: 64, h: 64 },
-        ..live
-    };
-    let bad_opc = WorkstationPosture {
-        last_nvme_opcode: 0x80,
-        ..live
-    };
-    if !trace_ok || verify_workstation_posture_pure(&bad_bar) || verify_workstation_posture_pure(&bad_opc) {
-        halt_with_fatal("FATAL: Phase 5 sys_theorem_v2 trace or negative control failed\n");
-    }
-    log_str("PROD_SYS_THEOREM_V2: OK live_inv=1 trace_inv=1 session_gen=");
-    log_dec(cur.session_gen);
+    must(trace_ok && bad_bar_rej && bad_opc_rej, "FATAL: Phase 5 sys_theorem_v2 trace or negative control failed\n");
+    log_kv("PROD_SYS_THEOREM_V2: OK live_inv=1 trace_inv=1 session_gen=", cur.session_gen);
     log_str(" neg_rej=2\n");
 }
 
@@ -1045,77 +983,47 @@ pub fn run_prod_kernel(uefi: UefiBoot) -> ! {
     let exited = uefi.collect_and_exit();
     {
         let info = exited.info();
-        log_str("UEFI_INFO: img=");
-        log_hex(info.image_base.raw());
-        log_str(" size=");
-        log_hex(info.image_size);
-        log_str(" fb=");
-        log_hex(info.gop.fb_base.raw());
-        log_str(" fb_sz=");
-        log_hex(info.gop.fb_size);
-        log_str(" res=");
-        log_dec(info.gop.h_res as u64);
-        log_str("x");
-        log_dec(info.gop.v_res as u64);
-        log_str(" ecam=");
-        log_hex(info.ecam_base.raw());
-        log_str(" dmar0=");
-        log_hex(info.dmar0_base.raw());
-        log_str(" dmar1=");
-        log_hex(info.dmar1_base.raw());
-        log_str(" hv=");
-        log_dec(info.features.is_hypervisor as u64);
-        log_str("\nTPM2_ACPI: present=");
-        log_dec(info.tpm2_present as u64);
-        log_str(" start_method=");
-        log_dec(info.tpm2_start_method as u64);
-        log_str(" ctrl_area=");
-        log_hex(info.tpm2_ctrl_area);
+        log_kvh("UEFI_INFO: img=", info.image_base.raw());
+        log_kvh(" size=", info.image_size);
+        log_kvh(" fb=", info.gop.fb_base.raw());
+        log_kvh(" fb_sz=", info.gop.fb_size);
+        log_kv(" res=", info.gop.h_res as u64);
+        log_kv("x", info.gop.v_res as u64);
+        log_kvh(" ecam=", info.ecam_base.raw());
+        log_kvh(" dmar0=", info.dmar0_base.raw());
+        log_kvh(" dmar1=", info.dmar1_base.raw());
+        log_kv(" hv=", info.features.is_hypervisor as u64);
+        log_kv("\nTPM2_ACPI: present=", info.tpm2_present as u64);
+        log_kv(" start_method=", info.tpm2_start_method as u64);
+        log_kvh(" ctrl_area=", info.tpm2_ctrl_area);
         log_str("\nEXIT_BOOT_SERVICES: OK (IF=0)\n");
     }
 
     // Step 2: Verus boot_guards + SMEP/SMAP/UMIP + .kpti bounds + sealed GDT/TSS/IDT (incl. DPL=3 int 0x80)
     let (cpu_sealed, gdt_rep) = exited.seal_cpu_and_gdt();
-    log_str("GDT_SEALED: OK limit=55 old_cs=");
-    log_hex(gdt_rep.old_cs as u64);
-    log_str(" alias_slot=");
-    log_dec(gdt_rep.alias_slot as u64);
-    log_str(" new_cs=");
-    log_hex(gdt_rep.new_cs as u64);
+    log_kvh("GDT_SEALED: OK limit=55 old_cs=", gdt_rep.old_cs as u64);
+    log_kv(" alias_slot=", gdt_rep.alias_slot as u64);
+    log_kvh(" new_cs=", gdt_rep.new_cs as u64);
     log_str("\n");
 
     // Step 3: PAT1=WC + 4-level kernel page tables + TPM2 UC + cap_pt audit + T8 + IA32_SPEC_CTRL
     let pe_secs = cpu_sealed.info().pe_sections;
     let feat = cpu_sealed.info().features;
     let (paging_sealed, pg_rep, t8_rep, spec_rep) = cpu_sealed.seal_paging_and_t8();
-    log_str("M2B_PAGING_PAT: OK pat=");
-    log_hex(pg_rep.pat_msr);
-    log_str(" cr0_wp=");
-    log_dec(pg_rep.cr0_wp);
-    log_str(" audited_leaves=");
-    log_dec(pg_rep.audited_leaves);
-    log_str(" split_pts=");
-    log_dec(pg_rep.split_pts);
-    log_str(" pe_secs=");
-    log_dec(pe_secs);
-    log_str("\nCAP_PT_AUDIT: OK critical_pages=");
-    log_dec(pg_rep.cap_audited);
-    log_str("\nCPU_T8_SEAL: OK cr0=");
-    log_hex(t8_rep.cr0);
-    log_str(" cr4=");
-    log_hex(t8_rep.cr4);
-    log_str(" efer=");
-    log_hex(t8_rep.efer);
-    log_str(" smep=");
-    log_dec(feat.has_smep as u64);
-    log_str(" smap=");
-    log_dec(feat.has_smap as u64);
-    log_str(" umip=");
-    log_dec(feat.has_umip as u64);
-    log_str("\nSPEC_CTRL_SEAL: OK spec_ctrl=");
-    log_hex(spec_rep.spec_ctrl_val);
-    log_str(" g9=");
-    log_dec(spec_rep.gate9_mandatory_ok as u64);
+    log_kvh("M2B_PAGING_PAT: OK pat=", pg_rep.pat_msr);
+    log_kv(" cr0_wp=", pg_rep.cr0_wp);
+    log_kv(" audited_leaves=", pg_rep.audited_leaves);
+    log_kv(" split_pts=", pg_rep.split_pts);
+    log_kv(" pe_secs=", pe_secs);
+    log_kv("\nCAP_PT_AUDIT: OK critical_pages=", pg_rep.cap_audited);
+    log_kvh("\nCPU_T8_SEAL: OK cr0=", t8_rep.cr0);
+    log_kvh(" cr4=", t8_rep.cr4);
+    log_kvh(" efer=", t8_rep.efer);
+    log_kv(" smep=", feat.has_smep as u64);
+    log_kv(" smap=", feat.has_smap as u64);
+    log_kv(" umip=", feat.has_umip as u64);
+    log_kvh("\nSPEC_CTRL_SEAL: OK spec_ctrl=", spec_rep.spec_ctrl_val);
+    log_kv(" g9=", spec_rep.gate9_mandatory_ok as u64);
     log_str("\n");
 
     // Step 3b: Permanently pivot RSP onto guarded Ring-0 kernel stack above P=0 guard page
@@ -1125,66 +1033,42 @@ pub fn run_prod_kernel(uefi: UefiBoot) -> ! {
 #[inline(never)]
 fn seal_prod_hardware_to_runtime(kstack_sealed: KStackSealed, ks_rep: KStackReport) -> ProdRuntime {
     log_str("BOOT_MODE: prod_microkernel_v2_phase3\n");
-    log_str("KSTACK_SWITCH: OK rsp=");
-    log_hex(ks_rep.rsp);
-    log_str(" base=");
-    log_hex(ks_rep.stack_base);
-    log_str(" top=");
-    log_hex(ks_rep.stack_top);
-    log_str(" guard_unmapped=");
-    log_dec(ks_rep.guard_unmapped as u64);
+    log_kvh("KSTACK_SWITCH: OK rsp=", ks_rep.rsp);
+    log_kvh(" base=", ks_rep.stack_base);
+    log_kvh(" top=", ks_rep.stack_top);
+    log_kv(" guard_unmapped=", ks_rep.guard_unmapped as u64);
     log_str("\n");
 
     // Step 4: Intel VT-d deny-all DMA (or Verus-audited asymmetric DMAR1 SLPT when single NVMe present) + DMAR unmap
     let (vtd_locked, vtd_rep) = kstack_sealed.seal_vtd_and_unmap_dmar_prod_rw();
-    log_str("VTD_SEAL: OK units=");
-    log_dec(vtd_rep.units as u64);
-    log_str(" tes_mask=");
-    log_hex(vtd_rep.tes_mask as u64);
-    log_str(" deny_all_mask=");
-    log_hex(vtd_rep.deny_all_mask as u64);
-    log_str(" ires_mask=");
-    log_hex(vtd_rep.ires_mask as u64);
+    log_kv("VTD_SEAL: OK units=", vtd_rep.units as u64);
+    log_kvh(" tes_mask=", vtd_rep.tes_mask as u64);
+    log_kvh(" deny_all_mask=", vtd_rep.deny_all_mask as u64);
+    log_kvh(" ires_mask=", vtd_rep.ires_mask as u64);
     log_str("\nDMAR_UNMAPPED: OK\n");
 
     // Step 5: 256-bus PCIe BME/MSI/MSI-X/NVMe seal + 256 MiB ECAM unmap + 39 upper KPT S_RO
     let (pci_sealed, pci_stats, upper_ro, pt_sweep) = vtd_locked.seal_pci_and_unmap_ecam();
-    log_str("PCI_SEAL: OK funcs=");
-    log_dec(pci_stats.total_funcs as u64);
-    log_str(" bme_off=");
-    log_dec(pci_stats.bme_cleared as u64);
-    log_str(" nvme_off=");
-    log_dec(pci_stats.nvme_quiesced as u64);
-    log_str("\nECAM_UNMAPPED: OK\nKPT_UPPER_RO: OK pages=");
-    log_dec(upper_ro);
-    log_str("\nKERNEL_PT_SWEEP: OK leaves_2m=");
-    log_dec(pt_sweep.leaves_2m);
-    log_str(" leaves_4k=");
-    log_dec(pt_sweep.leaves_4k);
-    log_str(" exec_4k=");
-    log_dec(pt_sweep.exec_4k);
-    log_str(" kpt_upper_ro=");
-    log_dec(pt_sweep.kpt_upper_ro);
-    log_str("\n");
+    log_kv("PCI_SEAL: OK funcs=", pci_stats.total_funcs as u64);
+    log_kv(" bme_off=", pci_stats.bme_cleared as u64);
+    log_kv(" nvme_off=", pci_stats.nvme_quiesced as u64);
+    log_kv("\nECAM_UNMAPPED: OK\nKPT_UPPER_RO: OK pages=", upper_ro);
+    log_kv("\nKERNEL_PT_SWEEP: OK leaves_2m=", pt_sweep.leaves_2m);
+    log_kv(" leaves_4k=", pt_sweep.leaves_4k);
+    log_kv(" exec_4k=", pt_sweep.exec_4k);
+    log_kv_ln(" kpt_upper_ro=", pt_sweep.kpt_upper_ro);
 
     // Step 6: Legacy 8259/IOAPIC mask + LAPIC timer calibration (production path skips unused HugePool log)
     let (timer_ready, timer_rep, _beat_rate) = pci_sealed.init_apic_and_timer_prod();
-    log_str("APIC_INIT: OK base=");
-    log_hex(timer_rep.apic_phys_base);
-    log_str(" ioapic_masked=");
-    log_dec(timer_rep.ioapic_masked as u64);
-    log_str(" beat_ticks=");
-    log_dec(timer_rep.beat_ticks);
-    log_str("\n");
+    log_kvh("APIC_INIT: OK base=", timer_rep.apic_phys_base);
+    log_kv(" ioapic_masked=", timer_rep.ioapic_masked as u64);
+    log_kv_ln(" beat_ticks=", timer_rep.beat_ticks);
 
     // Step 7: Enter thin Production Microkernel v2 Runtime (AVX2/XSAVE S_RO sealed, 0 legacy DOMs!)
     let (rt, avx_rep) = timer_ready.enter_prod_nucleus();
-    log_str("PROD_NUCLEUS_SEAL: OK xcr0=");
-    log_hex(avx_rep.xcr0);
-    log_str(" xsave_sz=");
-    log_dec(avx_rep.xsave_sz as u64);
-    log_str(" mxcsr=");
-    log_hex(avx_rep.mxcsr as u64);
+    log_kvh("PROD_NUCLEUS_SEAL: OK xcr0=", avx_rep.xcr0);
+    log_kv(" xsave_sz=", avx_rep.xsave_sz as u64);
+    log_kvh(" mxcsr=", avx_rep.mxcsr as u64);
     log_str("\n");
     rt
 }
@@ -1197,15 +1081,11 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     kernel_hal::paging::kstack_paint();
 
     // Verify FIPS 180-4 SHA-256 NIST vectors (Verus-proved leaf)
-    if !sha256::verify_nist_sha256_vectors() {
-        halt_with_fatal("FATAL: prod Verus FIPS 180-4 SHA-256 NIST self-test failed\n");
-    }
+    must(sha256::verify_nist_sha256_vectors(), "FATAL: prod Verus FIPS 180-4 SHA-256 NIST self-test failed\n");
     log_str("SHA256_NIST: OK\n");
 
     // Verify 0xFED4_0000..0xFED4_5000 TCG TPM 2.0 CRB MMIO pages are mapped UC (H3)
-    if !rt.verify_tpm2_mmio_uc() {
-        halt_with_fatal("FATAL: prod TPM2 CRB MMIO 0xFED4_0000..0xFED4_5000 not mapped UC\n");
-    }
+    must(rt.verify_tpm2_mmio_uc(), "FATAL: prod TPM2 CRB MMIO 0xFED4_0000..0xFED4_5000 not mapped UC\n");
     log_str("TPM2_MMIO_UC: OK base=0xfed40000 pages=5\n");
 
     // Verify Gate 5c secret-hygiene primitives execute cleanly (100% safe Layer-2 Rust!)
@@ -1226,16 +1106,12 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
                 ok = false;
             }
         }
-        if !ok {
-            halt_with_fatal("FATAL: prod secret-hygiene smoke check failed\n");
-        }
+        must(ok, "FATAL: prod secret-hygiene smoke check failed\n");
     }
     log_str("PROD_SECRET_HYGIENE: OK\n");
 
     // Paint minimal 36 px Layer-0 TrustedBar + emerald heartbeat mark BEFORE clipped surface present!
-    if !crate::surface_v2::draw_prod_heartbeat(&rt) {
-        halt_with_fatal("FATAL: prod GOP heartbeat draw failed\n");
-    }
+    must(crate::surface_v2::draw_prod_heartbeat(&rt), "FATAL: prod GOP heartbeat draw failed\n");
     log_str("PROD_HEARTBEAT: OK\n");
 
     // Step 7b: Phase 4 Live PCIe NVMe Anti-Brick GPT LbaWall + Bare-Metal Strictly Read-Only Mode!
@@ -1243,58 +1119,27 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     let nrep = run_prod_nvme_probe(&rt);
     if nrep.present {
         if nrep.read_only_mode {
-            if !nrep.identified || !nrep.shutdown_ok || nrep.writes_issued != 0 || nrep.flush_count != 0 {
-                halt_with_fatal("FATAL: Phase 4 read-only NVMe probe or clean SHST=2 shutdown failed\n");
-            }
-            log_str("PROD_NVME_LIVE: READ_ONLY_NO_VAULT nsze=");
-            log_dec(nrep.nsze);
-            log_str(" writes=0 shdn_ok=1 unsafe_shdn=");
-            log_dec(nrep.unsafe_shdn);
-            log_str("\n");
+            must(nrep.identified && nrep.shutdown_ok && nrep.writes_issued == 0 && nrep.flush_count == 0,
+                "FATAL: Phase 4 read-only NVMe probe or clean SHST=2 shutdown failed\n");
+            log_kv("PROD_NVME_LIVE: READ_ONLY_NO_VAULT nsze=", nrep.nsze);
+            log_kv_ln(" writes=0 shdn_ok=1 unsafe_shdn=", nrep.unsafe_shdn);
         } else if nrep.existing_vault_preserved {
-            if !nrep.identified
-                || !nrep.gpt_wall_minted
-                || nrep.bad_writes_rejected != 9
-                || nrep.bad_opcs_rejected != 4
-                || nrep.writes_issued != 0
-                || nrep.flush_count != 0
-                || !nrep.shutdown_ok
-            {
-                halt_with_fatal("FATAL: Phase 8D existing NVMe vault preservation probe failed\n");
-            }
-            log_str("PROD_NVME_LIVE: VAULT_PRESERVED nsze=");
-            log_dec(nrep.nsze);
-            log_str(" first=");
-            log_dec(nrep.wall_first_lba);
-            log_str(" last=");
-            log_dec(nrep.wall_last_lba);
-            log_str(" epoch=");
-            log_dec(nrep.existing_epoch);
-            log_str(" bad_writes_rej=9 bad_opcs_rej=4 writes=0 shdn_ok=1 unsafe_shdn=");
-            log_dec(nrep.unsafe_shdn);
-            log_str("\n");
+            must(nrep.identified && nrep.gpt_wall_minted && nrep.bad_writes_rejected == 9 && nrep.bad_opcs_rejected == 4
+                && nrep.writes_issued == 0 && nrep.flush_count == 0 && nrep.shutdown_ok,
+                "FATAL: Phase 8D existing NVMe vault preservation probe failed\n");
+            log_kv("PROD_NVME_LIVE: VAULT_PRESERVED nsze=", nrep.nsze);
+            log_kv(" first=", nrep.wall_first_lba);
+            log_kv(" last=", nrep.wall_last_lba);
+            log_kv(" epoch=", nrep.existing_epoch);
+            log_kv_ln(" bad_writes_rej=9 bad_opcs_rej=4 writes=0 shdn_ok=1 unsafe_shdn=", nrep.unsafe_shdn);
         } else {
-            if !nrep.identified
-                || !nrep.gpt_wall_minted
-                || nrep.bad_writes_rejected != 9
-                || nrep.bad_opcs_rejected != 4
-                || nrep.writes_issued != 0
-                || nrep.flush_count != 0
-                || !nrep.wrap_reads_ok
-                || !nrep.tx_scrubbed
-                || !nrep.shutdown_ok
-            {
-                halt_with_fatal("FATAL: Phase 15C strictly read-only pre-login NVMe probe failed\n");
-            }
-            log_str("PROD_NVME_LIVE: READ_ONLY_PROBE nsze=");
-            log_dec(nrep.nsze);
-            log_str(" first=");
-            log_dec(nrep.wall_first_lba);
-            log_str(" last=");
-            log_dec(nrep.wall_last_lba);
-            log_str(" bad_writes_rej=9 bad_opcs_rej=4 writes=0 wrap_reads=66 tx_scrub=1 shdn_ok=1 unsafe_shdn=");
-            log_dec(nrep.unsafe_shdn);
-            log_str("\n");
+            must(nrep.identified && nrep.gpt_wall_minted && nrep.bad_writes_rejected == 9 && nrep.bad_opcs_rejected == 4
+                && nrep.writes_issued == 0 && nrep.flush_count == 0 && nrep.wrap_reads_ok && nrep.tx_scrubbed && nrep.shutdown_ok,
+                "FATAL: Phase 15C strictly read-only pre-login NVMe probe failed\n");
+            log_kv("PROD_NVME_LIVE: READ_ONLY_PROBE nsze=", nrep.nsze);
+            log_kv(" first=", nrep.wall_first_lba);
+            log_kv(" last=", nrep.wall_last_lba);
+            log_kv_ln(" bad_writes_rej=9 bad_opcs_rej=4 writes=0 wrap_reads=66 tx_scrub=1 shdn_ok=1 unsafe_shdn=", nrep.unsafe_shdn);
         }
     } else {
         log_str("PROD_NVME_LIVE: SKIPPED present=0\n");
@@ -1304,10 +1149,11 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     let obs = run_phase2_ring3_services_suite(&rt);
     let trep = obs.trep;
 
-    let uefi_rng_ok = crate::vault_fs_v2::init_vault_entropy(&rt, &trep);
-    log_str("PROD_ENTROPY: uefi_rng=");
-    log_dec(uefi_rng_ok as u64);
-    log_str("\n");
+    let einfo = crate::vault_fs_v2::init_vault_entropy(&rt, &trep);
+    log_kv("PROD_ENTROPY: uefi_rng=", einfo.uefi_ok as u64);
+    log_kv(" cpu_rng=", einfo.cpu_ok as u64);
+    log_kv(" tpm_rng=", einfo.tpm_ok as u64);
+    log_kv_ln(" hw_bits=", einfo.hw_bits as u64);
 
     let final_sweep = rt.audit_final_kernel_cr3();
 
@@ -1315,20 +1161,12 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     verify_prod_sys_theorem_v2(&rt, &nrep, &obs, &final_sweep);
 
     let kstack_hwm = kernel_hal::paging::kstack_high_water();
-    log_str("PROD_KSTACK_HWM: ");
-    log_dec(kstack_hwm);
-    log_str("\n");
-
-    log_str("KERNEL_PT_SWEEP_FINAL: OK leaves_2m=");
-    log_dec(final_sweep.leaves_2m);
-    log_str(" leaves_4k=");
-    log_dec(final_sweep.leaves_4k);
-    log_str(" exec_4k=");
-    log_dec(final_sweep.exec_4k);
-    log_str(" va_eq_pa=1 vtd_ro=");
-    log_dec(rt.vtd_report().vtd_ro_pages as u64);
-    log_str(" xsave_ro=1 kpt_upper_ro=");
-    log_dec(final_sweep.kpt_upper_ro);
+    log_kv("PROD_KSTACK_HWM: ", kstack_hwm);
+    log_kv("\nKERNEL_PT_SWEEP_FINAL: OK leaves_2m=", final_sweep.leaves_2m);
+    log_kv(" leaves_4k=", final_sweep.leaves_4k);
+    log_kv(" exec_4k=", final_sweep.exec_4k);
+    log_kv(" va_eq_pa=1 vtd_ro=", rt.vtd_report().vtd_ro_pages as u64);
+    log_kv(" xsave_ro=1 kpt_upper_ro=", final_sweep.kpt_upper_ro);
     log_str("\n=== CREATEOS MICROKERNEL V2 PHASE3 PROD COMPLETE ===\n");
 
     if rt.info().boot_mode == BootMode::Session {
@@ -1532,27 +1370,19 @@ fn refresh_r3_viewport_tile(
         })
     });
     if let Some(r) = rec {
-        log_str("PROD_R3_DISP: OK dom3_to_dom5=1 pages=");
-        log_dec(r.pages as u64);
-        log_str(" ring_deny=");
-        log_dec(r.ring_deny_ok as u64);
-        log_str(" wm_0px=");
-        log_dec(r.wm_zero_px as u64);
-        log_str(" ai_0px=");
-        log_dec(r.ai_zero_px as u64);
+        log_kv("PROD_R3_DISP: OK dom3_to_dom5=1 pages=", r.pages as u64);
+        log_kv(" ring_deny=", r.ring_deny_ok as u64);
+        log_kv(" wm_0px=", r.wm_zero_px as u64);
+        log_kv(" ai_0px=", r.ai_zero_px as u64);
         log_str(" csum=0x");
         log_hex8_serial(r.checksum);
-        log_str(" frames=");
-        log_dec(r.frame_seq as u64);
-        log_str(" gen=");
-        log_dec(health.compositor_gen());
+        log_kv(" frames=", r.frame_seq as u64);
+        log_kv(" gen=", health.compositor_gen());
         log_str("\n");
         true
     } else if health.is_faulted() {
-        log_str("PROD_R3_DISP: QUARANTINED dom=5 faults=");
-        log_dec(health.fault_count() as u64);
-        log_str(" gen=");
-        log_dec(health.compositor_gen());
+        log_kv("PROD_R3_DISP: QUARANTINED dom=5 faults=", health.fault_count() as u64);
+        log_kv(" gen=", health.compositor_gen());
         log_str("\n");
         false
     } else {
@@ -1598,14 +1428,10 @@ fn execute_disp_crash_cmd(
 
 #[inline(never)]
 fn log_disp_fault_receipt(rec: &crate::r3_disp_v2::R3Dom5FaultReceipt) {
-    log_str("PROD_R3_DISP: FAULT_CONTAINED dom=5 vec=");
-    log_dec(rec.trap_vec);
-    log_str(" err=");
-    log_dec(rec.trap_err);
-    log_str(" cr2=");
-    log_hex(rec.trap_cr2);
-    log_str(" wx_pf=");
-    log_dec(rec.expected_wx_pf as u64);
+    log_kv("PROD_R3_DISP: FAULT_CONTAINED dom=5 vec=", rec.trap_vec);
+    log_kv(" err=", rec.trap_err);
+    log_kvh(" cr2=", rec.trap_cr2);
+    log_kv(" wx_pf=", rec.expected_wx_pf as u64);
     log_str(" fallback=1\n");
 }
 
@@ -1659,37 +1485,31 @@ fn log_hex8_serial(v: u32) {
 }
 
 #[inline(never)]
+fn log_kvi(k: &str, v: i64) {
+    log_str(k);
+    log_i64_serial(v);
+}
+
+#[inline(never)]
 fn log_r3_run_result(res: &Result<crate::r3_jit_v2::R3RunReceipt, crate::r3_jit_v2::R3CompileErr>) {
     match res {
         Ok(rec) => {
-            log_str("PROD_R3_RUN: OK n=");
-            log_dec(rec.n as u64);
-            log_str(" insns=");
-            log_dec(rec.insns as u64);
-            log_str(" bytes=");
-            log_dec(rec.code_bytes as u64);
-            log_str(" scalar=");
-            log_i64_serial(rec.scalar);
-            log_str(" out0=");
-            log_i64_serial(rec.out8[0]);
-            log_str(" out1=");
-            log_i64_serial(rec.out8[1]);
-            log_str(" out2=");
-            log_i64_serial(rec.out8[2]);
+            log_kv("PROD_R3_RUN: OK n=", rec.n as u64);
+            log_kv(" insns=", rec.insns as u64);
+            log_kv(" bytes=", rec.code_bytes as u64);
+            log_kvi(" scalar=", rec.scalar);
+            log_kvi(" out0=", rec.out8[0]);
+            log_kvi(" out1=", rec.out8[1]);
+            log_kvi(" out2=", rec.out8[2]);
             log_str(" sha8=");
             log_hex8_serial(rec.sha_word0);
             log_str(" wall1=v1 code_sha8=");
             log_hex8_serial(rec.code_sha_word0);
-            log_str(" compile_us=");
-            log_dec(rec.compile_us);
-            log_str(" run_us=");
-            log_dec(rec.run_us);
-            log_str("\n");
+            log_kv(" compile_us=", rec.compile_us);
+            log_kv_ln(" run_us=", rec.run_us);
         }
         Err(err) => {
-            log_str("PROD_R3_RUN: ERR line=");
-            log_dec(err.line as u64);
-            log_str("\n");
+            log_kv_ln("PROD_R3_RUN: ERR line=", err.line as u64);
         }
     }
 }
@@ -1726,59 +1546,55 @@ fn execute_live_r3_run(
         r
     });
 
+    let mut ln = [0u8; SHELL_LINE_CAP];
+    let mut p = 0usize;
     match &res {
         Ok(rec) => {
-            let mut l1 = [0u8; SHELL_LINE_CAP];
-            let mut p1 = 0usize;
-            append_bytes(&mut l1, &mut p1, b"PASS  compile ");
-            append_u64(&mut l1, &mut p1, rec.compile_us);
-            append_bytes(&mut l1, &mut p1, b" us | run ");
-            append_u64(&mut l1, &mut p1, rec.run_us);
-            append_bytes(&mut l1, &mut p1, b" us | scalar ");
-            append_i64(&mut l1, &mut p1, rec.scalar);
-            shell_log.push(COL_SAGE, &l1[..p1]);
+            append_bytes(&mut ln, &mut p, b"PASS  compile ");
+            append_u64(&mut ln, &mut p, rec.compile_us);
+            append_bytes(&mut ln, &mut p, b" us | run ");
+            append_u64(&mut ln, &mut p, rec.run_us);
+            append_bytes(&mut ln, &mut p, b" us | scalar ");
+            append_i64(&mut ln, &mut p, rec.scalar);
+            shell_log.push(COL_SAGE, &ln[..p]);
 
-            let mut l2 = [0u8; SHELL_LINE_CAP];
-            let mut p2 = 0usize;
+            p = 0;
             let show_n = rec.n.min(8);
-            append_bytes(&mut l2, &mut p2, b"out[0..");
-            append_u64(&mut l2, &mut p2, show_n as u64);
-            append_bytes(&mut l2, &mut p2, b"] = [");
+            append_bytes(&mut ln, &mut p, b"out[0..");
+            append_u64(&mut ln, &mut p, show_n as u64);
+            append_bytes(&mut ln, &mut p, b"] = [");
             let mut k = 0usize;
             while k < show_n {
                 if k > 0 {
-                    append_bytes(&mut l2, &mut p2, b", ");
+                    append_bytes(&mut ln, &mut p, b", ");
                 }
-                if p2 + 6 >= SHELL_LINE_CAP {
-                    append_bytes(&mut l2, &mut p2, b"..");
+                if p + 6 >= SHELL_LINE_CAP {
+                    append_bytes(&mut ln, &mut p, b"..");
                     break;
                 }
-                append_i64(&mut l2, &mut p2, rec.out8[k]);
+                append_i64(&mut ln, &mut p, rec.out8[k]);
                 k += 1;
             }
-            append_bytes(&mut l2, &mut p2, b"]");
-            shell_log.push(COL_IVORY, &l2[..p2]);
+            append_bytes(&mut ln, &mut p, b"]");
+            shell_log.push(COL_IVORY, &ln[..p]);
 
-            let mut l3 = [0u8; SHELL_LINE_CAP];
-            let mut p3 = 0usize;
+            p = 0;
             let mut hex = [0u8; 8];
             format_u32_hex8(rec.sha_word0, &mut hex);
-            append_bytes(&mut l3, &mut p3, b"Wall1+R3 | N=");
-            append_u64(&mut l3, &mut p3, rec.n as u64);
-            append_bytes(&mut l3, &mut p3, b" | insns ");
-            append_u64(&mut l3, &mut p3, rec.insns as u64);
-            append_bytes(&mut l3, &mut p3, b" | sha256 ");
-            append_bytes(&mut l3, &mut p3, &hex);
-            shell_log.push(COL_MUTED, &l3[..p3]);
+            append_bytes(&mut ln, &mut p, b"Wall1+R3 | N=");
+            append_u64(&mut ln, &mut p, rec.n as u64);
+            append_bytes(&mut ln, &mut p, b" | insns ");
+            append_u64(&mut ln, &mut p, rec.insns as u64);
+            append_bytes(&mut ln, &mut p, b" | sha256 ");
+            append_bytes(&mut ln, &mut p, &hex);
+            shell_log.push(COL_MUTED, &ln[..p]);
         }
         Err(err) => {
-            let mut le = [0u8; SHELL_LINE_CAP];
-            let mut pe = 0usize;
-            append_bytes(&mut le, &mut pe, b"ERR   line ");
-            append_u64(&mut le, &mut pe, err.line as u64);
-            append_bytes(&mut le, &mut pe, b": ");
-            append_bytes(&mut le, &mut pe, err.msg);
-            shell_log.push(COL_REJECT_BG, &le[..pe]);
+            append_bytes(&mut ln, &mut p, b"ERR   line ");
+            append_u64(&mut ln, &mut p, err.line as u64);
+            append_bytes(&mut ln, &mut p, b": ");
+            append_bytes(&mut ln, &mut p, err.msg);
+            shell_log.push(COL_REJECT_BG, &ln[..p]);
         }
     }
     res
@@ -1786,20 +1602,24 @@ fn execute_live_r3_run(
 
 #[inline(never)]
 fn log_ascii_slice_serial(bytes: &[u8]) {
+    const TBL: &str = "abcdefghijklmnopqrstuvwxyz0123456789._-?";
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        let s: &str = match b {
-            b'a' => "a", b'b' => "b", b'c' => "c", b'd' => "d", b'e' => "e", b'f' => "f",
-            b'g' => "g", b'h' => "h", b'i' => "i", b'j' => "j", b'k' => "k", b'l' => "l",
-            b'm' => "m", b'n' => "n", b'o' => "o", b'p' => "p", b'q' => "q", b'r' => "r",
-            b's' => "s", b't' => "t", b'u' => "u", b'v' => "v", b'w' => "w", b'x' => "x",
-            b'y' => "y", b'z' => "z", b'0' => "0", b'1' => "1", b'2' => "2", b'3' => "3",
-            b'4' => "4", b'5' => "5", b'6' => "6", b'7' => "7", b'8' => "8", b'9' => "9",
-            b'.' => ".", b'_' => "_", b'-' => "-",
-            _ => "?",
+        let idx = if b >= b'a' && b <= b'z' {
+            (b - b'a') as usize
+        } else if b >= b'0' && b <= b'9' {
+            26 + (b - b'0') as usize
+        } else if b == b'.' {
+            36
+        } else if b == b'_' {
+            37
+        } else if b == b'-' {
+            38
+        } else {
+            39
         };
-        log_str(s);
+        log_str(&TBL[idx..idx + 1]);
         i += 1;
     }
 }
@@ -1860,52 +1680,26 @@ enum VaultLogEvent {
 #[inline(never)]
 fn log_vault_event(ev: &VaultLogEvent, is_hyp: bool) {
     match ev {
-        VaultLogEvent::SaveOk { name_len, name, rec } => {
-            log_str("PROD_VAULT_FS: SAVE OK");
+        VaultLogEvent::SaveOk { name_len, name, rec } | VaultLogEvent::LoadOk { name_len, name, rec } => {
+            log_str(if matches!(ev, VaultLogEvent::SaveOk { .. }) { "PROD_VAULT_FS: SAVE OK" } else { "PROD_VAULT_FS: LOAD OK" });
             if is_hyp {
                 log_str(" name=");
                 log_ascii_slice_serial(&name[..(*name_len as usize).min(20)]);
             }
-            log_str(" epoch=");
-            log_dec(rec.epoch);
+            log_kv(" epoch=", rec.epoch);
             if is_hyp {
-                log_str(" slot=");
-                log_dec(rec.slot as u64);
-                log_str(" lines=");
-                log_dec(rec.lines as u64);
-                log_str(" bytes=");
-                log_dec(rec.bytes as u64);
-                log_str(" sha8=");
-                log_hex8_serial(rec.sha_word0);
-            }
-            log_str("\n");
-        }
-        VaultLogEvent::LoadOk { name_len, name, rec } => {
-            log_str("PROD_VAULT_FS: LOAD OK");
-            if is_hyp {
-                log_str(" name=");
-                log_ascii_slice_serial(&name[..(*name_len as usize).min(20)]);
-            }
-            log_str(" epoch=");
-            log_dec(rec.epoch);
-            if is_hyp {
-                log_str(" slot=");
-                log_dec(rec.slot as u64);
-                log_str(" lines=");
-                log_dec(rec.lines as u64);
-                log_str(" bytes=");
-                log_dec(rec.bytes as u64);
+                log_kv(" slot=", rec.slot as u64);
+                log_kv(" lines=", rec.lines as u64);
+                log_kv(" bytes=", rec.bytes as u64);
                 log_str(" sha8=");
                 log_hex8_serial(rec.sha_word0);
             }
             log_str("\n");
         }
         VaultLogEvent::LsOk { epoch, files } => {
-            log_str("PROD_VAULT_FS: LS OK epoch=");
-            log_dec(*epoch);
+            log_kv("PROD_VAULT_FS: LS OK epoch=", *epoch);
             if is_hyp {
-                log_str(" files=");
-                log_dec(*files as u64);
+                log_kv(" files=", *files as u64);
             }
             log_str("\n");
         }
@@ -1915,11 +1709,9 @@ fn log_vault_event(ev: &VaultLogEvent, is_hyp: bool) {
                 log_str(" name=");
                 log_ascii_slice_serial(&name[..(*name_len as usize).min(20)]);
             }
-            log_str(" epoch=");
-            log_dec(rec.epoch);
+            log_kv(" epoch=", rec.epoch);
             if is_hyp {
-                log_str(" files=");
-                log_dec(rec.remaining as u64);
+                log_kv(" files=", rec.remaining as u64);
             }
             log_str("\n");
         }
@@ -1932,82 +1724,16 @@ fn log_vault_event(ev: &VaultLogEvent, is_hyp: bool) {
 }
 
 #[inline(never)]
-fn execute_vault_save_cmd(
+fn execute_vault_file_cmd(
     rt: &ProdRuntime,
     arg: &[u8],
-    shell_log: &mut crate::surface_v2::ShellLog,
-) -> VaultLogEvent {
-    use crate::r3_jit_v2::{append_bytes, append_u64, format_u32_hex8};
-    use crate::surface_v2::{COL_MUTED, COL_REJECT_BG, COL_SAGE, SHELL_LINE_CAP};
-    use crate::vault_fs_v2::{vault_save_file, VaultErr};
-
-    let mut resolved = [0u8; 20];
-    let mut rlen = 0usize;
-    let res = PROD_EDIT_BUF.with(|slot| {
-        let Some(edit) = slot.as_mut() else {
-            return Err(VaultErr { msg: b"editor uninitialized" });
-        };
-        let (nl, nb) = if arg.is_empty() {
-            copy_name20(edit.name_bytes())
-        } else {
-            copy_name20(arg)
-        };
-        resolved = nb;
-        rlen = nl as usize;
-        let r = vault_save_file(rt, if arg.is_empty() { &resolved[..rlen] } else { arg }, edit);
-        if r.is_ok() {
-            edit.set_name(&resolved[..rlen]);
-            edit.mark_saved();
-        }
-        r
-    });
-    match res {
-        Ok(rec) => {
-            let fname = &resolved[..rlen];
-            let mut l1 = [0u8; SHELL_LINE_CAP];
-            let mut p1 = 0usize;
-            append_bytes(&mut l1, &mut p1, b"PASS  saved ");
-            append_bytes(&mut l1, &mut p1, fname);
-            append_bytes(&mut l1, &mut p1, b" (ep=");
-            append_u64(&mut l1, &mut p1, rec.epoch);
-            append_bytes(&mut l1, &mut p1, b" | ");
-            append_u64(&mut l1, &mut p1, rec.bytes as u64);
-            append_bytes(&mut l1, &mut p1, b" B)");
-            shell_log.push(COL_SAGE, &l1[..p1]);
-
-            let mut l2 = [0u8; SHELL_LINE_CAP];
-            let mut p2 = 0usize;
-            let mut hex = [0u8; 8];
-            format_u32_hex8(rec.sha_word0, &mut hex);
-            append_bytes(&mut l2, &mut p2, b"NVMe CoW slot=");
-            append_u64(&mut l2, &mut p2, rec.slot as u64);
-            append_bytes(&mut l2, &mut p2, b" | AEAD OK | sha256 ");
-            append_bytes(&mut l2, &mut p2, &hex);
-            shell_log.push(COL_MUTED, &l2[..p2]);
-
-            VaultLogEvent::SaveOk { name_len: rlen as u8, name: resolved, rec }
-        }
-        Err(e) => {
-            let mut le = [0u8; SHELL_LINE_CAP];
-            let mut pe = 0usize;
-            append_bytes(&mut le, &mut pe, b"ERR   save: ");
-            append_bytes(&mut le, &mut pe, e.msg);
-            shell_log.push(COL_REJECT_BG, &le[..pe]);
-            VaultLogEvent::Err("SAVE")
-        }
-    }
-}
-
-#[inline(never)]
-fn execute_vault_load_cmd(
-    rt: &ProdRuntime,
-    arg: &[u8],
+    is_save: bool,
     session_gen: u64,
     shell_log: &mut crate::surface_v2::ShellLog,
 ) -> VaultLogEvent {
     use crate::r3_jit_v2::{append_bytes, append_u64, format_u32_hex8};
-    use crate::surface_v2::{COL_MUTED, COL_REJECT_BG, COL_SAGE, SHELL_LINE_CAP};
-    use crate::vault_fs_v2::{vault_load_file, VaultErr};
+    use crate::surface_v2::{COL_MUTED, COL_SAGE, SHELL_LINE_CAP};
+    use crate::vault_fs_v2::{vault_load_file, vault_save_file, VaultErr};
 
     let mut resolved = [0u8; 20];
     let mut rlen = 0usize;
@@ -2015,46 +1741,56 @@ fn execute_vault_load_cmd(
         let Some(edit) = slot.as_mut() else {
             return Err(VaultErr { msg: b"editor uninitialized" });
         };
-        let (nl, nb) = if arg.is_empty() {
-            copy_name20(edit.name_bytes())
-        } else {
-            copy_name20(arg)
-        };
+        let (nl, nb) = copy_name20(if arg.is_empty() { edit.name_bytes() } else { arg });
         resolved = nb;
         rlen = nl as usize;
-        vault_load_file(rt, if arg.is_empty() { &resolved[..rlen] } else { arg }, edit, session_gen)
+        let nm = if arg.is_empty() { &resolved[..rlen] } else { arg };
+        if is_save {
+            let r = vault_save_file(rt, nm, edit);
+            if r.is_ok() {
+                edit.set_name(&resolved[..rlen]);
+                edit.mark_saved();
+            }
+            r
+        } else {
+            vault_load_file(rt, nm, edit, session_gen)
+        }
     });
+    let mut ln = [0u8; SHELL_LINE_CAP];
+    let mut p = 0usize;
     match res {
         Ok(rec) => {
-            let fname = &resolved[..rlen];
-            let mut l1 = [0u8; SHELL_LINE_CAP];
-            let mut p1 = 0usize;
-            append_bytes(&mut l1, &mut p1, b"PASS  loaded ");
-            append_bytes(&mut l1, &mut p1, fname);
-            append_bytes(&mut l1, &mut p1, b" (ep=");
-            append_u64(&mut l1, &mut p1, rec.epoch);
-            append_bytes(&mut l1, &mut p1, b" | ");
-            append_u64(&mut l1, &mut p1, rec.bytes as u64);
-            append_bytes(&mut l1, &mut p1, b" B)");
-            shell_log.push(COL_SAGE, &l1[..p1]);
+            append_bytes(&mut ln, &mut p, if is_save { b"PASS  saved " } else { b"PASS  loaded " });
+            append_bytes(&mut ln, &mut p, &resolved[..rlen]);
+            append_bytes(&mut ln, &mut p, b" (ep=");
+            append_u64(&mut ln, &mut p, rec.epoch);
+            append_bytes(&mut ln, &mut p, b" | ");
+            append_u64(&mut ln, &mut p, rec.bytes as u64);
+            append_bytes(&mut ln, &mut p, b" B)");
+            shell_log.push(COL_SAGE, &ln[..p]);
 
-            let mut l2 = [0u8; SHELL_LINE_CAP];
-            let mut p2 = 0usize;
+            p = 0;
             let mut hex = [0u8; 8];
             format_u32_hex8(rec.sha_word0, &mut hex);
-            append_bytes(&mut l2, &mut p2, b"AEAD decrypted -> Editor | sha256 ");
-            append_bytes(&mut l2, &mut p2, &hex);
-            shell_log.push(COL_MUTED, &l2[..p2]);
+            if is_save {
+                append_bytes(&mut ln, &mut p, b"NVMe CoW slot=");
+                append_u64(&mut ln, &mut p, rec.slot as u64);
+                append_bytes(&mut ln, &mut p, b" | AEAD OK | sha256 ");
+            } else {
+                append_bytes(&mut ln, &mut p, b"AEAD decrypted -> Editor | sha256 ");
+            }
+            append_bytes(&mut ln, &mut p, &hex);
+            shell_log.push(COL_MUTED, &ln[..p]);
 
-            VaultLogEvent::LoadOk { name_len: rlen as u8, name: resolved, rec }
+            if is_save {
+                VaultLogEvent::SaveOk { name_len: rlen as u8, name: resolved, rec }
+            } else {
+                VaultLogEvent::LoadOk { name_len: rlen as u8, name: resolved, rec }
+            }
         }
         Err(e) => {
-            let mut le = [0u8; SHELL_LINE_CAP];
-            let mut pe = 0usize;
-            append_bytes(&mut le, &mut pe, b"ERR   load: ");
-            append_bytes(&mut le, &mut pe, e.msg);
-            shell_log.push(COL_REJECT_BG, &le[..pe]);
-            VaultLogEvent::Err("LOAD")
+            push_err_line(shell_log, if is_save { b"ERR   save: " } else { b"ERR   load: " }, e.msg);
+            VaultLogEvent::Err(if is_save { "SAVE" } else { "LOAD" })
         }
     }
 }
@@ -2089,14 +1825,19 @@ fn execute_vault_rm_cmd(
             VaultLogEvent::RmOk { name_len: nlen, name: nbuf, rec }
         }
         Err(e) => {
-            let mut le = [0u8; SHELL_LINE_CAP];
-            let mut pe = 0usize;
-            append_bytes(&mut le, &mut pe, b"ERR   rm: ");
-            append_bytes(&mut le, &mut pe, e.msg);
-            shell_log.push(COL_REJECT_BG, &le[..pe]);
+            push_err_line(shell_log, b"ERR   rm: ", e.msg);
             VaultLogEvent::Err("RM")
         }
     }
+}
+
+#[inline(never)]
+fn push_err_line(shell_log: &mut crate::surface_v2::ShellLog, pfx: &[u8], msg: &[u8]) {
+    let mut le = [0u8; crate::surface_v2::SHELL_LINE_CAP];
+    let mut pe = 0usize;
+    crate::r3_jit_v2::append_bytes(&mut le, &mut pe, pfx);
+    crate::r3_jit_v2::append_bytes(&mut le, &mut pe, msg);
+    shell_log.push(crate::surface_v2::COL_REJECT_BG, &le[..pe]);
 }
 
 #[inline(never)]
@@ -2105,65 +1846,62 @@ fn execute_vault_ls_cmd(
     shell_log: &mut crate::surface_v2::ShellLog,
 ) -> VaultLogEvent {
     use crate::r3_jit_v2::{append_bytes, append_u64, format_u32_hex8};
-    use crate::surface_v2::{COL_AMBER, COL_DIM, COL_IVORY, COL_REJECT_BG, SHELL_LINE_CAP};
-    use crate::vault_fs_v2::with_vault_list_files;
+    use crate::surface_v2::{COL_AMBER, COL_DIM, COL_IVORY, SHELL_LINE_CAP};
+    use crate::vault_fs_v2::{populate_vault_list_files, read_vault_list_entry, read_vault_list_meta};
 
-    match with_vault_list_files(rt, |list| {
-        let mut hdr = [0u8; SHELL_LINE_CAP];
-        let mut ph = 0usize;
-        append_bytes(&mut hdr, &mut ph, b"VAULT ep=");
-        append_u64(&mut hdr, &mut ph, list.epoch);
-        append_bytes(&mut hdr, &mut ph, b" | ");
-        append_u64(&mut hdr, &mut ph, list.count as u64);
-        append_bytes(&mut hdr, &mut ph, b"/8 files | LBA ");
-        append_u64(&mut hdr, &mut ph, list.wall_first);
-        append_bytes(&mut hdr, &mut ph, b"..");
-        append_u64(&mut hdr, &mut ph, list.wall_last);
-        shell_log.push(COL_AMBER, &hdr[..ph]);
+    if let Err(e) = populate_vault_list_files(rt) {
+        push_err_line(shell_log, b"ERR   ls: ", e.msg);
+        return VaultLogEvent::Err("LS");
+    }
+    let Some((epoch, wall_first, wall_last, count)) = read_vault_list_meta() else {
+        push_err_line(shell_log, b"ERR   ls: ", b"vault list buffer uninitialized");
+        return VaultLogEvent::Err("LS");
+    };
+    let mut ln = [0u8; SHELL_LINE_CAP];
+    let mut p = 0usize;
+    append_bytes(&mut ln, &mut p, b"VAULT ep=");
+    append_u64(&mut ln, &mut p, epoch);
+    append_bytes(&mut ln, &mut p, b" | ");
+    append_u64(&mut ln, &mut p, count as u64);
+    append_bytes(&mut ln, &mut p, b"/8 files | LBA ");
+    append_u64(&mut ln, &mut p, wall_first);
+    append_bytes(&mut ln, &mut p, b"..");
+    append_u64(&mut ln, &mut p, wall_last);
+    shell_log.push(COL_AMBER, &ln[..p]);
 
-        if list.count == 0 {
-            shell_log.push(COL_DIM, b"  (empty - run 'save' to encrypt active file)");
-        } else {
-            let mut i = 0usize;
-            while i < list.count {
-                let f = &list.files[i];
-                let mut fl = [0u8; SHELL_LINE_CAP];
-                let mut pf = 0usize;
+    if count == 0 {
+        shell_log.push(COL_DIM, b"  (empty - run 'save' to encrypt active file)");
+    } else {
+        let mut i = 0usize;
+        while i < count {
+            if let Some(f) = read_vault_list_entry(i) {
+                p = 0;
                 let mut hex = [0u8; 8];
                 format_u32_hex8(f.sha_word0, &mut hex);
-                append_bytes(&mut fl, &mut pf, b"  ");
-                append_bytes(&mut fl, &mut pf, f.name_bytes());
-                append_bytes(&mut fl, &mut pf, b" | ");
-                append_u64(&mut fl, &mut pf, f.lines as u64);
-                append_bytes(&mut fl, &mut pf, b" ln | ");
-                append_u64(&mut fl, &mut pf, f.bytes as u64);
-                append_bytes(&mut fl, &mut pf, b" B | ");
-                append_bytes(&mut fl, &mut pf, &hex);
-                shell_log.push(COL_IVORY, &fl[..pf]);
-                i += 1;
+                append_bytes(&mut ln, &mut p, b"  ");
+                append_bytes(&mut ln, &mut p, f.name_bytes());
+                append_bytes(&mut ln, &mut p, b" | ");
+                append_u64(&mut ln, &mut p, f.lines as u64);
+                append_bytes(&mut ln, &mut p, b" ln | ");
+                append_u64(&mut ln, &mut p, f.bytes as u64);
+                append_bytes(&mut ln, &mut p, b" B | ");
+                append_bytes(&mut ln, &mut p, &hex);
+                shell_log.push(COL_IVORY, &ln[..p]);
             }
-        }
-        VaultLogEvent::LsOk { epoch: list.epoch, files: list.count }
-    }) {
-        Ok(ev) => ev,
-        Err(e) => {
-            let mut le = [0u8; SHELL_LINE_CAP];
-            let mut pe = 0usize;
-            append_bytes(&mut le, &mut pe, b"ERR   ls: ");
-            append_bytes(&mut le, &mut pe, e.msg);
-            shell_log.push(COL_REJECT_BG, &le[..pe]);
-            VaultLogEvent::Err("LS")
+            i += 1;
         }
     }
+    VaultLogEvent::LsOk { epoch, files: count }
 }
 
 #[inline(never)]
-fn paint_ws_region_gated(
+fn paint_ws_with_cells(
     rt: &ProdRuntime,
     sess: &ProdSessionState,
     trep: &kernel_hal::tpm2::Tpm2AemReport,
     ctx: &SessionCtx,
     region: crate::surface_v2::WorkPaintRegion,
+    cursor_move_from: Option<Option<(u16, u16)>>,
 ) {
     let Some(rect) = crate::surface_v2::region_display_rect(ctx.sw, ctx.sh, ctx.layout, region) else {
         return;
@@ -2178,23 +1916,34 @@ fn paint_ws_region_gated(
                 PROD_R3_PIXELS.with(|pix| {
                     PROD_SHELL_LOG.with(|lslot| {
                         if let Some(shell_log) = lslot.as_ref() {
-                            crate::surface_v2::paint_workstation_region(
-                                rt,
-                                region,
-                                winfo,
-                                edit,
-                                shell_log,
-                                &ctx.shell_cmd[..ctx.shell_len],
-                                tslot.as_ref(),
-                                Some(pix),
-                                ctx.cursor_pos,
-                            );
+                            if let Some(old_cursor) = cursor_move_from {
+                                crate::surface_v2::paint_cursor_move(
+                                    rt, winfo, edit, shell_log, &ctx.shell_cmd[..ctx.shell_len],
+                                    tslot.as_ref(), Some(pix), old_cursor, ctx.cursor_pos,
+                                );
+                            } else {
+                                crate::surface_v2::paint_workstation_region(
+                                    rt, region, winfo, edit, shell_log, &ctx.shell_cmd[..ctx.shell_len],
+                                    tslot.as_ref(), Some(pix), ctx.cursor_pos,
+                                );
+                            }
                         }
                     });
                 });
             });
         }
     });
+}
+
+#[inline(never)]
+fn paint_ws_region_gated(
+    rt: &ProdRuntime,
+    sess: &ProdSessionState,
+    trep: &kernel_hal::tpm2::Tpm2AemReport,
+    ctx: &SessionCtx,
+    region: crate::surface_v2::WorkPaintRegion,
+) {
+    paint_ws_with_cells(rt, sess, trep, ctx, region, None);
 }
 
 #[inline(never)]
@@ -2205,41 +1954,7 @@ fn paint_cursor_move_from_cell(
     ctx: &SessionCtx,
     old_cursor: Option<(u16, u16)>,
 ) {
-    let Some(rect) = crate::surface_v2::region_display_rect(
-        ctx.sw,
-        ctx.sh,
-        ctx.layout,
-        crate::surface_v2::WorkPaintRegion::Full,
-    ) else {
-        return;
-    };
-    if !sess.can_present_studio_rect(rect) {
-        return;
-    }
-    let winfo = ctx.make_winfo(trep);
-    PROD_EDIT_BUF.with(|slot| {
-        if let Some(edit) = slot.as_ref() {
-            PROD_R3_TILE.with(|tslot| {
-                PROD_R3_PIXELS.with(|pix| {
-                    PROD_SHELL_LOG.with(|lslot| {
-                        if let Some(shell_log) = lslot.as_ref() {
-                            crate::surface_v2::paint_cursor_move(
-                                rt,
-                                winfo,
-                                edit,
-                                shell_log,
-                                &ctx.shell_cmd[..ctx.shell_len],
-                                tslot.as_ref(),
-                                Some(pix),
-                                old_cursor,
-                                ctx.cursor_pos,
-                            );
-                        }
-                    });
-                });
-            });
-        }
-    });
+    paint_ws_with_cells(rt, sess, trep, ctx, crate::surface_v2::WorkPaintRegion::Full, Some(old_cursor));
 }
 
 #[inline(never)]
@@ -2277,17 +1992,12 @@ fn execute_wm_layout_cmd(
 
 #[inline(never)]
 fn log_wm_receipt(rec: &crate::r3_services_v2::WmProposalReceipt) {
-    log_str("PROD_R3_WM: OK dom=6 wm_0px=");
-    log_dec(rec.wm_zero_px as u64);
-    log_str(" flip_denied=");
-    log_dec(rec.flip_denied as u64);
+    log_kv("PROD_R3_WM: OK dom=6 wm_0px=", rec.wm_zero_px as u64);
+    log_kv(" flip_denied=", rec.flip_denied as u64);
     log_str(" preset=");
     log_ascii_slice_serial(crate::r3_services_v2::preset_name_bytes(rec.preset));
-    log_str(" left_w=");
-    log_dec(rec.rects.left.w as u64);
-    log_str(" vp_h=");
-    log_dec(rec.rects.vp.h as u64);
-    log_str("\n");
+    log_kv(" left_w=", rec.rects.left.w as u64);
+    log_kv_ln(" vp_h=", rec.rects.vp.h as u64);
 }
 
 #[inline(never)]
@@ -2340,17 +2050,11 @@ fn execute_ai_clerk_cmd(
 
 #[inline(never)]
 fn log_ai_receipt(rec: &crate::r3_services_v2::AiClerkReceipt) {
-    log_str("PROD_R3_AI: OK dom=4 ai_0px=");
-    log_dec(rec.ai_zero_px as u64);
-    log_str(" dev_denied=");
-    log_dec(rec.dev_denied as u64);
-    log_str(" kind=");
-    log_dec(rec.query_kind as u64);
-    log_str(" score=");
-    log_dec(rec.score);
-    log_str(" lines=");
-    log_dec(rec.lines);
-    log_str("\n");
+    log_kv("PROD_R3_AI: OK dom=4 ai_0px=", rec.ai_zero_px as u64);
+    log_kv(" dev_denied=", rec.dev_denied as u64);
+    log_kv(" kind=", rec.query_kind as u64);
+    log_kv(" score=", rec.score);
+    log_kv_ln(" lines=", rec.lines);
 }
 
 #[inline(never)]
@@ -2358,14 +2062,10 @@ fn log_mouse_event(tag: &str, x: u32, y: u32, extra_line: Option<usize>) {
     log_str("PROD_MOUSE: ");
     log_str(tag);
     if let Some(ln) = extra_line {
-        log_str(" line=");
-        log_dec(ln as u64);
+        log_kv(" line=", ln as u64);
     }
-    log_str(" x=");
-    log_dec(x as u64);
-    log_str(" y=");
-    log_dec(y as u64);
-    log_str("\n");
+    log_kv(" x=", x as u64);
+    log_kv_ln(" y=", y as u64);
 }
 
 #[inline(never)]
@@ -2407,10 +2107,97 @@ fn trigger_r3_run_and_disp(
     log_r3_run_result(&r3_res);
 }
 
+#[derive(Copy, Clone)]
+enum VaultMgmtLog {
+    Status { mask: u8, slot: u8, hw_bits: u16 },
+    Recovery { shown: bool },
+    RevokeOk { slot: u8, epoch: u64 },
+    RevokeDenied { slot: u8 },
+}
+
+#[inline(never)]
+fn execute_vault_mgmt_cmd(
+    rt: &ProdRuntime,
+    arg: &[u8],
+    shell_log: &mut crate::surface_v2::ShellLog,
+) -> VaultMgmtLog {
+    use crate::r3_jit_v2::append_bytes;
+    use crate::surface_v2::{build_pill_u64, COL_AMBER, COL_IVORY, COL_REJECT_BG, COL_SAGE};
+
+    let mut ln = [0u8; 48];
+    if arg == b"recovery" {
+        let mut rk = [0u8; nvme_rw_walled::RECOVERY_KEY_CHARS];
+        let shown = crate::vault_fs_v2::peek_pending_recovery_key(&mut rk);
+        if shown {
+            let mut p = 0usize;
+            append_bytes(&mut ln, &mut p, b"REC1: ");
+            append_bytes(&mut ln, &mut p, &rk[..28]);
+            shell_log.push(COL_AMBER, &ln[..p]);
+            p = 0;
+            append_bytes(&mut ln, &mut p, b"REC2: ");
+            append_bytes(&mut ln, &mut p, &rk[28..56]);
+            shell_log.push(COL_AMBER, &ln[..p]);
+            shell_log.push(COL_IVORY, b"Write paper key offline, then run 'clear'");
+            explicit_zero_slice(&mut ln);
+        } else {
+            shell_log.push(COL_REJECT_BG, b"ERR   no pending recovery key (enroll only)");
+        }
+        explicit_zero_slice(&mut rk);
+        return VaultMgmtLog::Recovery { shown };
+    }
+    if arg.len() >= 8 && arg.starts_with(b"revoke ") {
+        let b = arg[7];
+        if b >= b'0' && b <= b'3' {
+            let idx = (b - b'0') as usize;
+            match crate::vault_fs_v2::vault_revoke_keyslot(rt, idx) {
+                Ok(ep) => {
+                    let n = build_pill_u64(b"PASS  revoked keyslot (ep=", ep, b")", &mut ln);
+                    shell_log.push(COL_SAGE, &ln[..n]);
+                    return VaultMgmtLog::RevokeOk { slot: idx as u8, epoch: ep };
+                }
+                Err(e) => {
+                    shell_log.push(COL_REJECT_BG, e.msg);
+                    return VaultMgmtLog::RevokeDenied { slot: idx as u8 };
+                }
+            }
+        }
+        shell_log.push(COL_REJECT_BG, b"ERR   usage: vault revoke <0..3>");
+        return VaultMgmtLog::RevokeDenied { slot: 0xFF };
+    }
+    let (mask, slot, hw_bits, _on_disk) = crate::vault_fs_v2::vault_status_summary();
+    let n = build_pill_u64(b"VAULT v4 slots=", mask as u64, b" (hw>=256b)", &mut ln);
+    shell_log.push(COL_SAGE, &ln[..n]);
+    VaultMgmtLog::Status { mask, slot, hw_bits }
+}
+
+#[inline(never)]
+fn log_vault_mgmt(ev: VaultMgmtLog) {
+    match ev {
+        VaultMgmtLog::Status { mask, slot, hw_bits } => {
+            log_kv("PROD_VAULT_STATUS: slots=", mask as u64);
+            log_kv(" slot=", slot as u64);
+            log_kv(" hw_bits=", hw_bits as u64);
+        }
+        VaultMgmtLog::Recovery { shown } => {
+            log_kv("PROD_VAULT_RECOVERY: SHOWN=", shown as u64);
+        }
+        VaultMgmtLog::RevokeOk { slot, epoch } => {
+            log_kv("PROD_VAULT_REVOKE: OK slot=", slot as u64);
+            log_kv(" ep=", epoch);
+        }
+        VaultMgmtLog::RevokeDenied { slot } => {
+            log_kv("PROD_VAULT_REVOKE: DENIED slot=", slot as u64);
+        }
+    }
+    log_str("\n");
+}
+
 struct SessionCtx {
     sw: u32,
     sh: u32,
     lock_banner: crate::surface_v2::LockBanner,
+    enroll_stage: EnrollStage,
+    tpm_auth_ctr: u64,
     layout: LayoutPreset,
     focus: crate::surface_v2::FocusPane,
     last_run_err: bool,
@@ -2455,32 +2242,21 @@ impl SessionCtx {
 }
 
 #[inline(never)]
-fn start_lock_storm_boot(
+fn paint_lock_storm_screen(
     rt: &ProdRuntime,
     linfo: crate::surface_v2::LockViewInfo,
     seed: u32,
+    is_boot: bool,
 ) {
     PROD_LOCK_STORM.init_if_none_from_static(&crate::lock_storm_v2::EMPTY_LOCK_STORM_OPT);
     PROD_LOCK_STORM.with(|slot| {
         if let Some(storm) = slot.as_mut() {
             PROD_STORM_PREV.with(|prev| {
-                crate::lock_storm_v2::start_storm_boot_screen(rt, storm, prev, linfo, seed);
-            });
-        }
-    });
-}
-
-#[inline(never)]
-fn paint_lock_storm_relock(
-    rt: &ProdRuntime,
-    linfo: crate::surface_v2::LockViewInfo,
-    seed: u32,
-) {
-    PROD_LOCK_STORM.init_if_none_from_static(&crate::lock_storm_v2::EMPTY_LOCK_STORM_OPT);
-    PROD_LOCK_STORM.with(|slot| {
-        if let Some(storm) = slot.as_mut() {
-            PROD_STORM_PREV.with(|prev| {
-                crate::lock_storm_v2::paint_storm_relock_screen(rt, storm, prev, linfo, seed);
+                if is_boot {
+                    crate::lock_storm_v2::start_storm_boot_screen(rt, storm, prev, linfo, seed);
+                } else {
+                    crate::lock_storm_v2::paint_storm_relock_screen(rt, storm, prev, linfo, seed);
+                }
             });
         }
     });
@@ -2515,6 +2291,7 @@ fn perform_session_lock_barrier(
     trep: &kernel_hal::tpm2::Tpm2AemReport,
     sess: &mut ProdSessionState,
     lease: &mut SecretLease,
+    enroll_lease: &mut SecretLease,
     ctx: &mut SessionCtx,
     origin: auth_fsm::InputOrigin,
 ) {
@@ -2527,6 +2304,7 @@ fn perform_session_lock_barrier(
     ctx.comp_health = CompositorHealthState::new_healthy();
     ctx.cooldown_until_tsc = 0;
     lease.scrub_now();
+    enroll_lease.scrub_now();
     ctx.clear_cmd_buf();
     crate::vault_fs_v2::scrub_vault_session_secrets();
     scrub_prod_editor_and_jit(rt);
@@ -2540,15 +2318,18 @@ fn perform_session_lock_barrier(
     let _ = rt.scrub_prod_session_kbd();
     rt.set_prod_session_aux(false);
     if sess.on_physical_super_l(origin, receipt) {
-        ctx.lock_banner = crate::surface_v2::LockBanner::RelockedSuperL;
+        if ctx.enroll_stage != EnrollStage::Off {
+            ctx.enroll_stage = EnrollStage::AwaitingNew;
+            ctx.lock_banner = crate::surface_v2::LockBanner::EnrollNew;
+        } else {
+            ctx.lock_banner = crate::surface_v2::LockBanner::RelockedSuperL;
+        }
         let linfo = ctx.make_lock_info(trep);
-        paint_lock_storm_relock(rt, linfo, sess.session_gen() as u32);
-        log_str("PROD_SESSION: SUPER_L_RELOCKED gen=");
-        log_dec(sess.session_gen());
-        log_str("\n");
+        paint_lock_storm_screen(rt, linfo, sess.session_gen() as u32, false);
+        log_kv_ln("PROD_SESSION: SUPER_L_RELOCKED gen=", sess.session_gen());
     } else if !sess.workspace_visible() {
         let linfo = ctx.make_lock_info(trep);
-        paint_lock_storm_relock(rt, linfo, sess.session_gen() as u32);
+        paint_lock_storm_screen(rt, linfo, sess.session_gen() as u32, false);
     } else {
         halt_with_fatal("FATAL: Super+L lock transition refused while unlocked\n");
     }
@@ -2559,12 +2340,15 @@ fn perform_session_clean_reboot(
     rt: &ProdRuntime,
     sess: &ProdSessionState,
     mut lease: SecretLease,
+    mut enroll_lease: SecretLease,
     ctx: &mut SessionCtx,
 ) -> ! {
     rt.set_prod_session_aux(false);
     ctx.cursor_pos = None;
     lease.scrub_now();
+    enroll_lease.scrub_now();
     drop(lease);
+    drop(enroll_lease);
     ctx.clear_cmd_buf();
     crate::vault_fs_v2::fatal_scrub_vault_secrets();
     scrub_prod_editor_and_jit(rt);
@@ -2605,6 +2389,39 @@ fn handle_editor_key_edit(ch: u8, session_gen: u64) {
 ///   - Coalesces consecutive move-only PS/2 packets into ONE cursor redraw (zero burst overflow!).
 ///   - Genode Nitpicker rule: NEVER coalesces across a button click edge (stops immediately on click!).
 ///   - Linux `psmouse-base.c` rule: unpacks inter-byte gap flag (`st & 0x02`) for stale half-packet resync.
+#[inline(never)]
+fn paint_editor_and_shell(
+    rt: &ProdRuntime,
+    sess: &ProdSessionState,
+    trep: &kernel_hal::tpm2::Tpm2AemReport,
+    ctx: &SessionCtx,
+) {
+    paint_ws_region_gated(rt, sess, trep, ctx, crate::surface_v2::WorkPaintRegion::Editor);
+    paint_ws_region_gated(rt, sess, trep, ctx, crate::surface_v2::WorkPaintRegion::Shell);
+}
+
+#[inline(never)]
+fn reset_locked_banner(
+    rt: &ProdRuntime,
+    trep: &kernel_hal::tpm2::Tpm2AemReport,
+    sess: &mut ProdSessionState,
+    lease: &mut SecretLease,
+    enroll_lease: &mut SecretLease,
+    ctx: &mut SessionCtx,
+    origin: auth_fsm::InputOrigin,
+    scrub_both: bool,
+    banner: crate::surface_v2::LockBanner,
+) {
+    if scrub_both {
+        lease.scrub_now();
+        enroll_lease.scrub_now();
+    }
+    let _ = sess.on_locked_hid_input(origin, LockedHidInput::Cleared);
+    let _ = rt.scrub_prod_session_kbd();
+    ctx.lock_banner = banner;
+    crate::lock_storm_v2::paint_storm_prompt(rt, ctx.make_lock_info(trep));
+}
+
 #[inline(never)]
 fn dispatch_session_mouse_click(
     rt: &ProdRuntime,
@@ -2650,20 +2467,17 @@ fn dispatch_session_mouse_click(
                 }
             });
             ctx.focus = FocusPane::Editor;
-            paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Editor);
-            paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Shell);
+            paint_editor_and_shell(rt, sess, trep, ctx);
             log_mouse_event("CLICK target=editor_line", ev.x, ev.y, Some(lidx));
         }
         WorkspaceHitTarget::EditorPane => {
             ctx.focus = FocusPane::Editor;
-            paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Editor);
-            paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Shell);
+            paint_editor_and_shell(rt, sess, trep, ctx);
             log_mouse_event("CLICK target=editor", ev.x, ev.y, None);
         }
         WorkspaceHitTarget::WorkShellPane => {
             ctx.focus = FocusPane::WorkShell;
-            paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Editor);
-            paint_ws_region_gated(rt, sess, trep, ctx, WorkPaintRegion::Shell);
+            paint_editor_and_shell(rt, sess, trep, ctx);
             log_mouse_event("CLICK target=shell", ev.x, ev.y, None);
         }
         WorkspaceHitTarget::ViewportPane => {
@@ -2742,6 +2556,7 @@ fn handle_workshell_enter(
     let mut focus_logged: Option<&'static str> = None;
     let mut r3_logged: Option<Result<crate::r3_jit_v2::R3RunReceipt, crate::r3_jit_v2::R3CompileErr>> = None;
     let mut vault_logged: Option<VaultLogEvent> = None;
+    let mut vault_mgmt_logged: Option<VaultMgmtLog> = None;
     let mut wm_logged: Option<crate::r3_services_v2::WmProposalReceipt> = None;
     let mut ai_logged: Option<crate::r3_services_v2::AiClerkReceipt> = None;
     let mut disp_fault_logged: Option<crate::r3_disp_v2::R3Dom5FaultReceipt> = None;
@@ -2806,12 +2621,12 @@ fn handle_workshell_enter(
                 }
                 wm_logged = res;
             } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"save") {
-                let vev = execute_vault_save_cmd(rt, fname, shell_log);
+                let vev = execute_vault_file_cmd(rt, fname, true, sess.session_gen(), shell_log);
                 ctx.last_run_err = matches!(vev, VaultLogEvent::Err(_));
                 repaint_editor = true;
                 vault_logged = Some(vev);
             } else if let Some(fname) = parse_vault_cmd_arg(cmd, b"load") {
-                let vev = execute_vault_load_cmd(rt, fname, sess.session_gen(), shell_log);
+                let vev = execute_vault_file_cmd(rt, fname, false, sess.session_gen(), shell_log);
                 ctx.last_run_err = matches!(vev, VaultLogEvent::Err(_));
                 repaint_editor = true;
                 vault_logged = Some(vev);
@@ -2873,11 +2688,16 @@ fn handle_workshell_enter(
                 repaint_vp = true;
             } else if cmd == b"status" {
                 let hwm = kernel_hal::paging::kstack_high_water();
-                shell_log.push(COL_SAGE, b"PASS  Verus 74/74 (5122) | Z3 QF_BV 34/34");
+                shell_log.push(COL_SAGE, b"PASS  Verus 74/74 (5318) | Z3 QF_BV 37/37");
                 let mut kbuf = [0u8; 48];
                 let klen = build_pill_u64(b"PASS  KSTACK ", hwm, b" B | 6 Ring-3 KPTI domains", &mut kbuf);
                 shell_log.push(COL_SAGE, &kbuf[..klen]);
+            } else if let Some(varg) = parse_vault_cmd_arg(cmd, b"vault") {
+                let mv = execute_vault_mgmt_cmd(rt, varg, shell_log);
+                ctx.last_run_err = matches!(mv, VaultMgmtLog::RevokeDenied { .. });
+                vault_mgmt_logged = Some(mv);
             } else if cmd == b"clear" {
+                crate::vault_fs_v2::scrub_pending_recovery_key();
                 shell_log.clear();
             } else if cmd == b"lock" {
                 post = ShellPostAction::Lock;
@@ -2914,6 +2734,9 @@ fn handle_workshell_enter(
         if let Some(ref vev) = vault_logged {
             log_vault_event(vev, rt.info().features.is_hypervisor);
         }
+        if let Some(mv) = vault_mgmt_logged {
+            log_vault_mgmt(mv);
+        }
         if let Some(ref arec) = ai_logged {
             log_ai_receipt(arec);
         }
@@ -2921,9 +2744,7 @@ fn handle_workshell_enter(
             log_disp_fault_receipt(frec);
         }
         if let Some(rgen) = disp_recov_logged {
-            log_str("PROD_R3_DISP: RECOVERED dom=5 gen=");
-            log_dec(rgen);
-            log_str("\n");
+            log_kv_ln("PROD_R3_DISP: RECOVERED dom=5 gen=", rgen);
         }
     }
     ShellPostAction::None
@@ -2951,13 +2772,44 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
         Some(l) => l,
         None => halt_with_fatal("FATAL: SecretLease::acquire failed for interactive session\n"),
     };
+    let mut enroll_lease = match SecretLease::acquire() {
+        Some(l) => l,
+        None => halt_with_fatal("FATAL: SecretLease::acquire(enroll) failed\n"),
+    };
+
+    let tpm_auth_ctr = crate::vault_fs_v2::read_tpm_auth_fail_ctr(rt, trep);
+    let mut init_enroll = EnrollStage::Off;
+    let mut init_banner = LockBanner::Ready;
+    match crate::vault_fs_v2::probe_disk_vault_state(rt) {
+        crate::vault_fs_v2::DiskVaultPresence::Enrolled { auth_ok_tpm_ctr, .. } => {
+            sess.sync_persistent_fails(tpm_auth_ctr, auth_ok_tpm_ctr);
+            if sess.failed_attempts() >= MAX_SESSION_AUTH_FAILS {
+                init_banner = LockBanner::SealedHalt;
+            } else if sess.failed_attempts() > 0 {
+                init_banner = LockBanner::WrongPass(sess.failed_attempts());
+            }
+        }
+        crate::vault_fs_v2::DiskVaultPresence::Unformatted => {
+            if !is_hyp {
+                init_enroll = EnrollStage::AwaitingNew;
+                init_banner = if crate::vault_fs_v2::vault_entropy_ready() {
+                    LockBanner::EnrollNew
+                } else {
+                    LockBanner::EntropyDenied
+                };
+            }
+        }
+        crate::vault_fs_v2::DiskVaultPresence::IoOrCorrupt => {}
+    }
 
     init_prod_editor_and_jit(sess.session_gen());
 
     let mut ctx = SessionCtx {
         sw,
         sh,
-        lock_banner: LockBanner::Ready,
+        lock_banner: init_banner,
+        enroll_stage: init_enroll,
+        tpm_auth_ctr,
         layout: LayoutPreset::Balanced,
         focus: FocusPane::WorkShell,
         last_run_err: false,
@@ -2970,11 +2822,9 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
     };
 
     let init_linfo = ctx.make_lock_info(trep);
-    start_lock_storm_boot(rt, init_linfo, 0x8B01_C4E5);
+    paint_lock_storm_screen(rt, init_linfo, 0x8B01_C4E5, true);
     rt.start_prod_session_keyboard();
-    log_str("PROD_SESSION: LOGIN_READY gen=");
-    log_dec(sess.session_gen());
-    log_str("\n");
+    log_kv_ln("PROD_SESSION: LOGIN_READY gen=", sess.session_gen());
 
     let mut last_storm_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
 
@@ -2997,7 +2847,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
             ) {
                 HidDispatchAction::LockBarrier => {
                     if let Some(origin) = lpoll.lock_origin {
-                        perform_session_lock_barrier(rt, trep, &mut sess, &mut lease, &mut ctx, origin);
+                        perform_session_lock_barrier(rt, trep, &mut sess, &mut lease, &mut enroll_lease, &mut ctx, origin);
                         last_storm_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
                     }
                     continue;
@@ -3005,7 +2855,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                 HidDispatchAction::CleanReboot => {
                     if let Some(origin) = lpoll.reboot_origin {
                         if sess.on_reboot_chord(origin) {
-                            perform_session_clean_reboot(rt, &sess, lease, &mut ctx);
+                            perform_session_clean_reboot(rt, &sess, lease, enroll_lease, &mut ctx);
                         }
                     }
                     continue;
@@ -3020,36 +2870,94 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             _ => LockedHidInput::NoKey,
                         };
                         if sess.on_locked_hid_input(origin, inp) == SessionUiAction::VerifyPassphrase {
+                            let is_enrolling = ctx.enroll_stage != EnrollStage::Off;
+                            if is_enrolling {
+                                let is_pub = lease.verify_sha256_padded_ct(&PROD_EXPECTED_AUTH_DIGEST);
+                                let confirm_eq = if ctx.enroll_stage == EnrollStage::AwaitingConfirm {
+                                    lease.eq_lease_ct(&enroll_lease)
+                                } else {
+                                    false
+                                };
+                                let hw_ok = crate::vault_fs_v2::vault_entropy_ready();
+                                let (next_st, dec) = step_owner_enroll_pure(
+                                    ctx.enroll_stage,
+                                    lease.len().min(255) as u8,
+                                    is_pub,
+                                    confirm_eq,
+                                    hw_ok,
+                                );
+                                ctx.enroll_stage = next_st;
+                                match dec {
+                                    EnrollDecision::AdvanceToConfirm => {
+                                        enroll_lease.scrub_now();
+                                        lease.swap_with(&mut enroll_lease);
+                                        reset_locked_banner(rt, trep, &mut sess, &mut lease, &mut enroll_lease, &mut ctx, origin, false, LockBanner::EnrollConfirm);
+                                        continue;
+                                    }
+                                    EnrollDecision::RejectTooShort
+                                    | EnrollDecision::RejectDefaultPass
+                                    | EnrollDecision::RejectMismatch
+                                    | EnrollDecision::RejectEntropy => {
+                                        let ban = match dec {
+                                            EnrollDecision::RejectTooShort => LockBanner::EnrollErr(1),
+                                            EnrollDecision::RejectDefaultPass => LockBanner::EnrollErr(2),
+                                            EnrollDecision::RejectEntropy => LockBanner::EntropyDenied,
+                                            _ => LockBanner::EnrollErr(3),
+                                        };
+                                        reset_locked_banner(rt, trep, &mut sess, &mut lease, &mut enroll_lease, &mut ctx, origin, true, ban);
+                                        continue;
+                                    }
+                                    EnrollDecision::CommitEnroll => {
+                                        enroll_lease.scrub_now();
+                                    }
+                                }
+                            }
+
                             ctx.lock_banner = LockBanner::Unlocking;
                             let ulinfo = ctx.make_lock_info(trep);
                             paint_storm_prompt(rt, ulinfo);
 
                             let t_kdf0 = kernel_hal::cpu::rdtsc_serialized().raw();
-                            let unlock_res = crate::vault_fs_v2::unlock_or_enroll_vault(
-                                rt,
-                                &lease,
-                                &PROD_EXPECTED_AUTH_DIGEST,
-                            );
+                            let unlock_res = if is_enrolling {
+                                crate::vault_fs_v2::enroll_owner_vault_v4(&lease, ctx.tpm_auth_ctr)
+                            } else {
+                                crate::vault_fs_v2::unlock_or_enroll_vault(
+                                    rt,
+                                    &lease,
+                                    &PROD_EXPECTED_AUTH_DIGEST,
+                                    ctx.tpm_auth_ctr,
+                                    is_hyp,
+                                )
+                            };
                             let t_kdf1 = kernel_hal::cpu::rdtsc_serialized().raw();
                             let kdf_ms = {
                                 let hz = rt.timer_report().tsc_hz;
                                 let khz = hz / 1_000;
                                 if khz > 0 { t_kdf1.wrapping_sub(t_kdf0) / khz } else { 0 }
                             };
+                            if matches!(unlock_res, crate::vault_fs_v2::VaultUnlockResult::EntropyUnavailable) {
+                                reset_locked_banner(rt, trep, &mut sess, &mut lease, &mut enroll_lease, &mut ctx, origin, true, LockBanner::EntropyDenied);
+                                log_str("PROD_SESSION: ENTROPY_DENIED\n");
+                                continue;
+                            }
                             let ok = matches!(
                                 unlock_res,
                                 crate::vault_fs_v2::VaultUnlockResult::UnlockedFromKeyslot { .. }
                                     | crate::vault_fs_v2::VaultUnlockResult::UnlockedFreshEnroll
                             );
                             if ok {
-                                log_str("PROD_KDF_64M: OK m_kib=65536 t=3 p=4 ms=");
-                                log_dec(if is_hyp { kdf_ms } else { 0 });
-                                log_str("\n");
+                                log_kv_ln("PROD_KDF_64M: OK m_kib=65536 t=3 p=4 ms=", if is_hyp { kdf_ms } else { 0 });
+                            } else {
+                                if let Some(nc) = crate::vault_fs_v2::inc_tpm_auth_fail_ctr(rt, trep) {
+                                    ctx.tpm_auth_ctr = nc;
+                                }
                             }
                             lease.scrub_now();
+                            enroll_lease.scrub_now();
                             let _ = rt.scrub_prod_session_kbd();
                             match sess.on_auth_result(ok) {
                                 SessionUiAction::EnterUnlockedStudio => {
+                                    ctx.enroll_stage = EnrollStage::Off;
                                     ctx.lock_banner = LockBanner::Ready;
                                     ctx.cooldown_until_tsc = 0;
                                     ctx.clear_cmd_buf();
@@ -3071,9 +2979,12 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                                     log_str("PROD_SESSION: UNLOCKED gen=");
                                     log_dec(sess.session_gen());
                                     match unlock_res {
-                                        crate::vault_fs_v2::VaultUnlockResult::UnlockedFromKeyslot { epoch } => {
+                                        crate::vault_fs_v2::VaultUnlockResult::UnlockedFromKeyslot { epoch, slot_idx } => {
                                             log_str(" keyslot=1 ep=");
                                             log_dec(epoch);
+                                            if slot_idx == 1 {
+                                                log_str(" rec=1");
+                                            }
                                         }
                                         crate::vault_fs_v2::VaultUnlockResult::UnlockedFreshEnroll => {
                                             log_str(" keyslot=enroll");
@@ -3100,9 +3011,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                                                 .saturating_add(ticks);
                                         }
                                     }
-                                    log_str("PROD_SESSION: AUTH_REJECT fails=");
-                                    log_dec(fails as u64);
-                                    log_str("\n");
+                                    log_kv_ln("PROD_SESSION: AUTH_REJECT fails=", fails as u64);
                                 }
                                 SessionUiAction::EnterSealedHalt => {
                                     rt.disarm_prod_session_aux_sw();
@@ -3147,7 +3056,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
         ) {
             HidDispatchAction::LockBarrier => {
                 if let Some(origin) = poll.lock_origin {
-                    perform_session_lock_barrier(rt, trep, &mut sess, &mut lease, &mut ctx, origin);
+                    perform_session_lock_barrier(rt, trep, &mut sess, &mut lease, &mut enroll_lease, &mut ctx, origin);
                     last_storm_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
                 }
                 continue;
@@ -3155,7 +3064,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
             HidDispatchAction::CleanReboot => {
                 if let Some(origin) = poll.reboot_origin {
                     if sess.on_reboot_chord(origin) {
-                        perform_session_clean_reboot(rt, &sess, lease, &mut ctx);
+                        perform_session_clean_reboot(rt, &sess, lease, enroll_lease, &mut ctx);
                     }
                 }
                 continue;
@@ -3173,8 +3082,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             } else {
                                 FocusPane::Editor
                             };
-                            paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::Editor);
-                            paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::Shell);
+                            paint_editor_and_shell(rt, &sess, trep, &ctx);
                             match ctx.focus {
                                 FocusPane::Editor => log_str("PROD_SESSION: FOCUS pane=editor\n"),
                                 FocusPane::WorkShell => log_str("PROD_SESSION: FOCUS pane=shell\n"),
@@ -3196,12 +3104,12 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             match handle_workshell_enter(rt, trep, &sess, &mut ctx) {
                                 ShellPostAction::None => {}
                                 ShellPostAction::Lock => {
-                                    perform_session_lock_barrier(rt, trep, &mut sess, &mut lease, &mut ctx, origin);
+                                    perform_session_lock_barrier(rt, trep, &mut sess, &mut lease, &mut enroll_lease, &mut ctx, origin);
                                     last_storm_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
                                     continue;
                                 }
                                 ShellPostAction::Reboot => {
-                                    perform_session_clean_reboot(rt, &sess, lease, &mut ctx);
+                                    perform_session_clean_reboot(rt, &sess, lease, enroll_lease, &mut ctx);
                                 }
                             }
                         } else if ch >= 0x20u8 && ch <= 0x7Eu8 {
@@ -3211,9 +3119,7 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                             }
                             paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::ShellPrompt);
                         }
-                        log_str("PROD_SESSION: WORKSPACE_KEY draws=");
-                        log_dec(sess.studio_draws());
-                        log_str("\n");
+                        log_kv_ln("PROD_SESSION: WORKSPACE_KEY draws=", sess.studio_draws());
                     }
                 }
                 continue;

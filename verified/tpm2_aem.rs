@@ -26,6 +26,7 @@ pub const TPM2_CC_UNSEAL: u32             = 0x0000_015Eu32;
 pub const TPM2_CC_FLUSH_CONTEXT: u32      = 0x0000_0165u32;
 pub const TPM2_CC_START_AUTH_SESSION: u32 = 0x0000_0176u32;
 pub const TPM2_CC_GET_CAPABILITY: u32     = 0x0000_017Au32;
+pub const TPM2_CC_GET_RANDOM: u32         = 0x0000_017Bu32;
 pub const TPM2_CC_PCR_READ: u32           = 0x0000_017Eu32;
 pub const TPM2_CC_POLICY_PCR: u32         = 0x0000_017Fu32;
 
@@ -36,8 +37,10 @@ pub const TPM2_RH_OWNER: u32              = 0x4000_0001u32;
 pub const TPM2_RH_NULL: u32               = 0x4000_0007u32;
 pub const TPM2_RS_PW: u32                 = 0x4000_0009u32;
 
-/// Canonical CreateOS persistent TPM 2.0 handles (`Phase 16B`).
+/// Canonical CreateOS persistent TPM 2.0 handles (`Phase 16B` + `Phase 18C`).
 pub const TPM2_NV_COUNTER_INDEX: u32      = 0x0140_0020u32;
+/// Phase 18C persistent TPM 2.0 monotonic auth-failure counter (`0x0140_0021`, distinct from vault epoch!).
+pub const TPM2_NV_AUTH_FAIL_INDEX: u32    = 0x0140_0021u32;
 pub const TPM2_AEM_SEAL_HANDLE: u32       = 0x8100_0020u32;
 /// `TPMA_NV_OWNERWRITE | AUTHWRITE | TPM_NT_COUNTER(1<<4) | OWNERREAD | AUTHREAD`.
 pub const TPMA_NV_COUNTER_ATTRS: u32      = 0x0006_0016u32;
@@ -758,8 +761,81 @@ pub proof fn theorem_nv_rollback_blocked(tracked st: &AemSealState)
     use_type_invariant(st);
 }
 
+/// Encodes `TPM2_GetRandom` requesting `bytes_req` in `1..=32` bytes (12 bytes).
+pub fn encode_get_random(buf: &mut [u8], bytes_req: u16) -> (res: Option<usize>)
+    ensures
+        final(buf).len() == old(buf).len(),
+        res.is_some() <==> (old(buf).len() >= 12 && bytes_req >= 1u16 && bytes_req <= 32u16),
+        res.is_some() ==> (
+            res.unwrap() == 12usize
+            && crb_cmd_header_valid(final(buf)@, 12, TPM2_ST_NO_SESSIONS, TPM2_CC_GET_RANDOM)
+            && be16_spec(final(buf)[10], final(buf)[11]) == bytes_req
+        ),
+{
+    if buf.len() < 12 || bytes_req == 0u16 || bytes_req > 32u16 {
+        return None;
+    }
+    put_be16(buf, 0, TPM2_ST_NO_SESSIONS);
+    put_be32(buf, 2, 12u32);
+    put_be32(buf, 6, TPM2_CC_GET_RANDOM);
+    put_be16(buf, 10, bytes_req);
+    Some(12)
+}
+
+/// Parses a `TPM2_GetRandom` response (`TPM2B_DIGEST`), copying up to `out.len().min(32)` bytes
+/// and returning `Some(got)` with `1 <= got <= out.len().min(32)`. Fails closed on error RC or empty read.
+#[inline(never)]
+pub fn parse_get_random_response(buf: &[u8], out: &mut [u8]) -> (res: Option<usize>)
+    ensures
+        final(out).len() == old(out).len(),
+        res.is_some() ==> (
+            res.unwrap() >= 1usize
+            && res.unwrap() <= old(out).len()
+            && res.unwrap() <= 32usize
+            && buf.len() >= 12 + res.unwrap()
+        ),
+{
+    let hdr = match parse_crb_response_header(buf) {
+        Some(h) => h,
+        None => return None,
+    };
+    if hdr.tag != TPM2_ST_NO_SESSIONS || hdr.rc != TPM2_RC_SUCCESS || hdr.size < 13u32 {
+        return None;
+    }
+    if buf.len() < 12 || out.len() == 0 {
+        return None;
+    }
+    let got_u16 = get_be16(buf, 10);
+    if got_u16 == 0u16 || got_u16 > 32u16 {
+        return None;
+    }
+    let got = got_u16 as usize;
+    if 12 + got > (hdr.size as usize) || 12 + got > buf.len() {
+        return None;
+    }
+    let take = if got <= out.len() { got } else { out.len() };
+    if take == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < take
+        invariant
+            0 <= i <= take,
+            take >= 1 && take <= out.len() && take <= 32,
+            12 + take <= buf.len(),
+            out.len() == old(out).len(),
+        decreases take - i,
+    {
+        out[i] = buf[12 + i];
+        i = i + 1;
+    }
+    Some(take)
+}
+
 pub proof fn lemma_tpm2_aem_non_vacuous()
-    ensures TPM2_PCR_MASK_0247 == 0x95u8,
+    ensures
+        TPM2_PCR_MASK_0247 == 0x95u8,
+        TPM2_NV_AUTH_FAIL_INDEX != TPM2_NV_COUNTER_INDEX,
 {
     assert(((1u8 << 0u8) | (1u8 << 2u8) | (1u8 << 4u8) | (1u8 << 7u8)) == 0x95u8) by (bit_vector);
 }

@@ -733,6 +733,59 @@ pub fn clflush_slice(buf: &[u8]) {
     }
 }
 
+#[inline(never)]
+unsafe fn sample_cpu_rng_256(use_rdseed: bool, out: *mut u8) -> bool {
+    let mut prev = 0u64;
+    let mut w = 0usize;
+    while w < 4 {
+        let mut tries = 0u32;
+        let mut got = false;
+        while tries < 32 {
+            let val: u64;
+            let ok: u8;
+            if use_rdseed {
+                asm!("rdseed {}", "setc {}", out(reg) val, out(reg_byte) ok, options(nomem, nostack));
+            } else {
+                asm!("rdrand {}", "setc {}", out(reg) val, out(reg_byte) ok, options(nomem, nostack));
+            }
+            if ok != 0 && val != 0 && val != u64::MAX && (w == 0 || val != prev) {
+                prev = val;
+                let dst = out.add(w * 8) as *mut u64;
+                ptr::write_unaligned(dst, ptr::read_unaligned(dst) ^ val);
+                got = true;
+                break;
+            }
+            cpu_pause();
+            tries = tries.wrapping_add(1);
+        }
+        if !got {
+            return false;
+        }
+        w = core::hint::black_box(w.wrapping_add(1));
+    }
+    true
+}
+
+/// Collects up to 256 bits of CPU DRNG hardware entropy (XOR-mixing BOTH `RDSEED` and `RDRAND`
+/// when supported, with Zen 2/5 erratum + NIST SP 800-90B repetition-count checks, honestly
+/// accounting at most `256` bits total per NIST SP 800-90C).
+#[inline(never)]
+pub fn hw_entropy_256(out: &mut [u8; 32]) -> u16 {
+    let p = out.as_mut_ptr();
+    crate::secret::hal_explicit_zero(p, 32);
+    let max_leaf = cpuid(0, 0).0;
+    let mut ok = false;
+    unsafe {
+        if max_leaf >= 7 && ((cpuid(7, 0).1 >> 18) & 1) != 0 && sample_cpu_rng_256(true, p) {
+            ok = true;
+        }
+        if max_leaf >= 1 && ((cpuid(1, 0).2 >> 30) & 1) != 0 && sample_cpu_rng_256(false, p) {
+            ok = true;
+        }
+    }
+    if ok { 256 } else { 0 }
+}
+
 
 
 const COM1: u16 = 0x3F8;

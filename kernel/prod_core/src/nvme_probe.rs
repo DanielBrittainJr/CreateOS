@@ -12,14 +12,16 @@
 #![forbid(unsafe_code)]
 
 use kernel_hal::cpu::clflush_slice;
-use kernel_hal::secret::explicit_zero_slice;
+use kernel_hal::secret::{ct_eq_32, explicit_zero_slice};
 use kernel_hal::types::ProdRuntime;
-use kernel_hal::{ProdNvmeSession, StaticBuf};
+use kernel_hal::{KCell, ProdNvmeSession, StaticBuf};
 use lba_wall::LbaWall;
 use nvme_rw_walled::{
-    audit_walled_io_sqe, build_walled_write_sqe, decode_keyslot_v3,
-    decode_superblock_v3_authenticated, pick_active_superblock_v3, VaultKeyslotV3,
-    VaultSuperblockV3, VAULT_SB_V3_BYTES,
+    compute_superblock_v3_mac, compute_superblock_v4_mac, decode_keyslot_v3, decode_keyslots_v4,
+    decode_superblock_v3_authenticated, decode_superblock_v4_with_ct_mac,
+    pick_active_superblock_v4, VaultKeyslotEntryV4, VaultKeyslotsTableV4, VaultSuperblockV4,
+    KEYSLOT_ARGON2_LANES, KEYSLOT_KIND_PASSPHRASE_ARGON2ID, KEYSLOT_MIN_ARGON2_M_KIB, KEYSLOT_MIN_ARGON2_T, KEYSLOT_STATE_ACTIVE, VAULT_SB_V3_BYTES,
+    VAULT_SB_V4_BYTES,
 };
 
 static NVME_MBR: StaticBuf<512> = StaticBuf::new();
@@ -29,6 +31,9 @@ static NVME_GPT_ENTRIES: StaticBuf<16384> = StaticBuf::new();
 pub(crate) static NVME_DATA_BUF: StaticBuf<4096> = StaticBuf::new();
 pub(crate) static NVME_SB_PAGE: StaticBuf<4096> = StaticBuf::new();
 pub(crate) static NVME_READ_BUF: StaticBuf<4096> = StaticBuf::new();
+pub(crate) static NVME_KS_PRI: KCell<VaultKeyslotsTableV4> = KCell::new();
+pub(crate) static NVME_KS_FB: KCell<VaultKeyslotsTableV4> = KCell::new();
+pub(crate) static NVME_SB_CUR: KCell<VaultSuperblockV4> = KCell::new();
 
 #[inline(never)]
 pub(crate) fn scrub_nvme_buffers() {
@@ -39,6 +44,9 @@ pub(crate) fn scrub_nvme_buffers() {
     NVME_DATA_BUF.fatal_zero_raw();
     NVME_SB_PAGE.fatal_zero_raw();
     NVME_READ_BUF.fatal_zero_raw();
+    NVME_KS_PRI.fatal_zero_raw();
+    NVME_KS_FB.fatal_zero_raw();
+    NVME_SB_CUR.fatal_zero_raw();
 }
 
 /// Reads MBR + primary/backup GPT headers + partition table strictly read-only into `RxInSlabs`
@@ -123,34 +131,115 @@ fn page_is_all_zero(page: &[u8; 4096]) -> bool {
     true
 }
 
-/// Explicit 3-way unauthenticated keyslot read state (used BEFORE key derivation at login;
-/// `wrap_tag` authenticates the keyslot via AEAD unwrap before any superblock is trusted).
+/// Explicit 3-way unauthenticated keyslot read status (full tables live in `.bss`
+/// `NVME_KS_PRI` / `NVME_KS_FB` so stack frames stay tiny — zero `__chkstk`!).
 #[derive(Copy, Clone)]
 pub(crate) enum KeyslotReadState {
-    Present(VaultKeyslotV3),
+    Present { has_fallback: bool },
     Unformatted,
     IoOrCorrupt,
 }
 
-/// Explicit 3-way HMAC-SHA256 authenticated Vault v3 superblock read state.
+/// Explicit 3-way Z3-`ct_eq_32` authenticated superblock read status (decoded `VaultSuperblockV4`
+/// lives in `.bss` `NVME_SB_CUR` so stack frames stay tiny!).
 #[derive(Copy, Clone)]
-pub(crate) enum SbV3ReadState {
-    Active {
-        is_a: bool,
-        sb: VaultSuperblockV3,
-    },
+pub(crate) enum SbV4ReadState {
+    Active { is_a: bool },
     Unformatted,
     IoOrCorrupt,
 }
 
-/// Strictly read-only inspection of `SB_A` / `SB_B` for Vault v3 keyslot parameters.
-/// Fails closed (`IoOrCorrupt`) on NVMe read error, equal-epoch tie, or non-zero unknown bytes.
+#[inline(never)]
+fn make_v3_slots(salt16: [u8; 16], wrap_siv: [u8; 32], wrapped_mk: [u8; 32], wrap_tag: [u8; 16]) -> [VaultKeyslotEntryV4; 4] {
+    let mut salt = [0u8; 32];
+    salt[..16].copy_from_slice(&salt16);
+    let mut slots = [VaultKeyslotEntryV4::empty(); 4];
+    slots[0] = VaultKeyslotEntryV4 {
+        state: KEYSLOT_STATE_ACTIVE,
+        kind: KEYSLOT_KIND_PASSPHRASE_ARGON2ID,
+        kdf_t_cost: KEYSLOT_MIN_ARGON2_T,
+        kdf_m_kib: KEYSLOT_MIN_ARGON2_M_KIB,
+        kdf_lanes: KEYSLOT_ARGON2_LANES,
+        salt,
+        wrap_siv,
+        wrapped_mk,
+        wrap_tag,
+    };
+    slots
+}
+
+#[inline(never)]
+fn decode_page_keyslots_any(page: &[u8; 4096], slot_bit: u8) -> Option<VaultKeyslotsTableV4> {
+    if let Ok(r4) = <&[u8; VAULT_SB_V4_BYTES]>::try_from(&page[..VAULT_SB_V4_BYTES]) {
+        if let Some(ks4) = decode_keyslots_v4(r4, slot_bit) {
+            return Some(ks4);
+        }
+    }
+    if let Ok(r3) = <&[u8; VAULT_SB_V3_BYTES]>::try_from(&page[..VAULT_SB_V3_BYTES]) {
+        if let Some(ks) = decode_keyslot_v3(r3, slot_bit) {
+            return Some(VaultKeyslotsTableV4 {
+                epoch: ks.epoch,
+                vault_id: ks.vault_id,
+                auth_ok_tpm_ctr: 0,
+                slots: make_v3_slots(ks.kdf_salt, ks.wrap_siv, ks.wrapped_mk, ks.wrap_tag),
+                legacy_v3: true,
+            });
+        }
+    }
+    None
+}
+
+#[inline(never)]
+fn decode_page_sb_ct_any(
+    page: &[u8; 4096],
+    slot_bit: u8,
+    k_sb: &[u8; 32],
+) -> Option<VaultSuperblockV4> {
+    if let Ok(r4) = <&[u8; VAULT_SB_V4_BYTES]>::try_from(&page[..VAULT_SB_V4_BYTES]) {
+        let (mut exp4, mut got4) = compute_superblock_v4_mac(r4, k_sb);
+        let mac_ok4 = ct_eq_32(&exp4, &got4);
+        explicit_zero_slice(&mut exp4);
+        explicit_zero_slice(&mut got4);
+        if mac_ok4 {
+            if let Some(sb4) = decode_superblock_v4_with_ct_mac(r4, slot_bit, k_sb, true) {
+                return Some(sb4);
+            }
+        }
+    }
+    if let Ok(r3) = <&[u8; VAULT_SB_V3_BYTES]>::try_from(&page[..VAULT_SB_V3_BYTES]) {
+        let (mut exp3, mut got3) = compute_superblock_v3_mac(r3, k_sb);
+        let mac_ok3 = ct_eq_32(&exp3, &got3);
+        explicit_zero_slice(&mut exp3);
+        explicit_zero_slice(&mut got3);
+        if mac_ok3 {
+            if let Some(sb) = decode_superblock_v3_authenticated(r3, slot_bit, k_sb) {
+                return Some(VaultSuperblockV4 {
+                    epoch: sb.epoch,
+                    active_data_slot: sb.active_data_slot,
+                    tpm_nv_counter: sb.tpm_nv_counter,
+                    vault_id: sb.vault_id,
+                    auth_ok_tpm_ctr: 0,
+                    slots: make_v3_slots(sb.kdf_salt, sb.wrap_siv, sb.wrapped_mk, sb.wrap_tag),
+                    dir_siv: sb.dir_siv,
+                    dir_tag: sb.dir_tag,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Strictly read-only inspection of `SB_A` / `SB_B` for Vault v4 (or legacy v3) keyslots.
+/// Returns highest-epoch copy as `primary` plus intact twin as `fallback` (closes unauthenticated
+/// header corruption DoS); fails closed (`IoOrCorrupt`) on I/O error, tie, or unknown non-zero bytes.
 #[inline(never)]
 pub(crate) fn read_vault_keyslot(
     sess: &mut ProdNvmeSession,
     wall: &LbaWall,
     tmp_page: &mut [u8; 4096],
 ) -> KeyslotReadState {
+    NVME_KS_PRI.with(|s| kernel_hal::secret::explicit_zero_option(s));
+    NVME_KS_FB.with(|s| kernel_hal::secret::explicit_zero_option(s));
     let step: u64 = if wall.sector_bytes() == 512 { 8 } else { 1 };
     let lba_a = wall.first_lba();
     let lba_b = lba_a + step;
@@ -159,32 +248,36 @@ pub(crate) fn read_vault_keyslot(
         return KeyslotReadState::IoOrCorrupt;
     }
     let a_zero = page_is_all_zero(tmp_page);
-    let Ok(sb_ref_a): Result<&[u8; VAULT_SB_V3_BYTES], _> = tmp_page[..VAULT_SB_V3_BYTES].try_into() else {
-        return KeyslotReadState::IoOrCorrupt;
-    };
-    let ks_a = decode_keyslot_v3(sb_ref_a, 0u8);
+    let ks_a = decode_page_keyslots_any(tmp_page, 0u8);
 
     if !read_4k_lba(sess, wall, 31, lba_b, tmp_page) {
         return KeyslotReadState::IoOrCorrupt;
     }
     let b_zero = page_is_all_zero(tmp_page);
-    let Ok(sb_ref_b): Result<&[u8; VAULT_SB_V3_BYTES], _> = tmp_page[..VAULT_SB_V3_BYTES].try_into() else {
-        return KeyslotReadState::IoOrCorrupt;
-    };
-    let ks_b = decode_keyslot_v3(sb_ref_b, 1u8);
+    let ks_b = decode_page_keyslots_any(tmp_page, 1u8);
 
     match (ks_a, ks_b) {
         (Some(a), Some(b)) => {
             if a.epoch == b.epoch {
                 KeyslotReadState::IoOrCorrupt
             } else if a.epoch > b.epoch {
-                KeyslotReadState::Present(a)
+                NVME_KS_PRI.with(|s| *s = Some(a));
+                NVME_KS_FB.with(|s| *s = Some(b));
+                KeyslotReadState::Present { has_fallback: true }
             } else {
-                KeyslotReadState::Present(b)
+                NVME_KS_PRI.with(|s| *s = Some(b));
+                NVME_KS_FB.with(|s| *s = Some(a));
+                KeyslotReadState::Present { has_fallback: true }
             }
         }
-        (Some(a), None) => KeyslotReadState::Present(a),
-        (None, Some(b)) => KeyslotReadState::Present(b),
+        (Some(a), None) => {
+            NVME_KS_PRI.with(|s| *s = Some(a));
+            KeyslotReadState::Present { has_fallback: false }
+        }
+        (None, Some(b)) => {
+            NVME_KS_PRI.with(|s| *s = Some(b));
+            KeyslotReadState::Present { has_fallback: false }
+        }
         (None, None) => {
             if a_zero && b_zero {
                 KeyslotReadState::Unformatted
@@ -195,46 +288,44 @@ pub(crate) fn read_vault_keyslot(
     }
 }
 
-/// Strictly read-only HMAC-SHA256 authenticated dual-superblock selector (`SB_A` / `SB_B`).
+/// Strictly read-only Z3-`ct_eq_32` HMAC-SHA256 authenticated dual-superblock selector (`SB_A` / `SB_B`).
 /// Rejects forged MACs, slot swaps, rollbacks below `min_epoch_floor`, equal-epoch ties,
 /// and never conflates I/O error or corruption with `Unformatted`!
 #[inline(never)]
-pub(crate) fn read_active_superblock_v3(
+pub(crate) fn read_active_superblock_v4(
     sess: &mut ProdNvmeSession,
     wall: &LbaWall,
     tmp_page: &mut [u8; 4096],
     k_sb: &[u8; 32],
     min_epoch_floor: u64,
-) -> SbV3ReadState {
+) -> SbV4ReadState {
+    NVME_SB_CUR.with(|s| kernel_hal::secret::explicit_zero_option(s));
     let step: u64 = if wall.sector_bytes() == 512 { 8 } else { 1 };
     let lba_a = wall.first_lba();
     let lba_b = lba_a + step;
 
     if !read_4k_lba(sess, wall, 30, lba_a, tmp_page) {
-        return SbV3ReadState::IoOrCorrupt;
+        return SbV4ReadState::IoOrCorrupt;
     }
     let a_zero = page_is_all_zero(tmp_page);
-    let Ok(sb_ref_a): Result<&[u8; VAULT_SB_V3_BYTES], _> = tmp_page[..VAULT_SB_V3_BYTES].try_into() else {
-        return SbV3ReadState::IoOrCorrupt;
-    };
-    let dec_a = decode_superblock_v3_authenticated(sb_ref_a, 0u8, k_sb);
+    let dec_a = decode_page_sb_ct_any(tmp_page, 0u8, k_sb);
 
     if !read_4k_lba(sess, wall, 31, lba_b, tmp_page) {
-        return SbV3ReadState::IoOrCorrupt;
+        return SbV4ReadState::IoOrCorrupt;
     }
     let b_zero = page_is_all_zero(tmp_page);
-    let Ok(sb_ref_b): Result<&[u8; VAULT_SB_V3_BYTES], _> = tmp_page[..VAULT_SB_V3_BYTES].try_into() else {
-        return SbV3ReadState::IoOrCorrupt;
-    };
-    let dec_b = decode_superblock_v3_authenticated(sb_ref_b, 1u8, k_sb);
+    let dec_b = decode_page_sb_ct_any(tmp_page, 1u8, k_sb);
 
-    match pick_active_superblock_v3(dec_a, dec_b, min_epoch_floor) {
-        Some((is_a, sb)) => SbV3ReadState::Active { is_a, sb },
+    match pick_active_superblock_v4(dec_a, dec_b, min_epoch_floor) {
+        Some((is_a, sb)) => {
+            NVME_SB_CUR.with(|s| *s = Some(sb));
+            SbV4ReadState::Active { is_a }
+        }
         None => {
             if a_zero && b_zero && min_epoch_floor == 0 {
-                SbV3ReadState::Unformatted
+                SbV4ReadState::Unformatted
             } else {
-                SbV3ReadState::IoOrCorrupt
+                SbV4ReadState::IoOrCorrupt
             }
         }
     }
@@ -262,31 +353,33 @@ pub struct ProdNvmeProbeReport {
     pub shutdown_ok: bool,
 }
 
+const EMPTY_NVME_REP: ProdNvmeProbeReport = ProdNvmeProbeReport {
+    present: false,
+    identified: false,
+    read_only_mode: false,
+    existing_vault_preserved: false,
+    existing_epoch: 0,
+    writes_issued: 0,
+    nsze: 0,
+    lba_bytes: 0,
+    unsafe_shdn: 0,
+    gpt_wall_minted: false,
+    wall_first_lba: 0,
+    wall_last_lba: 0,
+    bad_writes_rejected: 0,
+    bad_opcs_rejected: 0,
+    wrap_reads_ok: false,
+    flush_count: 0,
+    tx_scrubbed: false,
+    shutdown_ok: false,
+};
+
 /// Strictly read-only pre-login PCIe NVMe boot probe (`0` disk writes ever!).
 /// Verifies GPT `LbaWall` minting, out-of-wall/opcode audit rejections, read-only keyslot state,
 /// 66-read IOCQ phase wraparound (`1 -> 0`) + Command-ID verification, and clean `SHST=2` shutdown.
 #[inline(never)]
 pub fn run_prod_nvme_probe(rt: &ProdRuntime) -> ProdNvmeProbeReport {
-    let mut rep = ProdNvmeProbeReport {
-        present: false,
-        identified: false,
-        read_only_mode: false,
-        existing_vault_preserved: false,
-        existing_epoch: 0,
-        writes_issued: 0,
-        nsze: 0,
-        lba_bytes: 0,
-        unsafe_shdn: 0,
-        gpt_wall_minted: false,
-        wall_first_lba: 0,
-        wall_last_lba: 0,
-        bad_writes_rejected: 0,
-        bad_opcs_rejected: 0,
-        wrap_reads_ok: false,
-        flush_count: 0,
-        tx_scrubbed: false,
-        shutdown_ok: false,
-    };
+    let mut rep = EMPTY_NVME_REP;
 
     let sess_res = rt.with_prod_nvme_session(|sess| {
         rep.present = true;
@@ -318,55 +411,25 @@ pub fn run_prod_nvme_probe(rt: &ProdRuntime) -> ProdNvmeProbeReport {
         }
 
         let (rx_lo, rx_hi, tx_lo, tx_hi) = sess.dma_bounds();
-
-        let bad_lbas: [u64; 9] = [
-            0, 1, 2048, 6144, 8192,
-            rep.wall_first_lba - 1,
-            rep.wall_last_lba + 1,
-            u64::MAX,
-            sess.nsze() - 1,
-        ];
-        let mut bi = 0usize;
-        while bi < 9 {
-            let slba = bad_lbas[bi];
-            let forged: [u32; 16] = [
-                (10u32 << 16) | 0x01u32, 1, 0, 0, 0, 0,
-                tx_lo as u32, (tx_lo >> 32) as u32, 0, 0,
-                slba as u32, (slba >> 32) as u32, 0, 0, 0, 0,
-            ];
-            if !wall.check_write_range(slba, 1)
-                && build_walled_write_sqe(10, 1, &wall, slba, 1, tx_lo, tx_lo).is_none()
-                && !audit_walled_io_sqe(&forged, &wall, rx_lo, rx_hi, tx_lo, tx_hi)
-            {
-                rep.bad_writes_rejected += 1;
-            }
-            bi += 1;
-        }
-        let bad_opcs: [u32; 4] = [0x80, 0x84, 0x09, 0x08];
-        let mut oi = 0usize;
-        while oi < 4 {
-            let forged: [u32; 16] = [
-                (11u32 << 16) | bad_opcs[oi], 1, 0, 0, 0, 0,
-                tx_lo as u32, (tx_lo >> 32) as u32, 0, 0,
-                rep.wall_first_lba as u32, (rep.wall_first_lba >> 32) as u32, 7, 0, 0, 0,
-            ];
-            if !audit_walled_io_sqe(&forged, &wall, rx_lo, rx_hi, tx_lo, tx_hi) {
-                rep.bad_opcs_rejected += 1;
-            }
-            oi += 1;
-        }
+        let (bw, bo) = crate::vault_probe::audit_wall_rejections(
+            &wall, sess.nsze(), rx_lo, rx_hi, tx_lo, tx_hi,
+        );
+        rep.bad_writes_rejected = bw;
+        rep.bad_opcs_rejected = bo;
 
         // Phase 15C: Strictly read-only pre-login inspection + 66-read IOCQ phase-wrap & CID test!
         // ZERO disk writes before user authentication regardless of Unformatted/Present/IoOrCorrupt.
         NVME_READ_BUF.with(|read_buf| {
             explicit_zero_slice(read_buf);
             match read_vault_keyslot(sess, &wall, read_buf) {
-                KeyslotReadState::Present(ks) => {
+                KeyslotReadState::Present { .. } => {
                     rep.existing_vault_preserved = true;
-                    rep.existing_epoch = ks.epoch;
+                    rep.existing_epoch = NVME_KS_PRI.with(|s| s.as_ref().map(|p| p.epoch).unwrap_or(0));
                 }
                 KeyslotReadState::Unformatted | KeyslotReadState::IoOrCorrupt => {}
             }
+            NVME_KS_PRI.with(|s| kernel_hal::secret::explicit_zero_option(s));
+            NVME_KS_FB.with(|s| kernel_hal::secret::explicit_zero_option(s));
             let mut wrap_ok = true;
             let mut wrap_i = 0u16;
             while wrap_i < 66 {

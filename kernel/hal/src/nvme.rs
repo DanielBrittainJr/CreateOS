@@ -169,7 +169,7 @@ unsafe fn write_and_verify_sqe(slot: *mut u32, cmd: &[u32; 16], out: &mut [u32; 
     let mut i = 0usize;
     while i < n {
         write_volatile(slot.add(i), *cmd.as_ptr().add(i));
-        i = i.wrapping_add(1);
+        i = core::hint::black_box(i.wrapping_add(1));
     }
     mfence();
     let mut k = 0usize;
@@ -179,7 +179,7 @@ unsafe fn write_and_verify_sqe(slot: *mut u32, cmd: &[u32; 16], out: &mut [u32; 
         if v != *cmd.as_ptr().add(k) {
             return false;
         }
-        k = k.wrapping_add(1);
+        k = core::hint::black_box(k.wrapping_add(1));
     }
     true
 }
@@ -1369,7 +1369,7 @@ unsafe fn copy_volatile_from_dma(src_pa: u64, dst: &mut [u8]) {
     let mut i = 0usize;
     while i < n {
         *out.add(i) = read_volatile(src.add(i));
-        i = i.wrapping_add(1);
+        i = core::hint::black_box(i.wrapping_add(1));
     }
 }
 
@@ -1381,7 +1381,7 @@ unsafe fn copy_volatile_to_dma(src: &[u8], dst_pa: u64) {
     let mut i = 0usize;
     while i < n {
         write_volatile(dst.add(i), *inp.add(i));
-        i = i.wrapping_add(1);
+        i = core::hint::black_box(i.wrapping_add(1));
     }
     mfence();
 }

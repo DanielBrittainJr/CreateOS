@@ -613,7 +613,7 @@ unsafe fn carve_huge_pool_range(
     while ri < rcnt {
         let rr = *acpi.rmrr.as_ptr().add(ri);
         exclude(ex, rr.base, rr.len);
-        ri = ri.wrapping_add(1);
+        ri = core::hint::black_box(ri.wrapping_add(1));
     }
 
     let mut end = crate::uefi::conventional_ceiling(MAX_LOW_RAM_PHYS) & !huge_pool::HUGE_PAGE_MASK;

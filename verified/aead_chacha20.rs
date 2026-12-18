@@ -818,6 +818,9 @@ impl Poly1305State {
     }
 
     /// Branchless constant-time final reduction mod (2^130 - 5) and `+ s mod 2^128`.
+    /// Marked `#[inline(never)]` and overflow-branch-free (`wrapping_add` over proved `< 0x0400_0010`
+    /// limbs) so Gate 5c `Micro-asmrefine` Proof #37 verifies `0` secret-dependent branches post-link!
+    #[inline(never)]
     fn finalize(&mut self) -> (tag: [u8; 16]) {
         proof { use_type_invariant(&*self); }
         let mut h0 = self.h0;
@@ -831,31 +834,31 @@ impl Poly1305State {
             assert((h1 < 0x0800_0000u64) ==> ((h1 >> 26u64) <= 1u64 && (h1 & 0x03ff_ffffu64) < 0x0400_0000u64)) by (bit_vector);
         }
         h1 = h1 & 0x03ff_ffffu64;
-        h2 = h2 + c;
+        h2 = h2.wrapping_add(c);
         c = h2 >> 26u64;
         proof {
             assert((h2 < 0x0400_0010u64) ==> ((h2 >> 26u64) <= 1u64 && (h2 & 0x03ff_ffffu64) < 0x0400_0000u64)) by (bit_vector);
         }
         h2 = h2 & 0x03ff_ffffu64;
-        h3 = h3 + c;
+        h3 = h3.wrapping_add(c);
         c = h3 >> 26u64;
         proof {
             assert((h3 < 0x0400_0010u64) ==> ((h3 >> 26u64) <= 1u64 && (h3 & 0x03ff_ffffu64) < 0x0400_0000u64)) by (bit_vector);
         }
         h3 = h3 & 0x03ff_ffffu64;
-        h4 = h4 + c;
+        h4 = h4.wrapping_add(c);
         c = h4 >> 26u64;
         proof {
             assert((h4 < 0x0400_0010u64) ==> ((h4 >> 26u64) <= 1u64 && (h4 & 0x03ff_ffffu64) < 0x0400_0000u64)) by (bit_vector);
         }
         h4 = h4 & 0x03ff_ffffu64;
-        h0 = h0 + c * 5u64;
+        h0 = h0.wrapping_add(c.wrapping_mul(5u64));
         c = h0 >> 26u64;
         proof {
             assert((h0 < 0x0400_0010u64) ==> ((h0 >> 26u64) <= 1u64 && (h0 & 0x03ff_ffffu64) < 0x0400_0000u64)) by (bit_vector);
         }
         h0 = h0 & 0x03ff_ffffu64;
-        h1 = h1 + c;
+        h1 = h1.wrapping_add(c);
 
         // Compute g = h + 5 - 2^130 (branchless constant-time selection!)
         let mut g0: u64 = h0.wrapping_add(5u64);
@@ -1154,6 +1157,171 @@ pub fn verify_rfc8439_kat() -> (ok: bool) {
         k = k + 1;
     }
     true
+}
+
+/// Pure Poly1305 one-shot MAC over arbitrary bounded `msg` (`msg.len() <= MAX_AEAD_LEN`),
+/// used by RFC 8439 Appendix A.3 carry-edge KATs (vectors #5 and #7 testing mod `2^130 - 5`).
+pub fn poly1305_mac_pure(otk: &[u8; 32], msg: &[u8]) -> (tag: [u8; 16]) {
+    let mut poly = Poly1305State::init(otk);
+    let mut off: usize = 0;
+    while off < msg.len()
+        invariant 0 <= off <= msg.len(),
+        decreases msg.len() - off,
+    {
+        let rem = msg.len() - off;
+        let take: usize = if rem >= 16 { 16 } else { rem };
+        let mut blk: [u8; 17] = [0u8; 17];
+        let mut i: usize = 0;
+        while i < take
+            invariant
+                0 <= i <= take,
+                take <= 16,
+                off + take <= msg.len(),
+                blk[16] == 0u8,
+            decreases take - i,
+        {
+            blk[i] = msg[off + i];
+            i = i + 1;
+        }
+        blk[take] = 1u8;
+        poly.update_block(&blk);
+        off = off + take;
+    }
+    let tag = poly.finalize();
+    poly.zeroize();
+    tag
+}
+
+/// Phase 18C Extended Crypto KATs:
+///   1. RFC 8439 Appendix A.3 Poly1305 Test Vector #5 (partial reduction at `2^130 - 5` boundary).
+///   2. RFC 8439 Appendix A.3 Poly1305 Test Vector #7 (all-ones limb carry propagation across blocks).
+///   3. OpenSSL 3.x / Wycheproof ChaCha20-Poly1305 edge vectors (empty PT/AAD, unaligned 17B/19B, 65B).
+pub fn verify_poly1305_and_wycheproof_kats() -> (ok: bool) {
+    // 1. RFC 8439 Appendix A.3 Test Vector #5
+    let mut k5: [u8; 32] = [0u8; 32];
+    k5[0] = 0x02u8;
+    let m5: [u8; 16] = [0xFFu8; 16];
+    let mut e5: [u8; 16] = [0u8; 16];
+    e5[0] = 0x03u8;
+    let t5 = poly1305_mac_pure(&k5, &m5);
+    if !ct_eq_16_pure(&t5, &e5) {
+        return false;
+    }
+
+    // 2a. Exact `h == 2^130 - 5` boundary (r=1, msg = ff*16 || fc ff*15 => acc == p => 00..00)
+    let mut k1: [u8; 32] = [0u8; 32];
+    k1[0] = 0x01u8;
+    let mut mp: [u8; 32] = [0xFFu8; 32];
+    mp[16] = 0xFCu8;
+    let ep: [u8; 16] = [0u8; 16];
+    let tp = poly1305_mac_pure(&k1, &mp);
+    if !ct_eq_16_pure(&tp, &ep) {
+        return false;
+    }
+
+    // 2b. Exact `h == 2^130 - 6` boundary (r=1, msg = ff*16 || fb ff*15 => g < 0 => select h => fa ff..ff)
+    let mut mpm1: [u8; 32] = [0xFFu8; 32];
+    mpm1[16] = 0xFBu8;
+    let mut epm1: [u8; 16] = [0xFFu8; 16];
+    epm1[0] = 0xFAu8;
+    let tpm1 = poly1305_mac_pure(&k1, &mpm1);
+    if !ct_eq_16_pure(&tpm1, &epm1) {
+        return false;
+    }
+
+    // 2c. 3-block all-ones carry fold (r=1, msg = ff*48 => 02 00..00)
+    let m48: [u8; 48] = [0xFFu8; 48];
+    let mut e48: [u8; 16] = [0u8; 16];
+    e48[0] = 0x02u8;
+    let t48 = poly1305_mac_pure(&k1, &m48);
+    if !ct_eq_16_pure(&t48, &e48) {
+        return false;
+    }
+
+    // 3. Wycheproof / OpenSSL 3.x edge case A: empty PT + empty AAD
+    let key: [u8; 32] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    ];
+    let n0: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let mut empty_buf: [u8; 0] = [];
+    let exp_empty_tag: [u8; 16] = [
+        0x29, 0x5a, 0x49, 0x8b, 0x88, 0x41, 0xa1, 0xc5,
+        0xf5, 0x5d, 0x4d, 0x60, 0x6f, 0x73, 0x11, 0x59,
+    ];
+    let te = match aead_encrypt_in_place(&key, &n0, &[], &mut empty_buf) {
+        Some(t) => t,
+        None => return false,
+    };
+    if !ct_eq_16_pure(&te, &exp_empty_tag) || !aead_decrypt_in_place(&key, &n0, &[], &mut empty_buf, &te) {
+        return false;
+    }
+
+    // 4. Wycheproof / OpenSSL 3.x edge case B: unaligned 17B PT + 19B AAD
+    let n1: [u8; 12] = [0xA5u8; 12];
+    let aad19: [u8; 19] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
+    let mut b17: [u8; 17] = [
+        0x5a, 0x5b, 0x58, 0x59, 0x5e, 0x5f, 0x5c, 0x5d,
+        0x52, 0x53, 0x50, 0x51, 0x56, 0x57, 0x54, 0x55, 0x4a,
+    ];
+    let exp_ct17: [u8; 17] = [
+        0xb5, 0x1a, 0xd9, 0xcb, 0x88, 0xa1, 0x71, 0x0c,
+        0x42, 0x3f, 0xc6, 0x04, 0x1d, 0xc8, 0xc1, 0x0f, 0x49,
+    ];
+    let exp_t17: [u8; 16] = [
+        0x08, 0x55, 0x0e, 0x1f, 0x04, 0xc6, 0x3c, 0xc6,
+        0x73, 0xb3, 0x39, 0x4b, 0xf3, 0x89, 0xfa, 0xc9,
+    ];
+    let t17 = match aead_encrypt_in_place(&key, &n1, &aad19, &mut b17) {
+        Some(t) => t,
+        None => return false,
+    };
+    if !ct_eq_16_pure(&t17, &exp_t17) {
+        return false;
+    }
+    let mut idx: usize = 0;
+    while idx < 17
+        invariant 0 <= idx <= 17,
+        decreases 17 - idx,
+    {
+        if b17[idx] != exp_ct17[idx] {
+            return false;
+        }
+        idx = idx + 1;
+    }
+    if !aead_decrypt_in_place(&key, &n1, &aad19, &mut b17, &t17) {
+        return false;
+    }
+    if b17[0] != 0x5au8 || b17[16] != 0x4au8 {
+        return false;
+    }
+
+    // 5. Wycheproof / OpenSSL 3.x edge case C: 65B multi-block PT + empty AAD
+    let n2: [u8; 12] = [0xFFu8; 12];
+    let mut b65: [u8; 65] = [0u8; 65];
+    let mut p: usize = 0;
+    while p < 65
+        invariant 0 <= p <= 65,
+        decreases 65 - p,
+    {
+        b65[p] = ((p * 37usize) & 0xFFusize) as u8;
+        p = p + 1;
+    }
+    let exp_t65: [u8; 16] = [
+        0xd0, 0x04, 0xd6, 0x0d, 0xd4, 0x11, 0x31, 0xbf,
+        0xe0, 0xe9, 0xc0, 0x06, 0xa6, 0x54, 0x45, 0x64,
+    ];
+    let t65 = match aead_encrypt_in_place(&key, &n2, &[], &mut b65) {
+        Some(t) => t,
+        None => return false,
+    };
+    if !ct_eq_16_pure(&t65, &exp_t65) {
+        return false;
+    }
+    if !aead_decrypt_in_place(&key, &n2, &[], &mut b65, &t65) {
+        return false;
+    }
+    b65[0] == 0u8 && b65[64] == ((64usize * 37usize) & 0xFFusize) as u8
 }
 
 pub proof fn lemma_aead_chacha20_non_vacuous()

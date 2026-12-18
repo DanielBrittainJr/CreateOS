@@ -246,12 +246,7 @@ pub(crate) fn hal_zero_and_clflush_raw(p: *mut u8, len: usize) {
 }
 
 pub(crate) unsafe fn store_boot_rng_seed(seed: &[u8; 32], valid: bool) {
-    let dst = BOOT_RNG_SEED.bytes.get().cast::<u8>();
-    let mut i = 0usize;
-    while i < 32 {
-        ptr::write_volatile(dst.add(i), seed[i]);
-        i = black_box(i.wrapping_add(1));
-    }
+    ptr::copy_nonoverlapping(seed.as_ptr(), BOOT_RNG_SEED.bytes.get().cast::<u8>(), 32);
     BOOT_RNG_VALID.store(valid, Ordering::Release);
 }
 
@@ -260,14 +255,10 @@ pub(crate) unsafe fn store_boot_rng_seed(seed: &[u8; 32], valid: bool) {
 pub fn take_boot_rng_seed(out: &mut [u8; 32]) -> bool {
     let valid = BOOT_RNG_VALID.swap(false, Ordering::AcqRel);
     let src = BOOT_RNG_SEED.bytes.get().cast::<u8>();
-    let mut i = 0usize;
-    while i < 32 {
-        out[i] = if valid {
-            unsafe { ptr::read_volatile(src.add(i)) }
-        } else {
-            0u8
-        };
-        i = black_box(i.wrapping_add(1));
+    if valid {
+        unsafe { ptr::copy_nonoverlapping(src, out.as_mut_ptr(), 32); }
+    } else {
+        hal_explicit_zero(out.as_mut_ptr(), 32);
     }
     hal_zero_and_clflush_raw(src, 32);
     valid
@@ -397,8 +388,20 @@ pub extern "C" fn hal_verify_passphrase_ct(
     matched
 }
 
-/// Phase 16B: Derives the 32-byte Vault Master Key directly from the typed passphrase sealed in
-/// `SECRET_VAULT[slot]` plus a per-vault 16-byte `salt` via verified `argon2id_mem` using the
+#[inline(never)]
+unsafe fn copy_slot_masked_64(slot: usize, len: usize, dp: *mut u8) {
+    let slot_ptr = slot_base_ptr(slot) as *const u8;
+    let mut k = 0usize;
+    while k < MAX_PASSWORD_BYTES {
+        let raw = ptr::read_volatile(slot_ptr.add(k));
+        let mask = ((k < len) as u8).wrapping_neg();
+        *dp.add(k) = raw & mask;
+        k = black_box(k.wrapping_add(1));
+    }
+}
+
+/// Phase 16B/18C: Derives the 32-byte Vault Master Key directly from the typed passphrase sealed in
+/// `SECRET_VAULT[slot]` plus a per-slot 16- or 32-byte `salt` via verified `argon2id_mem` using the
 /// full RFC 9106 production profile (`Argon2Params::production_64mib()`: `m = 65,536 KiB = 64 MiB`,
 /// `t = 3`, `p = 4`) backed by the VT-d-isolated (`ProtectedPool`, `P = 0`) physical `64 MiB` slab.
 /// Audited post-link by Gate 5c for anti-DSE `hal_explicit_zero` + `hal_scrub_stack_below`.
@@ -407,14 +410,20 @@ pub extern "C" fn hal_verify_passphrase_ct(
 pub extern "C" fn hal_derive_vault_key_argon2id(
     slot: usize,
     len: usize,
-    salt: &[u8; 16],
+    salt_ptr: *const u8,
+    salt_len: usize,
     scratch_r: &mut [u64; 128],
     scratch_z: &mut [u64; 128],
     addr_blk: &mut [u64; 128],
     out_key: &mut [u8; 32],
 ) -> bool {
     hal_explicit_zero(out_key.as_mut_ptr(), out_key.len());
-    if slot >= SECRET_SLOT_COUNT || len == 0 || len > MAX_PASSWORD_BYTES {
+    if slot >= SECRET_SLOT_COUNT
+        || len == 0
+        || len > MAX_PASSWORD_BYTES
+        || salt_ptr.is_null()
+        || (salt_len != 16 && salt_len != 32)
+    {
         hal_scrub_stack_below();
         return false;
     }
@@ -431,15 +440,7 @@ pub extern "C" fn hal_derive_vault_key_argon2id(
         hal_scrub_stack_below();
         return false;
     }
-    let mut pwd_buf = [0u8; MAX_PASSWORD_BYTES];
-    let slot_ptr = unsafe { slot_base_ptr(slot) as *const u8 };
-    let mut k = 0usize;
-    while k < MAX_PASSWORD_BYTES {
-        let raw = unsafe { ptr::read_volatile(slot_ptr.add(k)) };
-        let mask = ((k < len) as u8).wrapping_neg();
-        pwd_buf[k] = raw & mask;
-        k += 1;
-    }
+    let salt = unsafe { core::slice::from_raw_parts(salt_ptr, salt_len) };
     // Constant-length 96-byte SHA-256 pre-hash eliminates both the variable `pwd.len()` loop and
     // the discrete `|P| >= 45` BLAKE2b block-compression jump inside Argon2id H_0 (`I(|P|; T) = 0`)!
     let mut pre = [0u8; 96];
@@ -447,7 +448,7 @@ pub extern "C" fn hal_derive_vault_key_argon2id(
     unsafe {
         ptr::copy_nonoverlapping(pre_tag.as_ptr(), pre.as_mut_ptr(), 31);
         *pre.as_mut_ptr().add(31) = len as u8;
-        ptr::copy_nonoverlapping(pwd_buf.as_ptr(), pre.as_mut_ptr().add(32), MAX_PASSWORD_BYTES);
+        copy_slot_masked_64(slot, len, pre.as_mut_ptr().add(32));
     }
     let mut fixed_pwd = sha256::digest_to_be_bytes(&sha256::sha256_bytes(&pre));
     hal_explicit_zero(pre.as_mut_ptr(), pre.len());
@@ -473,7 +474,6 @@ pub extern "C" fn hal_derive_vault_key_argon2id(
     hal_explicit_zero(pa as *mut u8, 4096);
     ARGON2_SLAB_BUSY.store(false, Ordering::Release);
     hal_explicit_zero(fixed_pwd.as_mut_ptr(), fixed_pwd.len());
-    hal_explicit_zero(pwd_buf.as_mut_ptr(), pwd_buf.len());
     hal_explicit_zero(scratch_r.as_mut_ptr().cast::<u8>(), scratch_r.len() * 8);
     hal_explicit_zero(scratch_z.as_mut_ptr().cast::<u8>(), scratch_z.len() * 8);
     hal_explicit_zero(addr_blk.as_mut_ptr().cast::<u8>(), addr_blk.len() * 8);
@@ -499,10 +499,7 @@ impl SecretLease {
                 .is_ok()
             {
                 let base = unsafe { slot_base_ptr(i) };
-                hal_explicit_zero(base, SECRET_SLOT_BYTES);
-                unsafe {
-                    crate::cpu::clflush_range(base as u64, SECRET_SLOT_BYTES);
-                }
+                hal_zero_and_clflush_raw(base, SECRET_SLOT_BYTES);
                 return Some(Self { slot: i, len: 0 });
             }
             i += 1;
@@ -566,12 +563,12 @@ impl SecretLease {
     }
 
     /// Derives a 32-byte Vault Master Key directly from the typed passphrase held in this lease
-    /// plus `salt` via verified `argon2id_mem` (`production_64mib` on the physical `64 MiB` slab),
-    /// scrubbing all temporary buffers and the `64 MiB` slab before returning.
+    /// plus `salt` (`16` or `32` bytes) via verified `argon2id_mem` (`production_64mib` on the
+    /// physical `64 MiB` slab), scrubbing all temporary buffers and the `64 MiB` slab before returning.
     #[inline(always)]
     pub fn derive_vault_key_argon2id(
         &self,
-        salt: &[u8; 16],
+        salt: &[u8],
         scratch_r: &mut [u64; 128],
         scratch_z: &mut [u64; 128],
         addr_blk: &mut [u64; 128],
@@ -580,12 +577,55 @@ impl SecretLease {
         hal_derive_vault_key_argon2id(
             self.slot,
             self.len,
-            salt,
+            salt.as_ptr(),
+            salt.len(),
             scratch_r,
             scratch_z,
             addr_blk,
             out_key,
         )
+    }
+
+    /// Zero-copy O(1) swap of two HAL secret slots (for 2-step blind bare-metal enrollment).
+    #[inline(always)]
+    pub fn swap_with(&mut self, other: &mut SecretLease) {
+        core::mem::swap(&mut self.slot, &mut other.slot);
+        core::mem::swap(&mut self.len, &mut other.len);
+    }
+
+    /// Constant-time equality check of two sealed `SecretLease` slots using Z3-proved `ct_eq_32`
+    /// directly in place on static `SECRET_VAULT` slots (`0` stack copies, `0` bytes leave HAL!).
+    #[inline(never)]
+    pub fn eq_lease_ct(&self, other: &SecretLease) -> bool {
+        unsafe {
+            let ap = slot_base_ptr(self.slot) as *const u8;
+            let bp = slot_base_ptr(other.slot) as *const u8;
+            let lo = ct_eq_32(&*(ap as *const [u8; 32]), &*(bp as *const [u8; 32]));
+            let hi = ct_eq_32(&*(ap.add(32) as *const [u8; 32]), &*(bp.add(32) as *const [u8; 32]));
+            lo & hi & (self.len == other.len)
+        }
+    }
+
+    /// Attempts to decode a 56-char Crockford Base32 256-bit Paper Recovery Key sealed in this
+    /// lease and derive `KEK_rec = HMAC-SHA256(rk_256, "CreateOS-V4-Rec:" || salt || vault_id)`.
+    /// Decodes directly from `SECRET_VAULT` (zero stack copy of input); scrubs temp key & stack!
+    #[inline(never)]
+    pub fn derive_recovery_kek_v4(
+        &self,
+        salt: &[u8; 32],
+        vault_id: &[u8; 16],
+        out_kek: &mut [u8; 32],
+    ) -> bool {
+        let slice = unsafe { core::slice::from_raw_parts(slot_base_ptr(self.slot), self.len) };
+        let ok = if let Some(mut rk) = nvme_rw_walled::decode_recovery_key_v4(slice) {
+            *out_kek = nvme_rw_walled::derive_recovery_kek_v4(&rk, salt, vault_id);
+            hal_explicit_zero(rk.as_mut_ptr(), rk.len());
+            true
+        } else {
+            false
+        };
+        hal_scrub_stack_below();
+        ok
     }
 }
 

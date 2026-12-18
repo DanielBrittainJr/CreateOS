@@ -159,6 +159,10 @@ pub enum LockBanner {
     WrongPass(u8),
     RelockedSuperL,
     SealedHalt,
+    EnrollNew,
+    EnrollConfirm,
+    EnrollErr(u8),
+    EntropyDenied,
 }
 
 #[derive(Copy, Clone)]
@@ -389,48 +393,12 @@ pub(crate) fn draw_text_into_strip(
     }
 }
 
-fn format_u64_dec(mut v: u64, out: &mut [u8; 20]) -> usize {
-    if v == 0 {
-        out[0] = b'0';
-        return 1;
-    }
-    let mut rev = [0u8; 20];
-    let mut n = 0usize;
-    while v > 0 && n < 20 {
-        rev[n] = b'0' + (v % 10) as u8;
-        v /= 10;
-        n += 1;
-    }
-    let mut i = 0usize;
-    while i < n {
-        out[i] = rev[n - 1 - i];
-        i += 1;
-    }
-    n
-}
-
+#[inline(never)]
 pub fn build_pill_u64(prefix: &[u8], val: u64, suffix: &[u8], out: &mut [u8; 48]) -> usize {
     let mut k = 0usize;
-    let mut i = 0usize;
-    while i < prefix.len() && k < 48 {
-        out[k] = prefix[i];
-        k += 1;
-        i += 1;
-    }
-    let mut d = [0u8; 20];
-    let dn = format_u64_dec(val, &mut d);
-    i = 0;
-    while i < dn && k < 48 {
-        out[k] = d[i];
-        k += 1;
-        i += 1;
-    }
-    i = 0;
-    while i < suffix.len() && k < 48 {
-        out[k] = suffix[i];
-        k += 1;
-        i += 1;
-    }
+    crate::r3_jit_v2::append_bytes(out, &mut k, prefix);
+    crate::r3_jit_v2::append_u64(out, &mut k, val);
+    crate::r3_jit_v2::append_bytes(out, &mut k, suffix);
     k
 }
 
@@ -673,43 +641,31 @@ fn line_color_for_code(line: &[u8]) -> u32 {
 fn build_editor_status(edit: &EditBuf, focus: FocusPane, out: &mut [u8; 56]) -> usize {
     let mut k = 0usize;
     let pfx = b"Ln ";
-    let mut i = 0usize;
-    while i < pfx.len() && k < 56 {
-        out[k] = pfx[i];
-        k += 1;
-        i += 1;
-    }
+    crate::r3_jit_v2::append_bytes(out, &mut k, pfx);
     let ln = edit.cur_line() + 1;
-    if k + 2 <= 56 {
-        out[k] = b'0' + (ln / 10) as u8;
-        out[k + 1] = b'0' + (ln % 10) as u8;
-        k += 2;
-    }
-    let mid = b"  Col ";
-    i = 0;
-    while i < mid.len() && k < 56 {
-        out[k] = mid[i];
-        k += 1;
-        i += 1;
-    }
+    crate::r3_jit_v2::append_bytes(out, &mut k, &[b'0' + (ln / 10) as u8, b'0' + (ln % 10) as u8]);
+    crate::r3_jit_v2::append_bytes(out, &mut k, b"  Col ");
     let col = edit.cur_col() + 1;
-    if k + 2 <= 56 {
-        out[k] = b'0' + (col / 10) as u8;
-        out[k + 1] = b'0' + (col % 10) as u8;
-        k += 2;
-    }
+    crate::r3_jit_v2::append_bytes(out, &mut k, &[b'0' + (col / 10) as u8, b'0' + (col % 10) as u8]);
     let sfx: &[u8] = if focus == FocusPane::Editor {
         b"  |  Tab: terminal  |  Ctrl+R: run"
     } else {
         b"  |  Tab: editor  |  Ctrl+R: run"
     };
-    i = 0;
-    while i < sfx.len() && k < 56 {
-        out[k] = sfx[i];
-        k += 1;
-        i += 1;
-    }
+    crate::r3_jit_v2::append_bytes(out, &mut k, sfx);
     k
+}
+
+#[inline(never)]
+fn fill_caret_span(strip: &mut [u32], x0: usize, cx: usize, col: u32) {
+    let mut p = 0usize;
+    while p < strip.len() {
+        let px = x0 + p;
+        if px >= cx && px < cx + 9 {
+            strip[p] = col;
+        }
+        p += 1;
+    }
 }
 
 fn layout_label_bytes(p: LayoutPreset) -> &'static [u8] {
@@ -774,11 +730,7 @@ fn fill_editor_span(
         let raw_name = edit.name_bytes();
         let mut tbuf = [0u8; 22];
         let mut tn = raw_name.len().min(20);
-        let mut k = 0usize;
-        while k < tn {
-            tbuf[k] = raw_name[k];
-            k += 1;
-        }
+        tbuf[..tn].copy_from_slice(&raw_name[..tn]);
         if edit.is_unsaved() && tn < tbuf.len() {
             tbuf[tn] = b'*';
             tn += 1;
@@ -825,14 +777,7 @@ fn fill_editor_span(
             draw_text_into_strip(strip, x0, y, left.x + 58, row_y, code, col);
             if focus == FocusPane::Editor && lidx == edit.cur_line() && y >= row_y + 1 && y < row_y + GLYPH_H - 1 {
                 let cx = left.x + 58 + edit.cur_col() * GLYPH_W;
-                let mut p = 0usize;
-                while p < n {
-                    let px = x0 + p;
-                    if px >= cx && px < cx + 9 {
-                        strip[p] = pal.accent;
-                    }
-                    p += 1;
-                }
+                fill_caret_span(strip, x0, cx, pal.accent);
                 if edit.cur_col() < code.len() {
                     draw_text_into_strip(strip, x0, y, cx, row_y, &code[edit.cur_col()..edit.cur_col() + 1], pal.pane_bg);
                 }
@@ -908,14 +853,7 @@ fn fill_shell_span(
             let caret_x = sx + 100 + typed_cmd.len() * GLYPH_W + 2;
             if y >= py + 2 && y < py + GLYPH_H - 2 {
                 let caret_col = if focus == FocusPane::WorkShell { pal.accent } else { pal.border };
-                let mut p = 0usize;
-                while p < n {
-                    let px = x0 + p;
-                    if px >= caret_x && px < caret_x + 9 {
-                        strip[p] = caret_col;
-                    }
-                    p += 1;
-                }
+                fill_caret_span(strip, x0, caret_x, caret_col);
             }
         }
     }
@@ -1201,45 +1139,21 @@ pub fn paint_cursor_move(
     let sw_u16 = (lay.sw.min(u16::MAX as usize)) as u16;
     let sh_u16 = (lay.sh.min(u16::MAX as usize)) as u16;
 
-    let mut rects = [DirtyRectU16::empty(); 2];
-    let mut rcount = 0usize;
-    if let Some((ox, oy)) = old_cursor {
-        let r = DirtyRectU16::cursor_dirty_box(ox, oy, top_u16, sw_u16, sh_u16);
-        if !r.is_empty() {
-            rects[rcount] = r;
-            rcount += 1;
+    let mut any = false;
+    for cur in [old_cursor, new_cursor] {
+        if let Some((cx, cy)) = cur {
+            let r = DirtyRectU16::cursor_dirty_box(cx, cy, top_u16, sw_u16, sh_u16);
+            if !r.is_empty() {
+                any = true;
+                paint_workstation_rect(
+                    rt, lay, info, edit, shell_log, typed_cmd,
+                    r.x0() as usize, r.x1() as usize, r.y0() as usize, r.y1() as usize,
+                    r3_tile, r3_pixels, new_cursor,
+                );
+            }
         }
     }
-    if let Some((nx, ny)) = new_cursor {
-        let r = DirtyRectU16::cursor_dirty_box(nx, ny, top_u16, sw_u16, sh_u16);
-        if !r.is_empty() {
-            rects[rcount] = r;
-            rcount += 1;
-        }
+    if any {
+        rt.flush_prod_fb();
     }
-    if rcount == 0 {
-        return;
-    }
-
-    let mut b = 0usize;
-    while b < rcount {
-        let r = rects[b];
-        paint_workstation_rect(
-            rt,
-            lay,
-            info,
-            edit,
-            shell_log,
-            typed_cmd,
-            r.x0() as usize,
-            r.x1() as usize,
-            r.y0() as usize,
-            r.y1() as usize,
-            r3_tile,
-            r3_pixels,
-            new_cursor,
-        );
-        b += 1;
-    }
-    rt.flush_prod_fb();
 }

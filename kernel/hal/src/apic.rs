@@ -137,7 +137,7 @@ pub(crate) unsafe fn init_lapic_and_timers(
     let mut off = 0x320u32;
     while off <= 0x370 {
         lapic_write(off, masked_lvt);
-        off += 0x10;
+        off = core::hint::black_box(off + 0x10);
     }
     if max_lvt >= 6 {
         lapic_write(0x2F0, masked_lvt);

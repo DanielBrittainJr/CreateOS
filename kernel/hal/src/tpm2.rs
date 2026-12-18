@@ -148,36 +148,16 @@ unsafe fn crb_submit_cmd(cmd: &[u8], resp_out: &mut [u8]) -> Result<usize, u8> {
     // 1. Request Locality 0 per TCG PTP CRB: wait for `LOC_STATE` (valid + assigned + activeLoc==0)
     //    AND `LOC_STS.Granted == 1` (never require `beenSeized` bit 1!).
     crb_write32(CRB_LOC_CTRL, CRB_LOC_CTRL_REQUEST_ACCESS);
-    let mut loc_ok = false;
-    let mut tries = 0u32;
-    while tries < CRB_POLL_LIMIT {
-        if (crb_read32(CRB_LOC_STATE) & CRB_LOC_STATE_LOC0_MASK) == CRB_LOC_STATE_LOC0_VAL
-            && (crb_read32(CRB_LOC_STS) & CRB_LOC_STS_GRANTED) == CRB_LOC_STS_GRANTED
-        {
-            loc_ok = true;
-            break;
-        }
-        cpu_pause();
-        tries = tries.wrapping_add(1);
-    }
-    if !loc_ok {
+    if !crb_wait_mask(CRB_LOC_STATE, CRB_LOC_STATE_LOC0_MASK, CRB_LOC_STATE_LOC0_VAL)
+        || !crb_wait_mask(CRB_LOC_STS, CRB_LOC_STS_GRANTED, CRB_LOC_STS_GRANTED)
+    {
         return Err(1);
     }
     // 2. Wake TPM from Idle -> Command Ready and confirm no `tpmSts` error or stuck `tpmIdle`
     crb_write32(CRB_CTRL_REQ, CRB_CTRL_REQ_CMD_READY);
-    let mut ready_ok = false;
-    tries = 0u32;
-    while tries < CRB_POLL_LIMIT {
-        let req = crb_read32(CRB_CTRL_REQ);
-        let sts = crb_read32(CRB_CTRL_STS);
-        if (req & CRB_CTRL_REQ_CMD_READY) == 0 && (sts & (CRB_CTRL_STS_ERROR | CRB_CTRL_STS_IDLE)) == 0 {
-            ready_ok = true;
-            break;
-        }
-        cpu_pause();
-        tries = tries.wrapping_add(1);
-    }
-    if !ready_ok {
+    if !crb_wait_mask(CRB_CTRL_REQ, CRB_CTRL_REQ_CMD_READY, 0)
+        || !crb_wait_mask(CRB_CTRL_STS, CRB_CTRL_STS_ERROR | CRB_CTRL_STS_IDLE, 0)
+    {
         crb_write32(CRB_LOC_CTRL, CRB_LOC_CTRL_RELINQUISH);
         return Err(2);
     }
@@ -194,12 +174,7 @@ unsafe fn crb_submit_cmd(cmd: &[u8], resp_out: &mut [u8]) -> Result<usize, u8> {
     }
     // 4. Copy command into verified CRB command buffer, clear stale CANCEL, & ring START
     let cmd_ptr = cmd_pa as *mut u8;
-    let src_ptr = cmd.as_ptr();
-    let mut i = 0usize;
-    while i < clen {
-        ptr::write_volatile(cmd_ptr.add(i), *src_ptr.add(i));
-        i = core::hint::black_box(i.wrapping_add(1));
-    }
+    crb_copy_volatile(cmd_ptr, cmd.as_ptr(), clen);
     mfence();
     crb_write32(CRB_CTRL_CANCEL, 0u32);
     crb_write32(CRB_CTRL_START, 1u32);
@@ -218,15 +193,19 @@ unsafe fn crb_submit_cmd(cmd: &[u8], resp_out: &mut [u8]) -> Result<usize, u8> {
         crb_wipe_and_release(cmd_ptr, clen, rsp_ptr, 256);
         return Err(5);
     }
-    let dst_ptr = resp_out.as_mut_ptr();
-    let mut k = 0usize;
-    while k < resp_sz {
-        *dst_ptr.add(k) = ptr::read_volatile(rsp_ptr.add(k));
-        k = core::hint::black_box(k.wrapping_add(1));
-    }
+    crb_copy_volatile(resp_out.as_mut_ptr(), rsp_ptr, resp_sz);
     // Wipe hardware CRB command + response MMIO RAM (prevents TPM2_Unseal plaintext residue!)
     crb_wipe_and_release(cmd_ptr, clen, rsp_ptr, resp_sz);
     Ok(resp_sz)
+}
+
+#[inline(never)]
+unsafe fn crb_copy_volatile(dst: *mut u8, src: *const u8, n: usize) {
+    let mut i = 0usize;
+    while i < n {
+        ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
+        i = core::hint::black_box(i.wrapping_add(1));
+    }
 }
 
 #[inline(never)]
@@ -244,28 +223,36 @@ unsafe fn crb_run_step(w: &mut Tpm2WorkArea, enc_len: Option<usize>) -> Result<(
     }
 }
 
+#[inline(never)]
+unsafe fn crb_resp_slice(resp: &[u8; 256], rlen: usize) -> &[u8] {
+    core::slice::from_raw_parts(resp.as_ptr(), rlen.min(256))
+}
+
 /// Probes ACPI `TPM2` + CRB MMIO (`0xFED4_0000` `UC`), validates `start_method == 7` & `ctrl_area == 0xFED4_0040`
 /// via Verus `boot_parse_v2`, executes live `TPM2_GetCapability` + `TPM2_PCR_Read(0, 2, 4, 7)` +
 /// `TPM2_NV_Read(0x0140_0020)` + `TPM2_StartAuthSession` + `TPM2_PolicyPCR(0, 2, 4, 7)` +
 /// `TPM2_Unseal(0x8100_0020)` + `TPM2_FlushContext`, and constructs `AemSealState` from real hardware RCs.
+const EMPTY_TPM_REP: Tpm2AemReport = Tpm2AemReport {
+    acpi_present: false,
+    crb_method_valid: false,
+    crb_ready: false,
+    crb_fail_stage: 0,
+    status: AemStatus::DegradedNoTpm,
+    aem_verified: false,
+    hw_cap_rc: 0xFFFF_FFFF,
+    pcr_read_rc: 0xFFFF_FFFF,
+    pcr_read_ok: false,
+    pcr0_prefix: 0,
+    nv_read_rc: 0xFFFF_FFFF,
+    nv_counter: 0,
+    policy_rc: 0xFFFF_FFFF,
+    unseal_rc: 0xFFFF_FFFF,
+};
+
 #[inline(never)]
 pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64) -> Tpm2AemReport {
-    let mut rep = Tpm2AemReport {
-        acpi_present: info.tpm2_present,
-        crb_method_valid: false,
-        crb_ready: false,
-        crb_fail_stage: 0,
-        status: AemStatus::DegradedNoTpm,
-        aem_verified: false,
-        hw_cap_rc: 0xFFFF_FFFF,
-        pcr_read_rc: 0xFFFF_FFFF,
-        pcr_read_ok: false,
-        pcr0_prefix: 0,
-        nv_read_rc: 0xFFFF_FFFF,
-        nv_counter: 0,
-        policy_rc: 0xFFFF_FFFF,
-        unseal_rc: 0xFFFF_FFFF,
-    };
+    let mut rep = EMPTY_TPM_REP;
+    rep.acpi_present = info.tpm2_present;
     let crb_method_valid = info.tpm2_present
         && is_valid_tpm2_crb_config(
             info.tpm2_start_method,
@@ -293,10 +280,7 @@ pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64)
             match crb_run_step(w, l1) {
                 Ok((rlen, rc)) => {
                     rep.pcr_read_rc = rc;
-                    rep.pcr_read_ok = parse_pcr_read_0247_digests(
-                        core::slice::from_raw_parts(w.resp.as_ptr(), rlen.min(256)),
-                        &mut w.pcr128,
-                    );
+                    rep.pcr_read_ok = parse_pcr_read_0247_digests(crb_resp_slice(&w.resp, rlen), &mut w.pcr128);
                     if rep.pcr_read_ok {
                         rep.pcr0_prefix = u32::from_be_bytes([w.pcr128[0], w.pcr128[1], w.pcr128[2], w.pcr128[3]]);
                         w.pcr_digest = digest_to_be_bytes(&sha256_bytes(&w.pcr128));
@@ -309,9 +293,7 @@ pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64)
             let l2 = encode_nv_read(&mut w.cmd, TPM2_NV_COUNTER_INDEX, 8);
             if let Ok((rlen, rc)) = crb_run_step(w, l2) {
                 rep.nv_read_rc = rc;
-                if let Some(v) = parse_nv_read_u64_response(
-                    core::slice::from_raw_parts(w.resp.as_ptr(), rlen.min(256)),
-                ) {
+                if let Some(v) = parse_nv_read_u64_response(crb_resp_slice(&w.resp, rlen)) {
                     rep.nv_counter = v;
                 }
             }
@@ -319,9 +301,7 @@ pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64)
         if rep.crb_ready && rep.pcr_read_ok {
             let l3 = encode_start_auth_session(&mut w.cmd, &w.pcr_digest);
             if let Ok((rlen, _)) = crb_run_step(w, l3) {
-                if let Some(sh) = parse_start_auth_session_response(
-                    core::slice::from_raw_parts(w.resp.as_ptr(), rlen.min(256)),
-                ) {
+                if let Some(sh) = parse_start_auth_session_response(crb_resp_slice(&w.resp, rlen)) {
                     let l4 = encode_policy_pcr_0247(&mut w.cmd, sh, &w.pcr_digest);
                     if let Ok((_, prc)) = crb_run_step(w, l4) {
                         rep.policy_rc = prc;
@@ -329,10 +309,7 @@ pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64)
                     if rep.policy_rc == TPM2_RC_SUCCESS {
                         let l5 = encode_unseal(&mut w.cmd, TPM2_AEM_SEAL_HANDLE, sh);
                         if let Ok((urlen, urc)) = crb_run_step(w, l5) {
-                            let parsed = parse_unseal_response(
-                                core::slice::from_raw_parts(w.resp.as_ptr(), urlen.min(256)),
-                                &mut w.unsealed,
-                            );
+                            let parsed = parse_unseal_response(crb_resp_slice(&w.resp, urlen), &mut w.unsealed);
                             let mut nz = 0u8;
                             let mut ui = 0usize;
                             while ui < w.unsealed.len() {

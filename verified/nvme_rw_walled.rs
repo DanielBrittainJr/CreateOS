@@ -27,7 +27,10 @@ extern crate aead_chacha20;
 extern crate sha256;
 
 use lba_wall::{ieee_crc32, LbaWall};
-use sha256::{ct_eq_32_pure, hmac_sha256_32, spec_hmac_sha256_32};
+use sha256::{
+    ct_eq_32_pure, digest_to_be_bytes, hmac_sha256_32, sha256_bytes, spec_digest_bytes,
+    spec_hmac_sha256_32, spec_sha256,
+};
 use vtd_nvme_rw::SLAB_2M;
 use vstd::prelude::*;
 
@@ -1144,6 +1147,7 @@ pub struct VaultSuperblockV3 {
     pub dir_tag: [u8; 16],
 }
 
+#[inline(never)]
 fn copy_fixed_16(src: &[u8], off: usize) -> (out: [u8; 16])
     requires off + 16 <= src.len(),
     ensures forall|k: int| 0 <= k < 16 ==> out@[k] == src@[off as int + k],
@@ -1163,6 +1167,7 @@ fn copy_fixed_16(src: &[u8], off: usize) -> (out: [u8; 16])
     out
 }
 
+#[inline(never)]
 fn copy_fixed_32(src: &[u8], off: usize) -> (out: [u8; 32])
     requires off + 32 <= src.len(),
     ensures forall|k: int| 0 <= k < 32 ==> out@[k] == src@[off as int + k],
@@ -1182,6 +1187,7 @@ fn copy_fixed_32(src: &[u8], off: usize) -> (out: [u8; 32])
     out
 }
 
+#[inline(never)]
 fn write_fixed_16(dst: &mut [u8], off: usize, src: &[u8; 16])
     requires off + 16 <= old(dst).len(),
     ensures
@@ -1206,6 +1212,7 @@ fn write_fixed_16(dst: &mut [u8], off: usize, src: &[u8; 16])
     }
 }
 
+#[inline(never)]
 fn write_fixed_32(dst: &mut [u8], off: usize, src: &[u8; 32])
     requires off + 32 <= old(dst).len(),
     ensures
@@ -1760,6 +1767,868 @@ pub proof fn lemma_nvme_rw_walled_non_vacuous()
         !spec_valid_vault_name_byte(0x2Fu8),
         !spec_valid_vault_name_byte(0x5Cu8),
         spec_valid_vault_name_byte(0x61u8),
+{
+}
+
+// ===========================================================================
+// 5. Phase 18C — Fail-Closed Hardware Entropy Gate, Multi-Slot Binary `CREATEV4`
+//    Keyslot Superblock (`656 B`, 4 × 128 B Keyslots), Z3 `ct_eq_32` MAC Bridge,
+//    Last-Slot Wipe Protection, & Crockford Base32 256-Bit Paper Recovery Key
+// ===========================================================================
+
+pub const VAULT_SB_V4_MAGIC: u64 = 0x4352_4541_5445_5634u64; // "CREATEV4"
+pub const VAULT_SB_V4_VERSION: u32 = 4u32;
+pub const VAULT_SB_V4_PAYLOAD_BYTES: usize = 624;
+pub const VAULT_SB_V4_BYTES: usize = 656;
+pub const VAULT_KEYSLOT_COUNT: usize = 4;
+pub const VAULT_KEYSLOT_STRIDE: usize = 128;
+
+pub const KEYSLOT_STATE_EMPTY: u8 = 0u8;
+pub const KEYSLOT_STATE_ACTIVE: u8 = 1u8;
+
+pub const KEYSLOT_KIND_NONE: u8 = 0u8;
+pub const KEYSLOT_KIND_PASSPHRASE_ARGON2ID: u8 = 1u8;
+pub const KEYSLOT_KIND_RECOVERY_256: u8 = 2u8;
+pub const KEYSLOT_KIND_FIDO2_HMAC: u8 = 3u8;
+
+pub const KEYSLOT_MIN_ARGON2_M_KIB: u32 = 65_536u32;
+pub const KEYSLOT_MIN_ARGON2_T: u16 = 3u16;
+pub const KEYSLOT_ARGON2_LANES: u32 = 4u32;
+
+pub const RECOVERY_KEY_DATA_CHARS: usize = 52;
+pub const RECOVERY_KEY_CSUM_CHARS: usize = 4;
+pub const RECOVERY_KEY_CHARS: usize = 56;
+pub const HW_ENTROPY_MIN_KEYGEN_BITS: u16 = 256u16;
+
+// --- 5a. Hardware Entropy Quality & Non-Degenerate Output Validation ---
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct EntropyQuality {
+    pub uefi_bits: u16,
+    pub cpu_bits: u16,
+    pub tpm_bits: u16,
+}
+
+pub open spec fn spec_clamp_src_bits(b: u16) -> int {
+    if b > 256u16 { 256 } else { b as int }
+}
+
+pub open spec fn spec_hw_entropy_bits_total(q: EntropyQuality) -> int {
+    spec_clamp_src_bits(q.uefi_bits)
+        + spec_clamp_src_bits(q.cpu_bits)
+        + spec_clamp_src_bits(q.tpm_bits)
+}
+
+/// Checks that a 32-byte hardware RNG buffer is neither all-`0x00` nor all-`0xFF`
+/// (catches AMD Zen 2 `RDRAND` all-`0xFF` erratum, Zen 5 `RDSEED` all-`0x00` `CVE-2025-62626`,
+/// and stubbed firmware `EFI_RNG_PROTOCOL` implementations!).
+#[inline(never)]
+pub fn bytes_non_degenerate_32(b: &[u8; 32]) -> (ok: bool)
+    ensures
+        ok <==> (
+            (exists|i: int| 0 <= i < 32 && b@[i] != 0u8)
+            && (exists|j: int| 0 <= j < 32 && b@[j] != 0xFFu8)
+        ),
+{
+    let mut any_nz = false;
+    let mut any_nff = false;
+    let mut i: usize = 0;
+    while i < 32
+        invariant
+            0 <= i <= 32,
+            any_nz <==> (exists|k: int| 0 <= k < i as int && b@[k] != 0u8),
+            any_nff <==> (exists|k: int| 0 <= k < i as int && b@[k] != 0xFFu8),
+        decreases 32 - i,
+    {
+        if b[i] != 0u8 {
+            any_nz = true;
+        }
+        if b[i] != 0xFFu8 {
+            any_nff = true;
+        }
+        i = i + 1;
+    }
+    any_nz && any_nff
+}
+
+/// Honest per-source-clamped (`<= 256` bits each) hardware entropy sum (`0..=768`).
+#[inline(never)]
+pub fn hw_entropy_bits_total(q: EntropyQuality) -> (bits: u16)
+    ensures
+        bits as int == spec_hw_entropy_bits_total(q),
+        bits <= 768u16,
+{
+    let u = if q.uefi_bits > 256u16 { 256u16 } else { q.uefi_bits };
+    let c = if q.cpu_bits > 256u16 { 256u16 } else { q.cpu_bits };
+    let t = if q.tpm_bits > 256u16 { 256u16 } else { q.tpm_bits };
+    u + c + t
+}
+
+/// Fail-closed gate required before minting ANY permanent vault Master Key or Paper Recovery Key.
+#[inline(never)]
+pub fn entropy_sufficient_for_keygen(q: EntropyQuality) -> (ok: bool)
+    ensures
+        ok <==> spec_hw_entropy_bits_total(q) >= (HW_ENTROPY_MIN_KEYGEN_BITS as int),
+        (q.uefi_bits == 0u16 && q.cpu_bits == 0u16 && q.tpm_bits == 0u16) ==> !ok,
+{
+    hw_entropy_bits_total(q) >= HW_ENTROPY_MIN_KEYGEN_BITS
+}
+
+// --- 5b. Multi-Slot Binary `CREATEV4` Keyslot Table & Superblock ---
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct VaultKeyslotEntryV4 {
+    pub state: u8,
+    pub kind: u8,
+    pub kdf_t_cost: u16,
+    pub kdf_m_kib: u32,
+    pub kdf_lanes: u32,
+    pub salt: [u8; 32],
+    pub wrap_siv: [u8; 32],
+    pub wrapped_mk: [u8; 32],
+    pub wrap_tag: [u8; 16],
+}
+
+impl VaultKeyslotEntryV4 {
+    pub fn empty() -> (e: Self)
+        ensures e.state == KEYSLOT_STATE_EMPTY && e.kind == KEYSLOT_KIND_NONE,
+    {
+        VaultKeyslotEntryV4 {
+            state: KEYSLOT_STATE_EMPTY,
+            kind: KEYSLOT_KIND_NONE,
+            kdf_t_cost: 0u16,
+            kdf_m_kib: 0u32,
+            kdf_lanes: 0u32,
+            salt: [0u8; 32],
+            wrap_siv: [0u8; 32],
+            wrapped_mk: [0u8; 32],
+            wrap_tag: [0u8; 16],
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct VaultKeyslotsTableV4 {
+    pub epoch: u64,
+    pub vault_id: [u8; 16],
+    pub auth_ok_tpm_ctr: u64,
+    pub slots: [VaultKeyslotEntryV4; 4],
+    pub legacy_v3: bool,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct VaultSuperblockV4 {
+    pub epoch: u64,
+    pub active_data_slot: u8,
+    pub tpm_nv_counter: u64,
+    pub vault_id: [u8; 16],
+    pub auth_ok_tpm_ctr: u64,
+    pub slots: [VaultKeyslotEntryV4; 4],
+    pub dir_siv: [u8; 32],
+    pub dir_tag: [u8; 16],
+}
+
+pub open spec fn spec_bytes_non_degenerate_32(b: Seq<u8>) -> bool {
+    b.len() == 32
+        && (exists|i: int| 0 <= i < 32 && b[i] != 0u8)
+        && (exists|j: int| 0 <= j < 32 && b[j] != 0xFFu8)
+}
+
+pub open spec fn spec_keyslot_entry_valid_v4(e: VaultKeyslotEntryV4) -> bool {
+    if e.state == KEYSLOT_STATE_EMPTY {
+        e.kind == KEYSLOT_KIND_NONE
+    } else if e.state == KEYSLOT_STATE_ACTIVE {
+        if e.kind == KEYSLOT_KIND_PASSPHRASE_ARGON2ID {
+            e.kdf_m_kib >= KEYSLOT_MIN_ARGON2_M_KIB
+                && e.kdf_t_cost >= KEYSLOT_MIN_ARGON2_T
+                && e.kdf_lanes == KEYSLOT_ARGON2_LANES
+                && spec_bytes_non_degenerate_32(e.salt@)
+        } else if e.kind == KEYSLOT_KIND_RECOVERY_256 || e.kind == KEYSLOT_KIND_FIDO2_HMAC {
+            spec_bytes_non_degenerate_32(e.salt@)
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+/// Validates one binary keyslot entry: enforces hard Argon2id floor (`m >= 64 MiB, t >= 3, p = 4`)
+/// and non-degenerate 32-byte salt on every active slot (zero PBKDF2 / weak-KDF downgrade!).
+#[inline(never)]
+pub fn keyslot_entry_valid_v4(e: &VaultKeyslotEntryV4) -> (ok: bool)
+    ensures
+        ok == spec_keyslot_entry_valid_v4(*e),
+        (e.state == KEYSLOT_STATE_ACTIVE && e.kind == KEYSLOT_KIND_PASSPHRASE_ARGON2ID && ok) ==> (
+            e.kdf_m_kib >= KEYSLOT_MIN_ARGON2_M_KIB
+            && e.kdf_t_cost >= KEYSLOT_MIN_ARGON2_T
+            && e.kdf_lanes == KEYSLOT_ARGON2_LANES
+        ),
+{
+    if e.state == KEYSLOT_STATE_EMPTY {
+        e.kind == KEYSLOT_KIND_NONE
+    } else if e.state == KEYSLOT_STATE_ACTIVE {
+        if e.kind == KEYSLOT_KIND_PASSPHRASE_ARGON2ID {
+            e.kdf_m_kib >= KEYSLOT_MIN_ARGON2_M_KIB
+                && e.kdf_t_cost >= KEYSLOT_MIN_ARGON2_T
+                && e.kdf_lanes == KEYSLOT_ARGON2_LANES
+                && bytes_non_degenerate_32(&e.salt)
+        } else if e.kind == KEYSLOT_KIND_RECOVERY_256 || e.kind == KEYSLOT_KIND_FIDO2_HMAC {
+            bytes_non_degenerate_32(&e.salt)
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+pub open spec fn spec_slot_is_active_valid(e: VaultKeyslotEntryV4) -> bool {
+    e.state == KEYSLOT_STATE_ACTIVE && spec_keyslot_entry_valid_v4(e)
+}
+
+pub open spec fn spec_active_keyslot_count_v4(slots: Seq<VaultKeyslotEntryV4>) -> int {
+    (if slots.len() > 0 && spec_slot_is_active_valid(slots[0]) { 1int } else { 0int })
+    + (if slots.len() > 1 && spec_slot_is_active_valid(slots[1]) { 1int } else { 0int })
+    + (if slots.len() > 2 && spec_slot_is_active_valid(slots[2]) { 1int } else { 0int })
+    + (if slots.len() > 3 && spec_slot_is_active_valid(slots[3]) { 1int } else { 0int })
+}
+
+#[inline(never)]
+pub fn active_keyslot_count_v4(slots: &[VaultKeyslotEntryV4; 4]) -> (cnt: u8)
+    ensures
+        cnt as int == spec_active_keyslot_count_v4(slots@),
+        cnt <= 4u8,
+{
+    let c0: u8 = if slots[0].state == KEYSLOT_STATE_ACTIVE && keyslot_entry_valid_v4(&slots[0]) { 1u8 } else { 0u8 };
+    let c1: u8 = if slots[1].state == KEYSLOT_STATE_ACTIVE && keyslot_entry_valid_v4(&slots[1]) { 1u8 } else { 0u8 };
+    let c2: u8 = if slots[2].state == KEYSLOT_STATE_ACTIVE && keyslot_entry_valid_v4(&slots[2]) { 1u8 } else { 0u8 };
+    let c3: u8 = if slots[3].state == KEYSLOT_STATE_ACTIVE && keyslot_entry_valid_v4(&slots[3]) { 1u8 } else { 0u8 };
+    c0 + c1 + c2 + c3
+}
+
+/// Last-Slot Wipe Protection (beats LUKS2): refuses revoking/wiping any keyslot unless at least
+/// TWO valid active keyslots exist (guarantees >= 1 working unlock keyslot ALWAYS remains!).
+#[inline(never)]
+pub fn can_revoke_keyslot_v4(slots: &[VaultKeyslotEntryV4; 4], idx: usize) -> (ok: bool)
+    ensures
+        ok <==> (
+            idx < VAULT_KEYSLOT_COUNT
+            && spec_slot_is_active_valid(slots@[idx as int])
+            && spec_active_keyslot_count_v4(slots@) >= 2
+        ),
+        spec_active_keyslot_count_v4(slots@) <= 1 ==> !ok,
+{
+    if idx >= VAULT_KEYSLOT_COUNT {
+        return false;
+    }
+    if slots[idx].state != KEYSLOT_STATE_ACTIVE || !keyslot_entry_valid_v4(&slots[idx]) {
+        return false;
+    }
+    active_keyslot_count_v4(slots) >= 2u8
+}
+
+fn put_u16_le(buf: &mut [u8], off: usize, v: u16)
+    requires off + 2 <= old(buf).len(),
+    ensures
+        final(buf).len() == old(buf).len(),
+        final(buf)@[off as int] == (v & 0xFFu16) as u8,
+        final(buf)@[off as int + 1] == ((v >> 8u16) & 0xFFu16) as u8,
+        forall|j: int| 0 <= j < old(buf).len() && (j < off as int || j >= (off + 2) as int)
+            ==> final(buf)@[j] == old(buf)@[j],
+{
+    buf[off] = (v & 0xFFu16) as u8;
+    buf[off + 1] = ((v >> 8u16) & 0xFFu16) as u8;
+}
+
+fn get_u16_le(buf: &[u8], off: usize) -> (v: u16)
+    requires off + 2 <= buf.len(),
+{
+    (buf[off] as u16) | ((buf[off + 1] as u16) << 8u16)
+}
+
+pub open spec fn spec_sb_v4_mac(k_sb: Seq<u8>, payload: Seq<u8>) -> Seq<u8> {
+    spec_hmac_sha256_32(k_sb, spec_digest_bytes(spec_sha256(payload)))
+}
+
+/// Computes `(expected_mac, stored_mac)` for a 656-byte `CREATEV4` superblock using Hash-then-HMAC
+/// `HMAC-SHA256(K_sb, SHA-256(buf[0..624]))` so Layer-2 verifies equality via Z3-proved `ct_eq_32`!
+#[inline(never)]
+pub fn compute_superblock_v4_mac(buf: &[u8; 656], k_sb: &[u8; 32]) -> (pair: ([u8; 32], [u8; 32]))
+    ensures
+        pair.0@ =~= spec_sb_v4_mac(k_sb@, buf@[0..624]),
+        pair.1@ =~= buf@[624..656],
+{
+    let payload = &buf[..624];
+    let digest = sha256_bytes(payload);
+    let dbytes = digest_to_be_bytes(&digest);
+    let expected = hmac_sha256_32(k_sb, &dbytes);
+    let stored = copy_fixed_32(buf, 624);
+    proof {
+        assert(buf@[0..624] =~= payload@);
+        assert(buf@[624..656] =~= stored@);
+    }
+    (expected, stored)
+}
+
+/// Computes `(expected_mac, stored_mac)` for a legacy 224-byte `CREATEV3` superblock so Layer-2
+/// verifies equality via Z3-proved `kernel_hal::secret::ct_eq_32`!
+#[inline(never)]
+pub fn compute_superblock_v3_mac(buf: &[u8; 224], k_sb: &[u8; 32]) -> (pair: ([u8; 32], [u8; 32]))
+    ensures
+        pair.0@ =~= spec_hmac_sha256_32(k_sb@, buf@[0..192]),
+        pair.1@ =~= buf@[192..224],
+{
+    let payload = &buf[..192];
+    let expected = hmac_sha256_32(k_sb, payload);
+    let stored = copy_fixed_32(buf, 192);
+    proof {
+        assert(buf@[0..192] =~= payload@);
+        assert(buf@[192..224] =~= stored@);
+    }
+    (expected, stored)
+}
+
+#[inline(never)]
+fn encode_slot_v4(dst: &mut [u8], base: usize, e: &VaultKeyslotEntryV4)
+    requires base + VAULT_KEYSLOT_STRIDE <= old(dst).len(),
+    ensures
+        final(dst).len() == old(dst).len(),
+        forall|j: int| 0 <= j < old(dst).len() && (j < base as int || j >= (base + VAULT_KEYSLOT_STRIDE) as int)
+            ==> final(dst)@[j] == old(dst)@[j],
+{
+    dst[base] = e.state;
+    dst[base + 1] = e.kind;
+    put_u16_le(dst, base + 2, e.kdf_t_cost);
+    put_u32_le(dst, base + 4, e.kdf_m_kib);
+    put_u32_le(dst, base + 8, e.kdf_lanes);
+    put_u32_le(dst, base + 12, 0u32);
+    write_fixed_32(dst, base + 16, &e.salt);
+    write_fixed_32(dst, base + 48, &e.wrap_siv);
+    write_fixed_32(dst, base + 80, &e.wrapped_mk);
+    write_fixed_16(dst, base + 112, &e.wrap_tag);
+}
+
+#[inline(never)]
+fn decode_slot_v4(src: &[u8], base: usize) -> (e: VaultKeyslotEntryV4)
+    requires base + VAULT_KEYSLOT_STRIDE <= src.len(),
+{
+    VaultKeyslotEntryV4 {
+        state: src[base],
+        kind: src[base + 1],
+        kdf_t_cost: get_u16_le(src, base + 2),
+        kdf_m_kib: get_u32_le(src, base + 4),
+        kdf_lanes: get_u32_le(src, base + 8),
+        salt: copy_fixed_32(src, base + 16),
+        wrap_siv: copy_fixed_32(src, base + 48),
+        wrapped_mk: copy_fixed_32(src, base + 80),
+        wrap_tag: copy_fixed_16(src, base + 112),
+    }
+}
+
+/// Encodes an authenticated multi-slot `CREATEV4` superblock (`624 B` payload + `32 B` Hash-then-HMAC).
+#[inline(never)]
+pub fn encode_superblock_v4(
+    sb: &VaultSuperblockV4,
+    sb_slot_bit: u8,
+    k_sb: &[u8; 32],
+) -> (out: [u8; 656])
+    ensures
+        out@[624..656] =~= spec_sb_v4_mac(k_sb@, out@[0..624]),
+{
+    let mut out = [0u8; 656];
+    put_u64_le(&mut out, 0, VAULT_SB_V4_MAGIC);
+    put_u32_le(&mut out, 8, VAULT_SB_V4_VERSION);
+    out[12] = sb_slot_bit;
+    out[13] = sb.active_data_slot;
+    let mut mask: u8 = 0u8;
+    if sb.slots[0].state == KEYSLOT_STATE_ACTIVE { mask = mask | 1u8; }
+    if sb.slots[1].state == KEYSLOT_STATE_ACTIVE { mask = mask | 2u8; }
+    if sb.slots[2].state == KEYSLOT_STATE_ACTIVE { mask = mask | 4u8; }
+    if sb.slots[3].state == KEYSLOT_STATE_ACTIVE { mask = mask | 8u8; }
+    out[14] = mask;
+    out[15] = 0u8;
+    put_u64_le(&mut out, 16, sb.epoch);
+    put_u64_le(&mut out, 24, sb.tpm_nv_counter);
+    write_fixed_16(&mut out, 32, &sb.vault_id);
+    put_u64_le(&mut out, 48, sb.auth_ok_tpm_ctr);
+    put_u64_le(&mut out, 56, 0u64);
+    encode_slot_v4(&mut out, 64, &sb.slots[0]);
+    encode_slot_v4(&mut out, 192, &sb.slots[1]);
+    encode_slot_v4(&mut out, 320, &sb.slots[2]);
+    encode_slot_v4(&mut out, 448, &sb.slots[3]);
+    write_fixed_32(&mut out, 576, &sb.dir_siv);
+    write_fixed_16(&mut out, 608, &sb.dir_tag);
+
+    let payload = &out[..624];
+    let digest = sha256_bytes(payload);
+    let dbytes = digest_to_be_bytes(&digest);
+    let mac = hmac_sha256_32(k_sb, &dbytes);
+    write_fixed_32(&mut out, 624, &mac);
+    proof {
+        assert(out@[0..624] =~= payload@);
+        assert(out@[624..656] =~= mac@);
+    }
+    out
+}
+
+/// Extracts pre-authentication `CREATEV4` keyslot table (requires >= 1 valid active keyslot).
+/// `wrap_tag` authenticates the unwrapped `master_key`, and `decode_superblock_v4_with_ct_mac`
+/// subsequently verifies the full 624-byte header under `K_sb` via Z3-proved `ct_eq_32`.
+#[inline(never)]
+pub fn decode_keyslots_v4(buf: &[u8; 656], expected_slot_bit: u8) -> (res: Option<VaultKeyslotsTableV4>)
+    ensures
+        res.is_some() ==> (
+            buf@[12] == expected_slot_bit
+            && buf@[13] <= 1u8
+            && res.unwrap().epoch >= 1u64
+            && spec_active_keyslot_count_v4(res.unwrap().slots@) >= 1
+        ),
+{
+    if get_u64_le(buf, 0) != VAULT_SB_V4_MAGIC || get_u32_le(buf, 8) != VAULT_SB_V4_VERSION {
+        return None;
+    }
+    if buf[12] != expected_slot_bit || buf[13] > 1u8 || buf[14] == 0u8 || (buf[14] & 0xF0u8) != 0u8 {
+        return None;
+    }
+    let epoch = get_u64_le(buf, 16);
+    if epoch == 0u64 {
+        return None;
+    }
+    let vault_id = copy_fixed_16(buf, 32);
+    if !any_nonzero_16(&vault_id) {
+        return None;
+    }
+    let s0 = decode_slot_v4(buf, 64);
+    let s1 = decode_slot_v4(buf, 192);
+    let s2 = decode_slot_v4(buf, 320);
+    let s3 = decode_slot_v4(buf, 448);
+    if !keyslot_entry_valid_v4(&s0) || !keyslot_entry_valid_v4(&s1)
+        || !keyslot_entry_valid_v4(&s2) || !keyslot_entry_valid_v4(&s3)
+    {
+        return None;
+    }
+    let slots = [s0, s1, s2, s3];
+    if active_keyslot_count_v4(&slots) == 0u8 {
+        return None;
+    }
+    Some(VaultKeyslotsTableV4 {
+        epoch,
+        vault_id,
+        auth_ok_tpm_ctr: get_u64_le(buf, 48),
+        slots,
+        legacy_v3: false,
+    })
+}
+
+/// Decodes and authenticates a `CREATEV4` superblock, requiring BOTH the caller's Z3-proved
+/// `kernel_hal::secret::ct_eq_32` verdict (`mac_ok_ct == true`) AND the exact Hash-then-HMAC check!
+#[inline(never)]
+pub fn decode_superblock_v4_with_ct_mac(
+    buf: &[u8; 656],
+    expected_slot_bit: u8,
+    k_sb: &[u8; 32],
+    mac_ok_ct: bool,
+) -> (res: Option<VaultSuperblockV4>)
+    ensures
+        !mac_ok_ct ==> res.is_none(),
+        res.is_some() ==> (
+            mac_ok_ct
+            && buf@[624..656] =~= spec_sb_v4_mac(k_sb@, buf@[0..624])
+            && buf@[12] == expected_slot_bit
+            && res.unwrap().epoch >= 1u64
+            && res.unwrap().active_data_slot <= 1u8
+            && spec_active_keyslot_count_v4(res.unwrap().slots@) >= 1
+        ),
+{
+    if !mac_ok_ct {
+        return None;
+    }
+    let ks = match decode_keyslots_v4(buf, expected_slot_bit) {
+        Some(k) => k,
+        None => return None,
+    };
+    let (expected_mac, stored_mac) = compute_superblock_v4_mac(buf, k_sb);
+    if !ct_eq_32_pure(&expected_mac, &stored_mac) {
+        return None;
+    }
+    proof {
+        assert(buf@[624..656] =~= stored_mac@);
+    }
+    Some(VaultSuperblockV4 {
+        epoch: ks.epoch,
+        active_data_slot: buf[13],
+        tpm_nv_counter: get_u64_le(buf, 24),
+        vault_id: ks.vault_id,
+        auth_ok_tpm_ctr: ks.auth_ok_tpm_ctr,
+        slots: ks.slots,
+        dir_siv: copy_fixed_32(buf, 576),
+        dir_tag: copy_fixed_16(buf, 608),
+    })
+}
+
+pub open spec fn pick_active_sb_v4_spec(
+    sb_a: Option<VaultSuperblockV4>,
+    sb_b: Option<VaultSuperblockV4>,
+    min_epoch: u64,
+) -> Option<(bool, VaultSuperblockV4)> {
+    let a_ok = sb_a.is_some()
+        && sb_a.unwrap().epoch >= 1u64
+        && sb_a.unwrap().epoch >= min_epoch
+        && sb_a.unwrap().active_data_slot <= 1u8;
+    let b_ok = sb_b.is_some()
+        && sb_b.unwrap().epoch >= 1u64
+        && sb_b.unwrap().epoch >= min_epoch
+        && sb_b.unwrap().active_data_slot <= 1u8;
+    if a_ok && b_ok {
+        if sb_a.unwrap().epoch == sb_b.unwrap().epoch {
+            None
+        } else if sb_a.unwrap().epoch > sb_b.unwrap().epoch {
+            Some((true, sb_a.unwrap()))
+        } else {
+            Some((false, sb_b.unwrap()))
+        }
+    } else if a_ok {
+        Some((true, sb_a.unwrap()))
+    } else if b_ok {
+        Some((false, sb_b.unwrap()))
+    } else {
+        None
+    }
+}
+
+#[inline(never)]
+pub fn pick_active_superblock_v4(
+    sb_a: Option<VaultSuperblockV4>,
+    sb_b: Option<VaultSuperblockV4>,
+    min_epoch: u64,
+) -> (res: Option<(bool, VaultSuperblockV4)>)
+    ensures
+        res == pick_active_sb_v4_spec(sb_a, sb_b, min_epoch),
+        res.is_some() ==> (res.unwrap().1.epoch >= 1u64 && res.unwrap().1.epoch >= min_epoch),
+{
+    let a_ok = match sb_a {
+        Some(a) => a.epoch >= 1u64 && a.epoch >= min_epoch && a.active_data_slot <= 1u8,
+        None => false,
+    };
+    let b_ok = match sb_b {
+        Some(b) => b.epoch >= 1u64 && b.epoch >= min_epoch && b.active_data_slot <= 1u8,
+        None => false,
+    };
+    if a_ok && b_ok {
+        let a = sb_a.unwrap();
+        let b = sb_b.unwrap();
+        if a.epoch == b.epoch {
+            None
+        } else if a.epoch > b.epoch {
+            Some((true, a))
+        } else {
+            Some((false, b))
+        }
+    } else if a_ok {
+        Some((true, sb_a.unwrap()))
+    } else if b_ok {
+        Some((false, sb_b.unwrap()))
+    } else {
+        None
+    }
+}
+
+/// CoW plan for Vault v4 (alternating `SB_A`/`SB_B` & `DATA_0`/`DATA_1`, `epoch + 1`).
+#[inline(never)]
+pub fn next_cow_plan_v4(
+    active: Option<(bool, u8, u64)>,
+    wall: &LbaWall,
+) -> (res: Option<CowCommitPlan>)
+    ensures
+        res.is_some() ==> ({
+            let p = res.unwrap();
+            let nlb = p.nlb_per_4k as u64;
+            &&& p.target_data_slot <= 1u8
+            &&& p.new_epoch >= 1u64
+            &&& p.target_sb_lba >= wall.first_lba_spec()
+            &&& p.target_sb_lba + nlb - 1 <= wall.last_lba_spec()
+            &&& p.target_data_lba >= wall.first_lba_spec()
+            &&& p.target_data_lba + nlb - 1 <= wall.last_lba_spec()
+            &&& match active {
+                None => p.target_is_a && p.target_data_slot == 0u8 && p.new_epoch == 1u64,
+                Some((is_a, cur_slot, cur_ep)) =>
+                    p.target_is_a == !is_a
+                    && p.target_data_slot != cur_slot
+                    && p.new_epoch == cur_ep + 1u64,
+            }
+        }),
+{
+    let sb = wall.sector_bytes();
+    let nlb_u16: u16 = if sb == 512u32 { 8u16 } else if sb == 4096u32 { 1u16 } else { return None; };
+    let nlb = nlb_u16 as u64;
+    let first = wall.first_lba();
+    let last = wall.last_lba();
+    if last < first || last - first < 4u64 * nlb - 1u64 {
+        return None;
+    }
+    match active {
+        None => Some(CowCommitPlan {
+            target_is_a: true,
+            target_sb_lba: first,
+            target_data_slot: 0u8,
+            target_data_lba: first + 2u64 * nlb,
+            nlb_per_4k: nlb_u16,
+            new_epoch: 1u64,
+        }),
+        Some((active_is_a, cur_slot, cur_ep)) => {
+            if cur_slot > 1u8 || cur_ep == 0u64 || cur_ep == u64::MAX {
+                return None;
+            }
+            let target_is_a = !active_is_a;
+            let target_slot: u8 = if cur_slot == 0u8 { 1u8 } else { 0u8 };
+            let target_sb_lba = if target_is_a { first } else { first + nlb };
+            let target_data_lba = if target_slot == 0u8 { first + 2u64 * nlb } else { first + 3u64 * nlb };
+            Some(CowCommitPlan {
+                target_is_a,
+                target_sb_lba,
+                target_data_slot: target_slot,
+                target_data_lba,
+                nlb_per_4k: nlb_u16,
+                new_epoch: cur_ep + 1u64,
+            })
+        }
+    }
+}
+
+/// Derives Slot 1 Key Encryption Key (`KEK_rec`) from a 256-bit Paper Recovery Key + 32-byte salt
+/// + 16-byte `vault_id` via domain-separated HMAC-SHA256 (`64 B <= MAX_HMAC_MSG_LEN`).
+#[inline(never)]
+pub fn derive_recovery_kek_v4(
+    rk_256: &[u8; 32],
+    salt: &[u8; 32],
+    vault_id: &[u8; 16],
+) -> (kek: [u8; 32]) {
+    let mut inp = [0u8; 64];
+    let tag: [u8; 16] = [
+        0x43, 0x72, 0x65, 0x61, 0x74, 0x65, 0x4F, 0x53,
+        0x2D, 0x56, 0x34, 0x2D, 0x52, 0x65, 0x63, 0x3A,
+    ]; // "CreateOS-V4-Rec:"
+    write_fixed_16(&mut inp, 0, &tag);
+    write_fixed_32(&mut inp, 16, salt);
+    write_fixed_16(&mut inp, 48, vault_id);
+    let kek = hmac_sha256_32(rk_256, &inp);
+    let mut z: usize = 0;
+    while z < 64
+        invariant 0 <= z <= 64,
+        decreases 64 - z,
+    {
+        inp[z] = 0u8;
+        z = z + 1;
+    }
+    kek
+}
+
+// --- 5c. Crockford Base32 256-Bit Paper Recovery Key (`52` data + `4` checksum = `56` chars) ---
+
+pub open spec fn spec_b32_encode_5bit(v: u8) -> u8 {
+    if v < 10u8 { (b'0' + v) as u8 }
+    else if v < 18u8 { (b'a' + (v - 10u8)) as u8 }      // a..h (0..7 -> 10..17)
+    else if v < 20u8 { (b'j' + (v - 18u8)) as u8 }      // j,k  (18..19)
+    else if v < 22u8 { (b'm' + (v - 20u8)) as u8 }      // m,n  (20..21)
+    else if v < 27u8 { (b'p' + (v - 22u8)) as u8 }      // p..t (22..26)
+    else { (b'v' + (v - 27u8)) as u8 }                  // v..z (27..31)
+}
+
+fn b32_encode_5bit(v: u8) -> (ch: u8)
+    requires v < 32u8,
+    ensures ch == spec_b32_encode_5bit(v),
+{
+    if v < 10u8 { b'0' + v }
+    else if v < 18u8 { b'a' + (v - 10u8) }
+    else if v < 20u8 { b'j' + (v - 18u8) }
+    else if v < 22u8 { b'm' + (v - 20u8) }
+    else if v < 27u8 { b'p' + (v - 22u8) }
+    else { b'v' + (v - 27u8) }
+}
+
+fn b32_decode_char(ch: u8) -> (val: u8)
+    ensures val <= 32u8,
+{
+    let lo = if ch >= b'A' && ch <= b'Z' { ch + 32u8 } else { ch };
+    if lo >= b'0' && lo <= b'9' { lo - b'0' }
+    else if lo >= b'a' && lo <= b'h' { 10u8 + (lo - b'a') }
+    else if lo >= b'j' && lo <= b'k' { 18u8 + (lo - b'j') }
+    else if lo >= b'm' && lo <= b'n' { 20u8 + (lo - b'm') }
+    else if lo >= b'p' && lo <= b't' { 22u8 + (lo - b'p') }
+    else if lo >= b'v' && lo <= b'z' { 27u8 + (lo - b'v') }
+    else { 32u8 }
+}
+
+fn recovery_key_csum20(rk: &[u8; 32]) -> (c20: u32)
+    ensures c20 < 0x10_0000u32,
+{
+    let mut msg = [0u8; 40];
+    let pfx: [u8; 8] = [0x43, 0x52, 0x52, 0x4B, 0x43, 0x53, 0x56, 0x34]; // "CRRKCSV4"
+    let mut i: usize = 0;
+    while i < 8
+        invariant 0 <= i <= 8,
+        decreases 8 - i,
+    {
+        msg[i] = pfx[i];
+        i = i + 1;
+    }
+    write_fixed_32(&mut msg, 8, rk);
+    let d = sha256_bytes(&msg);
+    let w = d.words[0];
+    let c20 = w & 0x000F_FFFFu32;
+    proof {
+        assert((w & 0x000F_FFFFu32) < 0x10_0000u32) by (bit_vector);
+    }
+    c20
+}
+
+/// Encodes a 256-bit Paper Recovery Key as 56 Crockford Base32 chars (`52` payload + `4` 20-bit
+/// SHA-256 checksum chars; zero `i/l/o/u` ambiguity; fits cleanly in 64-byte `SecretLease`!).
+#[inline(never)]
+pub fn encode_recovery_key_v4(rk: &[u8; 32]) -> (out: [u8; 56]) {
+    let mut out = [0u8; 56];
+    let mut idx: usize = 0;
+    while idx < 52
+        invariant 0 <= idx <= 52,
+        decreases 52 - idx,
+    {
+        let bit_pos: usize = idx * 5;
+        let byte_idx: usize = bit_pos / 8;
+        let bit_off: u8 = (bit_pos % 8) as u8;
+        let b0: u16 = if byte_idx < 32 { rk[byte_idx] as u16 } else { 0u16 };
+        let b1: u16 = if byte_idx + 1 < 32 { rk[byte_idx + 1] as u16 } else { 0u16 };
+        let combined: u16 = (b0 << 8u16) | b1;
+        let shift: u16 = (11u8 - bit_off) as u16;
+        let v5: u8 = ((combined >> shift) & 0x1Fu16) as u8;
+        proof {
+            assert((((combined >> shift) & 0x1Fu16) as u8) < 32u8) by (bit_vector);
+        }
+        out[idx] = b32_encode_5bit(v5);
+        idx = idx + 1;
+    }
+    let c20 = recovery_key_csum20(rk);
+    let mut ci: usize = 0;
+    while ci < 4
+        invariant 0 <= ci <= 4,
+        decreases 4 - ci,
+    {
+        let shift: u32 = ((3 - ci) * 5) as u32;
+        let v5: u8 = ((c20 >> shift) & 0x1Fu32) as u8;
+        proof {
+            assert((((c20 >> shift) & 0x1Fu32) as u8) < 32u8) by (bit_vector);
+        }
+        out[52 + ci] = b32_encode_5bit(v5);
+        ci = ci + 1;
+    }
+    out
+}
+
+/// Decodes a Crockford Base32 256-bit Paper Recovery Key (ignoring optional `'-'` / `' '`,
+/// case-insensitive) and verifies its 20-bit SHA-256 checksum & 4-bit zero padding.
+#[inline(never)]
+pub fn decode_recovery_key_v4(input: &[u8]) -> (res: Option<[u8; 32]>) {
+    let mut syms = [0u8; 56];
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < input.len()
+        invariant
+            0 <= i <= input.len(),
+            count <= 56,
+            forall|k: int| 0 <= k < count as int ==> syms@[k] < 32u8,
+        decreases input.len() - i,
+    {
+        let ch = input[i];
+        if ch != b'-' && ch != b' ' {
+            if count >= 56 {
+                return None;
+            }
+            let v = b32_decode_char(ch);
+            if v >= 32u8 {
+                return None;
+            }
+            syms[count] = v;
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    if count != 56 {
+        return None;
+    }
+    // Enforce trailing 4 padding bits of symbol 51 are strictly zero (canonical encoding!).
+    if (syms[51] & 0x0Fu8) != 0u8 {
+        return None;
+    }
+    let mut rk = [0u8; 32];
+    let mut bit_buf: u32 = 0u32;
+    let mut bit_cnt: u8 = 0u8;
+    let mut out_pos: usize = 0;
+    let mut s: usize = 0;
+    while s < 52
+        invariant
+            0 <= s <= 52,
+            bit_cnt <= 12u8,
+            out_pos <= 32,
+            forall|k: int| 0 <= k < 56 ==> syms@[k] < 32u8,
+        decreases 52 - s,
+    {
+        bit_buf = ((bit_buf & 0xFFFFu32) << 5u32) | (syms[s] as u32);
+        bit_cnt = bit_cnt + 5u8;
+        if bit_cnt >= 8u8 {
+            bit_cnt = bit_cnt - 8u8;
+            if out_pos < 32 {
+                let sh: u32 = bit_cnt as u32;
+                rk[out_pos] = ((bit_buf >> sh) & 0xFFu32) as u8;
+                out_pos = out_pos + 1;
+            }
+        }
+        s = s + 1;
+    }
+    if out_pos != 32 {
+        return None;
+    }
+    let got_c20: u32 = ((syms[52] as u32) << 15u32)
+        | ((syms[53] as u32) << 10u32)
+        | ((syms[54] as u32) << 5u32)
+        | (syms[55] as u32);
+    let exp_c20 = recovery_key_csum20(&rk);
+    if got_c20 != exp_c20 {
+        let mut z: usize = 0;
+        while z < 32
+            invariant 0 <= z <= 32,
+            decreases 32 - z,
+        {
+            rk[z] = 0u8;
+            z = z + 1;
+        }
+        return None;
+    }
+    Some(rk)
+}
+
+/// Theorem: Last-slot wipe protection — when only 1 active keyslot exists, revocation is impossible.
+pub proof fn theorem_v4_last_slot_protected(slots: Seq<VaultKeyslotEntryV4>, idx: int)
+    requires spec_active_keyslot_count_v4(slots) <= 1,
+    ensures !(idx >= 0 && idx < VAULT_KEYSLOT_COUNT && spec_active_keyslot_count_v4(slots) >= 2),
+{
+}
+
+/// Theorem: Zero hardware entropy sources can NEVER pass the fail-closed keygen gate.
+pub proof fn theorem_zero_hw_entropy_refuses_keygen()
+    ensures
+        spec_hw_entropy_bits_total(EntropyQuality { uefi_bits: 0u16, cpu_bits: 0u16, tpm_bits: 0u16 }) == 0,
+        !(spec_hw_entropy_bits_total(EntropyQuality { uefi_bits: 0u16, cpu_bits: 0u16, tpm_bits: 0u16 }) >= 256),
+        spec_hw_entropy_bits_total(EntropyQuality { uefi_bits: 256u16, cpu_bits: 256u16, tpm_bits: 256u16 }) == 768,
+{
+}
+
+/// Theorem: Equal-epoch `CREATEV4` superblock ties are strictly rejected.
+pub proof fn theorem_v4_tie_rejected(a: VaultSuperblockV4, b: VaultSuperblockV4, min_epoch: u64)
+    requires
+        a.epoch >= 1u64 && a.epoch >= min_epoch && a.active_data_slot <= 1u8,
+        b.epoch == a.epoch && b.active_data_slot <= 1u8,
+    ensures
+        pick_active_sb_v4_spec(Some(a), Some(b), min_epoch).is_none(),
 {
 }
 

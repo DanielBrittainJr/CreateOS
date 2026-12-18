@@ -134,11 +134,10 @@ struct TinyEmit {
 }
 
 impl TinyEmit {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self { buf: [0u8; 384], len: 0, overflow: false }
     }
-    #[inline(never)]
-    fn b(&mut self, v: u8) {
+    const fn b(&mut self, v: u8) {
         if self.len < 384 {
             self.buf[self.len] = v;
             self.len += 1;
@@ -146,39 +145,33 @@ impl TinyEmit {
             self.overflow = true;
         }
     }
-    #[inline(never)]
-    fn s(&mut self, xs: &[u8]) {
+    const fn s(&mut self, xs: &[u8]) {
         let mut i = 0usize;
         while i < xs.len() {
             self.b(xs[i]);
             i += 1;
         }
     }
-    #[inline(never)]
-    fn u32_le(&mut self, v: u32) {
+    const fn u32_le(&mut self, v: u32) {
         self.s(&v.to_le_bytes());
     }
-    #[inline(never)]
-    fn u64_le(&mut self, v: u64) {
+    const fn u64_le(&mut self, v: u64) {
         self.s(&v.to_le_bytes());
     }
-    #[inline(never)]
-    fn jcc_rel32_placeholder(&mut self, cc: u8) -> usize {
+    const fn jcc_rel32_placeholder(&mut self, cc: u8) -> usize {
         self.b(0x0F);
         self.b(cc);
         let pos = self.len;
         self.u32_le(0);
         pos
     }
-    #[inline(never)]
-    fn jmp_rel32_placeholder(&mut self) -> usize {
+    const fn jmp_rel32_placeholder(&mut self) -> usize {
         self.b(0xE9);
         let pos = self.len;
         self.u32_le(0);
         pos
     }
-    #[inline(never)]
-    fn patch_rel32(&mut self, slot: usize, target: usize) {
+    const fn patch_rel32(&mut self, slot: usize, target: usize) {
         if self.overflow || slot > self.len || self.len - slot < 4 || target > self.len || slot > 380 {
             self.overflow = true;
             return;
@@ -194,8 +187,7 @@ impl TinyEmit {
         self.buf[slot + 2] = bs[2];
         self.buf[slot + 3] = bs[3];
     }
-    #[inline(never)]
-    fn emit_jl_rel32(&mut self, target: usize) {
+    const fn emit_jl_rel32(&mut self, target: usize) {
         if self.overflow || target > self.len {
             self.overflow = true;
             return;
@@ -226,6 +218,30 @@ impl TinyEmit {
     }
 }
 
+#[inline(never)]
+fn read_le32_checked(code: &[u8], off: usize) -> Option<u32> {
+    let s = code.get(off..off + 4)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+#[inline(never)]
+fn push_rel_target(
+    targets: &mut [u16; 32],
+    n_targets: &mut usize,
+    pc: usize,
+    insn_len: isize,
+    rel: isize,
+    n: usize,
+) -> bool {
+    let tgt = (pc as isize) + insn_len + rel;
+    if tgt < 0 || (tgt as usize) >= n || *n_targets >= 32 {
+        return false;
+    }
+    targets[*n_targets] = tgt as u16;
+    *n_targets += 1;
+    true
+}
+
 /// Strict two-pass instruction-boundary validator for Ring-3 display microprograms (`<= 384 B`).
 #[inline(never)]
 fn validate_r3_disp_stream(code: &[u8]) -> bool {
@@ -237,19 +253,6 @@ fn validate_r3_disp_stream(code: &[u8]) -> bool {
     let mut targets = [0u16; 32];
     let mut n_targets = 0usize;
     let mut pc = 0usize;
-
-    let read_u32 = |off: usize| -> Option<u32> {
-        let b0 = *code.get(off)?;
-        let b1 = *code.get(off + 1)?;
-        let b2 = *code.get(off + 2)?;
-        let b3 = *code.get(off + 3)?;
-        Some(u32::from_le_bytes([b0, b1, b2, b3]))
-    };
-    let read_u64 = |off: usize| -> Option<u64> {
-        let lo = read_u32(off)? as u64;
-        let hi = read_u32(off + 4)? as u64;
-        Some(lo | (hi << 32))
-    };
 
     while pc < n {
         let word = pc >> 6;
@@ -274,12 +277,9 @@ fn validate_r3_disp_stream(code: &[u8]) -> bool {
             },
             0x79 => {
                 let Some(rel8) = b1 else { return false; };
-                let tgt = (pc as isize) + 2 + (rel8 as i8 as isize);
-                if tgt < 0 || (tgt as usize) >= n || n_targets >= 32 {
+                if !push_rel_target(&mut targets, &mut n_targets, pc, 2, rel8 as i8 as isize, n) {
                     return false;
                 }
-                targets[n_targets] = tgt as u16;
-                n_targets += 1;
                 2
             }
             0x81 => match b1 {
@@ -310,13 +310,10 @@ fn validate_r3_disp_stream(code: &[u8]) -> bool {
                 if b1 == Some(0x80) && pc + 4 == n { 2 } else { return false; }
             }
             0xE9 => {
-                let Some(rel_u) = read_u32(pc + 1) else { return false; };
-                let tgt = (pc as isize) + 5 + (rel_u as i32 as isize);
-                if tgt < 0 || (tgt as usize) >= n || n_targets >= 32 {
+                let Some(rel_u) = read_le32_checked(code, pc + 1) else { return false; };
+                if !push_rel_target(&mut targets, &mut n_targets, pc, 5, rel_u as i32 as isize, n) {
                     return false;
                 }
-                targets[n_targets] = tgt as u16;
-                n_targets += 1;
                 5
             }
             0xF7 => match b1 {
@@ -331,13 +328,10 @@ fn validate_r3_disp_stream(code: &[u8]) -> bool {
                 // `ud2` ONLY allowed as the final instruction (`pc == n - 2`).
                 Some(0x0B) if pc + 2 == n => 2,
                 Some(0x82 | 0x83 | 0x84 | 0x85 | 0x8C) => {
-                    let Some(rel_u) = read_u32(pc + 2) else { return false; };
-                    let tgt = (pc as isize) + 6 + (rel_u as i32 as isize);
-                    if tgt < 0 || (tgt as usize) >= n || n_targets >= 32 {
+                    let Some(rel_u) = read_le32_checked(code, pc + 2) else { return false; };
+                    if !push_rel_target(&mut targets, &mut n_targets, pc, 6, rel_u as i32 as isize, n) {
                         return false;
                     }
-                    targets[n_targets] = tgt as u16;
-                    n_targets += 1;
                     6
                 }
                 _ => return false,
@@ -375,7 +369,9 @@ fn validate_r3_disp_stream(code: &[u8]) -> bool {
             0x49 => match (b1, b2, b3) {
                 (Some(0x8B), Some(0x04), Some(0xC0)) => 4,
                 (Some(0xB9 | 0xBA), _, _) => {
-                    let Some(imm) = read_u64(pc + 2) else { return false; };
+                    let Some(lo) = read_le32_checked(code, pc + 2) else { return false; };
+                    let Some(hi) = read_le32_checked(code, pc + 6) else { return false; };
+                    let imm = (lo as u64) | ((hi as u64) << 32);
                     if imm != PROD_SURF_RING_VA && imm != PROD_SURF_OUT_VA {
                         return false;
                     }
@@ -409,8 +405,7 @@ fn validate_r3_disp_stream(code: &[u8]) -> bool {
 /// Emits native x86-64 Ring-3 code for `Dom 3` (`Studio`) producing a `256x48` (`48 KiB`, `12`-page)
 /// dual-channel oscilloscope + harmonic envelope + horizontal graticule inside `PROD_SURF_RING_VA`
 /// from `out[0..32]` at `[r8 + 0..256)` and 5-color palette at `[r8 + 256..276)`.
-#[inline(never)]
-fn emit_dom3_producer() -> TinyEmit {
+const fn emit_dom3_producer() -> TinyEmit {
     let mut e = TinyEmit::new();
     // movabs r9, PROD_SURF_RING_VA
     e.s(&[0x49, 0xB9]);
@@ -521,8 +516,7 @@ fn emit_dom3_producer() -> TinyEmit {
 /// zero-copy `U_RO` `256x48` surface at `PROD_SURF_RING_VA`, compositing a 1-px theme bezel +
 /// 2-px center channel divider (`x=127,128`) + `4x4` live emerald health LED at `(4..8, 4..8)`
 /// into `PROD_SURF_OUT_VA`, and returning a rolling `rol 5 + xor` pixel checksum in `rdi`.
-#[inline(never)]
-fn emit_dom5_compositor() -> TinyEmit {
+const fn emit_dom5_compositor() -> TinyEmit {
     let mut e = TinyEmit::new();
     // movabs r9, PROD_SURF_RING_VA; movabs r10, PROD_SURF_OUT_VA
     e.s(&[0x49, 0xB9]);
@@ -603,12 +597,21 @@ fn emit_dom5_compositor() -> TinyEmit {
     e
 }
 
+const DOM3_PRODUCER: TinyEmit = emit_dom3_producer();
+const DOM5_COMPOSITOR: TinyEmit = emit_dom5_compositor();
+
 /// Hostile W^X write to `PROD_CODE_VA` (`r8 - 0x4000`, mapped `U_RX`) used by `disp crash`
 /// to prove live Ring-3 `Dom 5` `#PF` crash quarantine & fallback without crashing the OS!
 const DOM5_HOSTILE_WX_CRASH_CODE: &[u8] = &[
     0x41, 0xC6, 0x80, 0x00, 0xC0, 0xFF, 0xFF, 0x90, // mov byte ptr [r8 - 0x4000], 0x90 -> #PF (err=7)!
     0x0F, 0x0B,
 ];
+
+#[inline(never)]
+fn abort_r3_ring(rt: &ProdRuntime) -> Option<R3DispReceipt> {
+    let _ = rt.finish_and_unmap_prod_surface_ring(&mut [], false);
+    None
+}
 
 /// Runs the complete hardware Ring-3 `Dom 3 -> 12-page zero-copy U_RO flip -> Dom 5` compositor
 /// pipeline when `health` and Verus `validate_multipage_ring_transfer` admit presentation.
@@ -634,10 +637,8 @@ pub fn run_r3_viewport_compositor(
     }
 
     let pal = STUDIO_PAL;
-    let d3_code = emit_dom3_producer();
-    let d5_code = emit_dom5_compositor();
-    let d3_bytes = d3_code.validated_bytes()?;
-    let d5_bytes = d5_code.validated_bytes()?;
+    let d3_bytes = DOM3_PRODUCER.validated_bytes()?;
+    let d5_bytes = DOM5_COMPOSITOR.validated_bytes()?;
 
     let mut d3_regs = rt.stage_prod_domain(3, d3_bytes, false)?;
     let mut i = 0usize;
@@ -654,24 +655,18 @@ pub fn run_r3_viewport_compositor(
 
     // Map 12 zero-copy pages (48 KiB) strictly U_RW+NX inside Dom 3 ONLY!
     if !rt.map_prod_surface_ring_d3() {
-        let _ = rt.finish_and_unmap_prod_surface_ring(&mut [], false);
-        return None;
+        return abort_r3_ring(rt);
     }
 
     // Stage 1: Execute Dom 3 (`Studio`) at genuine hardware CPL=3!
     rt.run_prod_domain(&mut d3_regs);
     if d3_regs.trap_vec() != VEC_SYSCALL || d3_regs.rax() != 4 {
-        let _ = rt.finish_and_unmap_prod_surface_ring(&mut [], false);
-        return None;
+        return abort_r3_ring(rt);
     }
 
     // Stage 2: Stage Dom 5 (`DisplayServer`) + Z3-proved 12-page zero-copy U_RW->U_RO PTE flip!
-    let mut d5_regs = match rt.stage_prod_domain(5, d5_bytes, false) {
-        Some(r) => r,
-        None => {
-            let _ = rt.finish_and_unmap_prod_surface_ring(&mut [], false);
-            return None;
-        }
+    let Some(mut d5_regs) = rt.stage_prod_domain(5, d5_bytes, false) else {
+        return abort_r3_ring(rt);
     };
     let d5_pal = (pal.spec as u64) | ((COL_BADGE_EMERALD as u64) << 32);
     let _ = rt.write_prod_frame_u64(5, 2, 0, d5_pal);
@@ -679,14 +674,12 @@ pub fn run_r3_viewport_compositor(
     // Hardware negative controls: Dom 4 (AI) and Dom 6 (WM) MUST be refused by Z3-proved flip!
     let ring_deny_ok = !rt.flip_prod_surface_ring_ro(3, 6) && !rt.flip_prod_surface_ring_ro(3, 4);
     if !ring_deny_ok || !rt.flip_prod_surface_ring_ro(3, 5) {
-        let _ = rt.finish_and_unmap_prod_surface_ring(&mut [], false);
-        return None;
+        return abort_r3_ring(rt);
     }
     let wm_zero_px = rt.verify_prod_dom_zero_pixel_mappings(6);
     let ai_zero_px = rt.verify_prod_dom_zero_pixel_mappings(4);
     if !wm_zero_px || !ai_zero_px {
-        let _ = rt.finish_and_unmap_prod_surface_ring(&mut [], false);
-        return None;
+        return abort_r3_ring(rt);
     }
 
     // Stage 3: Execute Dom 5 (`DisplayServer`) at genuine hardware CPL=3!
@@ -696,9 +689,8 @@ pub fn run_r3_viewport_compositor(
         health.on_dom5_trap(tv);
         tile.mark_faulted(tv, d5_regs.trap_err(), d5_regs.trap_cr2());
         scrub_r3_pixel_words(pixel_words);
-        let _ = rt.finish_and_unmap_prod_surface_ring(&mut [], false);
         let _ = rt.stage_prod_domain(5, &[0x0F, 0x0B], false);
-        return None;
+        return abort_r3_ring(rt);
     }
     let checksum = d5_regs.rdi() as u32;
 

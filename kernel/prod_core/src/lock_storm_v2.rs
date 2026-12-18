@@ -748,6 +748,15 @@ impl LockStormState {
 }
 
 #[inline(never)]
+fn fill_u32_slice(dst: &mut [u32], col: u32) {
+    let mut i = 0usize;
+    while i < dst.len() {
+        dst[i] = col;
+        i += 1;
+    }
+}
+
+#[inline(never)]
 fn blit_single_cell(rt: &ProdRuntime, g: &StormGeom, c: usize, r: usize, packed: u64) {
     let bg = (packed & 0x00FF_FFFF) as u32;
     let fg = ((packed >> 24) & 0x00FF_FFFF) as u32;
@@ -767,18 +776,9 @@ fn blit_single_cell(rt: &ProdRuntime, g: &StormGeom, c: usize, r: usize, packed:
     with_paint_strip(|row_buf| {
         let mut dy = 0usize;
         while dy < g.cell_h {
-            let mut dx = 0usize;
-            while dx < cw {
-                row_buf[dx] = bg;
-                dx += 1;
-            }
+            fill_u32_slice(&mut row_buf[..cw], bg);
             if (flags & FL_TOP_RIM) != 0 && dy < 2 {
-                let rim = lerp_rgb(bg, COL_M_BRIGHT, 140);
-                dx = 0;
-                while dx < cw {
-                    row_buf[dx] = rim;
-                    dx += 1;
-                }
+                fill_u32_slice(&mut row_buf[..cw], lerp_rgb(bg, COL_M_BRIGHT, 140));
             }
             if (flags & FL_LEFT_RIM) != 0 && cw >= 2 {
                 let rim = lerp_rgb(bg, COL_M_MID, 160);
@@ -788,21 +788,13 @@ fn blit_single_cell(rt: &ProdRuntime, g: &StormGeom, c: usize, r: usize, packed:
             if (flags & FL_SHADOW_EDGE) != 0 {
                 let edge = lerp_rgb(bg, COL_M_MID, 60);
                 if dy + 1 == g.cell_h {
-                    dx = 0;
-                    while dx < cw {
-                        row_buf[dx] = edge;
-                        dx += 1;
-                    }
+                    fill_u32_slice(&mut row_buf[..cw], edge);
                 } else if cw >= 1 {
                     row_buf[cw - 1] = edge;
                 }
             }
-            if (flags & FL_SPLASH) != 0 && dy + 3 >= g.cell_h {
-                dx = 1;
-                while dx + 1 < cw {
-                    row_buf[dx] = COL_WATER_FOAM;
-                    dx += 1;
-                }
+            if (flags & FL_SPLASH) != 0 && dy + 3 >= g.cell_h && cw > 2 {
+                fill_u32_slice(&mut row_buf[1..cw - 1], COL_WATER_FOAM);
             }
             if ch > b' ' && dy >= gy_off && dy < gy_off + GLYPH_H {
                 let gy = dy - gy_off;
@@ -881,11 +873,7 @@ fn paint_welcome_prefix(rt: &ProdRuntime, g: &StormGeom, chars_shown: usize, cur
     with_paint_strip(|strip| {
         let mut y = y0;
         while y < y1 {
-            let mut i = 0usize;
-            while i < n {
-                strip[i] = COL_LOCK_BG;
-                i += 1;
-            }
+            fill_u32_slice(&mut strip[..n], COL_LOCK_BG);
             if chars_shown > 0 && y >= g.welcome_y && y < g.welcome_y + GLYPH_H {
                 let show = chars_shown.min(WELCOME_LINE.len());
                 draw_text_into_strip(&mut strip[..n], rx0, y, g.lock_tx, g.welcome_y, &WELCOME_LINE[..show], COL_MATRIX_TEXT);
@@ -920,11 +908,17 @@ pub fn paint_storm_prompt(rt: &ProdRuntime, info: LockViewInfo) {
         LockBanner::Ready => (b"", COL_DIM, false),
         LockBanner::Unlocking => (b"unlocking...", COL_MUTED, false),
         LockBanner::WrongPass(fails) => {
-            let n = build_pill_u64(b"incorrect (", fails as u64, b"/5)", &mut err_buf);
+            let n = build_pill_u64(b"incorrect (", fails as u64, b"/10)", &mut err_buf);
             (&err_buf[..n], COL_REJECT_BG, true)
         }
         LockBanner::RelockedSuperL => (b"locked", COL_DIM, false),
-        LockBanner::SealedHalt => (b"locked (too many attempts)", COL_REJECT_BG, true),
+        LockBanner::SealedHalt => (b"locked (10 attempts - reboot)", COL_REJECT_BG, true),
+        LockBanner::EnrollNew => (b"new passphrase (min 12 chars)", COL_MUTED, false),
+        LockBanner::EnrollConfirm => (b"confirm new passphrase:", COL_MUTED, false),
+        LockBanner::EnrollErr(1) => (b"too short (min 12 chars)", COL_REJECT_BG, true),
+        LockBanner::EnrollErr(2) => (b"default password forbidden", COL_REJECT_BG, true),
+        LockBanner::EnrollErr(_) => (b"passphrases did not match", COL_REJECT_BG, true),
+        LockBanner::EntropyDenied => (b"hw rng unavailable (<256b)", COL_REJECT_BG, true),
     };
 
     let rx0 = 52usize;
@@ -935,11 +929,7 @@ pub fn paint_storm_prompt(rt: &ProdRuntime, info: LockViewInfo) {
             let mut x0 = rx0;
             while x0 < rx1 {
                 let n = (rx1 - x0).min(STRIP_W);
-                let mut i = 0usize;
-                while i < n {
-                    strip[i] = COL_LOCK_BG;
-                    i += 1;
-                }
+                fill_u32_slice(&mut strip[..n], COL_LOCK_BG);
                 if y >= g.prompt_y && y < g.prompt_y + GLYPH_H {
                     draw_text_into_strip(&mut strip[..n], x0, y, g.lock_tx, g.prompt_y, prompt_lbl, COL_MATRIX_PROMPT);
                 }

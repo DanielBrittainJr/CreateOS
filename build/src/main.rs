@@ -2290,7 +2290,7 @@ fn run_pipeline_inner(
             .cloned(),
     )?;
     const MAX_ASM_LINES: usize = 425;
-    let k_trust_ok = hal_violations.is_empty() && hal_asm_total <= MAX_ASM_LINES && hal_asm_total == 420;
+    let k_trust_ok = hal_violations.is_empty() && hal_asm_total <= MAX_ASM_LINES && hal_asm_total == 422;
     run_gated(&mut source_gate, k_trust_ok)?;
     if !k_trust_ok {
         return Err(format!(
@@ -2629,18 +2629,20 @@ fn run_pipeline_inner(
         && prod_asmref.pci_walk_caps_proved
         && prod_asmref.kpti_prod_run_user_proved
         && prod_asmref.kpti_isr_common_proved
-        && prod_asmref.total_proved_fns == 36;
+        && prod_asmref.poly1305_finalize_proved
+        && prod_asmref.total_proved_fns == 37;
     run_gated(&mut prod_gate, prod_asmref_ok)?;
     if !prod_asmref_ok {
         return Err(format!("FAIL Prod Micro-asmrefine: {prod_asmref:?}"));
     }
     println!(
-        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/36 fns, {} insns, {}B): ct32={}, ct16={}, explicit_zero={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={}, run_dom={}, wr_frame={}, rd_frame={}, blit_span={}, gdt_reload={}, map_ring={}, flip_ring={}, finish_ring={}, vtd_unit={}, early_bme={}, pci_ecam={}, sweep_cr3={}, setup_pg={}, vtd_dmar={}, nvme_tbl={}, igpu_slpt={}, pci_caps={}, kpti_run={}, kpti_isr={} ({}ms).",
+        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/37 fns, {} insns, {}B): ct32={}, ct16={}, poly1305_fin={}, explicit_zero={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={}, run_dom={}, wr_frame={}, rd_frame={}, blit_span={}, gdt_reload={}, map_ring={}, flip_ring={}, finish_ring={}, vtd_unit={}, early_bme={}, pci_ecam={}, sweep_cr3={}, setup_pg={}, vtd_dmar={}, nvme_tbl={}, igpu_slpt={}, pci_caps={}, kpti_run={}, kpti_isr={} ({}ms).",
         prod_asmref.total_proved_fns,
         prod_asmref.total_proved_insns,
         prod_asmref.total_proved_bytes,
         prod_asmref.ct_eq_32_insns,
         prod_asmref.ct_eq_16_insns,
+        prod_asmref.poly1305_finalize_insns,
         prod_asmref.explicit_zero_insns,
         prod_asmref.scrub_stack_insns,
         prod_asmref.scrub_stack_bytes,

@@ -361,7 +361,7 @@ unsafe fn open_esp_ascii(root: *mut File, ascii: &[u8]) -> *mut File {
     let mut i = 0usize;
     while i < n {
         *path.as_mut_ptr().add(i) = *ascii.as_ptr().add(i) as u16;
-        i = core::hint::black_box(i.wrapping_add(1));
+        i = i.wrapping_add(1);
     }
     let mut file = ptr::null_mut();
     if ((*root).open)(root, &mut file, path.as_ptr(), 1, 0) == 0 {

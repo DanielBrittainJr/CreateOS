@@ -38,12 +38,15 @@ use kernel_hal::secret::{
 use kernel_hal::types::{BootMode, KStackReport, KStackSealed, ProdRuntime, UefiBoot};
 use kernel_hal::{KCell, StaticU64Buf};
 use session_v2::{
-    compute_workspace_geom, hit_test_workspace_with_preset, CompositorHealthState, LayoutPreset,
-    ProdSessionState, SessionUiAction, WorkspaceHitTarget, UNLOCKED_KEY_CTRL_R,
-    UNLOCKED_KEY_CTRL_Z, UNLOCKED_KEY_DELETE, UNLOCKED_KEY_DOWN, UNLOCKED_KEY_END,
-    UNLOCKED_KEY_ESC, UNLOCKED_KEY_HOME, UNLOCKED_KEY_LEFT, UNLOCKED_KEY_RIGHT, UNLOCKED_KEY_TAB,
-    UNLOCKED_KEY_UP,
+    arbitrate_hid_poll, compute_workspace_geom, hit_test_workspace_u32_with_preset,
+    CompositorHealthState, HidDispatchAction, HidPointerAction, HidPointerState, LayoutPreset,
+    LockedHidInput, ProdSessionState, SessionUiAction, WorkspaceHitTarget, MAX_SESSION_PASS_LEN,
+    UNLOCKED_KEY_CTRL_R, UNLOCKED_KEY_CTRL_Z, UNLOCKED_KEY_DELETE, UNLOCKED_KEY_DOWN,
+    UNLOCKED_KEY_END, UNLOCKED_KEY_ESC, UNLOCKED_KEY_HOME, UNLOCKED_KEY_LEFT, UNLOCKED_KEY_RIGHT,
+    UNLOCKED_KEY_TAB, UNLOCKED_KEY_UP,
 };
+
+const _: () = assert!(MAX_SESSION_PASS_LEN as usize == kernel_hal::secret::MAX_PASSWORD_BYTES);
 
 use nuc_cspace_v2::{CapKind, CapSlot};
 use nuc_if_v2::verify_factotum_nonleakage_step;
@@ -2351,7 +2354,7 @@ fn log_ai_receipt(rec: &crate::r3_services_v2::AiClerkReceipt) {
 }
 
 #[inline(never)]
-fn log_mouse_event(tag: &str, x: u16, y: u16, extra_line: Option<usize>) {
+fn log_mouse_event(tag: &str, x: u32, y: u32, extra_line: Option<usize>) {
     log_str("PROD_MOUSE: ");
     log_str(tag);
     if let Some(ln) = extra_line {
@@ -2413,9 +2416,10 @@ struct SessionCtx {
     last_run_err: bool,
     shell_cmd: [u8; 48],
     shell_len: usize,
-    aux: aux_ps2::AuxState,
+    aux: HidPointerState,
     cursor_pos: Option<(u16, u16)>,
     comp_health: CompositorHealthState,
+    cooldown_until_tsc: u64,
 }
 
 impl SessionCtx {
@@ -2498,6 +2502,14 @@ fn tick_lock_storm_frame(rt: &ProdRuntime, banner: crate::surface_v2::LockBanner
 }
 
 #[inline(never)]
+fn new_session_pointer(sw: u32, sh: u32) -> HidPointerState {
+    match HidPointerState::new(sw, sh) {
+        Some(p) => p,
+        None => halt_with_fatal("FATAL: HidPointerState::new failed\n"),
+    }
+}
+
+#[inline(never)]
 fn perform_session_lock_barrier(
     rt: &ProdRuntime,
     trep: &kernel_hal::tpm2::Tpm2AemReport,
@@ -2506,13 +2518,15 @@ fn perform_session_lock_barrier(
     ctx: &mut SessionCtx,
     origin: auth_fsm::InputOrigin,
 ) {
-    rt.set_prod_session_aux(false);
-    ctx.aux = aux_ps2::AuxState::new(ctx.sw as u16, ctx.sh as u16);
+    // Phase 18B: Disarm software AUX immediately (`0` port I/O), wipe secrets & framebuffer FIRST,
+    // and only disable hardware AUX port AFTER workspace pixels & RAM secrets are destroyed!
+    rt.disarm_prod_session_aux_sw();
+    ctx.aux = new_session_pointer(ctx.sw, ctx.sh);
     ctx.cursor_pos = None;
     ctx.layout = LayoutPreset::Balanced;
     ctx.comp_health = CompositorHealthState::new_healthy();
+    ctx.cooldown_until_tsc = 0;
     lease.scrub_now();
-    rt.scrub_prod_session_kbd();
     ctx.clear_cmd_buf();
     crate::vault_fs_v2::scrub_vault_session_secrets();
     scrub_prod_editor_and_jit(rt);
@@ -2523,6 +2537,8 @@ fn perform_session_lock_barrier(
         Some(r) => r,
         None => halt_with_fatal("FATAL: live Super+L hardware lock barrier failed\n"),
     };
+    let _ = rt.scrub_prod_session_kbd();
+    rt.set_prod_session_aux(false);
     if sess.on_physical_super_l(origin, receipt) {
         ctx.lock_banner = crate::surface_v2::LockBanner::RelockedSuperL;
         let linfo = ctx.make_lock_info(trep);
@@ -2585,37 +2601,26 @@ fn handle_editor_key_edit(ch: u8, session_gen: u64) {
     });
 }
 
+/// Phase 18B 16K Screen-Invariant Mouse Batch Handler:
+///   - Coalesces consecutive move-only PS/2 packets into ONE cursor redraw (zero burst overflow!).
+///   - Genode Nitpicker rule: NEVER coalesces across a button click edge (stops immediately on click!).
+///   - Linux `psmouse-base.c` rule: unpacks inter-byte gap flag (`st & 0x02`) for stale half-packet resync.
 #[inline(never)]
-fn handle_session_mouse_byte(
+fn dispatch_session_mouse_click(
     rt: &ProdRuntime,
     trep: &kernel_hal::tpm2::Tpm2AemReport,
     sess: &ProdSessionState,
     ctx: &mut SessionCtx,
-    aux_st: u8,
-    aux_data: u8,
+    ev: session_v2::HidPointerEvent,
 ) {
     use crate::surface_v2::{FocusPane, WorkPaintRegion};
 
-    if !sess.workspace_visible() {
-        return;
-    }
-    let aux_ps2::AuxAction::Event(ev) = ctx.aux.feed_byte(aux_st, aux_data) else {
-        return;
-    };
-    let old_cur = ctx.cursor_pos;
-    ctx.cursor_pos = Some((ev.x, ev.y));
-    if old_cur != ctx.cursor_pos {
-        paint_cursor_move_from_cell(rt, sess, trep, ctx, old_cur);
-    }
-    if !ev.left_clicked {
-        return;
-    }
-    if !sess.can_route_pointer(ev.y) {
+    if !sess.can_route_pointer_2d(ev.x, ev.y) {
         log_mouse_event("BLOCKED_BAR", ev.x, ev.y, None);
         return;
     }
     let line_cnt = PROD_EDIT_BUF.with(|s| s.as_ref().map(|e| e.line_count()).unwrap_or(0));
-    match hit_test_workspace_with_preset(ev.x, ev.y, ctx.sw, ctx.sh, line_cnt, ctx.layout) {
+    match hit_test_workspace_u32_with_preset(ev.x, ev.y, ctx.sw, ctx.sh, line_cnt, ctx.layout) {
         WorkspaceHitTarget::TrustedBarBlocked => {
             log_mouse_event("BLOCKED_BAR", ev.x, ev.y, None);
         }
@@ -2667,6 +2672,38 @@ fn handle_session_mouse_byte(
             log_mouse_event("CLICK target=viewport", ev.x, ev.y, None);
         }
         WorkspaceHitTarget::None => {}
+    }
+}
+
+#[inline(never)]
+fn handle_session_mouse_batch(
+    rt: &ProdRuntime,
+    trep: &kernel_hal::tpm2::Tpm2AemReport,
+    sess: &ProdSessionState,
+    ctx: &mut SessionCtx,
+    batch: &[(u8, u8)],
+) {
+    if !sess.workspace_visible() || batch.is_empty() {
+        return;
+    }
+    let mut start_cur = ctx.cursor_pos;
+    for &(raw_st, raw_data) in batch {
+        let gap_expired = (raw_st & 0x02) != 0;
+        let clean_st = raw_st & !0x02;
+        if let HidPointerAction::Event(ev) = ctx.aux.feed_ps2_byte(clean_st, raw_data, gap_expired) {
+            ctx.cursor_pos = Some((ev.x as u16, ev.y as u16));
+            if (ev.pressed_edges & 0x01) != 0 {
+                if start_cur != ctx.cursor_pos {
+                    paint_cursor_move_from_cell(rt, sess, trep, ctx, start_cur);
+                    start_cur = ctx.cursor_pos;
+                }
+                dispatch_session_mouse_click(rt, trep, sess, ctx, ev);
+                start_cur = ctx.cursor_pos;
+            }
+        }
+    }
+    if start_cur != ctx.cursor_pos {
+        paint_cursor_move_from_cell(rt, sess, trep, ctx, start_cur);
     }
 }
 
@@ -2926,9 +2963,10 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
         last_run_err: false,
         shell_cmd: [0u8; 48],
         shell_len: 0,
-        aux: aux_ps2::AuxState::new(sw as u16, sh as u16),
+        aux: new_session_pointer(sw, sh),
         cursor_pos: None,
         comp_health: CompositorHealthState::new_healthy(),
+        cooldown_until_tsc: 0,
     };
 
     let init_linfo = ctx.make_lock_info(trep);
@@ -2941,188 +2979,248 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
     let mut last_storm_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
 
     loop {
-        let poll = rt.poll_prod_session_keyboard();
-        if let Some(origin) = poll.lock_origin {
-            perform_session_lock_barrier(rt, trep, &mut sess, &mut lease, &mut ctx, origin);
-            last_storm_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
-        }
-        if let Some(origin) = poll.reboot_origin {
-            if sess.on_reboot_chord(origin) {
-                perform_session_clean_reboot(rt, &sess, lease, &mut ctx);
+        if !sess.workspace_visible() {
+            // Phase 18B Zero-Leak Locked Path: passphrase characters stay 100% inside HAL `SecretLease`;
+            // non-blocking monotonic-TSC cooldown keeps Matrix Storm & `Ctrl+Alt+Del` live!
+            let now_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
+            let in_cooldown = !is_hyp && ctx.cooldown_until_tsc != 0 && now_tsc < ctx.cooldown_until_tsc;
+            if !in_cooldown {
+                ctx.cooldown_until_tsc = 0;
             }
-        }
-        if let Some((aux_st, aux_data)) = poll.aux_byte {
-            handle_session_mouse_byte(rt, trep, &sess, &mut ctx, aux_st, aux_data);
-        }
-        if let Some((origin, kev)) = poll.key {
-            match sess.on_key_event(origin, kev) {
-                SessionUiAction::AppendPassByte(ch) => {
-                    // Blind zero-feedback password entry: zero screen writes, zero dots, zero keystroke visuals!
-                    let _ = lease.push_byte(ch);
-                }
-                SessionUiAction::PopPassByte => {
-                    // Blind zero-feedback backspace: zero screen writes, zero keystroke visuals!
-                    let _ = lease.pop_byte();
-                }
-                SessionUiAction::VerifyPassphrase => {
-                    ctx.lock_banner = LockBanner::Unlocking;
-                    let ulinfo = ctx.make_lock_info(trep);
-                    paint_storm_prompt(rt, ulinfo);
-
-                    let t_kdf0 = kernel_hal::cpu::rdtsc_serialized().raw();
-                    let unlock_res = crate::vault_fs_v2::unlock_or_enroll_vault(
-                        rt,
-                        &lease,
-                        &PROD_EXPECTED_AUTH_DIGEST,
-                    );
-                    let t_kdf1 = kernel_hal::cpu::rdtsc_serialized().raw();
-                    let kdf_ms = {
-                        let hz = rt.timer_report().tsc_hz;
-                        let khz = hz / 1_000;
-                        if khz > 0 { t_kdf1.wrapping_sub(t_kdf0) / khz } else { 0 }
-                    };
-                    let ok = matches!(
-                        unlock_res,
-                        crate::vault_fs_v2::VaultUnlockResult::UnlockedFromKeyslot { .. }
-                            | crate::vault_fs_v2::VaultUnlockResult::UnlockedFreshEnroll
-                    );
-                    if ok {
-                        log_str("PROD_KDF_64M: OK m_kib=65536 t=3 p=4 ms=");
-                        log_dec(if is_hyp { kdf_ms } else { 0 });
-                        log_str("\n");
+            let lpoll = rt.poll_prod_locked_into_lease(&mut lease, !in_cooldown);
+            match arbitrate_hid_poll(
+                lpoll.lock_origin.is_some(),
+                lpoll.reboot_origin.is_some(),
+                false,
+                false,
+                lpoll.outcome != 0,
+            ) {
+                HidDispatchAction::LockBarrier => {
+                    if let Some(origin) = lpoll.lock_origin {
+                        perform_session_lock_barrier(rt, trep, &mut sess, &mut lease, &mut ctx, origin);
+                        last_storm_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
                     }
-                    lease.scrub_now();
-                    rt.scrub_prod_session_kbd();
-                    match sess.on_auth_result(ok) {
-                        SessionUiAction::EnterUnlockedStudio => {
-                            ctx.lock_banner = LockBanner::Ready;
-                            ctx.clear_cmd_buf();
-                            ctx.focus = FocusPane::WorkShell;
-                            ctx.layout = LayoutPreset::Balanced;
-                            ctx.comp_health = CompositorHealthState::new_healthy();
-                            ctx.last_run_err = false;
-                            init_prod_editor_and_jit(sess.session_gen());
-                            ctx.aux = aux_ps2::AuxState::new(ctx.sw as u16, ctx.sh as u16);
-                            ctx.cursor_pos = None;
-                            rt.set_prod_session_aux(true);
-                            let _ = refresh_r3_viewport_tile(rt, false, &mut ctx.comp_health);
-                            PROD_SHELL_LOG.with(|lslot| {
-                                if let Some(sl) = lslot.as_mut() {
-                                    sl.seed_welcome();
-                                }
-                            });
-                            paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::Full);
-                            log_str("PROD_SESSION: UNLOCKED gen=");
-                            log_dec(sess.session_gen());
-                            match unlock_res {
-                                crate::vault_fs_v2::VaultUnlockResult::UnlockedFromKeyslot { epoch } => {
-                                    log_str(" keyslot=1 ep=");
-                                    log_dec(epoch);
-                                }
-                                crate::vault_fs_v2::VaultUnlockResult::UnlockedFreshEnroll => {
-                                    log_str(" keyslot=enroll");
-                                }
-                                _ => {
-                                    log_str(" keyslot=corrupt");
-                                }
-                            }
-                            log_str("\n");
-                        }
-                        SessionUiAction::ShowAuthReject => {
-                            crate::vault_fs_v2::scrub_vault_session_secrets();
-                            let fails = sess.failed_attempts();
-                            ctx.lock_banner = LockBanner::WrongPass(fails);
-                            let linfo = ctx.make_lock_info(trep);
-                            paint_storm_prompt(rt, linfo);
-                            // Exponential auth backoff on bare metal (500 -> 1000 -> 2000 -> 4000 -> 8000 ms),
-                            // draining any keys typed during cooldown so buffered attempts cannot queue.
-                            if !is_hyp {
-                                let shift = (fails.saturating_sub(1)).min(4) as u32;
-                                let delay_ms = (500u64 << shift).min(8_000u64);
-                                let hz = rt.timer_report().tsc_hz;
-                                if hz >= 1_000_000 {
-                                    let ticks = (hz / 1_000).saturating_mul(delay_ms);
-                                    let t0 = kernel_hal::cpu::rdtsc_serialized().raw();
-                                    while kernel_hal::cpu::rdtsc_serialized().raw().wrapping_sub(t0) < ticks {
-                                        core::hint::spin_loop();
-                                    }
-                                }
-                                rt.scrub_prod_session_kbd();
-                            }
-                            log_str("PROD_SESSION: AUTH_REJECT fails=");
-                            log_dec(fails as u64);
-                            log_str("\n");
-                        }
-                        SessionUiAction::EnterSealedHalt => {
-                            rt.set_prod_session_aux(false);
-                            ctx.cursor_pos = None;
-                            crate::vault_fs_v2::scrub_vault_session_secrets();
-                            hal_scrub_all_secret_cells();
-                            ctx.lock_banner = LockBanner::SealedHalt;
-                            let linfo = ctx.make_lock_info(trep);
-                            paint_storm_prompt(rt, linfo);
-                            log_str("PROD_SESSION: SEALED_HALT\n");
-                        }
-                        _ => {}
-                    }
+                    continue;
                 }
-                SessionUiAction::RepaintStudioWorkspace(ch) => {
-                    if ch == UNLOCKED_KEY_TAB || (ch == UNLOCKED_KEY_ESC && ctx.focus != FocusPane::WorkShell) {
-                        ctx.focus = if ch == UNLOCKED_KEY_ESC || ctx.focus == FocusPane::Editor {
-                            FocusPane::WorkShell
-                        } else {
-                            FocusPane::Editor
+                HidDispatchAction::CleanReboot => {
+                    if let Some(origin) = lpoll.reboot_origin {
+                        if sess.on_reboot_chord(origin) {
+                            perform_session_clean_reboot(rt, &sess, lease, &mut ctx);
+                        }
+                    }
+                    continue;
+                }
+                HidDispatchAction::KeyOnly => {
+                    if let Some(origin) = lpoll.origin {
+                        let inp = match lpoll.outcome {
+                            1 => LockedHidInput::ByteAccepted,
+                            2 => LockedHidInput::BytePopped,
+                            3 => LockedHidInput::Cleared,
+                            4 => LockedHidInput::SubmitFresh,
+                            _ => LockedHidInput::NoKey,
                         };
-                        paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::Editor);
-                        paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::Shell);
-                        match ctx.focus {
-                            FocusPane::Editor => log_str("PROD_SESSION: FOCUS pane=editor\n"),
-                            FocusPane::WorkShell => log_str("PROD_SESSION: FOCUS pane=shell\n"),
-                        }
-                    } else if ch == UNLOCKED_KEY_ESC {
-                        // Already on WorkShell
-                    } else if ch == UNLOCKED_KEY_CTRL_R {
-                        trigger_r3_run_and_disp(rt, trep, &sess, &mut ctx);
-                    } else if ctx.focus == FocusPane::Editor {
-                        handle_editor_key_edit(ch, sess.session_gen());
-                        paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::Editor);
-                    } else if ch == 8u8 {
-                        if ctx.shell_len > 0 {
-                            ctx.shell_len -= 1;
-                            ctx.shell_cmd[ctx.shell_len] = 0;
-                        }
-                        paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::ShellPrompt);
-                    } else if ch == 13u8 {
-                        match handle_workshell_enter(rt, trep, &sess, &mut ctx) {
-                            ShellPostAction::None => {}
-                            ShellPostAction::Lock => {
-                                perform_session_lock_barrier(rt, trep, &mut sess, &mut lease, &mut ctx, origin);
+                        if sess.on_locked_hid_input(origin, inp) == SessionUiAction::VerifyPassphrase {
+                            ctx.lock_banner = LockBanner::Unlocking;
+                            let ulinfo = ctx.make_lock_info(trep);
+                            paint_storm_prompt(rt, ulinfo);
+
+                            let t_kdf0 = kernel_hal::cpu::rdtsc_serialized().raw();
+                            let unlock_res = crate::vault_fs_v2::unlock_or_enroll_vault(
+                                rt,
+                                &lease,
+                                &PROD_EXPECTED_AUTH_DIGEST,
+                            );
+                            let t_kdf1 = kernel_hal::cpu::rdtsc_serialized().raw();
+                            let kdf_ms = {
+                                let hz = rt.timer_report().tsc_hz;
+                                let khz = hz / 1_000;
+                                if khz > 0 { t_kdf1.wrapping_sub(t_kdf0) / khz } else { 0 }
+                            };
+                            let ok = matches!(
+                                unlock_res,
+                                crate::vault_fs_v2::VaultUnlockResult::UnlockedFromKeyslot { .. }
+                                    | crate::vault_fs_v2::VaultUnlockResult::UnlockedFreshEnroll
+                            );
+                            if ok {
+                                log_str("PROD_KDF_64M: OK m_kib=65536 t=3 p=4 ms=");
+                                log_dec(if is_hyp { kdf_ms } else { 0 });
+                                log_str("\n");
                             }
-                            ShellPostAction::Reboot => {
-                                perform_session_clean_reboot(rt, &sess, lease, &mut ctx);
+                            lease.scrub_now();
+                            let _ = rt.scrub_prod_session_kbd();
+                            match sess.on_auth_result(ok) {
+                                SessionUiAction::EnterUnlockedStudio => {
+                                    ctx.lock_banner = LockBanner::Ready;
+                                    ctx.cooldown_until_tsc = 0;
+                                    ctx.clear_cmd_buf();
+                                    ctx.focus = FocusPane::WorkShell;
+                                    ctx.layout = LayoutPreset::Balanced;
+                                    ctx.comp_health = CompositorHealthState::new_healthy();
+                                    ctx.last_run_err = false;
+                                    init_prod_editor_and_jit(sess.session_gen());
+                                    ctx.aux = new_session_pointer(ctx.sw, ctx.sh);
+                                    ctx.cursor_pos = None;
+                                    rt.set_prod_session_aux(true);
+                                    let _ = refresh_r3_viewport_tile(rt, false, &mut ctx.comp_health);
+                                    PROD_SHELL_LOG.with(|lslot| {
+                                        if let Some(sl) = lslot.as_mut() {
+                                            sl.seed_welcome();
+                                        }
+                                    });
+                                    paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::Full);
+                                    log_str("PROD_SESSION: UNLOCKED gen=");
+                                    log_dec(sess.session_gen());
+                                    match unlock_res {
+                                        crate::vault_fs_v2::VaultUnlockResult::UnlockedFromKeyslot { epoch } => {
+                                            log_str(" keyslot=1 ep=");
+                                            log_dec(epoch);
+                                        }
+                                        crate::vault_fs_v2::VaultUnlockResult::UnlockedFreshEnroll => {
+                                            log_str(" keyslot=enroll");
+                                        }
+                                        _ => {
+                                            log_str(" keyslot=corrupt");
+                                        }
+                                    }
+                                    log_str("\n");
+                                }
+                                SessionUiAction::ShowAuthReject => {
+                                    crate::vault_fs_v2::scrub_vault_session_secrets();
+                                    let fails = sess.failed_attempts();
+                                    ctx.lock_banner = LockBanner::WrongPass(fails);
+                                    let linfo = ctx.make_lock_info(trep);
+                                    paint_storm_prompt(rt, linfo);
+                                    if !is_hyp {
+                                        let delay_ms = sess.backoff_ms() as u64;
+                                        let hz = rt.timer_report().tsc_hz;
+                                        if hz >= 1_000_000 && delay_ms > 0 {
+                                            let ticks = (hz / 1_000).saturating_mul(delay_ms);
+                                            ctx.cooldown_until_tsc = kernel_hal::cpu::rdtsc_serialized()
+                                                .raw()
+                                                .saturating_add(ticks);
+                                        }
+                                    }
+                                    log_str("PROD_SESSION: AUTH_REJECT fails=");
+                                    log_dec(fails as u64);
+                                    log_str("\n");
+                                }
+                                SessionUiAction::EnterSealedHalt => {
+                                    rt.disarm_prod_session_aux_sw();
+                                    rt.set_prod_session_aux(false);
+                                    ctx.cursor_pos = None;
+                                    ctx.cooldown_until_tsc = 0;
+                                    crate::vault_fs_v2::scrub_vault_session_secrets();
+                                    hal_scrub_all_secret_cells();
+                                    ctx.lock_banner = LockBanner::SealedHalt;
+                                    let linfo = ctx.make_lock_info(trep);
+                                    paint_storm_prompt(rt, linfo);
+                                    log_str("PROD_SESSION: SEALED_HALT\n");
+                                }
+                                _ => {}
                             }
                         }
-                    } else if ch >= 0x20u8 && ch <= 0x7Eu8 {
-                        if ctx.shell_len < ctx.shell_cmd.len() {
-                            ctx.shell_cmd[ctx.shell_len] = ch;
-                            ctx.shell_len += 1;
-                        }
-                        paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::ShellPrompt);
                     }
-                    log_str("PROD_SESSION: WORKSPACE_KEY draws=");
-                    log_dec(sess.studio_draws());
-                    log_str("\n");
+                    continue;
                 }
                 _ => {}
             }
+            if !is_hyp {
+                let tick_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
+                if tick_tsc.wrapping_sub(last_storm_tsc) >= frame_ticks {
+                    last_storm_tsc = tick_tsc;
+                    tick_lock_storm_frame(rt, ctx.lock_banner);
+                }
+            }
+            pause_spin();
+            continue;
         }
-        if !is_hyp && !sess.workspace_visible() {
-            let now_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
-            if now_tsc.wrapping_sub(last_storm_tsc) >= frame_ticks {
-                last_storm_tsc = now_tsc;
-                tick_lock_storm_frame(rt, ctx.lock_banner);
+
+        // Unlocked Workspace Path — priority-arbitrated via Verus `arbitrate_hid_poll`!
+        let mut aux_batch = [(0u8, 0u8); 12];
+        let poll = rt.poll_prod_session_keyboard(&mut aux_batch);
+        match arbitrate_hid_poll(
+            poll.lock_origin.is_some(),
+            poll.reboot_origin.is_some(),
+            true,
+            poll.aux_len > 0,
+            poll.key.is_some(),
+        ) {
+            HidDispatchAction::LockBarrier => {
+                if let Some(origin) = poll.lock_origin {
+                    perform_session_lock_barrier(rt, trep, &mut sess, &mut lease, &mut ctx, origin);
+                    last_storm_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
+                }
+                continue;
+            }
+            HidDispatchAction::CleanReboot => {
+                if let Some(origin) = poll.reboot_origin {
+                    if sess.on_reboot_chord(origin) {
+                        perform_session_clean_reboot(rt, &sess, lease, &mut ctx);
+                    }
+                }
+                continue;
+            }
+            HidDispatchAction::MouseAndKey | HidDispatchAction::MouseOnly | HidDispatchAction::KeyOnly => {
+                if poll.aux_len > 0 {
+                    let n = poll.aux_len.min(aux_batch.len());
+                    handle_session_mouse_batch(rt, trep, &sess, &mut ctx, &aux_batch[..n]);
+                }
+                if let Some((origin, kev)) = poll.key {
+                    if let SessionUiAction::RepaintStudioWorkspace(ch) = sess.on_key_event(origin, kev) {
+                        if ch == UNLOCKED_KEY_TAB || (ch == UNLOCKED_KEY_ESC && ctx.focus != FocusPane::WorkShell) {
+                            ctx.focus = if ch == UNLOCKED_KEY_ESC || ctx.focus == FocusPane::Editor {
+                                FocusPane::WorkShell
+                            } else {
+                                FocusPane::Editor
+                            };
+                            paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::Editor);
+                            paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::Shell);
+                            match ctx.focus {
+                                FocusPane::Editor => log_str("PROD_SESSION: FOCUS pane=editor\n"),
+                                FocusPane::WorkShell => log_str("PROD_SESSION: FOCUS pane=shell\n"),
+                            }
+                        } else if ch == UNLOCKED_KEY_ESC {
+                            // Already on WorkShell
+                        } else if ch == UNLOCKED_KEY_CTRL_R {
+                            trigger_r3_run_and_disp(rt, trep, &sess, &mut ctx);
+                        } else if ctx.focus == FocusPane::Editor {
+                            handle_editor_key_edit(ch, sess.session_gen());
+                            paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::Editor);
+                        } else if ch == 8u8 {
+                            if ctx.shell_len > 0 {
+                                ctx.shell_len -= 1;
+                                ctx.shell_cmd[ctx.shell_len] = 0;
+                            }
+                            paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::ShellPrompt);
+                        } else if ch == 13u8 {
+                            match handle_workshell_enter(rt, trep, &sess, &mut ctx) {
+                                ShellPostAction::None => {}
+                                ShellPostAction::Lock => {
+                                    perform_session_lock_barrier(rt, trep, &mut sess, &mut lease, &mut ctx, origin);
+                                    last_storm_tsc = kernel_hal::cpu::rdtsc_serialized().raw();
+                                    continue;
+                                }
+                                ShellPostAction::Reboot => {
+                                    perform_session_clean_reboot(rt, &sess, lease, &mut ctx);
+                                }
+                            }
+                        } else if ch >= 0x20u8 && ch <= 0x7Eu8 {
+                            if ctx.shell_len < ctx.shell_cmd.len() {
+                                ctx.shell_cmd[ctx.shell_len] = ch;
+                                ctx.shell_len += 1;
+                            }
+                            paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::ShellPrompt);
+                        }
+                        log_str("PROD_SESSION: WORKSPACE_KEY draws=");
+                        log_dec(sess.studio_draws());
+                        log_str("\n");
+                    }
+                }
+                continue;
+            }
+            HidDispatchAction::Idle => {
+                pause_spin();
             }
         }
-        pause_spin();
     }
 }

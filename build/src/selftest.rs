@@ -148,7 +148,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 121] = [
+const CANARIES: [Canary; 127] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -1007,6 +1007,36 @@ const CANARIES: [Canary; 121] = [
         name: "P16B-N2", krate: "tpm2_aem", deps: &[], scope: None,
         target: "parse_nv_read_u64_response", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("parse_nv_read_u64_response", "if hdr.tag != TPM2_ST_SESSIONS || hdr.rc != TPM2_RC_SUCCESS || hdr.size < 24u32 {", "if hdr.tag != TPM2_ST_SESSIONS || hdr.size < 24u32 {")],
+    },
+    Canary {
+        name: "P18B-N1", krate: "hw_seal_v2", deps: &[], scope: None,
+        target: "ps2_is_unsolicited_reset_pure", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("ps2_is_unsolicited_reset_pure", "!ext && (data == 0x00u8 || data == 0xFFu8 || (!lshift_held && data == 0xAAu8))", "!ext && (data == 0x00u8 || data == 0xFFu8 || data == 0xAAu8)")],
+    },
+    Canary {
+        name: "P18B-N2", krate: "hw_seal_v2", deps: &[], scope: None,
+        target: "step_usage", diagnostic: "postcondition not satisfied", auxiliary: 2,
+        edits: &[("step_usage", "if (class_cap & HID_CAP_KEYBOARD) == 0u8 {", "if false && (class_cap & HID_CAP_KEYBOARD) == 0u8 {")],
+    },
+    Canary {
+        name: "P18B-N3", krate: "hw_seal_v2", deps: &[], scope: None,
+        target: "classify_locked_key_pure", diagnostic: "postcondition not satisfied", auxiliary: 1,
+        edits: &[("classify_locked_key_pure", "if is_fresh { LOCKED_KEY_SUBMIT_FRESH } else { LOCKED_KEY_IGNORE }", "LOCKED_KEY_SUBMIT_FRESH")],
+    },
+    Canary {
+        name: "P18B-N4", krate: "session_v2", deps: SESSION_V2_DEPS, scope: None,
+        target: "arbitrate_hid_poll", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("arbitrate_hid_poll", "if has_lock {", "if false && has_lock {")],
+    },
+    Canary {
+        name: "P18B-N5", krate: "session_v2", deps: SESSION_V2_DEPS, scope: None,
+        target: "feed_ps2_byte", diagnostic: "postcondition not satisfied", auxiliary: 1,
+        edits: &[("feed_ps2_byte", "if (status & 0x01u8) == 0u8 || (status & 0x20u8) == 0u8 || (status & 0xC0u8) != 0u8 {\n            self.phase = 0u8;\n            self.buttons = 0u8;", "if (status & 0x01u8) == 0u8 || (status & 0x20u8) == 0u8 || (status & 0xC0u8) != 0u8 {\n            self.phase = 0u8;")],
+    },
+    Canary {
+        name: "P18B-N6", krate: "prod_display_v2", deps: &["nuc_policy_v2"], scope: None,
+        target: "admit_ring3_rect_v2", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("admit_ring3_rect_v2", "if !rect_valid(client_rect, sw, sh) {", "if false && !rect_valid(client_rect, sw, sh) {")],
     },
 ];
 

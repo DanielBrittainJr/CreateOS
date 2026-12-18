@@ -22,6 +22,7 @@ use crate::types::{BootInfo, BootMode, ExitedBoot, GopInfo, PhysAddr, UefiBoot};
 static mut MMAP_BUF: [u8; 65536] = [0u8; 65536];
 static mut MMAP_SIZE_SAVED: usize = 0;
 static mut MMAP_DESC_SIZE_SAVED: usize = 0;
+static mut STEP12_CFG_STAGE: [u8; 64] = [0u8; 64];
 static BOOT_ACQUIRED: AtomicBool = AtomicBool::new(false);
 
 // Snapshot once before ExitBootServices. Keep the optional bytes out of
@@ -59,6 +60,29 @@ unsafe fn read_mmap_desc(base: *const u8, off: usize) -> (u32, u64, u64) {
 }
 
 #[inline(never)]
+unsafe fn mmap_only_type(start: u64, end: u64, ty: u32, require_exact_end: bool) -> Option<(usize, usize)> {
+    let map_size = ptr::read_volatile(ptr::addr_of!(MMAP_SIZE_SAVED));
+    let desc_size = ptr::read_volatile(ptr::addr_of!(MMAP_DESC_SIZE_SAVED));
+    if map_size == 0 || map_size > 65536 || desc_size < 40 || desc_size > map_size {
+        return None;
+    }
+    let base = ptr::addr_of!(MMAP_BUF) as *const u8;
+    let mut off = 0usize;
+    while off.wrapping_add(desc_size) <= map_size {
+        let (d_ty, d_start, d_pages) = read_mmap_desc(base, off);
+        let d_end = hw_seal_v2::uefi_desc_end_checked_pure(d_start, d_pages)?;
+        if d_pages != 0 && start < d_end && d_start < end && d_ty != ty {
+            return None;
+        }
+        off = off.wrapping_add(desc_size);
+    }
+    if require_exact_end && off != map_size {
+        return None;
+    }
+    Some((map_size, desc_size))
+}
+
+#[inline(never)]
 pub(crate) unsafe fn is_uefi_mmio_safe_range(start: u64, size: u64) -> bool {
     if size == 0 {
         return false;
@@ -66,24 +90,7 @@ pub(crate) unsafe fn is_uefi_mmio_safe_range(start: u64, size: u64) -> bool {
     let Some(end) = start.checked_add(size) else {
         return false;
     };
-    let map_size = ptr::read_volatile(ptr::addr_of!(MMAP_SIZE_SAVED));
-    let desc_size = ptr::read_volatile(ptr::addr_of!(MMAP_DESC_SIZE_SAVED));
-    if map_size == 0 || map_size > 65536 || desc_size < 40 || desc_size > map_size {
-        return false;
-    }
-    let base = ptr::addr_of!(MMAP_BUF) as *const u8;
-    let mut off = 0usize;
-    while off.wrapping_add(desc_size) <= map_size {
-        let (d_ty, d_start, d_pages) = read_mmap_desc(base, off);
-        let Some(d_end) = hw_seal_v2::uefi_desc_end_checked_pure(d_start, d_pages) else {
-            return false;
-        };
-        if d_pages != 0 && start < d_end && d_start < end && d_ty != 11 {
-            return false;
-        }
-        off = off.wrapping_add(desc_size);
-    }
-    true
+    mmap_only_type(start, end, 11, false).is_some()
 }
 
 /// Fail-closed UEFI memory-map check for ACPI DMAR iGPU RMRR ranges `[start, end)` (NEON-3).
@@ -99,28 +106,27 @@ pub(crate) unsafe fn is_uefi_conventional_range(start: u64, end: u64) -> bool {
 }
 
 // Limit the descending search to RAM. Only covered_by can authorize a run.
+#[inline(never)]
 pub(crate) unsafe fn conventional_ceiling(limit: u64) -> u64 {
     let n = ptr::read_volatile(ptr::addr_of!(MMAP_SIZE_SAVED));
     let stride = ptr::read_volatile(ptr::addr_of!(MMAP_DESC_SIZE_SAVED));
-    if n > 65536 || stride < core::mem::size_of::<UefiMemoryDescriptor>() || n % stride != 0 {
+    if n == 0 || n > 65536 || stride < 40 || stride > n {
         return 0;
     }
     let map = ptr::addr_of!(MMAP_BUF).cast::<u8>();
-    let mut high = 0;
-    for i in 0..n / stride {
-        let d = ptr::read_unaligned(map.add(i * stride).cast::<UefiMemoryDescriptor>());
-        if d.ty == 7 && d.phys_start < limit && d.num_pages != 0 {
-            let Some(end) = d
-                .num_pages
-                .checked_mul(4096)
-                .and_then(|b| d.phys_start.checked_add(b))
-            else {
+    let mut high = 0u64;
+    let mut off = 0usize;
+    while off.wrapping_add(stride) <= n {
+        let (d_ty, d_start, d_pages) = read_mmap_desc(map, off);
+        if d_ty == 7 && d_start < limit && d_pages != 0 {
+            let Some(end) = hw_seal_v2::uefi_desc_end_checked_pure(d_start, d_pages) else {
                 return 0;
             };
             high = high.max(end.min(limit));
         }
+        off = off.wrapping_add(stride);
     }
-    high
+    if off != n { 0 } else { high }
 }
 
 #[inline(never)]
@@ -128,26 +134,10 @@ unsafe fn covered_by(start: u64, end: u64, ty: u32) -> bool {
     if end <= start {
         return false;
     }
-    let map_size = ptr::read_volatile(ptr::addr_of!(MMAP_SIZE_SAVED));
-    let desc_size = ptr::read_volatile(ptr::addr_of!(MMAP_DESC_SIZE_SAVED));
-    if map_size == 0 || map_size > 65536 || desc_size < 40 || desc_size > map_size {
+    let Some((map_size, desc_size)) = mmap_only_type(start, end, ty, true) else {
         return false;
-    }
+    };
     let base = ptr::addr_of!(MMAP_BUF) as *const u8;
-    let mut off = 0usize;
-    while off.wrapping_add(desc_size) <= map_size {
-        let (d_ty, d_start, d_pages) = read_mmap_desc(base, off);
-        let Some(d_end) = hw_seal_v2::uefi_desc_end_checked_pure(d_start, d_pages) else {
-            return false;
-        };
-        if d_pages != 0 && start < d_end && d_start < end && d_ty != ty {
-            return false;
-        }
-        off = off.wrapping_add(desc_size);
-    }
-    if off != map_size {
-        return false;
-    }
     let mut cur = start;
     while cur < end {
         let mut best = cur;
@@ -185,7 +175,7 @@ pub(crate) unsafe fn collect_and_exit_boot(
     let bs = &*st.boot_services;
     let _ = (bs.set_watchdog_timer)(0, 0, 0, ptr::null());
 
-    let mut step12_cfg = None;
+    let mut has_step12 = false;
     let mut boot_override = BootModeOverride::Auto;
     let mut loaded_raw: *mut c_void = ptr::null_mut();
     let mut image_base = 0u64;
@@ -199,11 +189,11 @@ pub(crate) unsafe fn collect_and_exit_boot(
         crate::cpu::log_str("UEFI_LOADED_DEVICE: ");
         crate::cpu::log_hex(li.device_handle as u64);
         crate::cpu::log_str("\n");
-        let (cfg, ov) = boot_cfg(bs, li);
-        step12_cfg = cfg;
+        let (ok, ov) = boot_cfg(bs, li);
+        has_step12 = ok;
         boot_override = ov;
     }
-    STEP12_CFG.with(|cfg| *cfg = step12_cfg);
+    STEP12_CFG.with(|cfg| *cfg = if has_step12 { Some(STEP12_CFG_STAGE) } else { None });
 
     let mut gop_raw: *mut c_void = ptr::null_mut();
     let mut fb_base = 0u64;
@@ -236,8 +226,8 @@ pub(crate) unsafe fn collect_and_exit_boot(
             let mut nz = 0u8;
             let mut ri = 0usize;
             while ri < 32 {
-                nz |= rng_seed[ri];
-                ri += 1;
+                nz |= *rng_seed.as_ptr().add(ri);
+                ri = core::hint::black_box(ri.wrapping_add(1));
             }
             rng_ok = nz != 0;
         }
@@ -331,17 +321,7 @@ struct Guid {
 }
 
 unsafe fn guid_eq(a: &Guid, b: &Guid) -> bool {
-    if a.d1 != b.d1 || a.d2 != b.d2 || a.d3 != b.d3 {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < 8 {
-        if *a.d4.as_ptr().add(i) != *b.d4.as_ptr().add(i) {
-            return false;
-        }
-        i = i.wrapping_add(1);
-    }
-    true
+    a.d1 == b.d1 && a.d2 == b.d2 && a.d3 == b.d3 && a.d4 == b.d4
 }
 
 // UEFI 2.10 sections 13.4 and 13.5. Only the prefixes we call.
@@ -380,8 +360,8 @@ unsafe fn open_esp_ascii(root: *mut File, ascii: &[u8]) -> *mut File {
     let n = ascii.len().min(31);
     let mut i = 0usize;
     while i < n {
-        path[i] = ascii[i] as u16;
-        i += 1;
+        *path.as_mut_ptr().add(i) = *ascii.as_ptr().add(i) as u16;
+        i = core::hint::black_box(i.wrapping_add(1));
     }
     let mut file = ptr::null_mut();
     if ((*root).open)(root, &mut file, path.as_ptr(), 1, 0) == 0 {
@@ -392,13 +372,23 @@ unsafe fn open_esp_ascii(root: *mut File, ascii: &[u8]) -> *mut File {
 }
 
 #[inline(never)]
-unsafe fn boot_cfg(bs: &BootServices, li: &LoadedImage) -> (Option<[u8; 64]>, BootModeOverride) {
+unsafe fn esp_file_exists(root: *mut File, ascii: &[u8]) -> bool {
+    let f = open_esp_ascii(root, ascii);
+    if f.is_null() {
+        return false;
+    }
+    let _ = ((*f).close)(f);
+    true
+}
+
+#[inline(never)]
+unsafe fn boot_cfg(bs: &BootServices, li: &LoadedImage) -> (bool, BootModeOverride) {
     let mut raw = ptr::null_mut();
     if li.device_handle.is_null()
         || (bs.handle_protocol)(li.device_handle, &SIMPLE_FILE_SYSTEM_GUID, &mut raw) != 0
         || raw.is_null()
     {
-        return (None, BootModeOverride::Auto);
+        return (false, BootModeOverride::Auto);
     }
     let fs = raw as *mut FileSystem;
     crate::cpu::log_str("UEFI_SFS_OPEN_VOLUME: ");
@@ -406,41 +396,40 @@ unsafe fn boot_cfg(bs: &BootServices, li: &LoadedImage) -> (Option<[u8; 64]>, Bo
     crate::cpu::log_str("\n");
     let mut root = ptr::null_mut();
     if ((*fs).open_volume)(fs, &mut root) != 0 || root.is_null() {
-        return (None, BootModeOverride::Auto);
+        return (false, BootModeOverride::Auto);
     }
     let file = open_esp_ascii(root, b"\\EFI\\BOOT\\step12.cfg");
-    let mut result = None;
+    let mut has_cfg = false;
     if !file.is_null() {
-        let mut bytes = [0u8; 64];
-        let mut n = 64;
-        let mut extra = 1;
+        let out_ptr = ptr::addr_of_mut!(STEP12_CFG_STAGE) as *mut u8;
+        crate::memset(out_ptr, 0, 64);
+        let mut n = 64usize;
+        let mut extra = 1usize;
         let mut tail = 0u8;
         let read = (*file).read;
-        let ok = read(file, &mut n, bytes.as_mut_ptr()) == 0;
+        let ok = read(file, &mut n, out_ptr) == 0;
         let exact = ok && n == 64 && read(file, &mut extra, &mut tail) == 0 && extra == 0;
         let closed = ((*file).close)(file) == 0;
         if closed && ok {
-            result = Some(if exact { bytes } else { [0; 64] });
+            if !exact {
+                crate::memset(out_ptr, 0, 64);
+            }
+            has_cfg = true;
         }
     }
     // Optional Step 18 boot mode marker (`\EFI\BOOT\session.cfg` or `\EFI\BOOT\verify.cfg`).
-    let mut mode_ov = BootModeOverride::Auto;
-    let mf = open_esp_ascii(root, b"\\EFI\\BOOT\\session.cfg");
-    if !mf.is_null() {
-        let _ = ((*mf).close)(mf);
-        mode_ov = BootModeOverride::Session;
+    let mode_ov = if esp_file_exists(root, b"\\EFI\\BOOT\\session.cfg") {
+        BootModeOverride::Session
+    } else if esp_file_exists(root, b"\\EFI\\BOOT\\verify.cfg") {
+        BootModeOverride::Verify
     } else {
-        let vf = open_esp_ascii(root, b"\\EFI\\BOOT\\verify.cfg");
-        if !vf.is_null() {
-            let _ = ((*vf).close)(vf);
-            mode_ov = BootModeOverride::Verify;
-        }
-    }
+        BootModeOverride::Auto
+    };
     if ((*root).close)(root) != 0 {
-        return (None, BootModeOverride::Auto);
+        return (false, BootModeOverride::Auto);
     }
     crate::cpu::log_str("UEFI_SFS_CLOSED\n");
-    (result, mode_ov)
+    (has_cfg, mode_ov)
 }
 
 const GOP_GUID: Guid = Guid {
@@ -738,14 +727,15 @@ pub(crate) unsafe fn find_acpi_info_into(st: &SystemTable, info: &mut AcpiInfo) 
             info.dmar1_seg = dmar.drhd1.seg_num;
             info.dmar1_incl_all = dmar.drhd1.incl_all;
             info.dmar1_igpu_only_scope = dmar.drhd1.igpu_only_scope;
-            info.rmrr_count = dmar.rmrr_count;
+            let rcnt = dmar.rmrr_count.min(info.rmrr.len()).min(dmar.rmrr_base.len());
+            info.rmrr_count = rcnt;
             let mut ri = 0usize;
-            while ri < dmar.rmrr_count {
-                info.rmrr[ri] = huge_pool::PhysRange {
-                    base: dmar.rmrr_base[ri],
-                    len: dmar.rmrr_len[ri],
+            while ri < rcnt {
+                *info.rmrr.as_mut_ptr().add(ri) = huge_pool::PhysRange {
+                    base: *dmar.rmrr_base.as_ptr().add(ri),
+                    len: *dmar.rmrr_len.as_ptr().add(ri),
                 };
-                ri = ri.wrapping_add(1);
+                ri = core::hint::black_box(ri.wrapping_add(1));
             }
             info.igpu_rmrr_count = dmar.igpu_rmrr_count;
             info.igpu_rmrr_base = dmar.igpu_rmrr_base;

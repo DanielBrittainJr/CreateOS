@@ -44,7 +44,7 @@ use vstd::prelude::*;
 
 verus! {
 
-pub const MAX_SESSION_PASS_LEN: u8 = 32u8;
+pub const MAX_SESSION_PASS_LEN: u8 = 64u8;
 
 pub const UNLOCKED_KEY_TAB: u8 = 9u8;
 pub const UNLOCKED_KEY_CTRL_R: u8 = 18u8;
@@ -303,31 +303,37 @@ pub open spec fn spec_hit_is_safe(t: WorkspaceHitTarget, py: u16, line_count: us
     })
 }
 
-/// Gate-8-total draw == click parity hit-tester against a single proved `WorkspaceGeom`.
+/// Gate-8-total draw == click parity hit-tester against a single proved `WorkspaceGeom` (`u32` native, 16K-safe).
 #[inline(never)]
-pub fn hit_test_workspace_with_geom(
-    px: u16,
-    py: u16,
+pub fn hit_test_workspace_u32(
+    x: u32,
+    y: u32,
     sw: u32,
     sh: u32,
     line_count: usize,
     geom: WorkspaceGeom,
 ) -> (target: WorkspaceHitTarget)
     ensures
-        spec_hit_is_safe(target, py, line_count),
-        (py as u32) < TRUSTED_BAR_H ==> target == WorkspaceHitTarget::TrustedBarBlocked,
+        (y < TRUSTED_BAR_H) ==> target == WorkspaceHitTarget::TrustedBarBlocked,
+        (match target {
+            WorkspaceHitTarget::EditorLine(idx) => idx < line_count && idx < 32usize,
+            _ => true,
+        }),
         (spec_workspace_geom_valid(geom, sw, sh)
-            && (py as u32) >= TRUSTED_BAR_H
-            && (px as u32) < sw
-            && (py as u32) < sh) ==> (
+            && y >= TRUSTED_BAR_H
+            && x < sw
+            && y < sh) ==> (
             (target == WorkspaceHitTarget::EditorRunPill
-                <==> spec_point_in_opt_rect(px as u32, py as u32, geom.run_pill))
+                <==> spec_point_in_opt_rect(x, y, geom.run_pill))
             && (target == WorkspaceHitTarget::WmLayoutPill
-                <==> spec_point_in_opt_rect(px as u32, py as u32, geom.wm_pill))
+                <==> spec_point_in_opt_rect(x, y, geom.wm_pill))
+            && (target == WorkspaceHitTarget::ViewportPane
+                <==> (point_in_rect_spec(x, y, geom.panes.vp)
+                    && !spec_point_in_opt_rect(x, y, geom.wm_pill)))
+            && (target == WorkspaceHitTarget::WorkShellPane
+                <==> point_in_rect_spec(x, y, geom.panes.shell))
         ),
 {
-    let x: u32 = px as u32;
-    let y: u32 = py as u32;
     if y < TRUSTED_BAR_H {
         return WorkspaceHitTarget::TrustedBarBlocked;
     }
@@ -369,6 +375,58 @@ pub fn hit_test_workspace_with_geom(
         return WorkspaceHitTarget::WorkShellPane;
     }
     WorkspaceHitTarget::None
+}
+
+/// Gate-8-total draw == click parity hit-tester against a single proved `WorkspaceGeom`.
+#[inline(never)]
+pub fn hit_test_workspace_with_geom(
+    px: u16,
+    py: u16,
+    sw: u32,
+    sh: u32,
+    line_count: usize,
+    geom: WorkspaceGeom,
+) -> (target: WorkspaceHitTarget)
+    ensures
+        spec_hit_is_safe(target, py, line_count),
+        (py as u32) < TRUSTED_BAR_H ==> target == WorkspaceHitTarget::TrustedBarBlocked,
+        (spec_workspace_geom_valid(geom, sw, sh)
+            && (py as u32) >= TRUSTED_BAR_H
+            && (px as u32) < sw
+            && (py as u32) < sh) ==> (
+            (target == WorkspaceHitTarget::EditorRunPill
+                <==> spec_point_in_opt_rect(px as u32, py as u32, geom.run_pill))
+            && (target == WorkspaceHitTarget::WmLayoutPill
+                <==> spec_point_in_opt_rect(px as u32, py as u32, geom.wm_pill))
+        ),
+{
+    hit_test_workspace_u32(px as u32, py as u32, sw, sh, line_count, geom)
+}
+
+#[inline(never)]
+pub fn hit_test_workspace_u32_with_preset(
+    px: u32,
+    py: u32,
+    sw: u32,
+    sh: u32,
+    line_count: usize,
+    preset: LayoutPreset,
+) -> (target: WorkspaceHitTarget)
+    ensures
+        py < TRUSTED_BAR_H ==> target == WorkspaceHitTarget::TrustedBarBlocked,
+        (match target {
+            WorkspaceHitTarget::EditorLine(idx) => idx < line_count && idx < 32usize,
+            _ => true,
+        }),
+{
+    if py < TRUSTED_BAR_H {
+        return WorkspaceHitTarget::TrustedBarBlocked;
+    }
+    let geom = match compute_workspace_geom(preset, sw, sh) {
+        Some(g) => g,
+        None => return WorkspaceHitTarget::None,
+    };
+    hit_test_workspace_u32(px, py, sw, sh, line_count, geom)
 }
 
 /// Gate-8-total verified workspace hit-tester for any WM `LayoutPreset`:
@@ -416,8 +474,62 @@ pub fn hit_test_workspace(
 pub enum SessionKeyCmd {
     Printable(u8),
     Backspace,
+    Clear,
     Submit,
     Ignore,
+}
+
+/// Phase 18B Zero-Leak Locked HID Outcome: carries ZERO plaintext password bytes across the
+/// HAL -> Layer-2 boundary (all password characters stay inside `SecretLease` in HAL!).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum LockedHidInput {
+    NoKey,
+    ByteAccepted,
+    BytePopped,
+    Cleared,
+    SubmitFresh,
+}
+
+/// Phase 18B Priority-Ordered HID Poll Arbiter (closes cross-lock-barrier TOCTOU race):
+/// `LockBarrier > CleanReboot > Mouse/Key`, never routing AUX while locked!
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum HidDispatchAction {
+    LockBarrier,
+    CleanReboot,
+    MouseAndKey,
+    MouseOnly,
+    KeyOnly,
+    Idle,
+}
+
+#[inline(never)]
+pub fn arbitrate_hid_poll(
+    has_lock: bool,
+    has_reboot: bool,
+    workspace_visible: bool,
+    has_aux: bool,
+    has_key: bool,
+) -> (act: HidDispatchAction)
+    ensures
+        has_lock <==> (act == HidDispatchAction::LockBarrier),
+        (!has_lock && has_reboot) <==> (act == HidDispatchAction::CleanReboot),
+        !workspace_visible ==> (act != HidDispatchAction::MouseAndKey && act != HidDispatchAction::MouseOnly),
+        (act == HidDispatchAction::MouseAndKey) <==> (!has_lock && !has_reboot && workspace_visible && has_aux && has_key),
+        (act == HidDispatchAction::MouseOnly) <==> (!has_lock && !has_reboot && workspace_visible && has_aux && !has_key),
+        (act == HidDispatchAction::KeyOnly) <==> (!has_lock && !has_reboot && has_key && (!workspace_visible || !has_aux)),
+        (act == HidDispatchAction::Idle) <==> (!has_lock && !has_reboot && !has_key && (!workspace_visible || !has_aux)),
+{
+    if has_lock {
+        HidDispatchAction::LockBarrier
+    } else if has_reboot {
+        HidDispatchAction::CleanReboot
+    } else if workspace_visible && has_aux {
+        if has_key { HidDispatchAction::MouseAndKey } else { HidDispatchAction::MouseOnly }
+    } else if has_key {
+        HidDispatchAction::KeyOnly
+    } else {
+        HidDispatchAction::Idle
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -436,8 +548,20 @@ pub open spec fn spec_is_printable_ascii(a: u8) -> bool {
     a >= 0x20u8 && a <= 0x7Eu8
 }
 
+/// Phase 18B Locked Key Classifier (adopts Swaylock `Esc`/`Ctrl+U`/`Ctrl+C`/`Ctrl+BS` silent clear,
+/// rejects all other `Ctrl`/`Alt` chords so `Ctrl+C` never silently appends `'c'` into the password!).
 pub open spec fn spec_classify_key_event(ev: KeyEvent) -> SessionKeyCmd {
-    if ev.ascii == 13u8 {
+    if (ev.mods & 12u8) != 0u8 {
+        if ev.ascii == b'u' || ev.ascii == b'U' || ev.ascii == b'c' || ev.ascii == b'C' || ev.ascii == 8u8 {
+            SessionKeyCmd::Clear
+        } else {
+            SessionKeyCmd::Ignore
+        }
+    } else if (ev.mods & 48u8) != 0u8 {
+        SessionKeyCmd::Ignore
+    } else if ev.ascii == 27u8 {
+        SessionKeyCmd::Clear
+    } else if ev.ascii == 13u8 {
         SessionKeyCmd::Submit
     } else if ev.ascii == 8u8 {
         SessionKeyCmd::Backspace
@@ -452,8 +576,20 @@ pub open spec fn spec_classify_key_event(ev: KeyEvent) -> SessionKeyCmd {
 pub fn classify_key_event(ev: KeyEvent) -> (cmd: SessionKeyCmd)
     ensures
         cmd == spec_classify_key_event(ev),
+        (ev.mods & 48u8) != 0u8 && (ev.mods & 12u8) == 0u8 ==> cmd == SessionKeyCmd::Ignore,
+        (ev.mods & 12u8) != 0u8 ==> (cmd == SessionKeyCmd::Clear || cmd == SessionKeyCmd::Ignore),
 {
-    if ev.ascii == 13u8 {
+    if (ev.mods & 12u8) != 0u8 {
+        if ev.ascii == b'u' || ev.ascii == b'U' || ev.ascii == b'c' || ev.ascii == b'C' || ev.ascii == 8u8 {
+            SessionKeyCmd::Clear
+        } else {
+            SessionKeyCmd::Ignore
+        }
+    } else if (ev.mods & 48u8) != 0u8 {
+        SessionKeyCmd::Ignore
+    } else if ev.ascii == 27u8 {
+        SessionKeyCmd::Clear
+    } else if ev.ascii == 13u8 {
         SessionKeyCmd::Submit
     } else if ev.ascii == 8u8 {
         SessionKeyCmd::Backspace
@@ -783,7 +919,17 @@ impl ProdSessionState {
                             SessionUiAction::NoAction
                         }
                     }
-                    SessionKeyCmd::Submit => SessionUiAction::VerifyPassphrase,
+                    SessionKeyCmd::Clear => {
+                        self.pass_len = 0u8;
+                        SessionUiAction::NoAction
+                    }
+                    SessionKeyCmd::Submit => {
+                        if self.pass_len > 0u8 {
+                            SessionUiAction::VerifyPassphrase
+                        } else {
+                            SessionUiAction::NoAction
+                        }
+                    }
                     SessionKeyCmd::Ignore => SessionUiAction::NoAction,
                 }
             }
@@ -799,6 +945,97 @@ impl ProdSessionState {
                 }
             }
             AuthMode::XRay => SessionUiAction::NoAction,
+        }
+    }
+
+    /// Phase 18B Zero-Leak Locked Input Handler: consumes ONLY opaque HAL intake outcomes
+    /// (`ByteAccepted`/`BytePopped`/`Cleared`/`SubmitFresh` — ZERO plaintext bytes leave HAL!).
+    /// Ignores empty `SubmitFresh` (`pass_len == 0`) so blank Enter never burns a lockout strike.
+    #[inline(never)]
+    pub fn on_locked_hid_input(&mut self, origin: InputOrigin, inp: LockedHidInput) -> (act: SessionUiAction)
+        ensures
+            final(self).screen_w_spec() == old(self).screen_w_spec(),
+            final(self).screen_h_spec() == old(self).screen_h_spec(),
+            final(self).auth_mode_spec() == old(self).auth_mode_spec(),
+            final(self).workspace_visible_spec() == old(self).workspace_visible_spec(),
+            final(self).session_gen_spec() == old(self).session_gen_spec(),
+            (!origin.is_physical_spec() || old(self).auth_mode_spec() != AuthMode::Locked || old(self).reboot_requested_spec()) ==> (
+                act == SessionUiAction::NoAction && *final(self) == *old(self)
+            ),
+            (act == SessionUiAction::VerifyPassphrase) <==> (
+                origin.is_physical_spec()
+                && old(self).auth_mode_spec() == AuthMode::Locked
+                && !old(self).reboot_requested_spec()
+                && inp == LockedHidInput::SubmitFresh
+                && old(self).pass_len_spec() > 0u8
+            ),
+            (origin.is_physical_spec()
+                && old(self).auth_mode_spec() == AuthMode::Locked
+                && !old(self).reboot_requested_spec()
+                && inp == LockedHidInput::Cleared) ==> (
+                final(self).pass_len_spec() == 0u8 && act == SessionUiAction::NoAction
+            ),
+    {
+        proof { use_type_invariant(&*self); }
+        if !origin.is_physical() || self.reboot_requested {
+            return SessionUiAction::NoAction;
+        }
+        let is_locked = match self.auth_mode {
+            AuthMode::Locked => true,
+            _ => false,
+        };
+        if !is_locked {
+            return SessionUiAction::NoAction;
+        }
+        match inp {
+            LockedHidInput::ByteAccepted => {
+                if self.pass_len < MAX_SESSION_PASS_LEN {
+                    self.pass_len = self.pass_len + 1u8;
+                }
+                SessionUiAction::NoAction
+            }
+            LockedHidInput::BytePopped => {
+                if self.pass_len > 0u8 {
+                    self.pass_len = self.pass_len - 1u8;
+                }
+                SessionUiAction::NoAction
+            }
+            LockedHidInput::Cleared => {
+                self.pass_len = 0u8;
+                SessionUiAction::NoAction
+            }
+            LockedHidInput::SubmitFresh => {
+                if self.pass_len > 0u8 {
+                    SessionUiAction::VerifyPassphrase
+                } else {
+                    SessionUiAction::NoAction
+                }
+            }
+            LockedHidInput::NoKey => SessionUiAction::NoAction,
+        }
+    }
+
+    /// Verified exponential auth backoff schedule (`500 -> 1000 -> 2000 -> 4000 -> 8000 ms`)
+    /// driving `boot.rs`'s non-blocking monotonic-TSC cooldown.
+    #[inline(never)]
+    pub fn backoff_ms(&self) -> (ms: u32)
+        ensures
+            self.failed_attempts_spec() == 0u8 ==> ms == 0u32,
+            self.failed_attempts_spec() > 0u8 ==> (ms >= 500u32 && ms <= 8_000u32),
+    {
+        proof { use_type_invariant(self); }
+        if self.failed_attempts == 0u8 {
+            0u32
+        } else if self.failed_attempts == 1u8 {
+            500u32
+        } else if self.failed_attempts == 2u8 {
+            1_000u32
+        } else if self.failed_attempts == 3u8 {
+            2_000u32
+        } else if self.failed_attempts == 4u8 {
+            4_000u32
+        } else {
+            8_000u32
         }
     }
 
@@ -988,10 +1225,11 @@ impl ProdSessionState {
         true
     }
 
-    /// Physical `Ctrl+Alt+Del` / `F12` clean reboot chord. Rejects synthetic origins.
+    /// Physical `Ctrl+Alt+Del` / `F12` clean reboot chord. Rejects synthetic origins (`ok <==> physical`).
     #[inline(never)]
     pub fn on_reboot_chord(&mut self, origin: InputOrigin) -> (ok: bool)
         ensures
+            ok <==> origin.is_physical_spec(),
             !origin.is_physical_spec() ==> (!ok && *final(self) == *old(self)),
             ok ==> (
                 origin.is_physical_spec()
@@ -1052,6 +1290,425 @@ impl ProdSessionState {
     {
         proof { use_type_invariant(self); }
         self.workspace_visible && !self.reboot_requested && (py as u32) >= TRUSTED_BAR_H
+    }
+
+    /// Phase 18B 2D Full-Bounds Trusted-Path Pointer Gate (`px < sw && 36 <= py < sh`, 16K-safe).
+    #[inline(never)]
+    pub fn can_route_pointer_2d(&self, px: u32, py: u32) -> (ok: bool)
+        ensures
+            ok <==> (
+                self.workspace_visible_spec()
+                && !self.reboot_requested_spec()
+                && px < self.screen_w_spec()
+                && py >= TRUSTED_BAR_H
+                && py < self.screen_h_spec()
+            ),
+            self.auth_mode_spec() != AuthMode::Unlocked ==> !ok,
+            py < TRUSTED_BAR_H ==> !ok,
+            (px >= self.screen_w_spec() || py >= self.screen_h_spec()) ==> !ok,
+    {
+        proof { use_type_invariant(self); }
+        self.workspace_visible
+            && !self.reboot_requested
+            && px < self.screen_w
+            && py >= TRUSTED_BAR_H
+            && py < self.screen_h
+    }
+}
+
+// ===========================================================================
+// Phase 18B — Screen-Invariant 16K Axiomatic Pointer Engine (`HidPointerState`)
+// Synced directly to `prod_display_v2::{MIN_SCREEN_W..MAX_SCREEN_W}` (`256..=16384`),
+// with Linux `psmouse-base.c` inter-byte gap resync & sticky sign-bit guard (`raw==0 => 0`),
+// Genode Nitpicker drag-pinning & button-edge XOR partition, and normalized tablet scaling!
+// ===========================================================================
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct HidPointerEvent {
+    pub x: u32,
+    pub y: u32,
+    pub dx: i32,
+    pub dy: i32,
+    pub buttons: u8,
+    pub pressed_edges: u8,
+    pub released_edges: u8,
+    pub wheel_x: i8,
+    pub wheel_y: i8,
+    pub drag_pinned: bool,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum HidPointerAction {
+    NeedMore,
+    Resynced,
+    Event(HidPointerEvent),
+}
+
+pub open spec fn spec_ps2_aux_clean(status: u8) -> bool {
+    (status & 0x01u8) != 0u8 && (status & 0x20u8) != 0u8 && (status & 0xC0u8) == 0u8
+}
+
+pub open spec fn spec_clamp_coord_u32(cur: int, delta: int, limit: int) -> int {
+    let next = cur + delta;
+    if next < 0 { 0 } else if next >= limit { limit - 1 } else { next }
+}
+
+fn clamp_coord_u32(cur: u32, delta: i32, limit: u32) -> (out: u32)
+    requires
+        1u32 <= limit && limit <= MAX_SCREEN_W,
+        cur < limit,
+    ensures
+        out < limit,
+        out as int == spec_clamp_coord_u32(cur as int, delta as int, limit as int),
+{
+    let next: i64 = (cur as i64) + (delta as i64);
+    if next < 0i64 {
+        0u32
+    } else if next >= (limit as i64) {
+        limit - 1u32
+    } else {
+        next as u32
+    }
+}
+
+/// Endpoint-surjective, monotonic normalized axis scaler for USB tablets/touchscreens (`0 -> 0`,
+/// `max_in -> dim - 1`), rejecting degenerate `max_in == 0 || dim == 0` (Linux `hid-input.c:256`).
+#[inline(never)]
+pub fn scale_norm_u32(val: u32, max_in: u32, dim: u32) -> (out: Option<u32>)
+    ensures
+        out.is_some() <==> (max_in >= 1u32 && max_in <= 65_535u32 && dim >= 1u32 && dim <= MAX_SCREEN_W),
+        out.is_some() ==> {
+            let v = out.unwrap();
+            &&& v < dim
+            &&& (val == 0u32 ==> v == 0u32)
+            &&& (val >= max_in ==> v == dim - 1u32)
+        },
+{
+    if max_in == 0u32 || max_in > 65_535u32 || dim == 0u32 || dim > MAX_SCREEN_W {
+        return None;
+    }
+    let clamped: u64 = if val > max_in { max_in as u64 } else { val as u64 };
+    let max64: u64 = max_in as u64;
+    let span: u64 = (dim - 1u32) as u64;
+    proof {
+        assert((clamped as int) * (span as int) <= (u64::MAX as int)) by (nonlinear_arith)
+            requires clamped <= 65_535u64, span <= MAX_SCREEN_W as u64;
+    }
+    let prod: u64 = clamped * span;
+    let res: u64 = prod / max64;
+    proof {
+        assert(res <= span) by (nonlinear_arith)
+            requires
+                max64 >= 1u64,
+                clamped <= max64,
+                prod == clamped * span,
+                res == prod / max64;
+        if val == 0u32 {
+            assert(res == 0u64) by (nonlinear_arith)
+                requires max64 >= 1u64, clamped == 0u64, prod == clamped * span, res == prod / max64;
+        }
+        if val >= max_in {
+            assert(res == span) by (nonlinear_arith)
+                requires max64 >= 1u64, clamped == max64, prod == clamped * span, res == prod / max64;
+        }
+    }
+    Some(res as u32)
+}
+
+pub struct HidPointerState {
+    phase: u8,
+    b0: u8,
+    b1: u8,
+    x: u32,
+    y: u32,
+    screen_w: u32,
+    screen_h: u32,
+    buttons: u8,
+    resync_drops: u64,
+    packets_ok: u64,
+}
+
+impl HidPointerState {
+    #[verifier::type_invariant]
+    closed spec fn inv(self) -> bool {
+        &&& self.phase <= 2u8
+        &&& self.screen_w >= MIN_SCREEN_W && self.screen_w <= MAX_SCREEN_W
+        &&& self.screen_h >= MIN_SCREEN_H && self.screen_h <= MAX_SCREEN_H
+        &&& self.x < self.screen_w
+        &&& self.y < self.screen_h
+        &&& (self.buttons & !0x1Fu8) == 0u8
+    }
+
+    pub closed spec fn phase_spec(self) -> u8 { self.phase }
+    pub closed spec fn x_spec(self) -> u32 { self.x }
+    pub closed spec fn y_spec(self) -> u32 { self.y }
+    pub closed spec fn sw_spec(self) -> u32 { self.screen_w }
+    pub closed spec fn sh_spec(self) -> u32 { self.screen_h }
+    pub closed spec fn buttons_spec(self) -> u8 { self.buttons }
+
+    #[inline(never)]
+    pub fn new(sw: u32, sh: u32) -> (res: Option<Self>)
+        ensures
+            res.is_some() <==> (
+                sw >= MIN_SCREEN_W && sw <= MAX_SCREEN_W
+                && sh >= MIN_SCREEN_H && sh <= MAX_SCREEN_H
+            ),
+            res.is_some() ==> {
+                let s = res.unwrap();
+                &&& s.sw_spec() == sw
+                &&& s.sh_spec() == sh
+                &&& s.x_spec() == sw / 2u32
+                &&& s.y_spec() == sh / 2u32
+                &&& s.y_spec() >= TRUSTED_BAR_H
+                &&& s.buttons_spec() == 0u8
+                &&& s.phase_spec() == 0u8
+            },
+    {
+        if sw < MIN_SCREEN_W || sw > MAX_SCREEN_W || sh < MIN_SCREEN_H || sh > MAX_SCREEN_H {
+            return None;
+        }
+        proof { assert((0u8 & !0x1Fu8) == 0u8) by (bit_vector); }
+        Some(HidPointerState {
+            phase: 0u8,
+            b0: 0u8,
+            b1: 0u8,
+            x: sw / 2u32,
+            y: sh / 2u32,
+            screen_w: sw,
+            screen_h: sh,
+            buttons: 0u8,
+            resync_drops: 0u64,
+            packets_ok: 0u64,
+        })
+    }
+
+    pub fn x(&self) -> (v: u32)
+        ensures v == self.x_spec(), v < self.sw_spec(),
+    {
+        proof { use_type_invariant(self); }
+        self.x
+    }
+
+    pub fn y(&self) -> (v: u32)
+        ensures v == self.y_spec(), v < self.sh_spec(),
+    {
+        proof { use_type_invariant(self); }
+        self.y
+    }
+
+    pub fn phase(&self) -> (p: u8)
+        ensures p == self.phase_spec(), p <= 2u8,
+    {
+        proof { use_type_invariant(self); }
+        self.phase
+    }
+
+    pub fn reset_buttons(&mut self)
+        ensures
+            final(self).sw_spec() == old(self).sw_spec(),
+            final(self).sh_spec() == old(self).sh_spec(),
+            final(self).phase_spec() == 0u8,
+            final(self).buttons_spec() == 0u8,
+    {
+        proof {
+            use_type_invariant(&*self);
+            assert((0u8 & !0x1Fu8) == 0u8) by (bit_vector);
+        }
+        self.phase = 0u8;
+        self.buttons = 0u8;
+    }
+
+    #[inline(never)]
+    pub fn step_relative(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        buttons_raw: u8,
+        wheel_x: i8,
+        wheel_y: i8,
+    ) -> (ev: HidPointerEvent)
+        ensures
+            final(self).sw_spec() == old(self).sw_spec(),
+            final(self).sh_spec() == old(self).sh_spec(),
+            final(self).phase_spec() == old(self).phase_spec(),
+            ev.dx == dx,
+            ev.dy == dy,
+            ev.x == final(self).x_spec() && ev.x < final(self).sw_spec(),
+            ev.y == final(self).y_spec() && ev.y < final(self).sh_spec(),
+            ev.x as int == spec_clamp_coord_u32(old(self).x_spec() as int, dx as int, old(self).sw_spec() as int),
+            ev.y as int == spec_clamp_coord_u32(old(self).y_spec() as int, dy as int, old(self).sh_spec() as int),
+            ev.buttons == (buttons_raw & 0x1Fu8),
+            (ev.pressed_edges & ev.released_edges) == 0u8,
+            (ev.pressed_edges | ev.released_edges) == (old(self).buttons_spec() ^ ev.buttons),
+            ev.drag_pinned == (ev.buttons != 0u8),
+    {
+        proof { use_type_invariant(&*self); }
+        let nx = clamp_coord_u32(self.x, dx, self.screen_w);
+        let ny = clamp_coord_u32(self.y, dy, self.screen_h);
+        let old_b = self.buttons;
+        let new_b = buttons_raw & 0x1Fu8;
+        let pressed = (!old_b) & new_b;
+        let released = old_b & (!new_b);
+        proof {
+            assert((buttons_raw & 0x1Fu8) & !0x1Fu8 == 0u8) by (bit_vector);
+            assert(((!old_b) & new_b) & (old_b & (!new_b)) == 0u8) by (bit_vector);
+            assert((((!old_b) & new_b) | (old_b & (!new_b))) == (old_b ^ new_b)) by (bit_vector);
+        }
+        self.x = nx;
+        self.y = ny;
+        self.buttons = new_b;
+        self.packets_ok = self.packets_ok.wrapping_add(1u64);
+        HidPointerEvent {
+            x: nx,
+            y: ny,
+            dx,
+            dy,
+            buttons: new_b,
+            pressed_edges: pressed,
+            released_edges: released,
+            wheel_x,
+            wheel_y,
+            drag_pinned: new_b != 0u8,
+        }
+    }
+
+    #[inline(never)]
+    pub fn step_absolute_norm(
+        &mut self,
+        raw_x: u32,
+        raw_y: u32,
+        max_x: u32,
+        max_y: u32,
+        buttons_raw: u8,
+        wheel_x: i8,
+        wheel_y: i8,
+    ) -> (out: Option<HidPointerEvent>)
+        ensures
+            final(self).sw_spec() == old(self).sw_spec(),
+            final(self).sh_spec() == old(self).sh_spec(),
+            out.is_some() <==> (max_x >= 1u32 && max_x <= 65_535u32 && max_y >= 1u32 && max_y <= 65_535u32),
+            out.is_some() ==> {
+                let ev = out.unwrap();
+                ev.x < final(self).sw_spec()
+                    && ev.y < final(self).sh_spec()
+                    && (ev.pressed_edges & ev.released_edges) == 0u8
+            },
+    {
+        proof { use_type_invariant(&*self); }
+        let nx = match scale_norm_u32(raw_x, max_x, self.screen_w) {
+            Some(v) => v,
+            None => return None,
+        };
+        let ny = match scale_norm_u32(raw_y, max_y, self.screen_h) {
+            Some(v) => v,
+            None => return None,
+        };
+        let dx: i32 = (nx as i32) - (self.x as i32);
+        let dy: i32 = (ny as i32) - (self.y as i32);
+        let old_b = self.buttons;
+        let new_b = buttons_raw & 0x1Fu8;
+        let pressed = (!old_b) & new_b;
+        let released = old_b & (!new_b);
+        proof {
+            assert((buttons_raw & 0x1Fu8) & !0x1Fu8 == 0u8) by (bit_vector);
+            assert(((!old_b) & new_b) & (old_b & (!new_b)) == 0u8) by (bit_vector);
+        }
+        self.x = nx;
+        self.y = ny;
+        self.buttons = new_b;
+        self.packets_ok = self.packets_ok.wrapping_add(1u64);
+        Some(HidPointerEvent {
+            x: nx,
+            y: ny,
+            dx,
+            dy,
+            buttons: new_b,
+            pressed_edges: pressed,
+            released_edges: released,
+            wheel_x,
+            wheel_y,
+            drag_pinned: new_b != 0u8,
+        })
+    }
+
+    /// 3-byte PS/2 AUX decoder with Linux `psmouse-base.c:375-383` inter-byte gap resync,
+    /// Linux `psmouse-base.c:134-135` sticky sign-bit guard (`raw == 0 => 0`, symmetric `-255..=255`),
+    /// button-clear on resync, and full 16K (`16,384 × 16,384`) reachability!
+    #[inline(never)]
+    pub fn feed_ps2_byte(&mut self, status: u8, data: u8, gap_expired: bool) -> (act: HidPointerAction)
+        ensures
+            final(self).sw_spec() == old(self).sw_spec(),
+            final(self).sh_spec() == old(self).sh_spec(),
+            final(self).x_spec() < final(self).sw_spec(),
+            final(self).y_spec() < final(self).sh_spec(),
+            !spec_ps2_aux_clean(status) ==> (
+                act == HidPointerAction::Resynced
+                && final(self).phase_spec() == 0u8
+                && final(self).buttons_spec() == 0u8
+                && final(self).x_spec() == old(self).x_spec()
+                && final(self).y_spec() == old(self).y_spec()
+            ),
+            matches!(act, HidPointerAction::Event(_)) ==> {
+                let ev = match act {
+                    HidPointerAction::Event(e) => e,
+                    _ => HidPointerEvent {
+                        x: 0, y: 0, dx: 0, dy: 0, buttons: 0,
+                        pressed_edges: 0, released_edges: 0,
+                        wheel_x: 0, wheel_y: 0, drag_pinned: false,
+                    },
+                };
+                &&& final(self).phase_spec() == 0u8
+                &&& ev.x == final(self).x_spec() && ev.x < final(self).sw_spec()
+                &&& ev.y == final(self).y_spec() && ev.y < final(self).sh_spec()
+                &&& ev.dx >= -255i32 && ev.dx <= 255i32
+                &&& ev.dy >= -255i32 && ev.dy <= 255i32
+                &&& (ev.pressed_edges & ev.released_edges) == 0u8
+            },
+    {
+        proof {
+            use_type_invariant(&*self);
+            assert((0u8 & !0x1Fu8) == 0u8) by (bit_vector);
+        }
+        if (status & 0x01u8) == 0u8 || (status & 0x20u8) == 0u8 || (status & 0xC0u8) != 0u8 {
+            self.phase = 0u8;
+            self.buttons = 0u8;
+            self.resync_drops = self.resync_drops.wrapping_add(1u64);
+            return HidPointerAction::Resynced;
+        }
+        if self.phase > 0u8 && gap_expired {
+            self.phase = 0u8;
+            self.buttons = 0u8;
+            self.resync_drops = self.resync_drops.wrapping_add(1u64);
+        }
+        if self.phase == 0u8 {
+            if (data & 0x08u8) == 0u8 || (data & 0xC0u8) != 0u8 {
+                self.phase = 0u8;
+                self.buttons = 0u8;
+                self.resync_drops = self.resync_drops.wrapping_add(1u64);
+                return HidPointerAction::Resynced;
+            }
+            self.b0 = data;
+            self.phase = 1u8;
+            return HidPointerAction::NeedMore;
+        }
+        if self.phase == 1u8 {
+            self.b1 = data;
+            self.phase = 2u8;
+            return HidPointerAction::NeedMore;
+        }
+        let hdr = self.b0;
+        let raw_x = self.b1;
+        let raw_y = data;
+        self.phase = 0u8;
+
+        // Linux `psmouse-base.c:134-135`: when `raw == 0`, delta is strictly `0` (no `-256` jump!).
+        let sign_x: bool = (hdr & 0x10u8) != 0u8;
+        let sign_y: bool = (hdr & 0x20u8) != 0u8;
+        let dx: i32 = if raw_x == 0u8 { 0i32 } else if sign_x { (raw_x as i32) - 256i32 } else { raw_x as i32 };
+        let dy_up: i32 = if raw_y == 0u8 { 0i32 } else if sign_y { (raw_y as i32) - 256i32 } else { raw_y as i32 };
+        let dy_screen: i32 = -dy_up;
+        let ev = self.step_relative(dx, dy_screen, hdr & 0x07u8, 0i8, 0i8);
+        HidPointerAction::Event(ev)
     }
 }
 
@@ -1307,10 +1964,15 @@ pub proof fn theorem_multipage_ring_confines_pixels_to_dom3_dom5(src_dom: u8, ds
 
 pub proof fn theorem_session_v2_non_vacuous()
     ensures
+        MAX_SESSION_PASS_LEN == 64u8,
         spec_is_printable_ascii(b'c'),
         !spec_is_printable_ascii(13u8),
         spec_classify_key_event(KeyEvent { code: 0x1Cu8, ascii: 13u8, mods: 0u8, extended: false }) == SessionKeyCmd::Submit,
         spec_classify_key_event(KeyEvent { code: 0x0Eu8, ascii: 8u8, mods: 0u8, extended: false }) == SessionKeyCmd::Backspace,
+        spec_classify_key_event(KeyEvent { code: 0x01u8, ascii: 27u8, mods: 0u8, extended: false }) == SessionKeyCmd::Clear,
+        spec_classify_key_event(KeyEvent { code: 0x16u8, ascii: b'u', mods: 4u8, extended: false }) == SessionKeyCmd::Clear,
+        spec_classify_key_event(KeyEvent { code: 0x2Eu8, ascii: b'c', mods: 4u8, extended: false }) == SessionKeyCmd::Clear,
+        spec_classify_key_event(KeyEvent { code: 0x2Eu8, ascii: b'c', mods: 16u8, extended: false }) == SessionKeyCmd::Ignore,
         spec_classify_key_event(KeyEvent { code: 0x2Eu8, ascii: b'c', mods: 0u8, extended: false }) == SessionKeyCmd::Printable(b'c'),
         spec_classify_unlocked_key(KeyEvent { code: 0x0Fu8, ascii: 9u8, mods: 0u8, extended: false }) == UNLOCKED_KEY_TAB,
         spec_classify_unlocked_key(KeyEvent { code: 0x13u8, ascii: b'r', mods: 4u8, extended: false }) == UNLOCKED_KEY_CTRL_R,
@@ -1318,9 +1980,11 @@ pub proof fn theorem_session_v2_non_vacuous()
         spec_classify_unlocked_key(KeyEvent { code: kbd_ps2::UP, ascii: 0u8, mods: 0u8, extended: true }) == UNLOCKED_KEY_UP,
         spec_classify_unlocked_key(KeyEvent { code: kbd_ps2::END, ascii: 0u8, mods: 0u8, extended: true }) == UNLOCKED_KEY_END,
         spec_classify_unlocked_key(KeyEvent { code: kbd_ps2::DELETE, ascii: 0u8, mods: 0u8, extended: true }) == UNLOCKED_KEY_DELETE,
+        spec_clamp_coord_u32(3900, 200, 4000) == 3999,
+        spec_clamp_coord_u32(2200, 250, 2400) == 2399,
 {
-    assert((0u8 & 12u8) == 0u8) by (bit_vector);
-    assert((4u8 & 12u8) == 4u8) by (bit_vector);
+    assert((0u8 & 12u8) == 0u8 && (0u8 & 48u8) == 0u8) by (bit_vector);
+    assert((4u8 & 12u8) == 4u8 && (16u8 & 12u8) == 0u8 && (16u8 & 48u8) == 16u8) by (bit_vector);
 }
 
 } // verus!

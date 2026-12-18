@@ -565,7 +565,6 @@ static HUGE_POOL: crate::KCell<HugePool> = crate::KCell::populated(HugePool::EMP
 static HUGE_ZERO: crate::KCell<(u64, u64, usize, usize)> = crate::KCell::new();
 
 #[inline(never)]
-#[inline(never)]
 fn exclude(table: &mut ExclusionTable, base: u64, len: u64) {
     if !table.add_exclusion(PhysRange { base, len }) {
         crate::cpu::halt_with_fatal("FATAL: pool exclusion range or capacity\n");
@@ -575,12 +574,13 @@ fn exclude(table: &mut ExclusionTable, base: u64, len: u64) {
 #[inline(never)]
 fn exclude_slice(table: &mut ExclusionTable, ranges: &[(u64, u64)]) {
     let mut i = 0usize;
-    while i < ranges.len() {
-        let (b, l) = ranges[i];
+    let n = ranges.len();
+    while i < n {
+        let (b, l) = unsafe { *ranges.as_ptr().add(i) };
         if (i == 0 || b != 0) && l != 0 {
             exclude(table, b, l);
         }
-        i = i.wrapping_add(1);
+        i = core::hint::black_box(i.wrapping_add(1));
     }
 }
 
@@ -591,9 +591,9 @@ unsafe fn carve_huge_pool_range(
     lapic: u64,
     slabs: usize,
     staging: usize,
-) -> (u64, usize, usize, u64, ExclusionTable) {
+    ex: &mut ExclusionTable,
+) -> (u64, usize, usize, u64) {
     let size = (slabs as u64) << 21;
-    let mut ex = ExclusionTable::new();
     let (smrr_b, smrr_e) = crate::cpu::smrr_range().unwrap_or((0, 0));
     let base_ex: [(u64, u64); 10] = [
         (0, HUGE_PAGE_BYTES),
@@ -607,12 +607,12 @@ unsafe fn carve_huge_pool_range(
         (acpi.ecam_base, ptable::ECAM_SIZE_256M),
         (smrr_b, smrr_e.wrapping_sub(smrr_b)),
     ];
-    exclude_slice(&mut ex, &base_ex);
+    exclude_slice(ex, &base_ex);
     let mut ri = 0usize;
     let rcnt = acpi.rmrr_count;
     while ri < rcnt {
         let rr = *acpi.rmrr.as_ptr().add(ri);
-        exclude(&mut ex, rr.base, rr.len);
+        exclude(ex, rr.base, rr.len);
         ri = ri.wrapping_add(1);
     }
 
@@ -631,7 +631,7 @@ unsafe fn carve_huge_pool_range(
         }
         end = end.wrapping_sub(HUGE_PAGE_BYTES);
     };
-    exclude(&mut ex, base, HUGE_PAGE_BYTES);
+    exclude(ex, base, HUGE_PAGE_BYTES);
     let before = crate::cpu::rdtsc_serialized().raw();
     let mut slab = 0usize;
     while slab < slabs {
@@ -654,7 +654,7 @@ unsafe fn carve_huge_pool_range(
             32 << 21,
         );
     }
-    (base, slabs, staging, end, ex)
+    (base, slabs, staging, end)
 }
 
 #[inline(never)]
@@ -899,8 +899,9 @@ impl KStackSealed {
                 info.features.is_hypervisor,
                 info.boot_mode == BootMode::Session,
             );
-            let (base, slabs, staging, end, ex) =
-                carve_huge_pool_range(info, boot_acpi(), self.apic_phys_base, slabs, staging);
+            let mut ex = ExclusionTable::new();
+            let (base, slabs, staging, end) =
+                carve_huge_pool_range(info, boot_acpi(), self.apic_phys_base, slabs, staging, &mut ex);
             register_huge_pool(base, slabs, staging, end, ex);
         }
         self.seal_vtd_common(false)
@@ -912,7 +913,8 @@ impl KStackSealed {
             let info = boot_info();
             let (slabs, staging) =
                 hw_seal_v2::select_prod_huge_pool_profile_pure(info.features.is_hypervisor);
-            let _ = carve_huge_pool_range(info, boot_acpi(), self.apic_phys_base, slabs, staging);
+            let mut ex = ExclusionTable::new();
+            let _ = carve_huge_pool_range(info, boot_acpi(), self.apic_phys_base, slabs, staging, &mut ex);
         }
         self.seal_vtd_common(true)
     }
@@ -1157,83 +1159,137 @@ impl ProdRuntime {
         crate::secret::argon2_64m_slab_info()
     }
 
+    #[inline(never)]
     pub fn start_prod_session_keyboard(&self) {
         let hz = self.timer_report().tsc_hz;
         let hv = self.info().features.is_hypervisor;
-        PROD_SESSION_KBD.with(|cell| {
-            let kbd = cell.get_or_insert_with(crate::kbd::Keyboard::empty);
-            kbd.start(hz, hv);
-        });
+        PROD_SESSION_KBD.start_in_place(hz, hv);
     }
 
-    pub fn poll_prod_session_keyboard(&self) -> ProdSessionKbdPoll {
-        PROD_SESSION_KBD.with(|cell| {
-            let Some(kbd) = cell.as_mut() else {
-                return ProdSessionKbdPoll {
-                    lock_origin: None,
-                    reboot_origin: None,
-                    key: None,
-                    aux_byte: None,
-                };
-            };
-            kbd.poll();
-            let lock_origin = kbd.take_physical_lock();
-            let reboot_origin = if kbd.reboot {
-                kbd.reboot = false;
-                Some(auth_fsm::InputOrigin::physical_ps2())
-            } else {
-                None
-            };
-            let key = kbd.pop().map(|(ev, _, _)| (auth_fsm::InputOrigin::physical_ps2(), ev));
-            let aux_byte = kbd.pop_aux();
-            ProdSessionKbdPoll {
-                lock_origin,
-                reboot_origin,
-                key,
-                aux_byte,
+    /// Phase 18B Zero-Leak Locked Poll: pushes passphrase bytes strictly inside HAL `SecretLease`
+    /// with ZERO plaintext bytes returned on Layer-2 stack!
+    #[inline(never)]
+    pub fn poll_prod_locked_into_lease(
+        &self,
+        lease: &mut crate::secret::SecretLease,
+        accept_pass_keys: bool,
+    ) -> ProdLockedKbdPoll {
+        let mut out = ProdLockedKbdPoll {
+            lock_origin: None,
+            reboot_origin: None,
+            origin: None,
+            outcome: 0,
+        };
+        let p = PROD_SESSION_KBD.acquire_ready();
+        if !p.is_null() {
+            let (lk, rb, _, outcome) = unsafe { (*p).poll_locked_into_lease(lease, accept_pass_keys) };
+            PROD_SESSION_KBD.release();
+            let phys = Some(auth_fsm::InputOrigin::physical_ps2());
+            if lk { out.lock_origin = phys; }
+            if rb { out.reboot_origin = phys; }
+            if outcome != 0 {
+                out.origin = phys;
+                out.outcome = outcome;
             }
-        })
+        }
+        out
+    }
+
+    /// Unlocked interactive session poll: when `lock_origin` or `reboot_origin` fires, NEVER pops
+    /// pre-barrier `key` or `aux` bytes (closes cross-lock-barrier TOCTOU race!).
+    #[inline(never)]
+    pub fn poll_prod_session_keyboard(&self, aux_out: &mut [(u8, u8)]) -> ProdSessionKbdPoll {
+        let mut res = ProdSessionKbdPoll {
+            lock_origin: None,
+            reboot_origin: None,
+            key: None,
+            aux_len: 0,
+        };
+        let p = PROD_SESSION_KBD.acquire_ready();
+        if !p.is_null() {
+            let kbd = unsafe { &mut *p };
+            kbd.poll();
+            res.lock_origin = kbd.take_physical_lock();
+            if kbd.reboot {
+                kbd.reboot = false;
+                res.reboot_origin = Some(auth_fsm::InputOrigin::physical_ps2());
+            }
+            if res.lock_origin.is_none() && res.reboot_origin.is_none() {
+                if let Some((ev, _, _)) = kbd.pop() {
+                    res.key = Some((auth_fsm::InputOrigin::physical_ps2(), ev));
+                }
+                let mut n = 0usize;
+                let cap = aux_out.len();
+                while n < cap {
+                    let Some(pair) = kbd.pop_aux() else { break; };
+                    unsafe { *aux_out.as_mut_ptr().add(n) = pair; }
+                    n = core::hint::black_box(n.wrapping_add(1));
+                }
+                res.aux_len = n;
+            }
+            PROD_SESSION_KBD.release();
+        }
+        res
+    }
+
+    #[inline(never)]
+    fn set_prod_session_aux_mode(&self, mode: u8) {
+        let hz = self.timer_report().tsc_hz;
+        let p = PROD_SESSION_KBD.acquire_ready();
+        if !p.is_null() {
+            let kbd = unsafe { &mut *p };
+            if mode == 0 {
+                kbd.disarm_aux_software();
+            } else {
+                kbd.set_aux_studio(mode == 2, hz);
+            }
+            PROD_SESSION_KBD.release();
+        }
+    }
+
+    /// Instant RAM-only disarm of AUX capture (`0` port I/O, invoked BEFORE lock-barrier wipe!).
+    #[inline(always)]
+    pub fn disarm_prod_session_aux_sw(&self) {
+        self.set_prod_session_aux_mode(0);
     }
 
     /// Enables or disables polled PS/2 AUX mouse capture (`aux_capture`, `aux_dis`).
     /// Strictly disabled while `Locked` and on `Super+L` / `Ctrl+Alt+Del`.
-    #[inline(never)]
+    #[inline(always)]
     pub fn set_prod_session_aux(&self, enable: bool) {
-        let hz = self.timer_report().tsc_hz;
-        PROD_SESSION_KBD.with(|cell| {
-            if let Some(kbd) = cell.as_mut() {
-                kbd.set_aux_studio(enable, hz);
-            }
-        });
+        self.set_prod_session_aux_mode(if enable { 2 } else { 1 });
     }
 
     #[inline(never)]
-    fn prod_kbd_drain_impl(&self, restore: bool) {
+    fn prod_kbd_drain_impl(&self, restore: bool) -> bool {
         let hz = self.timer_report().tsc_hz;
-        PROD_SESSION_KBD.with(|cell| {
-            if let Some(kbd) = cell.as_mut() {
-                if restore {
-                    kbd.disable_aux_studio(hz);
-                }
-                let _ = kbd.drain_queues(hz);
-                if restore {
-                    kbd.restore();
-                }
+        let mut drained = true;
+        let p = PROD_SESSION_KBD.acquire_ready();
+        if !p.is_null() {
+            let kbd = unsafe { &mut *p };
+            if restore {
+                kbd.disable_aux_studio(hz);
             }
-        });
+            drained = kbd.drain_queues(hz);
+            if restore {
+                kbd.restore();
+            }
+            PROD_SESSION_KBD.release();
+        }
         unsafe {
             crate::prod_kpti::invalidate_prod_last_user_cr3();
         }
+        drained
     }
 
     #[inline(always)]
-    pub fn scrub_prod_session_kbd(&self) {
-        self.prod_kbd_drain_impl(false);
+    pub fn scrub_prod_session_kbd(&self) -> bool {
+        self.prod_kbd_drain_impl(false)
     }
 
     #[inline(always)]
     pub fn drain_and_restore_prod_keyboard(&self) {
-        self.prod_kbd_drain_impl(true);
+        let _ = self.prod_kbd_drain_impl(true);
     }
 
     #[inline(always)]
@@ -2932,15 +2988,83 @@ struct ShadowBackbuf {
     frame_seq: u64,
 }
 
+/// In-place `.bss` cell for `PROD_SESSION_KBD`: eliminates the `1,600 B` stack temporary in
+/// `start_prod_session_keyboard` without touching `KCell::with` (Z3 Proofs #28/#29/#31/#32).
+pub(crate) struct ProdKbdCell {
+    held: core::sync::atomic::AtomicBool,
+    ready: core::sync::atomic::AtomicBool,
+    slot: core::cell::UnsafeCell<core::mem::MaybeUninit<crate::kbd::Keyboard>>,
+}
+
+unsafe impl Sync for ProdKbdCell {}
+
+impl ProdKbdCell {
+    const fn new() -> Self {
+        Self {
+            held: core::sync::atomic::AtomicBool::new(false),
+            ready: core::sync::atomic::AtomicBool::new(false),
+            slot: core::cell::UnsafeCell::new(core::mem::MaybeUninit::zeroed()),
+        }
+    }
+
+    #[inline(never)]
+    fn start_in_place(&self, hz: u64, hv: bool) {
+        crate::lock_cell(&self.held);
+        unsafe {
+            let p = (*self.slot.get()).as_mut_ptr();
+            if !self.ready.load(core::sync::atomic::Ordering::Relaxed) {
+                crate::kbd::Keyboard::init_in_place(p);
+                self.ready.store(true, core::sync::atomic::Ordering::Release);
+            }
+            (*p).start(hz, hv);
+        }
+        self.held.store(false, core::sync::atomic::Ordering::Release);
+    }
+
+    #[inline(never)]
+    fn acquire_ready(&self) -> *mut crate::kbd::Keyboard {
+        crate::lock_cell(&self.held);
+        if self.ready.load(core::sync::atomic::Ordering::Acquire) {
+            unsafe { (*self.slot.get()).as_mut_ptr() }
+        } else {
+            self.held.store(false, core::sync::atomic::Ordering::Release);
+            core::ptr::null_mut()
+        }
+    }
+
+    #[inline(always)]
+    fn release(&self) {
+        self.held.store(false, core::sync::atomic::Ordering::Release);
+    }
+
+    #[inline(never)]
+    pub(crate) fn fatal_zero_raw(&self) {
+        let p = self.slot.get().cast::<u8>();
+        crate::secret::hal_zero_and_clflush_raw(
+            p,
+            core::mem::size_of::<core::mem::MaybeUninit<crate::kbd::Keyboard>>(),
+        );
+        self.ready.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
 static SHADOW_FB: crate::KCell<ShadowBackbuf> = crate::KCell::new();
-pub(crate) static PROD_SESSION_KBD: crate::KCell<crate::kbd::Keyboard> = crate::KCell::new();
+pub(crate) static PROD_SESSION_KBD: ProdKbdCell = ProdKbdCell::new();
+
+#[derive(Copy, Clone)]
+pub struct ProdLockedKbdPoll {
+    pub lock_origin: Option<auth_fsm::InputOrigin>,
+    pub reboot_origin: Option<auth_fsm::InputOrigin>,
+    pub origin: Option<auth_fsm::InputOrigin>,
+    pub outcome: u8,
+}
 
 #[derive(Copy, Clone)]
 pub struct ProdSessionKbdPoll {
     pub lock_origin: Option<auth_fsm::InputOrigin>,
     pub reboot_origin: Option<auth_fsm::InputOrigin>,
     pub key: Option<(auth_fsm::InputOrigin, kbd_ps2::KeyEvent)>,
-    pub aux_byte: Option<(u8, u8)>,
+    pub aux_len: usize,
 }
 
 // Release constructor temporaries before calling the command loop.

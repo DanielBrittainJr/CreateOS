@@ -797,6 +797,65 @@ pub proof fn theorem_trusted_bar_never_overdrawn(
 {
 }
 
+/// Phase 18B Full-Bounds Ring-3 Rect Admission (closes legacy `noninterference_lock` off-screen
+/// `x >= sw, y = 0` TrustedBar bypass by enforcing complete `(sw, sh)` containment + `y >= 36`).
+pub fn admit_ring3_rect_v2(
+    mode: DisplayMode,
+    direct_fullscreen: bool,
+    sw: u32,
+    sh: u32,
+    client_rect: DisplayRect,
+    auth_overlay: DisplayRect,
+) -> (admitted: bool)
+    ensures
+        admitted <==> (
+            !direct_fullscreen
+            && sw >= MIN_SCREEN_W
+            && sw <= MAX_SCREEN_W
+            && sh >= MIN_SCREEN_H
+            && sh <= MAX_SCREEN_H
+            && rect_valid_spec(client_rect, sw, sh)
+            && rect_below_trusted_bar_spec(client_rect)
+            && (mode != DisplayMode::Unlocked ==> rects_disjoint_spec(client_rect, auth_overlay))
+        ),
+        admitted ==> (
+            client_rect.y >= TRUSTED_BAR_H
+            && (client_rect.x as int) + (client_rect.w as int) <= (sw as int)
+            && (client_rect.y as int) + (client_rect.h as int) <= (sh as int)
+        ),
+{
+    if direct_fullscreen
+        || sw < MIN_SCREEN_W
+        || sw > MAX_SCREEN_W
+        || sh < MIN_SCREEN_H
+        || sh > MAX_SCREEN_H
+        || client_rect.y < TRUSTED_BAR_H
+    {
+        return false;
+    }
+    if !rect_valid(client_rect, sw, sh) {
+        return false;
+    }
+    if mode != DisplayMode::Unlocked {
+        rects_disjoint(client_rect, auth_overlay)
+    } else {
+        true
+    }
+}
+
+/// Theorem 1b: Off-screen `y = 0` rectangle `{ x: sw, y: 0, w: 100, h: 36 }` is always rejected.
+pub proof fn theorem_admit_ring3_rect_v2_no_offscreen_bypass(
+    sw: u32,
+    sh: u32,
+    client_rect: DisplayRect,
+)
+    requires
+        client_rect.y < TRUSTED_BAR_H || (client_rect.x as int) + (client_rect.w as int) > (sw as int),
+    ensures
+        !(rect_valid_spec(client_rect, sw, sh) && rect_below_trusted_bar_spec(client_rect)),
+{
+}
+
 /// Theorem 2: Non-vacuous end-to-end display split lifecycle witness (compile-time proof).
 pub proof fn theorem_display_gate_non_vacuous()
     ensures

@@ -9,12 +9,22 @@ use kbd_ps2::{
 pub const POLL_PERIOD_US: u64 = 1_000;
 const STATUS: u16 = 0x64;
 const DATA: u16 = 0x60;
+const AUX_RING_CAP: usize = 63; // Exact multiple of 3-byte PS/2 mouse packets
+
+#[inline(never)]
 fn now() -> u64 {
     rdtsc_serialized().raw()
 }
+
+#[inline(never)]
+fn smi_now(hv: bool) -> u64 {
+    read_smi_count(hv)
+}
+
 fn status() -> u8 {
     unsafe { inb(STATUS) }
 }
+
 fn read() -> u8 {
     unsafe { inb(DATA) }
 }
@@ -71,19 +81,34 @@ pub(crate) unsafe fn emergency_restore_if_active() {
     recover(kind);
 }
 
+#[repr(C)]
 pub struct Keyboard {
-    state: ScancodeState,
-    ring: KeyRing,
-    timestamps: [u64; CAP],
-    smi: [u64; CAP],
+    // Preserved hardware/config header (NOT wiped by `scrub_secrets`).
     hv: bool,
-    head: usize,
-    tail: usize,
-    held: [u64; 4],
-    prefix: u8,
     stage: Stage,
     orig: u8,
     ccb: u8,
+    aux_capture: bool,
+    expect_aux_ack: bool,
+    swallow_sc: u8,
+    pub smi_delta: u64,
+    aux_gap_ticks: u64,
+
+    // Volatile-scrubbed secret & runtime tail: `scrub_secrets` zeroes `[ring..end_of_self]`
+    // in ONE `hal_explicit_zero` + `clflush_slice` pass (zero residue, zero per-field bloat).
+    ring: KeyRing,
+    state: ScancodeState,
+    timestamps: [u64; CAP],
+    smi: [u64; CAP],
+    aux_ring: [(u8, u8); AUX_RING_CAP],
+    held: [u64; 4],
+    head: usize,
+    tail: usize,
+    aux_head: usize,
+    aux_tail: usize,
+    aux_len: usize,
+    aux_last_tsc: u64,
+    prefix: u8,
     pub reboot: bool,
     pub bus_ff: u64,
     pub aux_discarded: u64,
@@ -92,12 +117,6 @@ pub struct Keyboard {
     pub released: u64,
     pub mod_makes: u64,
     pub ring_dropped: u64,
-    pub smi_delta: u64,
-    aux_capture: bool,
-    aux_ring: [(u8, u8); 64],
-    aux_head: usize,
-    aux_tail: usize,
-    aux_len: usize,
     studio_f5: bool,
     lock_req: bool,
     sas_xray_req: bool,
@@ -106,20 +125,38 @@ pub struct Keyboard {
 }
 
 impl Keyboard {
+    pub(crate) unsafe fn init_in_place(dst: *mut Self) {
+        core::ptr::write_bytes(dst.cast::<u8>(), 0, core::mem::size_of::<Self>());
+        core::ptr::addr_of_mut!((*dst).hv).write(true);
+        core::ptr::addr_of_mut!((*dst).stage).write(Stage::Probe);
+        core::ptr::addr_of_mut!((*dst).ring).write(KeyRing::new());
+        core::ptr::addr_of_mut!((*dst).state).write(ScancodeState::new());
+    }
+
     pub(crate) fn empty() -> Self {
         Self {
-            state: ScancodeState::new(),
-            ring: KeyRing::new(),
-            timestamps: [0; CAP],
-            smi: [0; CAP],
             hv: true,
-            head: 0,
-            tail: 0,
-            held: [0; 4],
-            prefix: 0,
             stage: Stage::Probe,
             orig: 0,
             ccb: 0,
+            aux_capture: false,
+            expect_aux_ack: false,
+            swallow_sc: 0,
+            smi_delta: 0,
+            aux_gap_ticks: 0,
+            ring: KeyRing::new(),
+            state: ScancodeState::new(),
+            timestamps: [0; CAP],
+            smi: [0; CAP],
+            aux_ring: [(0, 0); AUX_RING_CAP],
+            held: [0; 4],
+            head: 0,
+            tail: 0,
+            aux_head: 0,
+            aux_tail: 0,
+            aux_len: 0,
+            aux_last_tsc: 0,
+            prefix: 0,
             reboot: false,
             bus_ff: 0,
             aux_discarded: 0,
@@ -128,12 +165,6 @@ impl Keyboard {
             released: 0,
             mod_makes: 0,
             ring_dropped: 0,
-            smi_delta: 0,
-            aux_capture: false,
-            aux_ring: [(0, 0); 64],
-            aux_head: 0,
-            aux_tail: 0,
-            aux_len: 0,
             studio_f5: false,
             lock_req: false,
             sas_xray_req: false,
@@ -147,12 +178,13 @@ impl Keyboard {
             return;
         }
         self.hv = hv;
+        self.aux_gap_ticks = (hz / 4).max(1);
         let timeout = hz / 50;
-        let before = read_smi_count(hv);
+        let before = smi_now(hv);
         for _ in 0..1_000 {
             let _ = status();
         }
-        self.smi_delta = read_smi_count(hv).wrapping_sub(before);
+        self.smi_delta = smi_now(hv).wrapping_sub(before);
         let mut init = I8042Init::new();
         let mut since = now();
         let (mut count, mut spins) = (0u32, 0u32);
@@ -207,6 +239,7 @@ impl Keyboard {
             _ => "absent",
         }
     }
+
     pub fn config(&self) -> u8 {
         self.ccb
     }
@@ -217,15 +250,14 @@ impl Keyboard {
 
     pub fn restore(&mut self) -> &'static str {
         self.aux_capture = false;
+        self.expect_aux_ack = false;
         self.studio_f5 = false;
-        // WriteData leads only to DrainPost then Ready. A timeout before
-        // WriteData leaves either AUX_ONLY or the original inactive record.
         let result = recover(KBD_EMERGENCY.load(Ordering::Acquire));
         KBD_EMERGENCY.store(INACTIVE, Ordering::Release);
         result
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn wait_ibf_clear(timeout: u64) -> bool {
         let start = now();
         let mut spins = 0u32;
@@ -244,26 +276,15 @@ impl Keyboard {
     }
 
     #[inline(never)]
-    fn drain_aux_bounded(timeout: u64, wait_ack: bool) {
+    fn drain_obf_bounded(timeout: u64) {
         let start = now();
         let mut iter = 0u32;
-        let limit = if wait_ack { MAX_IBF_SPINS } else { MAX_DRAIN };
-        while iter < limit && now().wrapping_sub(start) < timeout {
+        while iter < MAX_DRAIN && now().wrapping_sub(start) < timeout {
             let s = status();
-            if s == 0xff {
+            if s == 0xff || (s & 1) == 0 {
                 break;
             }
-            if s & 1 == 0 {
-                if !wait_ack {
-                    break;
-                }
-                pause_spin();
-            } else {
-                let d = read();
-                if wait_ack && (s & 0x20) != 0 && (d == 0xfa || d == 0xfe || d == 0xfc) {
-                    break;
-                }
-            }
+            let _ = read();
             iter += 1;
         }
     }
@@ -278,51 +299,61 @@ impl Keyboard {
         }
     }
 
+    /// Enable or disable polled PS/2 AUX capture (Linux `i8042.c` non-eating pattern):
+    ///   - Checks `stage == Ready` BEFORE enabling `aux_capture`.
+    ///   - Caps IBF wait to `<= 2 ms` (`hz / 500`, down from `20 ms`).
+    ///   - On enable, sets `expect_aux_ack = true` instead of synchronously reading/eating KBD bytes!
     #[inline(never)]
     pub fn set_aux_studio(&mut self, enable: bool, hz: u64) {
-        self.aux_head = 0;
-        self.aux_tail = 0;
-        self.aux_len = 0;
+        self.disarm_aux_software();
         self.studio_f5 = false;
-        self.aux_capture = enable;
         if self.stage != Stage::Ready {
             return;
         }
-        let timeout = (hz / 50).max(1);
+        self.aux_capture = enable;
+        let timeout = (hz / 500).max(1);
         if enable {
             let _ = Self::send_port_byte(STATUS, 0xa8, timeout);
             if Self::send_port_byte(STATUS, 0xd4, timeout) && Self::send_port_byte(DATA, 0xf4, timeout) {
-                Self::drain_aux_bounded(timeout, true);
+                self.expect_aux_ack = true;
             }
         } else {
-            if Self::send_port_byte(STATUS, 0xd4, timeout) && Self::send_port_byte(DATA, 0xf5, timeout) {
-                Self::drain_aux_bounded(timeout, false);
-            }
+            let _ = Self::send_port_byte(STATUS, 0xd4, timeout) && Self::send_port_byte(DATA, 0xf5, timeout);
             let _ = Self::send_port_byte(STATUS, 0xa7, timeout);
-            Self::drain_aux_bounded(timeout, false);
         }
     }
 
-    /// Enable polled PS/2 AUX capture strictly while inside Studio (IRQ12 stays masked).
+    /// Instant RAM-only disarm of AUX capture (zero port I/O — safe BEFORE lock-barrier wipe!).
+    #[inline(never)]
+    pub fn disarm_aux_software(&mut self) {
+        self.aux_capture = false;
+        self.expect_aux_ack = false;
+        self.aux_head = 0;
+        self.aux_tail = 0;
+        self.aux_len = 0;
+        self.aux_last_tsc = 0;
+    }
+
     #[inline(always)]
     pub fn enable_aux_studio(&mut self, hz: u64) {
         self.set_aux_studio(true, hz);
     }
 
-    /// Cleanly disable PS/2 AUX capture and restore `aux_dis=1` on every Studio exit.
     #[inline(always)]
     pub fn disable_aux_studio(&mut self, hz: u64) {
         self.set_aux_studio(false, hz);
     }
 
+    #[inline(never)]
     pub fn pop_aux(&mut self) -> Option<(u8, u8)> {
         if self.aux_len == 0 {
             return None;
         }
-        let pair = self.aux_ring[self.aux_head];
-        self.aux_head = (self.aux_head + 1) % 64;
-        self.aux_len -= 1;
-        Some(pair)
+        let idx = self.aux_head;
+        let next = idx.wrapping_add(1);
+        self.aux_head = if next >= AUX_RING_CAP { 0 } else { next };
+        self.aux_len = self.aux_len.wrapping_sub(1);
+        Some(self.aux_ring.get(idx).copied().unwrap_or((0xC0, 0x00)))
     }
 
     pub fn take_studio_f5(&mut self) -> bool {
@@ -331,8 +362,6 @@ impl Keyboard {
         hit
     }
 
-    /// Physical PS/2 lock chord (`Super+L` or `Ctrl+Alt+L`). Returns `Some(PhysicalPs2)` ONLY
-    /// when triggered by real port `0x60`/`0x64` hardware inside `poll()`.
     pub fn take_physical_lock(&mut self) -> Option<auth_fsm::InputOrigin> {
         if self.lock_req {
             self.lock_req = false;
@@ -342,8 +371,6 @@ impl Keyboard {
         }
     }
 
-    /// Physical PS/2 Secure Attention Sequence (`Super+Shift+Esc` or `Ctrl+Alt+Esc`).
-    /// Returns `Some(PhysicalPs2)` ONLY when triggered by real port `0x60`/`0x64` hardware!
     pub fn take_physical_sas(&mut self) -> Option<auth_fsm::InputOrigin> {
         if self.sas_xray_req {
             self.sas_xray_req = false;
@@ -353,46 +380,26 @@ impl Keyboard {
         }
     }
 
-    /// Volatile-scrub all `1,280 B` of ring-buffer keystroke history, `RDTSC` keystroke timings,
-    /// SMI counts, AUX ring, and held-modifier shadows, AND reset `ScancodeState` (`mods`/`phase`)!
-    /// Keeps frozen `verified/kbd_ps2.rs` at `0`-byte diff while closing Seat #2 `C3` / Seat #3 `F-03`!
+    #[inline(never)]
+    fn reset_decoder_state(&mut self) {
+        self.prefix = 0;
+        self.held = [0; 4];
+        self.state = ScancodeState::new();
+        self.swallow_sc = 0;
+    }
+
+    /// Volatile-scrub the entire secret/runtime tail `[ring..end_of_self]` in ONE `hal_explicit_zero`
+    /// call + `clflush_slice` (clears `ring`, `timestamps`, `smi`, `aux_ring`, `held`, `reboot`, and
+    /// all counters with zero residue while preserving `hv`/`stage`/`orig`/`ccb`/`swallow_sc`).
     #[inline(never)]
     pub fn scrub_secrets(&mut self) {
-        crate::secret::hal_explicit_zero(
-            core::ptr::addr_of_mut!(self.ring).cast::<u8>(),
-            core::mem::size_of::<KeyRing>(),
-        );
-        crate::secret::hal_explicit_zero(
-            self.timestamps.as_mut_ptr().cast::<u8>(),
-            core::mem::size_of_val(&self.timestamps),
-        );
-        crate::secret::hal_explicit_zero(
-            self.smi.as_mut_ptr().cast::<u8>(),
-            core::mem::size_of_val(&self.smi),
-        );
-        crate::secret::hal_explicit_zero(
-            self.aux_ring.as_mut_ptr().cast::<u8>(),
-            core::mem::size_of_val(&self.aux_ring),
-        );
-        crate::secret::hal_explicit_zero(
-            self.held.as_mut_ptr().cast::<u8>(),
-            core::mem::size_of_val(&self.held),
-        );
+        let base = core::ptr::addr_of_mut!(self.ring).cast::<u8>();
+        let self_base = (self as *mut Self).cast::<u8>();
+        let off = (base as usize).saturating_sub(self_base as usize);
+        let len = core::mem::size_of::<Self>().saturating_sub(off);
+        crate::secret::hal_explicit_zero(base, len);
         self.ring = KeyRing::new();
         self.state = ScancodeState::new();
-        self.head = 0;
-        self.tail = 0;
-        self.aux_head = 0;
-        self.aux_tail = 0;
-        self.aux_len = 0;
-        self.prefix = 0;
-        self.studio_f5 = false;
-        self.lock_req = false;
-        self.sas_xray_req = false;
-        self.key_makes = 0;
-        self.released = 0;
-        self.mod_makes = 0;
-        self.ring_dropped = 0;
         unsafe {
             crate::cpu::clflush_slice(core::slice::from_raw_parts(
                 self as *const Self as *const u8,
@@ -401,78 +408,186 @@ impl Keyboard {
         }
     }
 
-    /// (Theorem R4) Scrub & drain ALL software key/AUX rings, `RDTSC` timing history,
-    /// `ScancodeState` modifiers, held-key shadows, AND bounded hardware i8042 OBF bytes
-    /// (in BOTH `Stage::Ready` and `Stage::PollOnly`!). Returns `true` iff cleanly drained.
     #[inline(never)]
     pub fn drain_queues(&mut self, hz: u64) -> bool {
         self.scrub_secrets();
         if self.stage != Stage::Absent {
-            Self::drain_aux_bounded((hz / 100).max(1), false);
+            Self::drain_obf_bounded((hz / 250).max(1));
         }
         self.stage == Stage::Absent || (status() & 1) == 0 || status() == 0xff
     }
 
+    /// Phase 18B Zero-Leak In-HAL Locked Password Sink:
+    /// Feeds PS/2 hardware bytes directly into `SecretLease` without writing `timestamps[]`, `smi[]`,
+    /// `KeyRing`, or keystroke counters, and without returning ANY plaintext key byte across HAL!
+    /// Returns `(lock_req, reboot_req, sas_req, outcome)`:
+    ///   `0` = NoKey, `1` = ByteAccepted, `2` = BytePopped, `3` = Cleared, `4` = SubmitFresh
+    #[inline(always)]
+    pub fn poll_locked_into_lease(
+        &mut self,
+        lease: &mut crate::secret::SecretLease,
+        accept_pass_keys: bool,
+    ) -> (bool, bool, bool, u8) {
+        self.poll_inner(Some((lease, accept_pass_keys)))
+    }
+
     // Return true only for a fresh make, including a modifier. This shadow
     // tracks releases for idle timing only. The decoder alone chooses actions.
-    #[inline(never)]
+    #[inline(always)]
     pub fn poll(&mut self) -> bool {
+        self.poll_inner(None).0
+    }
+
+    /// Unified bounded PS/2 poll engine (`<= 16` bytes/call).
+    /// When `locked` is `Some((lease, accept_pass_keys))`, NEVER touches `timestamps[]`, `smi[]`,
+    /// `ring`, `aux_ring`, or counters; feeds passphrase bytes strictly inside `SecretLease` and
+    /// scrubs the stack below before returning `(lock_req, reboot_req, sas_req, outcome)`.
+    /// When `locked` is `None`, runs the unlocked session poll and returns `(fresh, false, false, 0)`.
+    #[inline(never)]
+    fn poll_inner(
+        &mut self,
+        mut locked: Option<(&mut crate::secret::SecretLease, bool)>,
+    ) -> (bool, bool, bool, u8) {
         if self.stage == Stage::Absent {
-            return false;
+            return (false, false, false, 0);
         }
+        let is_locked = locked.is_some();
         let mut fresh = false;
         let mut iter = 0u32;
         while iter < 16 {
             iter = iter.wrapping_add(1);
             let s = status();
             if s == 0xff {
-                self.bus_ff = self.bus_ff.wrapping_add(1);
+                if !is_locked {
+                    self.bus_ff = self.bus_ff.wrapping_add(1);
+                }
+                self.reset_decoder_state();
                 break;
             }
             if (s & 1) == 0 {
                 break;
             }
-            let t = now();
+            let t = if !is_locked { now() } else { 0 };
             let d = read();
-            let smi = read_smi_count(self.hv);
+            let smi = if !is_locked { smi_now(self.hv) } else { 0 };
             #[cfg(plant_kbd_drop)]
-            if s & 0xe0 == 0 {
+            if !is_locked && (s & 0xe0 == 0) {
                 self.clean = self.clean.wrapping_add(1);
                 if (self.clean & 7) == 0 {
                     continue;
                 }
             }
-            let action = self.state.feed_byte(s, d);
             if (s & 32) != 0 {
-                if self.aux_capture {
-                    if self.aux_len < 64 {
-                        self.aux_ring[self.aux_tail & 63] = (s, d);
-                        self.aux_tail = (self.aux_tail.wrapping_add(1)) & 63;
-                        self.aux_len = self.aux_len.wrapping_add(1);
+                if self.expect_aux_ack && (d == 0xfa || d == 0xfe || d == 0xfc) {
+                    self.expect_aux_ack = false;
+                    continue;
+                }
+                if !is_locked {
+                    if self.aux_capture {
+                        // Linux `psmouse-base.c:375-383`: stamp inter-byte gap in unused status bit `0x02`.
+                        let gap = self.aux_last_tsc != 0
+                            && self.aux_gap_ticks != 0
+                            && t.wrapping_sub(self.aux_last_tsc) >= self.aux_gap_ticks;
+                        self.aux_last_tsc = t;
+                        let st_tagged = if gap { s | 0x02 } else { s & !0x02 };
+                        if self.aux_len < AUX_RING_CAP {
+                            let idx = self.aux_tail;
+                            if let Some(slot) = self.aux_ring.get_mut(idx) {
+                                *slot = (st_tagged, d);
+                            }
+                            let next = idx.wrapping_add(1);
+                            self.aux_tail = if next >= AUX_RING_CAP { 0 } else { next };
+                            self.aux_len = self.aux_len.wrapping_add(1);
+                        } else {
+                            // Overflow resync sentinel: flush ring and enqueue `(0xC0, 0x00)` -> zero phantom clicks!
+                            self.aux_head = 0;
+                            self.aux_tail = 1;
+                            self.aux_len = 1;
+                            self.aux_ring[0] = (0xC0, 0x00);
+                        }
+                    } else {
+                        self.aux_discarded = self.aux_discarded.wrapping_add(1);
                     }
-                } else {
-                    self.aux_discarded = self.aux_discarded.wrapping_add(1);
                 }
                 continue;
             }
             if (s & 192) != 0 {
-                self.err_discarded = self.err_discarded.wrapping_add(1);
-                self.prefix = 0;
-                self.held = [0; 4];
-                self.state = ScancodeState::new();
+                if !is_locked {
+                    self.err_discarded = self.err_discarded.wrapping_add(1);
+                }
+                self.reset_decoder_state();
                 continue;
             }
             if self.prefix >= 2 {
+                let _ = self.state.feed_byte(s, d);
                 self.prefix = if self.prefix == 6 { 0 } else { self.prefix.wrapping_add(1) };
                 continue;
             }
             let ext = self.prefix == 1;
             if !ext && (d == 0xe0 || d == 0xe1) {
+                let _ = self.state.feed_byte(s, d);
                 self.prefix = if d == 0xe0 { 1 } else { 2 };
                 continue;
             }
             self.prefix = 0;
+            let lshift_held = (self.held[0] & (1u64 << 0x2Au64)) != 0;
+            if hw_seal_v2::ps2_is_unsolicited_reset_pure(d, ext, lshift_held) {
+                self.reset_decoder_state();
+                continue;
+            }
+            if !ext && self.swallow_sc != 0 {
+                if d == self.swallow_sc {
+                    continue;
+                }
+                if d == (self.swallow_sc | 0x80) || d < 128 {
+                    self.swallow_sc = 0;
+                }
+            }
+            let action = self.state.feed_byte(s, d);
             let flags = hw_seal_v2::kbd_held_chord_step_pure(&mut self.held, ext, d);
+            if (flags & hw_seal_v2::KBD_STEP_LOCK_CHORD) != 0 {
+                self.swallow_sc = 0x26;
+                if is_locked {
+                    return (true, false, false, 0);
+                }
+                self.lock_req = true;
+                return (true, false, false, 0);
+            }
+            if (flags & hw_seal_v2::KBD_STEP_SAS_CHORD) != 0 {
+                if is_locked {
+                    return (false, false, true, 0);
+                }
+                self.sas_xray_req = true;
+                return (true, false, false, 0);
+            }
+            if let Some((ref mut lease, accept_pass_keys)) = locked {
+                match action {
+                    KeyAction::Reboot => return (false, true, false, 0),
+                    KeyAction::Key(ev) if accept_pass_keys => {
+                        let first = (flags & hw_seal_v2::KBD_STEP_FRESH) != 0;
+                        let act = hw_seal_v2::classify_locked_key_pure(ev.mods, ev.ascii, first);
+                        let out = if act == hw_seal_v2::LOCKED_KEY_PRINTABLE {
+                            if lease.push_byte(ev.ascii) { 1u8 } else { 0u8 }
+                        } else if act == hw_seal_v2::LOCKED_KEY_BACKSPACE {
+                            if lease.pop_byte() { 2u8 } else { 0u8 }
+                        } else if act == hw_seal_v2::LOCKED_KEY_CLEAR {
+                            lease.scrub_now();
+                            3u8
+                        } else if act == hw_seal_v2::LOCKED_KEY_SUBMIT_FRESH {
+                            self.swallow_sc = 0x1C;
+                            4u8
+                        } else {
+                            0u8
+                        };
+                        if out != 0 {
+                            crate::secret::hal_scrub_stack_below();
+                            return (false, false, false, out);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if (flags & hw_seal_v2::KBD_STEP_IS_BREAK) != 0 {
                 if (flags & hw_seal_v2::KBD_STEP_RELEASE_NONMOD) != 0 {
                     self.released = self.released.wrapping_add(1);
@@ -480,16 +595,6 @@ impl Keyboard {
                 continue;
             }
             let first = (flags & hw_seal_v2::KBD_STEP_FRESH) != 0;
-            if (flags & hw_seal_v2::KBD_STEP_LOCK_CHORD) != 0 {
-                self.lock_req = true;
-                fresh = true;
-                continue;
-            }
-            if (flags & hw_seal_v2::KBD_STEP_SAS_CHORD) != 0 {
-                self.sas_xray_req = true;
-                fresh = true;
-                continue;
-            }
             match action {
                 KeyAction::Key(ev) => {
                     fresh |= first;
@@ -509,22 +614,23 @@ impl Keyboard {
                     break;
                 }
                 KeyAction::Ignored => {
-                    if self.aux_capture && !ext && d == 0x3f && first {
+                    if self.aux_capture && (flags & hw_seal_v2::KBD_STEP_STUDIO_F5) != 0 {
                         self.studio_f5 = true;
                         fresh = true;
-                    } else if matches!(d, 0x1d | 0x38) || (!ext && matches!(d, 0x2a | 0x36 | 0x3a)) {
+                    } else if (flags & hw_seal_v2::KBD_STEP_MOD_MAKE) != 0 {
                         self.mod_makes = self.mod_makes.wrapping_add(1);
                         fresh |= first;
                     }
                 }
             }
         }
-        fresh
+        (if is_locked { false } else { fresh }, false, false, 0)
     }
 
+    #[inline(never)]
     pub fn pop(&mut self) -> Option<(KeyEvent, u64, u64)> {
         let event = self.ring.pop()?;
-        let idx = self.head;
+        let idx = self.head & (CAP - 1);
         let stamp = self.timestamps[idx];
         let smi = self.smi[idx];
         unsafe {

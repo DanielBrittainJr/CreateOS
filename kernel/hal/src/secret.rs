@@ -542,6 +542,7 @@ impl SecretLease {
         unsafe {
             let p = slot_base_ptr(self.slot).add(self.len);
             ptr::write_volatile(p, 0u8);
+            crate::cpu::clflush_line(p as u64);
         }
         compiler_fence(Ordering::SeqCst);
         true

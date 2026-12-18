@@ -102,10 +102,20 @@ unsafe fn crb_read32(off: usize) -> u32 {
     ptr::read_volatile((TPM2_CRB_BASE + off) as *const u32)
 }
 
-#[inline(always)]
+#[inline(never)]
 unsafe fn crb_write32(off: usize, val: u32) {
     ptr::write_volatile((TPM2_CRB_BASE + off) as *mut u32, val);
     mfence();
+}
+
+#[inline(never)]
+unsafe fn crb_wipe_and_release(cmd_ptr: *mut u8, clen: usize, rsp_ptr: *mut u8, rlen: usize) {
+    hal_explicit_zero(cmd_ptr, clen);
+    if rlen > 0 {
+        hal_explicit_zero(rsp_ptr, rlen);
+    }
+    mfence();
+    crb_release_idle();
 }
 
 #[inline(never)]
@@ -188,15 +198,13 @@ unsafe fn crb_submit_cmd(cmd: &[u8], resp_out: &mut [u8]) -> Result<usize, u8> {
     let mut i = 0usize;
     while i < clen {
         ptr::write_volatile(cmd_ptr.add(i), *src_ptr.add(i));
-        i = i.wrapping_add(1);
+        i = core::hint::black_box(i.wrapping_add(1));
     }
     mfence();
     crb_write32(CRB_CTRL_CANCEL, 0u32);
     crb_write32(CRB_CTRL_START, 1u32);
     if !crb_wait_mask(CRB_CTRL_START, 1u32, 0u32) || (crb_read32(CRB_CTRL_STS) & CRB_CTRL_STS_ERROR) != 0 {
-        hal_explicit_zero(cmd_ptr, clen);
-        mfence();
-        crb_release_idle();
+        crb_wipe_and_release(cmd_ptr, clen, cmd_ptr, 0);
         return Err(4);
     }
     // 5. Read 10-byte response header from verified CRB response buffer, validate bounds, copy payload
@@ -207,35 +215,30 @@ unsafe fn crb_submit_cmd(cmd: &[u8], resp_out: &mut [u8]) -> Result<usize, u8> {
     let b5 = ptr::read_volatile(rsp_ptr.add(5));
     let resp_sz = u32::from_be_bytes([b2, b3, b4, b5]) as usize;
     if resp_sz < 10 || resp_sz > rcap || resp_sz > 256 {
-        hal_explicit_zero(cmd_ptr, clen);
-        hal_explicit_zero(rsp_ptr, 256);
-        mfence();
-        crb_release_idle();
+        crb_wipe_and_release(cmd_ptr, clen, rsp_ptr, 256);
         return Err(5);
     }
     let dst_ptr = resp_out.as_mut_ptr();
     let mut k = 0usize;
     while k < resp_sz {
         *dst_ptr.add(k) = ptr::read_volatile(rsp_ptr.add(k));
-        k = k.wrapping_add(1);
+        k = core::hint::black_box(k.wrapping_add(1));
     }
     // Wipe hardware CRB command + response MMIO RAM (prevents TPM2_Unseal plaintext residue!)
-    hal_explicit_zero(cmd_ptr, clen);
-    hal_explicit_zero(rsp_ptr, resp_sz);
-    mfence();
-    crb_release_idle();
+    crb_wipe_and_release(cmd_ptr, clen, rsp_ptr, resp_sz);
     Ok(resp_sz)
 }
 
 #[inline(never)]
 unsafe fn crb_run_step(w: &mut Tpm2WorkArea, enc_len: Option<usize>) -> Result<(usize, u32), u8> {
     let len = match enc_len {
-        Some(l) => l,
-        None => return Err(5),
+        Some(l) if l <= w.cmd.len() => l,
+        _ => return Err(5),
     };
     hal_explicit_zero(w.resp.as_mut_ptr(), 256);
-    let rlen = crb_submit_cmd(&w.cmd[..len], &mut w.resp)?;
-    match parse_crb_response_header(&w.resp[..rlen]) {
+    let rlen = crb_submit_cmd(core::slice::from_raw_parts(w.cmd.as_ptr(), len), &mut w.resp)?;
+    let rlen = rlen.min(w.resp.len());
+    match parse_crb_response_header(core::slice::from_raw_parts(w.resp.as_ptr(), rlen)) {
         Some(hdr) => Ok((rlen, hdr.rc)),
         None => Err(5),
     }
@@ -290,7 +293,10 @@ pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64)
             match crb_run_step(w, l1) {
                 Ok((rlen, rc)) => {
                     rep.pcr_read_rc = rc;
-                    rep.pcr_read_ok = parse_pcr_read_0247_digests(&w.resp[..rlen], &mut w.pcr128);
+                    rep.pcr_read_ok = parse_pcr_read_0247_digests(
+                        core::slice::from_raw_parts(w.resp.as_ptr(), rlen.min(256)),
+                        &mut w.pcr128,
+                    );
                     if rep.pcr_read_ok {
                         rep.pcr0_prefix = u32::from_be_bytes([w.pcr128[0], w.pcr128[1], w.pcr128[2], w.pcr128[3]]);
                         w.pcr_digest = digest_to_be_bytes(&sha256_bytes(&w.pcr128));
@@ -303,7 +309,9 @@ pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64)
             let l2 = encode_nv_read(&mut w.cmd, TPM2_NV_COUNTER_INDEX, 8);
             if let Ok((rlen, rc)) = crb_run_step(w, l2) {
                 rep.nv_read_rc = rc;
-                if let Some(v) = parse_nv_read_u64_response(&w.resp[..rlen]) {
+                if let Some(v) = parse_nv_read_u64_response(
+                    core::slice::from_raw_parts(w.resp.as_ptr(), rlen.min(256)),
+                ) {
                     rep.nv_counter = v;
                 }
             }
@@ -311,7 +319,9 @@ pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64)
         if rep.crb_ready && rep.pcr_read_ok {
             let l3 = encode_start_auth_session(&mut w.cmd, &w.pcr_digest);
             if let Ok((rlen, _)) = crb_run_step(w, l3) {
-                if let Some(sh) = parse_start_auth_session_response(&w.resp[..rlen]) {
+                if let Some(sh) = parse_start_auth_session_response(
+                    core::slice::from_raw_parts(w.resp.as_ptr(), rlen.min(256)),
+                ) {
                     let l4 = encode_policy_pcr_0247(&mut w.cmd, sh, &w.pcr_digest);
                     if let Ok((_, prc)) = crb_run_step(w, l4) {
                         rep.policy_rc = prc;
@@ -319,7 +329,10 @@ pub(crate) unsafe fn probe_and_attest_tpm2_aem(info: &BootInfo, disk_epoch: u64)
                     if rep.policy_rc == TPM2_RC_SUCCESS {
                         let l5 = encode_unseal(&mut w.cmd, TPM2_AEM_SEAL_HANDLE, sh);
                         if let Ok((urlen, urc)) = crb_run_step(w, l5) {
-                            let parsed = parse_unseal_response(&w.resp[..urlen], &mut w.unsealed);
+                            let parsed = parse_unseal_response(
+                                core::slice::from_raw_parts(w.resp.as_ptr(), urlen.min(256)),
+                                &mut w.unsealed,
+                            );
                             let mut nz = 0u8;
                             let mut ui = 0usize;
                             while ui < w.unsealed.len() {

@@ -1678,31 +1678,155 @@ pub const KBD_STEP_FRESH: u8 = 2;
 pub const KBD_STEP_LOCK_CHORD: u8 = 4;
 pub const KBD_STEP_SAS_CHORD: u8 = 8;
 pub const KBD_STEP_IS_BREAK: u8 = 16;
+pub const KBD_STEP_STUDIO_F5: u8 = 32;
+pub const KBD_STEP_MOD_MAKE: u8 = 64;
+
+/// Locked-mode zero-leak key action codes (for Layer-1 HAL direct `SecretLease` intake).
+pub const LOCKED_KEY_IGNORE: u8 = 0;
+pub const LOCKED_KEY_PRINTABLE: u8 = 1;
+pub const LOCKED_KEY_BACKSPACE: u8 = 2;
+pub const LOCKED_KEY_CLEAR: u8 = 3;
+pub const LOCKED_KEY_SUBMIT_FRESH: u8 = 4;
+
+pub open spec fn spec_ps2_is_fake_shift(ext: bool, sc: u8) -> bool {
+    ext && (sc == 0x2Au8 || sc == 0x36u8)
+}
+
+pub open spec fn spec_ps2_is_mod(ext: bool, sc: u8) -> bool {
+    sc == 0x1Du8
+        || sc == 0x38u8
+        || (!ext && (sc == 0x2Au8 || sc == 0x36u8 || sc == 0x3Au8))
+        || (ext && (sc == 0x5Bu8 || sc == 0x5Cu8))
+}
+
+/// Linux `atkbd.c` (`xl_bit`) translated Set-1 protocol-reset disambiguation:
+/// In Set-1 translated mode, `0xAA` is Left Shift break (`0x2A | 0x80`) when `lshift_held` (or `ext`),
+/// and `0xC0` is F6 break (NEVER a data-byte reset; `0xC0` is strictly a status-register error mask!).
+/// Only unsolicited `!ext && (0x00 || 0xFF || (!lshift_held && 0xAA))` triggers a keyboard state reset.
+pub open spec fn spec_ps2_is_unsolicited_reset(data: u8, ext: bool, lshift_held: bool) -> bool {
+    !ext && (data == 0x00u8 || data == 0xFFu8 || (!lshift_held && data == 0xAAu8))
+}
+
+#[inline(never)]
+pub fn ps2_is_unsolicited_reset_pure(data: u8, ext: bool, lshift_held: bool) -> (reset: bool)
+    ensures
+        reset == spec_ps2_is_unsolicited_reset(data, ext, lshift_held),
+        (ext || lshift_held) ==> (data == 0xAAu8 ==> !reset),
+        data == 0xC0u8 ==> !reset,
+{
+    !ext && (data == 0x00u8 || data == 0xFFu8 || (!lshift_held && data == 0xAAu8))
+}
+
+/// Verus-proved zero-leak locked key classifier for HAL `SecretLease` intake:
+///   - `Esc` (27), `Ctrl+U`, `Ctrl+C`, `Ctrl+Backspace` -> `LOCKED_KEY_CLEAR`
+///   - Any other `Ctrl`/`Alt` chord -> `LOCKED_KEY_IGNORE` (never appends `'u'`/`'c'`!)
+///   - `Enter` (13) -> `LOCKED_KEY_SUBMIT_FRESH` iff `is_fresh` (suppresses held-Enter repeat!)
+///   - `Backspace` (8) -> `LOCKED_KEY_BACKSPACE`
+///   - Printable ASCII (`0x20..=0x7E`) -> `LOCKED_KEY_PRINTABLE`
+#[inline(never)]
+pub fn classify_locked_key_pure(mods: u8, ascii: u8, is_fresh: bool) -> (act: u8)
+    ensures
+        (mods & 12u8) != 0u8 ==> (act == LOCKED_KEY_CLEAR || act == LOCKED_KEY_IGNORE),
+        (mods & 12u8) == 0u8 && (mods & 48u8) != 0u8 ==> act == LOCKED_KEY_IGNORE,
+        (act == LOCKED_KEY_SUBMIT_FRESH) <==> ((mods & 60u8) == 0u8 && ascii == 13u8 && is_fresh),
+        (act == LOCKED_KEY_PRINTABLE) <==> ((mods & 60u8) == 0u8 && ascii >= 0x20u8 && ascii <= 0x7Eu8),
+{
+    proof {
+        assert(((mods & 12u8) == 0u8 && (mods & 48u8) == 0u8) <==> ((mods & 60u8) == 0u8)) by (bit_vector);
+    }
+    if (mods & 12u8) != 0u8 {
+        if ascii == b'u' || ascii == b'U' || ascii == b'c' || ascii == b'C' || ascii == 8u8 {
+            LOCKED_KEY_CLEAR
+        } else {
+            LOCKED_KEY_IGNORE
+        }
+    } else if (mods & 48u8) != 0u8 {
+        LOCKED_KEY_IGNORE
+    } else if ascii == 27u8 {
+        LOCKED_KEY_CLEAR
+    } else if ascii == 13u8 {
+        if is_fresh { LOCKED_KEY_SUBMIT_FRESH } else { LOCKED_KEY_IGNORE }
+    } else if ascii == 8u8 {
+        LOCKED_KEY_BACKSPACE
+    } else if ascii >= 0x20u8 && ascii <= 0x7Eu8 {
+        LOCKED_KEY_PRINTABLE
+    } else {
+        LOCKED_KEY_IGNORE
+    }
+}
 
 #[inline(never)]
 pub fn kbd_held_chord_step_pure(held: &mut [u64; 4], ext: bool, d: u8) -> (flags: u8)
     ensures
+        spec_ps2_is_fake_shift(ext, (d & 127u8) as u8) ==> (
+            *final(held) == *old(held)
+            && flags == (if d >= 128u8 { KBD_STEP_IS_BREAK } else { 0u8 })
+        ),
         (d >= 128u8) ==> (flags & KBD_STEP_IS_BREAK) != 0u8,
         (d < 128u8) ==> (flags & KBD_STEP_IS_BREAK) == 0u8,
+        ((flags & KBD_STEP_LOCK_CHORD) != 0u8) ==> (d < 128u8 && !ext && d == 0x26u8 && (flags & KBD_STEP_FRESH) != 0u8),
+        ((flags & KBD_STEP_SAS_CHORD) != 0u8) ==> (d < 128u8 && !ext && d == 0x01u8 && (flags & KBD_STEP_FRESH) != 0u8),
+        ((flags & KBD_STEP_STUDIO_F5) != 0u8) ==> (d < 128u8 && !ext && d == 0x3Fu8 && (flags & KBD_STEP_FRESH) != 0u8),
 {
     let sc: u8 = d & 127u8;
     proof {
         assert(sc <= 127u8) by (bit_vector) requires sc == (d & 127u8);
         assert(((KBD_STEP_IS_BREAK | KBD_STEP_RELEASE_NONMOD) & KBD_STEP_IS_BREAK) != 0u8) by (bit_vector);
         assert((KBD_STEP_IS_BREAK & KBD_STEP_IS_BREAK) != 0u8) by (bit_vector);
-        assert(((KBD_STEP_FRESH | KBD_STEP_LOCK_CHORD) & KBD_STEP_IS_BREAK) == 0u8) by (bit_vector);
-        assert(((KBD_STEP_FRESH | KBD_STEP_SAS_CHORD) & KBD_STEP_IS_BREAK) == 0u8) by (bit_vector);
-        assert((KBD_STEP_FRESH & KBD_STEP_IS_BREAK) == 0u8) by (bit_vector);
-        assert((0u8 & KBD_STEP_IS_BREAK) == 0u8) by (bit_vector);
+        assert(((KBD_STEP_FRESH | KBD_STEP_LOCK_CHORD) & KBD_STEP_IS_BREAK) == 0u8
+            && ((KBD_STEP_FRESH | KBD_STEP_LOCK_CHORD) & KBD_STEP_LOCK_CHORD) != 0u8
+            && ((KBD_STEP_FRESH | KBD_STEP_LOCK_CHORD) & KBD_STEP_FRESH) != 0u8
+            && ((KBD_STEP_FRESH | KBD_STEP_LOCK_CHORD) & KBD_STEP_SAS_CHORD) == 0u8
+            && ((KBD_STEP_FRESH | KBD_STEP_LOCK_CHORD) & KBD_STEP_STUDIO_F5) == 0u8) by (bit_vector);
+        assert(((KBD_STEP_FRESH | KBD_STEP_SAS_CHORD) & KBD_STEP_IS_BREAK) == 0u8
+            && ((KBD_STEP_FRESH | KBD_STEP_SAS_CHORD) & KBD_STEP_SAS_CHORD) != 0u8
+            && ((KBD_STEP_FRESH | KBD_STEP_SAS_CHORD) & KBD_STEP_FRESH) != 0u8
+            && ((KBD_STEP_FRESH | KBD_STEP_SAS_CHORD) & KBD_STEP_LOCK_CHORD) == 0u8
+            && ((KBD_STEP_FRESH | KBD_STEP_SAS_CHORD) & KBD_STEP_STUDIO_F5) == 0u8) by (bit_vector);
+        assert(((KBD_STEP_FRESH | KBD_STEP_STUDIO_F5) & KBD_STEP_IS_BREAK) == 0u8
+            && ((KBD_STEP_FRESH | KBD_STEP_STUDIO_F5) & KBD_STEP_STUDIO_F5) != 0u8
+            && ((KBD_STEP_FRESH | KBD_STEP_STUDIO_F5) & KBD_STEP_FRESH) != 0u8
+            && ((KBD_STEP_FRESH | KBD_STEP_STUDIO_F5) & KBD_STEP_LOCK_CHORD) == 0u8
+            && ((KBD_STEP_FRESH | KBD_STEP_STUDIO_F5) & KBD_STEP_SAS_CHORD) == 0u8) by (bit_vector);
+        assert(((KBD_STEP_FRESH | KBD_STEP_MOD_MAKE) & KBD_STEP_IS_BREAK) == 0u8
+            && ((KBD_STEP_FRESH | KBD_STEP_MOD_MAKE) & KBD_STEP_LOCK_CHORD) == 0u8
+            && ((KBD_STEP_FRESH | KBD_STEP_MOD_MAKE) & KBD_STEP_SAS_CHORD) == 0u8
+            && ((KBD_STEP_FRESH | KBD_STEP_MOD_MAKE) & KBD_STEP_STUDIO_F5) == 0u8) by (bit_vector);
+        assert((KBD_STEP_MOD_MAKE & KBD_STEP_IS_BREAK) == 0u8
+            && (KBD_STEP_MOD_MAKE & KBD_STEP_LOCK_CHORD) == 0u8
+            && (KBD_STEP_MOD_MAKE & KBD_STEP_SAS_CHORD) == 0u8
+            && (KBD_STEP_MOD_MAKE & KBD_STEP_STUDIO_F5) == 0u8) by (bit_vector);
+        assert((KBD_STEP_FRESH & KBD_STEP_IS_BREAK) == 0u8
+            && (KBD_STEP_FRESH & KBD_STEP_LOCK_CHORD) == 0u8
+            && (KBD_STEP_FRESH & KBD_STEP_SAS_CHORD) == 0u8
+            && (KBD_STEP_FRESH & KBD_STEP_STUDIO_F5) == 0u8) by (bit_vector);
+        assert((0u8 & KBD_STEP_IS_BREAK) == 0u8
+            && (0u8 & KBD_STEP_LOCK_CHORD) == 0u8
+            && (0u8 & KBD_STEP_SAS_CHORD) == 0u8
+            && (0u8 & KBD_STEP_STUDIO_F5) == 0u8) by (bit_vector);
+        assert(((KBD_STEP_IS_BREAK | KBD_STEP_RELEASE_NONMOD) & KBD_STEP_LOCK_CHORD) == 0u8
+            && ((KBD_STEP_IS_BREAK | KBD_STEP_RELEASE_NONMOD) & KBD_STEP_SAS_CHORD) == 0u8
+            && ((KBD_STEP_IS_BREAK | KBD_STEP_RELEASE_NONMOD) & KBD_STEP_STUDIO_F5) == 0u8) by (bit_vector);
+        assert((KBD_STEP_IS_BREAK & KBD_STEP_LOCK_CHORD) == 0u8
+            && (KBD_STEP_IS_BREAK & KBD_STEP_SAS_CHORD) == 0u8
+            && (KBD_STEP_IS_BREAK & KBD_STEP_STUDIO_F5) == 0u8) by (bit_vector);
+    }
+    // Linux `atkbd.c:86,90`: ignore AT fake-Shift `E0 2A`/`E0 AA` and `E0 36`/`E0 B6`
+    // emitted around PrintScreen & Shift+Arrow keys so Shift state is never corrupted.
+    if ext && (sc == 0x2Au8 || sc == 0x36u8) {
+        return if d >= 128u8 { KBD_STEP_IS_BREAK } else { 0u8 };
     }
     let id: usize = (sc as usize) + (if ext { 128usize } else { 0usize });
     let wi: usize = id / 64usize;
     let bi: u64 = (id % 64usize) as u64;
     let bit: u64 = 1u64 << bi;
     let cur: u64 = held[wi];
+    let is_mod = sc == 0x1Du8
+        || sc == 0x38u8
+        || (!ext && (sc == 0x2Au8 || sc == 0x36u8 || sc == 0x3Au8))
+        || (ext && (sc == 0x5Bu8 || sc == 0x5Cu8));
     if d >= 128u8 {
         let was_held = (cur & bit) != 0u64;
-        let is_mod = sc == 0x2Au8 || sc == 0x36u8 || sc == 0x1Du8 || sc == 0x38u8 || sc == 0x3Au8;
         let nw = cur & !bit;
         let mut out_arr = *held;
         out_arr[wi] = nw;
@@ -1729,9 +1853,426 @@ pub fn kbd_held_chord_step_pure(held: &mut [u64; 4], ext: bool, d: u8) -> (flags
             if d == 0x01u8 && ((super_held && shift_held) || (ctrl_held && alt_held)) {
                 return KBD_STEP_FRESH | KBD_STEP_SAS_CHORD;
             }
+            if d == 0x3Fu8 {
+                return KBD_STEP_FRESH | KBD_STEP_STUDIO_F5;
+            }
         }
-        if first { KBD_STEP_FRESH } else { 0u8 }
+        if is_mod {
+            if first { KBD_STEP_FRESH | KBD_STEP_MOD_MAKE } else { KBD_STEP_MOD_MAKE }
+        } else if first {
+            KBD_STEP_FRESH
+        } else {
+            0u8
+        }
     }
+}
+
+// ===========================================================================
+// 5b. Phase 18B — Axiomatic Keyboard & BadUSB Provenance Algebra (HID Page 0x07)
+// ===========================================================================
+
+/// 4-tier input trust lattice: `Synthetic(0) < UnenrolledUsb(1) < EnrolledUsbHid(2) < BuiltinPs2(3)`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum HidTrustTier {
+    Synthetic,
+    UnenrolledUsb,
+    EnrolledUsbHid,
+    BuiltinPs2,
+}
+
+pub open spec fn spec_trust_rank(t: HidTrustTier) -> u8 {
+    match t {
+        HidTrustTier::Synthetic => 0u8,
+        HidTrustTier::UnenrolledUsb => 1u8,
+        HidTrustTier::EnrolledUsbHid => 2u8,
+        HidTrustTier::BuiltinPs2 => 3u8,
+    }
+}
+
+pub open spec fn spec_is_trusted_path(t: HidTrustTier, smi_clean: bool) -> bool {
+    match t {
+        HidTrustTier::BuiltinPs2 => smi_clean,
+        HidTrustTier::EnrolledUsbHid => true,
+        HidTrustTier::UnenrolledUsb | HidTrustTier::Synthetic => false,
+    }
+}
+
+pub fn trust_tier_rank(t: HidTrustTier) -> (r: u8)
+    ensures
+        r == spec_trust_rank(t),
+        r <= 3u8,
+{
+    match t {
+        HidTrustTier::Synthetic => 0u8,
+        HidTrustTier::UnenrolledUsb => 1u8,
+        HidTrustTier::EnrolledUsbHid => 2u8,
+        HidTrustTier::BuiltinPs2 => 3u8,
+    }
+}
+
+pub fn trust_tier_meet(a: HidTrustTier, b: HidTrustTier) -> (m: HidTrustTier)
+    ensures
+        spec_trust_rank(m) <= spec_trust_rank(a),
+        spec_trust_rank(m) <= spec_trust_rank(b),
+        (spec_trust_rank(a) <= spec_trust_rank(b)) ==> (m == a),
+        (spec_trust_rank(b) < spec_trust_rank(a)) ==> (m == b),
+{
+    if trust_tier_rank(a) <= trust_tier_rank(b) { a } else { b }
+}
+
+pub fn hid_is_trusted_path(t: HidTrustTier, smi_clean: bool) -> (ok: bool)
+    ensures
+        ok == spec_is_trusted_path(t, smi_clean),
+{
+    match t {
+        HidTrustTier::BuiltinPs2 => smi_clean,
+        HidTrustTier::EnrolledUsbHid => true,
+        HidTrustTier::UnenrolledUsb | HidTrustTier::Synthetic => false,
+    }
+}
+
+/// Qubes-inspired disjoint device-class capabilities (no `-k` `0xFF` button/power leak!).
+pub const HID_CAP_NONE: u8 = 0u8;
+pub const HID_CAP_KEYBOARD: u8 = 1u8;
+pub const HID_CAP_MOUSE: u8 = 2u8;
+pub const HID_CAP_TABLET: u8 = 4u8;
+pub const HID_CAP_ALL_VALID: u8 = 7u8;
+
+pub fn hid_cap_intersect(policy_cap: u8, dev_cap: u8) -> (eff: u8)
+    ensures
+        eff == ((policy_cap & dev_cap) & HID_CAP_ALL_VALID),
+        (policy_cap & HID_CAP_KEYBOARD) == 0u8 ==> (eff & HID_CAP_KEYBOARD) == 0u8,
+        (policy_cap & HID_CAP_MOUSE) == 0u8 ==> (eff & HID_CAP_MOUSE) == 0u8,
+{
+    let eff = (policy_cap & dev_cap) & HID_CAP_ALL_VALID;
+    proof {
+        assert(
+            ((policy_cap & HID_CAP_KEYBOARD) == 0u8 ==> (((policy_cap & dev_cap) & HID_CAP_ALL_VALID) & HID_CAP_KEYBOARD) == 0u8)
+            && ((policy_cap & HID_CAP_MOUSE) == 0u8 ==> (((policy_cap & dev_cap) & HID_CAP_ALL_VALID) & HID_CAP_MOUSE) == 0u8)
+        ) by (bit_vector);
+    }
+    eff
+}
+
+pub const HID_ERR_ROLLOVER: u8 = 0x01u8;
+pub const HID_ERR_POST_FAIL: u8 = 0x02u8;
+pub const HID_ERR_UNDEF: u8 = 0x03u8;
+pub const HID_KEY_L: u8 = 0x0Fu8;
+pub const HID_KEY_ENTER: u8 = 0x28u8;
+pub const HID_KEY_ESC: u8 = 0x29u8;
+pub const HID_KEY_CAPS_LOCK: u8 = 0x39u8;
+pub const HID_KEY_F12: u8 = 0x45u8;
+pub const HID_KEY_DELETE: u8 = 0x4Cu8;
+pub const HID_KEY_NUM_LOCK: u8 = 0x53u8;
+pub const HID_KEY_SCROLL_LOCK: u8 = 0x47u8;
+pub const HID_KEY_MAX_VALID: u8 = 0xE7u8;
+
+pub const HID_MOD_LCTRL: u8 = 0x01u8;
+pub const HID_MOD_LSHIFT: u8 = 0x02u8;
+pub const HID_MOD_LALT: u8 = 0x04u8;
+pub const HID_MOD_LGUI: u8 = 0x08u8;
+pub const HID_MOD_RCTRL: u8 = 0x10u8;
+pub const HID_MOD_RSHIFT: u8 = 0x20u8;
+pub const HID_MOD_RALT: u8 = 0x40u8;
+pub const HID_MOD_RGUI: u8 = 0x80u8;
+
+pub const HID_LOCK_CAPS: u8 = 0x01u8;
+pub const HID_LOCK_NUM: u8 = 0x02u8;
+pub const HID_LOCK_SCROLL: u8 = 0x04u8;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum KeyPhase {
+    Down,
+    Repeat,
+    Up,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum HidChord {
+    None,
+    Lock,
+    Sas,
+    Reboot,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct ModMask {
+    pub held: u8,
+    pub locks: u8,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct HidKeyEventV2 {
+    pub usage: u8,
+    pub phase: KeyPhase,
+    pub mods: ModMask,
+    pub tier: HidTrustTier,
+    pub smi_clean: bool,
+    pub chord: HidChord,
+}
+
+pub open spec fn spec_held_zero(h: [u64; 4]) -> bool {
+    h[0] == 0u64 && h[1] == 0u64 && h[2] == 0u64 && h[3] == 0u64
+}
+
+pub open spec fn spec_hid_mods_from_held(h: [u64; 4]) -> u8 {
+    ((h[3] >> 32u64) & 0xFFu64) as u8
+}
+
+pub open spec fn spec_hid_chord_from_mods(mods_held: u8, usage: u8) -> HidChord {
+    let ctrl = (mods_held & (HID_MOD_LCTRL | HID_MOD_RCTRL)) != 0u8;
+    let shift = (mods_held & (HID_MOD_LSHIFT | HID_MOD_RSHIFT)) != 0u8;
+    let alt = (mods_held & (HID_MOD_LALT | HID_MOD_RALT)) != 0u8;
+    let gui = (mods_held & (HID_MOD_LGUI | HID_MOD_RGUI)) != 0u8;
+    if ctrl && alt && (usage == HID_KEY_DELETE || usage == HID_KEY_F12) {
+        HidChord::Reboot
+    } else if usage == HID_KEY_L && (gui || (ctrl && alt)) {
+        HidChord::Lock
+    } else if usage == HID_KEY_ESC && ((gui && shift) || (ctrl && alt)) {
+        HidChord::Sas
+    } else {
+        HidChord::None
+    }
+}
+
+/// Hardware-independent keyboard state machine with strictly disjoint `trusted_held` vs
+/// `untrusted_held` matrices (BadUSB/synthetic cannot spoof OR jam physical chords),
+/// USB HID Boot `ModMask` coherence (`held[3] >> 32`), CapsLock toggle-on-`Down`-only,
+/// and post-barrier `swallow_usage` typematic latch.
+pub struct HidKbdState {
+    trusted_held: [u64; 4],
+    trusted_locks: u8,
+    untrusted_held: [u64; 4],
+    untrusted_locks: u8,
+    swallow_usage: u8,
+}
+
+impl HidKbdState {
+    #[verifier::type_invariant]
+    closed spec fn inv(self) -> bool {
+        (self.trusted_locks & !0x07u8) == 0u8
+        && (self.untrusted_locks & !0x07u8) == 0u8
+    }
+
+    pub closed spec fn trusted_held_spec(self) -> [u64; 4] { self.trusted_held }
+    pub closed spec fn trusted_locks_spec(self) -> u8 { self.trusted_locks }
+    pub closed spec fn untrusted_held_spec(self) -> [u64; 4] { self.untrusted_held }
+    pub closed spec fn untrusted_locks_spec(self) -> u8 { self.untrusted_locks }
+    pub closed spec fn swallow_usage_spec(self) -> u8 { self.swallow_usage }
+
+    pub fn new() -> (s: Self)
+        ensures
+            spec_held_zero(s.trusted_held_spec()),
+            s.trusted_locks_spec() == 0u8,
+            spec_held_zero(s.untrusted_held_spec()),
+            s.untrusted_locks_spec() == 0u8,
+            s.swallow_usage_spec() == 0u8,
+    {
+        proof { assert((0u8 & !0x07u8) == 0u8) by (bit_vector); }
+        HidKbdState {
+            trusted_held: [0u64; 4],
+            trusted_locks: 0u8,
+            untrusted_held: [0u64; 4],
+            untrusted_locks: 0u8,
+            swallow_usage: 0u8,
+        }
+    }
+
+    pub fn reset_all_held(&mut self)
+        ensures
+            spec_held_zero(final(self).trusted_held_spec()),
+            final(self).trusted_locks_spec() == 0u8,
+            spec_held_zero(final(self).untrusted_held_spec()),
+            final(self).untrusted_locks_spec() == 0u8,
+            final(self).swallow_usage_spec() == 0u8,
+    {
+        proof { assert((0u8 & !0x07u8) == 0u8) by (bit_vector); }
+        *self = HidKbdState {
+            trusted_held: [0u64; 4],
+            trusted_locks: 0u8,
+            untrusted_held: [0u64; 4],
+            untrusted_locks: 0u8,
+            swallow_usage: 0u8,
+        };
+    }
+
+    /// Arms a 1-key post-barrier typematic latch (e.g., `HID_KEY_L` after `Super+L`, or
+    /// `HID_KEY_ENTER` after submit) so held auto-repeat never injects ghost keys on lock screen.
+    pub fn arm_post_barrier_swallow(&mut self, usage: u8)
+        ensures
+            spec_held_zero(final(self).trusted_held_spec()),
+            spec_held_zero(final(self).untrusted_held_spec()),
+            final(self).swallow_usage_spec() == usage,
+    {
+        proof { assert((0u8 & !0x07u8) == 0u8) by (bit_vector); }
+        *self = HidKbdState {
+            trusted_held: [0u64; 4],
+            trusted_locks: 0u8,
+            untrusted_held: [0u64; 4],
+            untrusted_locks: 0u8,
+            swallow_usage: usage,
+        };
+    }
+
+    #[inline(never)]
+    pub fn step_usage(
+        &mut self,
+        tier: HidTrustTier,
+        smi_clean: bool,
+        class_cap: u8,
+        usage: u8,
+        pressed: bool,
+    ) -> (out: Option<HidKeyEventV2>)
+        ensures
+            ((class_cap & HID_CAP_KEYBOARD) == 0u8) ==> (out.is_none() && *final(self) == *old(self)),
+            (usage == 0u8 || usage == HID_ERR_ROLLOVER || usage > HID_KEY_MAX_VALID) ==> (
+                out.is_none() && *final(self) == *old(self)
+            ),
+            ((class_cap & HID_CAP_KEYBOARD) != 0u8 && (usage == HID_ERR_POST_FAIL || usage == HID_ERR_UNDEF)) ==> (
+                out.is_none()
+                && spec_held_zero(final(self).trusted_held_spec())
+                && spec_held_zero(final(self).untrusted_held_spec())
+            ),
+            (!spec_is_trusted_path(tier, smi_clean) && usage != HID_ERR_POST_FAIL && usage != HID_ERR_UNDEF) ==> (
+                final(self).trusted_held_spec() == old(self).trusted_held_spec()
+                && final(self).trusted_locks_spec() == old(self).trusted_locks_spec()
+                && (out.is_some() ==> out.unwrap().chord == HidChord::None)
+            ),
+            out.is_some() ==> {
+                let ev = out.unwrap();
+                &&& (class_cap & HID_CAP_KEYBOARD) != 0u8
+                &&& ev.usage == usage
+                &&& ev.usage >= 4u8 && ev.usage <= HID_KEY_MAX_VALID
+                &&& (ev.mods.locks & !0x07u8) == 0u8
+                &&& (ev.chord != HidChord::None <==> (
+                    ev.phase == KeyPhase::Down
+                    && spec_is_trusted_path(tier, smi_clean)
+                    && spec_hid_chord_from_mods(ev.mods.held, usage) != HidChord::None
+                ))
+                &&& (spec_is_trusted_path(tier, smi_clean) ==> (
+                    ev.mods.held == spec_hid_mods_from_held(final(self).trusted_held_spec())
+                ))
+            },
+    {
+        proof { use_type_invariant(&*self); }
+        if (class_cap & HID_CAP_KEYBOARD) == 0u8 {
+            return None;
+        }
+        if usage == 0u8 || usage == HID_ERR_ROLLOVER || usage > HID_KEY_MAX_VALID {
+            return None;
+        }
+        if usage == HID_ERR_POST_FAIL || usage == HID_ERR_UNDEF {
+            self.reset_all_held();
+            return None;
+        }
+        let trusted = hid_is_trusted_path(tier, smi_clean);
+        if trusted && self.swallow_usage != 0u8 && usage == self.swallow_usage {
+            if !pressed {
+                self.swallow_usage = 0u8;
+            }
+            return None;
+        }
+        let wi: usize = (usage as usize) / 64usize;
+        let bi: u64 = ((usage as usize) % 64usize) as u64;
+        let bit: u64 = 1u64 << bi;
+        let mut arr = if trusted { self.trusted_held } else { self.untrusted_held };
+        let mut locks = if trusted { self.trusted_locks } else { self.untrusted_locks };
+        let cur = arr[wi];
+        let was_held = (cur & bit) != 0u64;
+        let phase = if pressed {
+            arr[wi] = cur | bit;
+            if was_held { KeyPhase::Repeat } else { KeyPhase::Down }
+        } else {
+            if !was_held {
+                return None;
+            }
+            arr[wi] = cur & !bit;
+            KeyPhase::Up
+        };
+        if matches!(phase, KeyPhase::Down) {
+            let toggle: u8 = if usage == HID_KEY_CAPS_LOCK {
+                HID_LOCK_CAPS
+            } else if usage == HID_KEY_NUM_LOCK {
+                HID_LOCK_NUM
+            } else if usage == HID_KEY_SCROLL_LOCK {
+                HID_LOCK_SCROLL
+            } else {
+                0u8
+            };
+            let next_locks = locks ^ toggle;
+            proof {
+                assert((0u8 & !0x07u8) == 0u8 && (HID_LOCK_CAPS & !0x07u8) == 0u8
+                    && (HID_LOCK_NUM & !0x07u8) == 0u8 && (HID_LOCK_SCROLL & !0x07u8) == 0u8) by (bit_vector);
+                assert(((locks & !0x07u8) == 0u8 && (toggle & !0x07u8) == 0u8) ==> ((locks ^ toggle) & !0x07u8) == 0u8) by (bit_vector);
+            }
+            locks = next_locks;
+        }
+        if trusted {
+            self.trusted_held = arr;
+            self.trusted_locks = locks;
+        } else {
+            self.untrusted_held = arr;
+            self.untrusted_locks = locks;
+        }
+        let mods_held: u8 = ((arr[3] >> 32u64) & 0xFFu64) as u8;
+        let chord = if trusted && matches!(phase, KeyPhase::Down) {
+            let ctrl = (mods_held & (HID_MOD_LCTRL | HID_MOD_RCTRL)) != 0u8;
+            let shift = (mods_held & (HID_MOD_LSHIFT | HID_MOD_RSHIFT)) != 0u8;
+            let alt = (mods_held & (HID_MOD_LALT | HID_MOD_RALT)) != 0u8;
+            let gui = (mods_held & (HID_MOD_LGUI | HID_MOD_RGUI)) != 0u8;
+            if ctrl && alt && (usage == HID_KEY_DELETE || usage == HID_KEY_F12) {
+                HidChord::Reboot
+            } else if usage == HID_KEY_L && (gui || (ctrl && alt)) {
+                HidChord::Lock
+            } else if usage == HID_KEY_ESC && ((gui && shift) || (ctrl && alt)) {
+                HidChord::Sas
+            } else {
+                HidChord::None
+            }
+        } else {
+            HidChord::None
+        };
+        Some(HidKeyEventV2 {
+            usage,
+            phase,
+            mods: ModMask { held: mods_held, locks },
+            tier,
+            smi_clean,
+            chord,
+        })
+    }
+}
+
+/// Phase 18B Verus security theorem:
+///   1. Linux `xl_bit` guarantees Left Shift release (`0xAA` when held) and F6 release (`0xC0`)
+///      NEVER trigger a reset, while unsolicited `!ext && !lshift_held && 0xAA` DOES reset.
+///   2. BadUSB/Synthetic (`!trusted`) can never forge `Lock`/`Sas`/`Reboot` or mutate `trusted_held`.
+///   3. `Super+L` / `Ctrl+Alt+Del` still fire even when unrelated keys are held (`trusted_held != 0`),
+///      beating Genode Nitpicker's `_key_cnt == 1` bypass!
+pub proof fn theorem_hid_kbd_badusb_and_xl_bit_sound()
+    ensures
+        !spec_ps2_is_unsolicited_reset(0xAAu8, false, true),
+        !spec_ps2_is_unsolicited_reset(0xAAu8, true, false),
+        !spec_ps2_is_unsolicited_reset(0xC0u8, false, false),
+        spec_ps2_is_unsolicited_reset(0xAAu8, false, false),
+        spec_ps2_is_unsolicited_reset(0x00u8, false, true),
+        spec_ps2_is_unsolicited_reset(0xFFu8, false, true),
+        !spec_is_trusted_path(HidTrustTier::Synthetic, true),
+        !spec_is_trusted_path(HidTrustTier::UnenrolledUsb, true),
+        !spec_is_trusted_path(HidTrustTier::BuiltinPs2, false),
+        spec_is_trusted_path(HidTrustTier::BuiltinPs2, true),
+        spec_is_trusted_path(HidTrustTier::EnrolledUsbHid, false),
+        spec_hid_chord_from_mods(HID_MOD_LGUI, HID_KEY_L) == HidChord::Lock,
+        spec_hid_chord_from_mods(HID_MOD_LCTRL | HID_MOD_LALT, HID_KEY_DELETE) == HidChord::Reboot,
+        spec_hid_chord_from_mods(HID_MOD_LGUI | HID_MOD_LSHIFT, HID_KEY_ESC) == HidChord::Sas,
+{
+    assert((HID_MOD_LGUI & (HID_MOD_LCTRL | HID_MOD_RCTRL)) == 0u8
+        && (HID_MOD_LGUI & (HID_MOD_LGUI | HID_MOD_RGUI)) != 0u8) by (bit_vector);
+    assert(((HID_MOD_LCTRL | HID_MOD_LALT) & (HID_MOD_LCTRL | HID_MOD_RCTRL)) != 0u8
+        && ((HID_MOD_LCTRL | HID_MOD_LALT) & (HID_MOD_LALT | HID_MOD_RALT)) != 0u8) by (bit_vector);
+    assert(((HID_MOD_LGUI | HID_MOD_LSHIFT) & (HID_MOD_LCTRL | HID_MOD_RCTRL)) == 0u8
+        && ((HID_MOD_LGUI | HID_MOD_LSHIFT) & (HID_MOD_LGUI | HID_MOD_RGUI)) != 0u8
+        && ((HID_MOD_LGUI | HID_MOD_LSHIFT) & (HID_MOD_LSHIFT | HID_MOD_RSHIFT)) != 0u8) by (bit_vector);
 }
 
 #[inline(never)]

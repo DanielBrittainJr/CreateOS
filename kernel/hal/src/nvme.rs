@@ -1386,14 +1386,12 @@ unsafe fn copy_volatile_to_dma(src: &[u8], dst_pa: u64) {
     mfence();
 }
 
-/// Non-generic core for `with_prod_nvme_session` (prevents LLVM monomorphization bloat across
-/// boot probe + vault save/load/ls while unconditionally enforcing clean `SHST=2` shutdown + scrub).
+/// Non-generic session prologue for `with_prod_nvme_session` (prevents LLVM monomorphization
+/// bloat AND eliminates `dyn FnMut` indirect calls so Gate 6b has a 100% direct static call graph).
+/// Returns `None` if no NVMe controller is attached/ready; `Some(Some(sess))` on healthy init;
+/// `Some(None)` if `nvme_init_ro` failed (caller still runs `end_prod_nvme_session()`).
 #[inline(never)]
-unsafe fn with_prod_nvme_session_dyn(
-    hz: u64,
-    allow_write: bool,
-    f: &mut dyn FnMut(&mut ProdNvmeSession),
-) -> Option<(bool, bool)> {
+unsafe fn begin_prod_nvme_session(hz: u64, allow_write: bool) -> Option<Option<ProdNvmeSession>> {
     let dev = device()?;
     if !is_ready() {
         return None;
@@ -1413,10 +1411,10 @@ unsafe fn with_prod_nvme_session_dyn(
     mfence();
 
     let mut m = MediaReport::default();
-    let ran = if let Some(c) = nvme_init_ro(dev, hz, &mut m) {
+    if let Some(c) = nvme_init_ro(dev, hz, &mut m) {
         let io_tail = c.io.tail();
         let io_head = c.io.head();
-        let mut sess = ProdNvmeSession {
+        Some(Some(ProdNvmeSession {
             c,
             io_tail,
             io_head,
@@ -1429,19 +1427,21 @@ unsafe fn with_prod_nvme_session_dyn(
             tx_hi,
             unsafe_shdn: m.unsafe_shdn,
             allow_write,
-        };
-        f(&mut sess);
-        true
+        }))
     } else {
-        false
-    };
+        Some(None)
+    }
+}
 
+/// Non-generic session epilogue: unconditionally executes clean `SHST=2` shutdown + stack scrub.
+#[inline(never)]
+unsafe fn end_prod_nvme_session() -> bool {
     let shdn_ok = shutdown_nvme_clean();
     if !shdn_ok {
         set_ready(false);
     }
     crate::secret::hal_scrub_stack_below();
-    Some((ran, shdn_ok))
+    shdn_ok
 }
 
 /// Runs a scoped hardware PCIe NVMe session (Identify + SMART + caller closure) and
@@ -1454,17 +1454,11 @@ pub(crate) unsafe fn with_prod_nvme_session<R>(
     allow_write: bool,
     f: impl FnOnce(&mut ProdNvmeSession) -> R,
 ) -> Option<(Option<R>, bool)> {
-    let mut f_opt = Some(f);
-    let mut out: Option<R> = None;
-    let mut cb = |sess: &mut ProdNvmeSession| {
-        if let Some(func) = f_opt.take() {
-            out = Some(func(sess));
-        }
+    let sess_opt = begin_prod_nvme_session(hz, allow_write)?;
+    let out = match sess_opt {
+        Some(mut sess) => Some(f(&mut sess)),
+        None => None,
     };
-    let (ran, shdn_ok) = with_prod_nvme_session_dyn(hz, allow_write, &mut cb)?;
-    if ran {
-        Some((out, shdn_ok))
-    } else {
-        Some((None, shdn_ok))
-    }
+    let shdn_ok = end_prod_nvme_session();
+    Some((out, shdn_ok))
 }

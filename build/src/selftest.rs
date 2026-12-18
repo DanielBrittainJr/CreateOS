@@ -15,7 +15,8 @@ use release_gate_v2::DualReleaseGate;
 
 use crate::floors::{floor, validate_table};
 use crate::gates::{
-    audit_efi_disasm, audit_efi_disasm_str, audit_efi_secret_hygiene_str, inspect_efi_stack,
+    audit_efi_disasm, audit_efi_disasm_str, audit_efi_secret_hygiene_str,
+    inspect_callgraph_stack_str, inspect_efi_callgraph_stack, inspect_efi_stack,
     scan_gate8_totality_str, scan_trust_str, verify_micro_asmrefine_str,
 };
 use crate::json_lock::ToolLock;
@@ -4152,6 +4153,154 @@ fn run_temp_tests(
         }
         println!("  PASS [Micro-asmrefine G5c-N34/N35/N36/N37/N38] Z3 QF_BV proved Phase 14B paging/VT-d/PCI controls unsat and rejected dropped CR0.WP, ignored FSTS fault, half-audited NVMe context, writable iGPU FB, & dropped MSI-X cap.");
 
+        // Wave-3 Z3 `QF_BV` `Micro-asmrefine` `.kpti` positive + negative controls (`G5c-N39`, `G5c-N40`)!
+        let mref_kpti_map = concat!(
+            "Preferred load address is 0000000140000000\n",
+            " 0001:00001000       hal_explicit_zero          0000000140001000 f\n",
+            " 0001:00001100       hal_scrub_stack_below      0000000140001100 f\n",
+            " 0001:00001200       ct_eq_32                   0000000140001200 f\n",
+            " 0001:00001300       ct_eq_16                   0000000140001300 f\n",
+            " 0005:00000000       __kpti_start               0000000140002000 f\n",
+            " 0005:00000010       kpti_prod_run_user         0000000140002010 f\n",
+            " 0005:00000100       isr_prod_syscall           0000000140002100 f\n",
+            " 0005:00000110       isr_spurious               0000000140002110 f\n",
+            " 0005:00000130       kpti_isr_common            0000000140002130 f\n",
+            " 0005:00000400       __kpti_end                 0000000140002400 f\n",
+        );
+        let mref_kpti_good = format!(
+            "{}\n{}",
+            mref_clean_disasm,
+            concat!(
+                "140002000: b8 07 00 00 00\tmov\teax, 0x7\n",
+                "140002005: 31 d2\txor\tedx, edx\n",
+                "140002007: 49 0f ae 2a\txrstor64\t[r10]\n",
+                "14000200b: c3\tret\n",
+                "140002010: fa\tcli\n",
+                "140002011: 53\tpush\trbx\n",
+                "140002012: 55\tpush\trbp\n",
+                "140002013: 57\tpush\trdi\n",
+                "140002014: 56\tpush\trsi\n",
+                "140002015: 41 54\tpush\tr12\n",
+                "140002017: 41 55\tpush\tr13\n",
+                "140002019: 41 56\tpush\tr14\n",
+                "14000201b: 41 57\tpush\tr15\n",
+                "14000201d: 49 89 22\tmov\tqword ptr [r10], rsp\n",
+                "140002020: 49 89 4a 08\tmov\tqword ptr [r10 + 0x8], rcx\n",
+                "140002024: 49 c7 42 18 01 00 00 00\tmov\tqword ptr [r10 + 0x18], 0x1\n",
+                "14000202c: 49 8d a2 00 10 00 00\tlea\trsp, [r10 + 0x1000]\n",
+                "140002033: 6a 2b\tpush\t0x2b\n",
+                "140002035: ff 71 10\tpush\tqword ptr [rcx + 0x10]\n",
+                "140002038: 48 8b 41 18\tmov\trax, qword ptr [rcx + 0x18]\n",
+                "14000203c: 25 d5 0c 00 00\tand\teax, 0xcd5\n",
+                "140002041: 0d 02 02 00 00\tor\teax, 0x202\n",
+                "140002046: 50\tpush\trax\n",
+                "140002047: 6a 33\tpush\t0x33\n",
+                "140002049: ff 71 08\tpush\tqword ptr [rcx + 0x8]\n",
+                "14000204c: 4c 8b 51 20\tmov\tr10, qword ptr [rcx + 0x20]\n",
+                "140002050: e8 ab ff ff ff\tcall\t0x140002000\n",
+                "140002055: 31 c0\txor\teax, eax\n",
+                "140002057: 66 8e d8\tmov\tds, ax\n",
+                "14000205a: 66 8e c0\tmov\tes, ax\n",
+                "14000205d: 66 8e e0\tmov\tfs, ax\n",
+                "140002060: 66 8e e8\tmov\tgs, ax\n",
+                "140002063: ff 71 30\tpush\tqword ptr [rcx + 0x30]\n",
+                "140002066: ff 71 40\tpush\tqword ptr [rcx + 0x40]\n",
+                "140002069: 48 8b 01\tmov\trax, qword ptr [rcx]\n",
+                "14000206c: 48 f7 41 28 01 00 00 00\ttest\tqword ptr [rcx + 0x28], 0x1\n",
+                "140002074: 74 0e\tje\t0x140002084\n",
+                "140002076: 0f 22 d8\tmov\tcr3, rax\n",
+                "140002079: 59\tpop\trcx\n",
+                "14000207a: 58\tpop\trax\n",
+                "14000207b: 0f 00 2d 00 00 00 00\tverw\tword ptr [rip + 0x0]\n",
+                "140002082: 48 cf\tiretq\n",
+                "140002084: 0f 22 d8\tmov\tcr3, rax\n",
+                "140002087: 59\tpop\trcx\n",
+                "140002088: 58\tpop\trax\n",
+                "140002089: 48 cf\tiretq\n",
+                "140002100: fc\tcld\n",
+                "140002101: 0f 01 ca\tclac\n",
+                "140002104: 6a 00\tpush\t0x0\n",
+                "140002106: 68 80 00 00 00\tpush\t0x80\n",
+                "14000210b: eb 23\tjmp\t0x140002130\n",
+                "140002110: fc\tcld\n",
+                "140002111: 0f 01 ca\tclac\n",
+                "140002114: 48 f7 44 24 08 03 00 00 00\ttest\tqword ptr [rsp + 0x8], 0x3\n",
+                "14000211d: 74 07\tje\t0x140002126\n",
+                "14000211f: 0f 00 2d 00 00 00 00\tverw\tword ptr [rip + 0x0]\n",
+                "140002126: 48 cf\tiretq\n",
+                "140002130: 48 f7 44 24 18 03 00 00 00\ttest\tqword ptr [rsp + 0x18], 0x3\n",
+                "140002139: 0f 84 c1 00 00 00\tje\t0x140002200\n",
+                "14000213f: 49 8b 82 80 01 00 00\tmov\trax, qword ptr [r10 + 0x180]\n",
+                "140002146: 0f 22 d8\tmov\tcr3, rax\n",
+                "140002149: 48 83 f8 02\tcmp\trax, 0x2\n",
+                "14000214d: 48 83 f8 08\tcmp\trax, 0x8\n",
+                "140002151: 48 83 f8 12\tcmp\trax, 0x12\n",
+                "140002155: b8 07 00 00 00\tmov\teax, 0x7\n",
+                "14000215a: 31 d2\txor\tedx, edx\n",
+                "14000215c: 49 0f ae 22\txsave64\t[r10]\n",
+                "140002160: e8 9b fe ff ff\tcall\t0x140002000\n",
+                "140002165: 31 c0\txor\teax, eax\n",
+                "140002167: 49 8d ba 80 0f 00 00\tlea\trdi, [r10 + 0xf80]\n",
+                "14000216e: b9 10 00 00 00\tmov\tecx, 0x10\n",
+                "140002173: f3 48 ab\trep\tstosq\tqword ptr es:[rdi], rax\n",
+                "140002176: 49 8b 22\tmov\trsp, qword ptr [r10]\n",
+                "140002179: 49 c7 02 00 00 00 00\tmov\tqword ptr [r10], 0x0\n",
+                "140002180: 49 c7 42 08 00 00 00 00\tmov\tqword ptr [r10 + 0x8], 0x0\n",
+                "140002188: 49 c7 42 18 00 00 00 00\tmov\tqword ptr [r10 + 0x18], 0x0\n",
+                "140002190: 31 d2\txor\tedx, edx\n",
+                "140002192: 45 31 c0\txor\tr8d, r8d\n",
+                "140002195: 45 31 c9\txor\tr9d, r9d\n",
+                "140002198: 45 31 d2\txor\tr10d, r10d\n",
+                "14000219b: 45 31 db\txor\tr11d, r11d\n",
+                "14000219e: b9 10 00 00 00\tmov\tecx, 0x10\n",
+                "1400021a3: e8 07 00 00 00\tcall\t0x1400021af\n",
+                "1400021a8: f3 90\tpause\n",
+                "1400021aa: 0f ae e8\tlfence\n",
+                "1400021ad: eb f9\tjmp\t0x1400021a8\n",
+                "1400021af: e8 07 00 00 00\tcall\t0x1400021bb\n",
+                "1400021b4: f3 90\tpause\n",
+                "1400021b6: 0f ae e8\tlfence\n",
+                "1400021b9: eb f9\tjmp\t0x1400021b4\n",
+                "1400021bb: 48 83 c4 10\tadd\trsp, 0x10\n",
+                "1400021bf: ff c9\tdec\tecx\n",
+                "1400021c1: 75 e0\tjne\t0x1400021a3\n",
+                "1400021c3: 0f ae e8\tlfence\n",
+                "1400021c6: 41 5f\tpop\tr15\n",
+                "1400021c8: 41 5e\tpop\tr14\n",
+                "1400021ca: 41 5d\tpop\tr13\n",
+                "1400021cc: 41 5c\tpop\tr12\n",
+                "1400021ce: 5e\tpop\trsi\n",
+                "1400021cf: 5f\tpop\trdi\n",
+                "1400021d0: 5d\tpop\trbp\n",
+                "1400021d1: 5b\tpop\trbx\n",
+                "1400021d2: c3\tret\n",
+                "140002200: 48 cf\tiretq\n",
+            )
+        );
+        let kpti_pos = verify_micro_asmrefine_str(z3_path, &mref_kpti_good, mref_kpti_map, false)?;
+        if !kpti_pos.kpti_prod_run_user_proved || !kpti_pos.kpti_isr_common_proved {
+            return Err(format!("FAIL [G5c-P35/36 Micro-asmrefine]: .kpti positive control failed: {kpti_pos:?}"));
+        }
+        // G5c-N39: Allowing Ring-3 IOPL=3 (`and eax, 0xcd5` -> `0x3cd5`) OR Ring-0 CS (`push 0x33` -> `0x08`) MUST be caught by Z3 (`sat`)!
+        let mref_n39_iopl = mref_kpti_good.replacen("and\teax, 0xcd5", "and\teax, 0x3cd5", 1);
+        if verify_micro_asmrefine_str(z3_path, &mref_n39_iopl, mref_kpti_map, false).is_ok() {
+            return Err("FAIL [G5c-N39a Micro-asmrefine]: Ring-3 IOPL=3 leak in kpti_prod_run_user was NOT caught by Z3!".into());
+        }
+        let mref_n39_cs = mref_kpti_good.replacen("push\t0x33", "push\t0x08", 1);
+        if verify_micro_asmrefine_str(z3_path, &mref_n39_cs, mref_kpti_map, false).is_ok() {
+            return Err("FAIL [G5c-N39b Micro-asmrefine]: Ring-0 CS=0x08 in kpti_prod_run_user was NOT caught by Z3!".into());
+        }
+        // G5c-N40: Dropping `clac` from ISR stub OR weakening RSB stuff (`0x10` -> `0x4`) MUST be caught by Z3 (`sat`)!
+        let mref_n40_clac = mref_kpti_good.replacen("140002101: 0f 01 ca\tclac", "140002101: 90\tnop", 1);
+        if verify_micro_asmrefine_str(z3_path, &mref_n40_clac, mref_kpti_map, false).is_ok() {
+            return Err("FAIL [G5c-N40a Micro-asmrefine]: dropped `clac` in ISR stub was NOT caught by Z3!".into());
+        }
+        let mref_n40_rsb = mref_kpti_good.replacen("14000219e: b9 10 00 00 00\tmov\tecx, 0x10", "14000219e: b9 04 00 00 00\tmov\tecx, 0x4", 1);
+        if verify_micro_asmrefine_str(z3_path, &mref_n40_rsb, mref_kpti_map, false).is_ok() {
+            return Err("FAIL [G5c-N40b Micro-asmrefine]: 8-entry partial RSB stuff in kpti_isr_common was NOT caught by Z3!".into());
+        }
+        println!("  PASS [Micro-asmrefine G5c-N39/N40] Z3 QF_BV proved .kpti Ring-3/Ring-0 transitions unsat and rejected IOPL=3 leak, Ring-0 CS=0x08, dropped ISR `clac`, & partial RSB stuff.");
+
         // Real .efi compilation for Gate 5 SSE plant & Gate 6 .pdata ceiling plant
         let efi_src = tdir.join("efi_test.rs");
         fs::write(
@@ -4245,7 +4394,7 @@ fn run_temp_tests(
         }
         let st_ok = inspect_efi_stack(&clean_efi, 4096)?;
         let st_fail = inspect_efi_stack(&clean_efi, 256)?;
-        let map = fs::read_to_string(clean_map).map_err(|e| e.to_string())?;
+        let map = fs::read_to_string(&clean_map).map_err(|e| e.to_string())?;
         let frames = crate::gates::largest_frames(&st_ok, &map)?;
         if !matches!(frames.first(), Some((_, bytes, name)) if *bytes >= 512 && name.contains("work")) {
             return Err(format!("FAIL [Gate 6a]: expected work's 512-byte array in {frames:?}"));
@@ -4258,11 +4407,59 @@ fn run_temp_tests(
         if !st_ok.violations.is_empty() || st_ok.entry_count == 0 || st_fail.violations.is_empty() {
             return Err(format!("FAIL [Gate 6 .pdata]: ok={st_ok:?} fail={st_fail:?}"));
         }
+        // Gate 6b static full-call-graph stack reachability positive + negative controls:
+        // (1) Real `clean.efi`: `efi_main -> work` cumulative depth >= 520B (rejected at 500B).
+        let cg_clean_ok = inspect_efi_callgraph_stack(
+            lock, &clean_efi, &clean_map, &st_ok, "efi_main", None, 4096, 4096, true,
+        )?;
+        let cg_clean_fail = inspect_efi_callgraph_stack(
+            lock, &clean_efi, &clean_map, &st_ok, "efi_main", None, 500, 500, true,
+        )?;
+        if !cg_clean_ok.violations.is_empty()
+            || cg_clean_ok.max_non_panic_bytes < 520
+            || cg_clean_fail.violations.is_empty()
+        {
+            return Err(format!(
+                "FAIL [Gate 6b clean.efi]: ok={cg_clean_ok:?} fail={cg_clean_fail:?}"
+            ));
+        }
+        // (2) Synthetic cumulative-overflow negative control: 3 frames each 3000B (<= 4096B individually!)
+        //     chained `fn_a -> fn_b -> fn_c` = 3000 + 8 + 3000 + 8 + 3000 = 9016B > 8600B MUST FAIL!
+        let cg_map = concat!(
+            " Preferred load address is 0000000140000000\n",
+            " 0001:00000000       fn_a                       0000000140001000     a.o\n",
+            " 0001:00000020       fn_b                       0000000140001020     b.o\n",
+            " 0001:00000040       fn_c                       0000000140001040     c.o\n",
+        );
+        let cg_ranges = &[(0x1000u32, 0x1020u32, 3000u32), (0x1020, 0x1040, 3000), (0x1040, 0x1060, 3000)];
+        let cg_dis_chain = concat!(
+            "140001000: e8 1b 00 00 00\tcall\t0x140001020\n",
+            "140001005: c3\tret\n",
+            "140001020: e8 1b 00 00 00\tcall\t0x140001040\n",
+            "140001025: c3\tret\n",
+            "140001040: c3\tret\n",
+        );
+        let cg_chain_over = inspect_callgraph_stack_str(cg_ranges, cg_dis_chain, cg_map, "fn_a", None, 8600, 12288, true)?;
+        if cg_chain_over.max_non_panic_bytes != 9016 || cg_chain_over.violations.is_empty() {
+            return Err(format!("FAIL [Gate 6b cumulative plant]: {cg_chain_over:?}"));
+        }
+        // (3) Synthetic recursion-cycle negative control: `fn_a -> fn_b -> fn_a` MUST FAIL!
+        let cg_dis_cycle = concat!(
+            "140001000: e8 1b 00 00 00\tcall\t0x140001020\n",
+            "140001005: c3\tret\n",
+            "140001020: e8 db ff ff ff\tcall\t0x140001000\n",
+            "140001025: c3\tret\n",
+        );
+        let cg_cycle = inspect_callgraph_stack_str(cg_ranges, cg_dis_cycle, cg_map, "fn_a", None, 16384, 16384, true)?;
+        if cg_cycle.cycles.is_empty() || cg_cycle.violations.is_empty() {
+            return Err(format!("FAIL [Gate 6b cycle plant]: {cg_cycle:?}"));
+        }
         println!(
-            "PASS [7/8 Gates 5, 5b & 6] Caught {} SSE ops + 8 hardened SIMD/x87 + 6 banned priv + >4KB .kpti; clean.efi 0 hits, {} .pdata fn (max={}B), rejected 256B plant.",
+            "PASS [7/8 Gates 5, 5b & 6/6b] Caught {} SSE ops + 8 hardened SIMD/x87 + 6 banned priv + >4KB .kpti; clean.efi 0 hits, {} .pdata fn (max={}B, call-graph={}B), rejected 256B single + 9016B chain + cycle plants.",
             sse_audit.simd_hits.len(),
             st_ok.entry_count,
-            st_ok.max_single_frame_bytes
+            st_ok.max_single_frame_bytes,
+            cg_clean_ok.max_non_panic_bytes
         );
     }
 

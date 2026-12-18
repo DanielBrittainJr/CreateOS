@@ -130,17 +130,20 @@ pub struct R3Dom5FaultReceipt {
 struct TinyEmit {
     buf: [u8; 384],
     len: usize,
+    overflow: bool,
 }
 
 impl TinyEmit {
     fn new() -> Self {
-        Self { buf: [0u8; 384], len: 0 }
+        Self { buf: [0u8; 384], len: 0, overflow: false }
     }
     #[inline(never)]
     fn b(&mut self, v: u8) {
         if self.len < 384 {
             self.buf[self.len] = v;
             self.len += 1;
+        } else {
+            self.overflow = true;
         }
     }
     #[inline(never)]
@@ -176,7 +179,15 @@ impl TinyEmit {
     }
     #[inline(never)]
     fn patch_rel32(&mut self, slot: usize, target: usize) {
+        if self.overflow || slot > self.len || self.len - slot < 4 || target > self.len || slot > 380 {
+            self.overflow = true;
+            return;
+        }
         let rel = (target as isize) - ((slot + 4) as isize);
+        if rel < -384 || rel > 384 {
+            self.overflow = true;
+            return;
+        }
         let bs = (rel as i32).to_le_bytes();
         self.buf[slot] = bs[0];
         self.buf[slot + 1] = bs[1];
@@ -185,10 +196,214 @@ impl TinyEmit {
     }
     #[inline(never)]
     fn emit_jl_rel32(&mut self, target: usize) {
+        if self.overflow || target > self.len {
+            self.overflow = true;
+            return;
+        }
         self.s(&[0x0F, 0x8C]);
         let rel = (target as isize) - ((self.len + 4) as isize);
+        if rel < -384 || rel > 384 {
+            self.overflow = true;
+            return;
+        }
         self.s(&(rel as i32).to_le_bytes());
     }
+    /// Fail-closed Ring-3 machine-code validation gate (`Wall-1` for display emitters):
+    /// rejects any truncated/overflowed emission, any opcode outside the closed scalar Ring-3
+    /// display ISA, any `movabs` outside `{PROD_SURF_RING_VA, PROD_SURF_OUT_VA}`, any branch
+    /// target not landing on a decoded instruction boundary inside `0..len`, or any stream
+    /// not terminated solely by `int 0x80; ud2` at `len - 4..len`.
+    #[inline(never)]
+    fn validated_bytes(&self) -> Option<&[u8]> {
+        if self.overflow || self.len < 4 || self.len > 384 {
+            return None;
+        }
+        let code = self.buf.get(..self.len)?;
+        if !validate_r3_disp_stream(code) {
+            return None;
+        }
+        Some(code)
+    }
+}
+
+/// Strict two-pass instruction-boundary validator for Ring-3 display microprograms (`<= 384 B`).
+#[inline(never)]
+fn validate_r3_disp_stream(code: &[u8]) -> bool {
+    let n = code.len();
+    if n < 4 || n > 384 {
+        return false;
+    }
+    let mut starts = [0u64; 6]; // 384-bit bitmap of valid instruction start offsets
+    let mut targets = [0u16; 32];
+    let mut n_targets = 0usize;
+    let mut pc = 0usize;
+
+    let read_u32 = |off: usize| -> Option<u32> {
+        let b0 = *code.get(off)?;
+        let b1 = *code.get(off + 1)?;
+        let b2 = *code.get(off + 2)?;
+        let b3 = *code.get(off + 3)?;
+        Some(u32::from_le_bytes([b0, b1, b2, b3]))
+    };
+    let read_u64 = |off: usize| -> Option<u64> {
+        let lo = read_u32(off)? as u64;
+        let hi = read_u32(off + 4)? as u64;
+        Some(lo | (hi << 32))
+    };
+
+    while pc < n {
+        let word = pc >> 6;
+        if word >= 6 {
+            return false;
+        }
+        starts[word] |= 1u64 << (pc & 63);
+
+        let Some(&b0) = code.get(pc) else { return false; };
+        let b1 = code.get(pc + 1).copied();
+        let b2 = code.get(pc + 2).copied();
+        let b3 = code.get(pc + 3).copied();
+
+        let step: usize = match b0 {
+            0x31 => match b1 {
+                Some(0xC0 | 0xC7 | 0xC9 | 0xD2 | 0xFF) => 2,
+                _ => return false,
+            },
+            0x39 => match b1 {
+                Some(0xF2) => 2,
+                _ => return false,
+            },
+            0x79 => {
+                let Some(rel8) = b1 else { return false; };
+                let tgt = (pc as isize) + 2 + (rel8 as i8 as isize);
+                if tgt < 0 || (tgt as usize) >= n || n_targets >= 32 {
+                    return false;
+                }
+                targets[n_targets] = tgt as u16;
+                n_targets += 1;
+                2
+            }
+            0x81 => match b1 {
+                Some(0xF9) if pc + 6 <= n => 6,
+                _ => return false,
+            },
+            0x83 => match b1 {
+                Some(0xC0 | 0xE0 | 0xE6 | 0xF9 | 0xFA | 0xFE) if pc + 3 <= n => 3,
+                _ => return false,
+            },
+            0x85 => match b1 {
+                Some(0xC9 | 0xD2) => 2,
+                _ => return false,
+            },
+            0x89 => match b1 {
+                Some(0xC8 | 0xCE) => 2,
+                _ => return false,
+            },
+            0xB8 | 0xBF => {
+                if pc + 5 <= n { 5 } else { return false; }
+            }
+            0xC1 => match b1 {
+                Some(0xC7 | 0xE8) if pc + 3 <= n => 3,
+                _ => return false,
+            },
+            0xCD => {
+                // `int 0x80` ONLY allowed as the penultimate instruction (`pc == n - 4`).
+                if b1 == Some(0x80) && pc + 4 == n { 2 } else { return false; }
+            }
+            0xE9 => {
+                let Some(rel_u) = read_u32(pc + 1) else { return false; };
+                let tgt = (pc as isize) + 5 + (rel_u as i32 as isize);
+                if tgt < 0 || (tgt as usize) >= n || n_targets >= 32 {
+                    return false;
+                }
+                targets[n_targets] = tgt as u16;
+                n_targets += 1;
+                5
+            }
+            0xF7 => match b1 {
+                Some(0xC1) if pc + 6 <= n => 6,
+                _ => return false,
+            },
+            0xFF => match b1 {
+                Some(0xC1 | 0xC2) => 2,
+                _ => return false,
+            },
+            0x0F => match b1 {
+                // `ud2` ONLY allowed as the final instruction (`pc == n - 2`).
+                Some(0x0B) if pc + 2 == n => 2,
+                Some(0x82 | 0x83 | 0x84 | 0x85 | 0x8C) => {
+                    let Some(rel_u) = read_u32(pc + 2) else { return false; };
+                    let tgt = (pc as isize) + 6 + (rel_u as i32 as isize);
+                    if tgt < 0 || (tgt as usize) >= n || n_targets >= 32 {
+                        return false;
+                    }
+                    targets[n_targets] = tgt as u16;
+                    n_targets += 1;
+                    6
+                }
+                _ => return false,
+            },
+            0x41 => match (b1, b2) {
+                (Some(0x01), Some(0xCB))
+                | (Some(0x29), Some(0xC2))
+                | (Some(0x89), Some(0xD3))
+                | (Some(0x8B), Some(0x00)) => 3,
+                (Some(0x8B), Some(0x40))
+                | (Some(0x8D), Some(0x72))
+                | (Some(0xC1), Some(0xE3))
+                    if pc + 4 <= n => 4,
+                (Some(0xBA), _) if pc + 6 <= n => 6,
+                (Some(0x8B), Some(0x80)) if pc + 7 <= n => 7,
+                _ => return false,
+            },
+            0x43 => match (b1, b2, b3) {
+                (Some(0x89), Some(0x04), Some(0x99 | 0x9A))
+                | (Some(0x8B), Some(0x04), Some(0x99)) => 4,
+                _ => return false,
+            },
+            0x44 => match (b1, b2) {
+                (Some(0x39), Some(0xD2)) => 3,
+                _ => return false,
+            },
+            0x48 => match (b1, b2) {
+                (Some(0x31), Some(0xF0))
+                | (Some(0x85), Some(0xC0))
+                | (Some(0x89), Some(0xC6))
+                | (Some(0xF7), Some(0xD8)) => 3,
+                (Some(0xC1), Some(0xE8 | 0xEE)) if pc + 4 <= n => 4,
+                _ => return false,
+            },
+            0x49 => match (b1, b2, b3) {
+                (Some(0x8B), Some(0x04), Some(0xC0)) => 4,
+                (Some(0xB9 | 0xBA), _, _) => {
+                    let Some(imm) = read_u64(pc + 2) else { return false; };
+                    if imm != PROD_SURF_RING_VA && imm != PROD_SURF_OUT_VA {
+                        return false;
+                    }
+                    10
+                }
+                _ => return false,
+            },
+            _ => return false,
+        };
+        if pc + step > n {
+            return false;
+        }
+        pc += step;
+    }
+
+    // Must end strictly with `int 0x80; ud2` and every branch target must hit a decoded boundary.
+    if code.get(n - 4..n) != Some(&[0xCD, 0x80, 0x0F, 0x0B]) {
+        return false;
+    }
+    let mut ti = 0usize;
+    while ti < n_targets {
+        let t = targets[ti] as usize;
+        if t >= n || (starts[t >> 6] & (1u64 << (t & 63))) == 0 {
+            return false;
+        }
+        ti += 1;
+    }
+    true
 }
 
 /// Emits native x86-64 Ring-3 code for `Dom 3` (`Studio`) producing a `256x48` (`48 KiB`, `12`-page)
@@ -421,8 +636,10 @@ pub fn run_r3_viewport_compositor(
     let pal = STUDIO_PAL;
     let d3_code = emit_dom3_producer();
     let d5_code = emit_dom5_compositor();
+    let d3_bytes = d3_code.validated_bytes()?;
+    let d5_bytes = d5_code.validated_bytes()?;
 
-    let mut d3_regs = rt.stage_prod_domain(3, &d3_code.buf[..d3_code.len], false)?;
+    let mut d3_regs = rt.stage_prod_domain(3, d3_bytes, false)?;
     let mut i = 0usize;
     while i < 32 {
         let _ = rt.write_prod_frame_u64(3, 2, (OFF_SAMPLES as usize) + i * 8, samples[i] as u64);
@@ -449,7 +666,7 @@ pub fn run_r3_viewport_compositor(
     }
 
     // Stage 2: Stage Dom 5 (`DisplayServer`) + Z3-proved 12-page zero-copy U_RW->U_RO PTE flip!
-    let mut d5_regs = match rt.stage_prod_domain(5, &d5_code.buf[..d5_code.len], false) {
+    let mut d5_regs = match rt.stage_prod_domain(5, d5_bytes, false) {
         Some(r) => r,
         None => {
             let _ = rt.finish_and_unmap_prod_surface_ring(&mut [], false);

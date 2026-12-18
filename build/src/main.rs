@@ -147,7 +147,8 @@ use release_gate_v2::DualReleaseGate;
 use crate::floors::floor;
 use crate::gates::{
     audit_efi_disasm, audit_efi_secret_hygiene, check_map_no_cxx_frame_handler,
-    check_no_verify_cfg_drift, check_prod_map_zero_bloat, inspect_efi_stack,
+    check_no_verify_cfg_drift, check_prod_map_zero_bloat, inspect_efi_callgraph_stack,
+    inspect_efi_stack,
     scan_gate8_totality_file, scan_trust_file, verify_micro_asmrefine,
 };
 use crate::json_lock::ToolLock;
@@ -2437,13 +2438,15 @@ fn run_pipeline_inner(
         && verify_asmref.nvme_tables_proved
         && verify_asmref.igpu_slpt_proved
         && verify_asmref.pci_walk_caps_proved
-        && verify_asmref.total_proved_fns == 17;
+        && verify_asmref.kpti_prod_run_user_proved
+        && verify_asmref.kpti_isr_common_proved
+        && verify_asmref.total_proved_fns == 19;
     run_gated(&mut supplemental, verify_asmref_ok)?;
     if !verify_asmref_ok {
         return Err(format!("FAIL Verify Micro-asmrefine: {verify_asmref:?}"));
     }
     println!(
-        "PASS [Micro-asmrefine verify] Z3 QF_BV unsat ({}/17 fns, {} insns, {}B): ct_eq_32={}, explicit_zero={}, scrub_stack={} ({}B), scrub_all={}, scrub_now={}, verify_pass={}, apply_t8={}, gdt_reload={}, vtd_unit={}, early_bme={}, pci_ecam={}, sweep_cr3={}, setup_pg={}, vtd_dmar={}, nvme_tbl={}, igpu_slpt={}, pci_caps={} ({}ms).",
+        "PASS [Micro-asmrefine verify] Z3 QF_BV unsat ({}/19 fns, {} insns, {}B): ct_eq_32={}, explicit_zero={}, scrub_stack={} ({}B), scrub_all={}, scrub_now={}, verify_pass={}, apply_t8={}, gdt_reload={}, vtd_unit={}, early_bme={}, pci_ecam={}, sweep_cr3={}, setup_pg={}, vtd_dmar={}, nvme_tbl={}, igpu_slpt={}, pci_caps={}, kpti_run={}, kpti_isr={} ({}ms).",
         verify_asmref.total_proved_fns,
         verify_asmref.total_proved_insns,
         verify_asmref.total_proved_bytes,
@@ -2465,6 +2468,8 @@ fn run_pipeline_inner(
         verify_asmref.nvme_tables_insns,
         verify_asmref.igpu_slpt_insns,
         verify_asmref.pci_walk_caps_insns,
+        verify_asmref.kpti_prod_run_user_insns,
+        verify_asmref.kpti_isr_common_insns,
         verify_asmref.elapsed_ms
     );
 
@@ -2501,6 +2506,17 @@ fn run_pipeline_inner(
     let prod_bloat = check_prod_map_zero_bloat(&prod_efi_out, &prod_map_out, 256_000, 60_000)?;
     run_gated(&mut prod_gate, true)?;
     let prod_stack_rep = inspect_efi_stack(&prod_efi_out, 4096)?;
+    let prod_cg_rep = inspect_efi_callgraph_stack(
+        lock,
+        &prod_efi_out,
+        &prod_map_out,
+        &prod_stack_rep,
+        "run_prod_on_guarded_kstack",
+        Some(("kstack_entry_trampoline", 48)),
+        8_600,
+        10_240,
+        true,
+    )?;
     let prod_disasm = audit_efi_disasm(lock, &prod_efi_out, 0, true)?;
     let prod_g5c = audit_efi_secret_hygiene(lock, &prod_efi_out, &prod_map_out, &prod_stack_rep)?;
     let prod_kpti_sz = prod_disasm.kpti_vsize.unwrap_or(0);
@@ -2513,7 +2529,8 @@ fn run_pipeline_inner(
         && prod_disasm.text_xsetbv_count == 1;
     let prod_g5c_ok = prod_g5c.violations.is_empty() && prod_g5c.ct_eq_16_insns > 0;
     let prod_cxx_ok = check_map_no_cxx_frame_handler(&prod_map_out).is_ok();
-    let prod_g6_ok = prod_stack_rep.violations.is_empty() && prod_cxx_ok;
+    let prod_g6_ok =
+        prod_stack_rep.violations.is_empty() && prod_cg_rep.violations.is_empty() && prod_cxx_ok;
     run_gated(&mut prod_gate, prod_g5_ok)?;
     run_gated(&mut prod_gate, prod_g5b_ok)?;
     run_gated(&mut prod_gate, prod_g5c_ok)?;
@@ -2535,8 +2552,8 @@ fn run_pipeline_inner(
     }
     if !prod_g6_ok {
         return Err(format!(
-            "FAIL Prod Gate 6: stack={:?} cxx_stripped={prod_cxx_ok}",
-            prod_stack_rep.violations
+            "FAIL Prod Gate 6: stack={:?} callgraph={:?} cxx_stripped={prod_cxx_ok}",
+            prod_stack_rep.violations, prod_cg_rep.violations
         ));
     }
     println!(
@@ -2554,14 +2571,27 @@ fn run_pipeline_inner(
         prod_efi_hex
     );
     println!(
-        "OK: PROD Gates 5/5b/5c-v2/6 + Zero-Bloat PASS (0 SIMD, 0 syscall/swapgs, 0 W+X, hal_explicit_zero={}, scrub_stack={}B, ct_eq_32={} insns, ct_eq_16={} insns, {} .pdata fns max {}B <= 4096B).",
+        "OK: PROD Gates 5/5b/5c-v2/6/6b + Zero-Bloat PASS (0 SIMD, 0 syscall/swapgs, 0 W+X, hal_explicit_zero={}, scrub_stack={}B, ct_eq_32={} insns, ct_eq_16={} insns, {} .pdata fns max {}B <= 4096B; Gate 6b call-graph `{}`: {} fns, {} edges, {} indirect, tramp=+{}B, non-panic={}B <= 8600B, panic-incl={}B <= 10240B).",
         prod_g5c.explicit_zero_calls,
         prod_g5c.scrub_stack_frame_bytes,
         prod_g5c.ct_eq_insns,
         prod_g5c.ct_eq_16_insns,
         prod_stack_rep.entry_count,
-        prod_stack_rep.max_single_frame_bytes
+        prod_stack_rep.max_single_frame_bytes,
+        prod_cg_rep.root_name,
+        prod_cg_rep.reachable_fns,
+        prod_cg_rep.direct_edges,
+        prod_cg_rep.indirect_calls.len(),
+        prod_cg_rep.entry_overhead_bytes,
+        prod_cg_rep.max_non_panic_bytes,
+        prod_cg_rep.max_total_bytes
     );
+    let chain_str: Vec<String> = prod_cg_rep
+        .worst_non_panic_chain
+        .iter()
+        .map(|(n, b)| format!("{n}({b}B)"))
+        .collect();
+    println!("  [Gate 6b] Worst non-panic call chain ({}B): {}", prod_cg_rep.max_non_panic_bytes, chain_str.join(" -> "));
     let prod_asmref = verify_micro_asmrefine(lock, &prod_efi_out, &prod_map_out, true)?;
     let prod_asmref_ok = prod_asmref.ct_eq_32_proved
         && prod_asmref.ct_eq_16_proved
@@ -2597,13 +2627,15 @@ fn run_pipeline_inner(
         && prod_asmref.nvme_tables_proved
         && prod_asmref.igpu_slpt_proved
         && prod_asmref.pci_walk_caps_proved
-        && prod_asmref.total_proved_fns == 34;
+        && prod_asmref.kpti_prod_run_user_proved
+        && prod_asmref.kpti_isr_common_proved
+        && prod_asmref.total_proved_fns == 36;
     run_gated(&mut prod_gate, prod_asmref_ok)?;
     if !prod_asmref_ok {
         return Err(format!("FAIL Prod Micro-asmrefine: {prod_asmref:?}"));
     }
     println!(
-        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/34 fns, {} insns, {}B): ct32={}, ct16={}, explicit_zero={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={}, run_dom={}, wr_frame={}, rd_frame={}, blit_span={}, gdt_reload={}, map_ring={}, flip_ring={}, finish_ring={}, vtd_unit={}, early_bme={}, pci_ecam={}, sweep_cr3={}, setup_pg={}, vtd_dmar={}, nvme_tbl={}, igpu_slpt={}, pci_caps={} ({}ms).",
+        "PASS [Micro-asmrefine PROD] Z3 QF_BV unsat ({}/36 fns, {} insns, {}B): ct32={}, ct16={}, explicit_zero={}, scrub_stk={} ({}B), scrub_all={}, scrub_now={}, tpm2_uc={}, flip_ro={}, wm_0px={}, xsave_rst={}, audit_pml4={}, present_clip={}, revoke_bar={}, super_l={}, verify_pass={}, apply_t8={}, stage_dom={}, run_dom={}, wr_frame={}, rd_frame={}, blit_span={}, gdt_reload={}, map_ring={}, flip_ring={}, finish_ring={}, vtd_unit={}, early_bme={}, pci_ecam={}, sweep_cr3={}, setup_pg={}, vtd_dmar={}, nvme_tbl={}, igpu_slpt={}, pci_caps={}, kpti_run={}, kpti_isr={} ({}ms).",
         prod_asmref.total_proved_fns,
         prod_asmref.total_proved_insns,
         prod_asmref.total_proved_bytes,
@@ -2642,6 +2674,8 @@ fn run_pipeline_inner(
         prod_asmref.nvme_tables_insns,
         prod_asmref.igpu_slpt_insns,
         prod_asmref.pci_walk_caps_insns,
+        prod_asmref.kpti_prod_run_user_insns,
+        prod_asmref.kpti_isr_common_insns,
         prod_asmref.elapsed_ms
     );
 

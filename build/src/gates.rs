@@ -1200,7 +1200,8 @@ pub struct StackGateReport {
     pub entry_count: usize,
     pub max_single_frame_bytes: u32,
     pub violations: Vec<String>,
-    frames: Vec<(u32, u32)>, // (begin RVA, unwind bytes)
+    frames: Vec<(u32, u32)>,         // (begin RVA, unwind bytes)
+    pub ranges: Vec<(u32, u32, u32)>, // (begin RVA, end RVA, unwind bytes)
 }
 
 pub fn inspect_efi_stack(
@@ -1224,6 +1225,7 @@ pub fn inspect_efi_stack(
     let mut entry_count = 0usize;
     let mut max_bytes = 0u32;
     let mut frames = Vec::new();
+    let mut ranges = Vec::new();
     let mut violations = Vec::new();
 
     if exc_rva != 0 && exc_size != 0 {
@@ -1299,6 +1301,7 @@ pub fn inspect_efi_stack(
             }
             entry_count += 1;
             frames.push((beg, sb));
+            ranges.push((beg, end, sb));
             if sb > max_bytes {
                 max_bytes = sb;
             }
@@ -1319,7 +1322,393 @@ pub fn inspect_efi_stack(
         max_single_frame_bytes: max_bytes,
         violations,
         frames,
+        ranges,
     })
+}
+
+/// Gate 6b: Static full-call-graph cumulative stack reachability report over `.pdata` unwind frames
+/// and `llvm-objdump` direct `call` / tail-`jmp` edges from a designated entry root.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct CallGraphStackReport {
+    pub root_name: String,
+    pub entry_overhead_bytes: u32,
+    pub reachable_fns: usize,
+    pub direct_edges: usize,
+    pub indirect_calls: Vec<String>,
+    pub max_non_panic_bytes: u32,
+    pub worst_non_panic_chain: Vec<(String, u32)>,
+    pub max_total_bytes: u32,
+    pub worst_total_chain: Vec<(String, u32)>,
+    pub cycles: Vec<String>,
+    pub violations: Vec<String>,
+}
+
+/// Pure-string Gate 6b static call-graph stack analyzer (unit-testable with synthetic negative controls).
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_callgraph_stack_str(
+    pdata_ranges: &[(u32, u32, u32)],
+    disasm: &str,
+    map_text: &str,
+    root_substr: &str,
+    trampoline_overhead: Option<(&str, u32)>,
+    max_non_panic_limit: u32,
+    max_total_limit: u32,
+    forbid_indirect: bool,
+) -> Result<CallGraphStackReport, String> {
+    #[derive(Clone)]
+    struct CgNode {
+        beg: u32,
+        end: u32,
+        frame: u32,
+        raw_name: String,
+        disp_name: String,
+        is_panic: bool,
+        is_kpti_switch: bool,
+    }
+
+    let (base, syms) = parse_map_symbols_with_base(map_text)?;
+
+    let mut pd: Vec<(u32, u32, u32)> = pdata_ranges.to_vec();
+    pd.sort_unstable_by_key(|&(b, e, _)| (b, e));
+    pd.dedup_by_key(|x| x.0);
+
+    let make_node = |beg: u32, end: u32, frame: u32, raw: String| -> CgNode {
+        let disp = rust_frame_name(&raw).unwrap_or_else(|| raw.clone());
+        let is_panic = raw.contains("fatal_halt")
+            || raw.contains("kpti_ring0_fatal")
+            || raw.contains("panic")
+            || raw.contains("unwrap_failed")
+            || raw.contains("rust_begin_unwind")
+            || raw.contains("begin_panic");
+        let is_kpti_switch = raw == "kpti_prod_run_user" || raw == "kpti_enter_user";
+        let eff_frame = if is_kpti_switch && frame < 64 { 64 } else { frame };
+        CgNode {
+            beg,
+            end,
+            frame: eff_frame,
+            raw_name: raw,
+            disp_name: disp,
+            is_panic,
+            is_kpti_switch,
+        }
+    };
+
+    let mut nodes: Vec<CgNode> = Vec::with_capacity(pd.len() + 64);
+    for &(beg, end, sb) in &pd {
+        let raw = syms
+            .get(&beg)
+            .cloned()
+            .unwrap_or_else(|| format!("rva_0x{beg:x}"));
+        nodes.push(make_node(beg, end.max(beg.saturating_add(1)), sb, raw));
+    }
+
+    // Add non-`.pdata` symbols (leaf functions & hand-written `.kpti` stubs) not covered by any `.pdata` range.
+    let mut extras: Vec<(u32, String)> = Vec::new();
+    for (&rva, sym) in &syms {
+        let idx = pd.partition_point(|&(b, _, _)| b <= rva);
+        let covered = idx > 0 && rva < pd[idx - 1].1;
+        if !covered {
+            extras.push((rva, sym.clone()));
+        }
+    }
+    for (rva, sym) in extras {
+        nodes.push(make_node(rva, rva.saturating_add(1), 0, sym));
+    }
+    nodes.sort_unstable_by_key(|n| n.beg);
+    // Bound synthetic non-`.pdata` node end addresses cleanly to the next node's `beg`.
+    let n_nodes = nodes.len();
+    for i in 0..n_nodes {
+        let is_pd = pd.binary_search_by_key(&nodes[i].beg, |x| x.0).is_ok();
+        if !is_pd {
+            let next_beg = if i + 1 < n_nodes {
+                nodes[i + 1].beg
+            } else {
+                nodes[i].beg.saturating_add(0x4000)
+            };
+            nodes[i].end = next_beg.max(nodes[i].beg.saturating_add(1));
+        }
+    }
+
+    let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); n_nodes];
+    let mut node_indirect: Vec<Vec<String>> = vec![Vec::new(); n_nodes];
+
+    for line in disasm.lines() {
+        let Some(addr) = parse_objdump_addr(line) else {
+            continue;
+        };
+        if addr < base {
+            continue;
+        }
+        let Ok(rva) = u32::try_from(addr - base) else {
+            continue;
+        };
+        let pos = nodes.partition_point(|n| n.beg <= rva);
+        if pos == 0 {
+            continue;
+        }
+        let u = pos - 1;
+        if rva >= nodes[u].end || nodes[u].is_kpti_switch {
+            continue;
+        }
+        let Some((mnem_raw, ops_raw)) = parse_objdump_insn(line) else {
+            continue;
+        };
+        let mnem = mnem_raw.to_ascii_lowercase();
+        if mnem == "call" || mnem == "callq" {
+            let ops = strip_asm_comment(ops_raw);
+            if let Some(tva) = parse_call_target_va(ops) {
+                if let Some(trva) = tva.checked_sub(base).and_then(|v| u32::try_from(v).ok()) {
+                    if let Ok(v) = nodes.binary_search_by_key(&trva, |n| n.beg) {
+                        if v != u {
+                            adj[u].push((v, false));
+                        }
+                    }
+                }
+            } else {
+                node_indirect[u].push(format!(
+                    "{} @ 0x{addr:x}: {mnem} {ops}",
+                    nodes[u].disp_name
+                ));
+            }
+        } else if mnem == "jmp" || mnem == "jmpq" {
+            let ops = strip_asm_comment(ops_raw);
+            if let Some(tva) = parse_call_target_va(ops) {
+                if let Some(trva) = tva.checked_sub(base).and_then(|v| u32::try_from(v).ok()) {
+                    if trva < nodes[u].beg || trva >= nodes[u].end {
+                        if let Ok(v) = nodes.binary_search_by_key(&trva, |n| n.beg) {
+                            if v != u {
+                                // Epilogue sibling tail-calls reuse the caller's frame; cold jumps to
+                                // panic/fatal sinks may happen before epilogue so add caller frame.
+                                let is_tail = !nodes[v].is_panic;
+                                adj[u].push((v, is_tail));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for edges in &mut adj {
+        edges.sort_unstable();
+        edges.dedup();
+    }
+
+    let root = nodes
+        .iter()
+        .position(|n| n.raw_name == root_substr || n.disp_name == root_substr)
+        .or_else(|| {
+            nodes
+                .iter()
+                .position(|n| n.raw_name.contains(root_substr) || n.disp_name.contains(root_substr))
+        })
+        .ok_or_else(|| format!("Gate 6b: call-graph root `{root_substr}` not found in link map"))?;
+
+    // Compute reachability, indirect calls, cycles, and memoized worst-case depth.
+    fn solve_dag(
+        root: usize,
+        nodes: &[CgNode],
+        adj: &[Vec<(usize, bool)>],
+        node_indirect: &[Vec<String>],
+        include_panic: bool,
+    ) -> (u32, Vec<(String, u32)>, usize, usize, Vec<String>, Vec<String>) {
+        let n = nodes.len();
+        let mut color = vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = done
+        let mut memo_depth = vec![0u32; n];
+        let mut memo_next: Vec<Option<(usize, bool)>> = vec![None; n];
+        let mut reachable = 0usize;
+        let mut edge_cnt = 0usize;
+        let mut indirects = Vec::new();
+        let mut cycles = Vec::new();
+
+        #[allow(clippy::too_many_arguments)]
+        fn dfs(
+            u: usize,
+            nodes: &[CgNode],
+            adj: &[Vec<(usize, bool)>],
+            node_indirect: &[Vec<String>],
+            include_panic: bool,
+            color: &mut [u8],
+            memo_depth: &mut [u32],
+            memo_next: &mut [Option<(usize, bool)>],
+            reachable: &mut usize,
+            edge_cnt: &mut usize,
+            indirects: &mut Vec<String>,
+            cycles: &mut Vec<String>,
+        ) -> u32 {
+            if color[u] == 2 {
+                return memo_depth[u];
+            }
+            color[u] = 1;
+            *reachable += 1;
+            for ic in &node_indirect[u] {
+                indirects.push(ic.clone());
+            }
+            let mut best = nodes[u].frame;
+            let mut best_child: Option<(usize, bool)> = None;
+
+            for &(v, is_tail) in &adj[u] {
+                if !include_panic && nodes[v].is_panic {
+                    continue;
+                }
+                *edge_cnt += 1;
+                if color[v] == 1 {
+                    // Re-entry back into a latched terminal panic/fatal sink (`HALT_IN_PROGRESS`)
+                    // during panic-inclusive analysis is bounded; every non-panic cycle is fatal!
+                    if !(include_panic && nodes[v].is_panic) {
+                        cycles.push(format!("{} -> {}", nodes[u].disp_name, nodes[v].disp_name));
+                    }
+                    continue;
+                }
+                let child_d = dfs(
+                    v, nodes, adj, node_indirect, include_panic,
+                    color, memo_depth, memo_next, reachable, edge_cnt, indirects, cycles,
+                );
+                let cand = if is_tail {
+                    nodes[u].frame.max(child_d)
+                } else {
+                    nodes[u].frame.saturating_add(8).saturating_add(child_d)
+                };
+                if cand > best {
+                    best = cand;
+                    best_child = Some((v, is_tail));
+                }
+            }
+            color[u] = 2;
+            memo_depth[u] = best;
+            memo_next[u] = best_child;
+            best
+        }
+
+        let max_d = dfs(
+            root, nodes, adj, node_indirect, include_panic,
+            &mut color, &mut memo_depth, &mut memo_next,
+            &mut reachable, &mut edge_cnt, &mut indirects, &mut cycles,
+        );
+        let mut chain = Vec::new();
+        let mut cur = Some(root);
+        let mut guard = 0usize;
+        while let Some(u) = cur {
+            if guard > 256 {
+                break;
+            }
+            guard += 1;
+            chain.push((nodes[u].disp_name.clone(), nodes[u].frame));
+            cur = memo_next[u].map(|(v, _)| v);
+        }
+        (max_d, chain, reachable, edge_cnt, indirects, cycles)
+    }
+
+    let entry_overhead_bytes: u32 = if let Some((tramp_substr, fixed_bytes)) = trampoline_overhead {
+        let tramp = nodes
+            .iter()
+            .find(|n| n.raw_name == tramp_substr || n.disp_name == tramp_substr)
+            .or_else(|| {
+                nodes
+                    .iter()
+                    .find(|n| n.raw_name.contains(tramp_substr) || n.disp_name.contains(tramp_substr))
+            })
+            .ok_or_else(|| format!("Gate 6b: trampoline `{tramp_substr}` not found in link map"))?;
+        tramp.frame.saturating_add(fixed_bytes)
+    } else {
+        0
+    };
+
+    let (raw_non_panic_bytes, worst_non_panic_chain, reachable_fns, direct_edges, indirect_calls, cycles) =
+        solve_dag(root, &nodes, &adj, &node_indirect, false);
+    let (raw_total_bytes, worst_total_chain, _, _, _, total_cycles) =
+        solve_dag(root, &nodes, &adj, &node_indirect, true);
+    let max_non_panic_bytes = raw_non_panic_bytes.saturating_add(entry_overhead_bytes);
+    let max_total_bytes = raw_total_bytes.saturating_add(entry_overhead_bytes);
+
+    let mut all_cycles = cycles;
+    for c in total_cycles {
+        if !all_cycles.contains(&c) {
+            all_cycles.push(c);
+        }
+    }
+
+    let mut violations = Vec::new();
+    if !all_cycles.is_empty() {
+        violations.push(format!(
+            "Gate 6b: recursion cycle(s) reachable from `{}`: {:?}",
+            nodes[root].disp_name, all_cycles
+        ));
+    }
+    if forbid_indirect && !indirect_calls.is_empty() {
+        violations.push(format!(
+            "Gate 6b: {} indirect call(s) reachable from `{}` (breaks static stack completeness): {:?}",
+            indirect_calls.len(),
+            nodes[root].disp_name,
+            indirect_calls
+        ));
+    }
+    if max_non_panic_bytes > max_non_panic_limit {
+        violations.push(format!(
+            "Gate 6b: non-panic cumulative call-graph stack {max_non_panic_bytes}B exceeds ceiling {max_non_panic_limit}B (chain: {:?})",
+            worst_non_panic_chain
+        ));
+    }
+    if max_total_bytes > max_total_limit {
+        violations.push(format!(
+            "Gate 6b: panic-inclusive cumulative call-graph stack {max_total_bytes}B exceeds ceiling {max_total_limit}B (chain: {:?})",
+            worst_total_chain
+        ));
+    }
+
+    Ok(CallGraphStackReport {
+        root_name: nodes[root].disp_name.clone(),
+        entry_overhead_bytes,
+        reachable_fns,
+        direct_edges,
+        indirect_calls,
+        max_non_panic_bytes,
+        worst_non_panic_chain,
+        max_total_bytes,
+        worst_total_chain,
+        cycles: all_cycles,
+        violations,
+    })
+}
+
+/// Runs Gate 6b static full-call-graph stack reachability verification on a linked PE32+ EFI binary.
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_efi_callgraph_stack(
+    lock: &ToolLock,
+    efi_path: &Path,
+    map_path: &Path,
+    stack_rep: &StackGateReport,
+    root_substr: &str,
+    trampoline_overhead: Option<(&str, u32)>,
+    max_non_panic_limit: u32,
+    max_total_limit: u32,
+    forbid_indirect: bool,
+) -> Result<CallGraphStackReport, String> {
+    let map_text = fs::read_to_string(map_path)
+        .map_err(|e| format!("Gate 6b: reading {}: {e}", map_path.display()))?;
+    let objdump = &lock.objdump_exe()?.path;
+    let out = Command::new(objdump)
+        .args(["-d", "--x86-asm-syntax=intel"])
+        .arg(efi_path)
+        .output()
+        .map_err(|e| format!("Gate 6b: llvm-objdump failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Gate 6b: llvm-objdump error: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let disasm = String::from_utf8_lossy(&out.stdout);
+    inspect_callgraph_stack_str(
+        &stack_rep.ranges,
+        &disasm,
+        &map_text,
+        root_substr,
+        trampoline_overhead,
+        max_non_panic_limit,
+        max_total_limit,
+        forbid_indirect,
+    )
 }
 
 /// The MSVC map's third field is Rva+Base. Match function starts exactly:
@@ -2169,6 +2558,10 @@ pub struct MicroAsmRefineReport {
     pub igpu_slpt_insns: usize,
     pub pci_walk_caps_proved: bool,
     pub pci_walk_caps_insns: usize,
+    pub kpti_prod_run_user_proved: bool,
+    pub kpti_prod_run_user_insns: usize,
+    pub kpti_isr_common_proved: bool,
+    pub kpti_isr_common_insns: usize,
     pub total_proved_fns: usize,
     pub total_proved_insns: usize,
     pub total_proved_bytes: u64,
@@ -3148,6 +3541,9 @@ fn verify_hal_scrub_all_secret_cells_z3(
                 }
                 let ptr_v = *regs.get("rcx").ok_or("scrub_all: missing rcx for zero call")?;
                 let len_v = *regs.get("rdx").ok_or("scrub_all: missing rdx for zero call")?;
+                if zero_call.is_some() {
+                    return Err("scrub_all: duplicate call to hal_explicit_zero".into());
+                }
                 zero_call = Some((ptr_v, len_v));
                 for vr in ["rax", "rcx", "rdx", "r8", "r9", "r10", "r11"] {
                     regs.remove(vr);
@@ -11374,6 +11770,636 @@ fn verify_pci_walk_caps_z3(
     Ok(exec_count)
 }
 
+/// Wave-3 Z3 `QF_BV` binary proof #35: `.kpti` `kpti_prod_run_user` (+ `kpti_do_xrstor` helper).
+/// Proves `unsat` over ALL 64-bit `user_rflags` (`(_ BitVec 64)`) that the Ring-0 -> Ring-3
+/// KPTI trampoline:
+///   1. Disables interrupts (`cli`) first, saves 8 callee-saved GPRs, switches `rsp` to
+///      `KPTI_ENTRY_STACK + 0x1000`, and sets `PROD_MODE = 1` at `[r10 + 0x18]`,
+///   2. Builds the exact 5-qword Ring-3 `iretq` frame `[SS=0x2b, user_rsp, RFLAGS, CS=0x33, user_rip]`
+///      where `RFLAGS = zero_extend((user_rflags[31:0] & and_mask) | or_mask)` guarantees
+///      `IOPL=0, IF=1, TF=0, NT=0, RF=0, VM=0, AC=0, VIF=0, VIP=0, ID=0, res1=1, hi32=0` for all inputs,
+///   3. Calls `kpti_do_xrstor` (`eax=7, edx=0, xrstor64 [r10], ret`) with `[rcx + 0x20]`,
+///   4. Zeroes all four data segment registers (`ds, es, fs, gs = 0`),
+///   5. Executes `mov cr3, rax` (switching to user CR3) on BOTH `verw`-enabled and `verw`-skipped
+///      paths, executes `verw` on the MDS-mitigated path, restores `rcx/rax` cleanly, and exits
+///      solely via `iretq`.
+fn verify_kpti_prod_run_user_z3(
+    z3_exe: &Path,
+    insns: &[(u64, String, String)],
+    xrstor_insns: &[(u64, String, String)],
+    xrstor_va: u64,
+) -> Result<usize, String> {
+    if insns.is_empty() || xrstor_insns.is_empty() {
+        return Err("Micro-asmrefine (kpti_prod_run_user): empty disasm".into());
+    }
+
+    // Sub-proof: verify `kpti_do_xrstor` sets eax=7, edx=0, xrstor64 [r10], ret.
+    let mut xr_eax: Option<u64> = None;
+    let mut xr_edx: Option<u64> = None;
+    let mut xr_op = false;
+    let mut xr_ret = false;
+    for &(_, ref mnem, ref ops_raw) in xrstor_insns {
+        let ops = strip_asm_comment(ops_raw);
+        match mnem.as_str() {
+            "mov" => {
+                if let Ok((dst, src)) = split_two_ops(ops) {
+                    if let (Some(("rax", _)), Some(imm)) = (canonical_reg64(dst), parse_intel_imm(src)) {
+                        xr_eax = Some(imm as u64);
+                    }
+                }
+            }
+            "xor" => {
+                if let Ok((dst, src)) = split_two_ops(ops) {
+                    if let (Some(("rdx", _)), Some(("rdx", _))) = (canonical_reg64(dst), canonical_reg64(src)) {
+                        xr_edx = Some(0);
+                    }
+                }
+            }
+            "xrstor64" => {
+                if parse_mem_expr(ops) == Some(("r10", 0)) {
+                    xr_op = true;
+                }
+            }
+            "ret" | "retq" => xr_ret = true,
+            "nop" | "int3" => {}
+            other => {
+                return Err(format!("kpti_do_xrstor: unexpected op `{other} {ops}`"));
+            }
+        }
+    }
+    if !xr_op || !xr_ret {
+        return Err("kpti_prod_run_user: kpti_do_xrstor missing `xrstor64 [r10]` or `ret`".into());
+    }
+    let xrstor_eax = xr_eax.ok_or("kpti_prod_run_user: kpti_do_xrstor missing eax mask")?;
+    let xrstor_edx = xr_edx.ok_or("kpti_prod_run_user: kpti_do_xrstor missing edx=0")?;
+
+    if insns[0].1 != "cli" {
+        return Err(format!(
+            "kpti_prod_run_user: must start with `cli`, found `{}`",
+            insns[0].1
+        ));
+    }
+
+    let mut pre_stack_pushes = 0usize;
+    let mut switched_to_kpti_stack = false;
+    let mut saw_prod_mode_flag = false;
+    let mut iret_stage = 0usize; // 0:SS -> 1:URSP -> 2:RFLAGS -> 3:CS -> 4:URIP -> 5:done
+    let mut iret_ss: Option<u64> = None;
+    let mut iret_cs: Option<u64> = None;
+    let mut rflags_loaded = false;
+    let mut rflags_and: Option<u64> = None;
+    let mut rflags_or: Option<u64> = None;
+    let mut r10_xsave_ptr = false;
+    let mut called_xrstor = false;
+    let mut eax_zeroed = false;
+    let mut seg_ds = false;
+    let mut seg_es = false;
+    let mut seg_fs = false;
+    let mut seg_gs = false;
+    let mut saw_user_cr3_load = false;
+    let mut saw_verw_test = false;
+    let mut no_verw_target: Option<u64> = None;
+    let mut extra_pushes_pre_branch = 0i32;
+
+    // Post-branch tracking for BOTH paths (path 0 = verw path, path 1 = je no-verw path)
+    let mut p0_cr3 = false;
+    let mut p0_verw = false;
+    let mut p0_iretq = false;
+    let mut p0_pops = 0i32;
+    let mut p1_cr3 = false;
+    let mut p1_iretq = false;
+    let mut p1_pops = 0i32;
+
+    let mut exec_count = 0usize;
+    for &(addr, ref mnem, ref ops_raw) in insns {
+        if mnem == "int3" {
+            continue;
+        }
+        exec_count += 1;
+        let ops = strip_asm_comment(ops_raw);
+        let in_path1 = no_verw_target.is_some_and(|t| addr >= t);
+        let in_path0 = no_verw_target.is_some() && !in_path1;
+
+        match mnem.as_str() {
+            "cli" | "nop" => {}
+            "ret" | "retq" => {
+                return Err(format!("kpti_prod_run_user: unexpected `ret` at 0x{addr:x}"));
+            }
+            "push" => {
+                if !switched_to_kpti_stack {
+                    pre_stack_pushes += 1;
+                } else if iret_stage < 5 {
+                    match iret_stage {
+                        0 => {
+                            let imm = parse_intel_imm(ops).ok_or("kpti_prod_run_user: non-imm SS push")?;
+                            iret_ss = Some(imm as u64);
+                            iret_stage = 1;
+                        }
+                        1 => {
+                            if parse_mem_expr(ops) != Some(("rcx", 0x10)) {
+                                return Err(format!("kpti_prod_run_user: expected push [rcx+0x10], got `{ops}`"));
+                            }
+                            iret_stage = 2;
+                        }
+                        2 => {
+                            if canonical_reg64(ops) != Some(("rax", 64)) || !rflags_loaded || rflags_and.is_none() || rflags_or.is_none() {
+                                return Err(format!("kpti_prod_run_user: unsanitized RFLAGS push `{ops}`"));
+                            }
+                            iret_stage = 3;
+                        }
+                        3 => {
+                            let imm = parse_intel_imm(ops).ok_or("kpti_prod_run_user: non-imm CS push")?;
+                            iret_cs = Some(imm as u64);
+                            iret_stage = 4;
+                        }
+                        4 => {
+                            if parse_mem_expr(ops) != Some(("rcx", 0x8)) {
+                                return Err(format!("kpti_prod_run_user: expected push [rcx+0x8], got `{ops}`"));
+                            }
+                            iret_stage = 5;
+                        }
+                        _ => {}
+                    }
+                } else if no_verw_target.is_none() {
+                    extra_pushes_pre_branch += 1;
+                } else {
+                    return Err(format!("kpti_prod_run_user: unexpected post-branch push at 0x{addr:x}"));
+                }
+            }
+            "pop" => {
+                if in_path0 {
+                    p0_pops += 1;
+                } else if in_path1 {
+                    p1_pops += 1;
+                } else {
+                    return Err(format!("kpti_prod_run_user: unexpected pre-branch pop at 0x{addr:x}"));
+                }
+            }
+            "lea" => {
+                let (dst, src) = split_two_ops(ops)?;
+                if canonical_reg64(dst) == Some(("rsp", 64)) && parse_mem_expr(src) == Some(("r10", 0x1000)) {
+                    switched_to_kpti_stack = true;
+                }
+            }
+            "mov" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let dlo = dst.trim().to_ascii_lowercase();
+                if dlo == "cr3" && canonical_reg64(src) == Some(("rax", 64)) {
+                    if in_path0 {
+                        p0_cr3 = true;
+                    } else if in_path1 {
+                        p1_cr3 = true;
+                    } else {
+                        return Err(format!("kpti_prod_run_user: unexpected early mov cr3 at 0x{addr:x}"));
+                    }
+                } else if matches!(dlo.as_str(), "ds" | "es" | "fs" | "gs") {
+                    if !eax_zeroed || canonical_reg64(src) != Some(("rax", 16)) {
+                        return Err(format!("kpti_prod_run_user: non-zero segment load `{ops}`"));
+                    }
+                    match dlo.as_str() {
+                        "ds" => seg_ds = true,
+                        "es" => seg_es = true,
+                        "fs" => seg_fs = true,
+                        "gs" => seg_gs = true,
+                        _ => {}
+                    }
+                } else if parse_mem_expr(dst) == Some(("r10", 0x18)) && parse_intel_imm(src) == Some(1) {
+                    saw_prod_mode_flag = true;
+                } else if canonical_reg64(dst) == Some(("rax", 64)) && parse_mem_expr(src) == Some(("rcx", 0x18)) {
+                    rflags_loaded = true;
+                } else if canonical_reg64(dst) == Some(("r10", 64)) && parse_mem_expr(src) == Some(("rcx", 0x20)) {
+                    r10_xsave_ptr = true;
+                } else if canonical_reg64(dst) == Some(("rax", 64)) && parse_mem_expr(src) == Some(("rcx", 0)) {
+                    saw_user_cr3_load = true;
+                }
+            }
+            "and" => {
+                let (dst, src) = split_two_ops(ops)?;
+                if rflags_loaded && iret_stage == 2 && canonical_reg64(dst) == Some(("rax", 32)) {
+                    if let Some(imm) = parse_intel_imm(src) {
+                        rflags_and = Some(imm as u64);
+                    }
+                }
+            }
+            "or" => {
+                let (dst, src) = split_two_ops(ops)?;
+                if rflags_loaded && iret_stage == 2 && canonical_reg64(dst) == Some(("rax", 32)) {
+                    if let Some(imm) = parse_intel_imm(src) {
+                        rflags_or = Some(imm as u64);
+                    }
+                }
+            }
+            "xor" => {
+                let (dst, src) = split_two_ops(ops)?;
+                if canonical_reg64(dst) == Some(("rax", 32)) && canonical_reg64(src) == Some(("rax", 32)) {
+                    eax_zeroed = true;
+                }
+            }
+            "call" | "callq" => {
+                let t = parse_call_target_va(ops).ok_or("kpti_prod_run_user: indirect call")?;
+                if t != xrstor_va || !r10_xsave_ptr {
+                    return Err(format!("kpti_prod_run_user: unexpected call 0x{t:x}"));
+                }
+                called_xrstor = true;
+            }
+            "test" => {
+                let (dst, src) = split_two_ops(ops)?;
+                if parse_mem_expr(dst) == Some(("rcx", 0x28)) && parse_intel_imm(src) == Some(1) {
+                    saw_verw_test = true;
+                }
+            }
+            "je" | "jz" => {
+                if !saw_verw_test || no_verw_target.is_some() {
+                    return Err(format!("kpti_prod_run_user: unexpected je at 0x{addr:x}"));
+                }
+                let t = parse_call_target_va(ops).ok_or("kpti_prod_run_user: bad je target")?;
+                no_verw_target = Some(t);
+            }
+            "verw" => {
+                if in_path0 && p0_cr3 {
+                    p0_verw = true;
+                } else {
+                    return Err(format!("kpti_prod_run_user: misplaced verw at 0x{addr:x}"));
+                }
+            }
+            "iretq" => {
+                if in_path0 {
+                    p0_iretq = true;
+                } else if in_path1 {
+                    p1_iretq = true;
+                } else {
+                    return Err(format!("kpti_prod_run_user: misplaced iretq at 0x{addr:x}"));
+                }
+            }
+            other => {
+                return Err(format!("kpti_prod_run_user: rejected op `{other} {ops}` at 0x{addr:x}"));
+            }
+        }
+    }
+
+    if pre_stack_pushes != 8
+        || !switched_to_kpti_stack
+        || !saw_prod_mode_flag
+        || iret_stage != 5
+        || !called_xrstor
+        || !seg_ds || !seg_es || !seg_fs || !seg_gs
+        || !saw_user_cr3_load
+        || !p0_cr3 || !p0_verw || !p0_iretq
+        || !p1_cr3 || !p1_iretq
+        || extra_pushes_pre_branch != 2
+        || p0_pops != 2 || p1_pops != 2
+    {
+        return Err(format!(
+            "kpti_prod_run_user: structural check failed (pushes={pre_stack_pushes} stk={switched_to_kpti_stack} mode={saw_prod_mode_flag} iret={iret_stage} xrstor={called_xrstor} segs={seg_ds}/{seg_es}/{seg_fs}/{seg_gs} cr3={saw_user_cr3_load}/{p0_cr3}/{p1_cr3} verw={p0_verw} iretq={p0_iretq}/{p1_iretq} pops={extra_pushes_pre_branch}/{p0_pops}/{p1_pops})"
+        ));
+    }
+
+    let ss_val = iret_ss.ok_or("kpti_prod_run_user: missing SS immediate")?;
+    let cs_val = iret_cs.ok_or("kpti_prod_run_user: missing CS immediate")?;
+    let and_m = rflags_and.ok_or("kpti_prod_run_user: missing RFLAGS AND mask")? as u32;
+    let or_m = rflags_or.ok_or("kpti_prod_run_user: missing RFLAGS OR mask")? as u32;
+
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n");
+    smt.push_str("(declare-const user_rflags (_ BitVec 64))\n");
+    smt.push_str(&format!(
+        "(define-fun masked32 () (_ BitVec 32) (bvor (bvand ((_ extract 31 0) user_rflags) #x{and_m:08x}) #x{or_m:08x}))\n"
+    ));
+    smt.push_str("(define-fun eff_rflags () (_ BitVec 64) ((_ zero_extend 32) masked32))\n");
+    smt.push_str(&format!("(define-fun cs_sel () (_ BitVec 64) {})\n", bv64_lit(cs_val)));
+    smt.push_str(&format!("(define-fun ss_sel () (_ BitVec 64) {})\n", bv64_lit(ss_val)));
+    smt.push_str(&format!("(define-fun xr_eax () (_ BitVec 64) {})\n", bv64_lit(xrstor_eax)));
+    smt.push_str(&format!("(define-fun xr_edx () (_ BitVec 64) {})\n", bv64_lit(xrstor_edx)));
+    // Must enforce CPL=3 CS=0x33, SS=0x2b, xrstor RFBM=7 (x87+SSE+AVX), AND for ALL 64-bit
+    // user_rflags: every bit outside arithmetic+DF flags (0x0cd5) equals 0x0202 (IF=1, res1=1,
+    // IOPL=0, TF=0, NT=0, RF=0, VM=0, AC=0, VIF=0, VIP=0, ID=0, hi32=0).
+    smt.push_str("(assert (not (and \
+      (= cs_sel #x0000000000000033) \
+      (= ss_sel #x000000000000002b) \
+      (= (bvand cs_sel #x0000000000000003) #x0000000000000003) \
+      (= (bvand ss_sel #x0000000000000003) #x0000000000000003) \
+      (= xr_eax #x0000000000000007) \
+      (= xr_edx #x0000000000000000) \
+      (= (bvand eff_rflags #xfffffffffffff32a) #x0000000000000202) \
+      (= (bvand (bvnot #x0000000000000ed7) eff_rflags) #x0000000000000000))))\n(check-sat)\n");
+    run_z3_unsat(z3_exe, &smt, "kpti_prod_run_user")?;
+    Ok(exec_count + xrstor_insns.len())
+}
+
+/// Wave-3 Z3 `QF_BV` binary proof #36: `.kpti` `kpti_isr_common` + all `.kpti` `isr_*` entry stubs.
+/// Proves `unsat` that:
+///   1. Every `.kpti` ISR entry stub begins with `cld; clac` (enforcing SMAP `AC=0` and `DF=0`
+///      before any Ring-0 instruction) and jumps to `kpti_isr_common` (or `isr_spurious` runs
+///      CPL-checked `verw` + `iretq`),
+///   2. `kpti_isr_common` checks CPL=3 (`test [rsp+0x18], 3`), reloads kernel `CR3` from
+///      `[r10 + 0x180]` before touching kernel memory, escalates NMI/DF/MC (`2/8/18`),
+///   3. On PROD Ring-3 exit: executes `xsave64` (`eax=7, edx=0`), immediately scrubs FPU/AVX
+///      via `call kpti_do_xrstor` (`KPTI_CLEAN_XSAVE_PAGE`), wipes the top `128 B` of
+///      `KPTI_ENTRY_STACK` (`0xf80 + 16*8 == 0x1000`), zeroes entry metadata (`[r10 + 0/8/0x18]`),
+///      and wipes scratch GPRs (`edx, r8..r11`),
+///   4. Executes a balanced Retbleed/RSB-stuffing loop (`iters * calls_per_iter >= 32`,
+///      `rsp_add == calls_per_iter * 8`, each `call` guarded by `pause; lfence; jmp`) followed by
+///      final `lfence`, 8 callee-saved pops, and `ret`.
+fn verify_kpti_isr_common_z3(
+    z3_exe: &Path,
+    insns: &[(u64, String, String)],
+    isr_stubs: &[(&str, Vec<(u64, String, String)>)],
+    isr_common_va: u64,
+    xrstor_va: u64,
+    min_stubs: usize,
+) -> Result<usize, String> {
+    if insns.is_empty() {
+        return Err("Micro-asmrefine (kpti_isr_common): empty disasm".into());
+    }
+    if isr_stubs.len() < min_stubs {
+        return Err(format!(
+            "kpti_isr_common: expected >= {min_stubs} `.kpti` ISR stubs, found {}",
+            isr_stubs.len()
+        ));
+    }
+
+    let mut stub_insns_total = 0usize;
+    let mut all_stubs_cld = true;
+    let mut all_stubs_clac = true;
+    let mut all_stubs_route_ok = true;
+    for (name, sis) in isr_stubs {
+        stub_insns_total += sis.len();
+        if sis.len() < 3 {
+            all_stubs_route_ok = false;
+            continue;
+        }
+        if sis[0].1 != "cld" {
+            all_stubs_cld = false;
+        }
+        if sis[1].1 != "clac" {
+            all_stubs_clac = false;
+        }
+        if *name == "isr_spurious" {
+            let has_cpl_test = sis.iter().any(|(_, m, o)| {
+                m == "test"
+                    && split_two_ops(strip_asm_comment(o))
+                        .is_ok_and(|(d, s)| parse_mem_expr(d) == Some(("rsp", 8)) && parse_intel_imm(s) == Some(3))
+            });
+            let has_verw = sis.iter().any(|(_, m, _)| m == "verw");
+            let ends_iretq = sis.last().is_some_and(|(_, m, _)| m == "iretq");
+            if !has_cpl_test || !has_verw || !ends_iretq {
+                all_stubs_route_ok = false;
+            }
+        } else {
+            let last_jmp_ok = sis.last().is_some_and(|(_, m, o)| {
+                (m == "jmp" || m == "jmpq") && parse_call_target_va(strip_asm_comment(o)) == Some(isr_common_va)
+            });
+            if !last_jmp_ok {
+                all_stubs_route_ok = false;
+            }
+        }
+    }
+
+    // Entry instruction 0 must be `test qword ptr [rsp + 0x18], <cpl_mask>` followed by `je <ring0_va>`.
+    if insns.len() < 20 || insns[0].1 != "test" || (insns[1].1 != "je" && insns[1].1 != "jz") {
+        return Err("kpti_isr_common: missing entry CPL `test [rsp+0x18], 3; je ring0`".into());
+    }
+    let (t0_dst, t0_src) = split_two_ops(strip_asm_comment(&insns[0].2))?;
+    if parse_mem_expr(t0_dst) != Some(("rsp", 0x18)) {
+        return Err(format!("kpti_isr_common: bad CPL test operand `{t0_dst}`"));
+    }
+    let cpl_mask = parse_intel_imm(t0_src)
+        .ok_or("kpti_isr_common: non-imm CPL mask")? as u64;
+    let ring0_va = parse_call_target_va(strip_asm_comment(&insns[1].2))
+        .ok_or("kpti_isr_common: bad ring0 je target")?;
+
+    let mut saw_cr3_load = false;
+    let mut saw_kern_cr3_before_xsave = false;
+    let mut saw_vec2 = false;
+    let mut saw_vec8 = false;
+    let mut saw_vec18 = false;
+    let mut last_eax_imm: Option<u64> = None;
+    let mut last_edx_imm: Option<u64> = None;
+    let mut xsave_eax: Option<u64> = None;
+    let mut xsave_edx: Option<u64> = None;
+    let mut saw_clean_xrstor = false;
+    let mut eax_zero_for_stosq = false;
+    let mut rdi_wipe_off: Option<u64> = None;
+    let mut last_ecx_imm: Option<u64> = None;
+    let mut wipe_qwords: Option<u64> = None;
+    let mut saw_stosq = false;
+    let mut saw_rsp_restore = false;
+    let mut zero_meta_0 = false;
+    let mut zero_meta_8 = false;
+    let mut zero_meta_18 = false;
+    let mut wipe_edx = false;
+    let mut wipe_r8 = false;
+    let mut wipe_r9 = false;
+    let mut wipe_r10 = false;
+    let mut wipe_r11 = false;
+    let mut rsb_iters: Option<u64> = None;
+    let mut rsb_calls_per_iter: u64 = 0;
+    let mut rsb_rsp_add: Option<u64> = None;
+    let mut saw_rsb_dec_jne = false;
+    let mut saw_post_rsb_lfence = false;
+    let mut post_rsb_pops = 0usize;
+    let mut saw_user_ret = false;
+
+    let mut i = 2usize;
+    while i < insns.len() {
+        let (addr, ref mnem, ref ops_raw) = insns[i];
+        if addr >= ring0_va {
+            break;
+        }
+        let ops = strip_asm_comment(ops_raw);
+        match mnem.as_str() {
+            "mov" => {
+                let (dst, src) = split_two_ops(ops)?;
+                let dlo = dst.trim().to_ascii_lowercase();
+                if dlo == "cr3" && canonical_reg64(src) == Some(("rax", 64)) && saw_cr3_load {
+                    if xsave_eax.is_none() {
+                        saw_kern_cr3_before_xsave = true;
+                    }
+                } else if canonical_reg64(dst) == Some(("rax", 64)) && parse_mem_expr(src) == Some(("r10", 0x180)) {
+                    saw_cr3_load = true;
+                } else if canonical_reg64(dst) == Some(("rax", 32)) {
+                    if let Some(imm) = parse_intel_imm(src) {
+                        last_eax_imm = Some(imm as u64);
+                    }
+                } else if canonical_reg64(dst) == Some(("rcx", 32)) {
+                    if let Some(imm) = parse_intel_imm(src) {
+                        last_ecx_imm = Some(imm as u64);
+                        if saw_stosq && wipe_r11 && rsb_iters.is_none() {
+                            rsb_iters = Some(imm as u64);
+                        }
+                    }
+                } else if canonical_reg64(dst) == Some(("rsp", 64)) && parse_mem_expr(src) == Some(("r10", 0)) && saw_stosq {
+                    saw_rsp_restore = true;
+                } else if saw_rsp_restore && parse_intel_imm(src) == Some(0) {
+                    match parse_mem_expr(dst) {
+                        Some(("r10", 0)) => zero_meta_0 = true,
+                        Some(("r10", 8)) => zero_meta_8 = true,
+                        Some(("r10", 0x18)) => zero_meta_18 = true,
+                        _ => {}
+                    }
+                }
+            }
+            "cmp" => {
+                let (dst, src) = split_two_ops(ops)?;
+                if canonical_reg64(dst) == Some(("rax", 64)) {
+                    match parse_intel_imm(src) {
+                        Some(2) => saw_vec2 = true,
+                        Some(8) => saw_vec8 = true,
+                        Some(0x12) => saw_vec18 = true,
+                        _ => {}
+                    }
+                }
+            }
+            "xor" => {
+                let (dst, src) = split_two_ops(ops)?;
+                if let (Some((dr, _)), Some((sr, _))) = (canonical_reg64(dst), canonical_reg64(src)) {
+                    if dr == sr {
+                        match dr {
+                            "rax" => eax_zero_for_stosq = true,
+                            "rdx" => {
+                                last_edx_imm = Some(0);
+                                if saw_rsp_restore { wipe_edx = true; }
+                            }
+                            "r8" if saw_rsp_restore => wipe_r8 = true,
+                            "r9" if saw_rsp_restore => wipe_r9 = true,
+                            "r10" if saw_rsp_restore => wipe_r10 = true,
+                            "r11" if saw_rsp_restore => wipe_r11 = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "lea" => {
+                let (dst, src) = split_two_ops(ops)?;
+                if canonical_reg64(dst) == Some(("rdi", 64)) {
+                    if let Some(("r10", disp)) = parse_mem_expr(src) {
+                        if disp >= 0 {
+                            rdi_wipe_off = Some(disp as u64);
+                        }
+                    }
+                }
+            }
+            "xsave64" => {
+                if parse_mem_expr(ops) == Some(("r10", 0)) {
+                    xsave_eax = last_eax_imm;
+                    xsave_edx = last_edx_imm;
+                }
+            }
+            "stosq" => {
+                if eax_zero_for_stosq && ops.to_ascii_lowercase().contains("[rdi]") {
+                    saw_stosq = true;
+                    wipe_qwords = last_ecx_imm;
+                }
+            }
+            "call" | "callq" => {
+                let t = parse_call_target_va(ops).ok_or("kpti_isr_common: indirect call")?;
+                if t == xrstor_va && xsave_eax.is_some() {
+                    saw_clean_xrstor = true;
+                } else if rsb_iters.is_some() && !saw_rsb_dec_jne {
+                    // Verify Retbleed speculative capture gadget: `call next; pause; lfence; jmp pause`
+                    let ok_trap = i + 3 < insns.len()
+                        && insns[i + 1].1 == "pause"
+                        && insns[i + 2].1 == "lfence"
+                        && (insns[i + 3].1 == "jmp" || insns[i + 3].1 == "jmpq")
+                        && parse_call_target_va(strip_asm_comment(&insns[i + 3].2)) == Some(insns[i + 1].0);
+                    if !ok_trap {
+                        return Err(format!("kpti_isr_common: RSB call at 0x{addr:x} missing `pause; lfence; jmp` trap"));
+                    }
+                    rsb_calls_per_iter += 1;
+                    i += 3;
+                } else {
+                    return Err(format!("kpti_isr_common: unexpected call 0x{t:x} at 0x{addr:x}"));
+                }
+            }
+            "add" => {
+                let (dst, src) = split_two_ops(ops)?;
+                if rsb_iters.is_some() && !saw_rsb_dec_jne && canonical_reg64(dst) == Some(("rsp", 64)) {
+                    if let Some(imm) = parse_intel_imm(src) {
+                        rsb_rsp_add = Some(imm as u64);
+                    }
+                }
+            }
+            "dec" => {
+                if rsb_iters.is_some() && canonical_reg64(ops) == Some(("rcx", 32)) {
+                    if i + 1 < insns.len() && (insns[i + 1].1 == "jne" || insns[i + 1].1 == "jnz") {
+                        saw_rsb_dec_jne = true;
+                    }
+                }
+            }
+            "lfence" => {
+                if saw_rsb_dec_jne {
+                    saw_post_rsb_lfence = true;
+                }
+            }
+            "pop" => {
+                if saw_post_rsb_lfence {
+                    post_rsb_pops += 1;
+                }
+            }
+            "ret" | "retq" => {
+                if saw_post_rsb_lfence {
+                    saw_user_ret = true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let xs_eax = xsave_eax.ok_or("kpti_isr_common: missing `xsave64` eax mask")?;
+    let xs_edx = xsave_edx.ok_or("kpti_isr_common: missing `xsave64` edx=0")?;
+    let w_off = rdi_wipe_off.ok_or("kpti_isr_common: missing entry-stack wipe offset")?;
+    let w_qw = wipe_qwords.ok_or("kpti_isr_common: missing `rep stosq` qword count")?;
+    let r_it = rsb_iters.ok_or("kpti_isr_common: missing RSB loop iteration count")?;
+    let r_add = rsb_rsp_add.ok_or("kpti_isr_common: missing RSB `add rsp, imm`")?;
+
+    let bool_lit = |b: bool| if b { "true" } else { "false" };
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n");
+    smt.push_str(&format!("(define-fun cpl_m () (_ BitVec 64) {})\n", bv64_lit(cpl_mask)));
+    smt.push_str(&format!("(define-fun xs_eax () (_ BitVec 64) {})\n", bv64_lit(xs_eax)));
+    smt.push_str(&format!("(define-fun xs_edx () (_ BitVec 64) {})\n", bv64_lit(xs_edx)));
+    smt.push_str(&format!("(define-fun w_off () (_ BitVec 64) {})\n", bv64_lit(w_off)));
+    smt.push_str(&format!("(define-fun w_qw () (_ BitVec 64) {})\n", bv64_lit(w_qw)));
+    smt.push_str(&format!("(define-fun r_it () (_ BitVec 64) {})\n", bv64_lit(r_it)));
+    smt.push_str(&format!("(define-fun r_cp () (_ BitVec 64) {})\n", bv64_lit(rsb_calls_per_iter)));
+    smt.push_str(&format!("(define-fun r_add () (_ BitVec 64) {})\n", bv64_lit(r_add)));
+    smt.push_str(&format!(
+        "(define-fun struct_ok () Bool (and {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}))\n",
+        bool_lit(all_stubs_cld),
+        bool_lit(all_stubs_clac),
+        bool_lit(all_stubs_route_ok),
+        bool_lit(saw_kern_cr3_before_xsave),
+        bool_lit(saw_vec2),
+        bool_lit(saw_vec8),
+        bool_lit(saw_vec18),
+        bool_lit(saw_clean_xrstor),
+        bool_lit(saw_stosq),
+        bool_lit(saw_rsp_restore),
+        bool_lit(zero_meta_0),
+        bool_lit(zero_meta_8),
+        bool_lit(zero_meta_18),
+        bool_lit(wipe_edx),
+        bool_lit(wipe_r8),
+        bool_lit(wipe_r9),
+        bool_lit(wipe_r10),
+        bool_lit(wipe_r11),
+        bool_lit(saw_post_rsb_lfence),
+        bool_lit(post_rsb_pops == 8 && saw_user_ret),
+    ));
+    smt.push_str("(assert (not (and \
+      struct_ok \
+      (= cpl_m #x0000000000000003) \
+      (= xs_eax #x0000000000000007) \
+      (= xs_edx #x0000000000000000) \
+      (= w_off #x0000000000000f80) \
+      (= (bvadd w_off (bvmul w_qw #x0000000000000008)) #x0000000000001000) \
+      (bvuge (bvmul r_it r_cp) #x0000000000000020) \
+      (= r_add (bvmul r_cp #x0000000000000008)))))\n(check-sat)\n");
+    run_z3_unsat(z3_exe, &smt, "kpti_isr_common")?;
+    Ok(insns.len() + stub_insns_total)
+}
+
 /// Pure-string Z3 `QF_BV` post-link binary equivalence verifier (unit-testable with `G5c-N7`/`N10`/`N11`/`N12`).
 pub fn verify_micro_asmrefine_str(
     z3_exe: &Path,
@@ -12165,6 +13191,65 @@ pub fn verify_micro_asmrefine_str(
         (false, 0)
     };
 
+    let (kpti_prod_run_user_proved, kpti_prod_run_user_insns) = if let Some((kr_s, kr_e)) =
+        find_range("kpti_prod_run_user")
+    {
+        let insns = collect_fn_insns(disasm, kr_s, kr_e);
+        if !require_prod_extra && insns.len() <= 2 {
+            (false, 0)
+        } else {
+            let (xr_s, xr_e) = find_range("__kpti_start")
+                .ok_or("Micro-asmrefine: missing `__kpti_start` (kpti_do_xrstor) for kpti_prod_run_user")?;
+            let xr_insns = collect_fn_insns(disasm, xr_s, xr_e);
+            let n = verify_kpti_prod_run_user_z3(z3_exe, &insns, &xr_insns, xr_s)?;
+            total_proved_fns += 1;
+            total_proved_insns += n;
+            total_proved_bytes += (kr_e - kr_s) + (xr_e - xr_s);
+            (true, n)
+        }
+    } else if require_prod_extra {
+        return Err("Micro-asmrefine: required `kpti_prod_run_user` missing in link map".into());
+    } else {
+        (false, 0)
+    };
+
+    let (kpti_isr_common_proved, kpti_isr_common_insns) = if let Some((ki_s, ki_e)) =
+        find_range("kpti_isr_common")
+    {
+        let insns = collect_fn_insns(disasm, ki_s, ki_e);
+        if !require_prod_extra && insns.len() <= 2 {
+            (false, 0)
+        } else {
+            let (xr_s, _) = find_range("__kpti_start")
+                .ok_or("Micro-asmrefine: missing `__kpti_start` for kpti_isr_common")?;
+            let mut isr_stubs: Vec<(&str, Vec<(u64, String, String)>)> = Vec::new();
+            let mut stub_bytes = 0u64;
+            for (&rva, name) in &syms {
+                if name.starts_with("isr_") {
+                    let end_rva = syms
+                        .iter()
+                        .find(|(&nrva, _)| nrva > rva)
+                        .map(|(&nrva, _)| nrva)
+                        .unwrap_or(rva.saturating_add(0x40));
+                    let s_va = base.wrapping_add(rva as u64);
+                    let e_va = base.wrapping_add(end_rva as u64);
+                    isr_stubs.push((name.as_str(), collect_fn_insns(disasm, s_va, e_va)));
+                    stub_bytes += e_va - s_va;
+                }
+            }
+            let min_stubs = if require_prod_extra { 35 } else { 1 };
+            let n = verify_kpti_isr_common_z3(z3_exe, &insns, &isr_stubs, ki_s, xr_s, min_stubs)?;
+            total_proved_fns += 1;
+            total_proved_insns += n;
+            total_proved_bytes += (ki_e - ki_s) + stub_bytes;
+            (true, n)
+        }
+    } else if require_prod_extra {
+        return Err("Micro-asmrefine: required `kpti_isr_common` missing in link map".into());
+    } else {
+        (false, 0)
+    };
+
     if require_prod_extra
         && (!scrub_all_cells_proved
             || !scrub_now_proved
@@ -12194,9 +13279,11 @@ pub fn verify_micro_asmrefine_str(
             || !seal_vtd_dmar_proved
             || !nvme_tables_proved
             || !igpu_slpt_proved
-            || !pci_walk_caps_proved)
+            || !pci_walk_caps_proved
+            || !kpti_prod_run_user_proved
+            || !kpti_isr_common_proved)
     {
-        return Err("Micro-asmrefine PROD: missing required Phase 4/5/6/11B/11C/12C/13B/14B functions".into());
+        return Err("Micro-asmrefine PROD: missing required Phase 4/5/6/11B/11C/12C/13B/14B/Wave3 functions".into());
     }
 
     Ok(MicroAsmRefineReport {
@@ -12269,6 +13356,10 @@ pub fn verify_micro_asmrefine_str(
         igpu_slpt_insns,
         pci_walk_caps_proved,
         pci_walk_caps_insns,
+        kpti_prod_run_user_proved,
+        kpti_prod_run_user_insns,
+        kpti_isr_common_proved,
+        kpti_isr_common_insns,
         total_proved_fns,
         total_proved_insns,
         total_proved_bytes,

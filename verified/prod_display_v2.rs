@@ -346,6 +346,21 @@ impl DisplayGateState {
     ///   - `Dom 4` (`AI Clerk`) and `Dom 6` (`WM`) NEVER admitted to present pixels!
     pub fn admit_ring3_present(&mut self, src_dom: usize, rect: DisplayRect) -> (ok: bool)
         ensures
+            ok <==> (
+                rect_valid_spec(rect, old(self).sw_spec(), old(self).sh_spec())
+                && rect_below_trusted_bar_spec(rect)
+                && (
+                    (old(self).mode_spec() == DisplayMode::Locked
+                        && src_dom == DOM_LOCKART
+                        && old(self).lockart_active_spec()
+                        && !old(self).kdf_in_progress_spec()
+                        && rects_disjoint_spec(rect, old(self).lock_card_spec()))
+                    || (old(self).mode_spec() == DisplayMode::Unlocked
+                        && src_dom == DOM_DISPLAY_SRV
+                        && old(self).session_active_spec()
+                        && old(self).dispsrv_healthy_spec())
+                )
+            ),
             ok ==> (
                 rect_valid_spec(rect, old(self).sw_spec(), old(self).sh_spec())
                 && rect_below_trusted_bar_spec(rect)
@@ -366,6 +381,11 @@ impl DisplayGateState {
                 && old(self).mode_spec() != DisplayMode::KdfBusy
                 && old(self).mode_spec() != DisplayMode::XRay
             ),
+            (final(self).commits_spec() as int) == if ok && old(self).commits_spec() < u64::MAX {
+                old(self).commits_spec() + 1
+            } else {
+                old(self).commits_spec() as int
+            },
             final(self).mode_spec() == old(self).mode_spec(),
             final(self).session_gen_spec() == old(self).session_gen_spec(),
             final(self).wm_pixel_caps_spec() == 0u16,
@@ -399,10 +419,23 @@ impl DisplayGateState {
     /// strictly below `TRUSTED_BAR_H` (`y >= 36`) and strictly outside `lock_card`.
     pub fn route_lockart_pointer(&self, x: u32, y: u32) -> (res: Option<(u32, u32)>)
         ensures
+            res.is_some() <==> (
+                self.mode_spec() == DisplayMode::Locked
+                && self.lockart_active_spec()
+                && !self.kdf_in_progress_spec()
+                && y >= TRUSTED_BAR_H
+                && !point_in_rect_spec(
+                    if x < self.sw_spec() { x } else { (self.sw_spec() - 1) as u32 },
+                    if y < self.sh_spec() { y } else { (self.sh_spec() - 1) as u32 },
+                    self.lock_card_spec(),
+                )
+            ),
             res.is_some() ==> (
                 self.mode_spec() == DisplayMode::Locked
                 && self.lockart_active_spec()
                 && !self.kdf_in_progress_spec()
+                && res.unwrap().0 == (if x < self.sw_spec() { x } else { (self.sw_spec() - 1) as u32 })
+                && res.unwrap().1 == (if y < self.sh_spec() { y } else { (self.sh_spec() - 1) as u32 })
                 && res.unwrap().0 < self.sw_spec()
                 && res.unwrap().1 >= TRUSTED_BAR_H
                 && res.unwrap().1 < self.sh_spec()
@@ -432,6 +465,12 @@ impl DisplayGateState {
     ///   - `Dom 2` (`LockArt`) and `Dom 4` (`AI Clerk`) NEVER receive physical keyboard events!
     pub fn can_deliver_kbd(&self, dst_dom: usize) -> (ok: bool)
         ensures
+            ok <==> (
+                (self.mode_spec() == DisplayMode::Unlocked
+                    && self.session_active_spec()
+                    && (dst_dom == DOM_DISPLAY_GATE || dst_dom == DOM_STUDIO || dst_dom == DOM_WM))
+                || (self.mode_spec() != DisplayMode::Unlocked && dst_dom == DOM_DISPLAY_GATE)
+            ),
             ok ==> (dst_dom != DOM_LOCKART && dst_dom != DOM_AI_CLERK),
             (self.mode_spec() != DisplayMode::Unlocked) ==> (ok <==> (dst_dom == DOM_DISPLAY_GATE)),
     {
@@ -451,6 +490,13 @@ impl DisplayGateState {
     /// Never grants pixel reads, direct scanout, or TrustedBar access.
     pub fn admit_layout_proposal(&self, src_dom: usize, rect: DisplayRect) -> (ok: bool)
         ensures
+            ok <==> (
+                self.mode_spec() == DisplayMode::Unlocked
+                && self.session_active_spec()
+                && (src_dom == DOM_WM || src_dom == DOM_AI_CLERK)
+                && rect_valid_spec(rect, self.sw_spec(), self.sh_spec())
+                && rect_below_trusted_bar_spec(rect)
+            ),
             ok ==> (
                 self.mode_spec() == DisplayMode::Unlocked
                 && self.session_active_spec()
@@ -474,6 +520,7 @@ impl DisplayGateState {
     /// Enters `KdfBusy` quiescence: pauses `Dom 2` (`LockArt`) so KDF runs without Ring-3 noise.
     pub fn begin_kdf(&mut self) -> (ok: bool)
         ensures
+            ok <==> (old(self).mode_spec() == DisplayMode::Locked),
             ok ==> (
                 old(self).mode_spec() == DisplayMode::Locked
                 && final(self).mode_spec() == DisplayMode::KdfBusy
@@ -500,6 +547,11 @@ impl DisplayGateState {
     /// `lockart_gen`, and activates `Session` (`Membrane 0`) + `DisplayServer`.
     pub fn complete_unlock(&mut self, auth_ok: bool) -> (unlocked: bool)
         ensures
+            unlocked <==> (
+                old(self).mode_spec() == DisplayMode::KdfBusy
+                && auth_ok
+                && old(self).lockart_gen_spec() < u64::MAX
+            ),
             unlocked ==> (
                 old(self).mode_spec() == DisplayMode::KdfBusy
                 && auth_ok

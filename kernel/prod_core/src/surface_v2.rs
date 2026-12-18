@@ -781,13 +781,22 @@ fn stage_ws_snapshot(
         return false;
     }
 
+    let zeros = [0u8; 64];
     let mut elens = [0u8; 32];
     let mut r = 0usize;
-    while r < lcnt {
-        let lb = edit.line_bytes(r);
-        let clen = lb.len().min(64);
-        elens[r] = clen as u8;
-        if clen > 0 && !rt.write_prod_mp_cmd(DOM_WORKSPACE, 288 + r * 64, &lb[..clen]) {
+    while r < 32 {
+        let clen = if r < lcnt {
+            let lb = edit.line_bytes(r);
+            let n = lb.len().min(64);
+            elens[r] = n as u8;
+            if n > 0 && !rt.write_prod_mp_cmd(DOM_WORKSPACE, 288 + r * 64, &lb[..n]) {
+                return false;
+            }
+            n
+        } else {
+            0
+        };
+        if clen < 64 && !rt.write_prod_mp_cmd(DOM_WORKSPACE, 288 + r * 64 + clen, &zeros[..64 - clen]) {
             return false;
         }
         r += 1;
@@ -799,12 +808,26 @@ fn stage_ws_snapshot(
     let mut scols = [0u8; 36];
     let mut slens = [0u8; 12];
     let mut li = 0usize;
-    while li < scnt {
-        let sl = &shell_log.lines[li];
-        put_u32(&mut scols, li * 4, sl.color);
-        let n = (sl.len as usize).min(SHELL_LINE_CAP);
-        slens[li] = n as u8;
-        if n > 0 && !rt.write_prod_mp_cmd(DOM_WORKSPACE, 2384 + li * SHELL_LINE_CAP, &sl.buf[..n]) {
+    while li < SHELL_LOG_LINES {
+        let n = if li < scnt {
+            let sl = &shell_log.lines[li];
+            put_u32(&mut scols, li * 4, sl.color);
+            let len = (sl.len as usize).min(SHELL_LINE_CAP);
+            slens[li] = len as u8;
+            if len > 0 && !rt.write_prod_mp_cmd(DOM_WORKSPACE, 2384 + li * SHELL_LINE_CAP, &sl.buf[..len]) {
+                return false;
+            }
+            len
+        } else {
+            0
+        };
+        if n < SHELL_LINE_CAP
+            && !rt.write_prod_mp_cmd(
+                DOM_WORKSPACE,
+                2384 + li * SHELL_LINE_CAP + n,
+                &zeros[..SHELL_LINE_CAP - n],
+            )
+        {
             return false;
         }
         li += 1;

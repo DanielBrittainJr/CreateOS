@@ -148,7 +148,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 132] = [
+const CANARIES: [Canary; 133] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -1062,6 +1062,11 @@ const CANARIES: [Canary; 132] = [
         name: "P18C-N5", krate: "session_v2", deps: SESSION_V2_DEPS, scope: None,
         target: "effective_auth_fails", diagnostic: "postcondition not satisfied", auxiliary: 0,
         edits: &[("effective_auth_fails", "if tpm_clamped > ram_clamped { tpm_clamped } else { ram_clamped }", "ram_clamped")],
+    },
+    Canary {
+        name: "P19A1-N1", krate: "hw_seal_v2", deps: &["boot_guards", "cap_pt", "ptable", "vtd", "vtd_nvme", "vtd_nvme_rw", "pci_seal_v2"], scope: None,
+        target: "compute_nvme_slpt_plan_pure", diagnostic: "postcondition not satisfied", auxiliary: 3,
+        edits: &[("compute_nvme_slpt_plan_pure", "if last >= MAX_NVME_POOL_PHYS {", "if last > MAX_NVME_POOL_PHYS {")],
     },
 ];
 

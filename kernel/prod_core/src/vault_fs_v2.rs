@@ -62,6 +62,16 @@ static VAULT_ENTROPY_INFO: KCell<VaultEntropyInfo> = KCell::new();
 /// In-session monotonic epoch floor (prevents mid-session rollback).
 static VAULT_MIN_EPOCH: KCell<u64> = KCell::new();
 static VAULT_TPM_NV_ACTIVE: KCell<bool> = KCell::new();
+/// Phase 19A.1: tracks a verified twin-superblock `DIR` AEAD fallback so:
+///   1. Subsequent CoW commits advance past `torn_ep` (never reusing the torn epoch number), and
+///   2. Login logs & displays an amber warning (zero silent 1-epoch rollback).
+#[derive(Copy, Clone)]
+struct DirFallbackState {
+    torn_ep: u64,
+    active_ep: u64,
+    warn_pending: bool,
+}
+static VAULT_DIR_FALLBACK: KCell<DirFallbackState> = KCell::new();
 /// One-time screen display slot for a newly minted 56-char Crockford Base32 Paper Recovery Key
 /// (NEVER written to serial; wiped on `clear`, `Super+L`, reboot, or fatal halt!).
 static PENDING_RECOVERY_KEY: KCell<[u8; RECOVERY_KEY_CHARS]> = KCell::new();
@@ -234,6 +244,48 @@ fn vault_floor_raise(epoch: u64) {
     });
 }
 
+fn record_dir_fallback(torn_ep: u64, active_ep: u64) {
+    let should_log = VAULT_DIR_FALLBACK.with(|slot| {
+        let prev = *slot;
+        let same = matches!(prev, Some(st) if st.torn_ep == torn_ep && st.active_ep == active_ep);
+        if !same {
+            *slot = Some(DirFallbackState { torn_ep, active_ep, warn_pending: true });
+            true
+        } else {
+            false
+        }
+    });
+    if should_log {
+        kernel_hal::cpu::log_str("PROD_VAULT_FS: DIR_FALLBACK from_ep=");
+        kernel_hal::cpu::log_dec(torn_ep);
+        kernel_hal::cpu::log_str(" to_ep=");
+        kernel_hal::cpu::log_dec(active_ep);
+        kernel_hal::cpu::log_str("\n");
+    }
+}
+
+fn cow_epoch_base(ep: u64) -> u64 {
+    VAULT_DIR_FALLBACK.with(|slot| match *slot {
+        Some(st) => ep.max(st.torn_ep),
+        None => ep,
+    })
+}
+
+/// Returns `Some((torn_ep, active_ep))` once after a twin-superblock `DIR` fallback so the
+/// unlocked terminal can display a visible warning banner. Retains `torn_ep` until the next
+/// committed CoW epoch clears `VAULT_DIR_FALLBACK`.
+pub fn take_dir_fallback_warning() -> Option<(u64, u64)> {
+    VAULT_DIR_FALLBACK.with(|slot| {
+        if let Some(st) = slot.as_mut() {
+            if st.warn_pending {
+                st.warn_pending = false;
+                return Some((st.torn_ep, st.active_ep));
+            }
+        }
+        None
+    })
+}
+
 fn get_u16_le(buf: &[u8], off: usize) -> u16 {
     let s = &buf[off..off + 2];
     u16::from_le_bytes([s[0], s[1]])
@@ -296,6 +348,52 @@ fn encode_keyslot_aad(vault_id: [u8; 16], slot_idx: u8, slot_kind: u8, legacy_v3
 }
 
 #[inline(never)]
+fn resolve_cur_or_alt_dir(
+    sess: &mut ProdNvmeSession,
+    wall: &LbaWall,
+    k_enc: &[u8; 32],
+    vault_id: &[u8; 16],
+    is_a: bool,
+    dir_buf: &mut [u8; 4096],
+) -> Result<(bool, u8, u64, u64, bool), VaultErr> {
+    let cur_meta = NVME_SB_CUR.with(|slot| match slot.as_ref() {
+        Some(sb) => {
+            let ok = read_and_decrypt_dir_page_raw(sess, wall, sb, k_enc, vault_id, dir_buf);
+            Some((ok, sb.active_data_slot, sb.epoch, sb.auth_ok_tpm_ctr, sb.vault_id))
+        }
+        None => None,
+    });
+    let Some((cur_ok, cur_slot, sb_ep, sb_ctr, sb_vid)) = cur_meta else {
+        return Err(VaultErr { msg: b"SB scratch uninitialized" });
+    };
+    if cur_ok {
+        vault_floor_raise(sb_ep);
+        return Ok((is_a, cur_slot, sb_ep, sb_ctr, false));
+    }
+    // Phase 19A / 19A.1: if newer SB's DIR page failed AEAD (torn power-cut write), try intact
+    // older twin SB (strictly >= min_ep, so TPM2 NV anti-rollback stays enforced), record warning,
+    // and carry forward `max(sb.auth_ok_tpm_ctr, alt_sb.auth_ok_tpm_ctr)` + `torn_ep`.
+    let alt_meta = NVME_SB_ALT.with(|slot| match slot.as_ref() {
+        Some(alt_sb) => {
+            if alt_sb.vault_id == sb_vid
+                && read_and_decrypt_dir_page_raw(sess, wall, alt_sb, k_enc, vault_id, dir_buf)
+            {
+                Some((alt_sb.active_data_slot, alt_sb.epoch, alt_sb.auth_ok_tpm_ctr))
+            } else {
+                None
+            }
+        }
+        None => None,
+    });
+    if let Some((alt_slot, alt_ep, alt_ctr)) = alt_meta {
+        vault_floor_raise(alt_ep);
+        record_dir_fallback(sb_ep.max(alt_ep), alt_ep);
+        return Ok((!is_a, alt_slot, alt_ep, sb_ctr.max(alt_ctr), true));
+    }
+    Err(VaultErr { msg: b"DIR AEAD tag mismatch (disk tampered!)" })
+}
+
+#[inline(never)]
 fn open_active_sb_and_dir(
     sess: &mut ProdNvmeSession,
     wall: &LbaWall,
@@ -306,34 +404,10 @@ fn open_active_sb_and_dir(
 ) -> Result<Option<(bool, u8, u64)>, VaultErr> {
     match read_active_superblock_v4(sess, wall, dir_buf, &sec.k_sb, min_ep) {
         SbV4ReadState::Active { is_a } => {
-            let mut meta = NVME_SB_CUR.with(|slot| match slot.as_ref() {
-                Some(sb) => {
-                    if read_and_decrypt_dir_page_v3(sess, wall, sb, sec, dir_buf) {
-                        vault_floor_raise(sb.epoch);
-                        Ok((is_a, sb.active_data_slot, sb.epoch))
-                    } else {
-                        Err(VaultErr { msg: b"DIR AEAD tag mismatch (disk tampered!)" })
-                    }
-                }
-                None => Err(VaultErr { msg: b"SB scratch uninitialized" }),
-            });
-            // Phase 19A: if newer SB's DIR page failed AEAD (torn power-cut write), try intact older twin SB!
-            if meta.is_err() {
-                meta = NVME_SB_ALT.with(|slot| match slot.as_ref() {
-                    Some(alt_sb) => {
-                        if read_and_decrypt_dir_page_v3(sess, wall, alt_sb, sec, dir_buf) {
-                            vault_floor_raise(alt_sb.epoch);
-                            Ok((!is_a, alt_sb.active_data_slot, alt_sb.epoch))
-                        } else {
-                            Err(VaultErr { msg: b"DIR AEAD tag mismatch (disk tampered!)" })
-                        }
-                    }
-                    None => Err(VaultErr { msg: b"DIR AEAD tag mismatch (disk tampered!)" }),
-                });
-            }
+            let res = resolve_cur_or_alt_dir(sess, wall, &sec.k_enc, &sec.vault_id, is_a, dir_buf);
             NVME_SB_CUR.with(|s| explicit_zero_and_clflush_option(s));
             NVME_SB_ALT.with(|s| explicit_zero_and_clflush_option(s));
-            meta.map(Some)
+            res.map(|(sel_a, dslot, ep, _, _)| Some((sel_a, dslot, ep)))
         }
         SbV4ReadState::Unformatted => {
             if allow_unformatted {
@@ -648,6 +722,9 @@ pub fn scrub_vault_session_secrets() {
     PENDING_RECOVERY_KEY.with(|slot| {
         explicit_zero_and_clflush_option(slot);
     });
+    VAULT_DIR_FALLBACK.with(|slot| {
+        explicit_zero_and_clflush_option(slot);
+    });
     let mut discard = vault_next_rand16(0xEE, 0x5055_5247_454C_4F43);
     explicit_zero_slice(&mut discard);
     VAULT_ENTROPY_POOL.with(|pool| {
@@ -663,6 +740,7 @@ pub fn fatal_scrub_vault_secrets() {
     VAULT_ENTROPY_POOL.fatal_zero_raw();
     PROD_VAULT_LIST.fatal_zero_raw();
     PENDING_RECOVERY_KEY.fatal_zero_raw();
+    VAULT_DIR_FALLBACK.fatal_zero_raw();
 }
 
 /// Returns whether the currently unlocked vault session was authenticated via an on-disk `KSL3`
@@ -817,16 +895,20 @@ fn commit_dir_and_sb_v3(
         hal_scrub_stack_below();
     }
     vault_floor_raise(plan.new_epoch);
+    VAULT_DIR_FALLBACK.with(|slot| {
+        explicit_zero_and_clflush_option(slot);
+    });
     sec.from_disk_keyslot = true;
     Ok(())
 }
 
 #[inline(never)]
-fn read_and_decrypt_dir_page_v3(
+fn read_and_decrypt_dir_page_raw(
     sess: &mut ProdNvmeSession,
     wall: &LbaWall,
     sb: &VaultSuperblockV4,
-    sec: &VaultSessionSecrets,
+    k_enc: &[u8; 32],
+    vault_id: &[u8; 16],
     page: &mut [u8; 4096],
 ) -> bool {
     let Some(dir_lba) = compute_dir_slot_lba(wall, sb.active_data_slot) else {
@@ -837,21 +919,21 @@ fn read_and_decrypt_dir_page_v3(
         explicit_zero_slice(page);
         return false;
     }
-    if !decrypt_page_siv(
-        sec,
-        VAULT_ROLE_DIR,
-        sb.active_data_slot,
-        sb.epoch,
-        dir_lba,
-        sb.active_data_slot as u32,
-        &sb.dir_siv,
-        &sb.dir_tag,
-        page,
-    ) {
-        explicit_zero_slice(page);
-        return false;
-    }
-    if !has_magic_ver(page, VFS_DIR_MAGIC, VFS_DIR_VERSION) {
+    let aad = encode_vault_aad_v3(&VaultAadV3 {
+        version: 3,
+        vault_id: *vault_id,
+        role: VAULT_ROLE_DIR,
+        bank: sb.active_data_slot,
+        epoch: sb.epoch,
+        lba: dir_lba,
+        slot_id: sb.active_data_slot as u32,
+        payload_len: 4096,
+    });
+    let mut k_page = derive_page_key_from_siv_v3(k_enc, &sb.dir_siv);
+    let ok = vault_aead_open_ct(&k_page, &ZERO_NONCE, &aad, page, &sb.dir_tag);
+    explicit_zero_slice(&mut k_page);
+    hal_scrub_stack_below();
+    if !ok || !has_magic_ver(page, VFS_DIR_MAGIC, VFS_DIR_VERSION) {
         explicit_zero_slice(page);
         return false;
     }
@@ -1234,43 +1316,52 @@ fn unlock_or_enroll_vault_inner(
             explicit_zero_slice(&mut mk);
 
             let min_ep = vault_floor_get();
-            let sb_auth = rt.with_prod_nvme_session(|sess| -> bool {
-                let Some(wall) = mint_session_lba_wall(sess) else {
-                    return false;
-                };
+            let sb_res = rt.with_prod_nvme_session(|sess| -> Option<(u64, u64, bool)> {
+                let wall = mint_session_lba_wall(sess)?;
                 NVME_READ_BUF.with(|buf| {
                     explicit_zero_slice(buf);
-                    let ok = matches!(
-                        read_active_superblock_v4(sess, &wall, buf, &k_sb, min_ep),
-                        SbV4ReadState::Active { .. }
-                    );
+                    let picked = match read_active_superblock_v4(sess, &wall, buf, &k_sb, min_ep) {
+                        SbV4ReadState::Active { is_a } => {
+                            resolve_cur_or_alt_dir(sess, &wall, &k_enc, &vault_id, is_a, buf)
+                                .ok()
+                                .map(|(_, _, ep, max_ctr, used_alt)| (ep, max_ctr, used_alt))
+                        }
+                        _ => None,
+                    };
                     zero_flush(buf);
-                    ok
+                    picked
                 })
             });
-            let out = match sb_auth {
-                Some((Some(true), true)) => NVME_SB_CUR.with(|s| match s.as_ref() {
-                    Some(sb) => {
-                        vault_floor_raise(sb.epoch);
-                        PROD_VAULT_SECRETS.with(|slot| {
-                            *slot = Some(VaultSessionSecrets {
-                                k_syn,
-                                k_enc,
-                                k_sb,
-                                vault_id: sb.vault_id,
-                                auth_ok_tpm_ctr: auth_ok_tpm_ctr.max(sb.auth_ok_tpm_ctr),
-                                slots: sb.slots,
-                                unlocked_slot: slot_idx,
-                                from_disk_keyslot: true,
+            let out = match sb_res {
+                Some((Some(Some((ep, max_ctr, used_alt))), true)) => {
+                    let install = |sb_opt: Option<&VaultSuperblockV4>| match sb_opt {
+                        Some(sb) => {
+                            PROD_VAULT_SECRETS.with(|slot| {
+                                *slot = Some(VaultSessionSecrets {
+                                    k_syn,
+                                    k_enc,
+                                    k_sb,
+                                    vault_id: sb.vault_id,
+                                    auth_ok_tpm_ctr: auth_ok_tpm_ctr.max(max_ctr),
+                                    slots: sb.slots,
+                                    unlocked_slot: slot_idx,
+                                    from_disk_keyslot: true,
+                                });
                             });
-                        });
-                        VaultUnlockResult::UnlockedFromKeyslot { epoch: sb.epoch, slot_idx }
+                            VaultUnlockResult::UnlockedFromKeyslot { epoch: ep, slot_idx }
+                        }
+                        None => VaultUnlockResult::UnlockedVaultCorrupt,
+                    };
+                    if used_alt {
+                        NVME_SB_ALT.with(|s| install(s.as_ref()))
+                    } else {
+                        NVME_SB_CUR.with(|s| install(s.as_ref()))
                     }
-                    None => VaultUnlockResult::UnlockedVaultCorrupt,
-                }),
+                }
                 _ => VaultUnlockResult::UnlockedVaultCorrupt,
             };
-            NVME_SB_CUR.with(|s| explicit_zero_option(s));
+            NVME_SB_CUR.with(|s| explicit_zero_and_clflush_option(s));
+            NVME_SB_ALT.with(|s| explicit_zero_and_clflush_option(s));
             explicit_zero_slice(&mut k_syn);
             explicit_zero_slice(&mut k_enc);
             explicit_zero_slice(&mut k_sb);
@@ -1340,7 +1431,7 @@ fn exec_vault_nvme_op(rt: &ProdRuntime, req: VaultNvmeReq<'_>) -> Result<VaultNv
                                 let Some((is_a, dslot, ep)) = open_active_sb_and_dir(sess, &wall, sec, dir_buf, min_ep, false)? else {
                                     return Err(VaultErr { msg: b"vault empty (save first)" });
                                 };
-                                let Some(plan) = next_cow_plan_v4(Some((is_a, dslot, ep)), &wall) else {
+                                let Some(plan) = next_cow_plan_v4(Some((is_a, dslot, cow_epoch_base(ep))), &wall) else {
                                     return Err(VaultErr { msg: b"CoW plan rejected" });
                                 };
                                 let old_slot = sec.slots[slot_idx];
@@ -1352,7 +1443,8 @@ fn exec_vault_nvme_op(rt: &ProdRuntime, req: VaultNvmeReq<'_>) -> Result<VaultNv
                                 Ok(VaultNvmeOut::Epoch(plan.new_epoch))
                             })(),
                             VaultNvmeReq::Save { name, edit } => (|| -> Result<VaultNvmeOut, VaultErr> {
-                                let active_opt = open_active_sb_and_dir(sess, &wall, sec, dir_buf, min_ep, true)?;
+                                let active_opt = open_active_sb_and_dir(sess, &wall, sec, dir_buf, min_ep, true)?
+                                    .map(|(is_a, dslot, ep)| (is_a, dslot, cow_epoch_base(ep)));
                                 let Some(plan) = next_cow_plan_v4(active_opt, &wall) else {
                                     return Err(VaultErr { msg: b"CoW commit plan rejected by LbaWall" });
                                 };
@@ -1469,7 +1561,7 @@ fn exec_vault_nvme_op(rt: &ProdRuntime, req: VaultNvmeReq<'_>) -> Result<VaultNv
                                 let Some(slot_idx) = find_dir_entry(dir_buf, name) else {
                                     return Err(VaultErr { msg: b"file not found in vault" });
                                 };
-                                let Some(plan) = next_cow_plan_v4(Some((is_a, dslot, ep)), &wall) else {
+                                let Some(plan) = next_cow_plan_v4(Some((is_a, dslot, cow_epoch_base(ep))), &wall) else {
                                     return Err(VaultErr { msg: b"CoW commit plan rejected by LbaWall" });
                                 };
                                 let base = VFS_DIR_HEADER_BYTES + slot_idx * VFS_DIR_ENTRY_STRIDE;

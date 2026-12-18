@@ -250,18 +250,23 @@ pub(crate) unsafe fn collect_and_exit_boot(
     let mut boot_wall_valid = false;
     if !st._rt.is_null() {
         let rt_svcs = &*(st._rt as *const RuntimeServices);
-        let mut et = EfiTime {
-            year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0,
-            _pad1: 0, nanosecond: 0, timezone: 0, daylight: 0, _pad2: 0,
-        };
-        if (rt_svcs.get_time)(&mut et, ptr::null_mut()) == 0
-            && et.hour < 24 && et.minute < 60 && et.second < 60
+        if rt_svcs.hdr.signature == u64::from_le_bytes(*b"RUNTSERV")
+            && rt_svcs.hdr.header_size >= 32
+            && (rt_svcs.get_time as usize) != 0
         {
-            boot_wall_sec = (et.hour as u32)
-                .wrapping_mul(3600)
-                .wrapping_add((et.minute as u32).wrapping_mul(60))
-                .wrapping_add(et.second as u32);
-            boot_wall_valid = true;
+            let mut et = EfiTime {
+                year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0,
+                _pad1: 0, nanosecond: 0, timezone: 0, daylight: 0, _pad2: 0,
+            };
+            if (rt_svcs.get_time)(&mut et, ptr::null_mut()) == 0
+                && et.hour < 24 && et.minute < 60 && et.second < 60
+            {
+                boot_wall_sec = (et.hour as u32)
+                    .wrapping_mul(3600)
+                    .wrapping_add((et.minute as u32).wrapping_mul(60))
+                    .wrapping_add(et.second as u32);
+                boot_wall_valid = true;
+            }
         }
     }
 
@@ -718,20 +723,20 @@ pub(crate) unsafe fn find_acpi_info_into(st: &SystemTable, info: &mut AcpiInfo) 
     }
     let rsdp_len_raw = r_u32(rsdp, 20) as usize;
     if rsdp_len_raw < 36 || rsdp_len_raw > 256 {
-        fatal_halt("FATAL: ACPI RSDP v2 checksum/length invalid\n");
+        fatal_halt("FATAL: ACPI RSDP invalid\n");
     }
     let rsdp_slice = core::slice::from_raw_parts(rsdp, rsdp_len_raw);
     let Some(xsdt_addr) = validate_rsdp_v2(rsdp_slice) else {
-        fatal_halt("FATAL: ACPI RSDP v1/v2 checksum or revision invalid\n");
+        fatal_halt("FATAL: ACPI RSDP invalid\n");
     };
     let xsdt = xsdt_addr as *const u8;
     let len = r_u32(xsdt, 4) as usize;
     if len < 36 || len > 65536 {
-        fatal_halt("FATAL: ACPI XSDT checksum/length invalid\n");
+        fatal_halt("FATAL: ACPI XSDT invalid\n");
     }
     let xsdt_slice = core::slice::from_raw_parts(xsdt, len);
     if !acpi_checksum_valid(xsdt_slice, len) {
-        fatal_halt("FATAL: ACPI XSDT checksum/length invalid\n");
+        fatal_halt("FATAL: ACPI XSDT invalid\n");
     }
     let cnt = len.wrapping_sub(36) >> 3;
     let mut dmar_tables_seen = 0u32;
@@ -756,11 +761,11 @@ pub(crate) unsafe fn find_acpi_info_into(st: &SystemTable, info: &mut AcpiInfo) 
         if sig == u32::from_le_bytes(*b"DMAR") {
             dmar_tables_seen = dmar_tables_seen.wrapping_add(1);
             if dmar_tables_seen > 1 {
-                fatal_halt("FATAL: ACPI XSDT declared duplicate DMAR tables\n");
+                fatal_halt("FATAL: ACPI duplicate table\n");
             }
             let dmar = &mut *ptr::addr_of_mut!(DMAR_PARSE_SCRATCH);
             if !parse_dmar_table_into(s, dmar) {
-                fatal_halt("FATAL: ACPI DMAR table verification failed\n");
+                fatal_halt("FATAL: ACPI table invalid\n");
             }
             info.has_dmar = true;
             info.dmar_total_drhds = dmar.total_drhds;
@@ -790,10 +795,10 @@ pub(crate) unsafe fn find_acpi_info_into(st: &SystemTable, info: &mut AcpiInfo) 
         } else if sig == u32::from_le_bytes(*b"MCFG") {
             mcfg_tables_seen = mcfg_tables_seen.wrapping_add(1);
             if mcfg_tables_seen > 1 {
-                fatal_halt("FATAL: ACPI XSDT declared duplicate MCFG tables\n");
+                fatal_halt("FATAL: ACPI duplicate table\n");
             }
             let Some(mcfg) = parse_mcfg_table(s) else {
-                fatal_halt("FATAL: ACPI MCFG table verification failed\n");
+                fatal_halt("FATAL: ACPI table invalid\n");
             };
             info.has_mcfg = true;
             if mcfg.has_alloc {
@@ -805,10 +810,10 @@ pub(crate) unsafe fn find_acpi_info_into(st: &SystemTable, info: &mut AcpiInfo) 
         } else if sig == u32::from_le_bytes(*b"APIC") {
             madt_tables_seen = madt_tables_seen.wrapping_add(1);
             if madt_tables_seen > 1 {
-                fatal_halt("FATAL: ACPI XSDT declared duplicate MADT tables\n");
+                fatal_halt("FATAL: ACPI duplicate table\n");
             }
             let Some(madt) = parse_madt_table(s) else {
-                fatal_halt("FATAL: ACPI MADT table verification failed\n");
+                fatal_halt("FATAL: ACPI table invalid\n");
             };
             info.has_pcat_pic = madt.has_pcat_pic;
             info.ioapic_base = madt.ioapic_base;

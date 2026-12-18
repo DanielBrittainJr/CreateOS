@@ -203,13 +203,10 @@ pub(crate) unsafe fn lapic_set_deadline(
     lapic_hz: u64,
 ) {
     if timer_mode == TimerMode::TscDeadline {
-        if target != 0 && !is_x2apic {
+        if !is_x2apic {
             mfence();
         }
         wrmsr(0x6E0, target);
-        if target == 0 && !is_x2apic {
-            mfence();
-        }
     } else if target == 0 {
         lapic_write(0x380, 0);
     } else {

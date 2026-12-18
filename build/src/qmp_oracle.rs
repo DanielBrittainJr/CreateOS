@@ -5143,3 +5143,287 @@ pub fn run_prod_phase6_interactive_oracle(
         hw_seals_ok,
     })
 }
+
+pub struct ProdTornDirReport {
+    pub recovery_epoch: u64,
+    pub next_commit_epoch: u64,
+    pub dual_corrupt_rejected: bool,
+    pub r3_pfs_max: usize,
+}
+
+/// Phase 19A.1 Independent Host Oracle `#27` (Torn-`DIR` Twin-Superblock Recovery & Fail-Closed):
+/// Starts from Oracle #26's clean `epoch=1` (`SB_A`, `DIR_0`) Vault image and proves in 3 real QEMU NVMe boots:
+///   1. Second `save` creates `epoch=2` (`SB_B`, `DIR_1`).
+///   2. Corrupting `DIR_1` on disk triggers `DIR_FALLBACK from_ep=2 to_ep=1`, keeps `ls` & `load` working,
+///      and the next `save` advances directly to `epoch=3` (`slot=1`, never reusing torn `epoch=2`).
+///   3. Corrupting BOTH `DIR_0` and `DIR_1` on disk fails closed (`AUTH_REJECT fails=1`, zero `DIR_FALLBACK`).
+pub fn run_prod_torn_dir_recovery_oracle(
+    lock: &ToolLock,
+    out_dir: &Path,
+    prod_efi: &Path,
+) -> Result<ProdTornDirReport, String> {
+    const VAULT_START_BYTE: usize = 40_960 * 512;
+    const VAULT_END_BYTE: usize = 65_496 * 512;
+    const DIR0_BYTE_OFF: usize = (40_960 + 16) * 512;
+    const DIR1_BYTE_OFF: usize = (40_960 + 24) * 512;
+
+    let esp_dir = out_dir.join("esp-prod-phase6-session");
+    let esp_boot = esp_dir.join("EFI").join("BOOT");
+    fs::create_dir_all(&esp_boot).map_err(|e| e.to_string())?;
+    fs::copy(prod_efi, esp_boot.join("BOOTX64.EFI"))
+        .map_err(|e| format!("Oracle #27 copy prod EFI: {e}"))?;
+    fs::write(esp_boot.join("session.cfg"), b"")
+        .map_err(|e| format!("Oracle #27 write session.cfg: {e}"))?;
+
+    let src_ep1 = out_dir.join("prod-phase8d-vault.raw");
+    let base_ep2 = out_dir.join("prod-torn-dir-base.raw");
+    let one_torn = out_dir.join("prod-torn-dir-one.raw");
+    let both_torn = out_dir.join("prod-torn-dir-both.raw");
+    let ep1_bytes = fs::read(&src_ep1).map_err(|e| format!("Oracle #27 read Oracle #26 image: {e}"))?;
+    let hash_outside = |d: &[u8]| -> [u8; 32] {
+        let mut h = crate::sha256::Sha256::new();
+        h.update(&d[..VAULT_START_BYTE]);
+        h.update(&d[VAULT_END_BYTE..]);
+        h.finalize()
+    };
+    let outside_sha_ref = hash_outside(&ep1_bytes);
+    fs::write(&base_ep2, &ep1_bytes).map_err(|e| format!("Oracle #27 seed base_ep2: {e}"))?;
+
+    let run_boot = |tag: &str, raw_path: &Path, expect_unlock: bool, cmds: &[(&str, &str)]| -> Result<(String, usize), String> {
+        let serial_log = out_dir.join(format!("qemu-prod-oracle27-{tag}.log"));
+        let int_log = out_dir.join(format!("qemu-prod-oracle27-{tag}.int.log"));
+        let _ = fs::remove_file(&serial_log);
+        let _ = fs::remove_file(&int_log);
+        let port = allocate_ephemeral_port()?;
+        let qmp_arg = format!("tcp:127.0.0.1:{port},server=on,wait=off");
+        let mut child = Command::new(&lock.qemu_exe()?.path)
+            .args([
+                "-machine", "q35,kernel-irqchip=split",
+                "-device", "intel-iommu,aw-bits=48",
+                "-cpu", "max,phys-bits=36",
+                "-m", "256M",
+                "-drive", &format!("if=pflash,format=raw,readonly=on,file={}", lock.ovmf_fd()?.path.display()),
+                "-drive", &format!("format=raw,file=fat:rw:{}", esp_dir.display()),
+                "-drive", &format!("id=nvme0,if=none,format=raw,file={}", raw_path.display()),
+                "-device", "nvme,drive=nvme0,serial=VAULTSESS,bus=pcie.0,addr=0x04",
+                "-serial", &format!("file:{}", serial_log.display()),
+                "-vga", "none",
+                "-device", "VGA,edid=on,xres=1920,yres=1200",
+                "-display", "none",
+                "-no-reboot",
+                "-no-shutdown",
+                "-d", "int",
+                "-D", &int_log.to_string_lossy(),
+                "-qmp", &qmp_arg,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Oracle #27 [{tag}] spawn QEMU: {e}"))?;
+
+        let start = Instant::now();
+        let mut stream_opt: Option<TcpStream> = None;
+        while start.elapsed() < Duration::from_secs(5) {
+            if let Ok(s) = TcpStream::connect_timeout(
+                &format!("127.0.0.1:{port}").parse().unwrap(),
+                Duration::from_millis(200),
+            ) {
+                stream_opt = Some(s);
+                break;
+            }
+            if let Ok(Some(st)) = child.try_wait() {
+                return Err(format!("Oracle #27 [{tag}] QEMU exited early (status={st})"));
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        let mut writer = match stream_opt {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Oracle #27 [{tag}] QMP connect timeout"));
+            }
+        };
+        let _ = writer.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut reader = BufReader::new(writer.try_clone().map_err(|e| e.to_string())?);
+        let mut line = String::new();
+        let mut shutdown_ok = false;
+
+        let res = (|| -> Result<(), String> {
+            reader.read_line(&mut line).map_err(|e| format!("Oracle #27 [{tag}] greeting: {e}"))?;
+            writer.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").map_err(|e| e.to_string())?;
+            line.clear();
+            reader.read_line(&mut line).map_err(|e| format!("Oracle #27 [{tag}] cap ack: {e}"))?;
+            let wait_serial = |needle: &str, max_wait: Duration| -> Result<String, String> {
+                let t0 = Instant::now();
+                while t0.elapsed() < max_wait {
+                    let txt = fs::read_to_string(&serial_log).unwrap_or_default();
+                    if txt.contains("FATAL") || txt.contains("PANIC") {
+                        return Err(format!("Oracle #27 [{tag}] FATAL/PANIC waiting `{needle}`:\n{txt}"));
+                    }
+                    if txt.contains(needle) {
+                        return Ok(txt);
+                    }
+                    thread::sleep(Duration::from_millis(35));
+                }
+                let txt = fs::read_to_string(&serial_log).unwrap_or_default();
+                Err(format!("Oracle #27 [{tag}] timeout waiting `{needle}`:\n{txt}"))
+            };
+            let send_type = |w: &mut TcpStream, r: &mut BufReader<TcpStream>, word: &str| -> Result<(), String> {
+                for ch in word.bytes() {
+                    let k = match ch {
+                        b' ' => "spc",
+                        b'\n' => "ret",
+                        b'a'..=b'z' => {
+                            let s = std::str::from_utf8(std::slice::from_ref(&ch)).unwrap_or("a");
+                            qmp_hmp(w, r, &format!("sendkey {s} 20"))?;
+                            thread::sleep(Duration::from_millis(55));
+                            continue;
+                        }
+                        _ => return Err(format!("Oracle #27 [{tag}] unsupported char {ch}")),
+                    };
+                    qmp_hmp(w, r, &format!("sendkey {k} 20"))?;
+                    thread::sleep(Duration::from_millis(55));
+                }
+                Ok(())
+            };
+
+            let _ = wait_serial("PROD_SESSION: LOGIN_READY gen=2", Duration::from_secs(30))?;
+            send_type(&mut writer, &mut reader, "createos\n")?;
+            if expect_unlock {
+                let _ = wait_serial("PROD_SESSION: UNLOCKED gen=3 keyslot=1 ep=", Duration::from_secs(90))?;
+            } else {
+                let _ = wait_serial("PROD_SESSION: AUTH_REJECT fails=1", Duration::from_secs(90))?;
+            }
+            for (typed, wait_for) in cmds {
+                send_type(&mut writer, &mut reader, typed)?;
+                let _ = wait_serial(wait_for, Duration::from_secs(20))?;
+            }
+            writer
+                .write_all(b"{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"sendkey ctrl-alt-delete 40\"}}\n")
+                .map_err(|e| format!("Oracle #27 [{tag}] sendkey ctrl-alt-delete: {e}"))?;
+            let sd_t0 = Instant::now();
+            while sd_t0.elapsed() < Duration::from_secs(15) {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if line.contains("\"event\": \"SHUTDOWN\"") || line.contains("\"event\":\"SHUTDOWN\"") {
+                            shutdown_ok = line.contains("guest-shutdown");
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if !shutdown_ok {
+                return Err(format!("Oracle #27 [{tag}] missing guest-shutdown"));
+            }
+            Ok(())
+        })();
+
+        if shutdown_ok {
+            let _ = writer.write_all(b"{\"execute\":\"quit\"}\n");
+            let _ = writer.flush();
+            let _ = writer.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut ack = String::new();
+            let _ = reader.read_line(&mut ack);
+        } else {
+            let _ = child.kill();
+        }
+        drop(reader);
+        drop(writer);
+        let mut clean_exit = false;
+        let mut exit_code: Option<i32> = None;
+        let ws = Instant::now();
+        while ws.elapsed() < Duration::from_secs(10) {
+            if let Ok(Some(st)) = child.try_wait() {
+                exit_code = st.code();
+                clean_exit = exit_code == Some(0);
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        if !clean_exit {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let serial = fs::read_to_string(&serial_log).unwrap_or_default();
+        if let Err(e) = res {
+            return Err(format!("{e}\n{serial}"));
+        }
+        let has_fatal = serial.contains("FATAL");
+        let has_panic = serial.contains("PANIC");
+        if !clean_exit || has_fatal || has_panic {
+            return Err(format!(
+                "Oracle #27 [{tag}] exit_code={exit_code:?} clean_exit={clean_exit} has_fatal={has_fatal} has_panic={has_panic}\n{serial}"
+            ));
+        }
+        let int_txt = fs::read_to_string(&int_log).unwrap_or_default();
+        let exceptions = parse_tcg_int_log(&int_txt)?;
+        let r0_faults = exceptions.iter().filter(|e| e.cpl == 0 && e.vec < 32).count();
+        let r3_pfs = exceptions.iter().filter(|e| e.cpl == 3 && e.vec == 14).count();
+        if r0_faults != 0 || r3_pfs != 5 {
+            return Err(format!("Oracle #27 [{tag}] TCG counts bad: r0_faults={r0_faults} r3_pfs={r3_pfs}\n{serial}"));
+        }
+        let after = fs::read(raw_path).map_err(|e| format!("Oracle #27 [{tag}] read disk_after: {e}"))?;
+        if after.len() != ep1_bytes.len() || hash_outside(&after) != outside_sha_ref {
+            return Err(format!("Oracle #27 [{tag}] ANTI-BRICK VIOLATION outside [40960..=65495]"));
+        }
+        Ok((serial, r3_pfs))
+    };
+
+    // Sub-boot 1: create epoch=2 (SB_B, DIR_1) while preserving epoch=1 (SB_A, DIR_0).
+    let (s1, pf1) = run_boot(
+        "ep2",
+        &base_ep2,
+        true,
+        &[("save\n", "PROD_VAULT_FS: SAVE OK name=engine.block epoch=2 slot=1 lines=16 ")],
+    )?;
+    if !s1.contains("PROD_SESSION: UNLOCKED gen=3 keyslot=1 ep=1") {
+        return Err(format!("Oracle #27 [ep2] unexpected unlock epoch:\n{s1}"));
+    }
+
+    // Sub-boot 2 (Case A): corrupt DIR_1 (epoch=2), prove fallback to epoch=1, ls/load intact, save -> epoch=3!
+    let mut one_bytes = fs::read(&base_ep2).map_err(|e| e.to_string())?;
+    one_bytes[DIR1_BYTE_OFF + 0x100] ^= 0xFF;
+    fs::write(&one_torn, &one_bytes).map_err(|e| e.to_string())?;
+    let (s2, pf2) = run_boot(
+        "one-torn",
+        &one_torn,
+        true,
+        &[
+            ("ls\n", "PROD_VAULT_FS: LS OK epoch=1 files=1"),
+            ("load\n", "PROD_VAULT_FS: LOAD OK name=engine.block epoch=1 slot=0 lines=16 "),
+            ("save\n", "PROD_VAULT_FS: SAVE OK name=engine.block epoch=3 slot=1 lines=16 "),
+        ],
+    )?;
+    for m in [
+        "PROD_VAULT_FS: DIR_FALLBACK from_ep=2 to_ep=1",
+        "PROD_SESSION: UNLOCKED gen=3 keyslot=1 ep=1",
+        "PROD_VAULT_FS: SAVE OK name=engine.block epoch=3 slot=1 lines=16 ",
+    ] {
+        if !s2.contains(m) {
+            return Err(format!("Oracle #27 [one-torn] missing `{m}`:\n{s2}"));
+        }
+    }
+
+    // Sub-boot 3 (Case B): corrupt BOTH DIR_0 and DIR_1, prove fail-closed (no fallback, no unlock!).
+    let mut both_bytes = fs::read(&base_ep2).map_err(|e| e.to_string())?;
+    both_bytes[DIR0_BYTE_OFF + 0x100] ^= 0xFF;
+    both_bytes[DIR1_BYTE_OFF + 0x100] ^= 0xFF;
+    fs::write(&both_torn, &both_bytes).map_err(|e| e.to_string())?;
+    let (s3, pf3) = run_boot("both-torn", &both_torn, false, &[])?;
+    if s3.contains("DIR_FALLBACK") || s3.contains("PROD_SESSION: UNLOCKED gen=3") {
+        return Err(format!("Oracle #27 [both-torn] FAIL-OPEN VIOLATION:\n{s3}"));
+    }
+
+    Ok(ProdTornDirReport {
+        recovery_epoch: 1,
+        next_commit_epoch: 3,
+        dual_corrupt_rejected: true,
+        r3_pfs_max: pf1.max(pf2).max(pf3),
+    })
+}

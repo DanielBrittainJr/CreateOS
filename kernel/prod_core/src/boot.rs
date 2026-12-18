@@ -3003,6 +3003,13 @@ fn run_prod_interactive_session(rt: &ProdRuntime, trep: &kernel_hal::tpm2::Tpm2A
                                     PROD_SHELL_LOG.with(|lslot| {
                                         if let Some(sl) = lslot.as_mut() {
                                             sl.seed_welcome();
+                                            if let Some((from_ep, to_ep)) = crate::vault_fs_v2::take_dir_fallback_warning() {
+                                                let mut wbuf = [0u8; 48];
+                                                let mut pbuf = [0u8; 48];
+                                                let wlen = crate::surface_v2::build_pill_u64(b"WARN  torn DIR ep=", from_ep, b" -> ep=", &mut wbuf);
+                                                let plen = crate::surface_v2::build_pill_u64(&wbuf[..wlen], to_ep, b"", &mut pbuf);
+                                                sl.push(crate::surface_v2::COL_AMBER, &pbuf[..plen]);
+                                            }
                                         }
                                     });
                                     paint_ws_region_gated(rt, &sess, trep, &ctx, WorkPaintRegion::Full);

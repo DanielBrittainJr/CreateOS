@@ -517,7 +517,7 @@ pub open spec fn spec_nvme_slpt_plan_valid(
         && n_slabs <= 64usize
         && (!asymmetric_rw || n_slabs >= 2usize)
         && (levels == 3u8 || levels == 4u8)
-        && (base as int) + (n_slabs as int) * (PAGE_SIZE_2M as int) <= (MAX_NVME_POOL_PHYS as int)
+        && (base as int) + (n_slabs as int) * (PAGE_SIZE_2M as int) < (MAX_NVME_POOL_PHYS as int)
         && ((((base + (n_slabs as u64) * PAGE_SIZE_2M) as u64) >> 30) - (base >> 30)) <= 1
 }
 
@@ -538,7 +538,7 @@ pub fn compute_nvme_slpt_plan_pure(
                 && p.stop_g == (p.last >> 30)
                 && p.start_g <= p.stop_g
                 && p.stop_g <= p.start_g + 1u64
-                && p.stop_g <= 36u64
+                && p.stop_g <= 35u64
                 && p.base_pd_idx < 512u64
                 && (p.levels == 3u8 || p.levels == 4u8)
         },
@@ -557,7 +557,7 @@ pub fn compute_nvme_slpt_plan_pure(
         Some(v) => v,
         None => return None,
     };
-    if last > MAX_NVME_POOL_PHYS {
+    if last >= MAX_NVME_POOL_PHYS {
         return None;
     }
     let start_g = base >> 30;
@@ -565,8 +565,8 @@ pub fn compute_nvme_slpt_plan_pure(
     proof {
         assert(start_g <= stop_g) by (bit_vector)
             requires base <= last, start_g == base >> 30, stop_g == last >> 30;
-        assert(stop_g <= 36u64) by (bit_vector)
-            requires last <= MAX_NVME_POOL_PHYS, stop_g == last >> 30;
+        assert(stop_g <= 35u64) by (bit_vector)
+            requires last < MAX_NVME_POOL_PHYS, stop_g == last >> 30;
     }
     if stop_g - start_g > 1u64 {
         return None;

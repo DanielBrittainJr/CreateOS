@@ -1438,10 +1438,13 @@ impl ProdRuntime {
 
     #[inline(always)]
     pub fn copy_prod_mp_out_u32(&self, dom: usize, u32_off: usize, dst: &mut [u32]) -> usize {
+        let Some(byte_off) = u32_off.checked_mul(4) else {
+            return 0;
+        };
         unsafe {
             crate::prod_kpti::copy_prod_mp_out_raw(
                 dom,
-                u32_off.wrapping_mul(4),
+                byte_off,
                 dst.as_mut_ptr() as *mut u8,
                 dst.len().wrapping_mul(4),
             ) >> 2

@@ -3397,6 +3397,28 @@ fn run_pipeline_inner(
             sess26.kstack_hwm,
             sess26.session_kstack_hwm
         );
+        // Host Oracle #27: Phase 19A.1 Torn-DIR Twin-Superblock Recovery + Dual-Corrupt Fail-Closed!
+        let td27_res = qmp_oracle::run_prod_torn_dir_recovery_oracle(
+            lock,
+            &out_dir,
+            &prod_efi_out,
+        );
+        metrics.qemu_runs += 3;
+        let prod_same_27 = sha256_file_bytes(&prod_efi_out).map_err(|e| e.to_string())? == prod_efi_sha;
+        let td27_ok = td27_res.is_ok() && prod_same_27;
+        run_gated(&mut prod_gate, td27_ok)?;
+        let td27 = td27_res.map_err(|e| format!("FAIL [Prod Phase 19A.1 Host Oracle #27 Torn-DIR Recovery]: {e}"))?;
+        if !prod_same_27 {
+            return Err("Prod Phase 19A.1 Oracle #27 release image drift".into());
+        }
+        println!(
+            "PASS [Host Oracle #27 — PROD Phase 19A.1 Torn-DIR Recovery] sha256={} fallback_ep={} next_commit_ep={} dual_corrupt_rejected={} r3_pfs={}.",
+            prod_efi_hex,
+            td27.recovery_epoch,
+            td27.next_commit_epoch,
+            td27.dual_corrupt_rejected,
+            td27.r3_pfs_max
+        );
     } else {
         println!("=== [5/6] QEMU Host-Oracle Suite Skipped (--no-qemu) ===");
     }
@@ -3440,7 +3462,7 @@ fn run_pipeline_inner(
         &sha256_file_bytes(&prod_efi_out).map_err(|e| format!("final prod hash failed: {e}"))?,
     );
     let required_extra = if run_qemu { 14 } else { 5 };
-    let required_prod = if run_qemu { 11 } else { 6 };
+    let required_prod = if run_qemu { 12 } else { 6 };
     let extra_ok = supplemental.slot_count() == required_extra
         && can_publish(&source_gate, source_key, 1, &supplemental, final_efi_key, 1);
     let prod_ok = prod_gate.slot_count() == required_prod

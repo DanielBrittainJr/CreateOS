@@ -1350,7 +1350,7 @@ fn run_pipeline_inner(
         ("cost_gate", root.join("build").join("verified").join("cost_gate.rs"), floor("build/cost_gate")?),
         ("ecs_graph", root.join("build").join("verified").join("ecs_graph.rs"), floor("build/ecs_graph")?),
     ];
-    let os_verified_crates: [OsCrate; 70] = [
+    let os_verified_crates: [OsCrate; 71] = [
         ("boot_guards", root.join("verified").join("boot_guards.rs"), floor("boot_guards")?, &[]),
         ("ptable", root.join("verified").join("ptable.rs"), floor("ptable")?, &[]),
         ("slots", root.join("verified").join("slots.rs"), floor("slots")?, &[]),
@@ -1375,6 +1375,7 @@ fn run_pipeline_inner(
         ("argon2id_mem", root.join("verified/argon2id_mem.rs"), floor("argon2id_mem")?, &[]),
         ("tpm2_aem", root.join("verified/tpm2_aem.rs"), floor("tpm2_aem")?, &[]),
         ("lba_wall", root.join("verified/lba_wall.rs"), floor("lba_wall")?, &[]),
+        ("vault_fs_v5", root.join("verified/vault_fs_v5.rs"), floor("vault_fs_v5")?, &[]),
         ("block_rewrite_v2", root.join("verified/block_rewrite_v2.rs"), floor("block_rewrite_v2")?, RW2_DEPS),
         ("system_isolation_v1", root.join("verified/system_isolation_v1.rs"), floor("system_isolation_v1")?, SYS_V1_DEPS),
         ("beat_pub_v2", root.join("verified/beat_pub_v2.rs"), floor("beat_pub_v2")?, PUB_V2_DEPS),
@@ -3867,6 +3868,7 @@ fn run_seed_check_inner(
         "argon2id_mem" => (root.join("verified/argon2id_mem.rs"), &[], floor("argon2id_mem")?),
         "tpm2_aem" => (root.join("verified/tpm2_aem.rs"), &[], floor("tpm2_aem")?),
         "lba_wall" => (root.join("verified/lba_wall.rs"), &[], floor("lba_wall")?),
+        "vault_fs_v5" => (root.join("verified/vault_fs_v5.rs"), &[], floor("vault_fs_v5")?),
         "vtd_nvme_rw" => (root.join("verified/vtd_nvme_rw.rs"), &["vtd", "huge_pool"], floor("vtd_nvme_rw")?),
         "nvme_rw_walled" => (root.join("verified/nvme_rw_walled.rs"), &["lba_wall", "vtd_nvme_rw", "aead_chacha20", "sha256"], floor("nvme_rw_walled")?),
         "prod_display_v2" => (root.join("verified/prod_display_v2.rs"), &["nuc_policy_v2"], floor("prod_display_v2")?),
@@ -4108,7 +4110,7 @@ fn run_verify_step(lock: &ToolLock, root: &Path, args: &[String]) -> Result<(), 
     ) = std::thread::scope(|s| {
         let h_seed = s.spawn(move || {
             let snap = match crate_name {
-                "block_ir" | "block_ir_v1" | "build/release_gate" | "build/release_gate_v2" | "huge_pool" | "nuc_policy_v2" | "aead_chacha20" | "argon2id_mem" | "tpm2_aem" | "lba_wall" | "boot_parse_v2" | "pci_seal_v2" | "hw_seal_v2" | "app_foundation_v1" => None,
+                "block_ir" | "block_ir_v1" | "build/release_gate" | "build/release_gate_v2" | "huge_pool" | "nuc_policy_v2" | "aead_chacha20" | "argon2id_mem" | "tpm2_aem" | "lba_wall" | "vault_fs_v5" | "boot_parse_v2" | "pci_seal_v2" | "hw_seal_v2" | "app_foundation_v1" => None,
                 "cfnt_cov" | "ui_view_proj" | "aux_ps2" | "auth_fsm" | "membrane_cap" | "noninterference_lock" | "shadow_fb" | "term_dirty" | "term_fb" | "airlock_pack" | "nvme_ro" | "vtd_nvme" | "vtd_nvme_rw" | "nvme_rw_walled" | "prod_display_v2" | "sys_theorem_v2" | "session_v2" | "app_edit_v1" | "system_isolation_v2" | "v1l_cache_audit_v2" | "block_emit_v2_ops" | "block_ir_v3" | "block_emit_v3_isa" | "block_emit_v3_ops" | "block_emit_v3_ctrl" | "block_emit_v3_sem" | "nuc_cspace_v2" | "nuc_vspace_v2" | "nuc_ipc_sched_v2" | "nuc_init_v2" | "nuc_syscall_v2" | "nuc_if_v2" => Some(seed_w3_rx.recv().map_err(|_| "Wave3 proof inputs unavailable")?),
                 _ if needs_wave2 => Some(seed_w2_rx.recv().map_err(|_| "Wave2 proof inputs unavailable")?),
                 _ => Some(seed_rx.recv().map_err(|_| "Base12 proof inputs unavailable")?),

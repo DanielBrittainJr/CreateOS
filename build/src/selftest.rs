@@ -148,7 +148,7 @@ struct Canary {
     edits: &'static [Patch],
 }
 
-const CANARIES: [Canary; 133] = [
+const CANARIES: [Canary; 136] = [
     Canary {
         name: "M1",
         krate: "block_emit_v1",
@@ -1067,6 +1067,21 @@ const CANARIES: [Canary; 133] = [
         name: "P19A1-N1", krate: "hw_seal_v2", deps: &["boot_guards", "cap_pt", "ptable", "vtd", "vtd_nvme", "vtd_nvme_rw", "pci_seal_v2"], scope: None,
         target: "compute_nvme_slpt_plan_pure", diagnostic: "postcondition not satisfied", auxiliary: 3,
         edits: &[("compute_nvme_slpt_plan_pure", "if last >= MAX_NVME_POOL_PHYS {", "if last > MAX_NVME_POOL_PHYS {")],
+    },
+    Canary {
+        name: "P19B-N1", krate: "vault_fs_v5", deps: &[], scope: None,
+        target: "compute_layout_v5", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("compute_layout_v5", "if total_blocks < V5_MIN_VAULT_BLOCKS {", "if total_blocks < 1u64 {")],
+    },
+    Canary {
+        name: "P19B-N2", krate: "vault_fs_v5", deps: &[], scope: None,
+        target: "next_cow_commit_v5", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("next_cow_commit_v5", "let m0 = if active_ep >= torn_ep { active_ep } else { torn_ep };", "let m0 = active_ep;")],
+    },
+    Canary {
+        name: "P19B-N3", krate: "vault_fs_v5", deps: &[], scope: None,
+        target: "crypto_shred_lock_v5", diagnostic: "postcondition not satisfied", auxiliary: 0,
+        edits: &[("crypto_shred_lock_v5", "plaintext_bytes: 0u64,", "plaintext_bytes: st.plaintext_bytes,")],
     },
 ];
 

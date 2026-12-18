@@ -1082,6 +1082,11 @@ fn build_prod_kernel(
         "r3_workspace", "dom7", "workspace_entry", "r3_workspace_blob", "WORKSPACE_R3_BUNDLE",
         13, 2, 64,
     )?;
+    let (_r3_vaultfs_blob_rlib, _r3_vfs_rep) = build_r3_bundle(
+        lock, root, out_dir, cache_dir, metrics,
+        "r3_vaultfs", "dom8", "vaultfs_entry", "r3_vaultfs_blob", "VAULTFS_R3_BUNDLE",
+        2, 2, 2,
+    )?;
 
     let prod_core_dir = root.join("kernel").join("prod_core").join("src");
     let prod_core_root = prod_core_dir.join("lib.rs");

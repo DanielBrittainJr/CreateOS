@@ -717,6 +717,14 @@ pub fn run_workspace_r3_boot_probe(rt: &ProdRuntime) -> Option<(u32, u64, u64)> 
 }
 
 #[inline(never)]
+fn write_cmd_padded(rt: &ProdRuntime, off: usize, data: &[u8], cap: usize) -> bool {
+    let mut tmp = [0u8; 64];
+    let n = data.len().min(cap).min(64);
+    tmp[..n].copy_from_slice(&data[..n]);
+    rt.write_prod_mp_cmd(DOM_WORKSPACE, off, &tmp[..cap.min(64)])
+}
+
+#[inline(never)]
 fn stage_ws_snapshot(
     rt: &ProdRuntime,
     lay: PaneLayout,
@@ -781,22 +789,12 @@ fn stage_ws_snapshot(
         return false;
     }
 
-    let zeros = [0u8; 64];
     let mut elens = [0u8; 32];
     let mut r = 0usize;
     while r < 32 {
-        let clen = if r < lcnt {
-            let lb = edit.line_bytes(r);
-            let n = lb.len().min(64);
-            elens[r] = n as u8;
-            if n > 0 && !rt.write_prod_mp_cmd(DOM_WORKSPACE, 288 + r * 64, &lb[..n]) {
-                return false;
-            }
-            n
-        } else {
-            0
-        };
-        if clen < 64 && !rt.write_prod_mp_cmd(DOM_WORKSPACE, 288 + r * 64 + clen, &zeros[..64 - clen]) {
+        let lb: &[u8] = if r < lcnt { edit.line_bytes(r) } else { &[] };
+        elens[r] = lb.len().min(64) as u8;
+        if !write_cmd_padded(rt, 288 + r * 64, lb, 64) {
             return false;
         }
         r += 1;
@@ -809,25 +807,16 @@ fn stage_ws_snapshot(
     let mut slens = [0u8; 12];
     let mut li = 0usize;
     while li < SHELL_LOG_LINES {
-        let n = if li < scnt {
+        let txt: &[u8] = if li < scnt {
             let sl = &shell_log.lines[li];
             put_u32(&mut scols, li * 4, sl.color);
             let len = (sl.len as usize).min(SHELL_LINE_CAP);
             slens[li] = len as u8;
-            if len > 0 && !rt.write_prod_mp_cmd(DOM_WORKSPACE, 2384 + li * SHELL_LINE_CAP, &sl.buf[..len]) {
-                return false;
-            }
-            len
+            &sl.buf[..len]
         } else {
-            0
+            &[]
         };
-        if n < SHELL_LINE_CAP
-            && !rt.write_prod_mp_cmd(
-                DOM_WORKSPACE,
-                2384 + li * SHELL_LINE_CAP + n,
-                &zeros[..SHELL_LINE_CAP - n],
-            )
-        {
+        if !write_cmd_padded(rt, 2384 + li * SHELL_LINE_CAP, txt, SHELL_LINE_CAP) {
             return false;
         }
         li += 1;

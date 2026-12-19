@@ -1896,6 +1896,14 @@ fn run_pipeline_inner(
 
     // Join and gate every producer in a wave before exposing its imports.
     let mut prove_wave = |entries: &[OsCrate]| -> Result<Vec<(String, usize)>, String> {
+        let wave_names: std::collections::BTreeSet<&str> = entries.iter().map(|(c, _, _, _)| *c).collect();
+        for (cname, _, _, deps) in entries {
+            for dep in *deps {
+                if wave_names.contains(*dep) {
+                    return Err(format!("prove_wave ordering bug: `{cname}` depends on same-wave crate `{dep}`"));
+                }
+            }
+        }
         let mut counts = Vec::with_capacity(entries.len());
         let results: Vec<(&str, Result<crate::runner::VerusRunResult, String>)> = std::thread::scope(|s| {
             let mut hs = Vec::with_capacity(entries.len());
@@ -1979,27 +1987,27 @@ fn run_pipeline_inner(
     };
 
     verified_counts.extend(prove_wave(&os_verified_crates[13..18])?);
-    // Grant geometry + nuc_policy_v2 + 4 Phase-2 0-dep roots (aead, argon2id, tpm2, lba_wall).
-    verified_counts.extend(prove_wave(&os_verified_crates[18..24])?);
+    // Grant geometry + nuc_policy_v2 + 5 Phase-2 0-dep roots (aead, argon2id, tpm2, lba_wall, vault_fs_v5).
+    verified_counts.extend(prove_wave(&os_verified_crates[18..25])?);
     if let Some(tx) = snapshots.as_ref().and_then(|s| s.wave2.as_ref()) {
         publish_snapshot("Wave2", &os_ver_out, verified_counts.clone(), &[], std::slice::from_ref(tx), session_start)?;
     }
-    verified_counts.extend(prove_wave(&os_verified_crates[24..30])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[25..31])?);
     // Cache, audit, v3_isa, and nuc_cspace_v2 run in parallel.
-    verified_counts.extend(prove_wave(&os_verified_crates[30..34])?);
-    verified_counts.extend(prove_wave(&os_verified_crates[34..37])?);
-    verified_counts.extend(prove_wave(&os_verified_crates[37..40])?);
-    verified_counts.extend(prove_wave(&os_verified_crates[40..43])?);
-    verified_counts.extend(prove_wave(&os_verified_crates[43..46])?);
-    verified_counts.extend(prove_wave(&os_verified_crates[46..50])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[31..35])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[35..38])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[38..41])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[41..44])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[44..47])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[47..51])?);
     // Publish grid, tracker, all 7 Phase-1 nuc_*_v2 + 6 Phase-2 + Phase-3 prod_display_v2 + Phase-4 boot_parse_v2 + Phase-5 pci_seal_v2 + sys_theorem_v2 + Phase-6 hw_seal_v2 + auth_fsm in Wave3 before Suite 9c & seed-check!
-    verified_counts.extend(prove_wave(&os_verified_crates[50..52])?);
-    verified_counts.extend(prove_wave(&os_verified_crates[52..59])?);
-    verified_counts.extend(prove_wave(&os_verified_crates[59..61])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[51..53])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[53..60])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[60..62])?);
     if let Some(tx) = &snapshots {
         publish_snapshot("Wave3", &os_ver_out, verified_counts.clone(), &[], &tx.wave3, session_start)?;
     }
-    verified_counts.extend(prove_wave(&os_verified_crates[61..])?);
+    verified_counts.extend(prove_wave(&os_verified_crates[62..])?);
     if let Some(tx) = snapshots {
         publish_snapshot("Base14", &os_ver_out, verified_counts, &[], &[tx.witness], session_start)?;
     }

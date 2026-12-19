@@ -1676,71 +1676,69 @@ pub fn vault_remove_file(
     }
 }
 
+#[inline(never)]
+fn vfs_r3_exec(
+    rt: &ProdRuntime,
+    regs: &mut kernel_hal::prod_kpti::ProdDomainRegs,
+    cmd: &[u8; 96],
+) -> bool {
+    if !rt.write_prod_mp_cmd(8, 0, cmd) {
+        return false;
+    }
+    rt.run_prod_domain(regs);
+    true
+}
+
 /// Phase 19B-3 Boot-A live probe for unprivileged Ring-3 `Dom 8 (VaultFS v5 Engine)`:
 /// Verifies `>= 64 MiB` twin-SB layout (`31 GiB` USB), anti-rollback commit skipping torn
 /// `epoch=2`, `O(1)` `Super+L` crypto-shred keeping ciphertext warm, and hardware `U_RO` `#PF 14/7`.
 #[inline(never)]
 pub fn run_vaultfs_r3_boot_probe(rt: &ProdRuntime) {
     const DOM_VAULTFS: usize = 8;
-    const VEC_SYSCALL: u64 = 0x80;
-    const VEC_PF: u64 = 14;
     const RO_CR2: u64 = hw_seal_v2::R3_MP_BASE_VA + ((hw_seal_v2::R3_MP_CMD_SLOT as u64) << 12);
-
     let mut regs = kernel_hal::prod_kpti::ProdDomainRegs::zeroed();
-    if !rt.stage_prod_domain_mp(DOM_VAULTFS, &r3_vaultfs_blob::VAULTFS_R3_BUNDLE, &mut regs) {
-        kernel_hal::cpu::halt_with_fatal("FATAL: Phase 19B-3 Dom 8 stage failed\n");
-    }
+    let mut ok = rt.stage_prod_domain_mp(DOM_VAULTFS, &r3_vaultfs_blob::VAULTFS_R3_BUNDLE, &mut regs);
 
+    // Compact `[op, flags, total_blks, slot, act_ep, torn_ep, tpm_ctr, cap, ct, dirty, pt, gen]`
+    let mut words = [0u64; 12];
     let mut cmd = [0u8; 96];
     let mut out = [0u32; 32];
-
-    // 1. OP_LAYOUT_INIT (31 GiB Lexar USB = 8,126,464 * 4 KiB blocks -> sep == 64 MiB)
-    cmd[0..4].copy_from_slice(&0u32.to_le_bytes());
-    cmd[8..16].copy_from_slice(&8_126_464u64.to_le_bytes());
-    let ok1 = rt.write_prod_mp_cmd(DOM_VAULTFS, 0, &cmd) && {
-        rt.run_prod_domain(&mut regs);
-        regs.trap_vec() == VEC_SYSCALL && regs.rax() == 0 && regs.rdi() == 0 && regs.rsi() == 67_108_864
+    let pack = |w: &[u64; 12], c: &mut [u8; 96]| {
+        let mut i = 0usize;
+        while i < 12 {
+            c[i * 8..i * 8 + 8].copy_from_slice(&w[i].to_le_bytes());
+            i += 1;
+        }
     };
 
-    // 2. OP_NEXT_COW_COMMIT (active_ep=1, torn_ep=2, tpm_nv_ctr=1 -> new_epoch=3, never reuses 2!)
-    cmd[0..4].copy_from_slice(&1u32.to_le_bytes());
-    cmd[16] = 0;
-    cmd[24..32].copy_from_slice(&1u64.to_le_bytes());
-    cmd[32..40].copy_from_slice(&2u64.to_le_bytes());
-    cmd[40..48].copy_from_slice(&1u64.to_le_bytes());
-    let ok2 = ok1 && rt.write_prod_mp_cmd(DOM_VAULTFS, 0, &cmd) && {
-        rt.run_prod_domain(&mut regs);
-        regs.trap_vec() == VEC_SYSCALL && regs.rax() == 0 && regs.rdi() == 0 && regs.rsi() == 3
-    };
+    // 1. OP_LAYOUT_INIT (31 GiB USB = 8,126,464 * 4 KiB -> 64 MiB sep)
+    words[1] = 8_126_464;
+    pack(&words, &mut cmd);
+    ok = ok && vfs_r3_exec(rt, &mut regs, &cmd)
+        && regs.trap_vec() == 0x80 && regs.rax() == 0 && regs.rdi() == 0 && regs.rsi() == 67_108_864;
+
+    // 2. OP_NEXT_COW_COMMIT (act_ep=1, torn_ep=2, tpm_ctr=1 -> new_ep=3)
+    words[0] = 1; words[3] = 1; words[4] = 2; words[5] = 1;
+    pack(&words, &mut cmd);
+    ok = ok && vfs_r3_exec(rt, &mut regs, &cmd)
+        && regs.trap_vec() == 0x80 && regs.rax() == 0 && regs.rdi() == 0 && regs.rsi() == 3;
 
     // 3. OP_CRYPTO_SHRED_LOCK (cap=1024, ct=512, dirty=8, pt=4096, gen=1 -> gen=2, pt=0, ct=512, live=0)
-    cmd[0..4].copy_from_slice(&7u32.to_le_bytes());
-    cmd[4..8].copy_from_slice(&1u32.to_le_bytes());
-    cmd[48..56].copy_from_slice(&1024u64.to_le_bytes());
-    cmd[56..64].copy_from_slice(&512u64.to_le_bytes());
-    cmd[64..72].copy_from_slice(&8u64.to_le_bytes());
-    cmd[72..80].copy_from_slice(&4096u64.to_le_bytes());
-    cmd[80..88].copy_from_slice(&1u64.to_le_bytes());
-    let ok3 = ok2 && rt.write_prod_mp_cmd(DOM_VAULTFS, 0, &cmd) && {
-        rt.run_prod_domain(&mut regs);
-        regs.trap_vec() == VEC_SYSCALL
-            && regs.rax() == 0
-            && regs.rdi() == 0
-            && regs.rsi() == 2
-            && rt.copy_prod_mp_out_u32(DOM_VAULTFS, 0, &mut out) == 32
-            && (out[14] & 0x00FF_0000) == 0 // key_live byte @ offset 58 == 0
-            && out[24] == 512 && out[25] == 0 // ct_blocks == 512 kept warm
-            && out[28] == 0 && out[29] == 0 // plaintext_bytes == 0
-    };
+    words = [7 | (1u64 << 32), 0, 0, 0, 0, 0, 1024, 512, 8, 4096, 1, 0];
+    pack(&words, &mut cmd);
+    ok = ok && vfs_r3_exec(rt, &mut regs, &cmd)
+        && regs.trap_vec() == 0x80 && regs.rax() == 0 && regs.rdi() == 0 && regs.rsi() == 2
+        && rt.copy_prod_mp_out_u32(DOM_VAULTFS, 0, &mut out) == 32
+        && (out[14] & 0x00FF_0000) == 0 && out[24] == 512 && out[25] == 0
+        && out[28] == 0 && out[29] == 0;
 
     // 4. Hardware U_RO fault probe (`CMD_PROBE_RO_FAULT = 8` -> `#PF vec=14 err=7`)
-    let pf_cmd = 8u32.to_le_bytes();
-    let ok4 = ok3 && rt.write_prod_mp_cmd(DOM_VAULTFS, 0, &pf_cmd) && {
-        rt.run_prod_domain(&mut regs);
-        regs.trap_vec() == VEC_PF && regs.trap_err() == 7 && regs.trap_cr2() == RO_CR2
-    };
+    words = [8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    pack(&words, &mut cmd);
+    ok = ok && vfs_r3_exec(rt, &mut regs, &cmd)
+        && regs.trap_vec() == 14 && regs.trap_err() == 7 && regs.trap_cr2() == RO_CR2;
 
-    if !ok4 || !rt.scrub_prod_mp_domain(DOM_VAULTFS) {
+    if !ok || !rt.scrub_prod_mp_domain(DOM_VAULTFS) {
         kernel_hal::cpu::halt_with_fatal("FATAL: Phase 19B-3 Dom 8 VaultFS v5 probe failed\n");
     }
     kernel_hal::cpu::log_str("PROD_R3_VFS: OK dom=8 sep=67108864 next_ep=3 shred_pt=0 ro_pf=14/7\n");

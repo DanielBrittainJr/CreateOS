@@ -852,6 +852,9 @@ fn commit_dir_and_sb_v3(
     dir_page: &mut [u8; 4096],
     sb_page: &mut [u8; 4096],
 ) -> Result<(), VaultErr> {
+    if !vfs_r3_gate_cow_commit(rt, wall, plan) {
+        return Err(VaultErr { msg: b"Dom 8 VaultFS CoW gate rejected" });
+    }
     let Some((dir_siv, dir_tag)) = encrypt_page_siv(
         sec,
         VAULT_ROLE_DIR,
@@ -1677,6 +1680,49 @@ pub fn vault_remove_file(
 }
 
 #[inline(never)]
+fn vfs_r3_pack(words: &[u64; 12], cmd: &mut [u8; 96]) {
+    let mut i = 0usize;
+    while i < 12 {
+        cmd[i * 8..i * 8 + 8].copy_from_slice(&words[i].to_le_bytes());
+        i += 1;
+    }
+}
+
+#[inline(never)]
+fn vfs_r3_gate_cow_commit(
+    rt: &ProdRuntime,
+    wall: &LbaWall,
+    plan: &nvme_rw_walled::CowCommitPlan,
+) -> bool {
+    const DOM_VAULTFS: usize = 8;
+    const V5_MIN_BLKS: u64 = 65_536;
+    let raw_blks = (wall.last_lba() - wall.first_lba() + 1) / (plan.nlb_per_4k as u64).max(1);
+    let total_blks = if raw_blks >= V5_MIN_BLKS { raw_blks } else { V5_MIN_BLKS };
+    let prev_ep = plan.new_epoch.saturating_sub(1);
+    let mut regs = kernel_hal::prod_kpti::ProdDomainRegs::zeroed();
+    if !rt.stage_prod_domain_mp(DOM_VAULTFS, &r3_vaultfs_blob::VAULTFS_R3_BUNDLE, &mut regs) {
+        return false;
+    }
+    let words: [u64; 12] = [1, total_blks, 0, prev_ep, 0, prev_ep, 0, 0, 0, 0, 0, 0];
+    let mut cmd = [0u8; 96];
+    vfs_r3_pack(&words, &mut cmd);
+    let ok = vfs_r3_exec(rt, &mut regs, &cmd)
+        && regs.trap_vec() == 0x80
+        && regs.rax() == 0
+        && regs.rdi() == 0
+        && regs.rsi() == plan.new_epoch;
+    let scrubbed = rt.scrub_prod_mp_domain(DOM_VAULTFS);
+    if ok && scrubbed {
+        kernel_hal::cpu::log_str("PROD_R3_VFS_COMMIT: OK dom=8 ep=");
+        kernel_hal::cpu::log_dec(plan.new_epoch);
+        kernel_hal::cpu::log_str("\n");
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(never)]
 fn vfs_r3_exec(
     rt: &ProdRuntime,
     regs: &mut kernel_hal::prod_kpti::ProdDomainRegs,
@@ -1703,29 +1749,22 @@ pub fn run_vaultfs_r3_boot_probe(rt: &ProdRuntime) {
     let mut words = [0u64; 12];
     let mut cmd = [0u8; 96];
     let mut out = [0u32; 32];
-    let pack = |w: &[u64; 12], c: &mut [u8; 96]| {
-        let mut i = 0usize;
-        while i < 12 {
-            c[i * 8..i * 8 + 8].copy_from_slice(&w[i].to_le_bytes());
-            i += 1;
-        }
-    };
 
     // 1. OP_LAYOUT_INIT (31 GiB USB = 8,126,464 * 4 KiB -> 64 MiB sep)
     words[1] = 8_126_464;
-    pack(&words, &mut cmd);
+    vfs_r3_pack(&words, &mut cmd);
     ok = ok && vfs_r3_exec(rt, &mut regs, &cmd)
         && regs.trap_vec() == 0x80 && regs.rax() == 0 && regs.rdi() == 0 && regs.rsi() == 67_108_864;
 
     // 2. OP_NEXT_COW_COMMIT (act_ep=1, torn_ep=2, tpm_ctr=1 -> new_ep=3)
     words[0] = 1; words[3] = 1; words[4] = 2; words[5] = 1;
-    pack(&words, &mut cmd);
+    vfs_r3_pack(&words, &mut cmd);
     ok = ok && vfs_r3_exec(rt, &mut regs, &cmd)
         && regs.trap_vec() == 0x80 && regs.rax() == 0 && regs.rdi() == 0 && regs.rsi() == 3;
 
     // 3. OP_CRYPTO_SHRED_LOCK (cap=1024, ct=512, dirty=8, pt=4096, gen=1 -> gen=2, pt=0, ct=512, live=0)
     words = [7 | (1u64 << 32), 0, 0, 0, 0, 0, 1024, 512, 8, 4096, 1, 0];
-    pack(&words, &mut cmd);
+    vfs_r3_pack(&words, &mut cmd);
     ok = ok && vfs_r3_exec(rt, &mut regs, &cmd)
         && regs.trap_vec() == 0x80 && regs.rax() == 0 && regs.rdi() == 0 && regs.rsi() == 2
         && rt.copy_prod_mp_out_u32(DOM_VAULTFS, 0, &mut out) == 32
@@ -1734,7 +1773,7 @@ pub fn run_vaultfs_r3_boot_probe(rt: &ProdRuntime) {
 
     // 4. Hardware U_RO fault probe (`CMD_PROBE_RO_FAULT = 8` -> `#PF vec=14 err=7`)
     words = [8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    pack(&words, &mut cmd);
+    vfs_r3_pack(&words, &mut cmd);
     ok = ok && vfs_r3_exec(rt, &mut regs, &cmd)
         && regs.trap_vec() == 14 && regs.trap_err() == 7 && regs.trap_cr2() == RO_CR2;
 

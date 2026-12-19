@@ -515,6 +515,24 @@ fn r3_u64_or(rt: &ProdRuntime, dom: usize, off: usize, def: u64) -> u64 {
 }
 
 #[inline(never)]
+fn r3_expect(rt: &ProdRuntime, dom: usize, checks: &[(usize, u64)]) -> bool {
+    for &(off, exp) in checks {
+        if rt.read_prod_frame_u64(dom, 2, off) != Some(exp) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(never)]
+fn log_kvs(pairs: &[(&str, u64)]) {
+    for &(k, v) in pairs {
+        log_kv(k, v);
+    }
+    log_str("\n");
+}
+
+#[inline(never)]
 fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
     init_prod_nucleus_state();
     populate_prod_nucleus_manifests();
@@ -537,9 +555,10 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
 
     // --- 1. Ring-3 Factotum (`Dom 1`) Authorized `SYS_DEV_IO` + Crypto/TPM2/LBA-Wall/CoW Suite ---
     let (sc1, v1, _, _) = run_prod_dom_slot(rt, 1, 6);
-    let d1_dev_ok = r3_u64_or(rt, 1, 0, 0);
-    let d1_dev_target = r3_u64_or(rt, 1, 8, 0);
-    must(v1 == VEC_SYSCALL && sc1 == 2 && d1_dev_ok == 1 && d1_dev_target == 1, "FATAL: Phase 2 Dom 1 Factotum Ring-3 SYS_DEV_IO failed\n");
+    must(
+        v1 == VEC_SYSCALL && sc1 == 2 && r3_expect(rt, 1, &[(0, 1), (8, 1)]),
+        "FATAL: Phase 2 Dom 1 Factotum Ring-3 SYS_DEV_IO failed\n",
+    );
 
     let vrep = run_prod_vault_probe();
     must(
@@ -569,14 +588,16 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
         && ((trep.aem_verified && trep.status == AemStatus::HardwareTpm2Sealed && trep.nv_counter > 0)
             || (!trep.aem_verified && trep.status == AemStatus::HardwareTpm2PolicyMismatch));
     must(wire_encoders_ok && policy_fail_zeroed && rollback_blocked && (degraded_honest || hw_honest), "FATAL: Phase 2 TPM2 CRB AEM probe failed\n");
-    log_kv("PROD_TPM2_AEM: OK acpi=", trep.acpi_present as u64);
-    log_kv(" degraded_no_tpm=", (trep.status == AemStatus::DegradedNoTpm) as u64);
-    log_kv(" aem_verified=", trep.aem_verified as u64);
-    log_kv(" wire=1 policy_zero=1 rollback_blk=1 crb_valid=", trep.crb_method_valid as u64);
-    log_kv(" crb_ready=", trep.crb_ready as u64);
-    log_kv(" pcr_ok=", trep.pcr_read_ok as u64);
-    log_kv(" crb_stage=", trep.crb_fail_stage as u64);
-    log_kv_ln(" nv_ctr=", trep.nv_counter);
+    log_kvs(&[
+        ("PROD_TPM2_AEM: OK acpi=", trep.acpi_present as u64),
+        (" degraded_no_tpm=", (trep.status == AemStatus::DegradedNoTpm) as u64),
+        (" aem_verified=", trep.aem_verified as u64),
+        (" wire=1 policy_zero=1 rollback_blk=1 crb_valid=", trep.crb_method_valid as u64),
+        (" crb_ready=", trep.crb_ready as u64),
+        (" pcr_ok=", trep.pcr_read_ok as u64),
+        (" crb_stage=", trep.crb_fail_stage as u64),
+        (" nv_ctr=", trep.nv_counter),
+    ]);
 
     let (slab_pa, slab_bytes) = rt.argon2_slab_info();
     must(slab_pa != 0 && slab_bytes >= kernel_hal::secret::ARGON2_64MIB_BYTES, "FATAL: Phase 16B physical 64 MiB Argon2id slab missing\n");
@@ -639,38 +660,26 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
 
     // --- 2. Dom 3 (`Studio`) Quantum 1 -> IPC to Dom 4 (`AI Clerk`) + Layout IPC to Dom 6 (`WM`) ---
     let (sc3a, v3a, _, _) = run_prod_dom_slot(rt, 3, 8);
-    let d3_send_ai = r3_u64_or(rt, 3, 32, 0);
-    let d3_send_wm = r3_u64_or(rt, 3, 40, 0);
-    must(v3a == VEC_SYSCALL && sc3a == 3 && d3_send_ai == 1 && d3_send_wm == 1, "FATAL: Phase 2 Dom 3 Quantum 1 IPC send failed\n");
+    must(
+        v3a == VEC_SYSCALL && sc3a == 3 && r3_expect(rt, 3, &[(32, 1), (40, 1)]),
+        "FATAL: Phase 2 Dom 3 Quantum 1 IPC send failed\n",
+    );
 
     // --- 3. Dom 4 (`AI Clerk`): XSAVE zero-leak, IPC recv, forbidden `SYS_DEV_IO` denied! ---
     let (sc4a, v4a, _, _) = run_prod_dom_slot(rt, 4, 8);
-    let d4_xmm_lo = r3_u64_or(rt, 4, 0, 1);
-    let d4_xmm_hi = r3_u64_or(rt, 4, 8, 1);
-    let d4_ipc_ok = r3_u64_or(rt, 4, 16, 0);
-    let d4_ipc_sender = r3_u64_or(rt, 4, 24, 0);
-    let d4_ipc_tag = r3_u64_or(rt, 4, 32, 0);
-    let d4_ipc_word = r3_u64_or(rt, 4, 40, 0);
-    let d4_dev_io = r3_u64_or(rt, 4, 48, 1);
     must(
         v4a == VEC_SYSCALL
             && sc4a == 3
-            && d4_xmm_lo == 0
-            && d4_xmm_hi == 0
-            && d4_ipc_ok == 1
-            && d4_ipc_sender == 3
-            && d4_ipc_tag == IPC_TAG
-            && d4_ipc_word == IPC_WORD
-            && d4_dev_io == 0,
+            && r3_expect(
+                rt,
+                4,
+                &[(0, 0), (8, 0), (16, 1), (24, 3), (32, IPC_TAG), (40, IPC_WORD), (48, 0)],
+            ),
         "FATAL: Phase 2 Dom 4 XSAVE / IPC / AI SYS_DEV_IO deny failed\n",
     );
 
     // --- 4. Dom 6 (`WM` — Zero-Pixel-Read!): Layout metadata IPC recv + 0 pixel mappings in CR3! ---
     let (sc6, v6, _, _) = run_prod_dom_slot(rt, 6, 6);
-    let d6_ipc_ok = r3_u64_or(rt, 6, 0, 0);
-    let d6_sender = r3_u64_or(rt, 6, 8, 0);
-    let d6_tag = r3_u64_or(rt, 6, 16, 0);
-    let d6_rect = r3_u64_or(rt, 6, 24, 0);
     let wm_zero_px = rt.verify_prod_dom_zero_pixel_mappings(6);
     let ai_zero_px = rt.verify_prod_dom_zero_pixel_mappings(4);
     // Negative control: hardware flip to WM (dom 6) or AI Clerk (dom 4) MUST fail closed!
@@ -679,10 +688,7 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
     must(
         v6 == VEC_SYSCALL
             && sc6 == 2
-            && d6_ipc_ok == 1
-            && d6_sender == 3
-            && d6_tag == WM_LAYOUT_TAG
-            && d6_rect == WM_LAYOUT_RECT
+            && r3_expect(rt, 6, &[(0, 1), (8, 3), (16, WM_LAYOUT_TAG), (24, WM_LAYOUT_RECT)])
             && wm_zero_px
             && ai_zero_px
             && flip_wm_denied
@@ -701,16 +707,11 @@ fn run_phase2_ring3_services_suite(rt: &ProdRuntime) -> ProdSuiteObserved {
     });
     let (sc3b, v3b, _, _) = run_prod_dom_slot(rt, 3, 8);
     set_nucleus_trusted_lock(false);
-    let d3_xmm_rb_lo = r3_u64_or(rt, 3, 16, 0);
-    let d3_xmm_rb_hi = r3_u64_or(rt, 3, 24, 0);
-    let d3_hid_while_locked = r3_u64_or(rt, 3, 48, 1);
     must(
         dom0_hid_ok
             && v3b == VEC_SYSCALL
             && sc3b == 3
-            && d3_xmm_rb_lo == STUDIO_XMM_LO
-            && d3_xmm_rb_hi == STUDIO_XMM_HI
-            && d3_hid_while_locked == 0,
+            && r3_expect(rt, 3, &[(16, STUDIO_XMM_LO), (24, STUDIO_XMM_HI), (48, 0)]),
         "FATAL: Phase 2 Dom 3 XSAVE / locked SYS_HID_POLL deny / SYS_SURFACE_COMMIT failed\n",
     );
     log_kv("PROD_RING3_IPC_XSAVE: OK syscalls=", (sc1 + sc2 + sc3a + sc4a + sc6 + sc3b) as u64);

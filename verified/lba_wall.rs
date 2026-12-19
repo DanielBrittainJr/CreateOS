@@ -609,4 +609,243 @@ pub proof fn lemma_lba_wall_non_vacuous()
 {
 }
 
+// ===========================================================================
+// 3. Track D Exclusive 2nd-NVMe Selection (Zero Windows/EFI Risk, Fail-Closed)
+// ===========================================================================
+
+/// EFI System Partition (`{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}`, UEFI mixed-endian).
+pub const EFI_SYSTEM_PART_GUID: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1,
+    0x1F, 0xF8,
+    0xD2, 0x11,
+    0xBA, 0x4B,
+    0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+];
+
+/// Microsoft Reserved Partition (`{E3C9E316-0B5C-4DB8-817D-F92DF00215AE}`).
+pub const MSFT_RESERVED_PART_GUID: [u8; 16] = [
+    0x16, 0xE3, 0xC9, 0xE3,
+    0x5C, 0x0B,
+    0xB8, 0x4D,
+    0x81, 0x7D,
+    0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE,
+];
+
+/// Microsoft Basic Data Partition (`{EBD0A0A2-B9E5-4433-87C0-68B6B72699C7}`).
+pub const MSFT_BASIC_DATA_GUID: [u8; 16] = [
+    0xA2, 0xA0, 0xD0, 0xEB,
+    0xE5, 0xB9,
+    0x33, 0x44,
+    0x87, 0xC0,
+    0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
+];
+
+/// Windows Recovery Environment (`{DE94BBA4-06D1-4D40-A16A-BFD50179D6AC}`).
+pub const MSFT_RECOVERY_GUID: [u8; 16] = [
+    0xA4, 0xBB, 0x94, 0xDE,
+    0xD1, 0x06,
+    0x40, 0x4D,
+    0xA1, 0x6A,
+    0xBF, 0xD5, 0x01, 0x79, 0xD6, 0xAC,
+];
+
+fn guid_matches_const(buf: &[u8], off: usize, target: &[u8; 16]) -> (m: bool)
+    requires off + 16 <= buf.len(),
+{
+    let mut i: usize = 0;
+    while i < 16
+        invariant 0 <= i <= 16, off + 16 <= buf.len(),
+        decreases 16 - i,
+    {
+        if buf[off + i] != target[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct NvmeDiskGptSummary {
+    pub present: bool,
+    pub is_windows_or_efi: bool,
+    pub non_vault_parts: u32,
+    pub vault_parts: u32,
+    pub vault_first_lba: u64,
+    pub vault_last_lba: u64,
+    pub nsze: u64,
+}
+
+impl NvmeDiskGptSummary {
+    pub fn empty() -> (s: Self) {
+        NvmeDiskGptSummary {
+            present: false,
+            is_windows_or_efi: false,
+            non_vault_parts: 0u32,
+            vault_parts: 0u32,
+            vault_first_lba: 0u64,
+            vault_last_lba: 0u64,
+            nsze: 0u64,
+        }
+    }
+}
+
+pub open spec fn spec_disk_is_exclusive_vault(d: NvmeDiskGptSummary) -> bool {
+    d.present
+        && !d.is_windows_or_efi
+        && d.non_vault_parts == 0u32
+        && d.vault_parts == 1u32
+        && d.vault_first_lba >= GPT_MIN_VAULT_FIRST_LBA
+        && d.vault_first_lba <= d.vault_last_lba
+        && d.nsze > GPT_BACKUP_RESERVED_LBAS
+        && d.vault_last_lba < d.nsze - GPT_BACKUP_RESERVED_LBAS
+}
+
+/// Gate-8-total check: true IFF `d` is present, has ZERO Windows/EFI/non-vault partitions,
+/// has EXACTLY 1 `CREATEOS_VAULT_TYPE_GUID` partition, and fits strictly inside the anti-brick LBA window.
+pub fn disk_is_exclusive_vault(d: NvmeDiskGptSummary) -> (ok: bool)
+    ensures ok == spec_disk_is_exclusive_vault(d),
+{
+    d.present
+        && !d.is_windows_or_efi
+        && d.non_vault_parts == 0u32
+        && d.vault_parts == 1u32
+        && d.vault_first_lba >= GPT_MIN_VAULT_FIRST_LBA
+        && d.vault_first_lba <= d.vault_last_lba
+        && d.nsze > GPT_BACKUP_RESERVED_LBAS
+        && d.vault_last_lba < d.nsze - GPT_BACKUP_RESERVED_LBAS
+}
+
+/// Gate-8-total GPT entry scanner for Track D dual-NVMe classification.
+/// Never guesses: marks any ESP/MSR/BasicData/Recovery partition as `is_windows_or_efi`
+/// and counts every non-vault partition so dual-boot or OS disks can never be picked.
+pub fn summarize_gpt_for_selection(
+    entries_buf: &[u8],
+    num_entries: u32,
+    nsze: u64,
+) -> (sum: NvmeDiskGptSummary)
+{
+    let n_entries: usize = num_entries as usize;
+    if n_entries == 0 || n_entries > GPT_MAX_ENTRIES || n_entries * GPT_ENTRY_BYTES > entries_buf.len() {
+        return NvmeDiskGptSummary::empty();
+    }
+    let mut is_win_efi = false;
+    let mut non_vault: u32 = 0;
+    let mut vaults: u32 = 0;
+    let mut v_first: u64 = 0;
+    let mut v_last: u64 = 0;
+    let mut idx: usize = 0;
+    while idx < n_entries
+        invariant
+            0 <= idx <= n_entries,
+            n_entries <= GPT_MAX_ENTRIES,
+            n_entries * GPT_ENTRY_BYTES <= entries_buf.len(),
+            non_vault <= idx as u32,
+            vaults <= idx as u32,
+        decreases n_entries - idx,
+    {
+        let off = idx * GPT_ENTRY_BYTES;
+        if !guid_is_zero(entries_buf, off) {
+            if guid_matches_vault(entries_buf, off) {
+                vaults = vaults + 1u32;
+                v_first = rd_le64(entries_buf, off + 32);
+                v_last = rd_le64(entries_buf, off + 40);
+            } else {
+                non_vault = non_vault + 1u32;
+                if guid_matches_const(entries_buf, off, &EFI_SYSTEM_PART_GUID)
+                    || guid_matches_const(entries_buf, off, &MSFT_RESERVED_PART_GUID)
+                    || guid_matches_const(entries_buf, off, &MSFT_BASIC_DATA_GUID)
+                    || guid_matches_const(entries_buf, off, &MSFT_RECOVERY_GUID)
+                {
+                    is_win_efi = true;
+                }
+            }
+        }
+        idx = idx + 1;
+    }
+    NvmeDiskGptSummary {
+        present: true,
+        is_windows_or_efi: is_win_efi,
+        non_vault_parts: non_vault,
+        vault_parts: vaults,
+        vault_first_lba: v_first,
+        vault_last_lba: v_last,
+        nsze,
+    }
+}
+
+/// Gate-8-total Track D Exclusive 2nd-NVMe Selector.
+/// Returns `Some(idx)` IFF `disks[idx]` is the UNIQUE disk satisfying `spec_disk_is_exclusive_vault`.
+/// If `0` disks qualify OR `>= 2` disks qualify (ambiguous), returns `None` (fail-closed!).
+pub fn select_exclusive_vault_disk(disks: &[NvmeDiskGptSummary]) -> (res: Option<usize>)
+    ensures
+        match res {
+            Some(idx) => {
+                idx < disks.len()
+                    && spec_disk_is_exclusive_vault(disks@[idx as int])
+                    && forall|j: int| 0 <= j < disks.len() && j != idx as int ==> !spec_disk_is_exclusive_vault(disks@[j])
+            },
+            None => true,
+        },
+{
+    let n = disks.len();
+    let mut found: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            n == disks.len(),
+            match found {
+                Some(idx) => {
+                    idx < i
+                        && spec_disk_is_exclusive_vault(disks@[idx as int])
+                        && forall|j: int| 0 <= j < i && j != idx as int ==> !spec_disk_is_exclusive_vault(disks@[j])
+                },
+                None => {
+                    forall|j: int| 0 <= j < i ==> !spec_disk_is_exclusive_vault(disks@[j])
+                },
+            },
+        decreases n - i,
+    {
+        if disk_is_exclusive_vault(disks[i]) {
+            match found {
+                None => {
+                    found = Some(i);
+                },
+                Some(_) => {
+                    // Ambiguous: >= 2 qualifying disks -> fail closed!
+                    return None;
+                },
+            }
+        }
+        i = i + 1;
+    }
+    found
+}
+
+/// Top-Level Track D Dual-NVMe Safety Theorem:
+/// Whenever `select_exclusive_vault_disk` returns `Some(idx)`, every other disk `other != idx`
+/// is excluded (keep `BME=0` and `P=0` in VT-d), and `idx` itself has ZERO Windows/EFI/non-vault
+/// partitions and strictly valid anti-brick LBA boundaries.
+pub proof fn theorem_track_d_selection_unique_and_safe(
+    disks: Seq<NvmeDiskGptSummary>,
+    idx: usize,
+    other: int,
+)
+    requires
+        idx < disks.len(),
+        spec_disk_is_exclusive_vault(disks[idx as int]),
+        forall|j: int| 0 <= j < disks.len() && j != idx as int ==> !spec_disk_is_exclusive_vault(disks[j]),
+        0 <= other < disks.len(),
+        other != idx as int,
+    ensures
+        !disks[idx as int].is_windows_or_efi,
+        disks[idx as int].non_vault_parts == 0u32,
+        disks[idx as int].vault_parts == 1u32,
+        disks[idx as int].vault_first_lba >= GPT_MIN_VAULT_FIRST_LBA,
+        disks[idx as int].vault_last_lba < disks[idx as int].nsze - GPT_BACKUP_RESERVED_LBAS,
+        !spec_disk_is_exclusive_vault(disks[other]),
+{
+}
+
 } // verus!

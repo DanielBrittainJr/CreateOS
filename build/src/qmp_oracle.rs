@@ -5430,3 +5430,165 @@ pub fn run_prod_torn_dir_recovery_oracle(
         r3_pfs_max: pf1.max(pf2).max(pf3),
     })
 }
+
+fn build_prod_exclusive_vault_gpt_disk_image() -> Vec<u8> {
+    const NSZE: usize = 65_536;
+    const VAULT_GUID: [u8; 16] = [
+        0x01, 0xA7, 0xE8, 0xC4, 0x2B, 0x5F, 0x19, 0x4D,
+        0x8A, 0x3C, 0x9E, 0x71, 0xB2, 0x04, 0xD8, 0x55,
+    ];
+    let mut disk = vec![0u8; NSZE * 512];
+    disk[510] = 0x55;
+    disk[511] = 0xAA;
+
+    let mut entries = vec![0u8; 16_384];
+    entries[0..16].copy_from_slice(&VAULT_GUID);
+    for g in 0..16 {
+        entries[16 + g] = 0x50u8.wrapping_add(g as u8);
+    }
+    entries[32..40].copy_from_slice(&2048u64.to_le_bytes());
+    // 4 KiB aligned end LBA: span = 65495 - 2048 + 1 = 63448 (divisible by 8).
+    entries[40..48].copy_from_slice(&65_495u64.to_le_bytes());
+    let entries_crc = host_ieee_crc32(&entries);
+    let disk_guid: [u8; 16] = *b"CREATEOS_VAULT_D";
+
+    let build_hdr = |my_lba: u64, alt_lba: u64, entry_lba: u64| -> [u8; 512] {
+        let mut h = [0u8; 512];
+        h[0..8].copy_from_slice(b"EFI PART");
+        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&my_lba.to_le_bytes());
+        h[32..40].copy_from_slice(&alt_lba.to_le_bytes());
+        h[40..48].copy_from_slice(&34u64.to_le_bytes());
+        h[48..56].copy_from_slice(&((NSZE as u64) - 34).to_le_bytes());
+        h[56..72].copy_from_slice(&disk_guid);
+        h[72..80].copy_from_slice(&entry_lba.to_le_bytes());
+        h[80..84].copy_from_slice(&128u32.to_le_bytes());
+        h[84..88].copy_from_slice(&128u32.to_le_bytes());
+        h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        let hcrc = host_ieee_crc32(&h[..92]);
+        h[16..20].copy_from_slice(&hcrc.to_le_bytes());
+        h
+    };
+
+    let pri_hdr = build_hdr(1, (NSZE as u64) - 1, 2);
+    let bak_hdr = build_hdr((NSZE as u64) - 1, 1, (NSZE as u64) - 33);
+    disk[512..1024].copy_from_slice(&pri_hdr);
+    disk[1024..1024 + 16_384].copy_from_slice(&entries);
+    disk[(NSZE - 33) * 512..(NSZE - 1) * 512].copy_from_slice(&entries);
+    disk[(NSZE - 1) * 512..NSZE * 512].copy_from_slice(&bak_hdr);
+    disk
+}
+
+pub struct ProdDualNvmeReport {
+    pub win_bit_exact: bool,
+    pub vault_bit_exact: bool,
+    pub forged_hint_rejected: bool,
+}
+
+/// Phase 19B-5b Independent Host Oracle `#28` (Track D Dual-NVMe Air-Gap):
+/// Attaches TWO real PCIe NVMe SSDs simultaneously on `pcie.0`:
+///   - `addr=0x04` (`00:04.0`): Windows-only 3-partition GPT SSD (`WINONLY00`)
+///   - `addr=0x05` (`00:05.0`): Exclusive 1-partition `CREATEOS_VAULT_TYPE_GUID` SSD (`VAULTD001`)
+/// Proves in 2 QEMU boots:
+///   1. Good hint `[0, 5, 0]`: selects ONLY `00:05.0` (`gpt_wall=1`), `00:04.0` is 100% bit-exact (`0` writes).
+///   2. Forged hint `[0, 4, 0]` pointing at Windows `00:04.0`: Verus `disk_is_exclusive_vault` fails closed
+///      (`gpt_wall=0`, `0` writes), BOTH drives 100% bit-exact.
+pub fn run_prod_dual_nvme_track_d_oracle(
+    lock: &ToolLock,
+    out_dir: &Path,
+    prod_efi: &Path,
+) -> Result<ProdDualNvmeReport, String> {
+    let win_before = build_prod_3part_windows_only_gpt_disk_image();
+    let vault_before = build_prod_exclusive_vault_gpt_disk_image();
+
+    let run_case = |tag: &str, hint_bdf: [u8; 3], expect_wall: bool| -> Result<(String, bool, bool), String> {
+        let esp_dir = out_dir.join(format!("esp-prod-dual-nvme-{tag}"));
+        let esp_boot = esp_dir.join("EFI").join("BOOT");
+        let _ = fs::remove_dir_all(&esp_dir);
+        fs::create_dir_all(&esp_boot).map_err(|e| e.to_string())?;
+        fs::copy(prod_efi, esp_boot.join("BOOTX64.EFI"))
+            .map_err(|e| format!("Oracle #28 [{tag}] copy prod EFI: {e}"))?;
+        fs::write(esp_boot.join("vault_bdf.cfg"), &hint_bdf)
+            .map_err(|e| format!("Oracle #28 [{tag}] write vault_bdf.cfg: {e}"))?;
+
+        let win_path = out_dir.join(format!("prod-oracle28-{tag}-win.raw"));
+        let vault_path = out_dir.join(format!("prod-oracle28-{tag}-vault.raw"));
+        let serial_log = out_dir.join(format!("qemu-prod-oracle28-{tag}.log"));
+        let _ = fs::remove_file(&serial_log);
+        fs::write(&win_path, &win_before).map_err(|e| e.to_string())?;
+        fs::write(&vault_path, &vault_before).map_err(|e| e.to_string())?;
+
+        let mut child = Command::new(&lock.qemu_exe()?.path)
+            .args([
+                "-machine", "q35,kernel-irqchip=split",
+                "-device", "intel-iommu,aw-bits=48",
+                "-cpu", "max,phys-bits=36",
+                "-m", "256M",
+                "-drive", &format!("if=pflash,format=raw,readonly=on,file={}", lock.ovmf_fd()?.path.display()),
+                "-drive", &format!("format=raw,file=fat:rw:{}", esp_dir.display()),
+                "-drive", &format!("id=nvme0,if=none,format=raw,file={}", win_path.display()),
+                "-device", "nvme,drive=nvme0,serial=WINONLY00,bus=pcie.0,addr=0x04",
+                "-drive", &format!("id=nvme1,if=none,format=raw,file={}", vault_path.display()),
+                "-device", "nvme,drive=nvme1,serial=VAULTD001,bus=pcie.0,addr=0x05",
+                "-serial", &format!("file:{}", serial_log.display()),
+                "-vga", "none",
+                "-device", "VGA,edid=on,xres=1920,yres=1200",
+                "-display", "none",
+                "-no-reboot",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Oracle #28 [{tag}] spawn QEMU: {e}"))?;
+
+        let start = Instant::now();
+        let st = loop {
+            if let Ok(Some(s)) = child.try_wait() {
+                break s;
+            }
+            if start.elapsed() > Duration::from_secs(25) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Oracle #28 [{tag}] QEMU timeout"));
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        let serial = fs::read_to_string(&serial_log).unwrap_or_default();
+        if !st.success() {
+            return Err(format!("Oracle #28 [{tag}] QEMU exit {st}:\n{serial}"));
+        }
+        if serial.contains("FATAL:") || serial.contains("PANIC") {
+            return Err(format!("Oracle #28 [{tag}] serial FATAL/PANIC:\n{serial}"));
+        }
+        let win_after = fs::read(&win_path).map_err(|e| e.to_string())?;
+        let vault_after = fs::read(&vault_path).map_err(|e| e.to_string())?;
+        let win_exact = win_after == win_before;
+        let vault_exact = vault_after == vault_before;
+        if expect_wall {
+            if !serial.contains(
+                "PROD_NVME_LIVE: READ_ONLY_PROBE nsze=65536 first=2048 last=65495 bad_writes_rej=9 bad_opcs_rej=4 writes=0 wrap_reads=66 tx_scrub=1 shdn_ok=1",
+            ) {
+                return Err(format!("Oracle #28 [{tag}] expected Vault D READ_ONLY_PROBE first=2048 last=65495:\n{serial}"));
+            }
+        } else if !serial.contains("PROD_NVME_LIVE: READ_ONLY_NO_VAULT nsze=65536 writes=0 shdn_ok=1") {
+            return Err(format!("Oracle #28 [{tag}] forged hint MUST reject READ_ONLY_NO_VAULT:\n{serial}"));
+        }
+        Ok((serial, win_exact, vault_exact))
+    };
+
+    let (_s_good, win_ok1, vault_ok1) = run_case("good-hint", [0, 5, 0], true)?;
+    let (_s_bad, win_ok2, vault_ok2) = run_case("forged-hint", [0, 4, 0], false)?;
+    if !win_ok1 || !win_ok2 {
+        return Err("Oracle #28 CRITICAL: Windows-only Drive 0 bytes changed!".into());
+    }
+    if !vault_ok1 || !vault_ok2 {
+        return Err("Oracle #28 pre-login write detected on Drive 1!".into());
+    }
+    Ok(ProdDualNvmeReport {
+        win_bit_exact: win_ok1 && win_ok2,
+        vault_bit_exact: vault_ok1 && vault_ok2,
+        forged_hint_rejected: true,
+    })
+}

@@ -3790,6 +3790,7 @@ fn run_temp_tests(
             " 0001:00004110       _RNvNtCs0_10kernel_hal6paging17split_range_to_4k 0000000140004110 f\n",
             " 0001:00004120       _RNvNtCs0_10kernel_hal3pci21pci_set_nvme_bar_ptes 0000000140004120 f\n",
             " 0001:00004130       _RNvNtCs0_10kernel_hal4nvme7quiesce 0000000140004130 f\n",
+            " 0001:00004138       _RNvNtCs0_10kernel_hal3pci12nvme_pick_ok 0000000140004138 f\n",
             " 0001:00004140       _RNvNtCs0_10kernel_hal3pci7parents 0000000140004140 f\n",
             " 0001:00004150       _RNvNtCs0_10kernel_hal3pci13pci_walk_caps 0000000140004150 f\n",
             " 0001:00004160       _RNvNtCs0_10kernel_hal3pci13clear_checked 0000000140004160 f\n",

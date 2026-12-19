@@ -3439,6 +3439,28 @@ fn run_pipeline_inner(
             td27.dual_corrupt_rejected,
             td27.r3_pfs_max
         );
+
+        // Host Oracle #28: Phase 19B-5b Track D Dual-NVMe Air-Gap + Forged-Hint Fail-Closed!
+        let d28_res = qmp_oracle::run_prod_dual_nvme_track_d_oracle(
+            lock,
+            &out_dir,
+            &prod_efi_out,
+        );
+        metrics.qemu_runs += 2;
+        let prod_same_28 = sha256_file_bytes(&prod_efi_out).map_err(|e| e.to_string())? == prod_efi_sha;
+        let d28_ok = d28_res.is_ok() && prod_same_28;
+        run_gated(&mut prod_gate, d28_ok)?;
+        let d28 = d28_res.map_err(|e| format!("FAIL [Prod Phase 19B-5b Host Oracle #28 Dual-NVMe Track D]: {e}"))?;
+        if !prod_same_28 {
+            return Err("Prod Phase 19B-5b Oracle #28 release image drift".into());
+        }
+        println!(
+            "PASS [Host Oracle #28 — PROD Track D Dual-NVMe Air-Gap] sha256={} win_exact={} vault_exact={} forged_hint_rej={}.",
+            prod_efi_hex,
+            d28.win_bit_exact,
+            d28.vault_bit_exact,
+            d28.forged_hint_rejected
+        );
     } else {
         println!("=== [5/6] QEMU Host-Oracle Suite Skipped (--no-qemu) ===");
     }
@@ -3482,7 +3504,7 @@ fn run_pipeline_inner(
         &sha256_file_bytes(&prod_efi_out).map_err(|e| format!("final prod hash failed: {e}"))?,
     );
     let required_extra = if run_qemu { 14 } else { 5 };
-    let required_prod = if run_qemu { 12 } else { 6 };
+    let required_prod = if run_qemu { 13 } else { 6 };
     let extra_ok = supplemental.slot_count() == required_extra
         && can_publish(&source_gate, source_key, 1, &supplemental, final_efi_key, 1);
     let prod_ok = prod_gate.slot_count() == required_prod

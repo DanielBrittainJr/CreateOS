@@ -28,7 +28,10 @@ pub fn nvme_multi_disk() -> bool {
 #[inline(never)]
 unsafe fn nvme_pick_ok(count: u32, nb: u8, nd: u8, nf: u8) -> bool {
     ptr::write_volatile(ptr::addr_of_mut!(NVME_MULTI_DISK), count >= 2);
-    count == 1 || crate::uefi::vault_bdf_hint() == Some((nb, nd, nf))
+    match crate::uefi::vault_bdf_hint() {
+        Some(h) => h == (nb, nd, nf),
+        None => count == 1,
+    }
 }
 
 #[inline(never)]

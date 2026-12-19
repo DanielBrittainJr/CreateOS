@@ -245,7 +245,12 @@ pub(crate) fn audit_wall_rejections(
 ) -> (u32, u32) {
     let first = wall.first_lba();
     let last = wall.last_lba();
-    let bad_lbas: [u64; 9] = [0, 1, 2048, 6144, 8192, first - 1, last + 1, u64::MAX, nsze - 1];
+    let bad_lbas: [u64; 9] = if first > 8192 {
+        [0, 1, 2048, 6144, 8192, first - 1, last + 1, u64::MAX, nsze - 1]
+    } else {
+        // Exclusive full-disk Vault (Track D `first_lba=2048`): test MBR, GPT, gap, and backup GPT.
+        [0, 1, 2, 33, 34, first - 1, last + 1, u64::MAX, nsze - 1]
+    };
     let mut bad_writes = 0u32;
     let mut bi = 0usize;
     while bi < 9 {

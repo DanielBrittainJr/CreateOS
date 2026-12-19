@@ -1154,6 +1154,8 @@ fn run_prod_on_guarded_kstack(kstack_sealed: KStackSealed, ks_rep: KStackReport)
     PROD_STORM_CUR.with(|cur| {
         crate::lock_storm_v2::run_prod_r3_mp_boot_check(&rt, cur);
     });
+    // Step 8a+: Phase 19B-3 Live Ring-3 `Dom 8 (VaultFS v5)` Layout, Anti-Rollback, Shred & U_RO `#PF` Proof!
+    crate::vault_fs_v2::run_vaultfs_r3_boot_probe(&rt);
 
     // Step 8b: Phase 19A Quiet-Laptop LAPIC `sti; hlt; cli` Idle Wakeup & UEFI Wall-Clock Check!
     let irq0 = rt.beat_irq_count();

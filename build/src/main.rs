@@ -1082,7 +1082,7 @@ fn build_prod_kernel(
         "r3_workspace", "dom7", "workspace_entry", "r3_workspace_blob", "WORKSPACE_R3_BUNDLE",
         13, 2, 64,
     )?;
-    let (_r3_vaultfs_blob_rlib, _r3_vfs_rep) = build_r3_bundle(
+    let (r3_vaultfs_blob_rlib, _r3_vfs_rep) = build_r3_bundle(
         lock, root, out_dir, cache_dir, metrics,
         "r3_vaultfs", "dom8", "vaultfs_entry", "r3_vaultfs_blob", "VAULTFS_R3_BUNDLE",
         2, 2, 2,
@@ -1120,6 +1120,9 @@ fn build_prod_kernel(
     core_args.push("--extern".into());
     core_args.push(format!("r3_workspace_blob={}", r3_workspace_blob_rlib.display()));
     core_inputs.push(r3_workspace_blob_rlib.clone());
+    core_args.push("--extern".into());
+    core_args.push(format!("r3_vaultfs_blob={}", r3_vaultfs_blob_rlib.display()));
+    core_inputs.push(r3_vaultfs_blob_rlib.clone());
     for cname in [
         "boot_guards", "boot_parse_v2", "pci_seal_v2", "hw_seal_v2", "sha256",
         "nuc_policy_v2", "nuc_cspace_v2", "nuc_vspace_v2", "nuc_ipc_sched_v2",
@@ -1217,6 +1220,7 @@ fn build_prod_kernel(
     args.push(format!("dependency={}", out_dir.join("r3").display()));
     extra_inputs.push(r3_lockart_blob_rlib);
     extra_inputs.push(r3_workspace_blob_rlib);
+    extra_inputs.push(r3_vaultfs_blob_rlib);
 
     let outputs = vec![
         ("BOOTX64.EFI".into(), efi_out.clone()),

@@ -38,6 +38,7 @@ extern crate nvme_rw_walled;
 extern crate pci_seal_v2;
 extern crate prod_display_v2;
 extern crate r3_lockart_blob;
+extern crate r3_vaultfs_blob;
 extern crate r3_workspace_blob;
 extern crate session_v2;
 extern crate sha256;

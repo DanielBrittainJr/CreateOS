@@ -45,7 +45,7 @@ pub const FLOORS: [(&str, usize); 75] = [
     ("huge_pool", 41),
     ("hw_seal_v2", 337),
     ("kbd_ps2", 52),
-    ("lba_wall", 52),
+    ("lba_wall", 49),
     ("membrane_cap", 29),
     ("noninterference_lock", 17),
     ("nuc_cspace_v2", 23),

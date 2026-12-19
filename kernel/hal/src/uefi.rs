@@ -23,6 +23,34 @@ static mut MMAP_BUF: [u8; 65536] = [0u8; 65536];
 static mut MMAP_SIZE_SAVED: usize = 0;
 static mut MMAP_DESC_SIZE_SAVED: usize = 0;
 static mut STEP12_CFG_STAGE: [u8; 64] = [0u8; 64];
+static mut VAULT_BDF_HINT: u32 = 0;
+
+pub(crate) fn vault_bdf_hint() -> Option<(u8, u8, u8)> {
+    let v = unsafe { ptr::read_volatile(ptr::addr_of!(VAULT_BDF_HINT)) };
+    if (v & 0x0100_0000) != 0 {
+        Some((((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8))
+    } else {
+        None
+    }
+}
+
+/// Reads optional untrusted 3-byte binary `\EFI\BOOT\vault_bdf.cfg` (`[bus, dev, func]`).
+#[inline(never)]
+unsafe fn read_vault_bdf_hint(root: *mut File) -> u32 {
+    let f = open_esp_ascii(root, b"\\EFI\\BOOT\\vault_bdf.cfg");
+    if f.is_null() {
+        return 0;
+    }
+    let mut b = [0u8; 4];
+    let mut n = 4usize;
+    let ok = ((*f).read)(f, &mut n, b.as_mut_ptr()) == 0;
+    let closed = ((*f).close)(f) == 0;
+    if ok && closed && n == 3 && b[1] < 32 && b[2] < 8 {
+        0x0100_0000u32 | ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | (b[2] as u32)
+    } else {
+        0
+    }
+}
 static BOOT_ACQUIRED: AtomicBool = AtomicBool::new(false);
 
 // Snapshot once before ExitBootServices. Keep the optional bytes out of
@@ -452,6 +480,7 @@ unsafe fn boot_cfg(bs: &BootServices, li: &LoadedImage) -> (bool, BootModeOverri
     } else {
         BootModeOverride::Auto
     };
+    ptr::write_volatile(ptr::addr_of_mut!(VAULT_BDF_HINT), read_vault_bdf_hint(root));
     if ((*root).close)(root) != 0 {
         return (false, BootModeOverride::Auto);
     }

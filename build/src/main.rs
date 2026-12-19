@@ -2681,7 +2681,9 @@ fn run_pipeline_inner(
     let prod_image_key = digest_to_key(&prod_efi_sha);
     let mut prod_gate = Gate::new(prod_image_key, 1);
 
-    let prod_bloat = check_prod_map_zero_bloat(&prod_efi_out, &prod_map_out, 256_000, 60_000)?;
+    // Track D (Phase 19B-5b): +246 B over Phase 5 60,000 B for untrusted BDF hint (`read_vault_bdf_hint`
+    // + `nvme_pick_ok`); total PROD `.text` remains strictly <= 256,000 B.
+    let prod_bloat = check_prod_map_zero_bloat(&prod_efi_out, &prod_map_out, 256_000, 60_500)?;
     run_gated(&mut prod_gate, true)?;
     let prod_stack_rep = inspect_efi_stack(&prod_efi_out, 4096)?;
     let prod_cg_rep = inspect_efi_callgraph_stack(
@@ -2735,7 +2737,7 @@ fn run_pipeline_inner(
         ));
     }
     println!(
-        "Built PROD: {} ({} bytes, .text={}B <= 256000B [strict HAL={}B <= 60000B, Verus={}B, SafeCore={}B], .rdata={}B, .data={}B, .kpti={}B, syms={}, sha256={})",
+        "Built PROD: {} ({} bytes, .text={}B <= 256000B [strict HAL={}B <= 60500B, Verus={}B, SafeCore={}B], .rdata={}B, .data={}B, .kpti={}B, syms={}, sha256={})",
         prod_efi_out.display(),
         prod_bloat.file_bytes,
         prod_bloat.text_vsize,

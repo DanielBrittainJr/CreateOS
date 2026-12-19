@@ -71,9 +71,17 @@ pub(crate) fn mint_session_lba_wall(sess: &mut ProdNvmeSession) -> Option<LbaWal
                     let r2 = r1 && sess.read_bytes(1024, ent);
                     let r3 = r2 && sess.read_bytes((sess.nsze() - 1) * 512, bak);
                     let w = if r3 {
-                        match LbaWall::verify_gpt_and_mint(mbr, pri, bak, ent, sess.nsze(), 512) {
-                            Some(wall) if sess.bind_verified_wall(&wall) => Some(wall),
-                            _ => None,
+                        let multi_ok = !kernel_hal::pci::nvme_multi_disk()
+                            || lba_wall::disk_is_exclusive_vault(
+                                lba_wall::summarize_gpt_for_selection(ent, 128, sess.nsze()),
+                            );
+                        if !multi_ok {
+                            None
+                        } else {
+                            match LbaWall::verify_gpt_and_mint(mbr, pri, bak, ent, sess.nsze(), 512) {
+                                Some(wall) if sess.bind_verified_wall(&wall) => Some(wall),
+                                _ => None,
+                            }
                         }
                     } else {
                         None

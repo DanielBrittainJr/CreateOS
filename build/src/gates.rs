@@ -10336,6 +10336,7 @@ fn verify_early_clear_pci_bme_z3(
     split4k_va: u64,
     bar_pte_va: u64,
     quiesce_va: u64,
+    pick_ok_va: u64,
     fatal_va: u64,
 ) -> Result<usize, String> {
     if insns.is_empty() {
@@ -10344,7 +10345,7 @@ fn verify_early_clear_pci_bme_z3(
     let exec_count = insns.iter().filter(|t| t.1 != "int3" && t.1 != "nop").count();
     let allowed_calls = [
         cfg_addr_va, classify_va, dmar_scope_va, quar_bme_va, serial_va, val_bar_va,
-        cmd_match_va, split4k_va, bar_pte_va, quiesce_va, fatal_va,
+        cmd_match_va, split4k_va, bar_pte_va, quiesce_va, pick_ok_va, fatal_va,
     ];
 
     let mut last_imm: BTreeMap<&'static str, u64> = BTreeMap::new();
@@ -10402,7 +10403,12 @@ fn verify_early_clear_pci_bme_z3(
         if mnem == "movabs" && compact.starts_with("rax,") && ecam_neg_hi.is_none() {
             ecam_neg_hi = parse_intel_imm(compact.trim_start_matches("rax,")).map(|v| v as u64);
         }
-        if mnem == "cmp" && (compact == "rdi,0x100" || compact == "rdi,0xfe") {
+        if mnem == "cmp"
+            && (compact == "rdi,0x100"
+                || compact == "rdi,0xfe"
+                || compact == "r15,0x100"
+                || compact == "r15,0xfe")
+        {
             saw_df_bound = true;
         }
         if mnem == "and" && compact.starts_with("eax,") && pre_cmd_pair.is_some() && nvme_and_imm.is_none() {
@@ -10445,6 +10451,8 @@ fn verify_early_clear_pci_bme_z3(
                 }
             } else if tgt == quiesce_va {
                 saw_quiesce_call = true;
+            } else if tgt == pick_ok_va {
+                saw_sole_nvme_cmp = true;
             }
         }
         if mnem == "ret" || mnem == "retq" {
@@ -13385,10 +13393,12 @@ pub fn verify_micro_asmrefine_str(
                 .ok_or("Micro-asmrefine: missing `pci_set_nvme_bar_ptes` for early_clear_pci_bme")?;
             let (qu_va, _) = find_range_contains("4nvme7quiesce")
                 .ok_or("Micro-asmrefine: missing `nvme::quiesce` for early_clear_pci_bme")?;
+            let (pk_va, _) = find_range_contains("3pci12nvme_pick_ok")
+                .ok_or("Micro-asmrefine: missing `nvme_pick_ok` for early_clear_pci_bme")?;
             let (fat_va, _) = find_range_contains("3cpu10fatal_halt")
                 .ok_or("Micro-asmrefine: missing `fatal_halt` for early_clear_pci_bme")?;
             let n = verify_early_clear_pci_bme_z3(
-                z3_exe, &insns, cfg_va, cls_va, scp_va, qb_va, ser_va, vb_va, cm_va, sp_va, bp_va, qu_va, fat_va,
+                z3_exe, &insns, cfg_va, cls_va, scp_va, qb_va, ser_va, vb_va, cm_va, sp_va, bp_va, qu_va, pk_va, fat_va,
             )?;
             total_proved_fns += 1;
             total_proved_insns += n;

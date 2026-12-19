@@ -276,31 +276,11 @@ fn guid_is_zero(buf: &[u8], off: usize) -> (z: bool)
 fn guid_matches_vault(buf: &[u8], off: usize) -> (yes: bool)
     requires off + 16 <= buf.len(),
 {
-    let mut i: usize = 0;
-    while i < 16
-        invariant 0 <= i <= 16, off + 16 <= buf.len(),
-        decreases 16 - i,
-    {
-        if buf[off + i] != CREATEOS_VAULT_TYPE_GUID[i] {
-            return false;
-        }
-        i = i + 1;
-    }
-    true
+    guid_matches_const(buf, off, &CREATEOS_VAULT_TYPE_GUID)
 }
 
 fn guids_equal_16(a: &[u8; 16], b: &[u8; 16]) -> (eq: bool) {
-    let mut i: usize = 0;
-    while i < 16
-        invariant 0 <= i <= 16,
-        decreases 16 - i,
-    {
-        if a[i] != b[i] {
-            return false;
-        }
-        i = i + 1;
-    }
-    true
+    rd_le64(a, 0) == rd_le64(b, 0) && rd_le64(a, 8) == rd_le64(b, 8)
 }
 
 // ===========================================================================
@@ -649,20 +629,12 @@ pub const MSFT_RECOVERY_GUID: [u8; 16] = [
     0xBF, 0xD5, 0x01, 0x79, 0xD6, 0xAC,
 ];
 
+#[inline(never)]
 fn guid_matches_const(buf: &[u8], off: usize, target: &[u8; 16]) -> (m: bool)
     requires off + 16 <= buf.len(),
 {
-    let mut i: usize = 0;
-    while i < 16
-        invariant 0 <= i <= 16, off + 16 <= buf.len(),
-        decreases 16 - i,
-    {
-        if buf[off + i] != target[i] {
-            return false;
-        }
-        i = i + 1;
-    }
-    true
+    rd_le64(buf, off) == rd_le64(target, 0)
+        && rd_le64(buf, off + 8) == rd_le64(target, 8)
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]

@@ -19,6 +19,18 @@ use crate::kpti::PageTable;
 use crate::paging::{set_4k_pte_and_invlpg, split_range_to_4k, LOW_GIB_COUNT, PD_LOW};
 use crate::uefi::{is_uefi_mmio_safe_range, AcpiInfo, PeLayout};
 
+static mut NVME_MULTI_DISK: bool = false;
+
+pub fn nvme_multi_disk() -> bool {
+    unsafe { ptr::read_volatile(ptr::addr_of!(NVME_MULTI_DISK)) }
+}
+
+#[inline(never)]
+unsafe fn nvme_pick_ok(count: u32, nb: u8, nd: u8, nf: u8) -> bool {
+    ptr::write_volatile(ptr::addr_of_mut!(NVME_MULTI_DISK), count >= 2);
+    count == 1 || crate::uefi::vault_bdf_hint() == Some((nb, nd, nf))
+}
+
 #[inline(never)]
 unsafe fn validate_nvme_bar0(cfg: u64, lapic_base: u64) -> Option<u64> {
     let info = crate::types::boot_info();
@@ -282,7 +294,7 @@ pub(crate) unsafe fn early_clear_pci_bme_with_readback(
                     ptr::write_volatile(cmd, compute_nvme_early_cmd(ptr::read_volatile(cmd)));
                     let quiet = command_matches(cfg, ptr::read_volatile(cmd), 0x0107, 0x0002)
                         && crate::nvme::quiesce(dev, crystal_hz, is_hypervisor);
-                    if allow_nvme && count == 1 && quiet && acpi.ecam_seg == 0 {
+                    if allow_nvme && quiet && acpi.ecam_seg == 0 && nvme_pick_ok(count, nb, nd, nf) {
                         candidate = Some(dev);
                     } else if !crate::nvme::live() {
                         pci_set_nvme_bar_ptes(bar, false);
@@ -293,9 +305,6 @@ pub(crate) unsafe fn early_clear_pci_bme_with_readback(
             }
         }
         ni = ni.wrapping_add(1);
-    }
-    if count != 1 {
-        candidate = None;
     }
     (cleared, present_count > 0 && all_covered_by_dmar0_scope, candidate)
 }

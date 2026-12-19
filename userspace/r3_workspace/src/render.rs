@@ -243,7 +243,30 @@ fn starts_with_bytes(a: &[u8], pfx: &[u8]) -> bool {
     true
 }
 
-fn line_color_for_code(line: &[u8]) -> u32 {
+fn ends_with_ci(s: &[u8], sfx: &[u8]) -> bool {
+    if s.len() < sfx.len() {
+        return false;
+    }
+    let base = s.len().wrapping_sub(sfx.len());
+    let mut i = 0usize;
+    while i < sfx.len() {
+        let a = r_u8(s, base.wrapping_add(i));
+        let al = if a >= b'A' && a <= b'Z' { a.wrapping_add(32) } else { a };
+        if al != r_u8(sfx, i) {
+            return false;
+        }
+        i = i.wrapping_add(1);
+    }
+    true
+}
+
+fn is_markdown_name(cmd: &[u8]) -> bool {
+    let raw_len = (r_u32(cmd, 140) as usize).min(20);
+    let name = subslice(cmd, 144, raw_len);
+    ends_with_ci(name, b".md") || ends_with_ci(name, b".txt")
+}
+
+fn line_color_for_code(line: &[u8], is_md: bool) -> u32 {
     let mut skip = 0usize;
     while skip < line.len() {
         let c = r_u8(line, skip);
@@ -253,6 +276,21 @@ fn line_color_for_code(line: &[u8]) -> u32 {
         skip = skip.wrapping_add(1);
     }
     let s = subslice(line, skip, line.len().saturating_sub(skip));
+    if is_md {
+        if starts_with_bytes(s, b"##") {
+            return PAL_ACCENT_ALT;
+        }
+        if starts_with_bytes(s, b"# ") || (s.len() == 1 && r_u8(s, 0) == b'#') {
+            return PAL_ACCENT;
+        }
+        if starts_with_bytes(s, b"- ") || starts_with_bytes(s, b"* ") || starts_with_bytes(s, b"> ") {
+            return COL_SAGE;
+        }
+        if starts_with_bytes(s, b"```") || skip >= 4 {
+            return COL_WHITE;
+        }
+        return COL_IVORY;
+    }
     if s.len() >= 2 && r_u8(s, 0) == b'/' && r_u8(s, 1) == b'/' {
         return COL_DIM;
     }
@@ -268,6 +306,33 @@ fn line_color_for_code(line: &[u8]) -> u32 {
     COL_IVORY
 }
 
+fn append_dec2(dst: &mut [u8], pos: &mut usize, v: usize) {
+    let d = v.min(99);
+    append_bytes(dst, pos, &[b'0'.wrapping_add((d / 10) as u8), b'0'.wrapping_add((d % 10) as u8)]);
+}
+
+fn shell_line_color(txt: &[u8], fallback: u32) -> u32 {
+    if starts_with_bytes(txt, b"ok ")
+        || starts_with_bytes(txt, b"saved ")
+        || starts_with_bytes(txt, b"loaded ")
+        || starts_with_bytes(txt, b"PASS ")
+        || starts_with_bytes(txt, b"OK ")
+    {
+        return COL_SAGE;
+    }
+    if starts_with_bytes(txt, b"err")
+        || starts_with_bytes(txt, b"FAIL")
+        || starts_with_bytes(txt, b"DENY")
+        || starts_with_bytes(txt, b"refused")
+    {
+        return COL_REJECT_BG;
+    }
+    if starts_with_bytes(txt, b"warn") || starts_with_bytes(txt, b"WARN") {
+        return COL_AMBER;
+    }
+    fallback
+}
+
 fn layout_label_bytes(preset: u32) -> &'static [u8] {
     match preset {
         1 => b"wide ed",
@@ -276,18 +341,26 @@ fn layout_label_bytes(preset: u32) -> &'static [u8] {
     }
 }
 
-fn build_editor_status(cur_line: usize, cur_col: usize, focus_editor: bool, out: &mut [u8; 56]) -> usize {
+fn build_editor_status(
+    cur_line: usize,
+    line_count: usize,
+    cur_col: usize,
+    focus_editor: bool,
+    is_md: bool,
+    out: &mut [u8; 72],
+) -> usize {
     let mut k = 0usize;
     append_bytes(out, &mut k, b"Ln ");
-    let ln = cur_line.saturating_add(1).min(99);
-    append_bytes(out, &mut k, &[b'0'.wrapping_add((ln / 10) as u8), b'0'.wrapping_add((ln % 10) as u8)]);
-    append_bytes(out, &mut k, b"  Col ");
-    let col = cur_col.saturating_add(1).min(99);
-    append_bytes(out, &mut k, &[b'0'.wrapping_add((col / 10) as u8), b'0'.wrapping_add((col % 10) as u8)]);
+    append_dec2(out, &mut k, cur_line.saturating_add(1));
+    append_bytes(out, &mut k, b"/");
+    append_dec2(out, &mut k, line_count.max(1));
+    append_bytes(out, &mut k, b" Col ");
+    append_dec2(out, &mut k, cur_col.saturating_add(1));
+    append_bytes(out, &mut k, if is_md { b" [MD]" } else { b" [BL]" });
     let sfx: &[u8] = if focus_editor {
-        b"  |  Tab: terminal  |  Ctrl+R: run"
+        b" | Tab:shell Ctrl+R:run Super+L:lock"
     } else {
-        b"  |  Tab: editor  |  Ctrl+R: run"
+        b" | Tab:edit Ctrl+R:run Super+L:lock"
     };
     append_bytes(out, &mut k, sfx);
     k
@@ -327,6 +400,26 @@ fn fill_editor_span(
     let cur_col = r_u32(cmd, 132) as usize;
     let err_line = r_u32(cmd, 136) as usize;
     let line_count = (r_u32(cmd, 124) as usize).min(EDIT_MAX_LINES);
+    let is_md = is_markdown_name(cmd);
+    let body_top = hdr_h.wrapping_add(12);
+    let body_bot = left.h.saturating_sub(32);
+    let body_h = body_bot.saturating_sub(body_top);
+    let vis_rows = (body_h / row_h).max(1);
+    let scroll_top = if cur_line >= vis_rows {
+        cur_line.saturating_sub(vis_rows.saturating_sub(1))
+    } else {
+        0
+    };
+    let show_sb = line_count > vis_rows && body_h >= 24;
+    let (sb_y0, sb_y1) = if show_sb {
+        let th = (body_h.wrapping_mul(vis_rows) / line_count).max(18).min(body_h);
+        let max_top = line_count.saturating_sub(vis_rows).max(1);
+        let track = body_h.saturating_sub(th);
+        let sy = body_top.wrapping_add(scroll_top.wrapping_mul(track) / max_top);
+        (sy, sy.wrapping_add(th))
+    } else {
+        (0, 0)
+    };
     let n = strip.len();
 
     let mut i = 0usize;
@@ -342,10 +435,12 @@ fn fill_editor_span(
                 if ly == hdr_h.wrapping_sub(1) { PAL_BORDER } else { PAL_HDR_BG }
             } else if ly >= left.h.saturating_sub(28) {
                 if ly == left.h.saturating_sub(28) { PAL_BORDER } else { PAL_STATUS_BG }
+            } else if show_sb && lx >= left.w.saturating_sub(7) && lx <= left.w.saturating_sub(4) && ly >= body_top && ly < body_bot {
+                if ly >= sb_y0 && ly < sb_y1 { PAL_ACCENT } else { PAL_GUTTER_LINE }
             } else if lx == 46 {
                 PAL_GUTTER_LINE
-            } else if ly >= hdr_h.wrapping_add(12) && ly < left.h.saturating_sub(32) {
-                let lidx = ly.wrapping_sub(hdr_h.wrapping_add(12)) / row_h;
+            } else if ly >= body_top && ly < body_bot {
+                let lidx = scroll_top.wrapping_add(ly.wrapping_sub(body_top) / row_h);
                 if err_line != 0 && lidx.wrapping_add(1) == err_line {
                     0x0030_1416
                 } else if focus_ed && lidx == cur_line {
@@ -404,11 +499,12 @@ fn fill_editor_span(
             ed_stat,
             COL_MUTED,
         );
-    } else if y >= left.y.wrapping_add(hdr_h.wrapping_add(12)) && y < left.y1().saturating_sub(32) {
-        let rel = y.wrapping_sub(left.y.wrapping_add(hdr_h.wrapping_add(12)));
-        let lidx = rel / row_h;
+    } else if y >= left.y.wrapping_add(body_top) && y < left.y.wrapping_add(body_bot) {
+        let rel = y.wrapping_sub(left.y.wrapping_add(body_top));
+        let vrow = rel / row_h;
+        let lidx = scroll_top.wrapping_add(vrow);
         if lidx < line_count {
-            let row_y = left.y.wrapping_add(hdr_h.wrapping_add(12)).wrapping_add(lidx.wrapping_mul(row_h));
+            let row_y = left.y.wrapping_add(body_top).wrapping_add(vrow.wrapping_mul(row_h));
             let num = lidx.wrapping_add(1).min(99);
             let ln = [b'0'.wrapping_add((num / 10) as u8), b'0'.wrapping_add((num % 10) as u8)];
             let ln_fg = if focus_ed && lidx == cur_line { PAL_ACCENT } else { COL_DIM };
@@ -419,7 +515,7 @@ fn fill_editor_span(
             let col = if err_line != 0 && lidx.wrapping_add(1) == err_line {
                 COL_WHITE
             } else {
-                line_color_for_code(code)
+                line_color_for_code(code, is_md)
             };
             draw_text_into_strip(tstrip, tx0, y, left.x.wrapping_add(58), row_y, code, col);
             if focus_ed && lidx == cur_line && y >= row_y.wrapping_add(1) && y < row_y.wrapping_add(GLYPH_H.wrapping_sub(1)) {
@@ -503,7 +599,7 @@ fn fill_shell_span(
                     let rest = subslice(txt, 10, txt.len().saturating_sub(10));
                     draw_text_into_strip(tstrip, tx0, y, sx.wrapping_add(100), row_y, rest, COL_IVORY);
                 } else {
-                    draw_text_into_strip(tstrip, tx0, y, sx, row_y, txt, sl_col);
+                    draw_text_into_strip(tstrip, tx0, y, sx, row_y, txt, shell_line_color(txt, sl_col));
                 }
             }
             li = li.wrapping_add(1);
@@ -706,11 +802,13 @@ pub fn render_workspace_band(cmd: &[u8], out: &mut [u32]) -> (usize, u32) {
     };
     let clock_hms = r_u32(cmd, 120);
 
-    let mut ed_stat = [0u8; 56];
+    let mut ed_stat = [0u8; 72];
     let ed_stat_len = build_editor_status(
         r_u32(cmd, 128) as usize,
+        (r_u32(cmd, 124) as usize).min(EDIT_MAX_LINES),
         r_u32(cmd, 132) as usize,
         (flags & FL_FOCUS_EDITOR) != 0,
+        is_markdown_name(cmd),
         &mut ed_stat,
     );
     let ed_stat_slice = subslice(&ed_stat, 0, ed_stat_len);
